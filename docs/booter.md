@@ -2895,6 +2895,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   The [native AOD path](native-runtime.md#always-on-display-on-existing-v54-and-v68-registries)
   uses a single shared power mode for `IDPW`, frame acceptance and VSync. Its lit
   1 Hz message is the guest cadence. The panel driver controls physical refresh.
+  On connect the host sends a 20-byte `IDCO` colour subscription even when scanout is
+  inactive. The host loopback test consumes that record before closing the socket
+  so TCP cannot reset the connection with the last wake in flight. It checks the
+  callback and both panel flags after each 1 Hz, off and 120 Hz transition.
 - Touch and side keys (`touch.rs`): /dev/input/event* read by one thread in one poll, nothing grabbed (the side keys
   still reach One UI's switch readers). The touchscreen's report buffer is allocated once when it opens.
   Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
