@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From aec54d6fd998d91a0809f617c2fea3d6a9c2f493 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Sun, 13 Dec 2026 23:26:09 +0530
 Subject: [PATCH] OneiOS: allow swizzled unknown-usage textures and 1D/MS array
@@ -17,9 +17,17 @@ Rebased onto iDroid 225b97ce: view_type_check holds the 1D array rule upstream a
 swizzle_check refuses shader writes alone, and sampled_view_tests::swizzled_render_target...
 checks that MTLTextureUsageUnknown narrows to SHADER_READ | PIXEL_FORMAT_VIEW while explicit
 shader-write usages stay refused.
+---
+ .../src/tests/cube_views.rs                   |  41 +++++
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../src/tests/sampled_view.rs                 |  14 +-
+ .../src/tests/swizzle_usage.rs                |  52 +++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 147 ++++++++++++------
+ 5 files changed, 208 insertions(+), 47 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/cube_views.rs b/crates/metal2vulkan-runtime/src/tests/cube_views.rs
-index 2a0458cc6e492d3f10a9394eb38f02fbee7d6373..4ff2777cd65913e57da6d4110b41924a4c7c67c4 100644
+index 2a0458c..4ff2777 100644
 --- a/crates/metal2vulkan-runtime/src/tests/cube_views.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/cube_views.rs
 @@ -604,3 +604,44 @@ mod on_device {
@@ -68,7 +76,7 @@ index 2a0458cc6e492d3f10a9394eb38f02fbee7d6373..4ff2777cd65913e57da6d4110b41924a
 +    ));
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
-index c1a7a5b66f2d8b5a8fd2e8fedf095a18764f9c21..1cc93952eb94e0dd09b1811200dc2eeabddb79d9 100644
+index c1a7a5b..1cc9395 100644
 --- a/crates/metal2vulkan-runtime/src/tests/mod.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
 @@ -232,6 +232,7 @@ mod surface_modifiers;
@@ -80,7 +88,7 @@ index c1a7a5b66f2d8b5a8fd2e8fedf095a18764f9c21..1cc93952eb94e0dd09b1811200dc2eea
  mod texture;
  mod texture_accesses;
 diff --git a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
-index f63b5c1bc15e3f61245f5a720cfaaaebc11ae860..7b2a8016c0327b127ca403b43c48ad67a2629910 100644
+index f63b5c1..7b2a801 100644
 --- a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
 @@ -138,13 +138,23 @@ fn swizzled_render_target_passes_own_checks_while_shader_write_stays_refused() {
@@ -111,7 +119,7 @@ index f63b5c1bc15e3f61245f5a720cfaaaebc11ae860..7b2a8016c0327b127ca403b43c48ad67
  #[test]
 diff --git a/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs b/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ae3de885315bacfc138f42400eb06fb2f317f479
+index 0000000..ae3de88
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
 @@ -0,0 +1,52 @@
@@ -168,10 +176,10 @@ index 0000000000000000000000000000000000000000..ae3de885315bacfc138f42400eb06fb2
 +    assert!(swizzle_check(&plain, own_usage(&plain)).is_ok());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index b7c4c505d7978ccd30917da160bb144db63e65e8..9d83379215be01e71cedc30b1bd5ae7f0ecab150 100644
+index 3d28579..2b2189c 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -4104,13 +4104,32 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
+@@ -4134,13 +4134,32 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
      }
  }
  
@@ -208,7 +216,7 @@ index b7c4c505d7978ccd30917da160bb144db63e65e8..9d83379215be01e71cedc30b1bd5ae7f
      Ok((shape, usage))
  }
  
-@@ -7555,40 +7574,19 @@ impl Texture {
+@@ -7591,40 +7610,19 @@ impl Texture {
          }
          let own_format_only =
              !flagged && !formats::views_without_usage(p.pixel_format, pixel_format);
@@ -261,7 +269,7 @@ index b7c4c505d7978ccd30917da160bb144db63e65e8..9d83379215be01e71cedc30b1bd5ae7f
          d.texture_type = texture_type;
          [d.width, d.height, d.depth] =
              [p.width, p.height, p.depth].map(|extent| (extent >> levels.start).max(1));
-@@ -7894,7 +7892,7 @@ impl Texture {
+@@ -7937,7 +7935,7 @@ impl Texture {
          let bytes = Buffer::of(Arc::clone(&named.buffer), self.device.clone());
          let at = (place.offset, place.bytes_per_row);
          let heaps = inner.heap.is_some();
@@ -270,7 +278,7 @@ index b7c4c505d7978ccd30917da160bb144db63e65e8..9d83379215be01e71cedc30b1bd5ae7f
          (self.device).texel_texture(&d, usage, Reach::Index(index), &bytes, at, heaps)
      }
  
-@@ -9273,10 +9271,15 @@ pub(crate) trait TextureObject {
+@@ -9316,10 +9314,15 @@ pub(crate) trait TextureObject {
      /// that declares the alias reaches: its pixel format, which [`Gap::StorageElement`] names.
      /// Never a multisampled texture, which no shader writes (`multisampled`).
      fn unstored(&self) -> Option<PixelFormat> {
@@ -290,7 +298,7 @@ index b7c4c505d7978ccd30917da160bb144db63e65e8..9d83379215be01e71cedc30b1bd5ae7f
      }
  
      /// Its storage alias, where it is written through one ([`Plan`]'s `alias`): a function's
-@@ -9420,7 +9423,12 @@ pub(crate) trait TextureObject {
+@@ -9463,7 +9466,12 @@ pub(crate) trait TextureObject {
      /// texels unswizzled (the runtime's known gap of swizzles), where Metal answers such a view's
      /// usage as `ShaderRead` and `PixelFormatView` alone and its validation stops the write.
      fn metal_usage(&self) -> TextureUsage {
@@ -304,16 +312,16 @@ index b7c4c505d7978ccd30917da160bb144db63e65e8..9d83379215be01e71cedc30b1bd5ae7f
      }
  
      /// Its level count as a function's `get_num_mip_levels` of a storage texture and the bounds of
-@@ -10291,7 +10299,7 @@ impl Buffer {
-         index: Option<u32>,
+@@ -10345,7 +10353,7 @@ impl Buffer {
          planes: [(u64, u64); 2],
+         surface: bool,
      ) -> Result<Texture, Error> {
 -        let taken = usage_taken(d);
 +        let taken = own_usage(d);
-         if taken.contains(TextureUsage::SHADER_WRITE)
+         if !surface && taken.contains(TextureUsage::SHADER_WRITE)
              || d.texture_type != TextureType::Type2D
              || d.mipmap_level_count != 1
-@@ -10596,7 +10604,7 @@ fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
+@@ -10656,7 +10664,7 @@ fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
              max: 1,
          });
      }
@@ -322,9 +330,9 @@ index b7c4c505d7978ccd30917da160bb144db63e65e8..9d83379215be01e71cedc30b1bd5ae7f
      if d.swizzle != TextureSwizzleChannels::DEFAULT
          && usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
      {
-@@ -11402,3 +11410,52 @@ mod explicit_in_block_tests {
-         ));
-     }
+@@ -11491,3 +11499,52 @@ fn sampled_buffer_target_must_not_strip_mrt_inputs() {
+     assert!(!copy(target, optimal, false));
+     assert!(!copy(sampled | TextureUsage::SHADER_WRITE, optimal, false));
  }
 +
 +/// Checks whether a texture of type `from` (`total_slices` slices, `cube` when cube-compatible)
@@ -375,3 +383,6 @@ index b7c4c505d7978ccd30917da160bb144db63e65e8..9d83379215be01e71cedc30b1bd5ae7f
 +    }
 +    Ok(())
 +}
+-- 
+2.56.1
+

@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Sun, 20 Dec 2026 12:31:45 -0800
+Subject: [PATCH] Pull scaled vertex attributes missing fixed-function support
+
+Maps passes UChar2 into float2. Devices lacking R8G8_USCALED rejected the pipeline even though the existing shader fetch converts the bytes exactly. Keep step validation and native formats. Bump SEMANTICS_VERSION to 2492 so cached refusals and vertex projections are retired.
+
+Upstream-Status: Pending
+Signed-off-by: Everett <everettjf@live.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/src/metal/vertex.rs       | 40 +++++++++++++++++++
+ .../metal2vulkan/src/pipeline/link/vertex.rs  |  6 +--
+ 3 files changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 6d0adbb8dba1c88068ce948e216ca34d554ba9ee..a3d0fa1ee0abc53c2967f3eb7acac02686f5744e 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2491;
++pub const SEMANTICS_VERSION: u32 = 2492;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/metal/vertex.rs b/crates/metal2vulkan/src/metal/vertex.rs
+index fbdf5defb07a81bccd4b501b85f7b1ea749b8420..d800ccdd233ff282e81084d51ca4b58e8ff2d5de 100644
+--- a/crates/metal2vulkan/src/metal/vertex.rs
++++ b/crates/metal2vulkan/src/metal/vertex.rs
+@@ -240,6 +240,15 @@ pub(crate) fn fetch_as(
+         return Err(Unsupported::not_implemented(Feature::Format).into());
+     }
+     if !profile.supports_format(vk_format, FormatUsage::VertexBuffer) {
++        // Scaled input is an integer attribute consumed as float. The existing
++        // byte-address fetch converts each 8/16-bit component exactly, without
++        // requiring optional scaled vertex formats. Validate the step above.
++        if matches!(
++            vk_format.block().and_then(|b| b.color),
++            Some(vk::NumericFormat::Uscaled | vk::NumericFormat::Sscaled)
++        ) {
++            return Ok(AttributeFetch::Pulled);
++        }
+         return Err(Unsupported::needs(
+             Feature::Format,
+             Capability::Format {
+@@ -445,6 +454,37 @@ mod tests {
+             .1
+     }
+ 
++    #[test]
++    fn scaled_integer_input_pulls_only_without_vertex_support() {
++        use VertexStepFunction as S;
++        for format in VertexFormat::ALL.iter().filter_map(|&v| vk_scaled_vertex_format(v)) {
++            let mut desc = floor();
++            desc.formats.formats.remove(&format);
++            let missing = Device::from_queries(desc.clone()).unwrap();
++            assert_eq!(
++                fetch_as(format, S::PerVertex, 1, missing.profile()),
++                Ok(AttributeFetch::Pulled)
++            );
++            assert!(fetch_as(format, S::PerInstance, 0, missing.profile()).is_err());
++            desc.formats.formats.insert(
++                format,
++                FormatProperties {
++                    buffer: vk::FormatFeatureFlags2::VERTEX_BUFFER,
++                    ..FormatProperties::default()
++                },
++            );
++            let native = Device::from_queries(desc).unwrap();
++            assert_eq!(
++                fetch_as(format, S::PerVertex, 1, native.profile()),
++                Ok(AttributeFetch::FixedFunction {
++                    format,
++                    input_rate: vk::VertexInputRate::VERTEX,
++                    divisor: 1,
++                })
++            );
++        }
++    }
++
+     /// Under the identity domains an attribute is fixed function exactly where the profile fetches
+     /// it as stated, and refused, by what it needs, elsewhere.
+     #[test]
+diff --git a/crates/metal2vulkan/src/pipeline/link/vertex.rs b/crates/metal2vulkan/src/pipeline/link/vertex.rs
+index 21be4b12413b4b2da7578010c880846ae52c3272..552b3aa3f7cbafd28c24f98d8e2d0586114bd2ad 100644
+--- a/crates/metal2vulkan/src/pipeline/link/vertex.rs
++++ b/crates/metal2vulkan/src/pipeline/link/vertex.rs
+@@ -18,7 +18,8 @@
+ //!    (`VertexFetch::SignedFixedFunction`), the device's `SINT` fetch sign-extending each
+ //!    component as Metal's does;
+ //! 2. the per-attribute choice of `metal::vertex::attribute_fetch` (format, step, profile), in
+-//!    item 1's Vulkan format, which fetches every attribute in fixed function or refuses it.
++//!    item 1's Vulkan format, which pulls a scaled integer
++//!    attribute where the device lacks its scaled vertex format.
+ //!    A layout of Metal's **constant step** is answered there at vertex rate, and this module
+ //!    emits its binding with a **stride of 0**
+ //!    ([`binding_stride`]): a vertex-rate binding fetches element `vertexIndex`, Metal's constant
+@@ -183,8 +184,7 @@ fn resolve<'a>(
+     pull_every: bool,
+ ) -> Result<BTreeMap<u32, Resolved<'a>>, Error> {
+     let l = &p.fields().limits;
+-    // Every attribute is fetched in fixed function (item 2): what a fixed-function attribute
+-    // cannot take is refused (the module docs).
++    // Resolve the step before selecting the fetch path (item 2).
+     if let Some(d) = desc {
+         d.check_layouts()?;
+     }

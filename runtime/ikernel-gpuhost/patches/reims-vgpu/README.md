@@ -65,3 +65,7 @@ The 225b97ce pin adds eight manifest entries. Our patches apply unchanged, and a
 `9682cce0678d011060a02c8fac348ed2b3dd61dc`.
 The replay checks source preparation only. See [GPU validation](../../../../docs/gpu.md)
 for device results.
+
+0026 carries the Reims half of [iDroid #4099](https://github.com/tiann/iDroid/pull/4099), paired with
+Metal 0032. 0027 checks the swapchain format suffix. 0028 verifies the host-memory fallback by checking
+the copy and both directions of a blit. Host-tested with isolated Vulkan tests on Radeon, not booted.

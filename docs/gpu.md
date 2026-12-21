@@ -3533,3 +3533,17 @@ Host-tested only (unit tests for the size, command line and corner coordinates
 pass; the runtime and the Reims patch are built by the release): not yet
 phone-booted on the Fold5, so the Fold5 default is pending a boot A/B of
 `frame:`, touch and `thermal:` lines.
+
+### iKernel Maps rendering (#464)
+
+The [route fixes](https://github.com/tiann/iDroid/commit/479a4068) pull scaled vertex attributes where
+fixed-function input lacks the format and use feedback for multisample reads on affected PowerVR builds
+(0030, 0031). [XR10 feedback](https://github.com/tiann/iDroid/commit/484c6744) needs both Metal 0032
+and Reims 0026. The later swizzle overlay retains the surface exception. Metal 0033 keeps an input-capable
+optimal image for a sampled 2D buffer target when linear placement would remove input attachments from
+the whole pass. Required in-place aliases stay strict. 0034 records the existing ARM ordering workaround
+in the driver table. Reims 0027 and 0028 cover the swapchain diagnostic and copied host views.
+
+Host-tested only. Report 61 names a refused indexed gradient draw with three targets, but omits the
+Vulkan image features. On SM-S948B revisit the Colosseum in 3D and check both the gradient and absence
+of Draw-FetchedAttachment for primitive_gradient_fragment. Check XR10 translucency after surface reuse.
