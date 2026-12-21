@@ -2742,7 +2742,8 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
     if sig == libc::SIGSEGV && si_code == SEGV_ACCERR && pc != addr && memobj::on_write_fault(addr) {
         return;
     }
-    // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
+    // The CAS32 and RCpc2 guest-word helpers share a recovery range. An access
+    // that still faults after the mapping and CoW checks returns -1.
     #[cfg(all(target_arch = "aarch64", target_os = "android"))]
     if (sig == libc::SIGSEGV || sig == libc::SIGBUS)
         && pc >= (&raw const idroid_guest_cas32_fault_lo) as u64
@@ -2884,7 +2885,7 @@ pub unsafe extern "C" fn idroid_guest_cas32(addr: *mut u32, expected: *mut u32, 
     }
 }
 
-// entry.S is kernel/entry.S verbatim, assembled by build.rs with the NDK clang and linked as libidroid_entry.a.
+// build.rs assembles the adapted entry.S with the NDK clang and links it as libidroid_entry.a.
 
 #[cfg(test)]
 mod tests {

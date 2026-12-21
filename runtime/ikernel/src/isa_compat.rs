@@ -2,7 +2,7 @@
 // Ported from kernel/isa_compat.cpp and kernel/isa_compat.h in iDroid commit 2340844.
 
 //! ARM64 instructions the guest uses that the host lacks or traps
-//! (FJCVTZS, PACGA, address PAuth, LDAPR, the timer counters), done in software from the SIGILL handler.
+//! (FJCVTZS, PACGA, address PAuth, LDAPR, LDAPUR/STLUR, the timer counters), done in software from the SIGILL handler.
 
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -11,6 +11,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::pacga;
 use crate::sys::*;
 use crate::vm;
+
+mod rcpc2;
 
 static g_jscvt: AtomicBool = AtomicBool::new(false);
 static g_address_pac: AtomicBool = AtomicBool::new(false);
@@ -252,6 +254,7 @@ pub fn init() {
     g_address_pac.store(hwcap & HWCAP_PACA == 0, Ordering::Relaxed);
     g_generic_pac.store(hwcap & HWCAP_PACG == 0, Ordering::Relaxed);
     g_rcpc.store(hwcap & HWCAP_LRCPC == 0, Ordering::Relaxed);
+    let rcpc2_ = rcpc2::init(hwcap);
     let (jscvt_, address_pac_, generic_pac_, rcpc_) = flags();
     // (also where the processor has PACGA: the shared cache's may be ours all the same, see pacga.rs)
     let mut key = [0u64; 2];
@@ -262,14 +265,15 @@ pub fn init() {
     }
     g_generic_key[0].store(key[0], Ordering::Relaxed);
     g_generic_key[1].store(key[1], Ordering::Relaxed);
-    if jscvt_ || address_pac_ || generic_pac_ || rcpc_ {
+    if jscvt_ || address_pac_ || generic_pac_ || rcpc_ || rcpc2_ {
         ilog!(
             kLoad,
-            "software ARM64 instructions:%s%s%s%s",
+            "software ARM64 instructions:%s%s%s%s%s",
             if jscvt_ { c" JSCVT" } else { c"" }.as_ptr(),
             if address_pac_ { c" address PAuth" } else { c"" }.as_ptr(),
             if generic_pac_ { c" PACGA" } else { c"" }.as_ptr(),
-            if rcpc_ { c" RCpc" } else { c"" }.as_ptr()
+            if rcpc_ { c" RCpc" } else { c"" }.as_ptr(),
+            if rcpc2_ { c" RCpc2" } else { c"" }.as_ptr()
         );
     }
 }
@@ -338,6 +342,10 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     // A PACGA of the shared cache that is ours to answer and has no stub within reach.
     if pacga::is_udf(insn) && (vm::kSharedRegionBase..vm::kNestingStart).contains(&m.pc) {
         generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
+        return true;
+    }
+    // CPUs with the original RCpc instructions can still lack the unscaled forms.
+    if rcpc2::emulate(m, insn) {
         return true;
     }
     let (jscvt_, address_pac_, generic_pac_, rcpc_) = flags();

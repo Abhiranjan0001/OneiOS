@@ -46,7 +46,8 @@ See [playback validation](../../docs/port-handoff/boot45-playback.md).
 - `unsafe` is fine where the C++ does raw memory, system calls or shared memory; each block says why it holds.
 - A function is ported in full or is `todo_port!("file.cpp: name", args...)` and listed in its part's handoff note.
   No stubs that pretend to work.
-- `src/entry.S` is `kernel/entry.S` verbatim; build.rs assembles it with the NDK clang (aarch64-android only).
+- `src/entry.S` adapts `kernel/entry.S` with [RCpc2 guest memory helpers](../../docs/port-handoff/idroid-rcpc2.md).
+  The build script assembles it with the NDK clang for Android arm64.
 - `src/gen.rs` holds the trap and MIG name tables that build.rs generates from `gen/*.inc` (copies of
   `kernel/gen/*.inc`).
 - `main()` (main.cpp) is built with `--features main` until every module it calls is ported.
