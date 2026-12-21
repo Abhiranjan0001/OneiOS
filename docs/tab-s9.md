@@ -261,3 +261,10 @@ Calculator runs with linear shared surfaces. Imports wait for earlier
 Reims writes, and iKernel waits for KGSL retirement before notifying Reims
 of NativeAdreno writes. This serialized handoff is for the initial
 integration and does not establish frame-pacing gains.
+
+On 24C69, runtime 0.99.26 runs one 64×64 Metal blit when Calculator first
+creates its native device. It writes into an IOSurface and compares the result
+through the CPU mapping. A successful test logs both the writable submission
+above and `Calculator NativeAdreno IOSurface test: GPU blit and CPU readback passed`.
+If a step fails, the session log identifies the import, mapping, submission,
+or readback stage.

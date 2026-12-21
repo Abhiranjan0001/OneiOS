@@ -341,15 +341,30 @@ fn application_client_plugin(text: &str) -> Result<String> {
                 gpu->mark(0x6803);
                 delete gpu;
             }
+            testCalculatorSurface(device, port);
         }
         return device;
     }
 }
 "#;
-    let output = [&text[..settings], &text[boot_arg..display], &text[client..open], entry, &text[end..]]
-        .concat()
-        .replace("#include \"CacheExport.h\"\n", "")
-        .replace("#include \"PrimeShaders.h\"\n", "");
+    let device_for_port = index(text, "static id deviceForPort(unsigned port)")?;
+    if !(client < device_for_port && device_for_port < open) {
+        bail!("NativeAdrenoMetalPlugin.mm: deviceForPort is outside the application-client path");
+    }
+    let surface_test = include_str!("../../../../../userland/metal/CalculatorSurfaceTest.inc");
+    let output = [
+        "#import <Metal/Metal.h>\n#import <IOSurface/IOSurfaceRef.h>\n#include <dispatch/dispatch.h>\n",
+        &text[..settings],
+        &text[boot_arg..display],
+        &text[client..device_for_port],
+        surface_test,
+        &text[device_for_port..open],
+        entry,
+        &text[end..],
+    ]
+    .concat()
+    .replace("#include \"CacheExport.h\"\n", "")
+    .replace("#include \"PrimeShaders.h\"\n", "");
     // This also fails staging if the pinned source added a fixed cache
     // address elsewhere in the app-only translation unit.
     let fixed = regex::Regex::new(r"\b0x1[0-9a-fA-F]{8}\b").expect("the pattern");
@@ -377,6 +392,8 @@ static id deviceForPort(unsigned port) {
     let output = application_client_plugin(source).unwrap();
     assert!(output.contains("openClient(port)"));
     assert!(output.contains("mark(0x6803)"));
+    assert!(output.contains("testCalculatorSurface(device, port)"));
+    assert!(output.contains("copyFromBuffer:source"));
     assert!(!output.contains("CacheExport.h"));
     assert!(!output.contains("openCompositor"));
     assert!(!output.contains("patchFramebufferBranch"));
