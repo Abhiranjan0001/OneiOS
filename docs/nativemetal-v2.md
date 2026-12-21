@@ -169,9 +169,11 @@ Portrait bench (Settings, Photos, Home pages; `bench-portrait.sh`, the same sequ
 | Reims 2 | 65.9 | 300 | 3.6 s | |
 | V2 compositor, 4848cc5f host (16 maps refused) | 66.6 | 250 | 2.35 s | 43.3 C |
 | V2 compositor, 02f0e42f host (no map refused) | 62.4 | 276 | 2.1 s | 52.1 C (69.4 max) |
+| V2 compositor, 68056529 host (no refusal at all) | 69.9 | 251 | 2.0 s | 58.6 C (80.1 max) |
 
-So V2 in backboardd is level with Reims on this sequence; the spread between runs is as large as the difference,
-and the last run ran 9 C hotter. 0 refused presents in both V2 runs. Each V2 submit costs the guest two fence waits
+So V2 in backboardd is level with Reims on this sequence or a little ahead (the 68056529 run, with V2 on its
+scoped submit path, gave the best figure of all five, hottest of all); the spread between runs is still about as
+large as the difference, so a cool A/B pair is needed before calling it faster. 0 refused presents in both V2 runs. Each V2 submit costs the guest two fence waits
 (about 1.7 ms each): iKernel waits for the GPU after every submission that touches an IOSurface
 (`runtime/ikernel/src/native_adreno.rs`), which blocks backboardd's render thread; that is the next thing to remove
 for V2 to pull ahead. With the 02f0e42f host, the owner's check of the dock glitches is pending.
