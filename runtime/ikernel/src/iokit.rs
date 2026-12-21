@@ -7656,7 +7656,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if acm::local(node) {
                     if async_ || cn.type_ != 0 {
                         out.ret = kIOReturnUnsupported;
-                    } else if let Err(err) = acm::call(&mut rd, out) {
+                    } else if let Err(err) = acm::call(&rd, out) {
                         out.ret = err;
                     }
                     return true;
@@ -8342,7 +8342,7 @@ pub(crate) use tests::check_surface_output;
 mod tests {
     use super::*;
 
-    static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     // Called by the isolated IOSurface fork fixture while its state page is live.
     pub(crate) fn check_surface_output(id: u32, expected: &[u8]) {
