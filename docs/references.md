@@ -290,6 +290,8 @@ The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/2ec
 at `external/ikernel-oneios` and [IDROID_COMMIT](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs)
 both pin `2ec513e1971d42efa8d1fbec820fa7d23a3f06e1`. Update the gitlink and constant together.
 These supply the C++ reference, iOS guest sources and tests, and optional Go firmware tool.
+The [December 21 handoff](port-handoff/idroid-2ec513e1.md) maps all 117 commits
+since `60710777` to native ports, earlier equivalents or integration limits.
 For clones that still point at the old fork or skip submodule updates, run both commands.
 
 ```sh
