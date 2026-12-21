@@ -148,5 +148,12 @@ RUSTFLAGS="--cfg m2v_cpu_icd" cargo test -p metal2vulkan-runtime --lib -- \
 
 The two-colour regression recorded nine ordered reads with two barriers,
 down from eight. Every texel of both targets matched.
-The ordered-input tests also passed with feedback or unified layouts
-disabled independently. Host-tested only, with no S23 Ultra boot.
+[0042](0042-test-visibility-on-ordered-input-and-feedback-paths.patch) checks
+visibility queries on both paths. Ordered input had one query split and one
+barrier. Sampled feedback with the layout set before rendering had three
+splits and four barriers. Both returned exactly 192 and 64 samples.
+
+All 40 tests above passed with feedback disabled and with unified layouts
+disabled in separate runs. A broader selection of 142 tests passed on
+lavapipe and desktop GPUs. The desktop GPUs exercised fallback paths.
+Host-tested only, with no S23 Ultra boot.

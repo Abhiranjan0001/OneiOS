@@ -3676,3 +3676,9 @@ including `libreims_vgpu.so`, repeat shade pulls at comparable temperatures
 and check the backdrop visually. Compare `reims-vgpu: passes`,
 `gpu-host: delivery` for BackBoard, `the scanout:` intervals and `thermal:`.
 The host test does not establish a phone frame rate.
+
+[Metal 0042](../runtime/ikernel-gpuhost/patches/metal2vulkan/0042-test-visibility-on-ordered-input-and-feedback-paths.patch)
+checks visibility queries across ordered input and sampled feedback. Both
+paths must return the same two sample counts (192 and 64), even though they
+split queries at different barriers. The 142-test runs on software and
+desktop hardware Vulkan passed, as did the reduced-capability runs.
