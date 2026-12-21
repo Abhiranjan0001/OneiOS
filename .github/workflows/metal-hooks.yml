@@ -114,6 +114,12 @@ jobs:
           say "refs of the scaler's once token $TOKEN and service $SERVICE (ScreenRecord.inc checks these pairs)"
           [ -n "$TOKEN" ] && run refs "$TOKEN"
           [ -n "$SERVICE" ] && run refs "$SERVICE"
+          if [ -n "$SERVICE" ]; then
+            say "the adrp and load/store words at each reference to the service (the hooks file's scaler checks)"
+            for a in $("$TOOL" sym refs "$SERVICE" 2>/dev/null | sed -n 's/.*(adrp at \(0x[0-9a-f]*\)).*/\1/p' | sort -u); do
+              run dis "$a" 2
+            done
+          fi
           wc -l "$R"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
