@@ -90,12 +90,19 @@ sampled reads of array textures. [0038](0038-fetch-two-plane-colours-by-owner.pa
 uses the original RGB8 two-plane texture's descriptor to read its float backing.
 The existing 4:4:4 and 4:2:0 test previously stopped at `FetchedAttachment`.
 
+[0039](0039-copy-live-targets-for-bound-buffer-reads.patch) pairs with
+userland 0004. An explicit vertex, index or shader buffer read overlapping
+a copied colour target can now see its live bytes. The GPU copies from
+the attachment's actual layout between renderings. Unbound accesses still
+cannot overwrite the attachment. The regression checks the visible clear,
+the final store and a disjoint buffer in the same allocation.
+
 Run from the prepared Metal2Vulkan root with LLVM and the Khronos validation
 layer. The CPU Vulkan run uses Mesa lavapipe with ordered inputs and feedback.
 
 ```sh
-RUSTFLAGS="--cfg m2v_cpu_icd" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 tests::fetch::
-RUSTFLAGS="--cfg m2v_gpu" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 tests::fetch::
+RUSTFLAGS="--cfg m2v_cpu_icd" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 tests::fetch:: every_device_begins_twice
+RUSTFLAGS="--cfg m2v_gpu" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 tests::fetch:: every_device_begins_twice
 ```
 
 Host-tested only. The device log does not identify the app that submitted

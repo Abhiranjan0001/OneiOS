@@ -3569,6 +3569,13 @@ layout. Metal 0037 matches the in-pass barrier to the subpass's feedback flags a
 0038 resolves two-plane RGB8 fetches through the target's descriptor. The internal RGBA16Float image
 has no index of its own.
 
+Metal 0039 handles an explicit buffer read that overlaps a render target backed by a separate image.
+The GPU copies the live image back between renderings and restores its current layout. This lets
+vertex data see the clear or preceding draw while keeping the final store and userland 0004's
+protection against uploads over live pixels. In the [host regression](../runtime/ikernel-gpuhost/patches/metal2vulkan/README.md#maps-rendering-xr10-alpha-and-buffer-backed-framebuffer-fetch)
+the stale vertex colours produced black instead of white. A disjoint buffer in the same allocation
+requires no interruption.
+
 Host-tested only. The SM-S948B v0.1.110 log shows Maps GPU deliveries with zero rejected placements.
 The first minute, including Maps, recorded 26,097 in-pass barriers and 41,039 in-place reads across
 all apps. The `Draw-FetchedAttachment` for `primitive_gradient_fragment` falls outside the Maps windows,
