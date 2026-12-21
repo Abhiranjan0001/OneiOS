@@ -300,6 +300,47 @@ contains 'MODE OK takeover'
 touch "$FIXTURE/native-warning"
 OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover) || fail 'linker warning hid ready status'
 contains 'MODE OK takeover'
+
+# The automatic profile never takes a software-only route, even if an
+# older app asks to start hosted XNU or the Gunyah session explicitly.
+mkdir -p "$stage/config"
+cat > "$FIXTURE/bin/xnuhost" <<'HOST_INFO'
+#!/bin/sh
+cat "$ONEIOS_TEST_ROOT/host-info"
+HOST_INFO
+printf 'host-info: device=automatic takeover=untested engine=ikernel metal=required gpu-probe=drm-amdgpu panel=1080x2340 backend=samsung\n' > "$FIXTURE/host-info"
+if OUTPUT=$(mode_check hosted); then fail 'automatic profile passed without a GPU host'; fi
+contains 'require bin/ikernel-gpuhost'
+touch "$stage/runtime/bin/ikernel-gpuhost"
+chmod 700 "$stage/runtime/bin/ikernel-gpuhost"
+OUTPUT=$(mode_check hosted)
+contains 'MODE OK takeover'
+contains 'Display backend: drm (engine=ikernel'
+contains 'Warning: Android takeover is not tested'
+printf '%s\n' "$OUTPUT" | grep -Fx 'Automatic profile: iKernel with hardware Metal required' >/dev/null || fail 'missing app preflight acknowledgement'
+for other in xnu gunyah; do
+    if OUTPUT=$(ONEIOS_ENGINE=$other mode_check takeover); then fail "automatic profile accepted $other"; fi
+    contains 'require engine=ikernel'
+done
+for bad in ikernel-gpu-host=off ikernel-gpu-host=/wrong gpu=2d engine=xnu; do
+    echo "$bad" > "$stage/config/xnuhost.conf"
+    if OUTPUT=$(mode_check takeover); then fail "automatic profile accepted $bad"; fi
+    contains 'PREFLIGHT REFUSED: automatic profiles require'
+done
+printf 'ikernel-gpu-host=auto\ngpu=auto\n' > "$stage/config/xnuhost.conf"
+OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover)
+contains 'Automatic profile: iKernel with hardware Metal required'
+rm "$stage/config/xnuhost.conf" "$stage/runtime/bin/ikernel-gpuhost"
+printf 'host-info: device=automatic takeover=untested (old runtime)\n' > "$FIXTURE/host-info"
+if OUTPUT=$(mode_check hosted); then fail 'automatic profile accepted a missing Metal requirement'; fi
+contains 'require a runtime with iKernel and hardware Metal enforcement'
+printf 'host-info: device=galaxy-s25-ultra takeover=yes (matched)\n' > "$FIXTURE/host-info"
+if OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail 'automatic switch accepted a changed identity'; fi
+contains 'the automatic profile was not detected'
+OUTPUT=$(mode_check hosted)
+contains 'MODE OK hosted'
+echo 'automatic profile preflight test: pass (iKernel, DRM, Metal, conflicting engines, missing GPU host, named phone)'
+
 printf '%s\n' 'iKernel root needs preparation before takeover (local image)' 'unexpected second line' > "$FIXTURE/native-result"
 if OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover); then fail 'ambiguous preparation response passed'; fi
 contains 'PREFLIGHT REFUSED: iKernel root check returned an unexpected result'
