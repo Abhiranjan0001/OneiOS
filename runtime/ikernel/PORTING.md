@@ -13,6 +13,15 @@ A guest lacking this volume gets `ENOENT`. The per-boot `kern.bootsessionuuid`
 remains independent. From `runtime/ikernel`, `cargo test --locked -- iokit::tests::bootuuid bsd_sysctl::tests`
 covers both results, the terminating NUL and the output boundary.
 
+## Mach port limits
+
+[New receive rights](https://github.com/tiann/iDroid/commit/14f86cca) start at
+five messages. CoreMedia can reserve ten more without exceeding the existing
+1,024 maximum. Explicit limits and the `port-limit` switch still apply.
+`cargo test --locked -- ipc::tests` covers the sixth send timing out, extending
+the queue, and [the 16,383 port descriptor boundary](https://github.com/tiann/iDroid/commit/d426a125)
+with inline and out-of-line names together.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

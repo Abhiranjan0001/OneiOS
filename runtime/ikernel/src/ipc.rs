@@ -327,8 +327,9 @@ struct Entry {
     was_port: u32, // a dead name: the port it named (diagnostics)
 }
 
-/// A port's queue limit, and the most one can be set to. (XNU's default is 5: a sender that would wait there goes on
-/// here, as before there was a limit.)
+/// FigRPC reserves ten extra slots relative to the *current* limit. Starting
+/// at MACH_PORT_QLIMIT_MAX makes this ordinary adjustment fail.
+const kDefaultQlimit: u32 = 5;
 const kMaxQlimit: u32 = 1024;
 
 const kMaxPorts: usize = 1 << 16;
@@ -831,7 +832,7 @@ fn try_alloc_port(kind: Kind) -> u32 {
             }
             (*ptr::addr_of!((*p).seq)).fetch_add(1, Ordering::Release);
             (*ptr::addr_of!((*p).send_seq)).fetch_add(1, Ordering::Release);
-            (*p).qlimit = kMaxQlimit;
+            (*p).qlimit = kDefaultQlimit;
             (*p).used = true;
             (*p).alive = true;
             (*p).kind = kind;
@@ -4476,7 +4477,7 @@ pub fn try_port_allocate(right: u32) -> Result<u32, c_int> {
 
 pub fn port_construct(options_ptr: u64, context: u64) -> Result<u32, c_int> {
     let mut flags = 0u32;
-    let mut qlimit = kMaxQlimit;
+    let mut qlimit = kDefaultQlimit;
     if options_ptr != 0 {
         // SAFETY: guest options pointer passed by caller: flags, then mpl_qlimit.
         unsafe {
@@ -5061,7 +5062,7 @@ pub fn port_get_attributes(name: u32, flavor: i32, info: u64, count_ptr: u64) ->
         let mut n = 1u32;
         let pid = if (*e).port == kDead { 0 } else { (*e).port };
         let p = port_ptr(pid);
-        let qlimit = if pid == 0 { kMaxQlimit } else { (*p).qlimit } as i32;
+        let qlimit = if pid == 0 { kDefaultQlimit } else { (*p).qlimit } as i32;
         match flavor {
             1 => out[0] = qlimit,
             2 => {
@@ -5898,6 +5899,46 @@ mod tests {
         assert_eq!(send(1, &[&bad_copy]), MACH_SEND_INVALID_TYPE);
         // Too many ports is told before a name is read (the address is not a mapped one).
         assert_eq!(send(1, &[&ool_ports(&[], 16384)]), MACH_SEND_TOO_LARGE);
+        // Inline port descriptors and OOL name arrays share one limit. The
+        // first excess descriptor wins even if a later descriptor is invalid.
+        let inline = port_desc(0, 20, 0);
+        let names = [0u32];
+        let array = ool_ports(&names, 1);
+        let invalid = port_desc(0, 20, 5);
+        let mut descs = vec![&inline[..12]; 16_384];
+        assert_eq!(send(16_384, &descs), MACH_SEND_TOO_LARGE);
+        descs[16_383] = &array;
+        assert_eq!(send(16_384, &descs), MACH_SEND_TOO_LARGE);
+        descs.push(&invalid);
+        assert_eq!(send(16_385, &descs), MACH_SEND_TOO_LARGE);
+        let long_port = port_allocate(1);
+        for with_array in [false, true] {
+            let mut msg = vec![0u8; 24];
+            msg[..4].copy_from_slice(&0x8000_0000u32.to_ne_bytes());
+            msg.extend(16_383u32.to_ne_bytes());
+            let count = 16_383 - usize::from(with_array);
+            for d in &descs[..count] {
+                msg.extend(*d);
+            }
+            if with_array {
+                msg.extend(array);
+            }
+            assert_eq!(kernel_send(long_port, 20, &msg, 0), 0);
+            let mut recv = vec![0u8; msg.len() + 68];
+            assert_eq!(receive_into(long_port, 0, recv.as_mut_ptr() as u64, recv.len() as u32, &mut 0), 0);
+            assert_eq!(&recv[24..28], &16_383u32.to_ne_bytes());
+            let end = 28 + 12 * count;
+            assert_eq!((recv[39], recv[end - 1]), (0, 0));
+            if with_array {
+                assert_eq!(recv[end + 11], 2);
+                let addr = u64::from_ne_bytes(recv[end..end + 8].try_into().unwrap());
+                assert_ne!(addr, 0);
+                assert_eq!(&recv[end + 12..end + 16], &1u32.to_ne_bytes());
+                // SAFETY: the descriptor above maps exactly one 32-bit name.
+                assert_eq!(unsafe { (addr as *const u32).read_unaligned() }, 0);
+                assert_eq!(vm::deallocate(addr, 4), 0);
+            }
+        }
         // A bad name later in the message gives back what the earlier ones took.
         let srights = || {
             let _h = IpcHold::new();
@@ -5911,6 +5952,46 @@ mod tests {
         // Five descriptors: past the four kept on the stack.
         assert_eq!(send(5, &[&good[..12]; 5]), 0);
         assert_eq!(srights(), before + 6); // (and the one it is sent with)
+    }
+
+    #[test]
+    fn default_queue_allows_a_relative_fig_rpc_reservation() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let limit = |port| {
+            let (mut value, mut count) = (0i32, 1u32);
+            assert_eq!(
+                port_get_attributes(port, 1, ptr::from_mut(&mut value) as u64, ptr::from_mut(&mut count) as u64),
+                0
+            );
+            assert_eq!(count, 1);
+            value
+        };
+        for port in [port_allocate(1), port_construct(0, 0).unwrap()] {
+            let cur = limit(port);
+            assert_eq!(cur, 5);
+            let bytes = [0u8; 24];
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let args = MsgArgs {
+                options: 1 | 0x10,
+                remote: port,
+                bits: 20,
+                buf: bytes.as_ptr() as u64,
+                send_size: 24,
+                ..Default::default()
+            };
+            for _ in 0..5 {
+                assert_eq!(mach_msg(&mut ctx, &args), 0);
+            }
+            assert_eq!(mach_msg(&mut ctx, &args), MACH_SEND_TIMED_OUT as u64);
+            assert_eq!(port_set_attributes(port, 1, &[cur + 10]), 0);
+            assert_eq!(limit(port), 15);
+            assert_eq!(mach_msg(&mut ctx, &args), 0);
+        }
+        let options = [0x02u32, 1024];
+        assert_eq!(limit(port_construct(options.as_ptr() as u64, 0).unwrap()), 1024);
     }
 
     #[test]
