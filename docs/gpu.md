@@ -3566,6 +3566,8 @@ On drivers supporting both ordered inputs and attachment feedback, including the
 userland Metal 0003 now selects each feedback layout **before** creating the Vulkan render pass.
 Previously the pass could specify `GENERAL` while the barriers and descriptors used the feedback
 layout. Metal 0037 matches the in-pass barrier to the subpass's feedback flags and shader read mask.
+0038 resolves two-plane RGB8 fetches through the target's descriptor. The internal RGBA16Float image
+has no index of its own.
 
 Host-tested only. The SM-S948B v0.1.110 log shows Maps GPU deliveries with zero rejected placements.
 The first minute, including Maps, recorded 26,097 in-pass barriers and 41,039 in-place reads across
