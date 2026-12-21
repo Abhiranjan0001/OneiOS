@@ -19,7 +19,7 @@
 
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::trap::{copy_in, copy_out, Sys};
@@ -1238,14 +1238,22 @@ pub fn control_available() -> bool {
 /// IO80211.framework reads a scan's records in one loop of SCAN_RESULT gets until EIO, one loop per client thread
 /// (wifid, locationd, ... each its own): one cursor per thread, as the hosted driver keeps (one shared cursor split
 /// the list between two loops). A loop's first read fetches the list as it is now.
+#[derive(Default)]
 struct ScanView {
-    generation: u32,
-    list: Vec<ScanSample>,
-    readers: Vec<(libc::pid_t, usize, u64)>, // (thread, next index, last use)
+    generation: Option<u32>,
+    list: Arc<Vec<ScanSample>>,
+    readers: Vec<ScanReader>,
     clock: u64,
 }
 
-static SCAN: Mutex<ScanView> = Mutex::new(ScanView { generation: 0, list: Vec::new(), readers: Vec::new(), clock: 0 });
+struct ScanReader {
+    tid: libc::pid_t,
+    list: Arc<Vec<ScanSample>>,
+    index: usize,
+    last_use: u64,
+}
+
+static SCAN: LazyLock<Mutex<ScanView>> = LazyLock::new(Mutex::default);
 const READERS: usize = 8;
 
 struct ScanSample {
@@ -1254,16 +1262,26 @@ struct ScanSample {
 }
 
 fn fetch_scan() -> Option<(u32, Vec<ScanSample>)> {
+    read_scan(|start| {
+        let (rc, page) = call(CTL_OP_GET_SCAN, &start.to_le_bytes()).ok()?;
+        (rc == 0).then(|| decode_scan_page(&page))?
+    })
+}
+
+fn read_scan(mut page: impl FnMut(u32) -> Option<(u32, u32, Vec<ScanEntry>)>) -> Option<(u32, Vec<ScanSample>)> {
     let mut list = Vec::new();
     let mut generation = 0;
+    let mut restarted = false;
     loop {
-        let (rc, page) = call(CTL_OP_GET_SCAN, &(list.len() as u32).to_le_bytes()).ok()?;
-        if rc != 0 {
-            return None;
-        }
+        let (g, total, entries) = page(list.len() as u32)?;
         let received_ns = guest_continuous_ns();
-        let (g, total, entries) = decode_scan_page(&page)?;
         if !list.is_empty() && g != generation {
+            // A second rollover must not hold the guest's scan lock forever.
+            // Keep the previous complete snapshot until the next request.
+            if restarted {
+                return None;
+            }
+            restarted = true;
             list.clear(); // a new scan finished between two pages: start again
             generation = g;
             continue;
@@ -1271,45 +1289,66 @@ fn fetch_scan() -> Option<(u32, Vec<ScanSample>)> {
         generation = g;
         let got = entries.len();
         list.extend(entries.into_iter().map(|entry| ScanSample { entry, received_ns }));
-        if got == 0 || list.len() >= total as usize {
+        if list.len() == total as usize {
             return Some((generation, list));
+        }
+        if got == 0 || list.len() > total as usize {
+            return None;
         }
     }
 }
 
-/// The next record of this thread's loop, or None at its end (the loop's EIO; its cursor is freed).
-fn next_scan_record(tid: libc::pid_t) -> Option<Vec<u8>> {
-    let mut v = SCAN.lock().unwrap_or_else(|e| e.into_inner());
-    v.clock += 1;
-    let clock = v.clock;
-    let slot = match v.readers.iter().position(|r| r.0 == tid) {
-        Some(i) => i,
-        None => {
-            if v.readers.len() >= READERS {
-                let oldest = v.readers.iter().enumerate().min_by_key(|(_, r)| r.2).map_or(0, |(i, _)| i);
-                v.readers.remove(oldest);
+impl ScanView {
+    fn refresh(&mut self, fetch: impl FnOnce() -> Option<(u32, Vec<ScanSample>)>) {
+        if let Some((generation, list)) = fetch() {
+            // SCAN_CLEAR empties the host cache without starting a new scan.
+            if self.generation != Some(generation) || self.list.len() != list.len() {
+                self.generation = Some(generation);
+                self.list = Arc::new(list);
             }
-            if let Some((g, list)) = fetch_scan() {
-                v.generation = g;
-                v.list = list;
-            }
-            v.readers.push((tid, 0, clock));
-            v.readers.len() - 1
-        }
-    };
-    let index = v.readers[slot].1;
-    match v.list.get(index) {
-        Some(sample) => {
-            let record = scan_record(&sample.entry, sample.received_ns, guest_continuous_ns());
-            v.readers[slot].1 = index + 1;
-            v.readers[slot].2 = clock;
-            Some(record)
-        }
-        None => {
-            v.readers.remove(slot);
-            None
         }
     }
+
+    // xnuhost announces every completed scan (including the first real table)
+    // directly to the event sockets. A later reader or a CURRENT_NETWORK get
+    // must not replace an earlier reader's records before its terminating EIO.
+    fn next(
+        &mut self,
+        tid: libc::pid_t,
+        fetch: impl FnOnce() -> Option<(u32, Vec<ScanSample>)>,
+    ) -> Option<&ScanSample> {
+        self.clock = self.clock.wrapping_add(1);
+        let slot = match self.readers.iter().position(|r| r.tid == tid) {
+            Some(i) => i,
+            None => {
+                self.refresh(fetch);
+                if self.list.is_empty() {
+                    return None;
+                }
+                if self.readers.len() >= READERS {
+                    let oldest = self.readers.iter().enumerate().min_by_key(|(_, r)| r.last_use).map_or(0, |(i, _)| i);
+                    self.readers.swap_remove(oldest);
+                }
+                self.readers.push(ScanReader { tid, list: Arc::clone(&self.list), index: 0, last_use: self.clock });
+                self.readers.len() - 1
+            }
+        };
+        let index = self.readers[slot].index;
+        if index == self.readers[slot].list.len() {
+            self.readers.swap_remove(slot);
+            return None;
+        }
+        let reader = &mut self.readers[slot];
+        reader.index += 1;
+        reader.last_use = self.clock;
+        reader.list.get(index)
+    }
+}
+
+fn next_scan_record(tid: libc::pid_t) -> Option<Vec<u8>> {
+    let mut v = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    let sample = v.next(tid, fetch_scan)?;
+    Some(scan_record(&sample.entry, sample.received_ns, guest_continuous_ns()))
 }
 
 fn scan_entry_of(st: &WifiState) -> Option<ScanEntry> {
@@ -1325,18 +1364,14 @@ fn scan_entry_of(st: &WifiState) -> Option<ScanEntry> {
     }
     let mut v = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     if !v.list.iter().any(|s| s.entry.bssid == bssid) {
-        if let Some((g, list)) = fetch_scan() {
-            v.generation = g;
-            v.list = list;
-        }
+        v.refresh(fetch_scan);
     }
     v.list.iter().map(|s| &s.entry).find(|e| e.bssid == bssid && e.ssid == st.ssid).cloned()
 }
 
 fn clear_scan_view() {
     let mut v = SCAN.lock().unwrap_or_else(|e| e.into_inner());
-    v.list.clear();
-    v.readers.clear();
+    *v = ScanView::default();
 }
 
 /// CoreWiFi subtracts TIMESTAMP from Darwin CLOCK_MONOTONIC_RAW. The commpage's continuous
@@ -1898,6 +1933,64 @@ mod tests {
         let scanning = WifiState { link: LINK_SCANNING, ..st.clone() };
         assert_eq!(answer_get(IOC_STATE, &scanning), Answer::Value(1));
         assert_eq!(answer_get(IOC_BSSID, &scanning), Answer::Err(d::ENOENT_));
+    }
+
+    #[test]
+    fn scan_readers_finish_their_own_generation_before_reading_the_next() {
+        let mut view = ScanView::default();
+        let scan = |g, ids: &[u8]| {
+            Some((
+                g,
+                ids.iter()
+                    .map(|id| ScanSample { entry: ScanEntry { bssid: [*id; 6], ..Default::default() }, received_ns: 0 })
+                    .collect(),
+            ))
+        };
+        let id = |entry: Option<&ScanSample>| entry.map(|s| s.entry.bssid[0]);
+        let pinned = || panic!("active reader fetched a second table");
+        assert_eq!(id(view.next(11, || scan(0, &[1]))), Some(1));
+        assert_eq!(id(view.next(12, || scan(1, &[2, 3]))), Some(2));
+        assert_eq!(id(view.next(11, pinned)), None); // first enumeration's EIO
+        assert_eq!(id(view.next(11, || scan(1, &[2, 3]))), Some(2));
+        assert!(Arc::ptr_eq(&view.readers[0].list, &view.readers[1].list));
+        view.refresh(|| scan(2, &[4])); // a concurrent CURRENT_NETWORK lookup
+        for tid in [11, 12] {
+            assert_eq!(id(view.next(tid, pinned)), Some(3));
+            assert_eq!(id(view.next(tid, pinned)), None);
+        }
+        assert_eq!(id(view.next(12, || None)), Some(4));
+        assert_eq!(id(view.next(12, pinned)), None);
+        assert_eq!(id(view.next(12, || scan(2, &[]))), None); // SCAN_CLEAR
+        assert!(view.readers.is_empty());
+        for tid in 0..=READERS {
+            assert_eq!(id(view.next(tid as i32, || scan(4, &[5]))), Some(5));
+        }
+        assert_eq!(view.readers.len(), READERS);
+        assert!(!view.readers.iter().any(|r| r.tid == 0));
+    }
+
+    #[test]
+    fn scan_pages_reject_partial_tables_and_bound_restarts() {
+        let mut pages = [(1, 2, 1), (2, 3, 2), (2, 3, 1), (2, 3, 2)].into_iter();
+        let mut seen = Vec::new();
+        let (generation, list) = read_scan(|start| {
+            seen.push(start);
+            let (g, total, n) = pages.next()?;
+            Some((g, total, vec![ScanEntry { bssid: [g as u8; 6], ..Default::default() }; n]))
+        })
+        .unwrap();
+        assert_eq!(seen, [0, 1, 0, 1]);
+        assert_eq!((generation, list.len()), (2, 3));
+        assert!(list.iter().all(|s| s.entry.bssid == [2; 6]));
+        assert!(read_scan(|_| Some((1, 1, vec![]))).is_none());
+        let mut count = 0;
+        assert!(read_scan(|_| {
+            count += 1;
+            assert!(count <= 4);
+            Some((count, 2, vec![ScanEntry::default()]))
+        })
+        .is_none());
+        assert_eq!(count, 4);
     }
 
     #[test]

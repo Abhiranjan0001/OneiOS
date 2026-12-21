@@ -37,6 +37,18 @@ the XNU security token `{0, 1}` and a zero audit token. Task messages snapshot
 their sender at send time. `ipc::tests::kernel_sends` checks both peek and
 delivery, including a no-senders notification and the receive port's context.
 
+## Wi-Fi scan generations
+
+[First scan delivery](https://github.com/tiann/iDroid/commit/ea2d3cec) uses
+xnuhost's per-subscriber `SCAN_DONE`, sent on real and reused completions.
+`CURRENT_NETWORK` already has its own radio record. Each of up to eight active
+Apple80211 readers pins one complete list until its own final `EIO`. A second
+reader cannot replace a list in progress. Pages from different generations
+are discarded and retried once. `cargo test --locked -- wifi::tests` checks
+interleaved cursors, an empty cache, a rollover during paging, and a second
+rollover. From `runtime`, run `cargo test --locked -p xnuhost --lib -- net_uplink::`
+for host scan completion and event socket fan-out.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

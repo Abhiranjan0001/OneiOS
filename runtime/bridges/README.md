@@ -1,5 +1,11 @@
 # runtime/bridges: the host side of OneiOS's hardware
 
+Native [Wi-Fi scan handling](../ikernel/PORTING.md#wi-fi-scan-generations)
+keeps event delivery in xnuhost and pins results per guest reader. The supplicant
+callback holds its own session's sink. Its weak control reference and the quiet
+flag on teardown keep it separate from a new takeover
+([iDroid callback lifecycle](https://github.com/tiann/iDroid/commit/686d425c)).
+
 The crate `onebridges` (Rust, in the runtime's workspace `runtime/Cargo.toml`; `runtime/RUST.md`). What each device
 is, on the phone and for iOS: `docs/hardware.md`. The kernel side (C, built into the hosted kernel): `drivers/`. The
 camera (`camera/`, crate `onecamera`) and the video encoder (`encoder/`, crate `oneencoder`) are crates of their own

@@ -233,6 +233,10 @@ GPU memory on this phone (2026-11-11, `gpuctl` of runtime 0.1.3 as root; `docs/g
 
 ## 3. Wi-Fi and network
 
+The native guest [pins each reader's scan results](../runtime/ikernel/PORTING.md#wi-fi-scan-generations)
+through the terminating `EIO`. A new scan or current-network lookup can refresh
+the cache while another client finishes the previous list. Host tested only.
+
 For native iKernel, see [known-network discovery](port-handoff/wifi-autojoin.md) for guest clock
 conversion and scan cache aging. [Native access point selection](port-handoff/boot41-bssid.md)
 keeps a specific guest choice and favors a strong 5 GHz radio on eligible automatic joins.
