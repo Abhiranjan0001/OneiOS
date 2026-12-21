@@ -3730,12 +3730,29 @@ pub fn kobject_port(kind: Kobj, data: u64) -> u32 {
     if kind == Kobj::kIoObject {
         return insert(io_object_id(data), R_SEND);
     }
-    insert(new_kobject(kind, data), R_SEND)
+    let id = new_kobject(kind, data);
+    insert_new_kobject(id, kind)
+}
+
+fn insert_new_kobject(id: u32, kind: Kobj) -> u32 {
+    let name = insert(id, R_SEND);
+    if name == kDead && (kind == Kobj::kThread || kind == Kobj::kSemaphore) {
+        // insert consumed the send right, but these ports live until their
+        // owner unlinks them. Handle objects already ran their release hook
+        // and must keep the distinct kDead result to avoid a double release.
+        kill_port(id, true);
+        return 0;
+    }
+    name
 }
 
 // Called with the IPC lock held. The caller inserts the initial send right.
 fn new_kobject(kind: Kobj, data: u64) -> u32 {
-    let id = alloc_port(Kind::kKobj);
+    let owned = kind == Kobj::kThread || kind == Kobj::kSemaphore;
+    let id = if owned { try_alloc_port(Kind::kKobj) } else { alloc_port(Kind::kKobj) };
+    if id == 0 {
+        return 0;
+    }
     let p = port_ptr(id);
     // SAFETY: hold g->lock.
     unsafe {
@@ -3743,7 +3760,7 @@ fn new_kobject(kind: Kobj, data: u64) -> u32 {
         (*p).kobj_data = data;
         (*p).srights = 1;
     }
-    if kind == Kobj::kThread || kind == Kobj::kSemaphore {
+    if owned {
         owner_link(cur_task(), id);
     }
     id
@@ -3918,17 +3935,21 @@ impl ThreadPort {
 
     fn ensure(self, copy: bool) -> Self {
         let _h = IpcHold::new();
-        let mut id = self.owned_id();
+        let id = self.owned_id();
         if id == 0 {
-            id = new_kobject(Kobj::kThread, 0);
-        } else {
-            if !copy && Self::send_key(self.name) == self.key {
-                return self;
-            }
-            // SAFETY: the validated thread port is live under the IPC lock.
-            unsafe { (*port_ptr(id)).srights += 1 };
+            let fresh = new_kobject(Kobj::kThread, 0);
+            let name = insert_new_kobject(fresh, Kobj::kThread);
+            return if name == 0 { Self::default() } else { Self { name, key: port_key(fresh) } };
         }
-        Self { name: insert(id, R_SEND), key: port_key(id) }
+        if !copy && Self::send_key(self.name) == self.key {
+            return self;
+        }
+        // SAFETY: the validated thread port is live under the IPC lock.
+        unsafe { (*port_ptr(id)).srights += 1 };
+        // A failed restoration must keep the old thread object alive. A
+        // foreign task may still have its send right.
+        let name = insert(id, R_SEND);
+        Self { name: if name == kDead { 0 } else { name }, key: self.key }
     }
 
     pub fn terminate(self, release_name: u32) {
@@ -6200,12 +6221,27 @@ mod tests {
             }
         };
         let service = port_allocate(1);
+        let worker = ThreadPort::create();
+        assert_eq!(port_deallocate(worker.name), 0);
         let marked = take_free_names();
         assert_eq!(taken(), kMaxNames - 0x10 + (0..0x10).filter(|&i| unsafe { (*names(me).add(i)).used }).count());
         for right in [1, 3, 4] {
             assert_eq!(try_port_allocate(right), Err(3));
         }
         assert_eq!((port_construct(0, 0), mk_timer_create()), (Err(3), 0));
+        let owned_head = || {
+            let _h = IpcHold::new();
+            // SAFETY: access to the current task is locked.
+            unsafe { (*task_ptr(me)).owned_head }
+        };
+        let head = owned_head();
+        assert_eq!(head, worker.key as u32);
+        assert_eq!(semaphore_create(1), 0);
+        assert_eq!(kobject_port(Kobj::kThread, 0), 0);
+        assert_eq!(ThreadPort::create(), ThreadPort::default());
+        assert_eq!(worker.restore(), ThreadPort { name: 0, key: worker.key });
+        assert_eq!(owned_head(), head);
+        assert_eq!(kobject_port(Kobj::kWorkInterval, 0), kDead);
         // A right that finds no name is let go, not leaked.
         {
             let _h = IpcHold::new();
@@ -6222,6 +6258,10 @@ mod tests {
             // SAFETY: marked above.
             unsafe { *names(me).add(i) = Entry::default() };
         }
+        let restored = worker.restore();
+        assert_eq!(restored.key, worker.key);
+        assert_ne!(restored.name, 0);
+        restored.terminate(restored.name);
         // Every port of the system is taken: the name that was chosen first is given back.
         let before = taken();
         {
@@ -6232,6 +6272,9 @@ mod tests {
             assert_eq!(try_port_allocate(right), Err(6));
         }
         assert_eq!((port_construct(0, 0), mk_timer_create(), taken()), (Err(6), 0, before));
+        assert_eq!(semaphore_create(1), 0);
+        assert_eq!(ThreadPort::create(), ThreadPort::default());
+        assert_eq!(taken(), before);
         assert!(try_port_allocate(4).is_ok());
     }
     #[test]

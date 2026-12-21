@@ -22,6 +22,14 @@ five messages. CoreMedia can reserve ten more without exceeding the existing
 the queue, and [the 16,383 port descriptor boundary](https://github.com/tiann/iDroid/commit/d426a125)
 with inline and out-of-line names together.
 
+## Mach object ownership
+
+Under [port or name exhaustion](https://github.com/tiann/iDroid/commit/4b6fe7cf),
+new semaphore, thread and timer ports return `MACH_PORT_NULL`. A failed thread
+restoration keeps the owner's existing port alive. Handle-backed objects retain
+their single release hook. The `ipc::tests::full_tables` test fills each table,
+checks the owner chain and restores a previously unnamed thread.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex
