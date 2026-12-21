@@ -1914,11 +1914,11 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     Sys::ok(count)
 }
 
-const K_DARWIN_PATH_MAX: usize = 1024;
+pub(crate) const K_DARWIN_PATH_MAX: usize = 1024;
 
 /// A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
 /// ENAMETOOLONG where it does not end within MAXPATHLEN (1024).
-fn copy_in_path(p: u64, out: &mut [u8; K_DARWIN_PATH_MAX]) -> c_int {
+pub(crate) fn copy_in_path(p: u64, out: &mut [u8; K_DARWIN_PATH_MAX]) -> c_int {
     let mut len = 0usize;
     while len < K_DARWIN_PATH_MAX {
         let addr = p.wrapping_add(len as u64);

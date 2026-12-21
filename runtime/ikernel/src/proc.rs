@@ -188,6 +188,7 @@ fn fork_guest() -> libc::pid_t {
     // the queue first here too, before taking the per-driver fork locks.
     let aio = crate::bsd_aio::before_fork();
     let pipes = crate::bsd::exec_pipes::lock();
+    let grants = crate::bsd::sandbox::lock();
     battery::before_fork();
     crate::baseband::before_fork();
     crate::brightness::before_fork();
@@ -199,6 +200,7 @@ fn fork_guest() -> libc::pid_t {
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_clone();
     let (child, saved_errno) = aio.fork();
+    drop(grants);
     drop(placement);
     gpu::after_fork(gpu_pool, child == 0);
     if child == 0 {
@@ -282,16 +284,16 @@ struct Proc {
     path: [u8; 512],
     args: ExecArgs,
     uuid: [u8; 16],
-    comm: [u8; 17],               // the executable's name (p_comm, MAXCOMLEN), from its full path
-    cred: Cred,                   // inherited by spawned children
-    persona: u32,                 // kNoPersona, or the persona it was spawned into (inherited)
-    asid: i32,                    // audit session id (default 100000, inherited)
-    task_gone: bool,              // its task (port space) has been destroyed
-    sandboxed: AtomicBool,        // sandbox profile applied (inherited, also read by directory clients)
-    child_exited: AtomicU32,      // nonzero when a child exited (for lock-free SIGCHLD autoreap)
-    container: [u8; 512],         // sandbox data container path, if containerized
-    pending_container: [u8; 512], // issued to this pid, not inherited on fork or spawn
-    task_role: i32,               // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
+    comm: [u8; 17],          // the executable's name (p_comm, MAXCOMLEN), from its full path
+    cred: Cred,              // inherited by spawned children
+    persona: u32,            // kNoPersona, or the persona it was spawned into (inherited)
+    asid: i32,               // audit session id (default 100000, inherited)
+    task_gone: bool,         // its task (port space) has been destroyed
+    sandboxed: AtomicBool,   // sandbox profile applied (inherited, also read by directory clients)
+    child_exited: AtomicU32, // nonzero when a child exited (for lock-free SIGCHLD autoreap)
+    container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX],
+    pending_container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX], // targeted, never inherited
+    task_role: i32, // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
     // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
     // starts with none).
     children_ru: libc::rusage,
@@ -1641,6 +1643,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     // still needed below for the new image's stack.
     let args = ExecArgs::capture((0..argc as usize).map(|i| unsafe { CStr::from_ptr(*argv.add(i)) }));
     publish_exec(path_cstr, exe.uuid, args, replacing);
+    crate::bsd::sandbox::on_exec(path_cstr);
     // The Sandbox policy puts a program into a sandbox as it is entered when its signature
     // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
     // is the profile of daemons that have none of their own yet: it restricts nothing, and
@@ -2351,7 +2354,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let mut persona: [u32; 4] = [0; 4];
     let mut have_persona = false;
     let mut spawn_sandbox = false;
-    let mut spawn_container = [0u8; 512];
+    let mut spawn_container = [0u8; crate::bsd_fs::K_DARWIN_PATH_MAX];
     if a[2] != 0 {
         // SAFETY: a[2] is the guest's _posix_spawn_args_desc pointer.
         unsafe {
@@ -2388,13 +2391,14 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                             } else {
                                 let cp = (sdata + 0x50) as *const u8;
                                 if *cp == b'/' {
-                                    let mut maxn = slen - 0x50;
-                                    if maxn >= spawn_container.len() as u64 {
-                                        maxn = (spawn_container.len() - 1) as u64;
+                                    let maxn = (slen - 0x50).min(spawn_container.len() as u64);
+                                    if vm::range_in_guest(sdata + 0x50, maxn) {
+                                        let n = libc::strnlen(cp.cast(), maxn as usize);
+                                        if n < spawn_container.len() {
+                                            ptr::copy_nonoverlapping(cp, spawn_container.as_mut_ptr(), n);
+                                            spawn_container[n] = 0;
+                                        }
                                     }
-                                    let n = libc::strnlen(cp.cast(), maxn as usize);
-                                    ptr::copy_nonoverlapping(cp, spawn_container.as_mut_ptr(), n);
-                                    spawn_container[n] = 0;
                                 }
                             }
                         }
@@ -2519,7 +2523,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                 s = s.add(1);
             }
         }
-        if let Some(f) = found {
+        if let Some(f) = found.filter(|f| f.len() < spawn_container.len()) {
             copy_cstr(&mut spawn_container, f);
         }
     }
@@ -3125,6 +3129,9 @@ pub fn sandboxed(pid: i32) -> bool {
 
 /// The sandbox data container path of a process (empty if uncontainerized).
 pub fn set_container(pid: i32, path_in: &CStr) {
+    if path_in.to_bytes().len() >= crate::bsd_fs::K_DARWIN_PATH_MAX {
+        return;
+    }
     let t = table_ptr();
     // SAFETY: lock guards procs.
     unsafe {
@@ -3146,7 +3153,7 @@ pub fn set_container(pid: i32, path_in: &CStr) {
 /// A targeted sandbox container extension takes effect only when the recipient consumes it.
 pub fn issue_container(pid: i32, path_in: &CStr) {
     let b = path_in.to_bytes();
-    if pid <= 0 || b.first().copied() != Some(b'/') || b.len() >= 512 {
+    if pid <= 0 || b.first().copied() != Some(b'/') || b.len() >= crate::bsd_fs::K_DARWIN_PATH_MAX {
         return;
     }
     let t = table_ptr();
@@ -3160,17 +3167,22 @@ pub fn issue_container(pid: i32, path_in: &CStr) {
     }
 }
 
-pub fn consume_container(path_in: &CStr) {
+/// Only a matching pending offer may become a new container. Return true
+/// for a consumed foreign offer that needs a separate, releasable handle.
+pub fn consume_container(path_in: &CStr) -> bool {
     let t = table_ptr();
     // SAFETY: lock guards procs.
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = self_ptr();
         if (*p).pending_container[0] == 0 || cbuf(&(*p).pending_container) != path_in {
-            return;
+            return false;
         }
-        copy_cstr(&mut (*p).container, cbuf(&(*p).pending_container).to_bytes());
         (*p).pending_container[0] = 0;
+        if (*p).container[0] == 0 {
+            copy_cstr(&mut (*p).container, path_in.to_bytes());
+        }
+        cbuf(&(*p).container) != path_in
     }
 }
 

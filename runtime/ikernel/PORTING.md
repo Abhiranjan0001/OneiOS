@@ -308,6 +308,25 @@ available. Linux tests exercise real directory attributes, including a long
 class, on both sides of sandbox entry. Pair this kernel with the
 [Mac agent refresh](../../docs/port-handoff/fwprep.md#mac-shortcuts).
 
+## Guest container identity and temporary exceptions
+
+[iDroid #3996](https://github.com/tiann/iDroid/commit/6325c3eb) and
+[#4021](https://github.com/tiann/iDroid/commit/d17ee410) apply to the Rust
+Sandbox syscall path. The first matching targeted token may set the process's
+own container. Subsequent offers extend access to their complete subject (up
+to 1,023 bytes) until handle release or exec. Read-only and read-write
+absolute-path exceptions in the executable's XML operate on path components,
+survive fork, and cannot be revoked as handles. Even a root path exception
+excludes the keychain and keybag directories.
+
+This is guest file-query compatibility for `sandbox_check` in a container.
+An unrelated process cannot query a private handle table. OneiOS still uses
+guest mode checks and profile vaults for actual file access. It has no general
+SBPL evaluator, and this code grants no host permissions. Host tests cover
+the real issue, consume, query, release and exec transitions, truncation,
+the XML byte budget and protection of credential stores. Android linked.
+Mac widgets and file access on a device remain untested.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

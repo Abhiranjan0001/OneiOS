@@ -315,6 +315,49 @@ fn copy_token(start: &[u8], usize_: u64, uaddr: u64) -> c_int {
     0
 }
 
+fn value_start<'a>(xml: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let needle = [b"<key>".as_slice(), key, b"</key>"].concat();
+    let start = find(xml, &needle)?;
+    Some(xml[start + needle.len()..].trim_ascii_start())
+}
+
+/// The guest App Sandbox accepts either a single string or an array.
+/// Stop at the end of this value and keep the same 2 KiB whole-string
+/// budget as iDroid, including one terminator per accepted string.
+pub(crate) fn string_values(xml: &[u8], key: &[u8], mut visit: impl FnMut(&[u8])) {
+    let Some(mut rest) = value_start(xml, key) else { return };
+    let array = rest.starts_with(b"<array>");
+    if array {
+        rest = &rest[7..];
+    }
+    let mut remaining = 2048;
+    while let Some(body) = rest.trim_ascii_start().strip_prefix(b"<string>") {
+        let Some(len) = find(body, b"</string>") else { break };
+        if len + 1 > remaining || body[..len].contains(&b'<') {
+            break;
+        }
+        remaining -= len + 1;
+        visit(&body[..len]);
+        if !array {
+            break;
+        }
+        rest = &body[len + 9..];
+    }
+}
+
+pub(crate) fn bool_value(xml: &[u8], key: &[u8]) -> bool {
+    value_start(xml, key).is_some_and(|v| v.starts_with(b"<true/>") || v.starts_with(b"<true />"))
+}
+
+/// Read all file grants under a single signature cache lookup. The callback
+/// must not re-enter this cache or hold the process-table lock.
+pub(crate) fn read_entitlements(exe: &CStr, visit: impl FnOnce(&[u8])) {
+    let _lock = Hold::new(&g_sig_mu);
+    if let Some(body) = sig_of(exe).ents.get(8..) {
+        visit(body);
+    }
+}
+
 /// The value of an entitlement in a program's signature, read from the XML form
 /// (<key>NAME</key> followed by the value): "" when the entitlement is absent or false, the
 /// text of its first string when it is a string or a list of strings, "true" otherwise.
@@ -509,6 +552,27 @@ pub fn csops(_c: &mut Ctx, a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_values_stop_at_key_and_whole_string_boundaries() {
+        let strings = |xml: &[u8]| {
+            let mut values = Vec::new();
+            string_values(xml, b"x", |s| values.push(s.to_vec()));
+            values
+        };
+        assert_eq!(strings(b"<key>x</key> \n <string>/one</string><string>/two</string>"), [b"/one"]);
+        assert_eq!(
+            strings(b"<key>x</key><array><string>/one</string>\n<string>/two</string></array><key>y</key><string>/</string>"),
+            [b"/one", b"/two"]
+        );
+        let large = format!("<key>x</key><array><string>{}</string><string>/</string></array>", "a".repeat(2047));
+        assert_eq!(strings(large.as_bytes()), [vec![b'a'; 2047]]);
+        let large = large.replace(">a", ">aa");
+        assert!(strings(large.as_bytes()).is_empty());
+        assert!(strings(b"<key>x</key><string>/</array><key>y</key><string>z</string>").is_empty());
+        assert!(bool_value(b"<key>x</key> \n<true/>", b"x"));
+        assert!(!bool_value(b"<key>x</key><false/><key>y</key><true/>", b"x"));
+    }
 
     #[test]
     fn platform_and_store_categories_distinguish_teamless_apps_from_migrated_firmware() {

@@ -4,6 +4,7 @@
 
 pub(crate) mod exec_pipes;
 pub(crate) mod macos;
+pub(crate) mod sandbox;
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
@@ -2842,7 +2843,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 if args[3] != 0 && !vm::range_in_guest(args[2], args[3]) {
                     return Sys::fail(d::EFAULT_);
                 }
-                let mut cpath = [0u8; 512];
+                let mut cpath = [0u8; bsd_fs::K_DARWIN_PATH_MAX];
                 if !proc::container_of_pid(args[0] as i32, &mut cpath) {
                     return Sys::fail(d::ENOTSUP_);
                 }
@@ -2859,8 +2860,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     return Sys::fail(d::EFAULT_);
                 }
                 let args = ptr::read_unaligned(gp::<[u64; 3]>(a[2]));
-                if args[2] != 0 && vm::range_in_guest(args[2], 1) {
-                    proc::set_container(args[0] as i32, gstr(args[2]));
+                if args[2] != 0 {
+                    let mut path = [0; bsd_fs::K_DARWIN_PATH_MAX];
+                    let err = bsd_fs::copy_in_path(args[2], &mut path);
+                    if err != 0 {
+                        return Sys::fail(err);
+                    }
+                    proc::set_container(args[0] as i32, cbuf(&path));
                 }
                 return Sys::ok(0);
             }
@@ -2874,16 +2880,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 // sandbox_check: {result*, pid, operation, type, ...}. The answer goes to result
                 // (the caller presets 0): nonzero for "denied", or, with no operation, for "is
                 // sandboxed".
-                if !vm::range_in_guest(a[2], 24) {
-                    return Sys::fail(d::EFAULT_);
-                }
-                let args = ptr::read_unaligned(gp::<[u64; 3]>(a[2]));
-                if !vm::range_in_guest(args[0], 8) {
-                    return Sys::fail(d::EFAULT_);
-                }
-                let result = u64::from(args[2] == 0 && proc::sandboxed(args[1] as i32));
-                ptr::write_unaligned(gp::<u64>(args[0]), result);
-                return Sys::ok(0);
+                return sandbox::check(a[2]);
             }
             if policy_bytes == Some(b"Sandbox") && call == 0x105 {
                 // rootless_set_storage_class: {int64_t fd, const char* storage_class}. Writes the
@@ -2911,8 +2908,18 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     return Sys::fail(d::EFAULT_);
                 }
                 let args = ptr::read_unaligned(gp::<[u64; 7]>(a[2]));
-                let cls = if args[0] != 0 { gstr(args[0]) } else { c"com.apple.app-sandbox.read-write" };
-                let subj = if args[2] != 0 { gstr(args[2]) } else { c"" };
+                let mut class = [0; bsd_fs::K_DARWIN_PATH_MAX];
+                let mut subject = [0; bsd_fs::K_DARWIN_PATH_MAX];
+                for (src, buf) in [(args[0], &mut class), (args[2], &mut subject)] {
+                    if src != 0 {
+                        let err = bsd_fs::copy_in_path(src, buf);
+                        if err != 0 {
+                            return Sys::fail(err);
+                        }
+                    }
+                }
+                let cls = if args[0] != 0 { cbuf(&class) } else { c"com.apple.app-sandbox.read-write" };
+                let subj = cbuf(&subject);
                 let mut tok = [0u8; 2048];
                 let n = snprintf(
                     tok.as_mut_ptr().cast(),
@@ -2941,24 +2948,22 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     return Sys::fail(d::EFAULT_);
                 }
                 let args = ptr::read_unaligned(gp::<[u64; 3]>(a[2]));
-                if args[2] != 0 {
-                    static NEXT_EXT_HANDLE: AtomicI64 = AtomicI64::new(1);
-                    let h = NEXT_EXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-                    if !bsd_sysctl::copy_out(args[2], ptr::from_ref(&h).cast(), size_of::<i64>()) {
-                        return Sys::fail(d::EFAULT_);
-                    }
-                }
+                static NEXT_EXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+                let h = NEXT_EXT_HANDLE.fetch_add(1, Ordering::Relaxed);
                 // The length includes the trailing NUL. Match the exact class and the path
                 // previously issued to this process before publishing it to call 4.
                 let mut tok = [0u8; 2048];
-                if args[1] <= tok.len() as u64
+                let path = if args[1] <= tok.len() as u64
                     && bsd_sysctl::copy_in(tok.as_mut_ptr().cast(), args[0], args[1] as usize)
                 {
-                    if let Some(path) = parse_container_extension_token(&tok[..args[1] as usize]) {
-                        proc::consume_container(path);
-                    }
-                }
-                return Sys::ok(0);
+                    parse_container_extension_token(&tok[..args[1] as usize])
+                } else {
+                    None
+                };
+                return sandbox::consume(h, path, args[2]);
+            }
+            if policy_bytes == Some(b"Sandbox") && call == 7 {
+                return sandbox::release(a[2]);
             }
             if policy_bytes == Some(b"Sandbox") {
                 return Sys::ok(0);
