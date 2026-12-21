@@ -273,6 +273,18 @@ parent. A thread-local cwd keeps checking inode and device on relative lookups.
 Linux tests cover both current-directory scopes, bulk results and rejection
 outside the root. Android linked. Not booted.
 
+## Optional direct Mac lookup
+
+The second part of [iDroid #3895](https://github.com/tiann/iDroid/commit/f60582e2)
+is `--direct-lookup` for standalone macOS guests. Use it only where host
+syscall filters permit `openat2`. It validates an absolute path below
+`/Applications`, `/Users`, `/Library` or `/private/var` on each use.
+A lookup never follows links. Dot components, trailing slashes, failures and
+descriptor or fork contention fall back to the guest walker. Directory changes
+reuse the resulting stat where available. Host tests cover replacement by a
+guest-absolute symlink, current directory checks and the fork and dup gates.
+Android linked. The option stays off by default.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

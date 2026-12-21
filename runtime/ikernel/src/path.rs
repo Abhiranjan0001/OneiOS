@@ -6,6 +6,7 @@
 
 use core::cell::RefCell;
 use core::ffi::{c_int, CStr};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::ffi::CString;
 
 use crate::darwin;
@@ -13,6 +14,9 @@ use crate::global::{cbuf, cstrlen, find, Global};
 use crate::sys::{errno, set_errno};
 
 pub const kMax: usize = 4096;
+
+// Opt-in only. Older Android syscall filters can reject openat2.
+pub static DIRECT_LOOKUP: AtomicBool = AtomicBool::new(false);
 
 static g_root: Global<[u8; kMax]> = Global::new([0; kMax]);
 static g_shm: Global<[u8; kMax + 32]> = Global::new([0; kMax + 32]);
@@ -203,9 +207,13 @@ pub(crate) fn chdir_fd(guest: &CStr, host: &CStr, source: &libc::stat, thread: b
 fn change_dir(guest: &CStr, target: Directory) -> c_int {
     let mut host = [0u8; kMax];
     let mut resolved = [0u8; kMax];
-    let e = resolve(guest, true, &mut host, Some(&mut resolved), None);
+    let mut direct = None;
+    let e = resolve_impl(guest, true, &mut host, Some(&mut resolved), None, Some(&mut direct));
     if e != 0 {
         return e;
+    }
+    if let Some(st) = direct {
+        return set_cwd(cbuf(&resolved), cbuf(&host), &st, target);
     }
     // SAFETY: host is NUL-terminated by resolve; st is a local.
     let st = unsafe {
@@ -244,6 +252,45 @@ fn set_cwd(resolved: &CStr, host: &CStr, st: &libc::stat, target: Directory) -> 
     0
 }
 
+/// Verify the full current spelling on every lookup. A rename or symlink
+/// replacement must never inherit a previously successful direct lookup.
+fn direct_lookup(guest: &[u8], follow: bool, host: &mut [u8; kMax], stat: Option<&mut Option<libc::stat>>) -> bool {
+    if !darwin::g_macos_ssv.load(Ordering::Relaxed)
+        || guest.len() < 10
+        || ![b"/Users/".as_slice(), b"/Applications/", b"/Library/", b"/private/var/"]
+            .iter()
+            .any(|p| guest.starts_with(p))
+        || guest[1..].split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b"..") || part.contains(&0))
+        || !to_host(guest, host)
+    {
+        return false;
+    }
+    let Some(_guard) = crate::bsd_aio::try_private_open() else { return false };
+    // linux/openat2.h: flags, mode, resolve. O_PATH | O_NOFOLLOW may
+    // return the final link itself but never follows a component.
+    const RESOLVE_NO_SYMLINKS: u64 = 4;
+    let flags = libc::O_PATH | libc::O_CLOEXEC | if follow { 0 } else { libc::O_NOFOLLOW };
+    let how = [flags as u64, 0, RESOLVE_NO_SYMLINKS];
+    // SAFETY: host is a NUL-terminated copy. The fresh private fd is
+    // closed before the guard drops. Any failure uses the usual walker.
+    unsafe {
+        let fd =
+            libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, host.as_ptr(), how.as_ptr(), core::mem::size_of_val(&how))
+                as c_int;
+        if fd < 0 {
+            return false;
+        }
+        if let Some(out) = stat {
+            let mut st: libc::stat = core::mem::zeroed();
+            if libc::fstat(fd, &mut st) == 0 {
+                *out = Some(st);
+            }
+        }
+        libc::close(fd);
+    }
+    true
+}
+
 /// Resolves a guest path (relative to cwd or base_guest if given) to a host path.
 /// follow_last: resolve a symbolic link in the last component. Returns 0 or a Darwin
 /// errno (ELOOP, ENAMETOOLONG). A missing component is not an error here: the host call
@@ -254,6 +301,17 @@ pub fn resolve(
     host_out: &mut [u8; kMax],
     guest_out: Option<&mut [u8; kMax]>,
     base: Option<&CStr>,
+) -> c_int {
+    resolve_impl(guest, follow_last, host_out, guest_out, base, None)
+}
+
+fn resolve_impl(
+    guest: &CStr,
+    follow_last: bool,
+    host_out: &mut [u8; kMax],
+    guest_out: Option<&mut [u8; kMax]>,
+    base: Option<&CStr>,
+    stat: Option<&mut Option<libc::stat>>,
 ) -> c_int {
     // pending: the rest of the path still to walk; out: the resolved guest prefix.
     let mut pending = [0u8; kMax];
@@ -270,6 +328,12 @@ pub fn resolve(
     }
     pending[..plen].copy_from_slice(g);
     pending[plen] = 0;
+    if DIRECT_LOOKUP.load(Ordering::Relaxed) && direct_lookup(&pending[..plen], follow_last, host_out, stat) {
+        if let Some(resolved) = guest_out {
+            resolved[..=plen].copy_from_slice(&pending[..=plen]);
+        }
+        return 0;
+    }
     let mut olen;
     if g[0] == b'/' {
         out[0] = b'/';
@@ -888,6 +952,57 @@ mod tests {
         }
         assert_eq!(syscall(B_fpathconf, &[999999, 11]), Sys::fail(darwin::EBADF_));
         assert_eq!(syscall(B_pathconf, &[0, 11]), Sys::fail(darwin::EFAULT_));
+    }
+
+    #[test]
+    fn direct_lookup_revalidates_links_and_falls_back_without_blocking_on_fd_changes() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let root = test_root();
+        let path = root.join("Users/darwin/Library");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("file"), b"test").unwrap();
+        let mut hp = [0; kMax];
+        let name = b"/Users/darwin/Library/file";
+        assert!(!direct_lookup(name, true, &mut hp, None));
+        darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        DIRECT_LOOKUP.store(true, Ordering::Relaxed);
+        let mut stat = None;
+        assert!(direct_lookup(name, true, &mut hp, Some(&mut stat)));
+        assert_eq!(stat.unwrap().st_size, 4);
+        for rejected in [
+            b"/Users/darwin/Library/".as_slice(),
+            b"/Users//darwin/Library",
+            b"/Users/darwin/./Library",
+            b"/Users/darwin/Library/../Library",
+            b"/Users/darwin/Library/missing",
+            b"/Users/darwin/Library/file\0x",
+            b"Users/darwin/Library",
+            b"/System/Cryptexes/OS",
+        ] {
+            assert!(!direct_lookup(rejected, true, &mut hp, None));
+        }
+        {
+            let _fork = crate::bsd_aio::before_fork();
+            assert!(!direct_lookup(name, true, &mut hp, None));
+            assert_eq!(host("/Users/darwin/Library/file", true).0, 0);
+        }
+        {
+            let _change = crate::bsd_aio::replacing(42);
+            assert!(!direct_lookup(name, true, &mut hp, None));
+        }
+        assert!(direct_lookup(name, true, &mut hp, None));
+        assert_eq!(thread_chdir(c"/Users/darwin/Library", None), 0);
+        assert_eq!(host("file", true).1, "/Users/darwin/Library/file");
+        std::fs::rename(&path, path.with_file_name("previous")).unwrap();
+        symlink("/private/var", &path).unwrap();
+        assert!(!direct_lookup(name, true, &mut hp, None));
+        assert_eq!(host("/Users/darwin/Library/file", true).1, "/private/var/file");
+        assert_eq!(host("file", true).0, darwin::ENOENT_);
+        assert!(direct_lookup(b"/Users/darwin/Library", false, &mut hp, None));
+        assert!(!direct_lookup(b"/Users/darwin/Library", true, &mut hp, None));
+        assert_eq!(host("/.nofollow/Users/darwin/Library/file", true).0, darwin::ELOOP_);
     }
 
     #[test]

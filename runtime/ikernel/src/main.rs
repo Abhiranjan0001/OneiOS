@@ -2,7 +2,7 @@
 
 //! kernel/main.cpp. ikernel: runs one iOS program from the firmware root with this process as its kernel.
 //!
-//!   ikernel --root DIR [--casefold-volume PATH] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
+//!   ikernel --root DIR [--casefold-volume PATH] [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
 //!   ikernel --root DIR --check-root
 //!
 //! Rust port of iDroid's kernel/ (tiann/iDroid 2340844). See PORTING.md. One module per kernel/ file.
@@ -155,7 +155,7 @@ mod main_cpp {
     fn usage() -> ! {
         let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... \
 [--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... \
-[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--casefold-volume PATH] \
+[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--casefold-volume PATH] [--direct-lookup] \
 /guest/program [args...]\n       ikernel --root DIR --check-root\n";
         // SAFETY: plain system calls.
         unsafe {
@@ -401,6 +401,8 @@ mod main_cpp {
                 } else if eq(a, c"--gpu-not") && has {
                     i += 1;
                     gpu::keep_from(cstr(arg(i)));
+                } else if eq(a, c"--direct-lookup") {
+                    path::DIRECT_LOOKUP.store(true, Ordering::Relaxed);
                 } else if eq(a, c"--casefold-volume") && has && fold_volume.is_null() {
                     i += 1;
                     fold_volume = arg(i);
