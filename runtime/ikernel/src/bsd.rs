@@ -2,6 +2,8 @@
 
 //! Darwin BSD syscall dispatch and host translation (iDroid kernel/bsd.cpp).
 
+pub(crate) mod exec_pipes;
+
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
 use core::mem::{size_of, zeroed};
@@ -15,7 +17,7 @@ use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::{cbuf, Global};
 use crate::log::{log_on, Log};
-use crate::sys::{self, errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
+use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{bsd_name, Ctx, Sys};
 use crate::{
     bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, fsevents, hostlink, iokit,
@@ -750,7 +752,7 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
     unsafe {
         match cmd {
             0 => duplicated(fd, fcntl(fd, F_DUPFD, arg as c_int), false),
-            67 => duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, arg as c_int), false),
+            67 => duplicated(fd, exec_pipes::dupfd(fd, arg as c_int), false),
             1 => {
                 let flags = fcntl(fd, F_GETFD);
                 if flags < 0 {
@@ -760,7 +762,7 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 }
             }
             2 => {
-                let r = fcntl(fd, F_SETFD, arg as c_int);
+                let r = exec_pipes::set_fd_flags(fd, arg as c_int);
                 if r == 0 {
                     bsd_net::necp_clofork(fd, (arg & 2) as c_int);
                 }
@@ -1218,7 +1220,7 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 return host(fcntl(fd, F_SETFL, if on != 0 { fl | O_NONBLOCK } else { fl & !O_NONBLOCK }));
             }
             0x4004667f => return host(ioctl(fd, 0x541b, gp::<c_void>(arg))),
-            0x20006601 => return host(fcntl(fd, F_SETFD, FD_CLOEXEC)),
+            0x20006601 => return host(exec_pipes::set_fd_flags(fd, FD_CLOEXEC)),
             0x20006602 => return host(fcntl(fd, F_SETFD, 0)),
             0x40046501 => {
                 if arg != 0 {
@@ -2335,7 +2337,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             } else if a[3] == 0 {
                 new_flags = if a[5] != 0 { ptr::read_unaligned(gp::<c_int>(a[5])) & FD_CLOEXEC } else { 0 };
             }
-            if new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0 {
+            if new_flags != old_flags && exec_pipes::set_fd_flags(fd, new_flags) < 0 {
                 return Sys::fail(d::err(errno()));
             }
             if a[5] != 0 {
@@ -2396,7 +2398,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             let result = {
                 let _aio = replacing.then(|| crate::bsd_aio::replacing(to));
-                sys::dup3(from, to, if flags & d::O_CLOEXEC_ != 0 { O_CLOEXEC } else { 0 })
+                exec_pipes::dup3(from, to, if flags & d::O_CLOEXEC_ != 0 { O_CLOEXEC } else { 0 })
             };
             let r = duplicated(from, result, flags & d::O_CLOFORK_ != 0);
             bsd_net::net_lo_closed(lo);

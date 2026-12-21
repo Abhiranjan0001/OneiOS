@@ -109,6 +109,18 @@ handler under the temporary guest mask and sigreturn restores the original mask.
 The isolated host test exercises a blocked real SIGUSR1, queued guest signals, a
 readable socket, zero descriptors, timeout and EFAULT. Android link checked, not booted.
 
+## Guest pipe EOF at image replacement
+
+[iDroid #3776](https://github.com/tiann/iDroid/commit/6235e64d)
+tracks anonymous pipes marked by guest `pipe2`, `fcntl`, `FIOCLEX`, fd guards and `dup3`.
+After spawn actions or a guest exec, only matching pipe inodes still marked CLOEXEC
+close. Fileport rights live in the keeper's private descriptor table. The AIO queue
+is released before a possibly lingering descriptor replacement while a slot lock
+still protects submissions. A fork takes a consistent snapshot and rechecks pending
+destinations in the child. Host tests check EOF before child exit, unmarked and
+reused slots, FSEvents and both sides of a fork racing replacement. Android linked.
+The pinned guest `abi-exec_pipe` and `openlock` still require a device run.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

@@ -788,7 +788,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 let lflags = (if (flags & d::O_NONBLOCK_) != 0 { libc::O_NONBLOCK } else { 0 })
                     | (if (flags & d::O_CLOEXEC_) != 0 { libc::O_CLOEXEC } else { 0 });
                 let mut fds = [0 as c_int; 2];
-                if libc::pipe2(fds.as_mut_ptr(), lflags) != 0 {
+                if crate::bsd::exec_pipes::pipe2(&mut fds, lflags) != 0 {
                     Sys::fail(d::err(errno()))
                 } else {
                     Sys::ok2(fds[0] as u64, fds[1] as u64)
@@ -796,7 +796,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             }
         }
         B_poll | B_poll_nocancel => do_poll(a),
-        B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(c,n, a),
+        B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(c, n, a),
         B_flock => do_flock(a[0] as c_int, a[1] as c_int),
         B_getdtablesize => Sys::ok(1000),
         // umask_extended(newmask, xsecurity): XNU sets the mask and does not look at xsecurity.

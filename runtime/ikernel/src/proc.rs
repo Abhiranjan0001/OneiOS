@@ -186,6 +186,7 @@ fn fork_guest() -> libc::pid_t {
     // AIO submission can check a descriptor under the torch lock. Acquire
     // the queue first here too, before taking the per-driver fork locks.
     let aio = crate::bsd_aio::before_fork();
+    let pipes = crate::bsd::exec_pipes::lock();
     battery::before_fork();
     crate::baseband::before_fork();
     crate::brightness::before_fork();
@@ -213,6 +214,7 @@ fn fork_guest() -> libc::pid_t {
     crate::brightness::after_fork(child == 0);
     crate::baseband::after_fork(child == 0);
     battery::after_fork(child == 0);
+    crate::bsd::exec_pipes::after_fork(pipes, child == 0);
     set_errno(saved_errno);
     child
 }
@@ -2725,6 +2727,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     if setexec {
         kevent::reset_after_exec();
     }
+    crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
 }
@@ -2872,6 +2875,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(cbuf(&path_copy), argv.cast(), envp.cast(), true);
 }
@@ -4234,6 +4238,85 @@ pub(crate) mod tests {
         assert_eq!(pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
         assert_eq!(pressure_tier(b"/usr/libexec/other", false, true), None);
         assert_eq!(pressure_tier(b"/usr/libexec/other", true, true), Some(1));
+    }
+
+    #[test]
+    fn exec_closes_only_marked_guest_pipe_writers_before_child_exit() {
+        use crate::bsd::{bsd, exec_pipes};
+        use crate::gen::{B_change_fdguard_np, B_dup2, B_dup3, B_fcntl, B_ioctl, B_pipe, B_pipe2};
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        init_first(1);
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        let mut call = |n, args: &[u64]| {
+            let mut registers = [0; 8];
+            registers[..args.len()].copy_from_slice(args);
+            let res = bsd(&mut ctx, n, &registers);
+            assert_eq!(res.err, 0, "call {n}");
+            res
+        };
+        let pair = call(B_pipe, &[]);
+        let r = pair.v0;
+        let w = pair.v1;
+        call(B_fcntl, &[w, 2, 1]);
+        call(B_dup2, &[w, w]); // a spawn DUP2 to self keeps the flag
+        let duplicate = call(B_fcntl, &[w, 67, 42]).v0;
+        let replaced = call(B_fcntl, &[w, 0, 43]).v0;
+        call(B_dup3, &[w, replaced, d::O_CLOEXEC_ as u64]);
+        let guarded = call(B_fcntl, &[w, 0, 44]).v0;
+        call(B_change_fdguard_np, &[guarded, 0, 0, 1, 2, 0]);
+        let ioctl = call(B_fcntl, &[w, 0, 45]).v0;
+        call(B_ioctl, &[ioctl, 0x20006601, 0]);
+        let watch = call(B_pipe2, &[0, d::O_CLOEXEC_ as u64]);
+        crate::fsevents::note(watch.v0 as c_int);
+        let clear = call(B_pipe2, &[0, d::O_CLOEXEC_ as u64]);
+        call(B_fcntl, &[clear.v1, 2, 0]);
+        let inherited = call(B_pipe2, &[0, d::O_CLOEXEC_ as u64]);
+        let other = call(B_fcntl, &[clear.v1, 0, 46]).v0;
+        call(B_dup2, &[inherited.v1, other]);
+        let mut helper = [0; 2];
+        let mut sync = [0; 2];
+        // SAFETY: isolated child owns each fd, including the live synchronization socket.
+        unsafe {
+            assert_eq!(libc::pipe2(helper.as_mut_ptr(), libc::O_CLOEXEC), 0);
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sync.as_mut_ptr()), 0);
+            // A stale registration points at a different host pipe which is also CLOEXEC.
+            assert_eq!(crate::sys::dup3(helper[1], clear.v0 as c_int, libc::O_CLOEXEC), clear.v0 as c_int);
+            let marked = [w, duplicate, replaced, guarded, ioctl, watch.v0, watch.v1];
+            let child = fork_guest();
+            assert!(child >= 0);
+            let mut byte = 0u8;
+            if child == 0 {
+                libc::alarm(4);
+                libc::close(sync[0]);
+                // Spawn INHERIT explicitly clears the flag.
+                assert_eq!(libc::fcntl(inherited.v1 as c_int, libc::F_SETFD, 0), 0);
+                exec_pipes::close_marked();
+                for fd in marked {
+                    assert_eq!(libc::fcntl(fd as c_int, libc::F_GETFD), -1, "fd {fd}");
+                }
+                for fd in [r, clear.v0, clear.v1, inherited.v1, other, helper[0] as u64, helper[1] as u64] {
+                    assert!(libc::fcntl(fd as c_int, libc::F_GETFD) >= 0, "fd {fd}");
+                }
+                assert!(!crate::fsevents::watched(watch.v0 as c_int));
+                assert_eq!(libc::write(sync[1], (&raw const byte).cast(), 1), 1);
+                assert_eq!(libc::read(sync[1], (&raw mut byte).cast(), 1), 1);
+                libc::_exit(0);
+            }
+            libc::close(sync[1]);
+            for fd in marked {
+                assert_eq!(libc::close(fd as c_int), 0);
+            }
+            assert_eq!(libc::read(sync[0], (&raw mut byte).cast(), 1), 1);
+            assert_eq!(libc::fcntl(r as c_int, libc::F_SETFL, libc::O_NONBLOCK), 0);
+            assert_eq!(libc::read(r as c_int, (&raw mut byte).cast(), 1), 0);
+            assert_eq!(libc::write(sync[0], (&raw const byte).cast(), 1), 1);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(child, &mut status, 0), child);
+            assert_eq!(status, 0);
+        }
     }
 
     #[test]
