@@ -67,7 +67,8 @@ int main(int argc, char **argv) {
   C64(RGFX_RESOURCE_ID_SMALL_CHUNKS); C64(RGFX_RING_HEADER_SIZE); C64(RGFX_DEVICE_INFO_OFFSET);
   C32(RGFX_DEVICE_INFO_VERSION); C64(RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH); C64(RGFX_SURFACE_HOLD_ROOM);
   C32(RGFX_SURFACE_PAGES_CACHED); C64(RGFX_SURFACE_PAGES_CACHE_OFFSET); C64(RGFX_SURFACE_PAGES_LAYOUT_OFFSET);
-  C64(RGFX_PRESENT_SURFACE_GEN_OFFSET); C64(RGFX_MANAGED_BUFFER_ZERO_OFFSET);
+  C64(RGFX_PRESENT_SURFACE_GEN_OFFSET); C64(RGFX_PRESENT_SURFACE_WAIT_OFFSET); C32(RGFX_PRESENT_WAIT_NO_GEN);
+  C64(RGFX_MANAGED_BUFFER_ZERO_OFFSET);
   // Statuses.
   C32(RGFX_STATUS_OK); C32(RGFX_STATUS_INVALID_ARGUMENT); C32(RGFX_STATUS_REFUSED); C32(RGFX_PIPELINE_OK);
   // Messages.
@@ -255,6 +256,11 @@ int main(int argc, char **argv) {
   FIELD(RgfxPresentSurface, "flags", flags);
   SIZE(RgfxPresentSurfaceGen);
   FIELD(RgfxPresentSurfaceGen, "cpu_gen", cpu_gen);
+  SIZE(RgfxPresentSurfaceWait);
+  FIELD(RgfxPresentSurfaceWait, "event_obj_id", event_obj_id);
+  FIELD(RgfxPresentSurfaceWait, "value", value);
+  FIELD(RgfxPresentSurfaceWait, "timeout_ms", timeout_ms);
+  FIELD(RgfxPresentSurfaceWait, "flags", flags);
   SIZE(RgfxDeviceInfo);
   FIELD(RgfxDeviceInfo, "version", version); FIELD(RgfxDeviceInfo, "sizes", sizes);
   FIELD(RgfxDeviceInfo, "min_linear_alignment_bgra8", min_linear_alignment_bgra8);

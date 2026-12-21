@@ -208,3 +208,8 @@ ikernel-gpuhost [-v] --scanout SOCKET [--mode WxH] [--scanout-images N] [--scano
 `--display RELAY` (iDroid's Android app link) stays available; `--scanout` and `--display` are exclusive. The
 GPU host's log lines for the link start with `the scanout:`; once a second while frames flow:
 `the scanout: N frames to the panel in T s (P presents asked, R released, D dropped, W waits for release, H held)`.
+
+The wire header check covers the optional present wait record, including
+its offset, the no-generation flag, event ID, value, timeout and flags.
+Run it from the GPU host crate with
+`REIMS_VGPU_SRC=/path/to/patched/reims-vgpu cargo test --test wire -- --ignored`.
