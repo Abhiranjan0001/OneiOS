@@ -30,6 +30,10 @@ selection only in the verified AVConference sender. The private cache
 write forces remapping on the next exec. Cameras, ReplayKit and the
 on-disk firmware retain their original code.
 
+[Datagram controls and watermarks](../../docs/port-handoff/airplay-mirroring.md#video-datagrams)
+follow XNU for Network.framework sends. Per-descriptor socket kinds avoid
+extra host calls per packet. TCP keeps autotuning and UDP keeps its buffer floor.
+
 The [file worker](src/bsd_aio.rs) implements the positional regular-file subset used by
 MediaToolbox with `SIGEV_NONE`. A running operation owns its buffer until completion.
 Close, descriptor replacement and exec drain outstanding work. Forked children start

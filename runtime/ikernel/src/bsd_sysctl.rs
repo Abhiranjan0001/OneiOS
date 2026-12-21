@@ -159,6 +159,7 @@ static kEntries: &[Entry] = &[
         Value::Timeval(timeval32x { sec: (us / 1_000_000) as i64, usec: (us % 1_000_000) as i32, pad: 0 })
     }),
     e!("kern.waketime", [0], || Value::Timeval(kZeroTimeval)),
+    e!("kern.ipc.maxsockbuf", [0], || i32(i64::from(crate::bsd_net::SB_MAX))),
     e!("kern.maxfilesperproc", [1, 29], || i32(10240)),
     e!("kern.maxprocperuid", [1, 30], || i32(1000)),
     e!("kern.usrstack64", [1, 59], || i64(0x170000000)),

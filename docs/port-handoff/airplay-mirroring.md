@@ -1,5 +1,33 @@
 # Native screen mirroring and recording
 
+## Video datagrams
+
+[iDroid's sender](https://github.com/tiann/iDroid/commit/2ec513e1)
+attaches a video traffic class to UDP packets. The native
+[socket layer](../../runtime/ikernel/src/bsd_net.rs) used to reject
+that ancillary data with `ENOTSUP`. IPv4 and IPv6 datagrams now skip
+unsupported queue hints while Linux schedules the packet. An unknown
+IPv6 option on IPv6 still fails. A short header, invalid packet-info
+payload and invalid local ancillary data remain errors. Converted
+loopback UDP omits control messages. File descriptor checks still apply
+to local rights transfers.
+
+For a blocked send, Network.framework can set `SO_SNDLOWAT` to the
+packet size. Linux rejects this setting, so the guest retains the mark
+and Linux readiness still controls sends. Receive marks also take
+effect on the host. The default marks are 2048 bytes for sending and
+one byte for receiving. Lowering the guest buffer lowers the mark
+permanently. The reported guest size caps at the 8 MiB
+`kern.ipc.maxsockbuf`, independent of TCP autotuning, the UDP floor and
+Linux bookkeeping. The settings follow tracked local duplicates.
+
+From `runtime/ikernel`, `cargo test --offline --locked -- bsd_net::tests bsd_sysctl::tests`
+passed 59 tests. The separate Wi-Fi namespace test was ignored.
+IPv4 and IPv6 loopback delivered the payloads, and TCP readiness changed
+when the receive buffer shrank. Android compilation passed. Host only,
+not booted. Check continuing receiver motion through a brief network
+stall with the new runtime staged.
+
 ## Android encoder output
 
 [Packed AVC](https://github.com/tiann/iDroid/commit/89f12b6e) and
