@@ -3403,35 +3403,45 @@ a PC boot with the null back end), the round trip through air.
 - Beside One UI: `bridgectl audio /data/local/tmp/oneios-audio 12` (the probe, the path) and `bridgectl audio-loop
   /data/local/tmp/oneios-audio 10` (the round trip); then the keyboard-click recording above, before and after.
 
-### iKernel takeover speaker handoff
+### iKernel takeover host speaker volume (fix-native-audio-volume, 2026-12-21; host-tested, not phone-booted)
 
-Tried by default in iKernel takeover on any device, for 48 kHz stereo S16. [How to turn it off](building.md#6-on-the-phone).
-Hosted XNU and other session modes are unchanged. Before Android's framework stops, the switch asks Android
-twice for an exclusively built-in Media route, its port ID and a positive, unmuted index within range. No reliable
-answer, different audioserver, changed policy, mute or unsupported route means no handoff.
-Hardware steps require an index-only AudioSystem setter. Android 16/17 builds with the newer
-mute-writing setter (including those exposing both forms) **keep software volume**. The native
-index getter cannot confirm current mute after One UI stops, so the handoff never passes an
-assumed mute value, even on restore. This can exclude a device even when iKernel itself is supported.
+**The fault (Report #60, S25 Ultra Android 17, issue #463):** normal media and UI audio played very quietly
+(`guest PCM peak 111-140/32768` for UI sounds, `10274-25719/32768` for video) unless One UI's Media volume was
+manually raised to 100% before booting iOS. The session log showed
+`oneios-audio: host volume: kept speaker index 4 of 15 (native PCM)` followed by
+`oneios-audio: native speaker kept: policy, route or session mismatch`.
 
-During playback, the first valid IDVL level is a baseline, not an instruction to raise the speaker.
-Later iOS slider or button changes set the live Android MEDIA speaker index, not the saved setting.
-The helper rounds to the phone's steps from 0 to its normal maximum. A downward change never raises
-the previous ceiling. An upward change can be **much louder**. The helper does not also attenuate
-the PCM after a verified step; zero remains digitally silent. Before the first change or without a
-verified route the previous software gain applies. If rollback is uncertain the helper silences affected
-packets. IDVL reports levels, not who moved the slider. S Pen mute only silences software audio and does not
-write the hardware index.
-No software boost, mixer bypass or write to One UI settings. The first level alone never activates this.
-A stream stop, disconnect, route change observed during playback, normal exit or handled signal releases
-the index if still owned. A killed helper cannot clean up; the normal return script replaces audioserver
-before One UI reloads saved settings. A failed restore is not proof of recovery.
+**The cause:** two interlocking paths left Android's live `USAGE_MEDIA` speaker index stuck at One UI's leftover level
+(4/15 in Report #60, or 0/15 muted):
+1. `aaudio_helper.rs` skipped `host_volume_full()` for native `AU_START_PASSTHROUGH` playback and only logged the
+   speaker index (`report_native_volume()`).
+2. The per-step `speaker_handoff` path rejected Android 16/17's `setVolumeIndexForAttributes(..., bool muted, ...)`
+   export (`calls.set_muted`), so it immediately retired on the first `IDVL` change on Android 16/17 devices and fell
+   back to software scaling while Android's hardware speaker stayed at 4/15, double-attenuating every sound (and
+   leaving One UI muted at 0/15 or an uninitialized `audioserver` policy completely silent).
 
-Host mocks only; not phone-booted. On each tested device verify the original Media index and mute in Android
-after normal and forced return. Check `native speaker: iOS ... -> index ...` and `restore ... verified=true` on
-orderly exit. Repeat with mute, Bluetooth and USB routes; none should show a handoff. Before including this
-default in a tagged S24 Ultra release, verify sound and route transitions on-device and run the required
-phone A/B with `frame:`, `touch:` and `thermal:` logs.
+**The fix (`runtime/bridges/audio/aaudio_helper.rs`):** native iKernel stereo playback (`AU_START_PASSTHROUGH`) now
+uses the same takeover `host_volume_full()` / `host_volume_restore()` lifecycle as hosted virtio-snd:
+- In Android takeover (`!system_server_up()`, unless `ONEIOS_AUDIO_HOST_VOLUME=keep`), `oneios-audio` raises Android's
+  live `USAGE_MEDIA` index on `DEVICE_OUT_SPEAKER` to `max` (including from `0/15` muted, and running
+  `initStreamVolume` if `audioserver` restarted without `system_server` leaving `max <= 0`), using whichever
+  `AudioSystem` setter the device exports (Android 16/17 `set_muted` or older 3-arg `set`).
+- `AU_NATIVE_LEVEL_PCM` applies iOS's `IDVL` gain (`0.0..=1.0`) once in software (and `AU_PCM` carries already
+  IDVL-scaled PCM from `xnuhost` at unity helper gain), so iOS's volume slider is the sole gain control with zero
+  double attenuation.
+- One UI's saved volume settings are never written, and non-speaker routes (Bluetooth/headsets) are never touched.
+- One UI's exact original speaker index (including `0/15`) is restored on normal socket close or handled termination
+  signals (`SIGTERM`, `SIGINT`, `SIGHUP`), and `oneios_return.sh` restarts `audioserver` before `zygote`/`AudioService`
+  reloads One UI's saved settings on hard exit.
+- `ONEIOS_AUDIO_HOST_VOLUME=keep` (or `$STAGE/ikernel-speaker.keep`) and `system_server_up()` (`bridgectl` / hosted
+  beside One UI) preserve One UI's speaker index untouched. [How to turn it off](building.md#6-on-the-phone).
+
+**Phone proof (not yet phone-booted):** in `xnuhost.log`, verify
+`oneios-audio: host volume: One UI's media volume on the speaker was index N of M; set to the maximum for the session`
+(and no `native speaker kept: policy, route or session mismatch` or `kept speaker index N of M (native PCM)`), audible
+normal media and UI sounds at normal iOS volume levels without pre-raising One UI volume, and
+`oneios-audio: host volume: One UI's media volume on the speaker put back to index N of M (status 0)` on exit, with
+One UI's original Media volume unchanged after returning to One UI.
 
 ### Volume: the Speaker's hardware volume control, the host at full scale (fix-audio-volume-haptics, 2026-11-22; host-tested and built, not on the phone)
 
