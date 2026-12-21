@@ -30,6 +30,13 @@ restoration keeps the owner's existing port alive. Handle-backed objects retain
 their single release hook. The `ipc::tests::full_tables` test fills each table,
 checks the owner chain and restores a previously unnamed thread.
 
+## Kernel notification identity
+
+[Kernel-generated IPC](https://github.com/tiann/iDroid/commit/f740fb17) carries
+the XNU security token `{0, 1}` and a zero audit token. Task messages snapshot
+their sender at send time. `ipc::tests::kernel_sends` checks both peek and
+delivery, including a no-senders notification and the receive port's context.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

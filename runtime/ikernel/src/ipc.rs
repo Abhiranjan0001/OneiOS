@@ -129,7 +129,8 @@ struct Msg {
     next: *mut Msg,
     bits: u32,
     id: u32,
-    dest_right: u32,
+    dest_right: u8,
+    sent_by_task: bool, // false on zero-initialized kernel notifications, timer and IOKit messages
     reply_port: u32,
     reply_right: u8,
     starts_io_interest: bool, // the first descriptor owns the registration right
@@ -1354,7 +1355,7 @@ fn notify(r: NotifyRef, msgid: u32, value: u32) {
     // SAFETY: m and body are freshly allocated in the shared arena.
     unsafe {
         (*m).id = msgid;
-        (*m).dest_right = R_SEND_ONCE as u32;
+        (*m).dest_right = R_SEND_ONCE;
         let body = (*m).body_for_copy(12);
         ptr::copy_nonoverlapping(kNdr.as_ptr(), body, 8);
         ptr::copy_nonoverlapping(value.to_ne_bytes().as_ptr(), body.add(8), 4);
@@ -1520,7 +1521,7 @@ fn notify_send_once(id: u32) {
     // SAFETY: m is freshly allocated in the shared arena.
     unsafe {
         (*m).id = 71;
-        (*m).dest_right = R_SEND_ONCE as u32;
+        (*m).dest_right = R_SEND_ONCE;
     }
     enqueue(id, m);
 }
@@ -1787,7 +1788,7 @@ fn kill_port(id: u32, wake_self: bool) {
             unsafe {
                 (*m).id = 69;
                 (*m).bits = 0x80000000u32;
-                (*m).dest_right = R_SEND_ONCE as u32;
+                (*m).dest_right = R_SEND_ONCE;
                 (*m).ndesc = 1;
                 (*m).descs = shm::make::<Desc>(1);
                 (*(*m).descs).type_ = 0;
@@ -2318,6 +2319,11 @@ impl DeallocList {
     }
 }
 
+enum Sender<'a> {
+    Kernel,
+    Task(&'a mut DeallocList),
+}
+
 fn copyin_msg(
     buf: *const u8,
     size: u32,
@@ -2325,7 +2331,7 @@ fn copyin_msg(
     local: u32,
     id: u32,
     out: &mut *mut Msg,
-    mut deallocs: Option<&mut DeallocList>,
+    mut sender: Sender<'_>,
 ) -> u64 {
     let mut wire = WireDescs::default();
     // SAFETY: the caller provides size bytes.
@@ -2339,14 +2345,19 @@ fn copyin_msg(
     unsafe {
         (*m).bits = bits & 0x80000000u32;
         (*m).id = id;
-        (*m).sender_pid = (*task_ptr(cur_task())).pid;
-        let cr = *proc::cred();
-        (*m).sender_uid = cr.euid;
-        (*m).sender_gid = cr.egid;
-        (*m).sender_ruid = cr.ruid;
-        (*m).sender_rgid = cr.rgid;
-        (*m).sender_asid = proc::asid();
-        (*m).sender_auid = trap::audit_auid_of((*m).sender_asid);
+        // Only task messages need the audit-session lock. A synthesized
+        // kernel reply has its own fixed identity, independent of the caller.
+        if matches!(sender, Sender::Task(_)) {
+            (*m).sent_by_task = true;
+            (*m).sender_pid = (*task_ptr(cur_task())).pid;
+            let cr = *proc::cred();
+            (*m).sender_uid = cr.euid;
+            (*m).sender_gid = cr.egid;
+            (*m).sender_ruid = cr.ruid;
+            (*m).sender_rgid = cr.rgid;
+            (*m).sender_asid = proc::asid();
+            (*m).sender_auid = trap::audit_auid_of((*m).sender_asid);
+        }
 
         let local_disp = (bits >> 8) & 0x1F;
         if local != 0 {
@@ -2404,7 +2415,7 @@ fn copyin_msg(
                         (*d).data = shm::alloc_raw(sz as usize).cast::<u8>();
                         ptr::copy_nonoverlapping(addr as *const u8, (*d).data, sz as usize);
                         if (*d).dealloc != 0 {
-                            if let Some(ref mut dl) = deallocs {
+                            if let Sender::Task(ref mut dl) = sender {
                                 dl.add(addr, sz as u64);
                             } else {
                                 vm::deallocate(addr, sz as u64);
@@ -2435,7 +2446,7 @@ fn copyin_msg(
                     }
                     if (*d).dealloc != 0 && cnt != 0 {
                         let bytes = (cnt as u64) * 4;
-                        if let Some(ref mut dl) = deallocs {
+                        if let Sender::Task(ref mut dl) = sender {
                             dl.add(addr, bytes);
                         } else {
                             vm::deallocate(addr, bytes);
@@ -2586,13 +2597,18 @@ fn trailer(m: &Msg, size: u32, seqno: u32, context: u64) -> [u8; 68] {
     let mut tr = [0u8; 68];
     tr[4..8].copy_from_slice(&size.to_ne_bytes());
     tr[8..12].copy_from_slice(&seqno.to_ne_bytes());
+    tr[52..60].copy_from_slice(&context.to_ne_bytes());
+    if !m.sent_by_task {
+        // KERNEL_SECURITY_TOKEN is {0, 1}, KERNEL_AUDIT_TOKEN is all zero.
+        tr[16..20].copy_from_slice(&1i32.to_ne_bytes());
+        return tr;
+    }
     let asid = if m.sender_asid != 0 { m.sender_asid } else { 100000 };
     let (euid, egid) = (m.sender_uid as i32, m.sender_gid as i32);
     let audit = [m.sender_auid, euid, egid, m.sender_ruid as i32, m.sender_rgid as i32, m.sender_pid, asid, 1];
     for (field, v) in tr[12..52].chunks_exact_mut(4).zip([euid, egid].iter().chain(&audit)) {
         field.copy_from_slice(&v.to_ne_bytes());
     }
-    tr[52..60].copy_from_slice(&context.to_ne_bytes());
     tr
 }
 
@@ -2601,7 +2617,9 @@ fn trailer(m: &Msg, size: u32, seqno: u32, context: u64) -> [u8; 68] {
 fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u64) {
     // SAFETY: caller owns m; out points to a guest buffer of at least meta.size + trailer_size(options) bytes.
     let (m_id, m_body, m_body_len) = unsafe {
-        let bits = (*m).bits | ((*m).dest_right << 8) | if meta.reply_name != 0 { (*m).reply_right as u32 } else { 0 };
+        let bits = (*m).bits
+            | (u32::from((*m).dest_right) << 8)
+            | if meta.reply_name != 0 { (*m).reply_right as u32 } else { 0 };
         let h: [u32; 6] = [bits, meta.size, meta.reply_name, meta.local_name, 0, (*m).id];
         ptr::copy_nonoverlapping(h.as_ptr().cast::<u8>(), out, 24);
         let mut p = out.add(24);
@@ -2934,7 +2952,7 @@ fn timer_look(id: u32, now: u64, next: &mut u64) -> bool {
             let m = shm::make::<Msg>(1);
             const _: () = assert!(INLINE_BODY >= 24);
             (*m).body_len = 24; // mk_timer_expire_msg_t has three zero uint64s in the zeroed envelope.
-            (*m).dest_right = R_SEND as u32;
+            (*m).dest_right = R_SEND;
             enqueue(id, m);
         } else if (*p).deadline < *next {
             *next = (*p).deadline;
@@ -5355,7 +5373,7 @@ fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coales
         let m = shm::make::<Msg>(1);
         (*m).id = msg_id;
         (*m).bits = 0x80000000u32;
-        (*m).dest_right = R_SEND as u32;
+        (*m).dest_right = R_SEND;
         (*m).io_notifier = key;
         (*m).ndesc = 1;
         (*m).descs = shm::make::<Desc>(1);
@@ -5403,7 +5421,7 @@ pub fn kernel_send(dest_name: u32, dest_disposition: u32, msg: &[u8], reply_noti
     let bits = u32::from_ne_bytes(msg[0..4].try_into().unwrap());
     let id = u32::from_ne_bytes(msg[20..24].try_into().unwrap());
     let mut m: *mut Msg = ptr::null_mut();
-    let r = copyin_msg(msg.as_ptr(), msg.len() as u32, bits & !0x1F1Fu32, 0, id, &mut m, None);
+    let r = copyin_msg(msg.as_ptr(), msg.len() as u32, bits & !0x1F1Fu32, 0, id, &mut m, Sender::Kernel);
     if r != 0 {
         if right == R_SEND {
             drop_send(dest_id);
@@ -5413,14 +5431,7 @@ pub fn kernel_send(dest_name: u32, dest_disposition: u32, msg: &[u8], reply_noti
     }
     // SAFETY: hold g->lock; copyin_msg succeeded so m is valid.
     unsafe {
-        (*m).sender_pid = 0;
-        (*m).sender_uid = 0;
-        (*m).sender_gid = 0;
-        (*m).sender_ruid = 0;
-        (*m).sender_rgid = 0;
-        (*m).sender_auid = -1;
-        (*m).sender_asid = 100000;
-        (*m).dest_right = right as u32;
+        (*m).dest_right = right;
         (*m).owns_dest_send = right == R_SEND;
         if notifier != 0 {
             (*(*m).descs).port = notifier;
@@ -5590,11 +5601,11 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                     send_err = MACH_SEND_INVALID_DEST as u64;
                 } else {
                     let mut m: *mut Msg = ptr::null_mut();
-                    send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &mut m, Some(&mut deallocs));
+                    send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &mut m, Sender::Task(&mut deallocs));
                     if send_err == 0 {
                         // SAFETY: hold g->lock; m is valid.
                         unsafe {
-                            (*m).dest_right = if right == R_RECEIVE { R_SEND as u32 } else { right as u32 };
+                            (*m).dest_right = if right == R_RECEIVE { R_SEND } else { right };
                             (*m).owns_dest_send = right == R_SEND;
                         }
                         enqueue(dest_id, m);
@@ -7010,6 +7021,53 @@ mod tests {
             assert_eq!(port_for_key(key), 0);
         }
         assert!(reused);
+    }
+
+    #[test]
+    fn kernel_sends_and_no_senders_notifications_carry_kernel_tokens() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let ctx_id = 0x1020304050607080u64;
+        let port = port_construct(0, ctx_id).unwrap();
+        let check = |is_kernel: bool| {
+            let peeked = port_peek(current_task(), port, 3 << 24, 0, 68).unwrap();
+            let mut buf = [0u8; 128];
+            assert_eq!(receive_into(port, 4 << 24, buf.as_mut_ptr() as u64, buf.len() as u32, &mut 0), 0);
+            let msg_size = u32::from_ne_bytes(buf[4..8].try_into().unwrap());
+            assert_eq!(peeked.size, msg_size + 8);
+            let t = &buf[msg_size as usize..];
+            assert_eq!(&t[12..52], &peeked.trailer[12..52]);
+            assert_eq!(&t[52..60], &ctx_id.to_ne_bytes());
+            if is_kernel {
+                assert_eq!(&t[12..16], &[0; 4]);
+                assert_eq!(&t[16..20], &1i32.to_ne_bytes());
+                assert_eq!(&t[20..52], &[0; 32]);
+            } else {
+                assert_eq!(&t[40..44], &1i32.to_ne_bytes());
+                assert_eq!(&t[48..52], &1i32.to_ne_bytes());
+            }
+        };
+        assert_eq!(kernel_send(port, 20, &[0u8; 24], 0), 0);
+        check(true);
+        let obj = port_allocate(1);
+        assert_eq!(port_insert_right(obj, obj, 20), 0);
+        assert_eq!(port_request_notification(obj, 70, 1, port, 21, &mut 0), 0);
+        assert_eq!(port_deallocate(obj), 0);
+        check(true);
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let bytes = [0u8; 24];
+        let msg = MsgArgs {
+            options: 1,
+            bits: 20,
+            remote: port,
+            buf: bytes.as_ptr() as u64,
+            send_size: 24,
+            ..Default::default()
+        };
+        assert_eq!(mach_msg(&mut ctx, &msg), 0);
+        check(false);
     }
 
     #[test]
