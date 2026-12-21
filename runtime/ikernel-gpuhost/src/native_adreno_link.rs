@@ -16,8 +16,8 @@ use crate::gpulink;
 use crate::native_adreno::{
     AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, METHOD_BO_ALLOC, METHOD_BO_CPU_MAP,
     METHOD_BO_CPU_UNMAP, METHOD_BO_FREE, METHOD_BO_IMPORT, METHOD_BO_MAP, METHOD_CLOSE_QUEUE, METHOD_CREATE_QUEUE,
-    METHOD_GET_DEVICE_INFO, METHOD_GET_METADATA, METHOD_GET_STATUS, METHOD_GET_TIMESTAMP, METHOD_QUERY,
-    METHOD_SET_METADATA, METHOD_SUBMIT, METHOD_SUBMIT_MANIFEST_FLEX, METHOD_WAIT_FENCE,
+    METHOD_GET_DEVICE_INFO, METHOD_GET_METADATA, METHOD_GET_STATUS, METHOD_GET_TIMESTAMP, METHOD_NOTE, METHOD_QUERY,
+    METHOD_SET_METADATA, METHOD_SET_PRIORITY, METHOD_SUBMIT, METHOD_SUBMIT_MANIFEST_FLEX, METHOD_WAIT_FENCE,
 };
 use crate::native_adreno_backend::{KgslBackend, NativeAdrenoSession};
 use crate::native_adreno_kgsl::recv_fd_msg;
@@ -33,6 +33,11 @@ const K_IO_RETURN_BUSY: i32 = 0xe000_02d5_u32 as i32;
 const MAP_MEMORY: u32 = 15;
 const IMPORT_SURFACE: u32 = 16;
 const CLOSE_SESSION: u32 = 17;
+/// `NativeAdrenoAbiNote`: kind, count, then up to 30 words.
+const NOTE_WORDS: usize = 30;
+const NOTE_BYTES: usize = 8 + NOTE_WORDS * 4;
+/// `NativeAdrenoAbiPriority` levels UniXNU's driver takes (KGSL's own context priorities are 0..=15).
+const MAX_PRIORITY: u32 = 15;
 
 fn le_u32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
@@ -85,6 +90,11 @@ struct Connection {
     opened: bool,
     cpu_tokens: BTreeSet<u32>,
     metadata: BTreeMap<u64, Vec<u8>>,
+    /// Method 17's last `(foreground, background)`: kept for the connection. KGSL fixes a draw context's priority
+    /// when it is created, so it does not move a running queue.
+    priority: Option<(u32, u32)>,
+    /// Method 18 notes received (a client's diagnostics; their words are not kept).
+    notes: u64,
 }
 
 /// Dispatch one `gpulink::Request` (+ optional `SCM_RIGHTS` fd) into a [`NativeAdrenoSession`].
@@ -170,6 +180,9 @@ fn dispatch_method<B: KgslBackend>(
         METHOD_WAIT_FENCE | METHOD_BO_CPU_UNMAP => (Some(16), 0),
         METHOD_BO_CPU_MAP => (Some(8), 16),
         METHOD_SUBMIT | METHOD_SUBMIT_MANIFEST_FLEX => (None, 8),
+        METHOD_SET_PRIORITY => (Some(8), 0),
+        METHOD_NOTE => (Some(NOTE_BYTES), 0),
+        // 19 (SUBMIT_MANIFEST) and 20 (GET_SURFACE_GEN) stay unsupported: clients fall back to 5 and 21 on this reply.
         _ => return K_IO_RETURN_UNSUPPORTED,
     };
     if rq.scalars_in != 0
@@ -188,6 +201,21 @@ fn dispatch_method<B: KgslBackend>(
         METHOD_GET_DEVICE_INFO => {
             let info = session.device_info();
             struct_out.extend_from_slice(&encode_device_info(&info));
+            K_IO_RETURN_SUCCESS
+        }
+        METHOD_SET_PRIORITY => {
+            let (foreground, background) = (le_u32(struct_in, 0), le_u32(struct_in, 4));
+            if foreground > MAX_PRIORITY || background > MAX_PRIORITY {
+                return K_IO_RETURN_BAD_ARGUMENT;
+            }
+            connection.priority = Some((foreground, background));
+            K_IO_RETURN_SUCCESS
+        }
+        METHOD_NOTE => {
+            if le_u32(struct_in, 4) as usize > NOTE_WORDS {
+                return K_IO_RETURN_BAD_ARGUMENT;
+            }
+            connection.notes += 1;
             K_IO_RETURN_SUCCESS
         }
         METHOD_GET_STATUS => {
@@ -659,6 +687,54 @@ mod tests {
         let rp = dispatch_request(&mut session, &mut connection, 1, 7, &sub_req, &m21, None, &mut out);
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
         assert_eq!(le_u64(&out, 0), 1);
+    }
+
+    #[test]
+    fn answers_priority_and_notes_and_leaves_19_and_20_to_the_fallback() {
+        let mut session = NativeAdrenoSession::new(MockKgsl::default(), 9);
+        let mut connection = Connection::default();
+        let mut out = Vec::new();
+        let open_req = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::OPEN, ..Default::default() };
+        let rp = dispatch_request(&mut session, &mut connection, 1, 7, &open_req, &[], None, &mut out);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        fn call(
+            selector: u32,
+            input: &[u8],
+            session: &mut NativeAdrenoSession<MockKgsl>,
+            connection: &mut Connection,
+        ) -> i32 {
+            let rq = gpulink::Request {
+                magic: gpulink::MAGIC,
+                op: gpulink::METHOD,
+                selector,
+                client: 1,
+                key: 7,
+                struct_in_size: input.len() as u32,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            dispatch_request(session, connection, 1, 7, &rq, input, None, &mut out).result
+        }
+
+        let mut prio = [0u8; 8];
+        prio[0..4].copy_from_slice(&1u32.to_le_bytes());
+        prio[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(call(METHOD_SET_PRIORITY, &prio, &mut session, &mut connection), K_IO_RETURN_SUCCESS);
+        assert_eq!(connection.priority, Some((1, 2)));
+        prio[0..4].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(call(METHOD_SET_PRIORITY, &prio, &mut session, &mut connection), K_IO_RETURN_BAD_ARGUMENT);
+        assert_eq!(call(METHOD_SET_PRIORITY, &prio[..4], &mut session, &mut connection), K_IO_RETURN_BAD_ARGUMENT);
+
+        let mut note = [0u8; NOTE_BYTES];
+        note[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(call(METHOD_NOTE, &note, &mut session, &mut connection), K_IO_RETURN_SUCCESS);
+        note[4..8].copy_from_slice(&31u32.to_le_bytes());
+        assert_eq!(call(METHOD_NOTE, &note, &mut session, &mut connection), K_IO_RETURN_BAD_ARGUMENT);
+        assert_eq!(connection.notes, 1);
+
+        // NativeMetal V2 falls back from 19 to 5 on exactly this reply.
+        assert_eq!(call(19, &[0u8; 8], &mut session, &mut connection), K_IO_RETURN_UNSUPPORTED);
+        assert_eq!(call(20, &[0u8; 8], &mut session, &mut connection), K_IO_RETURN_UNSUPPORTED);
     }
 
     #[test]
