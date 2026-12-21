@@ -3295,8 +3295,15 @@ samples. Backoff covered 2,134 background threads at that point and 2,442 at
 105.4 °C five seconds later. The SoC then fell to 89.2 °C. A separate rise to
 104.6 °C preceded the GPU host's out-of-memory errors and abort.
 
-The background ceiling now reaches 192 at SoC heavy pressure and refreshes
-while hot. On all native profiles, cooldown or a foreground promotion
+The background ceiling reaches 192 at SoC heavy pressure and refreshes while
+hot, with a 1 s sustained heavy dwell before clamping and a 5 s cooldown
+before releasing so brief video/UI spikes do not oscillate `/proc` scans;
+trapping pressure remains immediate and descendant scans run on a dedicated
+worker thread off the thermal loop. Foreground media, Now Playing, Live
+Activity/widget, camera and audio processes (`MediaRemoteUI`, `mediaremoted`,
+`WidgetRenderer_`, `chronod`, `MobileSafari`, `com.apple.WebKi`,
+`cameracaptured`, `Camera`, `coreaudiod`, `avconferenced`) stay excluded from
+background clamps. On all native profiles, cooldown or a foreground promotion
 restores each thread's prior ceiling. If another scheduler changed the
 ceiling during backoff, its value becomes the new baseline. Host tests cover
 these changes, the reported temperature sequence, new thread coverage and GPU
