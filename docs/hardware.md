@@ -3956,6 +3956,21 @@ creating a replacement), and `MicLink::stop()` only unlinks the FIFOs when it ac
 
 **Microphone device opens ([#453](https://github.com/akshaynexus/OneiOS/issues/453), [#460](https://github.com/akshaynexus/OneiOS/issues/460), host-tested, not booted).** The Fold5 and S25 Ultra logs on 0.1.108 show `audiomxd: pcm REFUSED` with errno 13. Duplicate dispatch entries passed Darwin `O_NONBLOCK` (0x4) to a Linux flag check before opening either FIFO. Both devices now use the translated flags. Only iPhone `/usr/libexec/audiomxd` can open the private, single-link, owner-only FIFOs. Verify `audiomxd: pcm opened` and `audiomxd: demand opened` after staging the updated iKernel, then check recorded audio.
 
+**Short native recordings** ([S24 Ultra](https://github.com/akshaynexus/OneiOS/issues/467),
+[S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).
+On 0.1.110 both FIFOs opened. Shared Android input took about five seconds to start,
+leaving short recordings with zero frames. Native 48 kHz mono capture now requests
+low latency and exclusive sharing when iOS asks for the microphone. The helper closes
+shared MMAP before start and can reuse AAudio's AudioRecord fallback. A failed start,
+disconnect or three empty reads can retry the standard path until STOP. Hosted capture,
+`ONEIOS_AUDIO_MMAP=off` or `shared`, and `ONEIOS_AUDIO_PERF=none` retain shared input.
+
+Stage `bin/oneios-audio`. Check `microphone open` for `low latency asked` and
+`sharing exclusive, mmap 1` where available. Check `opened and started in N ms`
+before STOP, a nonzero `mic PCM peak` while speaking, positive frames to iOS and
+audible playback of a short Voice Memo. A device limited to shared input may still
+open slowly.
+
 ### iKernel: VirtualAudio's sources are refused (fix-ikernel-mic-sources, 2026-12-19; host-tested, not booted)
 
 **What VirtualAudio does** (read in 24B156's `VirtualAudio.plugin`): for a recording route it reads the device's

@@ -40,7 +40,8 @@
 //!
 //! Input: a reader thread opens and starts the microphone's stream (off the main loop: an open took 5 s in a session,
 //! fix-mic-open-thread), then reads it in periods of 240 frames (blocking AAudioStream_read) and sends each one to
-//! xnuhost. A STOP during the open closes the stream when the open returns.
+//! xnuhost. iKernel tries an exclusive low-latency input on demand, then the shared AudioRecord path used by hosted
+//! virtio-snd. A STOP during an open closes the stream when the open returns and cancels any remaining attempts.
 //!
 //! Host speaker volume (fix-audio-volume, 2026-11-22; native iKernel takeover, 2026-12-21): both hosted virtio-snd
 //! (Speaker hardware volume control in guest) and native iKernel stereo PCM (IDVL gain applied once in xnuhost or on
@@ -240,6 +241,13 @@ enum Start {
     ResumePassthrough,
 }
 
+/// An input retry belongs to the same recording. A fresh START may try the exclusive route again.
+#[derive(Clone, Copy)]
+struct MicOpen {
+    generation: u64,
+    try_exclusive: bool,
+}
+
 pub const fn frames_ms(f: u32) -> u32 {
     (f as u64 * 1000 / RATE as u64) as u32
 }
@@ -364,6 +372,8 @@ pub struct Settings {
     pub perf_mode: i32,
     /// ONEIOS_AUDIO_MMAP=exclusive|shared|off
     pub mmap_want: MmapWant,
+    /// The native microphone runs in its own helper. Hosted virtio-snd shares a helper with the speaker.
+    pub native_mic: bool,
     /// ONEIOS_AUDIO_PROBE_PREFILL=1: the AU_PROBE speaker stream is filled with silence (non-blocking writes, its
     /// whole buffer) before requestStart. Off by default (the S24 Ultra's probe is unchanged); the S26 Ultra's row of
     /// the host table sets it: there a stream started underfilled took 480 of 576 frames and never moved FramesRead
@@ -397,6 +407,7 @@ impl Settings {
                 "shared" => MmapWant::Shared,
                 _ => MmapWant::Off,
             },
+            native_mic: std::env::var("ONEIOS_MODE").as_deref() == Ok("ikernel"),
             probe_prefill: env_ms("ONEIOS_AUDIO_PROBE_PREFILL", 0, 0, 1) == 1,
         }
     }
@@ -1343,10 +1354,31 @@ impl Helper {
         }
     }
 
-    /// Opens the microphone stream (performance mode NONE, shared, MMAP off so audioserver never stalls waiting for
-    /// system_server's scheduling_policy). Tries VOICE_RECOGNITION first, then GENERIC, UNPROCESSED, CAMCORDER; if
-    /// mono fails on Samsung's Android 17 primary-in HAL, retries with stereo (downmixed to mono in `reader()`).
-    fn open_mic(&self, rate: u32, channels: u32) -> (Option<Arc<dyn AStream>>, String) {
+    /// The S24 and S26 Ultra (#467, #468) spent five seconds opening AudioRecord, longer than the entire recording.
+    /// AAudio considers MMAP only with LOW_LATENCY. Request it only on iKernel's first input demand, never at boot.
+    fn open_mic(&self, rate: u32, channels: u32, mic: MicOpen) -> (Option<Arc<dyn AStream>>, i32, String) {
+        let current = || self.in_gen.load(Ordering::Acquire) == mic.generation;
+        let s = &self.settings;
+        if s.native_mic
+            && rate == RATE
+            && channels == 1
+            && s.perf_mode == PERF_LOW_LATENCY
+            && s.mmap_want == MmapWant::Exclusive
+            && mic.try_exclusive
+            && current()
+        {
+            let preset = INPUT_PRESET_VOICE_RECOGNITION;
+            if let Some(st) = self.open_with(false, rate, channels, PERF_LOW_LATENCY, SHARING_EXCLUSIVE, preset) {
+                // AAudio can fall back to AudioRecord itself. Keep it and avoid another slow open. Never start a
+                // shared (or unidentifiable) MMAP endpoint, which requires system_server's scheduling_policy.
+                if st.sharing_mode() == SHARING_EXCLUSIVE || st.mmap_used() == 0 {
+                    return (Some(st), PERF_LOW_LATENCY, format!("preset {}", preset_name(preset)));
+                }
+                st.close();
+                eprintln!("oneios-audio: microphone: exclusive MMAP unavailable, closed shared stream before start");
+            }
+        }
+        // NONE excludes MMAP. Keep the hosted preset fallbacks and the stereo downmix for mono-rejecting HALs.
         let presets =
             [INPUT_PRESET_VOICE_RECOGNITION, INPUT_PRESET_GENERIC, INPUT_PRESET_UNPROCESSED, INPUT_PRESET_CAMCORDER];
         let mut attempts: Vec<(u32, i32)> = presets.iter().map(|&p| (channels, p)).collect();
@@ -1356,16 +1388,19 @@ impl Helper {
             attempts.push((2, INPUT_PRESET_UNPROCESSED));
         }
         for (idx, (ch, preset)) in attempts.into_iter().enumerate() {
+            if !current() {
+                break;
+            }
             if let Some(st) = self.open_with(false, rate, ch, PERF_NONE, SHARING_SHARED, preset) {
                 let why = if idx == 0 {
                     format!("preset {}", preset_name(preset))
                 } else {
                     format!("preset {} {} ch (fallback #{idx})", preset_name(preset), ch)
                 };
-                return (Some(st), why);
+                return (Some(st), PERF_NONE, why);
             }
         }
-        (None, String::new())
+        (None, PERF_NONE, String::new())
     }
 
     /// The speaker's stream on the first path given (the header's 1, 2, 3); sets the ring's out_path. Also what was
@@ -1435,20 +1470,11 @@ impl Helper {
         (stream, asked, why)
     }
 
-    fn open_stream(
-        &self,
-        output: bool,
-        rate: u32,
-        channels: u32,
-        prefill: bool,
-        mic_gen: Option<u64>,
-    ) -> Option<Arc<dyn AStream>> {
-        // The speaker on its path; the microphone performance mode NONE, shared (with preset & channel fallback).
-        let (stream, asked, why) = if output {
-            self.open_speaker(rate, channels)
-        } else {
-            let (st, why) = self.open_mic(rate, channels);
-            (st, PERF_NONE, why)
+    fn open_stream(&self, rate: u32, channels: u32, prefill: bool, mic: Option<MicOpen>) -> Option<Arc<dyn AStream>> {
+        let output = mic.is_none();
+        let (stream, asked, why) = match mic {
+            Some(mic) => self.open_mic(rate, channels, mic),
+            None => self.open_speaker(rate, channels),
         };
         let stream = stream?;
         let burst = stream.frames_per_burst();
@@ -1522,7 +1548,7 @@ impl Helper {
             stream.close();
             return None;
         }
-        if !output && mic_gen.is_some_and(|mine| self.in_gen.load(Ordering::Acquire) != mine) {
+        if mic.is_some_and(|m| self.in_gen.load(Ordering::Acquire) != m.generation) {
             stream.close();
             eprintln!("oneios-audio: microphone: opened after the guest's STOP: closed before requestStart");
             return None;
@@ -1543,7 +1569,10 @@ impl Helper {
                     path_name(out_path)
                 );
                 self.mmap_dead.store(true, Ordering::Relaxed);
-                return self.open_stream(output, rate, channels, false, None);
+                return self.open_stream(rate, channels, false, None);
+            }
+            if let Some(mic) = mic.filter(|_| asked == PERF_LOW_LATENCY) {
+                return self.open_stream(rate, channels, false, Some(MicOpen { try_exclusive: false, ..mic }));
             }
             return None;
         }
@@ -2150,13 +2179,16 @@ impl Helper {
             if !d.run.load(Ordering::Acquire) {
                 break;
             }
-            if n < 0 {
-                eprintln!("oneios-audio: microphone read: {}", self.aaudio.result_text(n));
+            if n <= 0 {
+                if n < 0 {
+                    eprintln!("oneios-audio: microphone read: {}", self.aaudio.result_text(n));
+                }
                 read_errors += 1;
+                // Three empty blocking reads (up to 600 ms) also catch an MMAP route that never starts delivering.
                 if n == AAUDIO_ERROR_DISCONNECTED || read_errors >= 3 {
                     if self.in_reconnects_since_read.load(Ordering::Relaxed) < 3 {
                         eprintln!(
-                            "oneios-audio: microphone disconnected/errored ({n}): reopening the microphone stream"
+                            "oneios-audio: microphone disconnected or stalled ({n}): reopening the microphone stream"
                         );
                         self.in_reopen.store(true, Ordering::Release);
                     } else {
@@ -2164,14 +2196,13 @@ impl Helper {
                     }
                     break;
                 }
-                self.report(false, libc::EIO);
-                std::thread::sleep(Duration::from_millis(20));
+                // An error report ends capture in xnuhost. Only send it once the reconnect budget is exhausted.
+                if n < 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 continue;
             }
             read_errors = 0;
-            if n == 0 {
-                continue;
-            }
             self.in_reconnects_since_read.store(0, Ordering::Relaxed);
             let got = (n as usize).min(IN_PERIOD - have);
             if got < want as usize {
@@ -2253,6 +2284,7 @@ impl Helper {
             d
         };
         let Some(d) = d else { return };
+        d.run.store(false, Ordering::Release);
         if output {
             self.ring().guest_on = false;
         } else {
@@ -2261,7 +2293,6 @@ impl Helper {
             // instead of stalling the helper's main loop (and Speaker PCM) for up to 200 ms.
             d.stream.request_stop();
         }
-        d.run.store(false, Ordering::Release);
         self.ring_more.notify_all();
         if let Some(t) = locked(if output { &self.out_thread } else { &self.in_thread }).take() {
             let _ = t.join();
@@ -2340,7 +2371,7 @@ impl Helper {
             self.in_want_channels.store(channels, Ordering::Relaxed);
             return self.start_mic(rate, channels);
         }
-        let Some(stream) = self.open_stream(output, rate, channels, start == Start::PrefillProbe, None) else {
+        let Some(stream) = self.open_stream(rate, channels, start == Start::PrefillProbe, None) else {
             return libc::EIO;
         };
         if output {
@@ -2403,7 +2434,9 @@ impl Helper {
     /// read it (reader). Always says how long the open and start took.
     fn mic_thread(self: Arc<Helper>, mine: u64, rate: u32, channels: u32) {
         let t0 = time::monotonic_s();
-        let stream = self.open_stream(false, rate, channels, false, Some(mine));
+        let mic =
+            MicOpen { generation: mine, try_exclusive: self.in_reconnects_since_read.load(Ordering::Relaxed) == 0 };
+        let stream = self.open_stream(rate, channels, false, Some(mic));
         let took_ms = ((time::monotonic_s() - t0) * 1000.0) as u64;
         let Some(stream) = stream else {
             eprintln!("oneios-audio: microphone: no stream after {took_ms} ms");

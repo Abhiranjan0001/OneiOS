@@ -2963,6 +2963,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   capture (5 ms mono periods), written as stereo S16LE with at most two iOS input cycles queued; 200 ms without a
   request stops it. `ONEIOS_IKERNEL_MIC=0` makes no FIFOs (iOS then has no input);
   `ONEIOS_IKERNEL_MIC_HEADROOM_DB` (default 18) sets the headroom. The FIFOs are removed at the end of the session.
+  For native 48 kHz mono demand the helper first requests exclusive, low-latency input.
+  Shared MMAP is rejected before start. AAudio's standard AudioRecord fallback is usable
+  directly. Failed starts, disconnects or three empty reads retry with standard capture,
+  and STOP cancels pending retries. See [microphone checks](../drivers/audio/README.md).
 - Zero-copy GPU scanout link (`scanout_link.rs`, `runtime/ikernel-gpuhost/PROTOCOL.md`): bound and listening on
   `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.
   With `ikernel-hdr=1`, [native HDR presentation](hdr.md) negotiates AB30 and tests a disposable
