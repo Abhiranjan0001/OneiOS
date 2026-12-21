@@ -262,7 +262,9 @@ client's fallback probe, are not logged):
 `BO_CPU_MAP` serves any owned buffer, mapped on the GPU or not yet: UniXNU's
 driver takes the CPU view right after `BO_ALLOC` and calls `BO_MAP` last. Both
 views share the backing made at `BO_ALLOC`, and the CPU lease keeps `BO_FREE`
-away until `BO_CPU_UNMAP`.
+away until `BO_CPU_UNMAP`. The backing is padded to a 16 KiB guest page for the
+CPU view, but only the allocated bytes are mapped at the GPU address, so buffers
+placed 4 KiB apart do not overlap.
 
 Submit dependencies are the host's CPU waits on a submit's `wait_fence`
 before the work reaches KGSL. Fence waits are the guest's Method 6 waits.

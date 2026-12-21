@@ -143,3 +143,17 @@ iOS's log (`ioslog show ... --subsystem org.unixnu.nativemetal`) gave the cause,
 - V2 also reports `MTLBinaryArchive is unsupported` (not fatal).
 
 Logs: `out/session-logs/2026-12-22-x710-nativemetal-v2-compositor/` (local).
+
+### Second compositor run: V2 draws the Lock Screen (2026-12-22)
+
+With 4848cc5f's gpu-host (CI run 50900526537) and the same V2 add-on, backboardd ran on V2 without an abort: one
+NativeAdreno client submitting (137 submits in 11.5 s, 0 failed, fence waits 1.7 ms at most) and the scanout at
+119 frames a second to the panel. The owner saw the Lock Screen and Home Screen drawn, with glitches in the dock.
+iOS's own screenshot (power + volume up) came out white. The refusal lines named the rest:
+
+- 16 x `File exists (os error 17)` on `BO_MAP` (`method 3`): the host padded each owned buffer to a 16 KiB guest page
+  and mapped the padded size at the GPU address, while V2 places buffers 4 KiB apart, so a buffer such as a 28 KiB
+  mipmapped texture ran into the next buffer's address and its map failed (the dock's missing textures, a guess).
+  Fixed: the memfd stays padded to 16 KiB for the client's CPU view (`backing_bytes`), and only the allocated bytes
+  are mapped and imported at the GPU address.
+- 1 x `scoped import IOVA does not match BO mapping base` on a method 5 submit with an IOSurface; not fixed yet.

@@ -216,7 +216,11 @@ const IOCTL_KGSL_GPU_COMMAND: u32 = iowr(KGSL_IOC_TYPE, 0x4a, size_of::<KgslGpuC
 
 struct KgslBo {
     id: u32,
+    /// Bytes mapped at the GPU address (and at the same host address): what the client allocated, 4 KiB pages.
     mmapsize: usize,
+    /// Bytes of `backing`, rounded up to a 16 KiB guest page for the client's CPU view. Only the first
+    /// `mmapsize` are mapped on the GPU, so a buffer never reaches into the GPU address of the next one.
+    backing_bytes: u64,
     mapped_ptr: Option<*mut c_void>,
     gpuaddr: Option<u64>,
     backing: Option<OwnedFd>,
@@ -366,6 +370,7 @@ impl RealKgslBackend {
             KgslBo {
                 id: req.id,
                 mmapsize: info.size as usize,
+                backing_bytes: 0,
                 mapped_ptr: None,
                 gpuaddr: Some(info.gpuaddr),
                 backing: None,
@@ -882,15 +887,16 @@ impl KgslBackend for RealKgslBackend {
         if req.contiguous != 0 {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "CPU backing cannot promise contiguous pages"));
         }
-        let bytes = req.bytes.next_multiple_of(CPU_MAP_PAGE);
-        let backing = make_cpu_backing(bytes)?;
+        let backing_bytes = req.bytes.next_multiple_of(CPU_MAP_PAGE);
+        let backing = make_cpu_backing(backing_bytes)?;
         let handle = self.next_handle;
         self.next_handle += 1;
         self.bos.insert(
             handle,
             KgslBo {
                 id: 0,
-                mmapsize: bytes as usize,
+                mmapsize: req.bytes as usize,
+                backing_bytes,
                 gpuaddr: None,
                 mapped_ptr: None,
                 backing: Some(backing),
@@ -925,6 +931,7 @@ impl KgslBackend for RealKgslBackend {
             KgslBo {
                 id: 0,
                 mmapsize: bytes as usize,
+                backing_bytes: bytes,
                 gpuaddr: None,
                 mapped_ptr: None,
                 backing: Some(backing),
@@ -996,7 +1003,7 @@ impl KgslBackend for RealKgslBackend {
             .as_ref()
             .filter(|_| bo.surface_offset.is_none())
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "BO has no shareable CPU mapping"))?;
-        Ok((backing.try_clone()?, bo.mmapsize as u64))
+        Ok((backing.try_clone()?, bo.backing_bytes))
     }
 
     fn free_bo(&mut self, backend_handle: u64) -> io::Result<()> {
