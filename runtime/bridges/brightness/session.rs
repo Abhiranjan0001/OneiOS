@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 /// Default slider-scale dim ceiling (`0..=FULL`) applied while an OLED panel is in Always-On Display (AOD) mode.
-/// Matches `runtime/xnuhost/src/ikernel_host/bridge.rs` (`AOD_DIM_LEVEL = 4096`, ~0.4% squared luminance; dimmer
-/// CoreBrightness `brightness-nits` requests pass through untouched).
+/// About 0.4% on the squared curve. Dimmer CoreBrightness requests pass through
+/// as long as the panel can distinguish them from its off level.
 pub const AOD_DIM_LEVEL_DEFAULT: u32 = 4096;
 
 /// Three-state display power model matching `ikernel` `MSG_POWER` / `hostlink::power_mode`:
@@ -290,6 +290,10 @@ struct Panel {
 }
 
 impl Panel {
+    fn at_floor(&self, level: u32, linear: bool) -> bool {
+        map(level, linear, self.floor, self.ceiling) == self.floor
+    }
+
     fn trace(&self, what: &str, value: &str) {
         if let Some(trace) = &self.trace {
             trace(what, value);
@@ -843,6 +847,19 @@ impl Bright {
             }
             return;
         }
+        if self.info.aod_supported && self.panel.at_floor(level, linear) {
+            // CoreBrightness can finish the lock fade on either side of
+            // IDPW. A zero or a low positive value rounded to the same node
+            // value as Off must not erase a live OLED clock. Explicit Off
+            // and output caps are separate power and safety requests.
+            if s.power == DisplayPower::Aod {
+                return;
+            }
+            if s.power == DisplayPower::On && !self.panel.at_floor(s.target, s.linear) {
+                s.lit_level = s.target;
+                s.lit_linear = s.linear;
+            }
+        }
         s.from = s.level;
         s.target = level.min(FULL);
         s.linear = linear;
@@ -874,7 +891,7 @@ impl Bright {
     /// - `Off`: sleeps the touch/pen ICs (unless `ONEIOS_TSP_OFF=0`; hardware DT2W `aot_enable,1` remains active), then
     ///   drops the panel to its floor while retaining the pre-off brightness level for wake.
     /// - `Aod`: on OLED / LTPO panels (`info.aod_supported`), caps the panel to `aod_dim_level` (while still honoring
-    ///   even dimmer CoreBrightness `brightness-nits`), preserves the pre-AOD brightness level for wake, and keeps the
+    ///   dimmer CoreBrightness levels above the panel floor), preserves the pre-AOD brightness for wake, and keeps the
     ///   touch IC awake for instant tap-to-wake and power-button wake. On non-OLED LCD panels, safely falls back to
     ///   `Off` so an LCD backlight is never left lit while locked.
     /// - `On`: removes any AOD cap, restores the pre-off / pre-AOD brightness when needed, and wakes the touch/pen ICs.
@@ -915,14 +932,21 @@ impl Bright {
                     }
                 }
                 DisplayPower::Aod => {
-                    if prev == DisplayPower::On {
+                    if prev == DisplayPower::On && !self.panel.at_floor(s.target, s.linear) {
                         s.lit_level = s.target;
                         s.lit_linear = s.linear;
                     }
-                    if prev == DisplayPower::Off && self.info.panel && s.target == 0 && s.lit_level != 0 {
-                        s.from = s.level;
-                        s.target = s.lit_level;
-                        s.linear = s.lit_linear;
+                    if self.info.panel && self.panel.at_floor(s.target, s.linear) {
+                        // The fade arrived first. Reuse the last lit target
+                        // under the AOD cap, or the configured dim level when
+                        // there is no earlier non-dark sample.
+                        if self.panel.at_floor(s.lit_level, s.lit_linear) {
+                            s.target = self.panel.aod_dim_level;
+                            s.linear = false;
+                        } else {
+                            s.target = s.lit_level;
+                            s.linear = s.lit_linear;
+                        }
                     }
                     s.aod_cap = Some(self.panel.aod_dim_level);
                     if self.info.panel {

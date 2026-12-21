@@ -6405,6 +6405,29 @@ levels on an active AOD-capable panel for up to 8 ms. The regression replays
 that pair and checks for a single panel write. Power and thermal caps remain
 immediate. Sixteen bridge and four native brightness tests passed.
 
+### OLED lock fades and Always On Display
+
+On the SM-S928B (24C69, runtime 0.1.110), the power key went down at
+90189.850, a linear level of 232 was logged at 90190.891 and the AOD
+request followed at 90193.028. The 1 Hz request stayed active until
+90241.377. The log records neither the last small brightness steps nor
+the light emitted by the panel.
+
+In a host replay on the S24 Ultra's 1–12750 range, a fade reaching the
+floor immediately before AOD kept the panel at 1. The bridge now restores
+the last lit target under the existing AOD limit. With the standard
+4096 slider cap a bright target becomes 51. A subsequent linear 232 maps
+to 46 and stays there through a late zero. A linear 1 also rounds to the
+off step and is ignored during AOD. True Off still sets 1. The same
+test covers the S23 Ultra 1–612 range, a stricter output cap, wake and
+One UI restoration. The [brightness bridge](../runtime/bridges/brightness/README.md)
+uses the existing OLED detection and overrides.
+
+Host-tested only, not booted. On a phone, check a readable clock past the
+lock fade and through the next minute, then tap and use the power key to
+wake. With AOD disabled in Settings, check that locking blanks the panel.
+Physical refresh and luminance require a device measurement.
+
 ### S24 Ultra panel policy, Boot 35
 
 On 2026-12-14 the SM-S928B requested dimmed AOD at 319946.659 and woke at

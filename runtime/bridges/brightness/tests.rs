@@ -793,6 +793,64 @@ fn temporary_output_cap_preserves_latest_linear_brightness_on_wake() {
 }
 
 #[test]
+fn oled_aod_survives_floor_levels_before_and_after_entry_and_respects_output_limits() {
+    let _hw = crate::hw::settings_lock();
+    for (model, top, active, dim) in [("SM-S928B", 12750, 13152, 232), ("SM-S918U1", 612, 22165, 120)] {
+        let tmp = Tmp::new(model);
+        let panel = tmp.path("panel0-backlight");
+        mkdir(&panel);
+        put(&panel, "max_brightness", &format!("{top}\n"));
+        put(&panel, "brightness", "80\n");
+        let (sent, received) = std::sync::mpsc::channel();
+        let b = Bright::open(&Options {
+            backend: Backend::Samsung,
+            device_model: Some(model.into()),
+            backlight_dir: Some(tmp.0.clone()),
+            touch_dir: Some(tmp.path("no-touch")),
+            no_als: true,
+            trace: Some(Arc::new(move |event, value| {
+                if event == "panel" {
+                    sent.send(value.parse::<u32>().unwrap()).unwrap();
+                }
+            })),
+            ..Options::default()
+        })
+        .unwrap();
+        let next = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+        let cap = map(AOD_DIM_LEVEL_DEFAULT, false, 1, top);
+        let visible = map(dim, true, 1, top);
+        assert!(1 < visible && visible < cap);
+        // Both an explicit zero and a tiny nonzero request can land on
+        // the same panel step as Off. The fade can precede the AOD edge.
+        b.set_native(active, true, 0);
+        assert_eq!(next(), map(active, true, 1, top));
+        b.set_native(0, true, 0);
+        assert_eq!(next(), 1);
+        b.display_aod(Some("IDPW"));
+        assert_eq!(next(), cap);
+        b.set_native(dim, true, 0);
+        assert_eq!(next(), visible);
+        b.set_native(1, true, 0);
+        b.set_native(0, false, 500);
+        b.display_aod(Some("brightness.sock"));
+        // Output caps still win. Removing one should restore the last
+        // visible dim value, even after a late fade or repeat AOD edge.
+        b.set_output_cap(Some(0));
+        assert_eq!(next(), 1);
+        b.set_output_cap(None);
+        assert_eq!(next(), visible);
+        b.display(true, Some("wake"));
+        assert_eq!(next(), map(active, true, 1, top));
+        b.display_aod(Some("again"));
+        assert_eq!(next(), cap);
+        b.display(false, Some("real off"));
+        assert_eq!(next(), 1);
+        b.close();
+        assert_eq!(next(), 80);
+    }
+}
+
+#[test]
 fn paired_aod_edges_preserve_linear_wake_target_and_output_cap() {
     let _hw = crate::hw::settings_lock();
     let tmp = Tmp::new("paired-aod");
