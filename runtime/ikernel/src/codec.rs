@@ -1192,6 +1192,9 @@ fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> Fram
     options
 }
 
+const AIRPLAY_NEGOTIATION: &str = "NegotiationDetails";
+const AIRPLAY_HEVC_ID: &str = "com.apple.videotoolbox.videoencoder.hevc";
+
 // Hosted edit 13 (OneiOSCodecProps.h). The same table drives esup, eset/emul and ecop.
 // An array (DataRateLimits) has no PropertyType entry in the supported dictionary.
 const ENCODER_PROPERTIES: &[(&str, &str)] = &[
@@ -1219,10 +1222,21 @@ struct EncoderProperties {
     numbers: HashMap<&'static str, f64>,
     hints: HashMap<&'static str, String>,
     limit_bps: u32,
+    // Only the HEVC mirroring client can negotiate a per-picture trailer.
+    airplay_flags: Option<bool>,
 }
 
 impl EncoderProperties {
     fn set(&mut self, codec: u32, name: &str, list: &PropertyList<'_>, index: usize) {
+        if name == AIRPLAY_NEGOTIATION {
+            if let Some(enabled) = &mut self.airplay_flags {
+                // FLS alone means an empty feature list. The value can exceed
+                // the 128-byte limit for property names. No allocation needed.
+                *enabled = list.collection(index, 5, 1).is_some_and(|s| !s.is_empty() && s != b"FLS")
+                    || list.collection(index, 6, 2).is_some_and(|s| !s.is_empty() && s != b"\0F\0L\0S");
+            }
+            return;
+        }
         let Some((key, kind)) = encoder_properties(codec).find(|&(key, _)| key == name) else {
             return;
         };
@@ -2367,6 +2381,7 @@ enum SessionEvent {
 struct EncodeFrameItem {
     force_key: bool,
     restore: bool,
+    airplay_flags: bool,
     bitrate: u32,
     frame_id: i64,
     host_pts_us: i64,
@@ -3290,6 +3305,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
             }
             SessionEvent::EncodedPacket { pts, flags, data } => {
                 let mut avcc = Vec::with_capacity(data.len() + 64);
+                let mut last_nal = 0;
                 let mut picture = false;
                 let mut first_slice = None;
                 let mut idr = false;
@@ -3360,6 +3376,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                             key = true;
                         }
                     }
+                    last_nal = avcc.len();
                     avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                     avcc.extend_from_slice(nal);
                 }
@@ -3369,6 +3386,14 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         g.enc_frames.iter().position(|f| f.host_pts_us == pts).and_then(|pos| g.enc_frames.remove(pos))
                     };
                     if let Some(frame) = matched {
+                        if frame.airplay_flags {
+                            // The receiver strips a flags byte from the last NAL.
+                            // Include it in that NAL's length or it strips picture
+                            // data instead. A zero advertises no optional fields.
+                            let length = avcc.len() - last_nal - 4 + 1;
+                            avcc[last_nal..last_nal + 4].copy_from_slice(&(length as u32).to_be_bytes());
+                            avcc.push(0);
+                        }
                         if pending_restore.is_some_and(|t| pts >= t) {
                             // AVC SetDPB needs an IDR. A HEVC receiver can also
                             // restart at a clean random-access picture (CRA).
@@ -3459,6 +3484,7 @@ struct Client {
     queue: Arc<Mutex<GuestQueue>>,
     decode_codecs: u32,
     encode_codecs: u32,
+    avconferenced: bool,
     backend_name: String,
     pool: Arc<ReadonlyPool>,
     io: Arc<LinkIo>,
@@ -3468,7 +3494,7 @@ struct Client {
 }
 
 impl Client {
-    fn open(socket_path: &[u8]) -> Result<Self, i32> {
+    fn open(socket_path: &[u8], sender: &CStr) -> Result<Self, i32> {
         let sock = connect_unix_stream(socket_path).ok_or(kIOReturnNoDevice)?;
         if !send_all_blocking(sock.as_raw_fd(), &ocdc_message(MSG_HELLO, 0, &OCDC_VERSION.to_le_bytes())) {
             return Err(kIOReturnError);
@@ -3525,6 +3551,7 @@ impl Client {
             queue: Arc::new(Mutex::new(GuestQueue { queue_addr: 0, notify_port: 0 })),
             decode_codecs,
             encode_codecs,
+            avconferenced: sender == c"/usr/libexec/avconferenced",
             backend_name,
             pool,
             io,
@@ -3833,7 +3860,9 @@ impl Client {
             let k3 = p.string("VTRating");
             let v3 = p.integer(400);
             let k4 = p.string("CMClassImplementationID");
-            let v4 = p.string(id);
+            // AVConference asks for this exact HEVC implementation by name.
+            // The codec mask above still requires a working host encoder.
+            let v4 = p.string(if self.avconferenced && is_hevc(*fourcc) { AIRPLAY_HEVC_ID } else { id });
             entries.push(p.dict(&[(k0, v0), (k1, v1), (k2, v2), (k3, v3), (k4, v4)]));
         }
         let list = p.array(&entries);
@@ -3929,6 +3958,7 @@ impl Client {
         let s = self.sessions.entry(h.uuid).or_insert_with(|| Session::new(codec, encoder));
         s.codec = codec;
         s.encoder = encoder;
+        s.properties.airplay_flags = (self.avconferenced && encoder && is_hevc(codec)).then_some(false);
         let mut p = Plist::default();
         let k = p.string("VTHostBuildVersion");
         let label = format!("OneiOS ikernel ({})", self.backend_name);
@@ -3956,7 +3986,8 @@ impl Client {
         let mut entries = vec![(name, desc)];
         if let Some(s) = self.sessions.get(&h.uuid).filter(|s| encoder && s.encoder) {
             let rw = p.string("ReadWrite");
-            for (key, kind) in encoder_properties(s.codec) {
+            let negotiation = s.properties.airplay_flags.map(|_| (AIRPLAY_NEGOTIATION, ""));
+            for (key, kind) in encoder_properties(s.codec).chain(negotiation) {
                 let name = p.string(key);
                 let desc = if kind.is_empty() {
                     p.dict(&[(k_rw, rw)])
@@ -4367,6 +4398,7 @@ impl Client {
         g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
             force_key: options.force_key,
             restore: options.restore,
+            airplay_flags: s.properties.airplay_flags == Some(true),
             bitrate: s.bitrate,
             frame_id,
             host_pts_us: 0,
@@ -4427,6 +4459,7 @@ impl Client {
         g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
             force_key: true,
             restore: false,
+            airplay_flags: false,
             bitrate: 0,
             frame_id: tile_id,
             host_pts_us: tile_id,
@@ -4563,6 +4596,12 @@ pub fn reset_after_fork() {
 
 /// Opens an `AppleVideoToolboxParavirtualizationUserClient` (`IOServiceOpen` type `0`).
 pub fn open_user_client(connect_type: u32) -> Result<u64, i32> {
+    // SAFETY: the executable path is set before guest code opens IOKit.
+    let sender = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+    open_client_for_sender(connect_type, sender)
+}
+
+fn open_client_for_sender(connect_type: u32, sender: &CStr) -> Result<u64, i32> {
     if connect_type != 0 {
         return Err(kIOReturnBadArgument);
     }
@@ -4570,7 +4609,7 @@ pub fn open_user_client(connect_type: u32) -> Result<u64, i32> {
     if path.is_empty() {
         return Err(kIOReturnNoDevice);
     }
-    let client = Client::open(&path)?;
+    let client = Client::open(&path, sender)?;
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     clients_table().lock().unwrap_or_else(PoisonError::into_inner).insert(handle, Arc::new(Mutex::new(client)));
     Ok(handle)
@@ -4853,6 +4892,27 @@ mod tests {
         assert_eq!(rate.limit, 2_500_000);
         assert_eq!(rate.next(1_000_000, false), 1_000_000);
         assert_eq!(rate.next(0, false), 1_000_000);
+    }
+
+    #[test]
+    fn airplay_flags_require_negotiated_features_and_are_session_local() {
+        let mut p = Plist::default();
+        let long = p.string(&"FLS1".repeat(40));
+        let empty = p.string("");
+        let bare = p.string("FLS");
+        let invalid = p.integer(42);
+        let mut receiver = EncoderProperties { airplay_flags: Some(false), ..Default::default() };
+        let mut ordinary = EncoderProperties::default();
+        for (id, expected) in
+            [(long, true), (empty, false), (long, true), (bare, false), (long, true), (invalid, false)]
+        {
+            let bytes = p.encode(id).unwrap();
+            let list = PropertyList::parse(&bytes).unwrap();
+            receiver.set(cc(b"hvc1"), "NegotiationDetails", &list, id);
+            ordinary.set(cc(b"hvc1"), "NegotiationDetails", &list, id);
+            assert_eq!(receiver.airplay_flags, Some(expected));
+            assert_eq!(ordinary.airplay_flags, None);
+        }
     }
 
     #[test]
@@ -5192,6 +5252,9 @@ mod tests {
                             // Return CRA on the retry and the second loss report.
                             // All other non-initial pictures are TRAIL_R.
                             let nal = if matches!(enc_feeds, 4 | 5) { 21 } else { 1 };
+                            if enc_feeds == 3 {
+                                coded.extend_from_slice(&[0, 0, 0, 1, 2, 1, 0x11]);
+                            }
                             coded.extend_from_slice(&[0, 0, 1, nal << 1, 1, 0xaa]);
                         } else if tiles || mirroring {
                             coded.extend_from_slice(&[0, 0, 1, 0x40, 1, 0x0c, 1]);
@@ -5458,10 +5521,10 @@ mod tests {
         server.join().unwrap();
     }
 
-    fn open_streaming_test_client(path: &str) -> (u64, u64, u64) {
+    fn open_streaming_test_client(path: &str, sender: &CStr) -> (u64, u64, u64) {
         let cpath = CString::new(path).unwrap();
         set_socket(&cpath);
-        let handle = open_user_client(0).expect("open_user_client");
+        let handle = open_client_for_sender(0, sender).expect("open_user_client");
 
         let req0 = MethodRequest {
             selector: 0,
@@ -5519,12 +5582,22 @@ mod tests {
     #[test]
     fn airplay_hevc_retries_lost_slices_and_returns_independent_samples() {
         let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        verify_hevc_stream(c"/usr/libexec/avconferenced", true);
+        verify_hevc_stream(c"/usr/libexec/replayd", false);
+    }
+
+    fn verify_hevc_stream(sender: &CStr, airplay: bool) {
         let path = temp_sock_path("mirror");
         let server = spawn_mock_host(&path);
-        let (handle, send, queue) = open_streaming_test_client(&path);
+        let (handle, send, queue) = open_streaming_test_client(&path, sender);
         let uuid = [0x38; 16];
         let surface = 9006;
         install_streaming_test_surface(surface);
+        send_guest_msg(handle, send, &VtWriter::new(cc(b"encs"), FLAG_REQUEST, &uuid, 0).into_bytes(), &[]);
+        let encs = dequeue_guest(queue);
+        let names = find_param(&encs, cc(b",enc")).unwrap().value;
+        let id = b"com.apple.videotoolbox.videoencoder.hevc";
+        assert_eq!(names.windows(id.len()).any(|name| name == id), airplay);
         let mut add = VtWriter::new(cc(b"+enc"), FLAG_REQUEST, &uuid, 1);
         add.s32(cc(b",cod"), cc(b"hvc1") as i32);
         send_guest_msg(handle, send, &add.into_bytes(), &[]);
@@ -5534,6 +5607,10 @@ mod tests {
         send_guest_msg(handle, send, &start.into_bytes(), &[]);
         assert_eq!(parse_vt_header(&dequeue_guest(queue)).unwrap().msg_type, cc(b"Epba"));
         assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+        send_guest_msg(handle, send, &VtWriter::new(cc(b"esup"), FLAG_REQUEST, &uuid, 4).into_bytes(), &[]);
+        let supported = dequeue_guest(queue);
+        let props = PropertyList::parse(find_param(&supported, cc(b",sup")).unwrap().value).unwrap();
+        assert_eq!(props.dictionary().unwrap().any(|(k, _)| k == "NegotiationDetails"), airplay);
         let acknowledge = |msg: &[u8], kind| {
             let h = parse_vt_header(msg).unwrap();
             assert_eq!(h.msg_type, kind);
@@ -5546,6 +5623,24 @@ mod tests {
         // for another IDR just because the recovery picture was a CRA.
         for id in 1..=6 {
             let mut properties = Plist::default();
+            if id == 2 || id == 5 {
+                // A list containing just the FLS marker negotiates no features.
+                let key = properties.string("NegotiationDetails");
+                let value = properties.string(if id == 2 { "FLS1" } else { "FLS" });
+                let set = if id == 2 {
+                    let mut set = VtWriter::new(cc(b"emul"), FLAG_REQUEST, &uuid, 5);
+                    let entries = properties.dict(&[(key, value)]);
+                    assert!(set.plist(cc(b",pro"), &properties, entries));
+                    set
+                } else {
+                    let mut set = VtWriter::new(cc(b"eset"), FLAG_REQUEST, &uuid, 6);
+                    assert!(set.plist(cc(b",key"), &properties, key));
+                    assert!(set.plist(cc(b",val"), &properties, value));
+                    set
+                };
+                send_guest_msg(handle, send, &set.into_bytes(), &[]);
+                assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+            }
             if id == 2 {
                 let key = properties.string("AverageBitRate");
                 let value = properties.integer(4_000_000);
@@ -5579,6 +5674,16 @@ mod tests {
             let depends = !matches!(id, 1 | 4 | 5);
             assert_eq!(sample_flag(sample, "DependsOnOthers"), Some(depends));
             assert_eq!(sample_flag(sample, "NotSync"), depends.then_some(true));
+            let payload = find_atom(sample, cc(b"sdat")).unwrap().body;
+            assert_eq!(find_atom(sample, cc(b"ssiz")).unwrap().body, (payload.len() as u32).to_le_bytes());
+            let mut last = payload;
+            if id == 3 {
+                assert_eq!(&payload[..7], &[0, 0, 0, 3, 2, 1, 0x11]);
+                last = &payload[7..];
+            }
+            assert_eq!(be32(last) as usize, last.len() - 4);
+            let trailer = airplay && (2..=4).contains(&id);
+            assert_eq!(&last[6..], if trailer { &[0xaa, 0][..] } else { &[0xaa][..] });
             acknowledge(&msg, cc(b"Eemt"));
         }
         assert_eq!(close_user_client(handle), kIOReturnSuccess);
@@ -5592,7 +5697,7 @@ mod tests {
         let path = temp_sock_path("enc");
         let (release_frame, gate) = std::sync::mpsc::channel();
         let server = spawn_mock_host_with_gate(&path, Some(gate));
-        let (handle, send_addr, queue_addr) = open_streaming_test_client(&path);
+        let (handle, send_addr, queue_addr) = open_streaming_test_client(&path, c"/usr/libexec/replayd");
 
         let uuid = [0x33u8; 16];
         // `encs` lists H.264 & HEVC; `jcap` returns -12908.

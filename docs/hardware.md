@@ -5883,7 +5883,9 @@ the phone).** No tile was coded, for two reasons ([codec README](../kernel/patch
 
 When `avconferenced` reports the slices a receiver kept, the native encoder
 requests a sync picture on the existing session. Even a report with no
-slices triggers recovery. The [codec test](port-handoff/airplay-codec.md#receiver-reports-of-missing-slices)
+slices triggers recovery. [Negotiated HEVC streams](port-handoff/airplay-codec.md#negotiated-hevc-frames)
+carry the final flags byte expected by the AirPlay receiver. This applies
+only to AVConference's HEVC stream. The [codec test](port-handoff/airplay-codec.md#receiver-reports-of-missing-slices)
 checks the refresh request, bitrate change, HEVC dependency flags and
 both NV12 planes. Host-tested only, phone not booted. Check sustained
 motion on the receiver and playback of a separately saved screen recording.

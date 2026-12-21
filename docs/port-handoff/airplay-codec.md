@@ -178,6 +178,27 @@ still exercises BGRA conversion, format changes and completion. These tests
 do not establish that an AirPlay receiver plays the stream or that ReplayKit
 saves a playable recording.
 
+### Negotiated HEVC frames
+
+[iDroid's receiver notes](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/guest/airplay/README.md)
+also describe a cause of black video. If the two ends negotiate features,
+the receiver reads and removes the final byte as field flags. Omitting it
+can cost the picture its last byte.
+
+When the host offers HEVC, the native bridge advertises that encoder to
+`/usr/libexec/avconferenced` under the identifier VideoProcessing requests.
+This client can set `NegotiationDetails` on its HEVC session. An empty
+string, `FLS` alone or a non-string clears the flags. A nonempty feature
+list enables a zero flags byte, meaning no additional fields. Each submitted
+frame keeps the setting it had at submission. Only the last NAL unit gains
+the byte, and both its length and the sample size include it.
+
+The same host test runs a six-picture sequence through the AVConference
+and ReplayKit client paths. It checks the advertised identifiers, property
+updates, a two-slice picture, the end of negotiation and the original
+ReplayKit bytes. HEIC tiles, AVC sessions and clients outside AVConference
+retain their existing framing. Host-tested only, phone not booted.
+
 ## Phone verification
 
 Stage the rebuilt native runtime with matching `bin/ikernel`,

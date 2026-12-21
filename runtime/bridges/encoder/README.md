@@ -13,6 +13,9 @@ An AirPlay report of missing slices now sends a sync request through the same
 codec socket and MediaCodec session. The [guest test](../../../docs/port-handoff/airplay-codec.md#receiver-reports-of-missing-slices)
 checks HEVC recovery after a missed request, including the response metadata
 and the packed contents of both NV12 planes. Host-tested only, phone not booted.
+The guest adds the [negotiated AirPlay flags](../../../docs/port-handoff/airplay-codec.md#negotiated-hevc-frames)
+when returning HEVC to AVConference. The helper sends the original Annex B
+stream for all clients.
 
 **State (2026-11-15, hevc-guest):** host and guest are built, and proven together on the PC as far as a PC boot goes
 (the kernel's codec archive brings the device up and publishes the service; `codec/README.md` has the boot's lines).
