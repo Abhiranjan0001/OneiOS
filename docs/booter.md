@@ -2947,7 +2947,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   after a full sweep or earlier when a download starts. Explicit discovery, peer traffic and
   service registrations use the full schedule. The [socket path](port-handoff/boot39-throughput.md)
   preserves TCP receive autotuning when Linux would clip a large buffer request.
-- Motion sensors (`sensors.rs`): onebridges::sensors (SSC over QRTR; light, pressure and proximity not opened). Only
+- Motion sensors (`sensors.rs`) use the same SSC worker as the environmental sensors.
+  On Always On Display, the [active motion subscriptions](hardware.md#native-motion-during-always-on-display)
+  select which streams stay open. A new `IDSR` during AOD takes effect without waking
+  the display. Full Off still pauses the hub and On restores the configured streams. Only
   what iOS asks for with `IDSR`, at most at its interval (`IDTM` + `IDSN`); the accelerometer as the gravity vector in
   g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla. Orientation (sensor 5) is sent when it changes, from
   gravity with iDroid's 60-degree hysteresis, whenever iOS asks for it (backboardd does at boot), even with

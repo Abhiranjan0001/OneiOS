@@ -5,7 +5,8 @@
 //! accelerometer/gyroscope/magnetometer and fused 6-DOF device motion ('IDDM') are rate-limited to their asked
 //! interval, while physical device orientation ('IDSN' sensor 5, UIDeviceOrientation 1..=6) is computed from gravity
 //! with 60-degree hysteresis (matching iDroid's MotionSensors) and sent immediately on change whenever iOS subscribes
-//! to Orientation, even while DeviceMotion and Accelerometer are off. Display-off pause stays in the SSC hub.
+//! to Orientation, even while DeviceMotion and Accelerometer are off. During AOD only motion streams needed
+//! by current subscriptions stay up. Display-off pause stays in the SSC hub.
 //!
 //! Units, iOS's (CoreMotion): the accelerometer is the gravity vector in g (face up on a table z = -1; Android reads
 //! the reaction to gravity, so the sign turns round), the gyroscope rad/s, the magnetometer microtesla. DeviceMotion
@@ -19,10 +20,10 @@ use std::sync::{Arc, Mutex};
 
 use onebridges::brightness::Bright;
 use onebridges::sensors::compass::CompassFusion;
-use onebridges::sensors::{self, Motion};
+use onebridges::sensors::{self, Motion, MotionDemand};
 use xh_core::{loge, logi};
 
-use super::panel::Panel;
+use super::panel::{Panel, PowerMode};
 use super::thermal_link::{Environment, EnvironmentalSample};
 use super::wire::{self, DeviceMotion, Sensor};
 
@@ -342,15 +343,47 @@ pub struct Rates {
     interval_us: [AtomicU32; Sensor::COUNT],
     last_ns: [AtomicU64; Sensor::COUNT],
     orientation_gen: AtomicU64,
+    // Serialize IDSR and IDPW on reconnect. Only panel control messages take
+    // this lock. The hub's sample delivery path still reads atomics alone.
+    aod_motion: Mutex<Option<MotionDemand>>,
 }
 
 impl Rates {
     pub fn set(&self, s: Sensor, interval_us: u32) {
+        let mut aod = self.aod_motion.lock().unwrap_or_else(|e| e.into_inner());
         self.interval_us[s.index()].store(interval_us, Ordering::Relaxed);
         self.last_ns[s.index()].store(0, Ordering::Relaxed);
         if s == Sensor::Orientation {
             self.orientation_gen.fetch_add(1, Ordering::Release);
         }
+        if let Some(current) = aod.as_mut() {
+            let next = self.demand();
+            if next != *current {
+                *current = next;
+                sensors::display_with_motion(true, next);
+            }
+        }
+    }
+
+    fn demand(&self) -> MotionDemand {
+        let compass = self.enabled(Sensor::CompassMotion);
+        let gyro = compass || self.enabled(Sensor::DeviceMotion) || self.enabled(Sensor::Gyro);
+        let mag = compass || self.enabled(Sensor::Magnetometer);
+        // The SSC worker assembles the current gyro/mag readings on each
+        // accelerometer event, including a raw gyro-only IDSR subscription.
+        let accel = gyro || mag || self.enabled(Sensor::Accelerometer) || self.enabled(Sensor::Orientation);
+        MotionDemand { accel, gyro, mag }
+    }
+
+    pub(super) fn display(&self, mode: PowerMode) {
+        let mut aod = self.aod_motion.lock().unwrap_or_else(|e| e.into_inner());
+        *aod = (mode == PowerMode::Aod).then(|| self.demand());
+        sensors::display_with_motion(mode != PowerMode::Off, aod.unwrap_or(MotionDemand::ALL));
+    }
+
+    #[cfg(test)]
+    pub(super) fn aod_motion(&self) -> Option<MotionDemand> {
+        *self.aod_motion.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn enabled(&self, s: Sensor) -> bool {
@@ -496,6 +529,27 @@ mod tests {
         assert_eq!(s[0], (Sensor::Accelerometer, [-0.0, -0.0, -1.0]), "face up: z = -1 g");
         assert_eq!(s[1], (Sensor::Gyro, [0.1, 0.2, 0.3]));
         assert_eq!(s.len(), 2, "no magnetometer: none sent");
+    }
+
+    #[test]
+    fn aod_preserves_each_raw_and_fused_subscription_including_its_delivery_clock() {
+        let rates = Rates::default();
+        assert_eq!(rates.demand(), MotionDemand::default());
+        let accel = MotionDemand { accel: true, ..Default::default() };
+        for (sensor, want) in [
+            (Sensor::Accelerometer, accel),
+            (Sensor::Gyro, MotionDemand { gyro: true, ..accel }),
+            (Sensor::Magnetometer, MotionDemand { mag: true, ..accel }),
+            (Sensor::DeviceMotion, MotionDemand { gyro: true, ..accel }),
+            (Sensor::Orientation, accel),
+            (Sensor::CompassMotion, MotionDemand::ALL),
+            (Sensor::AmbientLight, MotionDemand::default()),
+        ] {
+            rates.set(sensor, 20_000);
+            assert_eq!(rates.demand(), want, "{sensor:?}");
+            rates.set(sensor, 0);
+            assert_eq!(rates.demand(), MotionDemand::default());
+        }
     }
 
     #[test]

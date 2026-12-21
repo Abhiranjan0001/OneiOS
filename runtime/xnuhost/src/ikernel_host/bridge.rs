@@ -233,6 +233,7 @@ impl Bridge {
     pub fn new_with_control(cpus: usize, paths: Paths, control: Option<ControlReporter>) -> Arc<Bridge> {
         let rates = Arc::new(Rates::default());
         let r = rates.clone();
+        let power_rates = rates.clone();
         let bright: Arc<Mutex<Option<Arc<Bright>>>> = Arc::new(Mutex::new(None));
         let br = bright.clone();
         let kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>> = Arc::new(Mutex::new(None));
@@ -253,6 +254,7 @@ impl Bridge {
             }),
             Box::new(move |on, hz| {
                 let mode = super::panel::classify_power(on, hz);
+                power_rates.display(mode);
                 if let Some(c) = &control_power {
                     let is_aod = matches!(mode, super::panel::PowerMode::Aod);
                     let is_off = matches!(mode, super::panel::PowerMode::Off);
@@ -265,20 +267,17 @@ impl Bridge {
                 }
                 match mode {
                     super::panel::PowerMode::Off => {
-                        ssc::display(false);
                         if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             b.display_power(bright::DisplayPower::Off, Some("ikernel IDPW"));
                             b.set_output_cap(None);
                         }
                     }
                     super::panel::PowerMode::Aod => {
-                        ssc::display(true);
                         if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             b.display_power(bright::DisplayPower::Aod, Some("ikernel IDPW (AOD)"));
                         }
                     }
                     super::panel::PowerMode::On => {
-                        ssc::display(true);
                         if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             b.display_power(bright::DisplayPower::On, Some("ikernel IDPW"));
                             b.set_output_cap(None);
@@ -1309,6 +1308,57 @@ mod tests {
         assert_eq!(environmental_sensor_mask(|kind| kind == SensorKind::Accel), 0);
         assert_eq!(environmental_sensor_mask(|kind| kind == SensorKind::Proximity), 0b010);
         assert_eq!(environmental_sensor_mask(|kind| kind != SensorKind::Proximity), 0b101);
+    }
+
+    #[test]
+    fn panel_power_and_sensor_requests_select_only_needed_aod_streams() {
+        use wire::{PanelMsg, Sensor};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge::new(2, Paths::default());
+        bridge.environment.publish(super::super::thermal_link::EnvironmentalSample::light_daylight(150_000));
+        bridge.panel.connect(listener.local_addr().unwrap());
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
+        let rate = |sensor, interval_us| PanelMsg::SensorRate { sensor, interval_us };
+        let power = |refresh_hz| PanelMsg::Power { on: refresh_hz != 0, refresh_hz };
+        let mut deliver = |messages: &[PanelMsg], expected| {
+            for msg in messages {
+                server.write_all(&msg.encode()).unwrap();
+            }
+            // An ALS re-subscription replays the most recent reading on this
+            // same connection, after all preceding control messages ran.
+            server.write_all(&rate(Sensor::AmbientLight, 100_000).encode()).unwrap();
+            let mut response = [0u8; 40];
+            server.read_exact(&mut response).unwrap();
+            assert!(matches!(wire::ClientMsg::decode(&response[20..]), Ok(Some((wire::ClientMsg::Sensor { .. }, 20)))));
+            assert_eq!(bridge.rates.aod_motion(), expected);
+        };
+        let accel = ssc::MotionDemand { accel: true, ..Default::default() };
+        // S24 Ultra: DeviceMotion stops just before lock. Orientation stays subscribed.
+        deliver(
+            &[
+                rate(Sensor::Orientation, 1),
+                rate(Sensor::DeviceMotion, 16_667),
+                rate(Sensor::DeviceMotion, 0),
+                power(1),
+            ],
+            Some(accel),
+        );
+        deliver(&[rate(Sensor::CompassMotion, 20_000)], Some(ssc::MotionDemand::ALL));
+        deliver(
+            &[rate(Sensor::Gyro, 10_000), rate(Sensor::CompassMotion, 0)],
+            Some(ssc::MotionDemand { gyro: true, ..accel }),
+        );
+        deliver(&[rate(Sensor::Gyro, 0), rate(Sensor::Orientation, 0)], Some(ssc::MotionDemand::default()));
+        deliver(&[power(0), rate(Sensor::DeviceMotion, 50_000)], None);
+        assert!(!bridge.panel.is_on());
+        deliver(&[power(1)], Some(ssc::MotionDemand { gyro: true, ..accel }));
+        deliver(&[power(120), rate(Sensor::DeviceMotion, 0)], None);
+        assert!(bridge.panel.is_on() && !bridge.panel.is_aod());
+        bridge.panel.close();
     }
 
     #[test]

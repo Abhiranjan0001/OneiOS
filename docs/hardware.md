@@ -6108,6 +6108,33 @@ requires two matching frames to go from an upright orientation to flat, adding o
 20 Hz) for that transition only. Host-tested, not booted. Compare `sensors: orientation ->`, `sensors: 60 s`
 and `thermal: 30 s` under matched use before attributing any CPU or temperature change to this fix.
 
+### Native motion during Always On Display
+
+On the S23 Ultra, the panel reported 1 Hz at 8219.940 s and returned to
+120 Hz at 8685.734 s. The entire minute ending at 8551.545 s was in AOD.
+The hub reported 12,748 gyroscope samples and 3,000 magnetometer samples
+that minute, even with only orientation requested. The S24 Ultra also
+turned DeviceMotion off at 90191.494 s and entered AOD at 90193.028 s.
+It still reported a face-down orientation at 90194.797 s. The two
+one-minute windows that overlap this 48-second AOD interval each show
+14,223 gyroscope and 3,000 magnetometer samples.
+
+Previously the native bridge treated AOD as fully awake for every sensor.
+It now leaves the light, pressure and proximity listeners running and
+chooses motion streams from current iOS subscriptions. Orientation needs
+the accelerometer. DeviceMotion adds the gyroscope. CompassMotion uses
+both plus the magnetometer and its calibration. Raw gyro and
+magnetometer readings also need the accelerometer, which triggers delivery
+of a combined sample. A change in the requested set takes effect even
+while the panel stays dim. Wake restores the normal stream set.
+
+The host tests exercise the subscription mapping and send power, sensor
+and light requests over a panel connection. Phone not booted. Check a
+full `sensors: 60 s` interval between `panel power aod` and `panel power on`
+with no gyro, magnetometer or fused motion requests. Expect zero new gyro
+and magnetometer samples, working orientation changes and prompt motion
+and compass delivery on wake. No battery saving has been measured.
+
 ### Native iKernel Boot 21 sensor report attribution
 
 At `265066.227`, Boot 21 logged the same pair of unsolicited SSC error indications on all six clients, with sample
@@ -6472,7 +6499,7 @@ immediate. Sixteen bridge and four native brightness tests passed.
 
 ### OLED lock fades and Always On Display
 
-On the SM-S928B (24C69, runtime 0.1.110), the power key went down at
+On the SM-S928B (staged image 24B156, runtime 0.1.110), the power key went down at
 90189.850, a linear level of 232 was logged at 90190.891 and the AOD
 request followed at 90193.028. The 1 Hz request stayed active until
 90241.377. The log records neither the last small brightness steps nor
@@ -6490,8 +6517,9 @@ uses the existing OLED detection and overrides.
 
 The [iKernel framebuffer](native-runtime.md#always-on-display-on-existing-v54-and-v68-registries)
 keeps the last surface during a lock while AOD is armed and accepts new clock
-frames. Guest VSync drops to 1 Hz and clock updates skip interactive Android
-performance hints. The host leaves the panel driver's own LTPO policy intact.
+frames. Guest VSync drops to 1 Hz, clock updates skip interactive Android
+performance hints and [unused motion streams pause](#native-motion-during-always-on-display).
+The host leaves the panel driver's own LTPO policy intact.
 
 Host-tested only, not booted. On a phone, check a readable clock past the
 lock fade and through the next minute, then tap and use the power key to
