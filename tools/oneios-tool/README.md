@@ -2771,6 +2771,10 @@ Local preparation of a stopped default V54 root also removes the contents of
 [retired boot directories](../../docs/port-handoff/fwprep.md#retired-boot-directories).
 Check-only runs leave the files untouched.
 
+The separate `fwprep locale` command handles the
+[legacy iPhone 14 GB sales region](../../docs/port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile)
+without altering V54 or custom identities.
+
 [`clockcheck`](../../docs/port-handoff/clockcheck.md) runs the signed guest test in the stopped
 takeover root with the installed kernel. It checks the 125/3 timebase, session identity,
 system and calendar services, a 10 ms wait and two local clock conversions. The result

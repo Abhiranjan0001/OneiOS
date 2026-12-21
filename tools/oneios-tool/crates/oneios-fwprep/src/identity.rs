@@ -147,29 +147,33 @@ pub fn derive_baseband_board_snum(seed: &[u8]) -> [u8; 4] {
     v.to_le_bytes()
 }
 
+pub(crate) fn real_dir(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
+    let mut dir = root.to_path_buf();
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    for part in relative.split('/') {
+        dir.push(part);
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
 /// Invalidate only regular MobileGestalt cache files under real guest directories.
 /// The guest is stopped for registry preparation. Keep symlinks, including a
 /// symlink in any parent directory, untouched.
 pub fn invalidate_mobilegestalt_cache(root: impl AsRef<Path>) -> Result<bool> {
-    fn real_dir(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
-        let mut dir = root.to_path_buf();
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            return None;
-        }
-        for part in relative.split('/') {
-            dir.push(part);
-            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-                return None;
-            }
-        }
-        Some(dir)
-    }
-
     fn invalidate(parent: &Path) -> Result<bool> {
         let Some(dir) = real_dir(parent, "Library/Caches") else { return Ok(false) };
         let file = dir.join("com.apple.MobileGestalt.plist");
-        if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
-            return Ok(false);
+        match file.symlink_metadata() {
+            Ok(m) if m.is_file() => (),
+            Ok(m) if m.is_symlink() => return Ok(false),
+            Ok(_) => return Err(crate::util::errorf!("{}: expected a regular cache file", file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(crate::util::path_err("stat", &file)(e)),
         }
         remove(file)?;
         Ok(true)

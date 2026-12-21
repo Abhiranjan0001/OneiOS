@@ -474,7 +474,7 @@ impl IdentityProfile {
 }
 
 // Values iBoot would fill in from syscfg; anything else left as a placeholder is dropped.
-fn default_fill(name: &str) -> Option<Vec<u8>> {
+pub(crate) fn default_fill(name: &str) -> Option<Vec<u8>> {
     match name {
         "serial-number" => Some(b"F2LXJ0NN0D27\0".to_vec()),
         "mlb-serial-number" => Some(b"C07D27000000000AB\0".to_vec()),

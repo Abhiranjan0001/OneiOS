@@ -1,5 +1,19 @@
 # Firmware preparation port
 
+## GB locale on the iPhone 14 profile
+
+[The legacy profile change](https://github.com/tiann/iDroid/commit/e59c2cf3)
+applies to the exact iPhone14,7 MPUX3 stock region and regulatory code
+`CH/A` and `A2649`. A GB locale switches those fields to `B/A` and
+`A2882`. Firmware preparation records ownership before invalidating
+MobileGestalt and atomically replacing the registry. Reapplying after a
+registry rebuild rechecks the pair. Only a change it owns is undone on
+leaving GB. A pre-existing UK identity, a custom model, a partial locale
+update and the OneiOS V54 profile keep their device settings.
+
+From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep -- locale:: identity:: registry::`
+passed 28 tests, including interruption and retry. Host only, not booted.
+
 ## Retired boot directories
 
 [The boot cleanup](https://github.com/tiann/iDroid/commit/674774ac)
