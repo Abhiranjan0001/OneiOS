@@ -70,18 +70,258 @@ pub struct HostFacts {
     pub props: bool,
 }
 
-/// Ephemeral defaults for an identified Android phone without a table row. A GPU
-/// node is evidence for probing, never evidence of a working 3D session.
+/// Inferred physical form factor for an unlisted phone's automatic profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormFactor {
+    Slab,
+    FoldBook,
+    FoldFlip,
+}
+
+impl FormFactor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FormFactor::Slab => "slab",
+            FormFactor::FoldBook => "fold-book",
+            FormFactor::FoldFlip => "fold-flip",
+        }
+    }
+}
+
+/// Ephemeral defaults and non-personal hardware snapshot for an identified Android phone without a table row.
+/// A GPU node is evidence for probing, never evidence of a working 3D session.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomaticProfile {
+    pub form_factor: FormFactor,
+    pub base: Option<&'static HostDevice>,
+    pub base_by: &'static str,
     pub gpu_probe: &'static str,
+    pub udmabuf: bool,
     pub panel: Option<(u32, u32)>,
+    pub panels: Vec<String>,
     pub backend: super::hw_backend::Backend,
+    pub ram_mib: Option<u32>,
+    pub cpu_isa: super::treble::CpuIsaInfo,
+    pub backlight: Option<String>,
+    pub wifi: Option<String>,
+    pub touch: Vec<String>,
+    pub soc: String,
+    pub platform: String,
+}
+
+/// Sanitizes an arbitrary hardware property/node name into a safe single-word `[A-Za-z0-9._-]` token.
+fn sanitize_token(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for b in raw.trim().bytes() {
+        if out.len() >= max_len {
+            break;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(char::from(b));
+            prev_dash = b == b'-';
+        } else if b.is_ascii_whitespace() && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn parse_panel_mode(mode: &str) -> Option<(u32, u32)> {
+    let (w, h) = mode.split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    ((240..=8192).contains(&w) && (240..=8192).contains(&h)).then_some((w, h))
+}
+
+fn is_near_square_inner(w: u32, h: u32) -> bool {
+    let lo = u64::from(w.min(h));
+    let hi = u64::from(w.max(h));
+    lo >= 1200 && lo * 100 >= hi * 72
+}
+
+fn matches_samsung_fold_codename(device: &str, lead: u8) -> bool {
+    let b = device.trim().as_bytes();
+    b.len() == 3
+        && b[0].eq_ignore_ascii_case(&lead)
+        && b[1].is_ascii_digit()
+        && matches!(b[2].to_ascii_lowercase(), b'q' | b's' | b'r')
+}
+
+fn is_samsung_host(facts: &HostFacts) -> bool {
+    facts.model.get(..3).is_some_and(|p| {
+        p.eq_ignore_ascii_case("SM-") || p.eq_ignore_ascii_case("SC-") || p.eq_ignore_ascii_case("SCG")
+    }) || facts.soc_manufacturer.eq_ignore_ascii_case("Samsung")
+}
+
+fn infer_form_factor(facts: &HostFacts, cards: &[super::treble::DrmCardInfo]) -> FormFactor {
+    if facts.model.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("SM-F9"))
+        || matches_samsung_fold_codename(&facts.device, b'q')
+    {
+        return FormFactor::FoldBook;
+    }
+    if facts.model.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("SM-F7"))
+        || matches_samsung_fold_codename(&facts.device, b'b')
+    {
+        return FormFactor::FoldFlip;
+    }
+    let parsed: Vec<(u32, u32)> = cards.iter().filter_map(|c| parse_panel_mode(&c.mode)).collect();
+    if cards.len() >= 2 {
+        if parsed.iter().any(|&(w, h)| is_near_square_inner(w, h)) {
+            return FormFactor::FoldBook;
+        }
+        return FormFactor::FoldFlip;
+    }
+    if let Some(&(w, h)) = parsed.first() {
+        if is_near_square_inner(w, h) {
+            return FormFactor::FoldBook;
+        }
+    }
+    FormFactor::Slab
+}
+
+fn table_form_factor(dev: &HostDevice) -> FormFactor {
+    if dev.name.starts_with("galaxy-fold") {
+        FormFactor::FoldBook
+    } else if dev.name.starts_with("galaxy-flip") {
+        FormFactor::FoldFlip
+    } else {
+        FormFactor::Slab
+    }
+}
+
+fn matches_soc_or_platform(dev: &HostDevice, facts: &HostFacts) -> bool {
+    let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
+    any_case(dev.socs, &facts.soc_model)
+        || any_case(dev.socs, &facts.machine)
+        || any_case(dev.platforms, &facts.platform)
+        || (!facts.compatible.is_empty()
+            && (dev.socs.iter().any(|n| compatible_has(&facts.compatible, n))
+                || dev.platforms.iter().any(|n| compatible_has(&facts.compatible, n))))
+}
+
+/// Picks the closest structural reference row from `TABLE` for an unlisted phone without copying any device-specific
+/// policy (`takeover`, `gpu=2d`, `clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or
+/// brightness caps).
+fn similar_base(facts: &HostFacts, form_factor: FormFactor) -> (Option<&'static HostDevice>, &'static str) {
+    // 1. Same form factor AND matching SoC/platform (newest matching foldable, flagship-first for slabs).
+    let exact_ff_soc = match form_factor {
+        FormFactor::FoldBook | FormFactor::FoldFlip => {
+            TABLE.iter().rev().find(|d| table_form_factor(d) == form_factor && matches_soc_or_platform(d, facts))
+        }
+        FormFactor::Slab => {
+            TABLE.iter().find(|d| table_form_factor(d) == FormFactor::Slab && matches_soc_or_platform(d, facts))
+        }
+    };
+    if let Some(dev) = exact_ff_soc {
+        return (Some(dev), "form-factor+soc");
+    }
+    // 2. Samsung foldables: newest Samsung foldable of the same form factor (e.g. Fold8 -> galaxy-fold7).
+    if matches!(form_factor, FormFactor::FoldBook | FormFactor::FoldFlip) && is_samsung_host(facts) {
+        if let Some(dev) =
+            TABLE.iter().rev().find(|d| table_form_factor(d) == form_factor && d.name.starts_with("galaxy-"))
+        {
+            return (Some(dev), "fold-family");
+        }
+    }
+    // 3. Same SoC/platform across the table (flagship rows appear first in TABLE).
+    if let Some(dev) = TABLE.iter().find(|d| matches_soc_or_platform(d, facts)) {
+        return (Some(dev), "soc");
+    }
+    // 4. Non-Samsung foldables: newest foldable of that form factor.
+    if matches!(form_factor, FormFactor::FoldBook | FormFactor::FoldFlip) {
+        if let Some(dev) = TABLE.iter().rev().find(|d| table_form_factor(d) == form_factor) {
+            return (Some(dev), "form-factor");
+        }
+    }
+    (None, "none")
 }
 
 impl AutomaticProfile {
+    /// Returns ONLY safe portable defaults for an automatic profile (never inheriting `takeover: true`, `gpu=2d`,
+    /// `clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps).
+    pub fn safe_config_defaults(&self) -> Vec<String> {
+        let mut out = vec![
+            format!("hw-backend={}", self.backend.name()),
+            "hw-backend-haptics=treble".to_owned(),
+            "hw-backend-fallback=1".to_owned(),
+        ];
+        if let Some((w, h)) = self.panel {
+            out.push(format!("panel-fallback={w}x{h}"));
+        } else if let Some(pf) =
+            self.base.and_then(|b| b.config.iter().find(|pair| pair.starts_with("panel-fallback=")))
+        {
+            out.push((*pf).to_owned());
+        }
+        if self.base.is_some_and(|b| b.config.contains(&"sensors-hz=20")) {
+            out.push("sensors-hz=20".to_owned());
+        }
+        if self.base.is_some_and(|b| b.config.contains(&"ram-session-reserve=2048M")) {
+            out.push("ram-session-reserve=2048M".to_owned());
+        }
+        out
+    }
+
+    /// Compact single-word `key=value` debug tokens for `xnuhost --host-info`, `xnuhost.log`, and tracker/issue reports.
+    /// Strictly non-personal and bounded to 323 bytes so the full `host-info:` line always fits within 400 bytes.
     pub fn summary(&self) -> String {
+        const SUMMARY_BUDGET: usize = 323;
         let panel = self.panel.map_or_else(|| "unknown".to_owned(), |(w, h)| format!("{w}x{h}"));
-        format!("gpu-probe={} panel={} backend={}", self.gpu_probe, panel, self.backend.name())
+        let base_name = self.base.map_or("none", |b| b.name);
+        let udmabuf = if self.udmabuf { "yes" } else { "no" };
+        let mut out = format!(
+            "form-factor={} base={} base-by={} gpu-probe={} udmabuf={} panel={} backend={} haptics=treble",
+            self.form_factor.as_str(),
+            base_name,
+            self.base_by,
+            self.gpu_probe,
+            udmabuf,
+            panel,
+            self.backend.name()
+        );
+        let mut push_opt = |token: String| -> bool {
+            if out.len() + 1 + token.len() <= SUMMARY_BUDGET {
+                out.push(' ');
+                out.push_str(&token);
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(mib) = self.ram_mib {
+            push_opt(format!("ram-mib={mib}"));
+        }
+        if let Some(isa) = self.cpu_isa.short_token() {
+            push_opt(format!("isa={isa}"));
+        }
+        if !self.soc.is_empty() {
+            push_opt(format!("soc={}", self.soc));
+        }
+        if !self.platform.is_empty() {
+            push_opt(format!("platform={}", self.platform));
+        }
+        if !self.panels.is_empty() {
+            let joined = self.panels.iter().take(2).cloned().collect::<Vec<_>>().join(",");
+            if !push_opt(format!("panels={joined}")) {
+                push_opt(format!("panels={}", self.panels[0]));
+            }
+        }
+        if let Some(ref bl) = self.backlight {
+            push_opt(format!("backlight={bl}"));
+        }
+        if let Some(ref wifi) = self.wifi {
+            push_opt(format!("wifi={wifi}"));
+        }
+        if !self.touch.is_empty() {
+            let joined = self.touch.iter().take(2).cloned().collect::<Vec<_>>().join(",");
+            if !push_opt(format!("touch={joined}")) {
+                push_opt(format!("touch={}", self.touch[0]));
+            }
+        }
+        out
     }
 }
 
@@ -98,17 +338,58 @@ impl HostFacts {
             return None;
         }
         let gpu = treble::probe_gpu(root, &Default::default());
-        let panel = treble::discover_drm_card(root).and_then(|card| {
-            let (w, h) = card.mode.split_once('x')?;
-            let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
-            ((240..=8192).contains(&w) && (240..=8192).contains(&h)).then_some((w, h))
+        let cards = treble::discover_drm_cards(root);
+        let panel = cards.first().and_then(|card| parse_panel_mode(&card.mode));
+        let panels: Vec<String> = cards
+            .iter()
+            .take(4)
+            .map(|card| {
+                let short_conn = card
+                    .connector
+                    .strip_prefix("card")
+                    .and_then(|rest| rest.split_once('-'))
+                    .map_or(card.connector.as_str(), |(_, tail)| tail);
+                let conn_tok = sanitize_token(short_conn, 16);
+                let mode_tok = sanitize_token(&card.mode, 16);
+                let mode_str = if mode_tok.is_empty() { "unknown" } else { mode_tok.as_str() };
+                format!("{conn_tok}:{mode_str}")
+            })
+            .collect();
+        let form_factor = infer_form_factor(self, &cards);
+        let (base, base_by) = similar_base(self, form_factor);
+        let cpu_isa = treble::probe_cpu_isa(root);
+        let touch = treble::discover_touch_names(root);
+        let meminfo_path = std::path::PathBuf::from(format!("{root}/proc/meminfo"));
+        let ram_mib = xh_core::fs::meminfo_value(&meminfo_path, "MemTotal")
+            .and_then(|bytes| u32::try_from(bytes >> 20).ok())
+            .filter(|&m| m > 0);
+        let backlight = treble::discover_backlight(root).and_then(|node| {
+            let name = node.brightness_path.parent()?.file_name()?.to_str()?;
+            let clean = sanitize_token(name, 24);
+            (!clean.is_empty()).then(|| format!("{clean}:{}", node.max_brightness))
         });
+        let wifi = treble::discover_wifi_iface(root).map(|w| sanitize_token(&w, 16)).filter(|w| !w.is_empty());
+        let raw_soc = if !self.soc_model.is_empty() { &self.soc_model } else { &self.machine };
+        let soc = sanitize_token(raw_soc, 24);
+        let platform = sanitize_token(&self.platform, 24);
         Some(AutomaticProfile {
+            form_factor,
+            base,
+            base_by,
             // The hosted backend's "software-2d" means no familiar device
             // node. iKernel may still find hardware via the system Vulkan ICD.
             gpu_probe: if matches!(gpu.accel, treble::GpuAccel::Software2d) { "unknown" } else { gpu.accel.name() },
+            udmabuf: gpu.udmabuf,
             panel,
+            panels,
             backend: treble::resolve_auto_backend(self, None),
+            ram_mib,
+            cpu_isa,
+            backlight,
+            wifi,
+            touch,
+            soc,
+            platform,
         })
     }
 }

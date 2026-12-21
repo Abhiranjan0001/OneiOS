@@ -277,10 +277,15 @@ each once; xnuhost of the staged runtime is asked, `runtime/bin/xnuhost --host-i
 other phone, since 2026-12-18: the preflight goes on and prints `Warning: Android takeover is not tested on this phone
 (...)`); `takeover=no` (a runtime up to 0.1.94, whose xnuhost refuses the session there) is refused; a runtime without `--host-info` (from before 2026-11-23) is refused, and so is one from before `takeover-stops=`
 when the image names it (xnuhost then refuses the conf); at least one cpufreq policy and the cell's temperature must be
-readable. The preflight then prints `Session mode: Android takeover (session-mode=takeover, from the app|the image's
+readable. The preflight then prints `Host profile: host-info: ...` (after reading `xnuhost --host-info`, including
+automatic-profile tokens such as `form-factor=`, `base=`, `base-by=`, `gpu-probe=`, `udmabuf=`, `panel=`,
+`panels=`, `backend=`, `haptics=`, `ram-mib=`, `isa=`, `backlight=`, `wifi=`, `touch=`, `soc=`, `platform=`,
+bounded under 400 bytes) and `Session mode: Android takeover (session-mode=takeover, from the app|the image's
 xnuhost.conf; host-info's line): iOS gets the touchscreen alone; Android's services stopped for the session: NAMES
 (from the default list|the image's xnuhost.conf (takeover-stops=...)); a CPU cap from the cell's temperature (50 C
-up); ...`.
+up); ...`. If `ONEIOS_REQUIRE_METAL=1` is passed while `xnuhost.conf` has `host-device=none`, preflight refuses
+with `automatic profile detection is off (host-device=none in xnuhost.conf). Remove host-device=none or set
+host-device=auto`.
 
 **The stop list** (`takeover-stops=`, takeover-stages 2026-11-23; the plan's stage 2b): services of One UI's zygote's
 restart list that no bridge of a session uses. Every return restarts that list already (section 6), so a stop adds no

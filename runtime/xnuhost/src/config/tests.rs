@@ -1632,7 +1632,10 @@ fn automatic_profiles_require_ikernel_and_hardware_metal() {
     let base = ["--image", &image, "--runtime", runtime.to_str().unwrap(), "--set", &hp, "--set", &hr];
     let mut raw = Config::new();
     args(&mut raw, &base).unwrap();
-    assert_eq!(raw.host_info_line().unwrap(), "host-info: device=automatic takeover=untested engine=ikernel metal=required gpu-probe=drm-amdgpu panel=1080x2340 backend=samsung");
+    assert_eq!(
+        raw.host_info_line().unwrap(),
+        "host-info: device=automatic takeover=untested engine=ikernel metal=required form-factor=slab base=none base-by=none gpu-probe=drm-amdgpu udmabuf=no panel=1080x2340 backend=samsung haptics=treble soc=s5e8865 panels=DSI-1:1080x2340"
+    );
     assert!(run(&base).unwrap_err().to_string().contains("ikernel-gpuhost"));
     fs::create_dir_all(runtime.join("bin")).unwrap();
     write(runtime.join("bin/ikernel-gpuhost"), "fixture");
@@ -1645,6 +1648,8 @@ fn automatic_profiles_require_ikernel_and_hardware_metal() {
     assert_eq!(c.panel_fallback, Some(PanelMode { width: 1080, height: 2340, hz: 0 }));
     assert_eq!(c.hw.all, Backend::Samsung);
     assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
+    assert!(c.hw.fallback_allowed());
+    assert!(c.host_line.contains("; defaults: hw-backend=samsung, hw-backend-haptics=treble, hw-backend-fallback=1, panel-fallback=1080x2340; read: "), "{}", c.host_line);
     for bad in [
         "gpu=2d",
         "engine=xnu",
@@ -1655,16 +1660,47 @@ fn automatic_profiles_require_ikernel_and_hardware_metal() {
     ] {
         assert!(run(&[&base[..], &["--set", bad]].concat()).is_err(), "{bad}");
     }
+    // Fold8 (SM-F976B / q8q / SM8850): gets galaxy-fold7 safe defaults (haptics=treble, sensors-hz=20, 2048M reserve)
+    // and its probed 2504x2256 panel-fallback without inheriting Fold7's ipsw-profile or boot-args.
+    write(&props, "ro.product.model=SM-F976B\nro.product.device=q8q\nro.soc.model=SM8850\nro.board.platform=canoe\n");
+    put("dev/kgsl-3d0", "");
+    put("dev/udmabuf", "");
+    put("sys/class/drm/card1-DSI-1/modes", "2504x2256\n");
+    put("sys/class/drm/card1-DSI-2/status", "connected\n");
+    put("sys/class/drm/card1-DSI-2/modes", "1080x2520\n");
+    let fold8 = run(&base).unwrap();
+    assert!(fold8.require_metal && fold8.host.is_none());
+    assert_eq!(fold8.panel_fallback, Some(PanelMode { width: 2504, height: 2256, hz: 0 }));
+    assert_eq!(fold8.hw.all, Backend::Samsung);
+    assert_eq!(fold8.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
+    assert!(fold8.hw.fallback_allowed());
+    assert_eq!(fold8.sensors_hz, 20);
+    assert_eq!(fold8.ram_session_reserve, 2048 << 20);
+    assert!(fold8.ipsw_profile.is_none());
+    assert_eq!(fold8.panel_rotate, PanelRotate::Auto);
+    assert!(
+        fold8.host_line.contains("form-factor=fold-book base=galaxy-fold7 base-by=fold-family"),
+        "{}",
+        fold8.host_line
+    );
+    // Explicit user override of hw-backend-haptics=samsung and sensors-hz=50 wins over automatic defaults.
+    let fold8_over =
+        run(&[&base[..], &["--set", "hw-backend-haptics=samsung", "--set", "sensors-hz=50"]].concat()).unwrap();
+    assert_eq!(fold8_over.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Samsung);
+    assert_eq!(fold8_over.sensors_hz, 50);
+    assert!(fold8_over.host_line.contains("hw-backend-haptics=treble not taken"), "{}", fold8_over.host_line);
+    let _ = fs::remove_dir_all(root.join("sys/class/drm/card1-DSI-2"));
     write(
         &props,
         "ro.product.model=Other\nro.product.device=other\nro.soc.model=SM8650\nro.board.platform=pineapple\n",
     );
-    put("dev/kgsl-3d0", "");
     put("sys/class/drm/card1-DSI-1/modes", "8193x10000\n");
     let c = run(&base).unwrap();
     assert!(c.host.is_none() && c.require_metal && c.host_line.contains("gpu-probe=kgsl-adreno"));
     assert_eq!(c.hw.all, Backend::Treble);
     assert_eq!(c.panel_fallback, None);
+    assert_eq!(c.sensors_hz, 20);
+    assert_eq!(c.ram_session_reserve, 2048 << 20);
     write(PathBuf::from(&image).join("xnuhost.conf"), "panel-fallback=1000x2000@90\nhw-backend=samsung\n");
     let c = run(&base).unwrap();
     assert_eq!(c.panel_fallback().hz, 90);

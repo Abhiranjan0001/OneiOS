@@ -355,11 +355,11 @@ fn follow_thread_with_exit(
 /// engine=ikernel: the whole session.
 pub fn main(config: &Config) -> i32 {
     let s = &config.ikernel;
-    if config.require_metal {
+    if !config.host_line.is_empty() {
         logi!("{}", config.host_line);
-        if let Some(warning) = config.takeover_untested_warning() {
-            logi!("{}", warning);
-        }
+    }
+    if let Some(warning) = config.takeover_untested_warning() {
+        logi!("{}", warning);
     }
     // 1. what iOS gets, while this process has one thread
     let cpus = claim_all_cpus();

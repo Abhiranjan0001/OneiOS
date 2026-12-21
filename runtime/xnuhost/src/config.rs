@@ -2599,7 +2599,7 @@ impl Config {
         }
         // engine=ikernel: no kernel, no disks, no guest RAM (finish_ikernel).
         if self.engine == Engine::Ikernel {
-            return self.finish_ikernel(&image);
+            return self.finish_ikernel(&image, &device);
         }
         if self.kernel.is_empty() {
             match exists(&self.image, "kernel.kc").or_else(|| exists(&self.image, "kernel.macho")) {
@@ -2620,8 +2620,15 @@ impl Config {
     /// command line's, the paths filled, the panel driven by DRM takeover at its own mode. Nothing of the hosted
     /// machine: no kernel, no disks and no guest RAM block (finish_ram does not run: ram=, ram-percent=, the fit, the
     /// lock and the prefault size a block this mode does not have; iOS's processes allocate like any Linux process).
-    fn finish_ikernel(&mut self, image: &Config) -> Result<(), ConfigError> {
+    fn finish_ikernel(&mut self, image: &Config, device: &Config) -> Result<(), ConfigError> {
         self.ikernel.merge_under(&image.ikernel);
+        take!(self, image, "ram-session-reserve", ram_session_reserve);
+        if !self.given("ram-session-reserve")
+            && !image.given("ram-session-reserve")
+            && device.given("ram-session-reserve")
+        {
+            self.ram_session_reserve = device.ram_session_reserve;
+        }
         if self.require_metal && self.ikernel.gpu_host != "auto" {
             return Err(ConfigError::new("automatic profiles require ikernel-gpu-host=auto"));
         }
@@ -2929,13 +2936,25 @@ impl Config {
                 }
                 if let Some(profile) = facts.automatic_profile(&self.host_root) {
                     self.require_metal = true;
-                    device.hw.all = profile.backend;
-                    if let Some((w, h)) = profile.panel {
-                        device.panel_fallback = Some(PanelMode { width: w, height: h, hz: 0 });
+                    let mut taken = Vec::new();
+                    for pair in profile.safe_config_defaults() {
+                        let Some((key, value)) = pair.split_once('=').filter(|(k, _)| k.len() < 64) else {
+                            continue;
+                        };
+                        if !device_key(key) || device.set(key, value).is_err() {
+                            continue;
+                        }
+                        if self.given_above(image, &over, key, value) {
+                            taken.push(format!("{pair} not taken (the command line or the image set gives it)"));
+                        } else {
+                            taken.push(pair);
+                        }
                     }
+                    let defaults = if taken.is_empty() { "none (today's)".to_owned() } else { taken.join(", ") };
                     self.host_line = format!(
-                        "host: automatic (untested), engine=ikernel metal=required {}; read: {}",
+                        "host: automatic (untested), engine=ikernel metal=required {}; defaults: {}; read: {}",
                         profile.summary(),
+                        defaults,
                         bhw::host_describe(&facts)
                     );
                     return Ok((device, auto_backend));

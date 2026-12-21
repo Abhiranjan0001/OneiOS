@@ -44,6 +44,29 @@ Host profile records:
 - `profiles/host-galaxy-fold7-sm8750.toml`
 - `profiles/host-galaxy-flip6-sm8650.toml`
 
+## Unlisted Foldables (Automatic Profile Similar-Base Matching)
+
+Unlisted book-style and clamshell foldables with a full Android identity (for example, Galaxy Z Fold8 `SM-F976` / `q8q`
+or non-Samsung foldables exposing dual built-in DRM connectors or a near-square inner panel) receive an untested
+automatic profile instead of falling back to an unrelated slab row:
+
+- **Form-factor detection (`runtime/bridges/hw/host_device.rs`)**: `SM-F9*` / `q<digit><q|s|r>` selects `fold-book`,
+  `SM-F7*` / `b<digit><q|s|r>` selects `fold-flip`, and non-Samsung multi-panel or near-square inner panels
+  (`min(w,h) >= 1200` and `min(w,h) * 100 >= max(w,h) * 72`) classify as `fold-book` (or `fold-flip` for dual-panel
+  clamshells). `treble::discover_drm_cards` probes all connected built-in connectors so both inner and cover modes are
+  reported in `panels=`.
+- **Similar-base matching**: unlisted Samsung book/flip foldables pick the newest Samsung foldable row of the same
+  form factor (`galaxy-fold7` or `galaxy-flip7`, `base-by=fold-family`); non-Samsung foldables match `form-factor+soc`
+  when the SoC is in the table, or fall back to the newest foldable row (`base-by=form-factor`).
+- **Safe portable defaults only**: an automatic foldable profile applies `hw-backend=samsung|treble`,
+  `hw-backend-haptics=treble`, `hw-backend-fallback=1`, its probed `panel-fallback` (falling back to the similar base's
+  `panel-fallback` only when DRM is unreadable), `sensors-hz=20`, and `ram-session-reserve=2048M`. It never inherits
+  `takeover: true`, `ipsw-profile=24B91034`, `panel-rotate`, `gpu=2d`, `clocks-top=oneui`, `boot-args-add`, `pen=auto`,
+  or brightness caps.
+- **Diagnostics**: `xnuhost --host-info`, `oneios_switch.sh --check` (`Host profile:`), `xnuhost.log`, and
+  `oneios-tool log summary` all record the automatic profile tokens (`form-factor=`, `base=`, `base-by=`, `panels=`,
+  `touch=`, `isa=`, `ram-mib=`, `backlight=`, `wifi=`, `udmabuf=`, `soc=`, `platform=`) for issue reports.
+
 ## Galaxy Z Fold5 measurements
 
 [Issue #453](https://github.com/akshaynexus/OneiOS/issues/453) records the following One UI mappings.

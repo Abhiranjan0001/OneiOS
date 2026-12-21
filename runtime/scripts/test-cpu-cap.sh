@@ -315,6 +315,7 @@ touch "$stage/runtime/bin/ikernel-gpuhost"
 chmod 700 "$stage/runtime/bin/ikernel-gpuhost"
 OUTPUT=$(mode_check hosted)
 contains 'MODE OK takeover'
+contains 'Host profile: host-info: device=automatic takeover=untested engine=ikernel metal=required'
 contains 'Display backend: drm (engine=ikernel'
 contains 'Warning: Android takeover is not tested'
 printf '%s\n' "$OUTPUT" | grep -Fx 'Automatic profile: iKernel with hardware Metal required' >/dev/null || fail 'missing app preflight acknowledgement'
@@ -330,16 +331,22 @@ done
 printf 'ikernel-gpu-host=auto\ngpu=auto\n' > "$stage/config/xnuhost.conf"
 OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover)
 contains 'Automatic profile: iKernel with hardware Metal required'
+contains 'Host profile: host-info: device=automatic'
 rm "$stage/config/xnuhost.conf" "$stage/runtime/bin/ikernel-gpuhost"
 printf 'host-info: device=automatic takeover=untested (old runtime)\n' > "$FIXTURE/host-info"
 if OUTPUT=$(mode_check hosted); then fail 'automatic profile accepted a missing Metal requirement'; fi
 contains 'require a runtime with iKernel and hardware Metal enforcement'
+printf 'host-info: device=none takeover=untested (host-device=none: detection off; read: no property area)\n' > "$FIXTURE/host-info"
+if OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail 'automatic switch accepted host-device=none'; fi
+contains 'automatic profile detection is off (host-device=none in xnuhost.conf). Remove host-device=none or set host-device=auto'
 printf 'host-info: device=galaxy-s25-ultra takeover=yes (matched)\n' > "$FIXTURE/host-info"
 if OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail 'automatic switch accepted a changed identity'; fi
 contains 'the automatic profile was not detected'
+contains 'host-info: device=galaxy-s25-ultra'
 OUTPUT=$(mode_check hosted)
 contains 'MODE OK hosted'
-echo 'automatic profile preflight test: pass (iKernel, DRM, Metal, conflicting engines, missing GPU host, named phone)'
+contains 'Host profile: host-info: device=galaxy-s25-ultra'
+echo 'automatic profile preflight test: pass (iKernel, DRM, Metal, conflicting engines, missing GPU host, host-device=none, named phone)'
 
 printf '%s\n' 'iKernel root needs preparation before takeover (local image)' 'unexpected second line' > "$FIXTURE/native-result"
 if OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover); then fail 'ambiguous preparation response passed'; fi

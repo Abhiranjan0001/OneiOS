@@ -794,7 +794,12 @@ engine_select() {
     # The app asks twice (read-only preflight, then the detached switch).
     # Never honour its automatic launch if identification changed in between.
     if [ "${ONEIOS_REQUIRE_METAL:-0}" = 1 ] && [ "$AUTOMATIC" != 1 ]; then
-        refuse "the automatic profile was not detected. Update the runtime and check host-device=auto"
+        case "$HOST_INFO" in
+            *"host-device=none"*)
+                refuse "automatic profile detection is off (host-device=none in xnuhost.conf). Remove host-device=none or set host-device=auto" ;;
+            *)
+                refuse "the automatic profile was not detected. Update the runtime and check host-device=auto (${HOST_INFO:-no host-info})" ;;
+        esac
     fi
     if [ -n "${ONEIOS_ENGINE:-}" ]; then
         ENGINE=$ONEIOS_ENGINE ENGINE_FROM="the app"
@@ -1516,6 +1521,7 @@ case "$MODE" in
         # for xnuhost's --host-info (ONEIOS_TEST_XNUHOST). Prints what the preflight prints; refuses as it refuses.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         read_host_info "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        [ -z "$HOST_INFO" ] || echo "Host profile: $HOST_INFO"
         session_mode_pick
         [ "$SMODE" = hosted ] || takeover_checks
         native_root_check
@@ -2566,6 +2572,7 @@ esac
 # switch leaves One UI exactly as it was.
 if [ -n "$T" ]; then
     stage_checks
+    [ -z "$HOST_INFO" ] || echo "Host profile: $HOST_INFO"
     engine_pick
     [ "$MODE" != --check ] || native_root_check
     echo "TEST ROOT: stage checks passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image $I_VERSION $I_BUILD format $I_FORMAT); nothing was started"
@@ -2628,6 +2635,7 @@ fi
 
 # The stage first: without a runtime that has xnuhost, that one line is the answer.
 stage_checks
+[ -z "$HOST_INFO" ] || echo "Host profile: $HOST_INFO"
 # The Galaxy A56: OneiOS has a GPU path there only for iOS 16.5 (20F66, its galaxy-a56
 # host row: gpu=2d). Another image (iOS 27, 24A446) is warned, never refused (the
 # owner's 2026-11-16 rule). Untested on an A56.

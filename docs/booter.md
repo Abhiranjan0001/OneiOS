@@ -2398,11 +2398,24 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   minimum; it does not write thermal, GPU, or power nodes.
 
 For a full Android identity without a named match, the line begins
-`host-info: device=automatic takeover=untested engine=ikernel metal=required`. The switch selects
-DRM takeover and records `control/base/require-metal` for that session. The environment flag
-`ONEIOS_REQUIRE_METAL=1` carries the requirement into xnuhost and the GPU host. Conflicting hosted,
-2D and disabled or custom GPU-host settings fail setup. Missing hardware readiness ends startup
-before iKernel launches. See [automatic profile graphics](gpu.md#automatic-profile-graphics).
+`host-info: device=automatic takeover=untested engine=ikernel metal=required` followed by single-word
+non-personal hardware tokens bounded under 400 bytes: `form-factor=slab|fold-book|fold-flip`,
+`base=<row|none>`, `base-by=form-factor+soc|fold-family|soc|form-factor|none`, `gpu-probe=<accel|unknown>`,
+`udmabuf=yes|no`, `panel=<WxH|unknown>`, `backend=samsung|treble`, `haptics=treble`, and (when readable)
+`ram-mib=<MiB>`, `isa=armv8.3+-pac|armv8.1/8.2-nopac|armv8.0-nopac`, `soc=<soc>`, `platform=<platform>`,
+`panels=<conn:mode,...>`, `backlight=<node:max>`, `wifi=<iface>`, and `touch=<name,...>`.
+An automatic profile selects a similar reference row from the host table (for example, an unlisted Galaxy Z Fold8
+`SM-F976` / `q8q` picks `galaxy-fold7` via `fold-family`) only for safe portable defaults (`hw-backend`,
+`hw-backend-haptics=treble`, `hw-backend-fallback=1`, probed `panel-fallback` or the base row's fallback,
+`sensors-hz=20`, and `ram-session-reserve=2048M`) and never inherits `takeover: true`, `gpu=2d`, `clocks-top=oneui`,
+`boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps.
+The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, records
+`control/base/require-metal`, and passes `ONEIOS_REQUIRE_METAL=1` into xnuhost and the GPU host. If
+`xnuhost.conf` sets `host-device=none` while an automatic launch is requested, the switch refuses with an
+explicit message pointing to `host-device=none`. `ikernel_host::run::main` logs the `host:` line on every
+iKernel session, and `oneios-tool log summary` prints it directly below `versions:`. Conflicting hosted, 2D,
+and disabled or custom GPU-host settings fail setup. Missing hardware readiness ends startup before iKernel
+launches. See [automatic profile graphics](gpu.md#automatic-profile-graphics).
 
 `xnuhost --host-info [--host-device ...] [--host-props FILE] [--config FILE]` prints one line and exits 0 (2 for a
 `host-device=` that names no row), without an image: `host-info: device=galaxy-s24-ultra takeover=yes (matched by
