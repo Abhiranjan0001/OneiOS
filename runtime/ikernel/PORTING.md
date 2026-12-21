@@ -341,6 +341,19 @@ The host suite checks both precisions and widths, all rounding modes, random
 encodings, boundary cases and full signal frames. Android linked. An older
 phone still needs a Safari run with no corresponding WebContent SIGILL.
 
+## Mach matching notifications for hotplug services
+
+The CarPlay digitizer in [iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663)
+needs live IOService iterators. A matching iterator now has its own tagged
+wake port in Rust IPC. Message 53 carries the iterator right and 72-byte
+header. A general-interest notification still carries its provider descriptor.
+Registration copyout activates both kinds, and releasing the last right
+withdraws unread callbacks. Registry object rights use both slot and generation.
+
+Host tests check the kernel and guest header sizes, coalescing, right cleanup
+and object replacement, alongside the existing modem and battery tests.
+Android linked. No receiver or phone was used.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex
