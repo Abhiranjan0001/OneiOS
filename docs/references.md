@@ -226,6 +226,7 @@ pin changed; the commits are those read. Taken since (fix/s24-fps-heat-camera, 2
 | Repo, commit read | Licence | What is in it for us |
 | --- | --- | --- |
 | [Droid-VM/NativeMetal](https://github.com/Droid-VM/NativeMetal) `935c468` (`wip/hackintosh`, 153 commits past our b0d6a07) | MIT | purgeable discard, single-sample default, system shader cache, YCbCr planes, wallpaper freeze, the cameracaptured reflection crash fix `3c46b5e` |
+| [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) `24d1597` (NativeMetal V2) | BSD-2-Clause-Patent | the direct Metal -> AIR -> NIR -> IR3 -> PM4 driver for Adreno 740/750 (no metal2vulkan, Turnip or LLVM); our KGSL backend and `pm4-runner --kgsl` patch it (`userland/nativemetal-v2/patches`, `docs/nativemetal-v2.md`) |
 | [Droid-VM/UniXNU](https://github.com/Droid-VM/UniXNU) `8789b8d` (`wip/hackintosh`, 32 past our 62d0b11) | BSD-2-Clause-Patent | the stack on metal2vulkan `555b13d5` (`421e982`); Turnip's submit split at command buffers (`fb9fb47`, the render-server start hang) |
 | [Droid-VM/UniXNU-droidvm](https://github.com/Droid-VM/UniXNU-droidvm) `283f251` (70 past our f9121cd) | BSD-2-Clause-Patent | virtio-media and virtio-snd on completion interrupts (`96e8c1f`, `793bb45`, `2cd4c8e`) |
 | [Droid-VM/virglrenderer](https://github.com/Droid-VM/virglrenderer) `2529a9f` (`wip/hackintosh`) | MIT | no guest queue in Android UI's KGSL ringbuffer (`5faa56f`) |

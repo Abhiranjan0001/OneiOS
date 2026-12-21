@@ -1,0 +1,1188 @@
+From a1bed1e4e3653eae64f3bf6d50744c71a395adfa Mon Sep 17 00:00:00 2001
+From: Abhiranjan0001 <Abhiranjan0001@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:35:51 +0530
+Subject: [PATCH 1/2] Add backend-android-kgsl, a Contract 1 backend over
+ Qualcomm KGSL
+
+The six Contract 1 primitives over /dev/kgsl-3d0 (GPUOBJ_ALLOC/INFO/FREE/SYNC, GPU_COMMAND, per-context timestamps, GPU_RESET_STAT faults) plus the direct calls runner-tablet makes on LinuxMsmBackend. BackendKind gains AndroidKgsl = 3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.toml                             |   1 +
+ rust/backend-android-kgsl/Cargo.toml   |  10 +
+ rust/backend-android-kgsl/src/ioctl.rs | 290 +++++++++
+ rust/backend-android-kgsl/src/lib.rs   | 815 +++++++++++++++++++++++++
+ schema/rust/src/resource.rs            |   2 +
+ 5 files changed, 1118 insertions(+)
+ create mode 100644 rust/backend-android-kgsl/Cargo.toml
+ create mode 100644 rust/backend-android-kgsl/src/ioctl.rs
+ create mode 100644 rust/backend-android-kgsl/src/lib.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 3a03be6..1c14239 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -5,6 +5,7 @@ members = [
+     "rust/metal-plan",
+     "rust/backend-linux-msm",
+     "rust/backend-xnu-adreno",
++    "rust/backend-android-kgsl",
+     "rust/runner-tablet",
+     "rust/harness-host",
+     "rust/native-metal-v2-ffi",
+diff --git a/rust/backend-android-kgsl/Cargo.toml b/rust/backend-android-kgsl/Cargo.toml
+new file mode 100644
+index 0000000..3392a74
+--- /dev/null
++++ b/rust/backend-android-kgsl/Cargo.toml
+@@ -0,0 +1,10 @@
++[package]
++name = "backend-android-kgsl"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++description = "Android /dev/kgsl-3d0 backend for NativeMetal (Adreno 740 under a Qualcomm KGSL kernel)"
++
++[dependencies]
++native-metal-schema = { path = "../../schema/rust" }
++metal-plan = { path = "../metal-plan" }
+diff --git a/rust/backend-android-kgsl/src/ioctl.rs b/rust/backend-android-kgsl/src/ioctl.rs
+new file mode 100644
+index 0000000..e659ebf
+--- /dev/null
++++ b/rust/backend-android-kgsl/src/ioctl.rs
+@@ -0,0 +1,290 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//! Qualcomm KGSL (`uapi/linux/msm_kgsl.h`) ioctl ABI, arm64 layout.
++//!
++//! The same layouts drive OneiOS's NativeAdreno host on the Galaxy Tab S9 (SM8550, Adreno 740).
++
++use core::mem::size_of;
++
++pub const KGSL_DEVICE_NODE: &str = "/dev/kgsl-3d0";
++pub const KGSL_IOC_TYPE: u32 = 0x09;
++
++const IOC_WRITE: u32 = 1;
++const IOC_READ: u32 = 2;
++
++const fn ioc(dir: u32, nr: u32, size: usize) -> u64 {
++    (((dir & 0x3) << 30) | (((size as u32) & 0x3FFF) << 16) | (KGSL_IOC_TYPE << 8) | (nr & 0xFF)) as u64
++}
++
++const fn kgsl_iow<T>(nr: u32) -> u64 {
++    ioc(IOC_WRITE, nr, size_of::<T>())
++}
++
++const fn kgsl_iowr<T>(nr: u32) -> u64 {
++    ioc(IOC_READ | IOC_WRITE, nr, size_of::<T>())
++}
++
++// Device properties (`KGSL_PROP_*`).
++pub const KGSL_PROP_DEVICE_INFO: u32 = 0x01;
++pub const KGSL_PROP_GPU_RESET_STAT: u32 = 0x09;
++pub const KGSL_PROP_UCHE_GMEM_VADDR: u32 = 0x13;
++pub const KGSL_PROP_HIGHEST_BANK_BIT: u32 = 0x17;
++pub const KGSL_PROP_UCHE_TRAP_BASE: u32 = 0x2f;
++
++// `KGSL_CTX_STAT_*`, the answer of `KGSL_PROP_GPU_RESET_STAT` for one context.
++pub const KGSL_CTX_STAT_NO_ERROR: u32 = 0;
++pub const KGSL_CTX_STAT_GUILTY_CONTEXT_RESET_EXT: u32 = 1;
++
++// Draw context flags: the set OneiOS's NativeAdreno host and Turnip's KGSL backend use.
++pub const KGSL_CONTEXT_SAVE_GMEM: u32 = 0x01;
++pub const KGSL_CONTEXT_NO_GMEM_ALLOC: u32 = 0x02;
++pub const KGSL_CONTEXT_PREAMBLE: u32 = 0x10;
++pub const KGSL_CONTEXT_DEFAULT_FLAGS: u32 = KGSL_CONTEXT_SAVE_GMEM | KGSL_CONTEXT_NO_GMEM_ALLOC | KGSL_CONTEXT_PREAMBLE;
++
++// Memory flags (`KGSL_MEMFLAGS_*`, `KGSL_CACHEMODE_*`).
++pub const KGSL_CACHEMODE_WRITECOMBINE: u64 = 0 << 26;
++pub const KGSL_CACHEMODE_WRITEBACK: u64 = 3 << 26;
++pub const KGSL_MEMFLAGS_IOCOHERENT: u64 = 1 << 31;
++
++// `struct kgsl_gpuobj_sync_obj.op`.
++pub const KGSL_GPUMEM_CACHE_CLEAN: u32 = 1;
++pub const KGSL_GPUMEM_CACHE_INV: u32 = 2;
++pub const KGSL_GPUMEM_CACHE_FLUSH: u32 = KGSL_GPUMEM_CACHE_CLEAN | KGSL_GPUMEM_CACHE_INV;
++
++// `struct kgsl_command_object.flags` and `struct kgsl_gpu_command.flags`.
++pub const KGSL_CMDLIST_IB: u32 = 1 << 0;
++pub const KGSL_OBJLIST_MEMOBJ: u32 = 1 << 3;
++pub const KGSL_CMDBATCH_SUBMIT_IB_LIST: u64 = 0x004;
++
++// `KGSL_TIMESTAMP_*` for `IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID`.
++pub const KGSL_TIMESTAMP_RETIRED: u32 = 2;
++
++#[repr(C)]
++#[derive(Debug)]
++pub struct KgslDeviceGetproperty {
++    pub kind: u32,
++    pub value: *mut core::ffi::c_void,
++    pub sizebytes: usize,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslDevinfo {
++    pub device_id: u32,
++    pub chip_id: u32,
++    pub mmu_enabled: u32,
++    pub gmem_gpubaseaddr: u64,
++    pub gpu_id: u32,
++    pub gmem_sizebytes: usize,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslDrawctxtCreate {
++    pub flags: u32,
++    pub drawctxt_id: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslDrawctxtDestroy {
++    pub drawctxt_id: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslGpuobjAlloc {
++    pub size: u64,
++    pub flags: u64,
++    pub va_len: u64,
++    pub mmapsize: u64,
++    pub id: u32,
++    pub metadata_len: u32,
++    pub metadata: u64,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslGpuobjFree {
++    pub flags: u64,
++    pub private: u64,
++    pub id: u32,
++    pub kind: u32,
++    pub len: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslGpuobjInfo {
++    pub gpuaddr: u64,
++    pub flags: u64,
++    pub size: u64,
++    pub va_len: u64,
++    pub va_addr: u64,
++    pub id: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslGpuobjSyncObj {
++    pub offset: u64,
++    pub length: u64,
++    pub id: u32,
++    pub op: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslGpuobjSync {
++    pub objs: u64,
++    pub obj_len: u32,
++    pub count: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct KgslCommandObject {
++    pub offset: u64,
++    pub gpuaddr: u64,
++    pub size: u64,
++    pub flags: u32,
++    pub id: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslGpuCommand {
++    pub flags: u64,
++    pub cmdlist: u64,
++    pub cmdsize: u32,
++    pub numcmds: u32,
++    pub objlist: u64,
++    pub objsize: u32,
++    pub numobjs: u32,
++    pub synclist: u64,
++    pub syncsize: u32,
++    pub numsyncs: u32,
++    pub context_id: u32,
++    pub timestamp: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslDeviceWaittimestampCtxtid {
++    pub context_id: u32,
++    pub timestamp: u32,
++    pub timeout: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct KgslCmdstreamReadtimestampCtxtid {
++    pub context_id: u32,
++    pub kind: u32,
++    pub timestamp: u32,
++}
++
++pub const IOCTL_KGSL_DEVICE_GETPROPERTY: u64 = kgsl_iowr::<KgslDeviceGetproperty>(0x02);
++pub const IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID: u64 = kgsl_iow::<KgslDeviceWaittimestampCtxtid>(0x07);
++pub const IOCTL_KGSL_DRAWCTXT_CREATE: u64 = kgsl_iowr::<KgslDrawctxtCreate>(0x13);
++pub const IOCTL_KGSL_DRAWCTXT_DESTROY: u64 = kgsl_iow::<KgslDrawctxtDestroy>(0x14);
++pub const IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID: u64 = kgsl_iowr::<KgslCmdstreamReadtimestampCtxtid>(0x16);
++pub const IOCTL_KGSL_GPUOBJ_ALLOC: u64 = kgsl_iowr::<KgslGpuobjAlloc>(0x45);
++pub const IOCTL_KGSL_GPUOBJ_FREE: u64 = kgsl_iow::<KgslGpuobjFree>(0x46);
++pub const IOCTL_KGSL_GPUOBJ_INFO: u64 = kgsl_iowr::<KgslGpuobjInfo>(0x47);
++pub const IOCTL_KGSL_GPUOBJ_SYNC: u64 = kgsl_iow::<KgslGpuobjSync>(0x49);
++pub const IOCTL_KGSL_GPU_COMMAND: u64 = kgsl_iowr::<KgslGpuCommand>(0x4a);
++
++/// The raw syscalls, declared here so the crate needs no `libc` (as `backend-linux-msm`).
++pub mod raw {
++    use core::ffi::{c_char, c_int, c_long, c_ulong, c_void};
++    use std::io;
++
++    pub const O_RDWR: c_int = 0o2;
++    pub const O_CLOEXEC: c_int = 0o2000000;
++    pub const PROT_READ: c_int = 0x1;
++    pub const PROT_WRITE: c_int = 0x2;
++    pub const MAP_SHARED: c_int = 0x01;
++    pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
++    /// `_SC_PAGESIZE`: 39 in bionic, 30 in glibc.
++    #[cfg(target_os = "android")]
++    pub const SC_PAGESIZE: c_int = 39;
++    #[cfg(not(target_os = "android"))]
++    pub const SC_PAGESIZE: c_int = 30;
++
++    unsafe extern "C" {
++        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
++        fn close(fd: c_int) -> c_int;
++        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
++        fn mmap(addr: *mut c_void, length: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
++        fn munmap(addr: *mut c_void, length: usize) -> c_int;
++        fn sysconf(name: c_int) -> c_long;
++    }
++
++    pub fn open_rw(path: &str) -> io::Result<c_int> {
++        let c = std::ffi::CString::new(path).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
++        // SAFETY: `c` is NUL-terminated and outlives the call.
++        let fd = unsafe { open(c.as_ptr(), O_RDWR | O_CLOEXEC) };
++        if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(fd) }
++    }
++
++    pub fn close_fd(fd: c_int) {
++        // SAFETY: the caller owns `fd`.
++        let _ = unsafe { close(fd) };
++    }
++
++    /// # Safety
++    /// `arg` must point at the struct `req` names.
++    pub unsafe fn ioctl_ptr<T>(fd: c_int, req: u64, arg: *mut T) -> io::Result<()> {
++        let rc = unsafe { ioctl(fd, req as c_ulong, arg) };
++        if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
++    }
++
++    /// KGSL maps a GPU object by its id: `mmap(..., fd, id << PAGE_SHIFT)`.
++    ///
++    /// # Safety
++    /// `fd` must be an open KGSL device and `len` the object's `mmapsize`.
++    pub unsafe fn mmap_obj(fd: c_int, len: usize, offset: u64) -> io::Result<*mut u8> {
++        let ptr = unsafe { mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset as i64) };
++        if ptr == MAP_FAILED || ptr.is_null() { Err(io::Error::last_os_error()) } else { Ok(ptr.cast::<u8>()) }
++    }
++
++    /// # Safety
++    /// `ptr`/`len` must be a mapping from [`mmap_obj`].
++    pub unsafe fn munmap_obj(ptr: *mut u8, len: usize) -> io::Result<()> {
++        let rc = unsafe { munmap(ptr.cast::<c_void>(), len) };
++        if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
++    }
++
++    pub fn page_size() -> u64 {
++        // SAFETY: plain query.
++        let p = unsafe { sysconf(SC_PAGESIZE) };
++        if p > 0 { p as u64 } else { 4096 }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    #[cfg(target_pointer_width = "64")]
++    fn struct_sizes_and_ioctl_numbers_match_msm_kgsl_h_on_arm64() {
++        assert_eq!(size_of::<KgslDeviceGetproperty>(), 24);
++        assert_eq!(size_of::<KgslDevinfo>(), 40);
++        assert_eq!(size_of::<KgslGpuobjAlloc>(), 48);
++        assert_eq!(size_of::<KgslGpuobjFree>(), 32);
++        assert_eq!(size_of::<KgslGpuobjInfo>(), 48);
++        assert_eq!(size_of::<KgslGpuobjSyncObj>(), 24);
++        assert_eq!(size_of::<KgslGpuobjSync>(), 16);
++        assert_eq!(size_of::<KgslCommandObject>(), 32);
++        assert_eq!(size_of::<KgslGpuCommand>(), 64);
++        assert_eq!(IOCTL_KGSL_DEVICE_GETPROPERTY, 0xC018_0902);
++        assert_eq!(IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, 0x400C_0907);
++        assert_eq!(IOCTL_KGSL_DRAWCTXT_CREATE, 0xC008_0913);
++        assert_eq!(IOCTL_KGSL_GPUOBJ_ALLOC, 0xC030_0945);
++        assert_eq!(IOCTL_KGSL_GPUOBJ_FREE, 0x4020_0946);
++        assert_eq!(IOCTL_KGSL_GPUOBJ_INFO, 0xC030_0947);
++        assert_eq!(IOCTL_KGSL_GPUOBJ_SYNC, 0x4010_0949);
++        assert_eq!(IOCTL_KGSL_GPU_COMMAND, 0xC040_094A);
++    }
++}
+diff --git a/rust/backend-android-kgsl/src/lib.rs b/rust/backend-android-kgsl/src/lib.rs
+new file mode 100644
+index 0000000..19bdbe5
+--- /dev/null
++++ b/rust/backend-android-kgsl/src/lib.rs
+@@ -0,0 +1,815 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//! Android Qualcomm KGSL backend (`/dev/kgsl-3d0`) for NativeMetal.
++//!
++//! The counterpart of `backend-linux-msm` for phones and tablets whose kernel drives the Adreno through KGSL
++//! instead of freedreno's `drm/msm`. It implements the six Contract 1 primitives (`allocate_or_import`,
++//! `make_gpu_visible`, `make_cpu_visible`, `submit`, `wait`, `retire`) and the direct calls `runner-tablet`
++//! makes on `LinuxMsmBackend` (`write_bo`, `read_bo`, `free_bo`, `submit_ibs`, `query_faults`, ...).
++//!
++//! KGSL differs from `drm/msm` in three ways that shape this file:
++//! - a GPU object is named by an id, mapped with `mmap(fd, id << PAGE_SHIFT)`, and its GPU address comes from
++//!   `IOCTL_KGSL_GPUOBJ_INFO`; every object is in the process's one page table, so a submit lists no BOs;
++//! - fences are per-context timestamps (`IOCTL_KGSL_GPU_COMMAND` returns one, `..._WAITTIMESTAMP_CTXTID` waits on
++//!   it); there is no per-BO wait, so the backend remembers the last timestamp each BO was submitted under;
++//! - a GPU fault shows as `KGSL_PROP_GPU_RESET_STAT` on the context and as `EPROTO`/`EDEADLK`/`EIO` from later calls,
++//!   after which KGSL refuses the context.
++//!
++//! Zero Turnip/Vulkan linkage, as the other backends.
++
++pub mod ioctl;
++
++use std::collections::{BTreeMap, VecDeque};
++use std::io;
++use std::sync::atomic::{fence, Ordering};
++
++use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
++use native_metal_schema::{
++    visibility_flags, BackendKind, CoherencyMode, ImageLayout, NmFenceToken, NmGpuAddress, NmResourceDescriptor,
++    NmResourceToken, NmVisibilityContract, PixelFormat, ResourceKind, ADRENO740_CHIP_ID, ADRENO740_PAGE_BYTES,
++    ADRENO740_UCHE_TRAP_BASE,
++};
++
++use crate::ioctl::*;
++
++pub use crate::ioctl::KGSL_DEVICE_NODE as DEFAULT_KGSL_NODE;
++
++const EIO: i32 = 5;
++const EDEADLK: i32 = 35;
++const EPROTO: i32 = 71;
++const ETIMEDOUT: i32 = 110;
++/// How long `make_cpu_visible` and `free_bo` wait for the GPU to be done with a BO.
++const CPU_VISIBLE_WAIT_MS: u32 = 5_000;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct AndroidKgslConfig {
++    /// The chip id the device must report (see [`chip_matches`]); 0 accepts any Adreno.
++    pub expected_chip_id: u32,
++    pub context_flags: u32,
++}
++
++impl Default for AndroidKgslConfig {
++    fn default() -> Self {
++        Self { expected_chip_id: ADRENO740_CHIP_ID, context_flags: KGSL_CONTEXT_DEFAULT_FLAGS }
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct KgslHwParams {
++    /// The chip id in NativeMetal's form (`0x43050A01` for Adreno 740).
++    pub chip_id: u32,
++    /// What KGSL itself reported in `kgsl_devinfo`.
++    pub kgsl_chip_id: u32,
++    pub kgsl_gpu_id: u32,
++    pub gmem_bytes: u32,
++    pub gmem_base: u64,
++    pub max_freq_hz: u64,
++    pub highest_bank_bit: u32,
++    pub uche_trap_base: u64,
++    pub faults: u64,
++}
++
++#[derive(Debug)]
++pub enum AndroidKgslError {
++    Io(io::Error),
++    WrongChipId { expected: u32, got: u32, gpu_id: u32 },
++    InvalidArgument(&'static str),
++    StaleGeneration { expected: u64, got: u64 },
++    UnknownBo(NmResourceToken),
++    GpuFault { faults_before: u64, faults_after: u64 },
++    GpuHang { fence: NmFenceToken },
++    UnsupportedPlatform,
++}
++
++impl From<io::Error> for AndroidKgslError {
++    fn from(e: io::Error) -> Self {
++        Self::Io(e)
++    }
++}
++
++/// Whether KGSL's `kgsl_devinfo` names the chip NativeMetal expects. Newer KGSL reports the same raw chip id as
++/// `drm/msm`; older ones put the marketing number (740) in `gpu_id` and a packed core/major/minor in `chip_id`.
++pub const fn chip_matches(expected: u32, chip_id: u32, gpu_id: u32) -> bool {
++    expected == 0 || chip_id == expected || (expected == ADRENO740_CHIP_ID && gpu_id == 740)
++}
++
++/// A GPU object as KGSL hands it out.
++#[derive(Debug, Clone, Copy)]
++struct RawObj {
++    id: u32,
++    gpuaddr: u64,
++    ptr: *mut u8,
++    mmapsize: u64,
++}
++
++#[derive(Debug)]
++struct KgslBo {
++    token: NmResourceToken,
++    obj: RawObj,
++    size_bytes: u64,
++    /// Cached but not IO-coherent: needs `IOCTL_KGSL_GPUOBJ_SYNC` around GPU use (no allocation asks for this yet).
++    needs_cache_ops: bool,
++    /// The timestamp of the last submit that referenced this BO.
++    last_timestamp: Option<u32>,
++    descriptor: NmResourceDescriptor,
++}
++
++// SAFETY: `AndroidKgslBackend` owns its mappings exclusively (`&mut self` for every operation).
++unsafe impl Send for KgslBo {}
++
++#[derive(Debug)]
++struct PendingIb {
++    /// `None`: queued by a submit KGSL refused after a fault; freed only at drop.
++    timestamp: Option<u32>,
++    obj: RawObj,
++}
++
++// SAFETY: as `KgslBo`.
++unsafe impl Send for PendingIb {}
++
++#[derive(Debug, Clone, Copy)]
++pub struct KgslIbSubmitSlice<'a> {
++    pub words: &'a [u32],
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct KgslBoRef {
++    pub token: NmResourceToken,
++    pub write: bool,
++}
++
++pub struct AndroidKgslBackend {
++    fd: i32,
++    page_shift: u32,
++    hw: KgslHwParams,
++    context_id: u32,
++    address_space_generation: u64,
++    next_token_id: u64,
++    bos: BTreeMap<u64, KgslBo>,
++    pending_ibs: VecDeque<PendingIb>,
++    last_timestamp: Option<u32>,
++    /// Set once the context has faulted: KGSL refuses it from then on.
++    context_lost: bool,
++}
++
++/// KGSL timestamps are u32 and wrap; compare in the kernel's half-range window (`timestamp_cmp`).
++pub const fn timestamp_reached(observed: u32, target: u32) -> bool {
++    observed.wrapping_sub(target) < 0x8000_0000
++}
++
++/// KGSL waits take milliseconds: round a nonzero wait up.
++pub fn timeout_ns_to_ms(timeout_ns: u64) -> u32 {
++    if timeout_ns == 0 {
++        0
++    } else {
++        timeout_ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32
++    }
++}
++
++fn page_round(bytes: u64) -> u64 {
++    let p = u64::from(ADRENO740_PAGE_BYTES);
++    bytes.max(1).div_ceil(p) * p
++}
++
++fn is_fault_errno(e: &io::Error) -> bool {
++    matches!(e.raw_os_error(), Some(EPROTO) | Some(EDEADLK) | Some(EIO))
++}
++
++impl AndroidKgslBackend {
++    pub fn open(node_path: &str, cfg: AndroidKgslConfig, as_generation: u64) -> Result<Self, AndroidKgslError> {
++        let fd = raw::open_rw(node_path)?;
++        Self::open_fd(fd, cfg, as_generation).inspect_err(|_| raw::close_fd(fd))
++    }
++
++    fn open_fd(fd: i32, cfg: AndroidKgslConfig, as_generation: u64) -> Result<Self, AndroidKgslError> {
++        let dev: KgslDevinfo = get_property(fd, KGSL_PROP_DEVICE_INFO)?;
++        if !chip_matches(cfg.expected_chip_id, dev.chip_id, dev.gpu_id) {
++            return Err(AndroidKgslError::WrongChipId {
++                expected: cfg.expected_chip_id,
++                got: dev.chip_id,
++                gpu_id: dev.gpu_id,
++            });
++        }
++        // Report NativeMetal's chip id when KGSL matched by marketing number, so `metal-plan` picks A740 paths.
++        let chip_id = if cfg.expected_chip_id == 0 { dev.chip_id } else { cfg.expected_chip_id };
++        let gmem_base: u64 = get_property(fd, KGSL_PROP_UCHE_GMEM_VADDR).unwrap_or(dev.gmem_gpubaseaddr);
++        let highest_bank_bit: u32 = get_property(fd, KGSL_PROP_HIGHEST_BANK_BIT).unwrap_or(0);
++        let uche_trap_base: u64 = get_property(fd, KGSL_PROP_UCHE_TRAP_BASE).unwrap_or(ADRENO740_UCHE_TRAP_BASE);
++
++        let mut ctx = KgslDrawctxtCreate { flags: cfg.context_flags, drawctxt_id: 0 };
++        // SAFETY: matching struct for the request.
++        unsafe { raw::ioctl_ptr(fd, IOCTL_KGSL_DRAWCTXT_CREATE, &mut ctx) }?;
++
++        Ok(Self {
++            fd,
++            page_shift: raw::page_size().trailing_zeros(),
++            hw: KgslHwParams {
++                chip_id,
++                kgsl_chip_id: dev.chip_id,
++                kgsl_gpu_id: dev.gpu_id,
++                gmem_bytes: dev.gmem_sizebytes.min(u32::MAX as usize) as u32,
++                gmem_base,
++                max_freq_hz: read_max_gpuclk_hz(),
++                highest_bank_bit,
++                uche_trap_base,
++                faults: 0,
++            },
++            context_id: ctx.drawctxt_id,
++            address_space_generation: as_generation.max(1),
++            next_token_id: 1,
++            bos: BTreeMap::new(),
++            pending_ibs: VecDeque::new(),
++            last_timestamp: None,
++            context_lost: false,
++        })
++    }
++
++    pub const fn hw_params(&self) -> KgslHwParams {
++        self.hw
++    }
++
++    pub const fn context_id(&self) -> u32 {
++        self.context_id
++    }
++
++    pub fn bo_descriptor(&self, token: NmResourceToken) -> Option<&NmResourceDescriptor> {
++        self.bos.get(&token.id).filter(|b| b.token == token).map(|b| &b.descriptor)
++    }
++
++    fn bo(&self, token: NmResourceToken) -> Result<&KgslBo, AndroidKgslError> {
++        self.bos.get(&token.id).filter(|b| b.token == token).ok_or(AndroidKgslError::UnknownBo(token))
++    }
++
++    /// The faults seen on this backend's context so far (`KGSL_PROP_GPU_RESET_STAT` turning non-zero).
++    pub fn query_faults(&mut self) -> Result<u64, AndroidKgslError> {
++        if !self.context_lost {
++            let mut stat = self.context_id;
++            let mut prop = KgslDeviceGetproperty {
++                kind: KGSL_PROP_GPU_RESET_STAT,
++                value: (&mut stat as *mut u32).cast(),
++                sizebytes: core::mem::size_of::<u32>(),
++            };
++            // SAFETY: matching struct; KGSL reads the context id from `stat` and writes its status back.
++            if unsafe { raw::ioctl_ptr(self.fd, IOCTL_KGSL_DEVICE_GETPROPERTY, &mut prop) }.is_ok()
++                && stat != KGSL_CTX_STAT_NO_ERROR
++            {
++                self.note_fault();
++            }
++        }
++        Ok(self.hw.faults)
++    }
++
++    fn note_fault(&mut self) {
++        if !self.context_lost {
++            self.context_lost = true;
++            self.hw.faults += 1;
++        }
++    }
++
++    /// The context's retired timestamp.
++    pub fn query_timestamp(&self) -> Result<u64, AndroidKgslError> {
++        let mut ts =
++            KgslCmdstreamReadtimestampCtxtid { context_id: self.context_id, kind: KGSL_TIMESTAMP_RETIRED, timestamp: 0 };
++        // SAFETY: matching struct for the request.
++        unsafe { raw::ioctl_ptr(self.fd, IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID, &mut ts) }?;
++        Ok(u64::from(ts.timestamp))
++    }
++
++    fn alloc_raw(&self, size_bytes: u64, flags: u64) -> Result<RawObj, AndroidKgslError> {
++        let mut req = KgslGpuobjAlloc { size: page_round(size_bytes), flags, ..Default::default() };
++        // SAFETY: matching struct for the request.
++        unsafe { raw::ioctl_ptr(self.fd, IOCTL_KGSL_GPUOBJ_ALLOC, &mut req) }?;
++        let id = req.id;
++        let mut info = KgslGpuobjInfo { id, ..Default::default() };
++        // SAFETY: matching struct for the request.
++        if let Err(e) = unsafe { raw::ioctl_ptr(self.fd, IOCTL_KGSL_GPUOBJ_INFO, &mut info) } {
++            self.free_raw_id(id);
++            return Err(e.into());
++        }
++        let mmapsize = if req.mmapsize != 0 { req.mmapsize } else { req.size };
++        // SAFETY: KGSL maps object `id` at offset `id << PAGE_SHIFT`, `mmapsize` bytes long.
++        let ptr = match unsafe { raw::mmap_obj(self.fd, mmapsize as usize, u64::from(id) << self.page_shift) } {
++            Ok(p) => p,
++            Err(e) => {
++                self.free_raw_id(id);
++                return Err(e.into());
++            }
++        };
++        Ok(RawObj { id, gpuaddr: info.gpuaddr, ptr, mmapsize })
++    }
++
++    fn free_raw_id(&self, id: u32) {
++        let mut free = KgslGpuobjFree { id, ..Default::default() };
++        // SAFETY: matching struct for the request.
++        let _ = unsafe { raw::ioctl_ptr(self.fd, IOCTL_KGSL_GPUOBJ_FREE, &mut free) };
++    }
++
++    fn free_raw(&self, obj: RawObj) {
++        // SAFETY: `obj.ptr`/`obj.mmapsize` came from `alloc_raw` and are unmapped once.
++        let _ = unsafe { raw::munmap_obj(obj.ptr, obj.mmapsize as usize) };
++        self.free_raw_id(obj.id);
++    }
++
++    fn cache_op(&self, id: u32, length: u64, op: u32) -> Result<(), AndroidKgslError> {
++        let mut obj = KgslGpuobjSyncObj { offset: 0, length, id, op };
++        let mut sync = KgslGpuobjSync {
++            objs: (&mut obj as *mut KgslGpuobjSyncObj) as u64,
++            obj_len: core::mem::size_of::<KgslGpuobjSyncObj>() as u32,
++            count: 1,
++        };
++        // SAFETY: matching struct; `obj` outlives the call.
++        unsafe { raw::ioctl_ptr(self.fd, IOCTL_KGSL_GPUOBJ_SYNC, &mut sync) }?;
++        Ok(())
++    }
++
++    fn wait_timestamp(&self, timestamp: u32, timeout_ms: u32) -> io::Result<()> {
++        let mut w = KgslDeviceWaittimestampCtxtid { context_id: self.context_id, timestamp, timeout: timeout_ms };
++        // SAFETY: matching struct for the request.
++        unsafe { raw::ioctl_ptr(self.fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &mut w) }
++    }
++
++    /// Wait until the GPU is done with everything submitted under `timestamp`; a faulted context counts as done.
++    fn wait_done(&mut self, timestamp: u32) -> Result<(), AndroidKgslError> {
++        if self.context_lost {
++            return Ok(());
++        }
++        match self.wait_timestamp(timestamp, CPU_VISIBLE_WAIT_MS) {
++            Ok(()) => Ok(()),
++            Err(e) if is_fault_errno(&e) => {
++                self.note_fault();
++                Ok(())
++            }
++            Err(e) => Err(e.into()),
++        }
++    }
++
++    /// Write CPU bytes into a BO at `offset` and make them visible to the GPU.
++    pub fn write_bo(&mut self, token: NmResourceToken, offset: u64, data: &[u8]) -> Result<(), AndroidKgslError> {
++        let bo = self.bo(token)?;
++        let end = offset
++            .checked_add(data.len() as u64)
++            .ok_or(AndroidKgslError::InvalidArgument("write_bo offset overflow"))?;
++        if end > bo.size_bytes {
++            return Err(AndroidKgslError::InvalidArgument("write_bo out of bounds"));
++        }
++        let ptr = bo.obj.ptr;
++        self.make_cpu_visible(token)?;
++        // SAFETY: bounds checked against the BO, whose mapping is at least `size_bytes` long.
++        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(offset as usize), data.len()) };
++        self.make_gpu_visible(token)
++    }
++
++    /// Read GPU-written bytes from a BO at `offset` after waiting for the GPU to be done with it.
++    pub fn read_bo(&mut self, token: NmResourceToken, offset: u64, len: usize) -> Result<Vec<u8>, AndroidKgslError> {
++        let bo = self.bo(token)?;
++        let end =
++            offset.checked_add(len as u64).ok_or(AndroidKgslError::InvalidArgument("read_bo offset overflow"))?;
++        if end > bo.size_bytes {
++            return Err(AndroidKgslError::InvalidArgument("read_bo out of bounds"));
++        }
++        let ptr = bo.obj.ptr;
++        self.make_cpu_visible(token)?;
++        let mut out = vec![0u8; len];
++        // SAFETY: bounds checked as above.
++        unsafe { core::ptr::copy_nonoverlapping(ptr.add(offset as usize), out.as_mut_ptr(), len) };
++        Ok(out)
++    }
++
++    pub fn free_bo(&mut self, token: NmResourceToken) -> Result<(), AndroidKgslError> {
++        let last = self.bo(token)?.last_timestamp;
++        if let Some(ts) = last {
++            // The mapping is ours to drop; the GPU may still be reading the object.
++            self.wait_done(ts)?;
++        }
++        let bo = self.bos.remove(&token.id).ok_or(AndroidKgslError::UnknownBo(token))?;
++        self.free_raw(bo.obj);
++        Ok(())
++    }
++
++    /// Submit A7xx PM4 indirect buffers through `IOCTL_KGSL_GPU_COMMAND`. Every KGSL object is already in this
++    /// process's page table, so `bo_refs` only records which BOs the submit's timestamp now covers.
++    pub fn submit_ibs(
++        &mut self,
++        ibs: &[KgslIbSubmitSlice<'_>],
++        bo_refs: &[KgslBoRef],
++    ) -> Result<NmFenceToken, AndroidKgslError> {
++        if ibs.is_empty() || ibs.len() > 128 {
++            return Err(AndroidKgslError::InvalidArgument("ib_count out of range 1..=128"));
++        }
++        for r in bo_refs {
++            self.bo(r.token)?;
++        }
++        let faults_before = self.query_faults()?;
++        if self.context_lost {
++            return Err(AndroidKgslError::GpuFault { faults_before, faults_after: faults_before });
++        }
++
++        let mut temp: Vec<RawObj> = Vec::with_capacity(ibs.len());
++        let mut cmds: Vec<KgslCommandObject> = Vec::with_capacity(ibs.len());
++        for ib in ibs.iter().filter(|ib| !ib.words.is_empty()) {
++            let bytes = (ib.words.len() * 4) as u64;
++            let obj = match self.alloc_raw(bytes, KGSL_CACHEMODE_WRITECOMBINE) {
++                Ok(o) => o,
++                Err(e) => {
++                    temp.into_iter().for_each(|o| self.free_raw(o));
++                    return Err(e);
++                }
++            };
++            // SAFETY: the object is at least `bytes` long (page-rounded).
++            unsafe { core::ptr::copy_nonoverlapping(ib.words.as_ptr().cast::<u8>(), obj.ptr, bytes as usize) };
++            cmds.push(KgslCommandObject { offset: 0, gpuaddr: obj.gpuaddr, size: bytes, flags: KGSL_CMDLIST_IB, id: 0 });
++            temp.push(obj);
++        }
++        if cmds.is_empty() {
++            return Err(AndroidKgslError::InvalidArgument("all IB slices empty"));
++        }
++        fence(Ordering::SeqCst);
++
++        let mut cmd = KgslGpuCommand {
++            flags: KGSL_CMDBATCH_SUBMIT_IB_LIST,
++            cmdlist: cmds.as_ptr() as u64,
++            cmdsize: core::mem::size_of::<KgslCommandObject>() as u32,
++            numcmds: cmds.len() as u32,
++            context_id: self.context_id,
++            ..Default::default()
++        };
++        // SAFETY: matching struct; `cmds` outlives the call.
++        if let Err(e) = unsafe { raw::ioctl_ptr(self.fd, IOCTL_KGSL_GPU_COMMAND, &mut cmd) } {
++            if is_fault_errno(&e) {
++                // KGSL may have queued the IBs before reporting the context's earlier fault: keep them until drop.
++                self.note_fault();
++                self.pending_ibs.extend(temp.into_iter().map(|obj| PendingIb { timestamp: None, obj }));
++                return Err(AndroidKgslError::GpuFault { faults_before, faults_after: self.hw.faults });
++            }
++            temp.into_iter().for_each(|o| self.free_raw(o));
++            return Err(e.into());
++        }
++
++        let ts = cmd.timestamp;
++        self.last_timestamp = Some(ts);
++        for r in bo_refs {
++            if let Some(bo) = self.bos.get_mut(&r.token.id) {
++                bo.last_timestamp = Some(ts);
++            }
++        }
++        self.pending_ibs.extend(temp.into_iter().map(|obj| PendingIb { timestamp: Some(ts), obj }));
++        let tok = NmFenceToken::new(
++            BackendKind::AndroidKgsl as u32,
++            self.context_id,
++            self.address_space_generation,
++            u64::from(ts),
++        );
++
++        let faults_after = self.query_faults()?;
++        if faults_after > faults_before {
++            return Err(AndroidKgslError::GpuFault { faults_before, faults_after });
++        }
++        Ok(tok)
++    }
++
++    pub fn free_all_bos(&mut self) {
++        if let Some(ts) = self.last_timestamp {
++            let _ = self.wait_done(ts);
++        }
++        for (_, bo) in core::mem::take(&mut self.bos) {
++            self.free_raw(bo.obj);
++        }
++        while let Some(ib) = self.pending_ibs.pop_front() {
++            self.free_raw(ib.obj);
++        }
++    }
++}
++
++impl Drop for AndroidKgslBackend {
++    fn drop(&mut self) {
++        self.free_all_bos();
++        let mut d = KgslDrawctxtDestroy { drawctxt_id: self.context_id };
++        // SAFETY: matching struct for the request.
++        let _ = unsafe { raw::ioctl_ptr(self.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &mut d) };
++        raw::close_fd(self.fd);
++    }
++}
++
++impl GpuBackendPrimitives for AndroidKgslBackend {
++    type Error = AndroidKgslError;
++
++    fn backend_kind(&self) -> BackendKind {
++        BackendKind::AndroidKgsl
++    }
++
++    fn address_space_generation(&self) -> u64 {
++        self.address_space_generation
++    }
++
++    fn allocate_or_import(&mut self, request: &ResourceAllocRequest) -> Result<NmResourceDescriptor, Self::Error> {
++        if request.external_handle.is_some() {
++            return Err(AndroidKgslError::InvalidArgument("external import is not wired on KGSL yet"));
++        }
++        if request.layout == ImageLayout::Ubwc4 as u16 {
++            // KGSL's UBWC mode is not queried yet: refuse rather than lay out a surface nothing else can read.
++            return Err(AndroidKgslError::InvalidArgument("UBWC 4.0 not approved by the KGSL backend yet"));
++        }
++        let aligned = page_round(request.size_bytes);
++        let want_coherent = request.visibility.coherency_mode == CoherencyMode::OwnedCoherent as u32;
++        let (obj, coherent) = if want_coherent {
++            match self.alloc_raw(aligned, KGSL_CACHEMODE_WRITEBACK | KGSL_MEMFLAGS_IOCOHERENT) {
++                Ok(o) => (o, true),
++                Err(_) => (self.alloc_raw(aligned, KGSL_CACHEMODE_WRITECOMBINE)?, false),
++            }
++        } else {
++            (self.alloc_raw(aligned, KGSL_CACHEMODE_WRITECOMBINE)?, false)
++        };
++
++        let id = self.next_token_id;
++        self.next_token_id += 1;
++        let token = NmResourceToken {
++            id,
++            generation: self.address_space_generation as u32,
++            kind: if request.kind == 0 { ResourceKind::Buffer as u16 } else { request.kind },
++            flags: 0,
++        };
++        let (mode, extra) = coherency_for_cache_mode(coherent);
++        let mut vis = NmVisibilityContract {
++            coherency_mode: mode as u32,
++            cpu_access_mask: 3,
++            gpu_access_mask: 3,
++            capability_flags: (request.visibility.capability_flags | extra)
++                & !visibility_flags::UBWC_APPROVED_BY_BACKEND,
++        };
++        if self.hw.gmem_bytes >= 3 * 1024 * 1024 {
++            vis.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
++        }
++        let desc = NmResourceDescriptor {
++            token,
++            gpu_addr: NmGpuAddress {
++                va: obj.gpuaddr,
++                address_space_generation: self.address_space_generation,
++                size_bytes: aligned,
++                align_bytes: ADRENO740_PAGE_BYTES,
++                flags: 0,
++            },
++            visibility: vis,
++            layout: if request.layout == 0 { ImageLayout::Linear as u16 } else { request.layout },
++            pixel_format: if request.pixel_format == 0 { PixelFormat::None as u16 } else { request.pixel_format },
++            width: request.width,
++            height: request.height,
++            stride_bytes: request.stride_bytes,
++        };
++        self.bos.insert(
++            id,
++            KgslBo { token, obj, size_bytes: aligned, needs_cache_ops: false, last_timestamp: None, descriptor: desc },
++        );
++        Ok(desc)
++    }
++
++    fn make_gpu_visible(&mut self, token: NmResourceToken) -> Result<(), Self::Error> {
++        let bo = self.bo(token)?;
++        let (id, len, ops) = (bo.obj.id, bo.size_bytes, bo.needs_cache_ops);
++        fence(Ordering::SeqCst);
++        if ops {
++            self.cache_op(id, len, KGSL_GPUMEM_CACHE_CLEAN)?;
++        }
++        Ok(())
++    }
++
++    fn make_cpu_visible(&mut self, token: NmResourceToken) -> Result<(), Self::Error> {
++        let bo = self.bo(token)?;
++        let (id, len, ops, last) = (bo.obj.id, bo.size_bytes, bo.needs_cache_ops, bo.last_timestamp);
++        if let Some(ts) = last {
++            self.wait_done(ts)?;
++        }
++        if ops {
++            self.cache_op(id, len, KGSL_GPUMEM_CACHE_INV)?;
++        }
++        fence(Ordering::SeqCst);
++        Ok(())
++    }
++
++    fn submit(&mut self, batch_bytes: &[u8], _wait_fences: &[NmFenceToken]) -> Result<NmFenceToken, Self::Error> {
++        // One context runs its submits in order, so waits on this backend's own fences are already met.
++        if batch_bytes.is_empty() || batch_bytes.len() % 4 != 0 {
++            return Err(AndroidKgslError::InvalidArgument("PM4 IB bytes must be non-empty 4-byte multiple"));
++        }
++        let words: Vec<u32> =
++            batch_bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
++        let refs: Vec<KgslBoRef> = self.bos.values().map(|b| KgslBoRef { token: b.token, write: true }).collect();
++        self.submit_ibs(&[KgslIbSubmitSlice { words: &words }], &refs)
++    }
++
++    fn wait(&mut self, fence_tok: NmFenceToken, timeout_ns: u64) -> Result<bool, Self::Error> {
++        if fence_tok.backend_kind != BackendKind::AndroidKgsl as u32 || fence_tok.ctx_id != self.context_id {
++            return Err(AndroidKgslError::InvalidArgument("fence is not from this KGSL context"));
++        }
++        if fence_tok.generation != self.address_space_generation {
++            return Err(AndroidKgslError::StaleGeneration {
++                expected: self.address_space_generation,
++                got: fence_tok.generation,
++            });
++        }
++        let faults_before = self.hw.faults;
++        match self.wait_timestamp(fence_tok.value as u32, timeout_ns_to_ms(timeout_ns)) {
++            Ok(()) => {
++                let faults_after = self.query_faults()?;
++                if faults_after > faults_before {
++                    return Err(AndroidKgslError::GpuFault { faults_before, faults_after });
++                }
++                Ok(true)
++            }
++            Err(e) if e.raw_os_error() == Some(ETIMEDOUT) => {
++                let faults_after = self.query_faults()?;
++                if faults_after > faults_before {
++                    return Err(AndroidKgslError::GpuFault { faults_before, faults_after });
++                }
++                Err(AndroidKgslError::GpuHang { fence: fence_tok })
++            }
++            Err(e) if is_fault_errno(&e) => {
++                self.note_fault();
++                Err(AndroidKgslError::GpuFault { faults_before, faults_after: self.hw.faults })
++            }
++            Err(e) => Err(e.into()),
++        }
++    }
++
++    fn retire(&mut self, completed_fence: NmFenceToken) -> Result<Vec<NmResourceToken>, Self::Error> {
++        if completed_fence.backend_kind != BackendKind::AndroidKgsl as u32 || completed_fence.ctx_id != self.context_id {
++            return Ok(Vec::new());
++        }
++        let done = completed_fence.value as u32;
++        let mut keep = VecDeque::with_capacity(self.pending_ibs.len());
++        while let Some(ib) = self.pending_ibs.pop_front() {
++            match ib.timestamp {
++                Some(ts) if timestamp_reached(done, ts) => self.free_raw(ib.obj),
++                _ => keep.push_back(ib),
++            }
++        }
++        self.pending_ibs = keep;
++        Ok(Vec::new())
++    }
++}
++
++fn get_property<T: Default>(fd: i32, kind: u32) -> io::Result<T> {
++    let mut val = T::default();
++    let mut prop =
++        KgslDeviceGetproperty { kind, value: (&mut val as *mut T).cast(), sizebytes: core::mem::size_of::<T>() };
++    // SAFETY: matching struct; `val` outlives the call and is `sizebytes` long.
++    unsafe { raw::ioctl_ptr(fd, IOCTL_KGSL_DEVICE_GETPROPERTY, &mut prop) }?;
++    Ok(val)
++}
++
++fn read_max_gpuclk_hz() -> u64 {
++    std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/max_gpuclk").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
++}
++
++/// Maps the cache mode KGSL actually gave a BO to an honest Contract 1 coherency mode, as
++/// `backend_linux_msm::coherency_for_bo_flags` does for `MSM_BO_*`.
++pub const fn coherency_for_cache_mode(io_coherent: bool) -> (CoherencyMode, u32) {
++    if io_coherent {
++        (CoherencyMode::OwnedCoherent, 0)
++    } else {
++        (
++            CoherencyMode::NonCoherent,
++            visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU,
++        )
++    }
++}
++
++/// Probes a KGSL node and returns one JSON object (the KGSL counterpart of `probe_drm_msm_json`).
++pub fn probe_kgsl_json(dev_path: &str) -> Result<String, String> {
++    let fd = raw::open_rw(dev_path).map_err(|e| format!("open {dev_path} failed: {e}"))?;
++    let dev: io::Result<KgslDevinfo> = get_property(fd, KGSL_PROP_DEVICE_INFO);
++    let gmem_va: Option<u64> = get_property(fd, KGSL_PROP_UCHE_GMEM_VADDR).ok();
++    let hbb: Option<u32> = get_property(fd, KGSL_PROP_HIGHEST_BANK_BIT).ok();
++    let trap: Option<u64> = get_property(fd, KGSL_PROP_UCHE_TRAP_BASE).ok();
++    raw::close_fd(fd);
++    let dev = dev.map_err(|e| format!("KGSL_PROP_DEVICE_INFO failed: {e}"))?;
++    let hex = |v: Option<u64>| v.map(|x| format!("\"0x{x:x}\"")).unwrap_or_else(|| "null".into());
++    Ok(format!(
++        "{{\"device\":\"{dev_path}\",\"driver\":\"kgsl\",\"device_id\":{},\"chip_id_hex\":\"0x{:08x}\",\
++\"gpu_id\":{},\"chip_id_matches_a740\":{},\"mmu_enabled\":{},\"gmem_size\":{},\"gmem_base_hex\":\"0x{:x}\",\
++\"uche_gmem_vaddr_hex\":{},\"highest_bank_bit\":{},\"uche_trap_base_hex\":{},\"max_gpuclk_hz\":{}}}",
++        dev.device_id,
++        dev.chip_id,
++        dev.gpu_id,
++        chip_matches(ADRENO740_CHIP_ID, dev.chip_id, dev.gpu_id),
++        dev.mmu_enabled,
++        dev.gmem_sizebytes,
++        dev.gmem_gpubaseaddr,
++        hex(gmem_va),
++        hbb.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
++        hex(trap),
++        read_max_gpuclk_hz(),
++    ))
++}
++
++/// A self-contained check that needs no harness: one `CP_MEM_WRITE` into a fresh BO, submitted, waited and read
++/// back. Returns the JSON line the tablet run prints.
++pub fn selftest_mem_write(dev_path: &str) -> Result<String, String> {
++    const MAGIC: u32 = 0x4E4D_4B47; // "NMKG"
++    let mut b = AndroidKgslBackend::open(dev_path, AndroidKgslConfig::default(), 1).map_err(|e| format!("open: {e:?}"))?;
++    let req = ResourceAllocRequest {
++        kind: ResourceKind::Buffer as u16,
++        size_bytes: 4096,
++        align_bytes: ADRENO740_PAGE_BYTES,
++        layout: ImageLayout::Linear as u16,
++        pixel_format: PixelFormat::None as u16,
++        width: 4096,
++        height: 1,
++        stride_bytes: 4096,
++        visibility: NmVisibilityContract {
++            coherency_mode: CoherencyMode::OwnedCoherent as u32,
++            cpu_access_mask: 3,
++            gpu_access_mask: 3,
++            capability_flags: 0,
++        },
++        external_handle: None,
++    };
++    let desc = b.allocate_or_import(&req).map_err(|e| format!("alloc: {e:?}"))?;
++    b.write_bo(desc.token, 0, &[0u8; 16]).map_err(|e| format!("clear: {e:?}"))?;
++    let va = desc.gpu_addr.va;
++    let words = [pm4_pkt7(PM4_CP_MEM_WRITE, 3), va as u32, (va >> 32) as u32, MAGIC];
++    let t0 = std::time::Instant::now();
++    let f = b
++        .submit_ibs(&[KgslIbSubmitSlice { words: &words }], &[KgslBoRef { token: desc.token, write: true }])
++        .map_err(|e| format!("submit: {e:?}"))?;
++    b.wait(f, 2_000_000_000).map_err(|e| format!("wait: {e:?}"))?;
++    let us = t0.elapsed().as_micros();
++    let _ = b.retire(f);
++    let got = b.read_bo(desc.token, 0, 4).map_err(|e| format!("read: {e:?}"))?;
++    let got = u32::from_le_bytes([got[0], got[1], got[2], got[3]]);
++    let hw = b.hw_params();
++    let ok = got == MAGIC;
++    let json = format!(
++        "{{\"selftest\":\"cp_mem_write\",\"pass\":{ok},\"expected\":\"0x{MAGIC:08x}\",\"got\":\"0x{got:08x}\",\
++\"va\":\"0x{va:x}\",\"coherency\":{},\"timestamp\":{},\"submit_to_retire_us\":{us},\"context\":{},\
++\"kgsl_chip_id\":\"0x{:08x}\",\"kgsl_gpu_id\":{},\"faults\":{}}}",
++        desc.visibility.coherency_mode,
++        f.value,
++        b.context_id(),
++        hw.kgsl_chip_id,
++        hw.kgsl_gpu_id,
++        hw.faults,
++    );
++    b.free_bo(desc.token).map_err(|e| format!("free: {e:?}"))?;
++    if ok { Ok(json) } else { Err(json) }
++}
++
++const PM4_CP_MEM_WRITE: u32 = 0x3d;
++
++/// An A5xx+ type-7 PM4 packet header (opcode, payload dword count, both parity bits).
++pub const fn pm4_pkt7(opcode: u32, count: u32) -> u32 {
++    const fn odd_parity(v: u32) -> u32 {
++        (0x9669 >> (0xf & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1
++    }
++    0x7000_0000 | (count & 0x3fff) | (odd_parity(count) << 15) | ((opcode & 0x7f) << 16) | (odd_parity(opcode) << 23)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn chip_check_takes_the_raw_id_or_the_marketing_number() {
++        assert!(chip_matches(ADRENO740_CHIP_ID, ADRENO740_CHIP_ID, 0));
++        assert!(chip_matches(ADRENO740_CHIP_ID, 0x0704_0000, 740));
++        assert!(!chip_matches(ADRENO740_CHIP_ID, 0x0703_0000, 730));
++        assert!(chip_matches(0, 0x1234, 0));
++    }
++
++    #[test]
++    fn timestamps_compare_across_the_u32_wrap() {
++        assert!(timestamp_reached(5, 5));
++        assert!(timestamp_reached(6, 5));
++        assert!(!timestamp_reached(4, 5));
++        assert!(timestamp_reached(2, u32::MAX - 1));
++        assert!(!timestamp_reached(u32::MAX - 1, 2));
++    }
++
++    #[test]
++    fn waits_round_up_to_whole_milliseconds() {
++        assert_eq!(timeout_ns_to_ms(0), 0);
++        assert_eq!(timeout_ns_to_ms(1), 1);
++        assert_eq!(timeout_ns_to_ms(1_000_000), 1);
++        assert_eq!(timeout_ns_to_ms(1_000_001), 2);
++        assert_eq!(timeout_ns_to_ms(u64::MAX), u32::MAX);
++    }
++
++    #[test]
++    fn write_combined_bos_report_non_coherent_honestly() {
++        assert_eq!(coherency_for_cache_mode(true), (CoherencyMode::OwnedCoherent, 0));
++        let (mode, flags) = coherency_for_cache_mode(false);
++        assert_eq!(mode, CoherencyMode::NonCoherent);
++        assert_ne!(flags & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU, 0);
++        assert_ne!(flags & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU, 0);
++    }
++
++    #[test]
++    fn backend_kind_round_trips() {
++        assert_eq!(BackendKind::from_u32(3), Some(BackendKind::AndroidKgsl));
++    }
++
++    #[test]
++    fn pkt7_header_matches_freedreno() {
++        // freedreno's `pm4_pkt7_hdr(CP_MEM_WRITE, 3)` and `pm4_pkt7_hdr(CP_NOP, 0)`.
++        assert_eq!(pm4_pkt7(0x3d, 3), 0x703d_8003);
++        assert_eq!(pm4_pkt7(0x10, 0), 0x7010_8000);
++    }
++}
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+index dabd1af..0403f19 100644
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -35,6 +35,7 @@ pub enum BackendKind {
+     Invalid = 0,
+     LinuxMsm = 1,
+     XnuAdreno = 2,
++    AndroidKgsl = 3,
+ }
+ 
+ impl BackendKind {
+@@ -42,6 +43,7 @@ impl BackendKind {
+         match v {
+             1 => Some(Self::LinuxMsm),
+             2 => Some(Self::XnuAdreno),
++            3 => Some(Self::AndroidKgsl),
+             _ => None,
+         }
+     }
+-- 
+2.56.1.windows.2
+

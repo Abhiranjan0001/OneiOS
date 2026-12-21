@@ -2178,6 +2178,9 @@ conf keeps it too. Test: `ios16_coreimage_fixup_is_left_out_only_with_the_a56_gl
 
 ## 7. The Metal plug-in (`userland/metal`)
 
+The direct driver (UniXNU NativeMetal V2, no metal2vulkan or Turnip) is being brought up on the Tab S9 through a KGSL
+backend of our own: `docs/nativemetal-v2.md`.
+
 **Build notes (2026-11-23, integration-switches; shader fixes enabled 2026-11-24).**
 `build.sh turnip` removes `build/mesa-tu-ios27` when the inputs of its cross file changed (the SDK, the compilers,
 the base script), since an existing directory only gets `meson configure`. The `9xxx` copies of

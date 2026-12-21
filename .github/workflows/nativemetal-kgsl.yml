@@ -1,0 +1,89 @@
+# NativeMetal V2 (UniXNU/NativeMetal: Metal -> AIR -> NIR -> IR3 -> PM4, no metal2vulkan or Turnip) on Android KGSL.
+# Clones the pinned upstream, applies userland/nativemetal-v2/patches (the backend-android-kgsl crate and
+# pm4-runner's --kgsl mode), runs the host tests and builds pm4-runner and nm-harness for the Tab S9
+# (aarch64-linux-android). docs/nativemetal-v2.md has the tablet run.
+name: nativemetal-kgsl
+
+on:
+  push:
+    branches:
+      - native-runtime/ikernel-rust
+    paths:
+      - userland/nativemetal-v2/**
+      - .github/workflows/nativemetal-kgsl.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NATIVEMETAL_REPO: https://github.com/UniXNU/NativeMetal.git
+  NATIVEMETAL_REV: 24d15979cf470f90b312c2c5db42f41a80638e0b
+  NDK_VERSION: 28.2.13676358
+  ANDROID_API: '31'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /usr/local/lib/android/sdk/ndk/${{ env.NDK_VERSION }}
+          key: ci-ndk-${{ env.NDK_VERSION }}
+      - name: Clone NativeMetal at the pin and apply our patches
+        run: |
+          set -euo pipefail
+          git init -q nm
+          git -C nm remote add origin "$NATIVEMETAL_REPO"
+          git -C nm fetch -q --depth 1 origin "$NATIVEMETAL_REV"
+          git -C nm checkout -q FETCH_HEAD
+          for p in userland/nativemetal-v2/patches/*.patch; do
+            echo "applying $p"
+            git -C nm apply --whitespace=nowarn "$PWD/$p"
+          done
+          git -C nm status --short
+      - name: Setup NDK and Rust
+        run: |
+          set -euo pipefail
+          SDK=/usr/local/lib/android/sdk
+          NDK="$SDK/ndk/$NDK_VERSION"
+          if [ ! -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          fi
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android --no-self-update
+          rustup default stable
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android${ANDROID_API}-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$BIN/aarch64-linux-android${ANDROID_API}-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$BIN/llvm-ar" >> "$GITHUB_ENV"
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: nm
+          shared-key: nativemetal-kgsl
+      - name: Host tests (schema, metal-plan, both Linux-family backends, pm4-runner)
+        working-directory: nm
+        run: |
+          set -euo pipefail
+          cargo test -p native-metal-schema -p backend-android-kgsl -p backend-linux-msm -p runner-tablet
+          cargo test -p metal-plan --lib
+      - name: Build pm4-runner and nm-harness for the Tab S9
+        working-directory: nm
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-linux-android -p runner-tablet -p harness-host
+          mkdir -p ../out
+          cp target/aarch64-linux-android/release/pm4-runner ../out/
+          cp target/aarch64-linux-android/release/nm-harness ../out/
+          file ../out/*
+          git diff --stat HEAD > ../out/applied.txt
+          echo "$NATIVEMETAL_REV" > ../out/nativemetal-rev.txt
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: nativemetal-kgsl-aarch64-android
+          path: out/
+          if-no-files-found: error

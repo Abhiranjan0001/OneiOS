@@ -1,0 +1,320 @@
+From 5b72d1f7e9e0833b91ac0107057addd530bd3d93 Mon Sep 17 00:00:00 2001
+From: Abhiranjan0001 <Abhiranjan0001@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:35:51 +0530
+Subject: [PATCH 2/2] pm4-runner: serve NMRP over KGSL with --kgsl
+
+A LiveGpu wrapper picks drm/msm or KGSL by node; --kgsl selects /dev/kgsl-3d0 and --kgsl-selftest runs one CP_MEM_WRITE and reads it back.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rust/runner-tablet/Cargo.toml  |   1 +
+ rust/runner-tablet/src/main.rs | 208 +++++++++++++++++++++++++++++----
+ 2 files changed, 184 insertions(+), 25 deletions(-)
+
+diff --git a/rust/runner-tablet/Cargo.toml b/rust/runner-tablet/Cargo.toml
+index c70c5da..876d7cc 100644
+--- a/rust/runner-tablet/Cargo.toml
++++ b/rust/runner-tablet/Cargo.toml
+@@ -13,3 +13,4 @@ path = "src/main.rs"
+ native-metal-schema = { path = "../../schema/rust" }
+ metal-plan = { path = "../metal-plan" }
+ backend-linux-msm = { path = "../backend-linux-msm" }
++backend-android-kgsl = { path = "../backend-android-kgsl" }
+diff --git a/rust/runner-tablet/src/main.rs b/rust/runner-tablet/src/main.rs
+index 201ea5e..ec6fee3 100644
+--- a/rust/runner-tablet/src/main.rs
++++ b/rust/runner-tablet/src/main.rs
+@@ -5,6 +5,8 @@
+ //! - Live mode (default): executes real Linux `drm/msm` ioctls via `backend-linux-msm`.
+ //!   If `/dev/dri/renderD128` cannot be opened, NEVER fabricates fake `RESULT_PASS`;
+ //!   returns explicit `RpcErrorCode::UnsupportedOp` / `PermissionDenied` (Contract 7).
++//! - `--kgsl` (or `--drm-node /dev/kgsl-3d0`): the same NMRP over Android's Qualcomm KGSL via
++//!   `backend-android-kgsl` (`/dev/kgsl-3d0`), for tablets that run Android rather than mainline Linux.
+ //! - `--mock-gpu`: strictly opt-in simulation mode for offline `qemu-aarch64` / host CI.
+ //! - Zero Vulkan/Turnip linkage: `RUN_TURNIP_COMPARE` always spawns isolated
+ //!   `/opt/turnip/turnip-runner` as an external subprocess.
+@@ -18,6 +20,10 @@ use std::process::{Command, ExitCode};
+ use std::time::{Duration, Instant};
+ 
+ use backend_linux_msm::sysfs::{pin_devfreq_opp, read_devfreq_and_thermal};
++use backend_android_kgsl::{
++    probe_kgsl_json, selftest_mem_write, AndroidKgslBackend, AndroidKgslConfig, AndroidKgslError, KgslBoRef,
++    KgslIbSubmitSlice, DEFAULT_KGSL_NODE,
++};
+ use backend_linux_msm::{
+     probe_drm_msm_json, LinuxMsmBackend, LinuxMsmConfig, LinuxMsmError, MsmBoRef,
+     MsmIbSubmitSlice, DEFAULT_DRM_RENDER_NODE,
+@@ -43,8 +49,145 @@ struct MockBo {
+     data: Vec<u8>,
+ }
+ 
++/// The live GPU: Linux `drm/msm` or Android KGSL, behind the calls the NMRP handlers make.
++enum LiveGpu {
++    Msm(LinuxMsmBackend),
++    Kgsl(AndroidKgslBackend),
++}
++
++/// What a live submit or wait can end in, whichever backend ran it.
++#[derive(Debug)]
++enum LiveError {
++    Hang,
++    Fault,
++    Other(String),
++}
++
++#[derive(Debug, Clone, Copy)]
++struct LiveHw {
++    chip_id: u32,
++    gmem_bytes: u32,
++    gmem_base: u64,
++    max_freq_hz: u64,
++}
++
++fn msm_err(e: LinuxMsmError) -> LiveError {
++    match e {
++        LinuxMsmError::GpuHang { .. } => LiveError::Hang,
++        LinuxMsmError::GpuFault { .. } => LiveError::Fault,
++        e => LiveError::Other(format!("{e:?}")),
++    }
++}
++
++fn kgsl_err(e: AndroidKgslError) -> LiveError {
++    match e {
++        AndroidKgslError::GpuHang { .. } => LiveError::Hang,
++        AndroidKgslError::GpuFault { .. } => LiveError::Fault,
++        e => LiveError::Other(format!("{e:?}")),
++    }
++}
++
++/// Whether a node names a KGSL device rather than a DRM render node.
++fn is_kgsl_node(node: &str) -> bool {
++    node.starts_with("/dev/kgsl")
++}
++
++impl LiveGpu {
++    fn open(node: &str, as_gen: u64) -> Result<Self, String> {
++        if is_kgsl_node(node) {
++            AndroidKgslBackend::open(node, AndroidKgslConfig::default(), as_gen).map(Self::Kgsl).map_err(|e| format!("{e:?}"))
++        } else {
++            LinuxMsmBackend::open(node, LinuxMsmConfig::default(), as_gen).map(Self::Msm).map_err(|e| format!("{e:?}"))
++        }
++    }
++
++    fn address_space_generation(&self) -> u64 {
++        match self {
++            Self::Msm(b) => b.address_space_generation(),
++            Self::Kgsl(b) => b.address_space_generation(),
++        }
++    }
++
++    fn hw_params(&self) -> LiveHw {
++        match self {
++            Self::Msm(b) => {
++                let h = b.hw_params();
++                LiveHw { chip_id: h.chip_id, gmem_bytes: h.gmem_bytes, gmem_base: h.gmem_base, max_freq_hz: h.max_freq_hz }
++            }
++            Self::Kgsl(b) => {
++                let h = b.hw_params();
++                LiveHw { chip_id: h.chip_id, gmem_bytes: h.gmem_bytes, gmem_base: h.gmem_base, max_freq_hz: h.max_freq_hz }
++            }
++        }
++    }
++
++    fn allocate_or_import(&mut self, req: &ResourceAllocRequest) -> Result<native_metal_schema::NmResourceDescriptor, LiveError> {
++        match self {
++            Self::Msm(b) => b.allocate_or_import(req).map_err(msm_err),
++            Self::Kgsl(b) => b.allocate_or_import(req).map_err(kgsl_err),
++        }
++    }
++
++    fn free_bo(&mut self, tok: NmResourceToken) -> Result<(), LiveError> {
++        match self {
++            Self::Msm(b) => b.free_bo(tok).map_err(msm_err),
++            Self::Kgsl(b) => b.free_bo(tok).map_err(kgsl_err),
++        }
++    }
++
++    fn write_bo(&mut self, tok: NmResourceToken, offset: u64, data: &[u8]) -> Result<(), LiveError> {
++        match self {
++            Self::Msm(b) => b.write_bo(tok, offset, data).map_err(msm_err),
++            Self::Kgsl(b) => b.write_bo(tok, offset, data).map_err(kgsl_err),
++        }
++    }
++
++    fn read_bo(&mut self, tok: NmResourceToken, offset: u64, len: usize) -> Result<Vec<u8>, LiveError> {
++        match self {
++            Self::Msm(b) => b.read_bo(tok, offset, len).map_err(msm_err),
++            Self::Kgsl(b) => b.read_bo(tok, offset, len).map_err(kgsl_err),
++        }
++    }
++
++    /// Submit the IBs, every session BO referenced for write, and wait for them to retire.
++    fn submit_and_wait(&mut self, ibs: &[&[u32]], bos: &[NmResourceToken], timeout_ns: u64) -> Result<NmFenceToken, LiveError> {
++        match self {
++            Self::Msm(b) => {
++                let slices: Vec<MsmIbSubmitSlice<'_>> = ibs.iter().map(|w| MsmIbSubmitSlice { words: w }).collect();
++                let refs: Vec<MsmBoRef> = bos.iter().map(|&token| MsmBoRef { token, write: true, dump: false }).collect();
++                let fence = b.submit_ibs(&slices, &refs).map_err(msm_err)?;
++                b.wait(fence, timeout_ns).map_err(msm_err)?;
++                let _ = b.retire(fence);
++                Ok(fence)
++            }
++            Self::Kgsl(b) => {
++                let slices: Vec<KgslIbSubmitSlice<'_>> = ibs.iter().map(|w| KgslIbSubmitSlice { words: w }).collect();
++                let refs: Vec<KgslBoRef> = bos.iter().map(|&token| KgslBoRef { token, write: true }).collect();
++                let fence = b.submit_ibs(&slices, &refs).map_err(kgsl_err)?;
++                b.wait(fence, timeout_ns).map_err(kgsl_err)?;
++                let _ = b.retire(fence);
++                Ok(fence)
++            }
++        }
++    }
++
++    fn query_faults(&mut self) -> Option<u64> {
++        match self {
++            Self::Msm(b) => b.query_faults().ok(),
++            Self::Kgsl(b) => b.query_faults().ok(),
++        }
++    }
++
++    fn query_timestamp(&self) -> Option<u64> {
++        match self {
++            Self::Msm(b) => b.query_timestamp().ok(),
++            Self::Kgsl(b) => b.query_timestamp().ok(),
++        }
++    }
++}
++
+ enum GpuExecutor {
+-    Real(LinuxMsmBackend),
++    Real(LiveGpu),
+     Mock {
+         as_gen: u64,
+         next_id: u64,
+@@ -57,9 +200,9 @@ enum GpuExecutor {
+ 
+ impl GpuExecutor {
+     fn open_live(drm_node: &str, as_gen: u64) -> Self {
+-        match LinuxMsmBackend::open(drm_node, LinuxMsmConfig::default(), as_gen) {
++        match LiveGpu::open(drm_node, as_gen) {
+             Ok(b) => Self::Real(b),
+-            Err(e) => Self::Unavailable(format!("{e:?}")),
++            Err(e) => Self::Unavailable(e),
+         }
+     }
+ 
+@@ -608,10 +751,10 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
+                                 let t0 = Instant::now();
+                                 let exec_res: Result<(NmFenceToken, TestResultClass), (RpcErrorCode, TestResultClass, bool, String)> = match &mut state.gpu {
+                                     GpuExecutor::Real(b) => {
+-                                        let mut slices = Vec::with_capacity(ib_count);
++                                        let mut slices: Vec<&[u32]> = Vec::with_capacity(ib_count);
+                                         let mut woff = 0usize;
+                                         for &cnt in &counts {
+-                                            slices.push(MsmIbSubmitSlice { words: &all_words[woff..woff + cnt] });
++                                            slices.push(&all_words[woff..woff + cnt]);
+                                             woff += cnt;
+                                         }
+                                         let sess = &state.sessions[&sid];
+@@ -619,7 +762,7 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
+                                         let mut missing_bo = false;
+                                         for id in &bo_ids {
+                                             if let Some(&(tok, _)) = sess.bo_tokens.get(id) {
+-                                                refs.push(MsmBoRef { token: tok, write: true, dump: false });
++                                                refs.push(tok);
+                                             } else {
+                                                 missing_bo = true;
+                                                 break;
+@@ -628,24 +771,15 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
+                                         if missing_bo {
+                                             Err((RpcErrorCode::InternalError, TestResultClass::Fault, false, "referenced BO not owned by session".into()))
+                                         } else {
+-                                            match b.submit_ibs(&slices, &refs) {
+-                                                Ok(fence) => match b.wait(fence, u64::from(timeout_ms) * 1_000_000) {
+-                                                    Ok(_) => {
+-                                                        let _ = b.retire(fence);
+-                                                        Ok((fence, TestResultClass::Pass))
+-                                                    }
+-                                                    Err(LinuxMsmError::GpuHang { .. }) => {
+-                                                        Err((RpcErrorCode::GpuHang, TestResultClass::Hang, true, "GPU hang on wait_fence".into()))
+-                                                    }
+-                                                    Err(LinuxMsmError::GpuFault { .. }) => {
+-                                                        Err((RpcErrorCode::GpuFault, TestResultClass::Fault, true, "GPU fault detected".into()))
+-                                                    }
+-                                                    Err(e) => Err((RpcErrorCode::InternalError, TestResultClass::Fault, true, format!("{e:?}"))),
+-                                                },
+-                                                Err(LinuxMsmError::GpuFault { .. }) => {
+-                                                    Err((RpcErrorCode::GpuFault, TestResultClass::Fault, true, "GPU fault on submit".into()))
++                                            match b.submit_and_wait(&slices, &refs, u64::from(timeout_ms) * 1_000_000) {
++                                                Ok(fence) => Ok((fence, TestResultClass::Pass)),
++                                                Err(LiveError::Hang) => {
++                                                    Err((RpcErrorCode::GpuHang, TestResultClass::Hang, true, "GPU hang on wait_fence".into()))
+                                                 }
+-                                                Err(e) => Err((RpcErrorCode::InternalError, TestResultClass::Fault, false, format!("{e:?}"))),
++                                                Err(LiveError::Fault) => {
++                                                    Err((RpcErrorCode::GpuFault, TestResultClass::Fault, true, "GPU fault detected".into()))
++                                                }
++                                                Err(LiveError::Other(e)) => Err((RpcErrorCode::InternalError, TestResultClass::Fault, true, e)),
+                                             }
+                                         }
+                                     }
+@@ -699,7 +833,7 @@ fn handle_client(mut stream: TcpStream, state: &mut ServerState) {
+ 
+             x if x == RpcMessageType::QueryCounters as u16 => {
+                 let snap = read_devfreq_and_thermal();
+-                let (faults, ts) = match &state.gpu {
++                let (faults, ts) = match &mut state.gpu {
+                     GpuExecutor::Real(b) => (
+                         b.query_faults().unwrap_or(0),
+                         b.query_timestamp().unwrap_or(0),
+@@ -861,6 +995,7 @@ fn main() -> ExitCode {
+     let mut self_check = false;
+     let mut probe_only = false;
+     let mut reboot_bootloader = false;
++    let mut kgsl_selftest = false;
+ 
+     let mut i = 1;
+     while i < args.len() {
+@@ -877,6 +1012,14 @@ fn main() -> ExitCode {
+                 mock_gpu = true;
+                 i += 1;
+             }
++            "--kgsl" => {
++                drm_node = DEFAULT_KGSL_NODE.to_string();
++                i += 1;
++            }
++            "--kgsl-selftest" => {
++                kgsl_selftest = true;
++                i += 1;
++            }
+             "--coredump-script" if i + 1 < args.len() => {
+                 coredump_script = args[i + 1].clone();
+                 i += 2;
+@@ -947,8 +1090,23 @@ fn main() -> ExitCode {
+         }
+     }
+ 
++    if kgsl_selftest {
++        let node = if is_kgsl_node(&drm_node) { drm_node.clone() } else { DEFAULT_KGSL_NODE.to_string() };
++        return match selftest_mem_write(&node) {
++            Ok(json) => {
++                println!("{}", json);
++                ExitCode::SUCCESS
++            }
++            Err(e) => {
++                eprintln!("{}", e);
++                ExitCode::FAILURE
++            }
++        };
++    }
++
+     if probe_only {
+-        return match probe_drm_msm_json(&drm_node) {
++        let probe = if is_kgsl_node(&drm_node) { probe_kgsl_json(&drm_node) } else { probe_drm_msm_json(&drm_node) };
++        return match probe {
+             Ok(json) => {
+                 println!("{}", json);
+                 ExitCode::SUCCESS
+-- 
+2.56.1.windows.2
+
