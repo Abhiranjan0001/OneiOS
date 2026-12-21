@@ -132,6 +132,17 @@ Host tests cover the full Mach wire replies and a synthetic snapshot. The remap
 test now creates its IPC task before checking flags, so filtered runs work too.
 Android linked, no boot.
 
+## Resident pages in VM regions
+
+[iDroid #3887](https://github.com/tiann/iDroid/commit/9521395b)
+returns five words for VM_REGION_TOP_INFO. Each guest page counts once if
+any of its host pages is resident. Short and full region-recurse requests
+receive a depth-zero leaf, with a 64 MiB scan bound on the full form.
+Both operations stay within the calling guest task. There is no remote task-info
+port implementation here. Host tests use real shared and private mappings with
+guard pages, including two writes in the same 16 KiB page. Android linked,
+no device run.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

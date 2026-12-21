@@ -96,6 +96,32 @@ pub(super) fn host_vm(wide: bool, out: &mut [i32]) -> Option<u32> {
     pack_host_vm(read_proc(c"/proc/meminfo", &mut info), wide, out)
 }
 
+/// Count one resident guest page whenever any of its host pages is in RAM.
+/// Never fault a page in to measure it. Recurse callers bound their scan.
+pub(super) fn resident_pages(lo: u64, hi: u64, limit: u64) -> u32 {
+    // SAFETY: sysconf has no pointer arguments.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    if !(4096..=vm::kPage).contains(&page) || vm::kPage % page != 0 || hi <= lo {
+        return 0;
+    }
+    let per = (vm::kPage / page) as usize;
+    let mut cur = vm::round_down(lo);
+    let end = vm::round_up(hi).min(cur.saturating_add(limit));
+    let mut resident = 0;
+    let mut bits = [0u8; 1024];
+    while cur < end {
+        let len = (end - cur).min(bits.len() as u64 * page);
+        let n = len.div_ceil(page) as usize;
+        // SAFETY: mincore checks the mapping and writes one byte per host page.
+        if unsafe { libc::mincore(cur as *mut _, len as usize, bits.as_mut_ptr().cast()) } != 0 {
+            break;
+        }
+        resident += bits[..n].chunks(per).filter(|chunk| chunk.iter().any(|&b| b & 1 != 0)).count() as u32;
+        cur += len;
+    }
+    resident
+}
+
 fn available_bytes() -> u64 {
     let mut buf = [0; 512];
     let info = read_proc(c"/proc/meminfo", &mut buf);

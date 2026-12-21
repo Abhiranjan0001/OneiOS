@@ -933,8 +933,8 @@ pub fn serve(
             };
             return 0;
         }
-        MIG_mach_vm_region => {
-            *n = mach_vm_region(&mut r, rq);
+        MIG_mach_vm_region | MIG_mach_vm_region_recurse => {
+            *n = mach_vm_region(&mut r, kind, rq);
             return 0;
         }
         MIG_mach_vm_copy => {
@@ -1524,18 +1524,27 @@ fn next_region(want: u64, start: u64, end: u64) -> Option<(u64, u64, u64, c_int,
         return Some((lo.max(start), hi.min(end), 0, libc::PROT_READ | libc::PROT_WRITE, false));
     }
     let region = memobj::guest_region(c"/proc/self/maps", want.max(start), |r| r.prot != libc::PROT_NONE)??;
-    (region.lo < end).then_some((region.lo.max(start), region.hi, region.offset, region.prot, region.shared))
+    (region.lo < end).then_some((region.lo.max(start), region.hi.min(end), region.offset, region.prot, region.shared))
 }
 
 /// The MIG_mach_vm_region case of serve().
-fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
+fn mach_vm_region(r: &mut Reply, kind: Kobj, rq: &Request) -> u32 {
     // (address, flavor, infoCnt) -> address, size, info, object_name: the first mapped
     // region at or above address in the caller's space, from the host's map (a region
     // here is one host mapping; the PROT_NONE reservation counts as unmapped).
     let want: u64 = arg(rq, 0);
     let flavor: i32 = arg(rq, 8);
     let cnt: u32 = arg(rq, 12);
-    if rq.kobj_data as c_int != ipc::current_task() || (flavor != 9 && flavor != 10) {
+    let recurse = rq.id == MIG_mach_vm_region_recurse;
+    let top = !recurse && flavor == 12;
+    let valid = if recurse {
+        cnt >= 12
+    } else if top {
+        cnt >= 5
+    } else {
+        matches!(flavor, 9 | 10)
+    };
+    if kind != Kobj::kTask || rq.data_size < 16 || rq.kobj_data != ipc::current_task() as u64 || !valid {
         ilog!(kMissing, "mach_vm_region task %llu flavor %d", rq.kobj_data, flavor);
         return r.simple(KERN_INVALID_ARGUMENT, &[]);
     }
@@ -1544,9 +1553,35 @@ fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
     };
     let prot = memobj::logical_prot(lo, host_prot);
     let mut sp = ReplySpec::default();
+    let mode = if shared { 4u32 } else { 2 }; // SM_SHARED / SM_PRIVATE
+    if recurse {
+        // The host VMAs are leaves, with no nested submaps. Short callers
+        // omit all four per-page counters. Preserve the 64 MiB scan bound.
+        let words = if cnt < 16 { 12 } else { 16 };
+        let mut info = [0u32; 16];
+        info[..5].copy_from_slice(&[prot as u32, 7, 1, off as u32, (off >> 32) as u32]);
+        if words == 16 {
+            info[6] = memory::resident_pages(lo, hi, 64 << 20);
+        }
+        info[words - 5] = mode << 24;
+        sp.u64(lo);
+        sp.u64(hi - lo);
+        sp.u32(0);
+        sp.u32(words as u32);
+        sp.append(&bytes_of(&info)[..words * 4]);
+        return r.spec(&sp);
+    }
     sp.ports.push(0); // object_name: always null
     sp.u64(lo);
     sp.u64(hi - lo);
+    if top {
+        // VM_REGION_TOP_INFO has no Linux object ID or reference count.
+        let mut info = [0, 0, 0, 0, mode];
+        info[if shared { 3 } else { 2 }] = memory::resident_pages(lo, hi, u64::MAX);
+        sp.u32(5);
+        sp.append(bytes_of(&info));
+        return r.spec(&sp);
+    }
     // vm_region_basic_info_64 (packed, 36 bytes): protection, max_protection, inheritance,
     // shared, reserved, offset, behavior, user_wired_count. Flavor 10 is the 32-bit form.
     let mut words: u32 = if flavor == 9 { 9 } else { 8 };
@@ -1659,6 +1694,58 @@ mod tests {
         assert_eq!(task_policy(3, 15, false, 1), None);
         assert_eq!(task_policy(8, 2, false, 1), Some((2, [0; 16])));
         assert_eq!(task_policy(10, 16, false, 1), None, "setter only");
+    }
+
+    #[test]
+    fn region_top_counts_guest_pages_and_reports_mapping_mode() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        ipc::init(1);
+        let task = ipc::current_task() as u64;
+        let page = vm::kPage;
+        for shared in [false, true] {
+            // SAFETY: the mapping uses a hint. Guard pages delimit the VMA.
+            unsafe {
+                let len = 5 * page;
+                let p = libc::mmap(
+                    vm::kAllocHint as *mut _,
+                    len as usize,
+                    libc::PROT_NONE,
+                    libc::MAP_ANONYMOUS | if shared { libc::MAP_SHARED } else { libc::MAP_PRIVATE },
+                    -1,
+                    0,
+                );
+                assert_ne!(p, libc::MAP_FAILED);
+                assert!(vm::range_in_guest(p as u64, len));
+                let lo = vm::round_up(p as u64) + page;
+                assert_eq!(libc::mprotect(lo as *mut _, (2 * page) as usize, 3), 0);
+                for off in [4096, 8192, 2 * page - 1] {
+                    ((lo + off) as *mut u8).write_volatile(1);
+                }
+                assert_eq!(memory::resident_pages(lo, lo + 2 * page, page), 1);
+                let request = |id, kind, t, n| wire_reply(id, kind, t, &[lo as u32, (lo >> 32) as u32, 12, n]);
+                let answer = request(MIG_mach_vm_region, Kobj::kTask, task, 16);
+                assert_eq!(answer.len(), 22);
+                assert_eq!(&answer[6..8], &[1, 0]);
+                let mode = if shared { 4 } else { 2 };
+                assert_eq!(&answer[16..], &[5, 0, 0, if shared { 0 } else { 2 }, if shared { 2 } else { 0 }, mode]);
+                for (kind, t, n) in [(Kobj::kTask, task, 4), (Kobj::kHost, task, 5), (Kobj::kTask, task + 1, 5)] {
+                    assert_eq!(request(MIG_mach_vm_region, kind, t, n)[8], KERN_INVALID_ARGUMENT as u32);
+                }
+                for n in [12, 16] {
+                    let reply = request(MIG_mach_vm_region_recurse, Kobj::kTask, task, n);
+                    assert_eq!(&reply[13..15], &[0, n]);
+                    assert_eq!(reply.len(), 15 + n as usize);
+                    assert_eq!(reply[15 + n as usize - 5], mode << 24);
+                    if n == 16 {
+                        assert_eq!(reply[15 + 6], 2);
+                    }
+                }
+                assert_eq!(libc::munmap(p, len as usize), 0);
+            }
+        }
     }
 
     #[test]
