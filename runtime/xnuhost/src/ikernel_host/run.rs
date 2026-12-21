@@ -590,6 +590,7 @@ fn run_children(
     let s = &config.ikernel;
     let env = env();
     bridge.panel.set_scanout_owner(super::scanout_link::drm_kms_owner());
+    bridge.panel.set_turned(layout.turned());
     // 4. the GPU host first: ikernel connects to it at its first Vulkan call
     bridge.panel.set_scanout_active(false);
     let mut gpu_pid: Option<libc::pid_t> = None;

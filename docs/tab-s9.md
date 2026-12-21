@@ -277,7 +277,29 @@ CoreBrightness to Display.m's legacy path. That path needs the hosted
 kernel's backlight display, which iKernel does not have. From runtime
 0.99.32 the 24C69 compositor add-on is built without that file. iKernel
 keeps its own backlight path, as in the Reims sessions, where the file is
-not loaded in backboardd. Not yet run on a tablet.
+not loaded in backboardd.
+
+Runtime 0.99.32 on the tablet (2026-12-21) got past that: backboardd drew the
+Lock Screen through NativeAdreno (`native-adreno client`: 156 submits in 10 s,
+none failed). The picture was turned 90 degrees and filled only the top 1600
+rows of the panel, and touch landed in the wrong places. backboardd itself
+reported the right display (`size:{1600,2560} nativeRotation:0`). Its
+framebuffers are now NativeAdreno buffers, which the Reims present path does
+not know: every present was refused (`the present of surface 9 was answered
+3`), and frames reached the panel through the panel link instead (`ikernel:
+panel frames N in 10 s`). That fallback copied the 1600x2560 portrait frame
+onto the 2560x1600 KMS buffer without the turn the Reims pass applies (patch
+0016), so the panel showed the frame's top 1600 rows sideways, while touch
+stayed in portrait. From the next runtime the panel link turns a frame of the
+guest's size the same way, `(1 - y, x)`, in 32-pixel tiles on every thread of
+its strip pool (`runtime/xnuhost/src/ikernel_host/panel.rs`, host test
+`a_turned_frame_matches_the_reims_x710_pass`). Touch needs no change: it is
+already in the guest's portrait coordinates and looked wrong only because the
+picture was turned. The turn is CPU work; the plain copy took about 3.5 ms a
+frame on 4 threads, and the turn's cost shows in the same `convert avg/max`
+field. Presenting NativeAdreno framebuffers
+through the GPU host's scanout instead is the next step. Not yet run on a
+tablet.
 
 The Android-side two-buffer readback passed on SM-X710. On 2026-12-21 the
 SM-X710 ran runtime 0.99.26 with iPadOS 27.3 (24C69): Calculator opened its

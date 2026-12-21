@@ -6,7 +6,9 @@
 //! then, once (no retry on a timer: a server that restarts says the line again). One thread reads the link:
 //! - 'IDFB': the RGBA pixels are read into one buffer kept for the session, then written into the panel's next DRM
 //!   buffer by `display::scanout_write`, converted to the panel's B,G,R,X on every thread of the strip pool (never one
-//!   thread per frame). A frame of another size than the panel is drawn at the top left, cut to the panel.
+//!   thread per frame). A frame of another size than the panel is drawn at the top left, cut to the panel. On a turned
+//!   layout (the X710's portrait guest on its landscape KMS) a frame of the guest's size is turned as the GPU host's
+//!   Reims pass turns it (`turn_rows`).
 //! - 'IDPW': the panel's power as iOS sets it; logged (`ikernel: panel power on|off, refresh N Hz`) and forwarded to
 //!   `onebridges::brightness` (backlight + touch IC power).
 //! - 'IDSR': a sensor's rate, to the sensors adapter.
@@ -68,6 +70,44 @@ pub unsafe fn convert_rows(
     }
 }
 
+/// The side of the tiles [`turn_rows`] reads and writes: 32 rows of the source and of the panel stay in cache.
+const TURN_TILE: usize = 32;
+
+/// Converts the panel rows `rows` of a turned frame: `src` is the guest's portrait RGBA frame (`sw` x `sh`, packed),
+/// `dst` the landscape panel (B,G,R,X rows of `dst_stride` bytes, at least `dw` x `dh`). Panel pixel (x, y) takes guest
+/// pixel (sw - 1 - y, x), the Reims X710 pass's `(1 - y, x)` (ikernel-gpuhost/patches/reims-vgpu/0016), cut to both
+/// sizes. Tiled so the source's columns are read 32 rows at a time.
+///
+/// # Safety
+/// `dst` must hold `dh` rows of `dst_stride` bytes; rows in `rows` are written by this call only.
+pub unsafe fn turn_rows(
+    src: &[u8],
+    (sw, sh): (usize, usize),
+    dst: *mut u8,
+    dst_stride: usize,
+    (dw, dh): (usize, usize),
+    rows: std::ops::Range<usize>,
+) {
+    let x1 = dw.min(sh);
+    let y1 = rows.end.min(dh).min(sw);
+    for ty in (rows.start..y1).step_by(TURN_TILE) {
+        let ty1 = (ty + TURN_TILE).min(y1);
+        for tx in (0..x1).step_by(TURN_TILE) {
+            let tx1 = (tx + TURN_TILE).min(x1);
+            for y in ty..ty1 {
+                let gx = sw - 1 - y;
+                // SAFETY: row y < dh of the destination, columns tx..tx1 < dw (the caller's contract).
+                let d = unsafe { std::slice::from_raw_parts_mut(dst.add(y * dst_stride + tx * 4), (tx1 - tx) * 4) };
+                for (o, x) in d.as_chunks_mut::<4>().0.iter_mut().zip(tx..tx1) {
+                    let i = (x * sw + gx) * 4;
+                    let px = rgba_to_bgrx(u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]));
+                    o.copy_from_slice(&px.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
 /// The rows a frame's conversion splits into: the destination rows it touches.
 fn rows_of(sh: usize, dh: usize) -> usize {
     sh.min(dh)
@@ -110,6 +150,9 @@ pub struct Panel {
     /// True when `@oneios-scanout` + `ikernel-gpuhost` are active: sends `IDNP(1)` on connect so `ikernel` skips
     /// GPU-shown CPU downloads (`changed(true)`), and `IDNP(0)` if scanout stops.
     scanout_active: AtomicBool,
+    /// True when the guest is turned against KMS (the X710's 1600x2560 portrait guest on 2560x1600): frames of the
+    /// guest's size are turned as the GPU host's pass turns them, not cut.
+    turned: AtomicBool,
     /// Shared flag owned by `scanout_link`: true while a DMA-BUF scanout frame is currently on KMS planes.
     scanout_owns_kms: Mutex<Arc<AtomicBool>>,
 }
@@ -141,6 +184,11 @@ impl Panel {
     /// True while `ikernel`'s panel is in low-refresh Always-On Display mode (`IDPW(on=true, 1..=10 Hz)`).
     pub fn is_aod(&self) -> bool {
         self.panel_aod.load(Ordering::Acquire)
+    }
+
+    /// Sets whether the guest is turned against KMS (`PanelLayout::turned`).
+    pub fn set_turned(&self, turned: bool) {
+        self.turned.store(turned, Ordering::Release);
     }
 
     /// Binds the shared atomic scanout-owner flag from `scanout_link` so `present()` never competes for KMS planes
@@ -297,11 +345,20 @@ impl Panel {
         let Some(frame) = display::get() else { return false };
         let full = (0, 0, frame.width, frame.height);
         let strips = &self.strips;
+        // The guest's portrait frame on the landscape panel: turned (a frame of another size is cut, as before).
+        let turn = self.turned.load(Ordering::Acquire);
         let mut write = |view: &display::Frame, rect: (u32, u32, u32, u32)| -> bool {
             if view.format != pixels::BGRX8 {
                 return false;
             }
             let (dst, stride, dw, dh) = (view.as_ptr() as usize, view.stride as usize, view.width, view.height);
+            if turn && sw == dh as usize && sh == dw as usize {
+                strips.run(dh as usize, &|rows| {
+                    // SAFETY: as below: `view` holds `dh` rows of `stride` bytes; each strip writes its own rows.
+                    unsafe { turn_rows(src, (sw, sh), dst as *mut u8, stride, (dw as usize, dh as usize), rows) }
+                });
+                return true;
+            }
             let rect = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
             strips.run(rows_of(sh, dh as usize), &|rows| {
                 // SAFETY: `view` is the panel buffer of `dh` rows of `stride` bytes, held by scanout_write for this
@@ -409,6 +466,38 @@ mod tests {
         // the rows past the source (29..33) and the padding stay untouched
         assert!(one[29 * stride..].iter().all(|b| *b == 0));
         assert!(one[dw * 4..stride].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn a_turned_frame_matches_the_reims_x710_pass() {
+        // A portrait guest (sw x sh) on a landscape panel (dw = sh, dh = sw), more than one tile each way.
+        let (sw, sh) = (45usize, 71usize);
+        let (dw, dh, stride) = (sh, sw, sh * 4 + 8);
+        let src: Vec<u8> = (0..sw * sh * 4).map(|i| (i * 13 % 253) as u8).collect();
+        let mut one = vec![0u8; stride * dh];
+        let mut many = vec![0u8; stride * dh];
+        // SAFETY: buffers of dh rows of `stride` bytes.
+        unsafe { turn_rows(&src, (sw, sh), one.as_mut_ptr(), stride, (dw, dh), 0..dh) };
+        let pool = Strips::new("t-turn", 3);
+        let dst = many.as_mut_ptr() as usize;
+        pool.run(dh, &|rows| {
+            // SAFETY: as above, disjoint rows per strip.
+            unsafe { turn_rows(&src, (sw, sh), dst as *mut u8, stride, (dw, dh), rows) }
+        });
+        assert_eq!(one, many);
+        let at = |x: usize, y: usize| &one[y * stride + x * 4..y * stride + x * 4 + 4];
+        let guest = |gx: usize, gy: usize| {
+            let s = (gy * sw + gx) * 4;
+            [src[s + 2], src[s + 1], src[s], 0xff]
+        };
+        // The Reims strip: the panel's top left samples guest (1, 0), its bottom left (0, 0), its top right (1, 1).
+        assert_eq!(at(0, 0), guest(sw - 1, 0));
+        assert_eq!(at(0, dh - 1), guest(0, 0));
+        assert_eq!(at(dw - 1, 0), guest(sw - 1, sh - 1));
+        assert_eq!(at(dw - 1, dh - 1), guest(0, sh - 1));
+        assert_eq!(at(37, 11), guest(sw - 1 - 11, 37));
+        // The padding past each row stays untouched.
+        assert!((0..dh).all(|y| one[y * stride + dw * 4..(y + 1) * stride].iter().all(|b| *b == 0)));
     }
 
     #[test]
