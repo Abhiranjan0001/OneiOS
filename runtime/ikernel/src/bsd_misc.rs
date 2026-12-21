@@ -770,7 +770,7 @@ fn set_priority_properties(pid: i32, flags: u32, addr: u64, size: u64) -> Sys {
 }
 
 /// Returns true if n is one of the calls here, with its result in *out (declared in bsd.cpp).
-pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
+pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     *out = match n {
         B_memorystatus_available_memory => Sys::ok(crate::mig::self_limit_bytes_remaining()),
         B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES => {
@@ -940,13 +940,11 @@ pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
             Sys::ok(0)
         }
         B_setrlimit => Sys::ok(0),
-        B_sigpending => {
-            if a[0] != 0 {
-                // SAFETY: guest supplies a writable 4-byte sigset_t pointer.
-                unsafe { write_guest(a[0], 0u32) };
-            }
-            Sys::ok(0)
-        }
+        B_sigpending => match crate::signals::guest_sigpending(c.th) {
+            Ok(set) if crate::trap::copy_out(a[0], ptr::from_ref(&set).cast(), size_of::<u32>()) => Sys::ok(0),
+            Ok(_) => Sys::fail(d::EFAULT_),
+            Err(e) => Sys::fail(e),
+        },
         B_task_read_for_pid | B_task_inspect_for_pid => Sys::fail(d::EPERM_),
         _ => return false,
     };
@@ -967,6 +965,40 @@ mod tests {
     use crate::shm;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn sigpending_writes_exactly_one_guest_mask_and_checks_the_destination() {
+        let page = crate::vm::test_guest_page();
+        // SAFETY: zeroed ThreadHost is an empty test fixture. The six bytes
+        // below are in this test's own guest page.
+        let mut th: crate::signals::ThreadHost = unsafe { core::mem::zeroed() };
+        let usr2 = 1u32 << 30;
+        th.pending_sigs = usr2 | 1;
+        th.guest_sigmask = usr2;
+        let query = |th: &mut crate::signals::ThreadHost, addr| {
+            let mut ctx = Ctx { uc: ptr::null_mut(), th };
+            let mut out = Sys::default();
+            assert!(misc_call(&mut ctx, B_sigpending, &[addr], &mut out));
+            out
+        };
+        // SAFETY: the mapping is private and writable until mprotect below.
+        unsafe {
+            write_guest(page, [0xa5u8; 6]);
+            assert_eq!(query(&mut th, page + 1), Sys::ok(0));
+            assert_eq!(read_guest::<u32>(page + 1), usr2);
+            assert_eq!((read_guest::<u8>(page), read_guest::<u8>(page + 5)), (0xa5, 0xa5));
+            assert_eq!(th.pending_sigs, usr2 | 1);
+            th.guest_sigmask = 0;
+            assert_eq!(query(&mut th, page + 1), Sys::ok(0));
+            assert_eq!(read_guest::<u32>(page + 1), 0);
+            assert_eq!(query(&mut th, 0), Sys::fail(d::EFAULT_));
+            assert_eq!(query(&mut th, crate::vm::kGuestHi - 3), Sys::fail(d::EFAULT_));
+            let len = crate::vm::kPage as usize;
+            assert_eq!(libc::mprotect(page as *mut _, len, libc::PROT_READ), 0);
+            assert_eq!(query(&mut th, page), Sys::fail(d::EFAULT_));
+            assert_eq!(libc::munmap(page as *mut _, len), 0);
+        }
+    }
 
     #[test]
     fn runningboard_converts_signed_memory_limits_for_live_tasks() {

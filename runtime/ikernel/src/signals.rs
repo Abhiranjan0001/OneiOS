@@ -2434,6 +2434,43 @@ pub fn guest_signal_has_pending(th: *mut ThreadHost) -> bool {
     ((th_pend | gl_pend) & !mask) != 0
 }
 
+/// Darwin sigpending observes the blocked signals without claiming any for delivery.
+/// Linux holds blocked signals that have not reached the guest handler yet.
+pub fn guest_sigpending(th: *mut ThreadHost) -> Result<u32, c_int> {
+    let (blocked, thread) = if th.is_null() {
+        (read_host_sigmask_darwin(), 0)
+    } else {
+        // SAFETY: the caller owns this live thread block. The handler sets pending bits atomically.
+        unsafe { ((*th).guest_sigmask, AtomicU32::from_ptr(&raw mut (*th).pending_sigs).load(Ordering::Acquire)) }
+    };
+    if blocked == 0 {
+        return Ok(0);
+    }
+    let process = g_pending_guest_sigs.load(Ordering::Acquire);
+    // SAFETY: sigpending fills a local sigset_t without changing the signal mask.
+    let mut held: libc::sigset_t = unsafe { core::mem::zeroed() };
+    if unsafe { libc::sigpending(&mut held) } != 0 {
+        return Err(d::err(errno()));
+    }
+    Ok(sigpending_set(thread, process, &held, blocked))
+}
+
+fn sigpending_set(thread: u32, process: u32, held: &libc::sigset_t, blocked: u32) -> u32 {
+    let mut pending = 0;
+    for dsig in kDeliverableDarwinSigs {
+        let bit = 1 << (dsig - 1);
+        if blocked & bit == 0 {
+            continue;
+        }
+        let lsig = proc::darwin_signal_to_linux(dsig);
+        // SAFETY: held is an initialized Linux signal set.
+        if (thread | process) & bit != 0 || (lsig > 0 && unsafe { libc::sigismember(held, lsig) } == 1) {
+            pending |= bit;
+        }
+    }
+    pending
+}
+
 pub fn guest_sigchld_autoreap() -> bool {
     g_sigchld_autoreap.load(Ordering::Acquire)
 }
@@ -3046,6 +3083,68 @@ mod tests {
         assert_eq!(th.pending_sigs, 0);
         guest_signals_on_exec(&raw mut th);
         assert_eq!(th.altstack_flags, kDarwinSsDisable);
+    }
+
+    #[test]
+    fn sigpending_filters_and_combines_thread_process_and_linux_sets() {
+        let (hup, usr1, usr2) = (1, 1 << 29, 1 << 30);
+        // SAFETY: a local signal set filled with valid Linux signal numbers.
+        let mut held: libc::sigset_t = unsafe { core::mem::zeroed() };
+        unsafe {
+            assert_eq!(libc::sigemptyset(&mut held), 0);
+            assert_eq!(sigpending_set(0, 0, &held, u32::MAX), 0);
+            assert_eq!(sigpending_set(hup, usr2, &held, hup), hup);
+            assert_eq!(sigpending_set(hup, usr2, &held, usr2), usr2);
+            assert_eq!(libc::sigaddset(&mut held, libc::SIGUSR1), 0);
+            assert_eq!(libc::sigaddset(&mut held, kDumpSignal), 0);
+            assert_eq!(libc::sigaddset(&mut held, libc::SIGSYS), 0);
+        }
+        assert_eq!(sigpending_set(hup, usr2, &held, 0), 0);
+        assert_eq!(sigpending_set(0, 0, &held, u32::MAX), usr1);
+        assert_eq!(sigpending_set(hup, usr2, &held, u32::MAX), hup | usr1 | usr2);
+        assert_eq!(sigpending_set(hup | usr1, usr1 | usr2, &held, usr1 | usr2), usr1 | usr2);
+        assert_eq!(sigpending_set(kUncatchableDarwinMask, 1 << 31, &held, !usr1), 0);
+    }
+
+    #[test]
+    fn sigpending_observes_a_real_blocked_linux_signal_without_consuming_it() {
+        struct Restore {
+            old: libc::sigset_t,
+            usr1: libc::sigset_t,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: drain this thread's test signal even on panic, then restore the exact previous mask.
+                unsafe {
+                    let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                    libc::sigtimedwait(&self.usr1, null_mut(), &now);
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, null_mut());
+                }
+            }
+        }
+        let bit = 1 << 29; // Darwin SIGUSR1
+        let before = read_host_sigmask_darwin();
+        // SAFETY: pthread_kill targets this thread only, after SIGUSR1 is blocked.
+        // The test never changes process-wide dispositions or guest queues.
+        unsafe {
+            let mut usr1 = core::mem::zeroed();
+            let mut old = core::mem::zeroed();
+            assert_eq!(libc::sigemptyset(&mut usr1), 0);
+            assert_eq!(libc::sigaddset(&mut usr1, libc::SIGUSR1), 0);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &usr1, &mut old), 0);
+            let _restore = Restore { old, usr1 };
+            let mut th: ThreadHost = core::mem::zeroed();
+            th.guest_sigmask = bit;
+            assert_eq!(guest_sigpending(&mut th), Ok(0));
+            assert_eq!(libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1), 0);
+            assert_eq!(guest_sigpending(&mut th), Ok(bit));
+            assert_eq!(guest_sigpending(null_mut()).unwrap() & bit, bit);
+            th.guest_sigmask = 0;
+            assert_eq!(guest_sigpending(&mut th), Ok(0));
+            assert_eq!(read_host_sigmask_darwin(), before | bit);
+        }
+        assert_eq!(read_host_sigmask_darwin(), before);
+        assert_eq!(guest_sigpending(null_mut()).unwrap() & bit, 0);
     }
 
     #[test]
