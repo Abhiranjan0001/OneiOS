@@ -331,6 +331,22 @@ pages`, no `answered 3`, and `frame:` and `thermal:` against a Reims session.
 Open risk: the texture waits for no writer, so a frame Adreno has not finished
 drawing may show torn.
 
+Runtime 0.99.35 on the tablet (2026-12-21, phone-booted): the path works.
+`gpu-host: the display: surface 3 (1600x2560, format 0x42475241) from its
+pages`, `GPU presents N attempted N ok 0 failed` for the whole session, frames
+queued to the panel straight from Vulkan, 94-118 frames a second on the
+animating Lock Screen, no tearing seen in screenshots, SoC 35-72 C. One fixed
+sequence driven over adb (open Settings, home, open Photos, six scrolls, home,
+six page flicks; landscape) against Reims in the same runtime with
+`ikernel-native-adreno-compositor` removed: NativeAdreno 2141 frames in 42 s,
+57.7 fps in busy seconds, 213 gaps over 20 ms; Reims 2275 and 1994 frames,
+60.5 and 60.1 fps, 248 and 308 gaps. The compositor alone on NativeAdreno is
+as fast as Reims, not faster: the apps still draw through Reims, and the
+frame rate follows what iOS draws, not the present. A portrait run on
+NativeAdreno (49.8 fps) is not comparable with the landscape ones. The setting
+stays opt-in. The Lock Screen took a slow swipe (500 ms) to unlock from adb.
+Logs: `out/session-logs/2026-12-21-x710-0.99.35/`.
+
 The Android-side two-buffer readback passed on SM-X710. On 2026-12-21 the
 SM-X710 ran runtime 0.99.26 with iPadOS 27.3 (24C69): Calculator opened its
 native Metal device, imported and mapped a writable IOSurface, retired the
