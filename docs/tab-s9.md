@@ -264,6 +264,12 @@ check that the home screen draws and updates, look for `native-adreno client
 N:` lines from backboardd's connection, and return to One UI. Set the
 switch back to `0` to restore the Reims compositor.
 
+The switch also takes a UniXNU/NativeMetal (V2) add-on in the same place
+(`kernel/24C69/gpuaddon`; CI artifact `NativeAdrenoMetal-24C69-nativemetal`, see
+[nativemetal-v2.md](nativemetal-v2.md)). V2 is one binary with no Turnip
+`libvulkan_freedreno.dylib`: `fwprep tab-s9-metal` stages it without one and
+removes a Turnip left by an earlier add-on.
+
 The first tablet run (2026-12-21, runtime 0.99.31, 24C69) showed a blank
 screen. backboardd opened NativeAdreno and made one submit, then aborted at
 each start with `Assertion failed: (context.display), function

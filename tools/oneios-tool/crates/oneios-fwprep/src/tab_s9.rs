@@ -297,6 +297,8 @@ const METAL_FILES: [(&str, u32, u64); 5] = [
     ("NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib", 0o644, 32 << 20),
     (METAL_PUBLISH, 0o644, 2),
 ];
+/// metal2vulkan-rt's Turnip. UniXNU/NativeMetal (V2) is one binary and has none.
+const METAL_TURNIP: &str = "NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib";
 
 pub(crate) fn metal_cmd(args: &[String]) -> Result<()> {
     let mut flags = FlagSet::new("tab-s9-metal");
@@ -353,8 +355,13 @@ fn stage_metal(root: &Path, blob: &[u8], apps: &str, check: bool) -> Result<()> 
     };
     let selected = METAL_FILES
         .iter()
-        .map(|&(name, mode, _)| get(name, mode).map(|bytes| (name, bytes, mode)))
+        .filter_map(|&(name, mode, _)| match get(name, mode) {
+            Err(_) if name == METAL_TURNIP => None,
+            found => Some(found.map(|bytes| (name, bytes, mode))),
+        })
         .collect::<Result<Vec<_>>>()?;
+    let (publish, payloads) = (selected[selected.len() - 1].1, &selected[..selected.len() - 1]);
+    let turnip = payloads.iter().any(|(name, _, _)| *name == METAL_TURNIP);
     let target = std::str::from_utf8(selected[1].1).ok().map(str::trim_end);
     let expected = format!("iPad17,3 {build}");
     // App-only trial: DisplayWide.inc and ScreenRecord.inc only run inside backboardd, which the app list
@@ -367,11 +374,11 @@ fn stage_metal(root: &Path, blob: &[u8], apps: &str, check: bool) -> Result<()> 
     if str_field(&info, "CFBundleIdentifier") != "org.blu-sharky.NativeAdrenoMetal"
         || str_field(&info, "CFBundleExecutable") != "NativeAdrenoMetal"
         || str_field(&info, "NSPrincipalClass") != "NativeAdrenoMetalDevice"
-        || selected[4].1 != b"1\n"
+        || publish != b"1\n"
     {
         return Err(errorf!("invalid NativeAdrenoMetal bundle or publish marker"));
     }
-    for (kind, (_, bytes, _)) in [8u32, 6u32].into_iter().zip(&selected[2..4]) {
+    for (kind, (_, bytes, _)) in [8u32, 6u32].into_iter().zip(&payloads[2..]) {
         if bytes.len() < 32
             || bytes[..8] != [0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1]
             || bytes[8..11] != [2, 0, 0]
@@ -383,12 +390,20 @@ fn stage_metal(root: &Path, blob: &[u8], apps: &str, check: bool) -> Result<()> 
 
     // Resolve all fixed destinations before writing. Install the publish marker last.
     let mut destinations = Vec::new();
-    for &(name, bytes, mode) in &selected[..4] {
+    for &(name, bytes, mode) in payloads {
         destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{name}"))?, bytes, mode));
     }
     destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{METAL_CLIENTS}"))?, clients.as_bytes(), 0o644));
-    destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{METAL_PUBLISH}"))?, selected[4].1, 0o644));
+    destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{METAL_PUBLISH}"))?, publish, 0o644));
+    let stale = if turnip { None } else { Some(checked_file(root, &format!("{METAL_EXTENSIONS}/{METAL_TURNIP}"))?) };
     if !check {
+        // A Turnip left by an earlier metal2vulkan-rt bundle is not part of a NativeMetal bundle.
+        if let Some(stale) = stale {
+            match fs::remove_file(&stale) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(path_err("remove", &stale)(e)),
+                _ => {}
+            }
+        }
         for (path, data, mode) in destinations {
             install_file(root, &path, data, mode)?;
         }
@@ -536,6 +551,24 @@ mod tests {
             assert!(stage_metal(root.path(), &addon, bad, false).is_err(), "{bad:?}");
         }
         assert_eq!(fs::read(extensions.join(METAL_CLIENTS)).unwrap(), b"Calculator,MobileNotes\n");
+    }
+
+    #[test]
+    fn native_metal_v2_bundle_without_turnip_is_staged_and_drops_a_stale_one() {
+        let (root, _) = setup();
+        let extensions = root.join(METAL_EXTENSIONS);
+        stage_metal(root.path(), &metal_fixture("iPad17,3 24A446\n"), "Calculator", false).unwrap();
+        assert!(extensions.join(METAL_TURNIP).is_file());
+        let mut files = oneios_ios::addon::read_selected(&metal_fixture("iPad17,3 24A446\n"), |_, _| Ok(true)).unwrap();
+        files.retain(|(name, _, _)| name != &format!("addons/{METAL_TURNIP}"));
+        let v2 = oneios_ios::addon::pack(&files).unwrap();
+        stage_metal(root.path(), &v2, "Preferences,Calculator", true).unwrap();
+        assert!(extensions.join(METAL_TURNIP).is_file(), "check mode writes nothing");
+        stage_metal(root.path(), &v2, "Preferences,Calculator", false).unwrap();
+        assert!(!extensions.join(METAL_TURNIP).exists());
+        assert!(extensions.join(METAL_FILES[2].0).is_file());
+        assert_eq!(fs::read(extensions.join(METAL_PUBLISH)).unwrap(), b"1\n");
+        stage_metal(root.path(), &v2, "Calculator", false).unwrap();
     }
 
     #[test]
