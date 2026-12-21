@@ -780,6 +780,43 @@ fn summary_log() -> String {
 }
 
 #[test]
+fn summary_separates_native_watchdog_breakpoints_and_launchd_abort() {
+    let f = Fixture::new("summary-native-exits");
+    let mut text = String::from(
+        "[1.000] xnuhost I xnuhost: session ABI 1, mode ikernel\n\
+         [2.000] xnuhost I ikernel: guest breakpoint (brk) (/system/chronod pid 57): signal 5 code 1 pc 0x10\n\
+         [3.000] xnuhost I ikernel: pid 375 (/apps/Preferences) hangs, iOS's watchdog ends it: reason\n\
+         [3.010] xnuhost I ikernel: WatchdogEvent: process-exit\n\
+         [3.020] xnuhost I ikernel: pid 375 (/apps/Preferences, host 4434) SIGKILL requested by guest pid 26 (runningboardd) namespace 10 code 0x8badf00d\n",
+    );
+    // Exercise the parallel tally, including the first event across chunks.
+    text.push_str(&"[4.000] xnuhost I unrelated\n".repeat(8200));
+    text.push_str(
+        "[5.000] xnuhost I ikernel: guest breakpoint (brk) (/apps/InputUI pid 517): signal 5 code 1 pc 0x20\n\
+         [6.000] xnuhost I ikernel: pid 517 (/apps/InputUI, host 14283) SIGKILL requested by guest pid 26 (runningboardd) namespace 15 code 0xb111b111\n\
+         [7.000] xnuhost I ikernel: abort_with_payload (pid 1 /sbin/launchd) namespace 7 code 0x1: private payload\n\
+         [8.000] xnuhost I ikernel: launchd ended (exit 134)\n\
+         [9.000] xnuhost I ikernel: end: 219 process(es) killed, exit 4\n",
+    );
+    let path = f.log("native-exits.log", &text);
+    let out = f.run(&["summary", &path]);
+    assert!(out.contains("watchdog kill(s) 1, first Preferences (pid 375) at +2.0 s (line 5)"), "{out}");
+    assert!(out.contains("breakpoint report(s) 2, first chronod (pid 57)"), "{out}");
+    assert!(out.contains("abort(s) with payload 1, first launchd (pid 1)"), "{out}");
+    assert!(!out.contains("private payload"));
+    let tail = f.run(&["summary", &path, "--since", "+4"]);
+    assert!(!tail.contains("watchdog kill(s)"));
+    assert!(tail.contains("breakpoint report(s) 1, first InputUI (pid 517)"), "{tail}");
+    let json: serde_json::Value = serde_json::from_str(&f.run(&["summary", &path, "--json"])).unwrap();
+    assert_eq!(json["end"]["short"], "exit 4 · guest launchd ended (exit 134)");
+    let deaths = json["deaths"].as_array().unwrap();
+    assert_eq!(deaths.len(), 2);
+    assert!(deaths.iter().any(|d| d["name"] == "Preferences" && d["signals"]["9"] == 1));
+    assert!(deaths.iter().any(|d| d["name"] == "launchd" && d["signals"]["6"] == 1));
+    assert!(!json.to_string().contains("private payload"));
+}
+
+#[test]
 fn summary_of_ikernel_gpu_abort_under_pressure() {
     let f = Fixture::new("summary-native");
     let text = "\

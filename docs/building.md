@@ -2931,6 +2931,13 @@ The summary also shows the first GPU host allocation failure even if an earlier 
 appears in that row. Check the child's status before interpreting xnuhost exit 4. iKernel also
 returns that code when the GPU host exits.
 
+For native iOS, inspect the first watchdog kill, abort and breakpoint in the
+selected window. In [#469](https://github.com/akshaynexus/OneiOS/issues/469)
+the Settings watchdog and launchd abort occurred over 17 minutes apart.
+`log summary --json` gives separate deaths and preserves launchd's failing
+exit alongside the session status. It does not count a breakpoint alone as
+a death. See [the summary guide](../tools/oneios-tool/README.md) for clean shutdown.
+
 ```sh
 oneios-tool log summary xnuhost.log                 # the last boot (--all: every boot)
 oneios-tool log summary xnuhost.log --since +120    # the rows from 120 s after the boot's start (--since 4900: log second)

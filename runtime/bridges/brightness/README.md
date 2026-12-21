@@ -244,3 +244,12 @@ that ceiling survives wake, even if its numeric level is below 4096.
 The separate output cap remains in force until cleared. Repeated On requests
 still wake the touch controller. This bridge controls brightness only and
 does not select a physical panel refresh rate.
+
+The OLED panel can receive the last step of a lock fade before or after
+the AOD power request. Zero and tiny positive values can both round to
+the same hardware value used for Off. On AOD entry the bridge recovers
+the last lit target under the existing dim ceiling, using that ceiling
+when there is no previous lit level. During AOD it ignores fade targets
+that would land on the off step. A dimmer level above that step still
+works. Explicit output limits and true Off still reach the floor.
+The `ONEIOS_AOD=0` override and the LCD fallback keep AOD disabled.

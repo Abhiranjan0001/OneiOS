@@ -348,7 +348,7 @@ impl Bridge {
             // Its own helper process: the speaker's never waits on the microphone's reads, nor the other way round.
             let helper = format!("{}/oneios-audio", self.paths.bin);
             let open: mic_link::OpenBackend =
-                Box::new(move || AudioHelper::spawn(&helper).map(|h| Arc::new(h) as Arc<dyn AudioBackend>));
+                Box::new(move || AudioHelper::spawn_native_mic(&helper).map(|h| Arc::new(h) as Arc<dyn AudioBackend>));
             let mut mic = self.mic.lock().unwrap_or_else(|e| e.into_inner());
             // Stop and unlink any existing MicLink before starting the replacement so dropping the previous
             // instance cannot unlink the new instance's FIFOs.

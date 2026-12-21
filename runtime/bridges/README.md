@@ -82,7 +82,13 @@ the channel lock before rearming the read filter. A defunct channel still delive
 The speaker latency regression in `audio/test_audio_helper.rs` covers both mixer and exclusive MMAP
 playback. The simulated guest must send its full backlog before the on-time recovery phase.
 
+The native microphone uses `AudioHelper::spawn_native_mic` to prepare one stopped
+48 kHz mono AudioRecord. The speaker's MMAP settings do not select the input.
+See [the input protocol and short recording tests](../../drivers/audio/README.md#native-ikernel-recording-on-the-s24-and-s26-ultra).
+
 The Bluetooth bridge clears its connection and LE state on successful HCI Reset completion.
+The native iKernel H4 shim also clears the guest's local erroneous-data reporting setting
+on that completion. See [controller startup and readback](../../docs/hardware.md#native-bluetooth-startup-and-settings-on-sm-s918u1).
 The hosted Wonder bridge reserves queue space for an AWDL disable command during saturation,
 while bridge shutdown takes priority over queued commands.
 Native iKernel reuses `wifi::awdl::AwdlSession` directly in xnuhost, with a session-owned

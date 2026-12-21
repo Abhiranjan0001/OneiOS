@@ -91,7 +91,7 @@ use crate::global::Global;
 use crate::lock::{Hold, Lock};
 use crate::signals::create_host_thread;
 use crate::sys::{errno, set_errno};
-use crate::{battery, shm, torch};
+use crate::{battery, brightness, shm, torch};
 
 pub const kDefaultPort: c_int = 27042;
 /// --panel-port; 0: no socket.
@@ -192,7 +192,6 @@ static g_audio_owner: AtomicI32 = AtomicI32::new(0); // the process that opened 
 struct PanelState {
     changes: u32,           // changed() calls (under g_lock)
     host_changes: u32,      // those of pictures the GPU's host shows itself (under g_lock)
-    power: u8,              // 0=off, 1=on, 2=aod (under g_lock)
     color_seq: u32,         // 0 until the display is given a colour matrix (under g_lock)
     color_matrix: [f32; 9], // row-major 3x3 linear RGB matrix (under g_lock)
 }
@@ -218,7 +217,12 @@ pub fn init() {
     g_shared_rates.store(shm::make::<SensorRates>(1), Ordering::Release);
 }
 
-/// Tells the panel's clients of a rate another process set.
+/// Wake the panel link even if a different guest process changed AOT or panel power.
+pub fn power_changed() {
+    shm::wake_all(&sensor_rates().changed);
+}
+
+/// Tells the panel's clients of a rate or power mode another process set.
 extern "C" fn sensor_rate_main(_: *mut c_void) -> *mut c_void {
     let rates = sensor_rates();
     loop {
@@ -236,7 +240,7 @@ extern "C" fn sensor_rate_main(_: *mut c_void) -> *mut c_void {
 static g_lock: Global<libc::pthread_mutex_t> = Global::new(libc::PTHREAD_MUTEX_INITIALIZER);
 static g_cond: Global<libc::pthread_cond_t> = Global::new(libc::PTHREAD_COND_INITIALIZER);
 static g_panel: Global<PanelState> =
-    Global::new(PanelState { changes: 0, host_changes: 0, power: 1, color_seq: 0, color_matrix: [0.0; 9] });
+    Global::new(PanelState { changes: 0, host_changes: 0, color_seq: 0, color_matrix: [0.0; 9] });
 static g_scanout_lock: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static g_scanout_unlock: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static g_sink: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
@@ -610,14 +614,14 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
             libc::pthread_mutex_lock(g_lock.get());
             while !client.gone
                 && (*g_panel.get()).changes == seen
-                && sent_power == c_int::from((*g_panel.get()).power)
+                && sent_power == c_int::from(brightness::display_power_mode())
                 && find_sensor_changed(&sent_sensor_us).is_none()
                 && !(client.wants_color && sent_color != (*g_panel.get()).color_seq)
             {
                 libc::pthread_cond_wait(g_cond.get(), g_lock.get());
             }
             let gone = client.gone;
-            let cur_power = (*g_panel.get()).power;
+            let cur_power = brightness::display_power_mode();
             let power_changed = !gone && sent_power != c_int::from(cur_power);
             let sensor = if gone || power_changed { None } else { find_sensor_changed(&sent_sensor_us) };
             let color_changed = !gone
@@ -627,9 +631,7 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
                 && sent_color != (*g_panel.get()).color_seq;
             if power_changed {
                 sent_power = c_int::from(cur_power);
-                hdr[0] = kPowerMagic;
-                hdr[1] = u32::from(cur_power != 0);
-                hdr[2] = if cur_power == 2 { 1 } else { g_refresh_hz.load(Ordering::Relaxed) as u32 };
+                hdr = power_header(cur_power, g_refresh_hz.load(Ordering::Relaxed) as u32);
             } else if let Some((sensor, us)) = sensor {
                 sent_sensor_us[sensor] = us;
                 hdr[0] = kSensorRateMagic;
@@ -1955,20 +1957,32 @@ pub fn set_input_sink(sink: InputSink) {
     g_sink.store(sink as *mut (), Ordering::SeqCst);
 }
 
-/// The panel power mode: 0 = off, 1 = on (normal refresh), 2 = AOD (on, dimmed, 1 Hz).
-pub fn power_mode(mode: u8) {
-    unsafe {
-        libc::pthread_mutex_lock(g_lock.get());
-        (*g_panel.get()).power = mode.min(2);
-        libc::pthread_cond_broadcast(g_cond.get());
-        libc::pthread_mutex_unlock(g_lock.get());
-    }
+fn power_header(mode: u8, active_hz: u32) -> [u32; 4] {
+    let hz = if mode == brightness::DISPLAY_POWER_AOD { 1 } else { active_hz };
+    [kPowerMagic, u32::from(mode != brightness::DISPLAY_POWER_OFF), hz, 0]
 }
 
-/// The panel is switched on or off (it starts on).
-#[allow(dead_code)]
-pub fn power(on: bool) {
-    power_mode(u8::from(on));
+/// For an isolated test process only. Exercise the real panel link and its shared
+/// wake path without a TCP listener. The notification worker lives until process exit.
+#[cfg(test)]
+pub(crate) fn test_power_receiver(hz: i32) -> impl FnMut(bool, u32) {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    g_refresh_hz.store(hz, Ordering::Relaxed);
+    let (mut phone, guest) = UnixStream::pair().unwrap();
+    phone.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    // SAFETY: same entry points as listen_main. The client owns the socket.
+    unsafe {
+        assert_eq!(start_detached(sensor_rate_main, ptr::null_mut()), 0);
+        assert_eq!(start_detached(serve_client, guest.into_raw_fd() as isize as *mut c_void), 0);
+    }
+    move |lit, rate| {
+        let mut bytes = [0u8; 16];
+        phone.read_exact(&mut bytes).unwrap();
+        let words = bytes.as_chunks::<4>().0;
+        assert_eq!(core::array::from_fn(|i| u32::from_le_bytes(words[i])), [kPowerMagic, u32::from(lit), rate, 0]);
+    }
 }
 
 /// How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
@@ -2127,6 +2141,15 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[1].motion, core::array::from_fn(|i| i as f32));
         assert_eq!(got[1].b, 0x105);
+    }
+
+    #[test]
+    fn panel_power_reports_a_lit_one_hz_aod_and_restores_the_active_rate() {
+        for hz in [60, 90, 120] {
+            assert_eq!(power_header(brightness::DISPLAY_POWER_ON, hz), [kPowerMagic, 1, hz, 0]);
+            assert_eq!(power_header(brightness::DISPLAY_POWER_AOD, hz), [kPowerMagic, 1, 1, 0]);
+            assert_eq!(power_header(brightness::DISPLAY_POWER_OFF, hz), [kPowerMagic, 0, hz, 0]);
+        }
     }
 
     #[test]

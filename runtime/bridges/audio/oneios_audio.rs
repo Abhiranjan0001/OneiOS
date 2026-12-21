@@ -37,10 +37,12 @@ mod ndk {
         fn AAudioStreamBuilder_setUsage(b: *mut AAudioStreamBuilder, v: i32);
         fn AAudioStreamBuilder_setContentType(b: *mut AAudioStreamBuilder, v: i32);
         fn AAudioStreamBuilder_setInputPreset(b: *mut AAudioStreamBuilder, v: i32);
+        fn AAudioStreamBuilder_setBufferCapacityInFrames(b: *mut AAudioStreamBuilder, frames: i32);
         fn AAudioStreamBuilder_openStream(b: *mut AAudioStreamBuilder, stream: *mut *mut AAudioStream) -> i32;
         fn AAudioStreamBuilder_delete(b: *mut AAudioStreamBuilder) -> i32;
         fn AAudioStream_requestStart(s: *mut AAudioStream) -> i32;
         fn AAudioStream_requestStop(s: *mut AAudioStream) -> i32;
+        fn AAudioStream_waitForStateChange(s: *mut AAudioStream, state: i32, next: *mut i32, timeout_ns: i64) -> i32;
         fn AAudioStream_close(s: *mut AAudioStream) -> i32;
         fn AAudioStream_write(s: *mut AAudioStream, buffer: *const c_void, frames: i32, timeout_ns: i64) -> i32;
         fn AAudioStream_read(s: *mut AAudioStream, buffer: *mut c_void, frames: i32, timeout_ns: i64) -> i32;
@@ -199,6 +201,14 @@ mod ndk {
             frames_written => AAudioStream_getFramesWritten -> i64,
             frames_read => AAudioStream_getFramesRead -> i64,
         }
+        fn input_stopped(&self) -> bool {
+            const STOPPING: i32 = 9;
+            const STOPPED: i32 = 10;
+            let mut next = STOPPING;
+            // SAFETY: the reader has joined. No other thread can close this stream.
+            let result = unsafe { AAudioStream_waitForStateChange(self.s, STOPPING, &mut next, 50_000_000) };
+            result == 0 && next == STOPPED
+        }
         fn close(&self) {
             if !self.closed.swap(true, Ordering::AcqRel) {
                 // SAFETY: the stream, closed once.
@@ -251,6 +261,9 @@ mod ndk {
                     AAudioStreamBuilder_setContentType(b, CONTENT_TYPE_MUSIC);
                 } else {
                     AAudioStreamBuilder_setInputPreset(b, r.input_preset);
+                    if r.capacity_frames > 0 {
+                        AAudioStreamBuilder_setBufferCapacityInFrames(b, r.capacity_frames);
+                    }
                 }
                 let mut s = std::ptr::null_mut();
                 let rc = AAudioStreamBuilder_openStream(b, &mut s);

@@ -115,20 +115,27 @@ On v0.1.110 ([#467](https://github.com/akshaynexus/OneiOS/issues/467) and
 [#468](https://github.com/akshaynexus/OneiOS/issues/468)), iOS requested microphone input on both devices.
 The shared Android input took about five seconds to open. Each request ended before the first frame reached iOS.
 
-The native `oneios-audio` helper now asks for a 48 kHz mono `LOW_LATENCY`, `EXCLUSIVE` input on recording demand.
-It keeps the `VOICE_RECOGNITION` preset and the existing 240-frame packets. AAudio can supply an ordinary
-AudioRecord stream directly if exclusive MMAP is unavailable. The helper accepts that stream, but closes a
-shared MMAP endpoint before start because its thread needs Android's scheduling service during takeover.
-It uses the existing shared input and preset fallbacks if the direct route fails to open or start, disconnects
-or returns three consecutive empty reads. A new recording can try exclusive input again.
+Native input follows [iDroid MicLink](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/app/src/dev/idroid/panel/MicLink.java).
+One shared `VOICE_RECOGNITION` AudioRecord supplies 48 kHz mono PCM16. The NDK
+[AudioStreamRecord](https://android.googlesource.com/platform/frameworks/av/+/refs/heads/main/media/libaaudio/src/legacy/AudioStreamRecord.cpp)
+backend uses `PERFORMANCE_MODE_NONE`, with a requested capacity of 3,840 frames.
+There is no native input probe for MMAP, another preset or a second channel.
+Hosted virtio-snd and speaker routing retain their own policies.
 
-There is no idle microphone reservation. STOP cancels remaining attempts and closes a late stream before start.
-Hosted virtio-snd and explicit `ONEIOS_AUDIO_MMAP=off`, `ONEIOS_AUDIO_MMAP=shared` or `ONEIOS_AUDIO_PERF=none`
-retain the shared input path.
+The dedicated helper handles `AU_PREPARE_INPUT` (17) on a worker during boot.
+It opens a stopped stream. Only input `AU_START` begins capture. A successful
+`AU_STOP` with a confirmed stopped state lets the next recording reuse the handle.
+Android [discards buffered input on start](https://android.googlesource.com/platform/frameworks/av/+/master/media/libaudioclient/AudioRecord.cpp).
+Native START, PCM and STATE messages share a nonzero recording number in the
+header's reserved byte so a late packet cannot reach the next recording.
+If the device disconnects the helper reopens the same source. A canceled
+request cannot start a stream after a slow open. Session teardown releases it.
 
 Host-tested only, not booted. From `runtime/`, run `cargo test --locked -p onebridges --lib audio::test_audio_helper::mic_`
-and `cargo test --locked -p xnuhost --lib ikernel_host::mic_link`. For the capture change, stage the runtime's
-`bin/oneios-audio`. Record a short Voice Memo on each phone and check for a waveform and audible playback.
+and `cargo test --locked -p xnuhost --lib ikernel_host::mic_link`. Stage the runtime's
+`bin/oneios-audio` and `bin/xnuhost` together. Before recording, look for
+`shared AudioRecord prepared, capture stopped`. Record two short Voice Memos on each phone.
+Check for distinct waveforms, audible playback and no carryover between clips.
 Check `microphone open` for the actual route, `opened and started in N ms` before STOP, a nonzero `mic PCM peak`
 while speaking and positive `frames to iOS` in `ikernel: mic: recording ended`. The HAL's input support and
 open time still need device verification.

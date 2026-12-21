@@ -2855,6 +2855,32 @@ not isolate the performance effect of either change.
 
 ### Native AOD input and wake latency
 
+The [Galaxy S23 Ultra report](https://github.com/akshaynexus/OneiOS/issues/470)
+(SM-S918U1, iKernel 24C69, runtime 0.1.110) recorded 55–61 ms from power key
+down to the UI boost summary for 226–239 threads. At 8685.407 the key woke
+the phone from AOD. KGSL went from Warm to Full at 8685.408, the thread scan
+finished at 8685.468 and the panel reported 120 Hz at 8685.734. The next
+full scanout window had 20 frames in 1.02 s with zero drops or release
+waits. MercuryPosterEx used 517.5 ms of GPU time over 15 completions.
+The old log measures scan completion. It cannot establish when the first
+display thread received its boost or attribute all lost frames to the scan.
+
+The native worker previously collected every descendant thread before
+applying the first CPU clamp. It now verifies the identity and ancestry of
+cached display processes, applies the existing tiers as threads are found
+and discovers the remaining tasks once. Posters retain their lower tier.
+The rate-limited `ui uclamp: burst` line reports `first-display-us` to
+the first verified display-tier write (`none` when absent) and `scan-us`
+for the entire scan. The thermal limits, hold durations and idle restoration
+from 0.1.111 still apply.
+
+Host-tested and Android arm64 linted only, not booted. Stage the matching
+runtime including `bin/xnuhost`. Lock, wait in AOD and wake with the side
+key under comparable thermal conditions. Check the two scan timings,
+`input: power key`, `panel power`, `gpu-host: the scanout:`, `SwapBegin`
+timeouts, GPU delivery and `thermal:`. Confirm the GPU hold releases at
+idle and One UI returns normally.
+
 Boot 38 had 27 GPU hold releases during 127 seconds with just two clock
 updates. Raw touch and pen contacts still reach iOS during AOD, but do not
 start CPU or GPU holds there. The side key, double tap, accepted wake and
@@ -3619,6 +3645,45 @@ client to drain before reuse. The host and guest still support legacy
 synchronous SurfaceGone. Host tests cover mixed busy/free batches and
 claim rotation. Device timing has not been validated.
 
-A successful direct present also reports work to ADPF, including when the
+A successful active-screen direct present also reports work to ADPF, including when the
 device answers without a copy notice. Only an explicit copy notice contributes
-to the swap-to-picture statistics. Refused or blank presents supply no hint.
+to the swap-to-picture statistics. Refused, blank and AOD presents supply no hint.
+In the SM-S918U1 capture a sparse clock frame at 8333.499 selected an interactive
+thread roster at 8333.503. AOD now sends zero as the optional hint period,
+preserving timestamps, fences and scanout. The next active frame restores its
+ordinary budget. Host-tested only. Check that minute ticks no longer restart
+`the frame hint` sessions or KGSL boosts.
+
+### Galaxy S23 Ultra notification shade (#469)
+
+The [SM-S918U1 report](https://github.com/akshaynexus/OneiOS/issues/469)
+ran v0.1.110 at 120 Hz. At 7763.908 s the host sent 34 frames in one
+second. BackBoard used 733.1 ms of GPU time for 40 completions. At
+7804.943 s it used 871.5 ms for 47 completions and the host sent 41
+frames. Neither window showed dropped frames or waits for scanout buffer
+release. The minute ending at 7772.358 s recorded 73,222 in-place reads
+and 37,739 in-pass barriers. These counters cover all applications. The
+capture has no gesture markers to identify the shade precisely.
+
+Turnip advertises rasterization-order colour attachment access. The
+`unordered-fetch-within-draw` precision note also covers a shader's
+sampled fallback. An input read in an ordered subpass can still use the
+hardware ordering. [Metal 0041](../runtime/ikernel-gpuhost/patches/metal2vulkan/0041-track-ordered-input-writes-by-colour.patch)
+uses the pipeline's colour write masks to avoid a barrier when foreground
+draws leave a backdrop untouched. A later read of the foreground still
+orders those writes. Loading a target, restarting rendering and sampling
+another pixel retain their existing synchronization.
+
+Host-tested only. The [Vulkan regression](../runtime/ikernel-gpuhost/patches/metal2vulkan/README.md#ordered-input-barriers-on-the-galaxy-s23-ultra)
+reduced eight barriers to two for nine ordered reads with both textures
+pixel-exact. The phone was not booted. Stage the matching iKernel runtime
+including `libreims_vgpu.so`, repeat shade pulls at comparable temperatures
+and check the backdrop visually. Compare `reims-vgpu: passes`,
+`gpu-host: delivery` for BackBoard, `the scanout:` intervals and `thermal:`.
+The host test does not establish a phone frame rate.
+
+[Metal 0042](../runtime/ikernel-gpuhost/patches/metal2vulkan/0042-test-visibility-on-ordered-input-and-feedback-paths.patch)
+checks visibility queries across ordered input and sampled feedback. Both
+paths must return the same two sample counts (192 and 64), even though they
+split queries at different barriers. The 142-test runs on software and
+desktop hardware Vulkan passed, as did the reduced-capability runs.

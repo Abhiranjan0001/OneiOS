@@ -361,6 +361,52 @@ pub(crate) fn ikernel_jetsam(text: &str) -> bool {
     text.starts_with("ikernel: jetsam: pid ") && text.contains(" shed at memory level ")
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum NativeEvent {
+    Watchdog,
+    Abort,
+    Breakpoint,
+}
+
+impl NativeEvent {
+    pub(crate) fn exit_signal(self) -> Option<i32> {
+        match self {
+            Self::Watchdog => Some(9),
+            Self::Abort => Some(6),
+            // The crash report can precede a different final signal.
+            Self::Breakpoint => None,
+        }
+    }
+}
+
+/// Only the reaper's SIGKILL line proves a watchdog death. The earlier
+/// request, stack and WatchdogEvent lines all describe the same incident.
+/// Keep the basename and pid, never the payload or the install path.
+pub(crate) fn native_event(t: &str) -> Option<(NativeEvent, &str, &str)> {
+    let t = t.strip_prefix("ikernel: ")?;
+    let (kind, path, pid) = if let Some(rest) = t.strip_prefix("pid ") {
+        let (target, reason) = rest.split_once(") SIGKILL requested by guest pid ")?;
+        let (_, code) = reason.rsplit_once(" code ")?;
+        if !code.eq_ignore_ascii_case("0x8badf00d") {
+            return None;
+        }
+        let (pid, info) = target.split_once(" (")?;
+        (NativeEvent::Watchdog, info.rsplit_once(", host ")?.0, pid)
+    } else if let Some(rest) = t.strip_prefix("abort_with_payload (pid ") {
+        let (pid, path) = rest.split_once(") namespace ")?.0.split_once(' ')?;
+        (NativeEvent::Abort, path, pid)
+    } else {
+        let rest = t.strip_prefix("guest breakpoint (brk) (")?;
+        let (path, pid) = rest.split_once("): signal 5 ")?.0.rsplit_once(" pid ")?;
+        (NativeEvent::Breakpoint, path, pid)
+    };
+    let name = path.rsplit('/').next()?;
+    if name.is_empty() || name.chars().any(char::is_control) || pid.parse::<u32>().ok()? == 0 {
+        return None;
+    }
+    Some((kind, name, pid))
+}
+
 pub(crate) fn gpu_host_oom(text: &str) -> bool {
     text.starts_with("gpu-host: ")
         && (text.contains("Out of memory")
@@ -576,6 +622,7 @@ struct BootTally<'a> {
     errors: usize,
     first_error: Option<&'a Rec>,
     first_gpu_oom: Option<&'a Rec>,
+    native: [(usize, Option<&'a Rec>); 3],
     panics: usize,
     exceptions: usize,
     traps: usize,
@@ -593,6 +640,7 @@ impl<'a> Default for BootTally<'a> {
             errors: 0,
             first_error: None,
             first_gpu_oom: None,
+            native: [(0, None); 3],
             panics: 0,
             exceptions: 0,
             traps: 0,
@@ -617,6 +665,13 @@ impl<'a> BootTally<'a> {
             if is_error {
                 acc.errors += 1;
                 acc.first_error.get_or_insert(r);
+            }
+            if let Src::Host(_) = r.src {
+                if let Some((kind, _, _)) = native_event(t) {
+                    let (count, first) = &mut acc.native[kind as usize];
+                    *count += 1;
+                    first.get_or_insert(r);
+                }
             }
             match r.src {
                 Src::Guest if t.starts_with("panic(") || oneios_common::panic_head(t).is_some() => acc.panics += 1,
@@ -666,6 +721,10 @@ impl<'a> BootTally<'a> {
         }
         self.errors += other.errors;
         self.first_gpu_oom = self.first_gpu_oom.or(other.first_gpu_oom);
+        for ((count, first), (n, next)) in self.native.iter_mut().zip(other.native) {
+            *count += n;
+            *first = first.or(next);
+        }
         if self.first_error.is_none() {
             self.first_error = other.first_error;
         }
@@ -832,6 +891,22 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
             out,
             "crashes and kills: {panics} panic(s), {exceptions} exception(s) (sheng-exc), {traps} fatal trap line(s) of tasks, {died} task(s) died on their own, {jetsam} jetsam kill(s); {held} virtio queue(s) held chains"
         );
+        for (count, first) in tally.native {
+            let Some(r) = first else { continue };
+            let Some((kind, name, pid)) = native_event(&r.text) else { continue };
+            let label = match kind {
+                NativeEvent::Watchdog => "watchdog kill(s)",
+                NativeEvent::Abort => "abort(s) with payload",
+                NativeEvent::Breakpoint => "breakpoint report(s)",
+            };
+            let _ = writeln!(
+                out,
+                "iKernel {label} {count}, first {} (pid {pid}) at {} (line {})",
+                short(name, 64),
+                at(r.time),
+                r.line
+            );
+        }
         if let Some(r) = tally.first_gpu_oom {
             let _ =
                 writeln!(out, "GPU host out of memory at {} (line {}): {}", at(r.time), r.line, short(&r.text, 120));

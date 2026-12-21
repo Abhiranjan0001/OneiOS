@@ -26,6 +26,7 @@
 //! are answered locally with `Command Complete (status 0)` so they never reach Qualcomm WCN785x; Broadcom
 //! `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass) clears `Filter_Duplicates` on
 //! `0x200c`/`0x2042`; `0x0c6d` clears `Simultaneous_LE_Host`; `0x1002` / `0x0c6d` / `0x2007` events are normalized.
+//! The guest can read back its erroneous-data reporting setting even on a controller that rejects the write.
 
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::{offset_of, size_of, zeroed, MaybeUninit};
@@ -115,7 +116,8 @@ const DARWIN_SYSPROTO_CONTROL: c_int = 2;
 const SK_INTERNAL_FD_MIN: c_int = 900;
 const SK_RX_QUEUE_MAX: usize = 512;
 const SK_TX_QUEUE_MAX: usize = 512;
-const SK_INIT_TRACE_MAX: usize = 20;
+// Include the host buffer, flow-control and erroneous-data commands after the LE list-size query.
+const SK_INIT_TRACE_MAX: usize = 32;
 
 // Darwin TIOCM_* bits (DTR | RTS | CTS | CD | DSR).
 const TIOCM_ONLINE: u32 = 0x0002 | 0x0004 | 0x0020 | 0x0040 | 0x0100;
@@ -571,17 +573,26 @@ const LEGACY_OK_VSC: &[u16] = &[
 pub struct HciShim {
     /// Answer every OGF `0x3f` VSC with a 7-byte `Command Complete (status 0)` (BTVC/VM mode for iOS 27).
     pub vsc_empty: bool,
-    pub mask_known: bool,
-    pub err_rd: bool,
-    pub err_wr: bool,
+    reporting: ErrorReporting,
     /// Set by Broadcom VSC `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass); cleared after a successful HCI Reset.
     pub dup_bypass: bool,
 }
 
 impl Default for HciShim {
     fn default() -> Self {
-        Self { vsc_empty: true, mask_known: false, err_rd: false, err_wr: false, dup_bypass: false }
+        Self { vsc_empty: true, reporting: ErrorReporting::default(), dup_bypass: false }
     }
+}
+
+// 24C69 bluetoothd treats a failed Write Default Erroneous Data Reporting as a failed
+// controller init. Some controllers advertise the command and then reject it. Keep the
+// same guest-side setting as for a missing command, scoped to this controller session.
+#[derive(Debug, Default)]
+struct ErrorReporting {
+    read_local: bool,
+    write_local: bool,
+    value: u8,
+    pending_write: Option<u8>,
 }
 
 /// Match only the controller's successful Reset Command Complete, including the H4 byte.
@@ -610,12 +621,22 @@ impl HciShim {
             15usize
         } else if op == 0x204a {
             8usize
-        } else if self.mask_known && ((op == 0x0c5a && !self.err_rd) || (op == 0x0c5b && !self.err_wr)) {
-            if op == 0x0c5a {
-                8usize
-            } else {
-                7usize
+        } else if op == 0x0c5a && self.reporting.read_local {
+            if cmd[3] != 0 {
+                status = 0x12; // Invalid HCI Command Parameters
             }
+            8
+        } else if op == 0x0c5b {
+            if cmd[3] != 1 || cmd[4] > 1 {
+                status = 0x12;
+            } else if self.reporting.write_local {
+                self.reporting.value = cmd[4];
+                self.reporting.read_local = true;
+            } else {
+                self.reporting.pending_write = Some(cmd[4]);
+                return None;
+            }
+            7
         } else {
             return None;
         };
@@ -628,6 +649,9 @@ impl HciShim {
         ev[4] = cmd[1];
         ev[5] = cmd[2];
         ev[6] = status;
+        if op == 0x0c5a {
+            ev[7] = self.reporting.value;
+        }
         if len == 15 && cmd.len() > 4 {
             ev[7] = cmd[4];
         }
@@ -661,16 +685,35 @@ impl HciShim {
         }
         if reset_complete(ev) {
             self.dup_bypass = false;
+            self.reporting = ErrorReporting::default();
             return false; // state changed; packet unchanged
         }
         let op = u16::from_le_bytes([ev[4], ev[5]]);
         // 0x1002 Read_Local_Supported_Commands (7 + 64 bytes): expose Erroneous Data Reporting bits (handled locally).
         if op == 0x1002 && ev.len() == 7 + 64 && ev[6] == 0 {
-            self.err_rd = (ev[7 + 18] & 0x04) != 0;
-            self.err_wr = (ev[7 + 18] & 0x08) != 0;
-            self.mask_known = true;
+            self.reporting.read_local |= ev[7 + 18] & 0x04 == 0;
+            self.reporting.write_local |= ev[7 + 18] & 0x08 == 0;
             ev[7 + 18] |= 0x0c;
             changed = true;
+        }
+        if op == 0x0c5b && ev.len() == 7 {
+            if let Some(value) = self.reporting.pending_write.take() {
+                // Only a validated 0/1 write can reach this path. Leave controller faults
+                // and transient failures visible, and preserve the controller's credits.
+                if matches!(ev[6], 0x01 | 0x11 | 0x12) {
+                    logf!(
+                        "ikernel: bt: 0x0c5b rejected (status %#x), using local erroneous-data reporting",
+                        ev[6] as u32
+                    );
+                    self.reporting.write_local = true;
+                    self.reporting.read_local = true;
+                    ev[6] = 0;
+                    changed = true;
+                }
+                if ev[6] == 0 {
+                    self.reporting.value = value;
+                }
+            }
         }
         // Normalize non-fatal init command rejections that otherwise abort bluetoothd startup.
         if ev[6] != 0 && (op == 0x0c6d || (op == 0x2007 && ev[6] == 0x0c)) {
@@ -3155,6 +3198,54 @@ mod tests {
     }
 
     #[test]
+    fn reporting_survives_missing_or_rejected_commands_until_a_successful_reset() {
+        let read = [H4_COMMAND, 0x5a, 0x0c, 0];
+        let write = [H4_COMMAND, 0x5b, 0x0c, 1, 1];
+        for status in [None, Some(0x01), Some(0x11), Some(0x12)] {
+            let mut shim = HciShim::default();
+            let mut mask = [0; 7 + 64];
+            mask[..7].copy_from_slice(&[H4_EVENT, 0x0e, 68, 1, 2, 0x10, 0]);
+            if status.is_some() {
+                mask[7 + 18] = 0x0c;
+            }
+            assert!(shim.fix_event(&mut mask));
+            assert_eq!(mask[7 + 18], 0x0c);
+            if let Some(error) = status {
+                assert!(shim.local_answer(&write).is_none());
+                let mut completion = [H4_EVENT, 0x0e, 4, 3, 0x5b, 0x0c, error];
+                assert!(shim.fix_event(&mut completion));
+                assert_eq!(completion, [H4_EVENT, 0x0e, 4, 3, 0x5b, 0x0c, 0]);
+            } else {
+                assert_eq!(shim.local_answer(&write).unwrap()[6], 0);
+            }
+            assert!(!shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 3, 0x0c, 0x0c]));
+            assert_eq!(shim.local_answer(&read).unwrap(), [H4_EVENT, 0x0e, 5, 1, 0x5a, 0x0c, 0, 1]);
+            assert_eq!(shim.local_answer(&[H4_COMMAND, 0x5b, 0x0c, 1, 0]).unwrap()[6], 0);
+            assert_eq!(shim.local_answer(&read).unwrap()[7], 0);
+            assert!(!shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 3, 0x0c, 0]));
+            assert!(shim.local_answer(&write).is_none());
+        }
+    }
+
+    #[test]
+    fn reporting_keeps_real_commands_and_failures_visible() {
+        let mut shim = HciShim::default();
+        for invalid in [&[H4_COMMAND, 0x5b, 0x0c, 0][..], &[H4_COMMAND, 0x5b, 0x0c, 1, 2]] {
+            assert_eq!(shim.local_answer(invalid).unwrap()[6], 0x12);
+        }
+        // No matching valid request for this completion.
+        assert!(!shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 0x5b, 0x0c, 0x12]));
+        for status in [0x03, 0x0c, 0x00] {
+            assert!(shim.local_answer(&[H4_COMMAND, 0x5b, 0x0c, 1, 1]).is_none());
+            let mut event = [H4_EVENT, 0x0e, 4, 1, 0x5b, 0x0c, status];
+            assert!(!shim.fix_event(&mut event));
+            assert_eq!(event[6], status);
+            assert_eq!(shim.reporting.value, u8::from(status == 0));
+            assert!(shim.local_answer(&[H4_COMMAND, 0x5a, 0x0c, 0]).is_none());
+        }
+    }
+
+    #[test]
     fn proxy_forwards_h4_intercepts_vsc_and_handles_termios_ioctls() {
         let dir = std::env::temp_dir().join(format!("oneios-ikernel-bt-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3612,7 +3703,7 @@ mod tests {
             let mut framer = H4Framer::new();
             let mut buf = [0u8; 256];
             let mut got_ops: Vec<u16> = Vec::new();
-            while got_ops.len() < 9 {
+            while got_ops.len() < 10 {
                 let n = conn.read(&mut buf).unwrap();
                 assert!(n > 0);
                 for frame in framer.feed(&buf[..n]) {
@@ -3637,7 +3728,7 @@ mod tests {
                             .unwrap();
                         }
                         0x1002 => {
-                            // Read_Local_Supported_Commands (7 + 64 bytes), octet 18 bits 2/3 initially 0.
+                            // The controller advertises both commands but rejects the write.
                             let mut ev = vec![0u8; 7 + 64];
                             ev[0] = H4_EVENT;
                             ev[1] = 0x0e;
@@ -3646,7 +3737,12 @@ mod tests {
                             ev[4] = 0x02;
                             ev[5] = 0x10;
                             ev[6] = 0x00;
+                            ev[7 + 18] = 0x0c;
                             conn.write_all(&ev).unwrap();
+                        }
+                        0x0c5b => {
+                            assert_eq!(&frame[4..], &[1]);
+                            conn.write_all(&[H4_EVENT, 0x0e, 4, 1, 0x5b, 0x0c, 0x01]).unwrap();
                         }
                         0x1009 => {
                             conn.write_all(&[
@@ -3682,7 +3778,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(got_ops, [0x0c03, 0x1001, 0x1002, 0x1009, 0x0c6d, 0x2042, 0x2035, 0x2036, 0x1003]);
+            assert_eq!(got_ops, [0x0c03, 0x1001, 0x1002, 0x1009, 0x0c6d, 0x0c5b, 0x2042, 0x2035, 0x2036, 0x1003]);
             let mut eof = [0u8; 1];
             assert_eq!(conn.read(&mut eof).unwrap(), 0);
         });
@@ -3816,6 +3912,9 @@ mod tests {
             (&[H4_COMMAND, 0x09, 0x10, 0x00], 0x1009),
             (&[H4_COMMAND, 0xe2, 0xfc, 8, 0x1e, 0, 0, 0, 1, 0, 0, 0], 0xfce2),
             (&[H4_COMMAND, 0x6d, 0x0c, 0x02, 0x01, 0x01], 0x0c6d),
+            (&[H4_COMMAND, 0x4a, 0x20, 0], 0x204a),
+            (&[H4_COMMAND, 0x5b, 0x0c, 1, 1], 0x0c5b),
+            (&[H4_COMMAND, 0x5a, 0x0c, 0], 0x0c5a),
             (&[H4_COMMAND, 0x42, 0x20, 6, 1, 1, 0, 0, 0, 0], 0x2042),
             (&[H4_COMMAND, 0x35, 0x20, 7, 2, 1, 2, 3, 4, 5, 0xc6], 0x2035),
             (&adv_params, 0x2036),
@@ -3839,6 +3938,9 @@ mod tests {
             }
             if expected_op == 0x1002 {
                 assert_eq!(ev_pkt[7 + 18] & 0x0c, 0x0c, "0x1002 Erroneous Data Reporting bits must be set");
+            }
+            if expected_op == 0x0c5a {
+                assert_eq!(&ev_pkt[7..], &[1]);
             }
         }
         {

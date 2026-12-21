@@ -1279,6 +1279,27 @@ preserve the request for repeated BLE advertisements across a rejected reset.
 Host-tested only; this does not add the AirPods setup card or prove reconnection.
 [Switch Bluetooth reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/ef11d78)
 
+### Native Bluetooth startup and Settings on SM-S918U1
+
+In [#469](https://github.com/akshaynexus/OneiOS/issues/469) on 24C69, Settings waited
+on a CoreBluetooth XPC barrier while entering the background. RunningBoard terminated
+Preferences after a 105-second exit watchdog. Before that launch, 41 Bluetooth sessions
+had disconnected after 25 forwarded commands each. The recorded command list stopped
+earlier, so it does not establish the last controller response or prove causality.
+
+One command at this point in startup is Write Default Erroneous Data Reporting
+(`0x0c5b`). If the controller advertises it but rejects a valid 0 or 1 with status
+`0x01`, `0x11` or `0x12`, iKernel now handles the setting locally, as it does when
+the controller lacks the command. A read returns the last accepted value until a
+successful HCI reset. Working controllers still receive real commands. Malformed
+requests, hardware faults and transient failures remain errors.
+
+Host-tested with a simulated rejecting controller, not booted. Stage the updated
+runtime and open, background and reopen Settings. Check for `bt: sk init ok` and
+`bt: init ok` past command 25, and `0x0c5b rejected` only on a rejecting controller.
+Verify Bluetooth discovery, no repeating `guest-cmds 25` disconnects, no Preferences
+`WatchdogEvent: process-exit` and a working return to One UI.
+
 ### The phone [F]
 
 - Controller: Qualcomm WCN785x, SoC name `hamilton`; DT node `bt_kiwi`, `compatible = "qcom,kiwi"` with reset and
@@ -3928,9 +3949,9 @@ Actuator only, and Voice Memos, dictation, Camera video and every recording app 
   `audiomxd` on an iPhone identity, non-blocking, and only when the FIFO is ours, 0600 and has one link.
 - `runtime/xnuhost/src/ikernel_host/mic_link.rs` (started with the device readers, before ikernel): makes the two FIFOs,
   waits on the demand FIFO with no timer, starts the capture at iOS's first request and stops it 200 ms after the last.
-  It records through the same `onebridges::audio::AudioBackend` as the hosted virtio-snd card: a second
-  `bin/oneios-audio` process of its own (AAudio MMAP exclusive / LOW_LATENCY, VOICE_RECOGNITION first, 5 ms periods),
-  so the speaker's helper never waits on the microphone and the other way round. Each 5 ms period goes into the FIFO
+  Its own `bin/oneios-audio` process prepares one shared AudioRecord through the NDK
+  (`VOICE_RECOGNITION`, 48 kHz mono PCM16). The speaker and microphone helpers never
+  wait on one another. Each 5 ms period goes into the FIFO
   at once: mono doubled to stereo S16LE, iDroid's -18 dB headroom (the guest applies its own input gain;
   `ONEIOS_IKERNEL_MIC_HEADROOM_DB` changes it), a 1 ms fade-in, and 10 ms of silence ahead of a recording's first period.
 - Latency is bounded, not left to grow: the FIFO never holds more than two of iOS's input cycles (measured from the
@@ -3946,9 +3967,10 @@ N ms` and `microphone running: ... N periods sent, 0 lost`.
 
 **Tested (host):** `cargo test -p xnuhost --lib -- ikernel_host::mic_link`: the FIFOs are made private and a regular
 file in their place is refused; mono becomes stereo with the lead, the fade and the headroom; a reader that stops for
-1 s leaves at most the bound queued, frame-aligned, newest last; the bound follows the request rate; and the whole link
-with a fake capture backend in iOS's order (no capture without a request, one start for 30 cycles of 10 ms, a stop
-200 ms after the last request, a second recording on the same helper, the FIFOs removed at the end).
+1 s leaves at most the bound queued, frame-aligned, newest last. Real FIFO tests with a
+fake backend cover an immediate first request during startup, idle preparation without
+capture, a second short recording on the same helper, stale sample removal, a failed
+start, read or stop, replacement of a dead helper, cancellation and shutdown cleanup.
 
 **Phone proof (not booted; stage `bin/ikernel` and `bin/xnuhost`, no guest rebuild):** `ikernel: mic: on: ...` at the
 start; in iOS's log, audiomxd lists the `DigitalMic` device; while Voice Memos records, `ikernel: mic: iOS started
@@ -3967,18 +3989,22 @@ creating a replacement), and `MicLink::stop()` only unlinks the FIFOs when it ac
 
 **Short native recordings** ([S24 Ultra](https://github.com/akshaynexus/OneiOS/issues/467),
 [S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).
-On 0.1.110 both FIFOs opened. Shared Android input took about five seconds to start,
-leaving short recordings with zero frames. Native 48 kHz mono capture now requests
-low latency and exclusive sharing when iOS asks for the microphone. The helper closes
-shared MMAP before start and can reuse AAudio's AudioRecord fallback. A failed start,
-disconnect or three empty reads can retry the standard path until STOP. Hosted capture,
-`ONEIOS_AUDIO_MMAP=off` or `shared`, and `ONEIOS_AUDIO_PERF=none` retain shared input.
+On 0.1.110 both FIFOs opened. The S24 Ultra requested input five times for
+0.3–2.4 seconds. The Android input opens completed after 5,017–5,194 ms.
+All five recordings ended with zero frames. The owner still reported a silent
+microphone after 0.1.111 introduced an exclusive input attempt.
 
-Stage `bin/oneios-audio`. Check `microphone open` for `low latency asked` and
-`sharing exclusive, mmap 1` where available. Check `opened and started in N ms`
-before STOP, a nonzero `mic PCM peak` while speaking, positive frames to iOS and
-audible playback of a short Voice Memo. A device limited to shared input may still
-open slowly.
+Native input now uses [one AudioRecord route](../drivers/audio/README.md#native-ikernel-recording-on-the-s24-and-s26-ultra).
+The helper can open it during boot without starting the microphone. In a host
+replay with a simulated 5,194 ms open, the first 240 samples arrived about
+5.5 ms after START on both recordings. This tests preparation and reuse.
+It does not measure the physical microphone or Android's start latency.
+
+Stage `bin/xnuhost` and `bin/oneios-audio` together. Check for
+`shared AudioRecord prepared, capture stopped` before recording, then
+`sharing shared, mmap 0`, `opened and started in N ms`, a nonzero `mic PCM peak`
+while speaking and positive `frames to iOS`. Check audible playback of two
+short Voice Memos, Camera video sound and silence between recordings.
 
 The same reports also show `cameracaptured` crashing in the Audio Remix path
 through SoundAnalysis and BNNS streaming setup. V54 preparation previously
@@ -6404,6 +6430,34 @@ apart. The native brightness worker now coalesces instantaneous nonzero linear
 levels on an active AOD-capable panel for up to 8 ms. The regression replays
 that pair and checks for a single panel write. Power and thermal caps remain
 immediate. Sixteen bridge and four native brightness tests passed.
+
+### OLED lock fades and Always On Display
+
+On the SM-S928B (24C69, runtime 0.1.110), the power key went down at
+90189.850, a linear level of 232 was logged at 90190.891 and the AOD
+request followed at 90193.028. The 1 Hz request stayed active until
+90241.377. The log records neither the last small brightness steps nor
+the light emitted by the panel.
+
+In a host replay on the S24 Ultra's 1–12750 range, a fade reaching the
+floor immediately before AOD kept the panel at 1. The bridge now restores
+the last lit target under the existing AOD limit. With the standard
+4096 slider cap a bright target becomes 51. A subsequent linear 232 maps
+to 46 and stays there through a late zero. A linear 1 also rounds to the
+off step and is ignored during AOD. True Off still sets 1. The same
+test covers the S23 Ultra 1–612 range, a stricter output cap, wake and
+One UI restoration. The [brightness bridge](../runtime/bridges/brightness/README.md)
+uses the existing OLED detection and overrides.
+
+The [iKernel framebuffer](native-runtime.md#always-on-display-on-existing-v54-and-v68-registries)
+keeps the last surface during a lock while AOD is armed and accepts new clock
+frames. Guest VSync drops to 1 Hz and clock updates skip interactive Android
+performance hints. The host leaves the panel driver's own LTPO policy intact.
+
+Host-tested only, not booted. On a phone, check a readable clock past the
+lock fade and through the next minute, then tap and use the power key to
+wake. With AOD disabled in Settings, check that locking blanks the panel.
+Physical refresh and luminance require a device measurement.
 
 ### S24 Ultra panel policy, Boot 35
 

@@ -47,6 +47,13 @@ return `ESRCH`. This leaves live memory pressure, the return reserve and
 jetsam unchanged. On SM-S928B, 24C69 logged 88 conversion errors in the
 ten seconds starting at 07:51:00 UTC during app switching.
 
+On the native phone runtime, `MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES`
+updates the process's reclaim priority. Only guest root or a caller with
+`com.apple.private.memorystatus` can set it. A pressure sample still selects
+the same eligible processes and uses the same budget. Within each tier,
+lower bands go first, with the task role as a fallback until the first
+update. See [lock-screen reclaim under pressure](port-handoff/wallpaper-guest.md#lock-screen-reclaim-under-pressure).
+
 On 24B156, BackBoard asks IOSurfaceRoot for each surface's transaction
 list while preparing frames. Selector 58 now returns an empty list for
 valid local mappings because iKernel has no transaction producers. Invalid
@@ -449,6 +456,15 @@ must reuse the root without extracting the image again.
 - On a stop signal (graceful `SIGTERM` to `launchd` for `return-graceful-ms`, or immediate on a second signal) or
   `launchd` exit, `xnuhost` stops all bridges and the scanout receiver, kills and reaps every descendant from `/proc`,
   and closes DRM (`DROP_MASTER`).
+- Guest PID 1 can finish a halt or restart with Darwin `reboot(2)`. iKernel exits
+  through its normal guest cleanup path. It never reboots Android. Other guest
+  processes receive `EPERM` and `RB_PANIC` still produces a failed session. In the
+  [S23 Ultra trace](https://github.com/akshaynexus/OneiOS/issues/469), launchd
+  asserted on `ENOSYS` (0x4e) after teardown, over 17 minutes after the Settings
+  watchdog. The trace does not identify what initiated teardown. Host subprocess
+  tests cover halt, restart, panic and app rejection. Not booted. After a runtime
+  update, check an ordinary guest shutdown for `guest reboot requested by pid 1`,
+  `launchd ended (exit 0)`, `ikernel: end: ... exit 0` and a return to One UI.
 
 ### Hardware adapters (`bridge.rs`, `panel.rs`, `touch.rs`, `sensors.rs`, `devices.rs`, `unixlink.rs`)
 
@@ -483,10 +499,12 @@ must reuse the root without extracting the image again.
   **Microphone (2026-12-18, host-tested, not booted):** the driver's `DigitalMic` input opens
   `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand` at its start and is published only when both open. iKernel
   (`bsd.rs` `open_microphone`) maps them, for `audiomxd` only, onto `mic-pcm.fifo` and `mic-demand.fifo` beside the
-  root. `xnuhost`'s mic link (`ikernel_host/mic_link.rs`) makes the FIFOs before ikernel starts and records through
-  its own `bin/oneios-audio` only while iOS asks: 5 ms periods, stereo S16LE, at most two of iOS's input cycles
-  queued (older frames are dropped first). Before this no iKernel boot had a microphone. `ONEIOS_IKERNEL_MIC=0`
-  turns it off; [docs/hardware.md](hardware.md) section 6, "iKernel: no microphone at all".
+  root. The mic link (`ikernel_host/mic_link.rs`) starts its own `bin/oneios-audio` at boot
+  to [prepare a stopped AudioRecord](../drivers/audio/README.md#native-ikernel-recording-on-the-s24-and-s26-ultra).
+  It records on demand in 5 ms periods. Mono is duplicated to stereo S16LE and the
+  queue is bounded to two input cycles. Unread audio is drained when the recording
+  ends. `ONEIOS_IKERNEL_MIC=0` skips input preparation. The routing change only
+  requires a runtime update on installations with the DigitalMic driver.
   Rebuild with `oneios-tool build ikernel rust guest --guest-parts audio`. While iOS is stopped, stage the
   rebuilt iKernel and install the driver with
   `oneios-tool phone ikernel sync-v54 --audio-driver out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver`.
@@ -515,7 +533,20 @@ Mach clocks, and local TimeSync conversion services. See the
 [clock handoff](port-handoff/boot42-clock.md) and
 [stopped-root validation](port-handoff/clockcheck.md).
 
-### Chrono startup on native 24B156 iPhones
+### Chrono startup on native iPhones
+
+The S23 Ultra 24C69 session in [#469](https://github.com/akshaynexus/OneiOS/issues/469)
+shows the widget daemon `chronod` aborting at 7541.644. Its stack passes through
+`UIScreen`, `CADisplay displays` and QuartzCore's `query_displays`. The first
+framebuffer swap was at 7546.904, 5.26 seconds later. The startup wait used
+to skip 24C69. The same bounded wait now covers this first stock child on
+GPU-backed 24C69 iPhones. A timeout releases the child. The BackBoard
+restart policy and the separate wait for `callservicesd` stay on 24B156.
+
+Host-tested only, not booted. The process tests check build selection,
+an already-ready display, one-shot timeouts and wakeup. Stage the updated
+runtime and check for `chronod startup: BackBoard swaps ready` on an early
+launch, then a current widget and no Chrono display-discovery abort.
 
 S24 Ultra Boots 24, 25, 27 and 30 trapped in `chronod` during display discovery.
 On Boot 30, ChronoKit's SwiftUI setup reached `UIScreen`, `CADisplay displays` and
@@ -553,7 +584,7 @@ Apple logo: backboardd started, then opened neither the HID services nor the dis
 CPU idle. SpringBoard, audio and Bluetooth setup waited behind it. The cause inside backboardd is not proven: that
 log holds no stack of it.
 
-When `chronod startup: bounded fallback` fires and backboardd has not opened any HID service, iKernel now ends that
+On 24B156, when `chronod startup: bounded fallback` fires and backboardd has not opened any HID service, iKernel ends that
 backboardd once per session so launchd starts it again. It first asks for the guest stacks with a SIGSEGV, then uses
 SIGKILL half a second later. chronod waits again for the new one's swaps. A backboardd that opened its input devices
 is never touched. `getrlimit`/`setrlimit` for the stack also stay finite (`INT64_MAX`, not the host's unlimited value).
@@ -646,20 +677,31 @@ On wake, check for `AOTEnable -> display power ON` and the normal 120 Hz request
 Compare the panel driver's refresh and accepted flips when validating its physical rate.
 With AOD disabled, check for panel off. Confirm lock and wake preserve both processes.
 
-An off request (`RequestPowerChange(0)`) while AOD shows no longer turns the panel off.
-Users reported that a lock entered AOD and then powered the whole panel off. With
-`AOTEnable` (or parameter 20) armed and the panel in AOD, iKernel now keeps the panel in
-AOD at 1 Hz until the next wake request. iOS lowers its brightness to the floor before
-that off request, so the hold sends the level from AOD entry again, and the host caps it
-to the OLED dim level. While the hold is active, iOS's brightness changes stay in iKernel,
-and an `AOTEnable` clear cannot wake the panel to 120 Hz. A wake request ends the hold.
-With AOD off in Settings, iOS sets no `AOTEnable`, so the same off request still turns the
-panel off. The host test `display_off_during_aod_holds_the_panel_in_aod_until_wake` covers
-the frames in order. Not yet booted. On a phone, check for
-`display off asked during AOD -> panel stays in AOD` after the lock, then the panel at
-1 Hz until a power-key wake. Also check whether the lock-screen clock continues to update
-during the hold. iOS believes the display is off then and can stop drawing AOD frames.
-The hold also ignores iOS's own reasons to turn AOD off, for example a face-down phone.
+An Off request during armed AOD previously queued a blank framebuffer and rejected
+later clock updates even though the brightness bridge held the panel in AOD.
+IOMFB selectors 12 and 25, the swap queue, VSync and the panel link now use the
+same effective mode across processes. With `AOTEnable` or parameter 20 armed,
+repeated Off requests keep the surface and its updates visible to scanout. The
+hold restores the entry level under the [OLED dim cap](hardware.md#oled-lock-fades-and-always-on-display).
+Clearing AOT during a hold cannot flash an active frame. Another explicit Off
+after the clear blanks the panel. Off with AOD disabled still blanks immediately.
+
+Subscribed VSync clients receive one tick per second in AOD and wait indefinitely
+on true Off. A shared futex interrupts either wait on wake, including a change in
+another guest process. Wake restores the configured active rate. AOD presents
+omit interactive Android frame hints. No timer redraws the clock on the host.
+
+Host-tested only, not booted. The `iomfb_aod_keeps_the_clock_surface_and_only_blanks_on_real_off`
+test drives both selectors with a queued frame and reads the actual `IDPW` messages
+on a socket. The `swap_begin` tests use independent panel state so a simultaneous
+brightness test cannot turn their panel off. They cover a pending frame at timeout,
+dequeue before present, bypass on Off and rechecking power after a wake.
+The S24 and S23 Ultra captures show 1 Hz requests but no held Off.
+On an updated phone, check for `display off asked during AOD -> panel stays in AOD`
+if iOS issues Off while armed. Verify two visible minute changes, 1 Hz
+`display vsync` when subscribed, power-key and supported double-tap wake, a real
+Off with the setting disabled and normal return to One UI. Physical refresh and
+power use remain unmeasured.
 
 ### Zero-copy DMA-BUF KMS scanout (`scanout_link.rs`, `display.rs`)
 

@@ -1,5 +1,54 @@
 # Releases
 
+## v0.1.112
+
+Stop iOS and install **OneOS 0.5.217** (versionCode **346**,
+[OneOS #38](https://github.com/akshaynexus/OneOS/pull/38)) before updating
+the **OneiOS runtime to 0.1.112**. Keep your existing iKernel image and data.
+The order matters on a phone built with an older app that missed the Weather service kit.
+
+### Galaxy S23 Ultra · SM-S918U1 · 24C69
+
+- **Weather and lock screen** ([#469](https://github.com/akshaynexus/OneiOS/issues/469),
+  [#470](https://github.com/akshaynexus/OneiOS/issues/470)) — [Wait for BackBoard to start presenting](https://github.com/akshaynexus/OneiOS/commit/7b3f8967)
+  before the first widget display query and [use the priorities iOS assigns](https://github.com/akshaynexus/OneiOS/commit/8bfd9dbc)
+  when choosing among processes eligible for memory reclaim. OneOS can [recover a missing service kit](https://github.com/akshaynexus/OneOS/commit/2aa02527)
+  on eligible installs. Explicitly disabled services stay disabled.
+- **Unlock and notification shade** — [Apply the existing wake boost to verified display threads first](https://github.com/akshaynexus/OneiOS/commit/8d0692f5).
+  [Avoid redundant Vulkan barriers](https://github.com/akshaynexus/OneiOS/commit/1dba7a41) when drawing the foreground
+  leaves a Liquid Glass backdrop untouched. [Test visibility queries](https://github.com/akshaynexus/OneiOS/commit/7fd79335)
+  on ordered input and feedback paths. The thermal limits and the 55 °C battery return with its latched CPU cap are unchanged.
+- **Settings and shutdown** — The watchdog ended Settings while it was waiting for Bluetooth in the background.
+  [Handle controllers that reject a reporting option during initialization](https://github.com/akshaynexus/OneiOS/commit/ccbf72bd).
+  The report did not record the controller's reply, so the connection to the hang needs a device check.
+  [Finish a separate guest shutdown through normal cleanup](https://github.com/akshaynexus/OneiOS/commit/7ae8c0a0)
+  and [distinguish app watchdogs from shutdown failures in log summaries](https://github.com/akshaynexus/OneiOS/commit/8b5f571b).
+
+### OLED Always On Display
+
+[Keep a late lock fade from blanking the clock](https://github.com/akshaynexus/OneiOS/commit/ac4fcb31)
+on the S24 Ultra and other detected OLED panels. [Keep clock updates live at 1 Hz guest VSync](https://github.com/akshaynexus/OneiOS/commit/5feb7635)
+during the hold, skip interactive performance hints and resume normal timing on wake.
+With Always On Display disabled, locking still turns the display off.
+
+### Microphone
+
+[Prepare one stopped Android recording input](https://github.com/akshaynexus/OneiOS/commit/e8dfc51e)
+[during iKernel startup](https://github.com/akshaynexus/OneiOS/commit/70d85342). The route uses
+48 kHz mono PCM16 and the same voice-recognition source as
+[iDroid](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/app/src/dev/idroid/panel/MicLink.java).
+Recording starts on guest demand, stops after about 200 ms of inactivity and discards unread audio
+before the next recording. A request during initial preparation can still wait for Android.
+
+### Validation
+
+**Host-tested only. Phone not booted.** Both S23 reports contained the same session.
+Host replays covered kit recovery, the watchdog and later shutdown, S24 and S23 OLED brightness ranges,
+the power socket, and two short recordings with a simulated 5.194 s input setup.
+The ordered rendering test reduced eight barriers to two over nine reads with both textures pixel-exact.
+Device checks remain for Weather data, repeated Settings transitions, frame pacing, audible playback,
+clock visibility past the next minute, physical refresh rate and power consumption.
+
 ## v0.1.111
 
 Install **OneOS 0.5.217** (versionCode **346**, [OneOS #38](https://github.com/akshaynexus/OneOS/pull/38),

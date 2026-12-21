@@ -2892,6 +2892,13 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `onebridges::brightness` (backlight + touch IC power, restored on exit; a power-key press wakes the touch IC). Writes
   to the link time out after 100 ms and end it. The [native boost policy](port-handoff/boot38-pacing.md)
   uses the IDPW and brightness states to distinguish active input from contacts during AOD.
+  The [native AOD path](native-runtime.md#always-on-display-on-existing-v54-and-v68-registries)
+  uses a single shared power mode for `IDPW`, frame acceptance and VSync. Its lit
+  1 Hz message is the guest cadence. The panel driver controls physical refresh.
+  On connect the host sends a 20-byte `IDCO` colour subscription even when scanout is
+  inactive. The host loopback test consumes that record before closing the socket
+  so TCP cannot reset the connection with the last wake in flight. It checks the
+  callback and both panel flags after each 1 Hz, off and 120 Hz transition.
 - Touch and side keys (`touch.rs`): /dev/input/event* read by one thread in one poll, nothing grabbed (the side keys
   still reach One UI's switch readers). The touchscreen's report buffer is allocated once when it opens.
   Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
@@ -2908,6 +2915,12 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   fast flip preserves the steady stream's busy thresholds. Input still boosts immediately.
   Isolated AOD ticks leave idle clocks alone. Critical case or battery heat releases
   the interactive CPU and GPU minima together. See [power controls and validation](port-handoff/ikernel-power.md).
+  Following [the S23 Ultra wake report](https://github.com/akshaynexus/OneiOS/issues/470),
+  the worker applies each eligible thread's minimum as it finds it. It verifies cached
+  display and poster process names and parent chains back to xnuhost before using them,
+  including after a long AOD interval. A stale entry forces discovery. The worker
+  indexes children by parent and skips processes already visited. See the
+  [scan timings and phone checks](gpu.md#native-aod-input-and-wake-latency).
 - Native network (`net_uplink.rs`): Wi-Fi association and DHCP use separate deadlines. If the
   initial address request fails, the radio worker retries after 500 ms with exponential backoff
   up to 15 seconds. Link loss or power-off cancels the deadline. No second supplicant join is
@@ -2948,7 +2961,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
 - Wi-Fi and Bluetooth: the Wi-Fi worker cancels delayed scan completions and rejects
   pending joins while powered off. The Bluetooth link retires tracked connections after
   a successful controller reset completion, including new connections that arrived
-  while the reset was pending.
+  while the reset was pending. Native controller and Skywalk startup summaries cover
+  the first 32 commands to include flow control and erroneous-data reporting.
+  See [the S23 Ultra Settings watchdog](hardware.md#native-bluetooth-startup-and-settings-on-sm-s918u1)
+  for the local readback rule and the limits of the original trace.
 - At `ikernel: audio link on ADDR`, xnuhost reads the `IDAU` format and waits for a complete frame before
   starting AAudio output. Native 48 kHz stereo S16 requests PCM passthrough in `AU_START.reserved`.
   The audio thread can wait up to 20 ms for a whole packet on a busy helper socket. Mono is doubled.
@@ -2961,14 +2977,16 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   Update `bin/oneios-audio` together with xnuhost. See [audio validation](hardware.md#6-audio).
 - The microphone (`mic_link.rs`, 2026-12-18): with the device readers, before ikernel starts, xnuhost makes
   `mic-pcm.fifo` and `mic-demand.fifo` (0600) beside `ikernel-root`; ikernel gives them to audiomxd as
-  `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand`. A request on the demand FIFO starts a second `bin/oneios-audio`
-  capture (5 ms mono periods), written as stereo S16LE with at most two iOS input cycles queued; 200 ms without a
-  request stops it. `ONEIOS_IKERNEL_MIC=0` makes no FIFOs (iOS then has no input);
-  `ONEIOS_IKERNEL_MIC_HEADROOM_DB` (default 18) sets the headroom. The FIFOs are removed at the end of the session.
-  For native 48 kHz mono demand the helper first requests exclusive, low-latency input.
-  Shared MMAP is rejected before start. AAudio's standard AudioRecord fallback is usable
-  directly. Failed starts, disconnects or three empty reads retry with standard capture,
-  and STOP cancels pending retries. See [microphone checks](../drivers/audio/README.md).
+  `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand`. The worker discards stale FIFO
+  data before exposing the link, then asks a dedicated `bin/oneios-audio` process to
+  prepare a stopped 48 kHz mono AudioRecord. Only input demand starts recording.
+  Every 5 ms of mono samples is written as stereo S16LE with a two-cycle queue bound.
+  After 200 ms without demand the worker drains the unread PCM and stops capture.
+  A failed STOP or a disconnected helper releases that socket. If an idle helper
+  died, the first new request can start a replacement. Session exit removes both
+  FIFOs. `ONEIOS_IKERNEL_MIC=0` skips the FIFOs and helper entirely.
+  `ONEIOS_IKERNEL_MIC_HEADROOM_DB` (default 18) sets the headroom.
+  Stage xnuhost and the audio helper together. See [microphone checks](../drivers/audio/README.md).
 - Zero-copy GPU scanout link (`scanout_link.rs`, `runtime/ikernel-gpuhost/PROTOCOL.md`): bound and listening on
   `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.
   With `ikernel-hdr=1`, [native HDR presentation](hdr.md) negotiates AB30 and tests a disposable
