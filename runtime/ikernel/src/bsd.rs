@@ -2154,6 +2154,18 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             Sys::ok(1)
         }
         B_exit => do_exit(a[0] as c_int),
+        B_reboot => {
+            // launchd has already quiesced userspace when it calls reboot(2). Returning
+            // ENOSYS makes it abort. End only the guest through the usual PID 1 exit
+            // path so xnuhost can restore One UI. A requested panic is still a failure.
+            const RB_PANIC: u32 = 0x800;
+            if proc::self_pid() != 1 {
+                return Sys::fail(d::EPERM_);
+            }
+            let howto = a[0] as u32;
+            logf!("ikernel: guest reboot requested by pid 1, flags %#x: ending guest session", howto);
+            do_exit(c_int::from(howto & RB_PANIC != 0))
+        }
         B_aio_read
         | B_aio_write
         | B_aio_fsync
@@ -3280,6 +3292,46 @@ mod tests {
         eprintln!("checked microphone devices");
     }
     use super::*;
+
+    #[test]
+    fn only_guest_init_can_end_the_session_via_reboot() {
+        // Exercise the real non-returning syscall in isolated guest processes.
+        const CHILD: &str = "IKERNEL_TEST_GUEST_REBOOT";
+        if let Ok(case) = std::env::var(CHILD) {
+            let (pid, flags) = match case.as_str() {
+                "app" => (375, 0),
+                "restart" => (1, 0),
+                "halt" => (1, 0x8),
+                "panic" => (1, 0x800 | 0x400),
+                _ => panic!("unknown test case"),
+            };
+            log::log_init();
+            crate::shm::init();
+            ipc::init(pid);
+            proc::init_first(pid);
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let result = bsd(&mut ctx, B_reboot, &[flags, 0]);
+            assert_eq!(pid, 375);
+            assert_eq!(result, Sys::fail(d::EPERM_));
+            eprintln!("refused app reboot");
+            return;
+        }
+        for (case, status, marker) in [
+            ("app", 0, "refused app reboot"),
+            ("restart", 0, "guest reboot requested by pid 1"),
+            ("halt", 0, "guest reboot requested by pid 1"),
+            ("panic", 1, "guest reboot requested by pid 1"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, case)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(status), "{case}: {stderr}");
+            assert!(stderr.contains(marker), "{case}: {stderr}");
+        }
+    }
 
     #[test]
     fn rlimit_infinity_converts_between_darwin_and_the_host() {

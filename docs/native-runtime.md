@@ -456,6 +456,15 @@ must reuse the root without extracting the image again.
 - On a stop signal (graceful `SIGTERM` to `launchd` for `return-graceful-ms`, or immediate on a second signal) or
   `launchd` exit, `xnuhost` stops all bridges and the scanout receiver, kills and reaps every descendant from `/proc`,
   and closes DRM (`DROP_MASTER`).
+- Guest PID 1 can finish a halt or restart with Darwin `reboot(2)`. iKernel exits
+  through its normal guest cleanup path. It never reboots Android. Other guest
+  processes receive `EPERM` and `RB_PANIC` still produces a failed session. In the
+  [S23 Ultra trace](https://github.com/akshaynexus/OneiOS/issues/469), launchd
+  asserted on `ENOSYS` (0x4e) after teardown, over 17 minutes after the Settings
+  watchdog. The trace does not identify what initiated teardown. Host subprocess
+  tests cover halt, restart, panic and app rejection. Not booted. After a runtime
+  update, check an ordinary guest shutdown for `guest reboot requested by pid 1`,
+  `launchd ended (exit 0)`, `ikernel: end: ... exit 0` and a return to One UI.
 
 ### Hardware adapters (`bridge.rs`, `panel.rs`, `touch.rs`, `sensors.rs`, `devices.rs`, `unixlink.rs`)
 
