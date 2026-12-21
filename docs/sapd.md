@@ -51,6 +51,15 @@ made all three applied and offline preparation reported `ready (staged kit)`. Th
 an automatic update can preserve those choices. Host-tested only. Check the ready line
 and a current forecast on the phone. A ready service alone does not prove Weather loaded.
 
+The [S23 Ultra report](https://github.com/akshaynexus/OneiOS/issues/469)
+on runtime 0.1.110 and OneOS 0.5.214 has the same missing-kit line and a
+separate [widget startup crash](native-runtime.md#chrono-startup-on-native-iphones).
+Install [OneOS 0.5.217 or later](https://github.com/akshaynexus/OneOS/pull/38)
+before staging the runtime so eligible phone-built images get the kit check.
+A host replay of the 24C69 GPU-only layout went from off to all three
+items applied and `ready (staged kit)`. The disabled overlay stayed off.
+The replay verified setup only. Check the forecast and widget on a phone.
+
 **Validation on 2026-12-14.** Host checks covered both kit sources, missing and damaged inputs,
 directory permissions, preservation of the stock cache, client selection and read-only mount teardown.
 The local 0.1.81 kit and the S24 Ultra's installed image fixture both passed staging. On S24 Ultra

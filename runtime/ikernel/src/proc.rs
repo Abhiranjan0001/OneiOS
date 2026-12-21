@@ -1265,9 +1265,9 @@ fn apply_ui_sched_tier(path: &[u8]) {
     }
 }
 
-// On 24B156 ChronoKit's SwiftUI setup and CopresenceCore's display clone observer
-// both query CADisplay during startup. QuartzCore can abort after five seconds
-// without a render server. Give each stock child one independent wait for BackBoard.
+// ChronoKit's SwiftUI setup (24B156 and 24C69) and CopresenceCore's display
+// observer (24B156) query CADisplay during startup. QuartzCore can abort
+// after five seconds without a render server.
 struct DisplayClient {
     path: &'static CStr,
     name: &'static CStr,
@@ -1291,6 +1291,22 @@ const DISPLAY_CLIENTS: &[DisplayClient] = &[
 
 fn display_client_index(path: &CStr) -> Option<usize> {
     DISPLAY_CLIENTS.iter().position(|client| client.path == path)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayStartup {
+    Wait,
+    WaitAndRecover,
+}
+
+fn display_startup(build: &CStr, client: &DisplayClient) -> Option<DisplayStartup> {
+    match (build.to_bytes(), client.name.to_bytes()) {
+        (b"24B156", b"chronod") => Some(DisplayStartup::WaitAndRecover),
+        // S23 Ultra #469: chronod aborted in query_displays 5.26 s before
+        // the first swap. The render server was still starting normally.
+        (b"24C69", b"chronod") | (b"24B156", b"callservicesd") => Some(DisplayStartup::Wait),
+        _ => None,
+    }
 }
 
 // The shared process table starts zeroed. A timeout also consumes this one chance.
@@ -1472,16 +1488,13 @@ fn restart_hung_backboard(after_post_hid_grace: bool) -> bool {
 
 fn wait_for_backboard(path: &CStr) {
     let Some(index) = display_client_index(path) else { return };
-    if g_self.load(Ordering::Relaxed) == 0
-        || !identity::phone()
-        || identity::get().os_build() != c"24B156"
-        || !gpu::present()
-    {
+    if g_self.load(Ordering::Relaxed) == 0 || !identity::phone() || !gpu::present() {
         return;
     }
+    let client = &DISPLAY_CLIENTS[index];
+    let Some(startup) = display_startup(identity::get().os_build(), client) else { return };
     // SAFETY: init_first allocated the process table before this child forked.
     let start = unsafe { &(*table_ptr()).display_starts[index] };
-    let client = &DISPLAY_CLIENTS[index];
     if let Some(ready) = start.wait_once(client.timeout_ns) {
         logf!(
             "ikernel: %s startup: %s",
@@ -1489,7 +1502,7 @@ fn wait_for_backboard(path: &CStr) {
             if ready { c"BackBoard swaps ready" } else { c"bounded fallback" }.as_ptr()
         );
         // chronod has the longest wait. After a restart it waits for the new backboardd as it did for the first.
-        if !ready && client.name == c"chronod" {
+        if !ready && startup == DisplayStartup::WaitAndRecover {
             let mut restarted = restart_hung_backboard(false);
             if !restarted && !backboard_swaps_ready() {
                 // backboardd opened HID before chronod's timeout; give it one bounded grace window
@@ -4454,6 +4467,26 @@ pub(crate) mod tests {
             assert_eq!(status, 0);
         }
         eprintln!("exit checked");
+    }
+
+    #[test]
+    fn display_start_24c69_waits_only_for_the_first_chrono_launch_without_restarting_backboard() {
+        let chrono = &DISPLAY_CLIENTS
+            [display_client_index(c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod").unwrap()];
+        let calls = &DISPLAY_CLIENTS[display_client_index(
+            c"/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd",
+        )
+        .unwrap()];
+        assert_eq!(display_startup(c"24C69", chrono), Some(DisplayStartup::Wait));
+        assert_eq!(display_startup(c"24C69", calls), None);
+        assert_eq!(display_startup(c"24B156", chrono), Some(DisplayStartup::WaitAndRecover));
+        assert_eq!(display_startup(c"24B156", calls), Some(DisplayStartup::Wait));
+        assert_eq!(display_startup(c"24A446", chrono), None);
+        assert_eq!(display_startup(c"", chrono), None);
+        let start = DisplayStart::default();
+        assert_eq!(start.wait_once(0), Some(false));
+        start.ready();
+        assert_eq!(start.wait_once(chrono.timeout_ns), None);
     }
 
     #[test]

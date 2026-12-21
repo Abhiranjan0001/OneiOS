@@ -522,7 +522,20 @@ Mach clocks, and local TimeSync conversion services. See the
 [clock handoff](port-handoff/boot42-clock.md) and
 [stopped-root validation](port-handoff/clockcheck.md).
 
-### Chrono startup on native 24B156 iPhones
+### Chrono startup on native iPhones
+
+The S23 Ultra 24C69 session in [#469](https://github.com/akshaynexus/OneiOS/issues/469)
+shows the widget daemon `chronod` aborting at 7541.644. Its stack passes through
+`UIScreen`, `CADisplay displays` and QuartzCore's `query_displays`. The first
+framebuffer swap was at 7546.904, 5.26 seconds later. The startup wait used
+to skip 24C69. The same bounded wait now covers this first stock child on
+GPU-backed 24C69 iPhones. A timeout releases the child. The BackBoard
+restart policy and the separate wait for `callservicesd` stay on 24B156.
+
+Host-tested only, not booted. The process tests check build selection,
+an already-ready display, one-shot timeouts and wakeup. Stage the updated
+runtime and check for `chronod startup: BackBoard swaps ready` on an early
+launch, then a current widget and no Chrono display-discovery abort.
 
 S24 Ultra Boots 24, 25, 27 and 30 trapped in `chronod` during display discovery.
 On Boot 30, ChronoKit's SwiftUI setup reached `UIScreen`, `CADisplay displays` and
@@ -560,7 +573,7 @@ Apple logo: backboardd started, then opened neither the HID services nor the dis
 CPU idle. SpringBoard, audio and Bluetooth setup waited behind it. The cause inside backboardd is not proven: that
 log holds no stack of it.
 
-When `chronod startup: bounded fallback` fires and backboardd has not opened any HID service, iKernel now ends that
+On 24B156, when `chronod startup: bounded fallback` fires and backboardd has not opened any HID service, iKernel ends that
 backboardd once per session so launchd starts it again. It first asks for the guest stacks with a SIGSEGV, then uses
 SIGKILL half a second later. chronod waits again for the new one's swaps. A backboardd that opened its input devices
 is never touched. `getrlimit`/`setrlimit` for the stack also stay finite (`INT64_MAX`, not the host's unlimited value).
