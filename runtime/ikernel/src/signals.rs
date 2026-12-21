@@ -2295,13 +2295,23 @@ pub fn guest_sigprocmask(th: *mut ThreadHost, how: c_int, set_addr: u64, oset_ad
     0
 }
 
-pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
+pub fn guest_sigsuspend(th: *mut ThreadHost, dmask: u32) -> c_int {
+    masked_wait(th, dmask, None);
+    d::EINTR_
+}
+
+pub(crate) fn guest_masked_poll(th: *mut ThreadHost, dmask: u32, fds: &mut [libc::pollfd], timeout: c_int) -> c_int {
+    masked_wait(th, dmask, Some((fds, timeout)))
+}
+
+// An empty fd array is still a pselect wait, with its own timeout.
+fn masked_wait(th: *mut ThreadHost, mut dmask: u32, poll: Option<(&mut [libc::pollfd], c_int)>) -> c_int {
     dmask &= !kUncatchableDarwinMask;
     // SAFETY: th is null or this thread's live ThreadHost block; sigmask/sigsuspend on locals.
     unsafe {
         let old_dmask = if !th.is_null() { (*th).guest_sigmask } else { read_host_sigmask_darwin() };
         // Block all deliverable host signals before checking pending bits so a signal arriving
-        // right before ::sigsuspend cannot be queued without waking the wait (lost wakeup).
+        // right before the wait cannot be queued without waking it (lost wakeup).
         let mut all_deliv: libc::sigset_t = core::mem::zeroed();
         let mut saved_lmask: libc::sigset_t = core::mem::zeroed();
         libc::sigemptyset(&mut all_deliv);
@@ -2316,6 +2326,11 @@ pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
         apply_darwin_mask_to_sigset(dmask, &mut lmask);
 
         loop {
+            if !th.is_null() && (*th).terminating.load(Ordering::Acquire) != 0 {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &saved_lmask, null_mut());
+                set_errno(libc::EINTR);
+                return -1;
+            }
             if (g_need_reap_children.load(Ordering::Acquire) && g_need_reap_children.swap(false, Ordering::AcqRel))
                 || (g_sigchld_autoreap.load(Ordering::Acquire)
                     && !g_sigchld_caught.load(Ordering::Acquire)
@@ -2329,16 +2344,28 @@ pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
                 0
             };
             let gl_pend = g_pending_guest_sigs.load(Ordering::Acquire);
-            if ((th_pend | gl_pend) & !dmask) != 0 {
-                if !th.is_null() {
-                    (*th).sigsuspend_restore_mask = old_dmask;
-                    (*th).sigsuspend_temp_mask = dmask;
-                    (*th).has_sigsuspend_restore = 1;
-                }
-                libc::pthread_sigmask(libc::SIG_SETMASK, &saved_lmask, null_mut());
-                return d::EINTR_;
+            let (result, error) = if (th_pend | gl_pend) & !dmask != 0 {
+                (-1, libc::EINTR)
+            } else if let Some((fds, timeout)) = poll {
+                let ts = libc::timespec { tv_sec: (timeout / 1000) as _, tv_nsec: ((timeout % 1000) * 1_000_000) as _ };
+                let rc = libc::ppoll(fds.as_mut_ptr(), fds.len() as _, if timeout < 0 { null() } else { &ts }, &lmask);
+                (rc, if rc < 0 { errno() } else { 0 })
+            } else {
+                libc::sigsuspend(&lmask);
+                continue;
+            };
+            // call_leave selects the queued guest handler under the temporary mask.
+            // sigreturn then reinstates the original guest mask.
+            if result < 0 && error == libc::EINTR && !th.is_null() {
+                (*th).sigsuspend_restore_mask = old_dmask;
+                (*th).sigsuspend_temp_mask = dmask;
+                (*th).has_sigsuspend_restore = 1;
             }
-            libc::sigsuspend(&lmask);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &saved_lmask, null_mut());
+            if result < 0 {
+                set_errno(error);
+            }
+            return result;
         }
     }
 }

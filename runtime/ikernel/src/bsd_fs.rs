@@ -329,7 +329,7 @@ pub fn fs_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     unsafe { fs_call_inner(c, n, a, out) }
 }
 
-unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
+unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     let mut hp = [0; path::kMax];
     let mut hp2 = [0; path::kMax];
     let mut guest = [0; path::kMax];
@@ -796,7 +796,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
         }
         B_poll | B_poll_nocancel => do_poll(a),
-        B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(n, a),
+        B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(c,n, a),
         B_flock => do_flock(a[0] as c_int, a[1] as c_int),
         B_getdtablesize => Sys::ok(1000),
         // umask_extended(newmask, xsecurity): XNU sets the mask and does not look at xsecurity.
@@ -1230,6 +1230,86 @@ mod tests {
         assert_eq!(std::fs::read_link(dst_dir.join("link")).unwrap(), std::path::Path::new("hello.txt"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pselect_switches_mask_only_for_the_wait() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        const GUEST_USR1: u32 = 1 << 29;
+        static CAUGHT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn caught(_: c_int) {
+            CAUGHT.store(true, Relaxed);
+        }
+        let mut mask_addr = 0;
+        let page = crate::vm::kPage;
+        assert_eq!(crate::vm::map_anon(&mut mask_addr, page, 0, 1, 3), 0);
+        // SAFETY: one isolated process with its own signal action and mapped guest word.
+        // The descriptor set and thread block live throughout each syscall.
+        unsafe {
+            let mut th: crate::signals::ThreadHost = zeroed();
+            th.guest_sigmask = GUEST_USR1;
+            let mut ctx = Ctx { uc: null_mut(), th: &raw mut th };
+            let mut out = Sys::default();
+            let zero = [0u64; 2];
+            let limit = [1u64, 0];
+            let mut args = [0, 0, 0, 0, zero.as_ptr() as u64, 1];
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EFAULT_));
+            args[5] = mask_addr;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&[1]).unwrap();
+            let fd = reader.as_raw_fd() as usize;
+            let mut set = vec![0u32; fd / 32 + 1];
+            set[fd / 32] = 1 << (fd % 32);
+            let ready = [fd as u64 + 1, set.as_mut_ptr() as u64, 0, 0, limit.as_ptr() as u64, mask_addr];
+            assert!(fs_call(&mut ctx, B_pselect_nocancel, &ready, &mut out));
+            assert_eq!(out, Sys::ok(1));
+            assert_eq!(set[fd / 32], 1 << (fd % 32));
+            th.pending_sigs = GUEST_USR1;
+            (mask_addr as *mut u32).write(GUEST_USR1);
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            assert_eq!(th.has_sigsuspend_restore, 0);
+            (mask_addr as *mut u32).write(0);
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EINTR_));
+            assert_eq!(th.has_sigsuspend_restore, 1);
+            assert_eq!(th.sigsuspend_restore_mask, GUEST_USR1);
+            assert_eq!(th.sigsuspend_temp_mask, 0);
+            th.pending_sigs = 0;
+            th.has_sigsuspend_restore = 0;
+            let mut blocked: libc::sigset_t = zeroed();
+            let mut prior: libc::sigset_t = zeroed();
+            libc::sigemptyset(&mut blocked);
+            libc::sigaddset(&mut blocked, libc::SIGUSR1);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut prior), 0);
+            let prev = libc::signal(libc::SIGUSR1, caught as *const () as libc::sighandler_t);
+            assert_ne!(prev, libc::SIG_ERR);
+            assert_eq!(libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1), 0);
+            args[5] = 0;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            assert!(!CAUGHT.load(Relaxed));
+            args[4] = limit.as_ptr() as u64;
+            args[5] = mask_addr;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EINTR_));
+            assert!(CAUGHT.load(Relaxed));
+            assert_eq!(th.has_sigsuspend_restore, 1);
+            assert_eq!(th.guest_sigmask, GUEST_USR1);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, null(), &mut blocked), 0);
+            assert_eq!(libc::sigismember(&blocked, libc::SIGUSR1), 1);
+            libc::signal(libc::SIGUSR1, prev);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, &prior, null_mut()), 0);
+        }
+        assert_eq!(crate::vm::deallocate(mask_addr, page), 0);
     }
 
     #[test]
@@ -2513,9 +2593,9 @@ unsafe fn do_poll(a: &[u64]) -> Sys {
     Sys::ok(r as u64)
 }
 
-unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
+unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
     // (nd, fd_set* in, ou, ex, timeout): timeval for select, timespec (and a signal
-    // mask, not applied) for pselect. The sets are bit arrays in both systems.
+    // mask) for pselect. The sets are bit arrays in both systems.
     let nd = a[0] as c_int;
     if !(0..=4096).contains(&nd) {
         return Sys::fail(d::EINVAL_);
@@ -2553,7 +2633,15 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
             fds.push(libc::pollfd { fd, events: ev, revents: 0 });
         }
     }
-    let r = fds.poll(timeout);
+    let r = if ps && a[5] != 0 {
+        let mut mask = 0u32;
+        if !copy_in((&raw mut mask).cast(), a[5], size_of::<u32>()) {
+            return Sys::fail(d::EFAULT_);
+        }
+        crate::signals::guest_masked_poll(c.th, mask, fds.fds(), timeout)
+    } else {
+        fds.poll(timeout)
+    };
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }

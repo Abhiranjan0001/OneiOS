@@ -99,6 +99,16 @@ on interruption and uses a wide timespec calculation even across the
 covers both edges, balanced suspension, resumption by another thread and
 the signal-zero result after exit.
 
+## Atomic pselect
+
+[iDroid #3777](https://github.com/tiann/iDroid/commit/de68fdd8)
+shares the pending signal check between `sigsuspend` and both masked `pselect` calls.
+Block deliverable host signals before the check, use `ppoll` for the temporary mask and
+restore the host mask on all exits. A queued or delivered signal reaches the guest
+handler under the temporary guest mask and sigreturn restores the original mask.
+The isolated host test exercises a blocked real SIGUSR1, queued guest signals, a
+readable socket, zero descriptors, timeout and EFAULT. Android link checked, not booted.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex
