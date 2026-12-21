@@ -225,6 +225,16 @@ cross-volume moves and links return EXDEV. No host flags change. Tests check
 real path and fd APIs and a real directory walk with the flagged inode
 injected. Android linked. No casefold-enabled host volume or Mac boot tested.
 
+## Guest audit record submission
+
+[iDroid #3807](https://github.com/tiann/iDroid/commit/c580108d) fixes macOS
+`shutdown` stopping at `au_close` before contacting launchd. With no guest
+audit trail configured, syscall 350 accepts a guest root record of up to
+32,767 bytes. It checks the effective identity before the length, never reads
+the payload and never contacts Android's audit or power services. The host
+test covers the limit, oversized records and an assumed non-root identity.
+Guest restart has not been tested on a phone.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex
