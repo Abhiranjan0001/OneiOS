@@ -28,8 +28,8 @@ pub const REPORT_ACTUAL: u32 = 2; // oneway reportActualWorkDuration(WorkDuratio
 pub const CLOSE: u32 = 5; // oneway close()
 pub const SET_THREADS: u32 = 7; // setThreads(int[]): version 4
 
-/// The most threads a session is ever given.
-pub const MAX_THREADS: usize = 32;
+/// One 32-bit count and up to 31 thread IDs fit in 128 bytes.
+pub const MAX_THREADS: usize = 31;
 /// The most frames one report carries.
 pub const MAX_REPORTS: usize = 32;
 
@@ -190,9 +190,9 @@ mod tests {
     #[test]
     fn a_list_of_threads_is_short_unique_and_ours() {
         let all = |_| true;
-        let many: Vec<i32> = (1..=33).collect();
+        let many: Vec<i32> = (1..=32).collect();
         assert_eq!(checked(&many, all), Err(-libc::E2BIG));
-        assert_eq!(checked(&many[..32], all).map(<[i32]>::len), Ok(32));
+        assert_eq!(checked(&many[..31], all).map(<[i32]>::len), Ok(31));
         assert_eq!(checked(&[], all), Err(-libc::EINVAL));
         assert_eq!(checked(&[7, 8, 7], all), Err(-libc::EINVAL));
         assert_eq!(checked(&[7, 8], |t| t == 7), Err(-libc::ESRCH));

@@ -5328,8 +5328,8 @@ from files at every call), used by `tests/hal_binder.rs` and the stand-in phone.
 
 `hal/power.rs` is its client for the power HAL's hint sessions (`android.hardware.power.IPower/default`, version 2 and
 later): create, target, report, threads (version 4), close. `setMode` and `setBoost` are never called. A list of threads
-that is empty, longer than 32, names one twice or names one that is not a live thread of the session is refused before
-the binder call: one vendor's HAL overflows a 128-byte field and panics the kernel (iDroid #983). When our process is
+that is empty, longer than 31, names one twice or names one that is not a live thread of the session is refused before
+the binder call. The 128-byte vendor field holds the count and 31 IDs (iDroid #4069). When our process is
 killed, the driver drops its reference and the HAL's session object is released. Tested against the fake HAL on a real
 binder driver (`tests/hal_binder.rs` `test_power`); not yet on a phone.
 
