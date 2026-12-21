@@ -1031,6 +1031,7 @@ struct Node {
 /// The C++'s per-process registry globals (made at the first load, read after it).
 struct Registry {
     g_nodes: Vec<Node>,
+    boot_uuid: Option<std::ffi::CString>,
     g_dt_root: c_int,
     g_battery: c_int, // the power source (kernel/battery.h)
     g_backlight: c_int,
@@ -1038,7 +1039,7 @@ struct Registry {
 
 impl Registry {
     const fn empty() -> Self {
-        Self { g_nodes: Vec::new(), g_dt_root: -1, g_battery: -1, g_backlight: -1 }
+        Self { g_nodes: Vec::new(), boot_uuid: None, g_dt_root: -1, g_battery: -1, g_backlight: -1 }
     }
 }
 
@@ -1913,6 +1914,17 @@ fn load_registry_once(build: impl FnOnce()) {
     let _hold = crate::lock::Hold::new(unsafe { &*REGISTRY_LOCK.get() });
     if !REGISTRY_READY.load(Ordering::Relaxed) {
         build();
+        let uuid = g_nodes().iter().find_map(|n| {
+            if n.cls != b"AppleAPFSVolume" || n.name != b"Macintosh HD" {
+                return None;
+            }
+            let id = n.props.get(b"UUID")?;
+            if id.t != T::kString || id.s.is_empty() {
+                return None;
+            }
+            std::ffi::CString::new(id.s.as_slice()).ok()
+        });
+        building_registry().boot_uuid = uuid;
         REGISTRY_READY.store(true, Ordering::Release);
     }
 }
@@ -6604,6 +6616,12 @@ fn hash_bytes(s: &[u8]) -> u64 {
     h
 }
 
+/// The sealed Mac System volume, independent of the session identifier.
+pub(crate) fn boot_volume_uuid() -> Option<&'static CStr> {
+    load();
+    reg().boot_uuid.as_deref()
+}
+
 /// devfs: is `name` ("disk0s1", or "rdisk0s1" for the raw device) the node of a disk in
 /// the registry (an IOMedia with that BSD name)? Gives its device number.
 pub fn disk_node(name: &CStr, raw: &mut bool, rdev: &mut u32) -> bool {
@@ -8514,6 +8532,53 @@ mod tests {
     }
 
     #[test]
+    fn bootuuid_matches_the_mac_system_volume_or_reports_absence() {
+        use crate::trap::{Ctx, Sys};
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved = std::mem::replace(building_registry(), Registry::empty());
+        let loaded = REGISTRY_READY.swap(false, Ordering::AcqRel);
+        let name = b"kern.bootuuid";
+        let read = |value: &mut [u8; 64], size: &mut usize| {
+            let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+            crate::bsd_sysctl::sysctlbyname(
+                &mut ctx,
+                &[
+                    name.as_ptr() as u64,
+                    name.len() as u64,
+                    value.as_mut_ptr() as u64,
+                    core::ptr::from_mut(size) as u64,
+                    0,
+                    0,
+                ],
+            )
+        };
+        let media = |class: &[u8], name: &[u8], id: Value| {
+            let mut n = Node { cls: class.to_vec(), name: name.to_vec(), ..Node::default() };
+            set_prop(&mut n.props, b"UUID", id);
+            n
+        };
+        let mut value = [0x55; 64];
+        let mut size = value.len();
+        load_registry_once(|| {
+            building_nodes().extend([
+                media(b"AppleAPFSVolume", b"Data", vstr(b"data")),
+                media(b"AppleAPFSSnapshot", b"Macintosh HD", vstr(b"snapshot")),
+                media(b"AppleAPFSVolume", b"Macintosh HD", vbytes(b"wrong-type")),
+            ]);
+        });
+        assert_eq!(read(&mut value, &mut size), Sys::fail(crate::darwin::ENOENT_));
+        REGISTRY_READY.store(false, Ordering::Release);
+        let uuid = c"DAC03225-0000-4000-8000-00000000DA74";
+        load_registry_once(|| building_nodes().push(media(b"AppleAPFSVolume", b"Macintosh HD", vstr(uuid.to_bytes()))));
+        assert_eq!(read(&mut value, &mut size), Sys::ok(0));
+        assert_eq!(size, 37);
+        assert_eq!(&value[..size], uuid.to_bytes_with_nul());
+        assert_eq!(value[size], 0x55);
+        *building_registry() = saved;
+        REGISTRY_READY.store(loaded, Ordering::Release);
+    }
+
+    #[test]
     fn concurrent_readers_see_only_the_finished_registry() {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let saved = std::mem::replace(building_registry(), Registry::empty());
@@ -8794,6 +8859,7 @@ mod tests {
                     ..Default::default()
                 }],
                 g_dt_root: -1,
+                boot_uuid: None,
                 g_battery: -1,
                 g_backlight: -1,
             },

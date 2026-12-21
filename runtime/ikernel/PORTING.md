@@ -5,6 +5,14 @@ The [reference checkout](../../docs/references.md#native-runtime-reference-pin) 
 `external/ikernel-oneios/kernel`. See the [backport review](../../docs/port-handoff/idroid-c5efe1f5.md)
 for changes already integrated and remaining differences.
 
+## Registry-backed boot UUID
+
+[`kern.bootuuid`](https://github.com/tiann/iDroid/commit/6e739b2a) names the
+Mac System volume. The registry caches its string while holding the loader lock.
+A guest lacking this volume gets `ENOENT`. The per-boot `kern.bootsessionuuid`
+remains independent. From `runtime/ikernel`, `cargo test --locked -- iokit::tests::bootuuid bsd_sysctl::tests`
+covers both results, the terminating NUL and the output boundary.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

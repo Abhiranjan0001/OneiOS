@@ -23,6 +23,7 @@ use crate::vm;
 /// enum class T plus struct Value: what a getter returns.
 #[derive(Clone, Copy)]
 enum Value {
+    Missing,
     Str(&'static CStr),
     I32(i64),
     I64(i64),
@@ -188,6 +189,7 @@ static kEntries: &[Entry] = &[
     e!("kern.wq_max_threads", [0], || i32(512)),
     e!("kern.uuid", [0], || str(c"2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27")),
     e!("kern.bootsessionuuid", [0], || str(crate::commpage::boot_session_uuid())),
+    e!("kern.bootuuid", [0], || crate::iokit::boot_volume_uuid().map_or(Value::Missing, str)),
     e!("kern.osvariant_status", [0], || i64(0)),
     e!("kern.dyld_system_flags", [0], || i64(0)),
     e!("kern.monotonicclock", [0], || i32(1)),
@@ -320,6 +322,7 @@ fn table_request(e: &Entry, a: &[u64]) -> Sys {
     let mut src: *const u8;
     let mut len: usize;
     match v {
+        Value::Missing => return Sys::fail(d::ENOENT_),
         Value::Str(s) => {
             src = s.as_ptr().cast();
             len = s.to_bytes().len() + 1;

@@ -7,7 +7,8 @@ retains the complete 32-bit device-name hash in a 36-character identifier.
 The former first field was four characters too long. Registry refresh
 migrates the exact generated values in mac-2 and mac-3 APFS volume nodes,
 retaining local UUIDs and unrelated properties. The mac-4 stamp prevents
-repeated rewrites. This does not change any phone identity.
+repeated rewrites. [The Rust kernel](../../runtime/ikernel/PORTING.md#registry-backed-boot-uuid)
+returns that System identifier to Mac APFS clients. This does not change any phone identity.
 
 From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep -- macos:: registry::`
 passed 25 checks including an in-place migration without a retained DeviceTree.
