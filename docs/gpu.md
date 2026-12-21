@@ -2801,10 +2801,18 @@ clamp elevated and triggered recurring thread scans.
 The ikernel hold accepts unattended bursts with flip gaps of at most 25 ms, and gaps of at most 250 ms within
 500 ms of touch or panel wake. A slower unattended flip can still start a boost at 10 percent GPU busy.
 Boot 31 showed continuous 120 Hz redraws holding 1 GHz at 14 percent busy before a drag. After two seconds
-of fast uninterrupted flips without recent input, the watchdog now requires 20 percent busy to extend a hold
+of fast flips without recent input, the watchdog requires 20 percent busy to extend a hold
 and 70 percent to raise a released floor. This hysteresis accounts for rising utilization at lower clocks.
 Touch and panel wake still boost immediately. KGSL remains free to use peak clocks, and the thermal limits
 are unchanged. Active thread scans are spaced at least five seconds apart.
+
+In [S24 Ultra report 467](https://github.com/akshaynexus/OneiOS/issues/467), an otherwise continuous
+120 Hz stream had individual gaps of 29–40 ms about four seconds apart. Each gap restarted the two-second
+burst and the configured 1200 ms hold. The host now remembers the last fast flip for up to 250 ms. A late
+flip within that interval retains the steady thresholds. Sustained slow ticks cannot extend that interval.
+GPU-only renewals and steady re-entry release the UI CPU minima. An unavailable busy counter grants no
+extension. These paths are host-tested with the reported gaps, including touch during a GPU-only hold.
+The change has not been phone-booted. See the [comparison procedure](port-handoff/ikernel-power.md#validation).
 
 The host regression replays the 50 ms idle flips and checks GPU and CPU boost release, then restores the boost with a
 fast flip. On S24 Ultra Boot 33 the boost released at idle, with KGSL reaching 231 MHz

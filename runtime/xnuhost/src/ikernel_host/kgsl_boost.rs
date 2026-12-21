@@ -7,8 +7,9 @@
 //! - Applies the thermally bounded interactive floor before scanning UI threads. Only active-display contacts,
 //!   delivered power gestures and panel wakes request `touch_wake`. AOD retains live scanout and animation boosts.
 //!   The hold lasts `hold_ms` (`gpu-anim-hold-ms`, default 2500 ms when 0). Fast flips and slower flips near
-//!   touch/wake extend the hold directly. For slower unattended scenes the watchdog reads GPU utilization off the
-//!   scanout path, so a saturated Lock Screen poster can boost while low-load 20 Hz ticks leave the floor at idle.
+//!   touch/wake extend the hold directly. After two seconds of unattended fast flips, or for slower scenes, the
+//!   watchdog checks GPU utilization off the scanout path. A late flip does not restart the burst. GPU load alone
+//!   can extend the GPU floor but cannot keep the CPU thread minima raised.
 //! - Zero polling: one `Condvar` watchdog thread sleeps indefinitely when idle and wakes once at `hold_until`.
 //! - The CPU side of the same bursts ([`UiClamp`]): the ikernel tree has no `CAP_SYS_NICE` (realtime.rs), so its own
 //!   `uclamp.min` requests fail (Boot #17: `sched_setattr(uclamp.min=0) failed ... errno 1`, Cortex-X4 at 6 %/995 MHz).
@@ -42,8 +43,8 @@ const BATT_TEMP_PATH: &str = "/sys/class/power_supply/battery/temp";
 const TOUCH_WAKE_COOLDOWN_NS: u64 = 50_000_000;
 /// Minimum spacing between idle-state `gpu_busy_percentage` probes triggered by isolated/slow frames.
 const BUSY_PROBE_COOLDOWN_NS: u64 = 250_000_000;
-/// Accept slower animation flips for this long after touch or panel wake.
-const INPUT_FRAME_GAP_NS: u64 = 250_000_000;
+/// Longest pause within one animation, including slow flips after touch or panel wake.
+const ANIMATION_GAP_NS: u64 = 250_000_000;
 const INPUT_RECENT_NS: u64 = 500_000_000;
 /// Default hold duration when `gpu-level=hold|deadline` is active and `gpu-anim-hold-ms` was left at 0.
 const DEFAULT_HOLD_MS: u64 = 2500;
@@ -300,6 +301,8 @@ struct State {
     needs_restore: bool,
     thermal_tier: ThermalTier,
     want_active: bool,
+    /// An expired burst can still warrant a GPU floor, without another UI thread boost.
+    gpu_only: bool,
     pending_touch_wake: bool,
     /// Off-hot-path check of `gpu_busy_percentage` on a slow/first frame while idle.
     pending_busy_probe: bool,
@@ -311,6 +314,8 @@ struct State {
     last_frame_ns: u64,
     /// Beginning of a sustained fast stream. A compositor can flip at 120 Hz even at rest.
     fast_since_ns: u64,
+    /// Slow flips cannot keep a fast stream alive indefinitely.
+    last_fast_ns: u64,
     /// The last touch (or panel wake), for telling an interactive burst from untouched idle ticks.
     last_input_ns: u64,
     /// Recheck the thermal floor and refresh UiClamp if its thread list is due.
@@ -352,7 +357,26 @@ impl State {
     fn steady(&self, now_ns: u64) -> bool {
         self.fast_since_ns != 0
             && now_ns.saturating_sub(self.fast_since_ns) >= 2_000_000_000
-            && now_ns.saturating_sub(self.last_frame_ns) <= SMOOTH_FRAME_GAP_NS
+            && now_ns.saturating_sub(self.last_fast_ns) <= ANIMATION_GAP_NS
+    }
+
+    /// Returns true when the CPU side needs to be restored even though the GPU is already active.
+    fn arm_burst(&mut self, now_ns: u64, duration_ns: u64) -> bool {
+        self.hold_until_ns = self.hold_until_ns.max(now_ns.saturating_add(duration_ns));
+        self.want_active = true;
+        self.pending_busy_probe = false;
+        std::mem::take(&mut self.gpu_only)
+    }
+
+    fn arm_from_probe(&mut self, now_ns: u64, duration_ns: u64) -> bool {
+        // Input, display power or stop may have changed while the sysfs read was in flight.
+        if self.stop || !self.showing() || !self.busy_demand || self.want_active {
+            return false;
+        }
+        self.gpu_only = self.steady(now_ns);
+        self.hold_until_ns = now_ns.saturating_add(duration_ns);
+        self.want_active = true;
+        !self.active
     }
 }
 
@@ -409,7 +433,7 @@ impl Inner {
                 st.needs_restore = target_idx != self.floors.orig_idx;
                 st.applied_idx = st.needs_restore.then_some(target_idx);
             }
-            new_tier != ThermalTier::Critical
+            !st.gpu_only && new_tier != ThermalTier::Critical
         } else {
             let (was_active, had_applied, needs_restore) = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -505,20 +529,19 @@ impl Inner {
                 && now_ns.saturating_sub(st.last_input_ns) <= SMOOTH_FRAME_GAP_NS;
             let poke = check && !streaming;
             st.last_input_ns = now_ns;
+            st.fast_since_ns = 0;
             st.busy_demand = st.power == PowerMode::On;
-            st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(duration_ns));
-            st.want_active = true;
-            st.pending_busy_probe = false;
+            let restore_ui = st.arm_burst(now_ns, duration_ns);
             if self.async_sysfs {
                 st.pending_touch_wake |= poke;
-                st.refresh_pending |= check;
+                st.refresh_pending |= check || restore_ui;
                 let refresh = self.ui_refresh_due(&mut st, now_ns);
-                if !st.active || check || refresh {
+                if !st.active || check || restore_ui || refresh {
                     self.wake.notify_one();
                 }
                 return;
             }
-            (poke, !st.active)
+            (poke, !st.active || restore_ui)
         };
         if do_wake_sync {
             let _io = self.sysfs_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -541,20 +564,27 @@ impl Inner {
             let gap = if prev != 0 { now_ns.saturating_sub(prev) } else { u64::MAX };
             // A single 1 Hz AOD tick or minute update is not an animation. Preserve the existing lock
             // hold and let subsequent animation frames, a key or IDPW On supply interactive demand.
-            if st.power == PowerMode::Aod && gap > INPUT_FRAME_GAP_NS {
+            if st.power == PowerMode::Aod && gap > ANIMATION_GAP_NS {
                 st.fast_since_ns = 0;
+                st.last_fast_ns = 0;
                 st.busy_demand = false;
                 return;
             }
             st.busy_demand = true;
             let recent_input = st.last_input_ns != 0 && now_ns.saturating_sub(st.last_input_ns) <= INPUT_RECENT_NS;
-            if recent_input || gap > SMOOTH_FRAME_GAP_NS {
+            // #467: a single 29-40 ms gap every four seconds repeatedly restarted a
+            // two-second burst plus the full hold on an otherwise continuous 120 Hz stream.
+            if recent_input || now_ns.saturating_sub(st.last_fast_ns) > ANIMATION_GAP_NS {
                 st.fast_since_ns = 0;
-            } else if st.fast_since_ns == 0 {
-                st.fast_since_ns = now_ns;
+            }
+            if !recent_input && gap <= SMOOTH_FRAME_GAP_NS {
+                if st.fast_since_ns == 0 {
+                    st.fast_since_ns = now_ns;
+                }
+                st.last_fast_ns = now_ns;
             }
             let animated =
-                (gap <= SMOOTH_FRAME_GAP_NS && !st.steady(now_ns)) || (recent_input && gap <= INPUT_FRAME_GAP_NS);
+                (gap <= SMOOTH_FRAME_GAP_NS && !st.steady(now_ns)) || (recent_input && gap <= ANIMATION_GAP_NS);
             if !animated {
                 // An isolated or slow unattended flip may come from a saturated GPU or a quiet compositor tick.
                 // Check GPU use on the watchdog, including at active hold expiry.
@@ -573,30 +603,23 @@ impl Inner {
                 }
                 (true, false)
             } else {
-                st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(self.hold_ns));
-                st.want_active = true;
-                st.pending_busy_probe = false;
+                let restore_ui = st.arm_burst(now_ns, self.hold_ns);
                 if self.async_sysfs {
+                    st.refresh_pending |= restore_ui;
                     let refresh = self.ui_refresh_due(&mut st, now_ns);
-                    if !st.active || refresh {
+                    if !st.active || restore_ui || refresh {
                         self.wake.notify_one();
                     }
                     return;
                 }
-                (false, !st.active)
+                (false, !st.active || restore_ui)
             }
         };
         if probe_sync {
             if self.busy_enough(now_ns, false) {
                 let arm_now = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.stop || !st.showing() || !st.busy_demand {
-                        false
-                    } else {
-                        st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(self.hold_ns));
-                        st.want_active = true;
-                        !st.active
-                    }
+                    st.arm_from_probe(now_ns, self.hold_ns)
                 };
                 if arm_now {
                     self.apply_floor_now(true, false);
@@ -626,6 +649,8 @@ impl Inner {
                 st.hold_until_ns = 0;
                 st.last_frame_ns = 0;
                 st.fast_since_ns = 0;
+                st.last_fast_ns = 0;
+                st.gpu_only = false;
                 st.last_input_ns = 0;
                 if self.async_sysfs {
                     self.wake.notify_one();
@@ -653,6 +678,7 @@ impl Inner {
     /// While active, asks the watchdog for a thread-list refresh at most once every five seconds (new app threads).
     fn ui_refresh_due(&self, st: &mut State, now_ns: u64) -> bool {
         let due = st.active
+            && !st.gpu_only
             && st.thermal_tier != ThermalTier::Critical
             && !st.refresh_pending
             && self.ui.as_ref().is_some_and(|u| u.refresh_due(now_ns));
@@ -670,7 +696,7 @@ impl Inner {
             (true, false) => 70,
             _ => BUSY_KEEP_PCT,
         };
-        self.sysfs.gpu_busy_pct().map_or(steady && active, |p| p >= threshold)
+        self.sysfs.gpu_busy_pct().is_some_and(|p| p >= threshold)
     }
 
     fn watchdog_step(&self, now_ns: u64) -> Option<Option<Duration>> {
@@ -683,10 +709,7 @@ impl Inner {
         };
         if do_busy_probe && self.busy_enough(now_ns, false) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.stop && st.showing() && st.busy_demand {
-                st.want_active = true;
-                st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(self.hold_ns));
-            }
+            st.arm_from_probe(now_ns, self.hold_ns);
         }
         // Qualifying flips already update the deadline. Low-load compositor ticks may continue even
         // at idle, so only measured GPU use can extend an expiring hold without those events.
@@ -698,6 +721,7 @@ impl Inner {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.stop && st.showing() && st.want_active && st.busy_demand && now_ns >= st.hold_until_ns {
                 st.busy_demand = false;
+                st.gpu_only = true;
                 st.hold_until_ns = now_ns.saturating_add(self.hold_ns);
                 st.busy_extensions += 1;
             }
@@ -712,6 +736,7 @@ impl Inner {
             } else {
                 if st.want_active && (!st.showing() || now_ns >= st.hold_until_ns) {
                     st.want_active = false;
+                    st.gpu_only = false;
                     st.hold_until_ns = 0;
                 }
                 st.refresh_pending = false; // apply_floor_now below refreshes when due
@@ -818,6 +843,7 @@ impl KgslBoost {
                 needs_restore: false,
                 thermal_tier: ThermalTier::Full,
                 want_active: false,
+                gpu_only: false,
                 pending_touch_wake: false,
                 pending_busy_probe: false,
                 busy_demand: false,
@@ -826,6 +852,7 @@ impl KgslBoost {
                 hold_until_ns: 0,
                 last_frame_ns: 0,
                 fast_since_ns: 0,
+                last_fast_ns: 0,
                 last_input_ns: 0,
                 refresh_pending: false,
                 busy_extensions: 0,
@@ -2115,22 +2142,24 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct BusySysfs {
+        writes: Arc<Mutex<Vec<usize>>>,
+        busy: Arc<AtomicU64>,
+    }
+    impl Sysfs for BusySysfs {
+        fn write_min_pwrlevel(&self, idx: usize) -> bool {
+            self.writes.lock().unwrap().push(idx);
+            true
+        }
+        fn poke_touch_wake(&self) {}
+        fn gpu_busy_pct(&self) -> Option<u32> {
+            u32::try_from(self.busy.load(Ordering::Relaxed)).ok()
+        }
+    }
+
     #[test]
     fn slow_first_frame_with_busy_gpu_boosts_then_low_load_twenty_hz_releases_hold() {
-        struct BusySysfs {
-            writes: Arc<Mutex<Vec<usize>>>,
-            busy: Arc<AtomicU64>,
-        }
-        impl Sysfs for BusySysfs {
-            fn write_min_pwrlevel(&self, idx: usize) -> bool {
-                self.writes.lock().unwrap().push(idx);
-                true
-            }
-            fn poke_touch_wake(&self) {}
-            fn gpu_busy_pct(&self) -> Option<u32> {
-                Some(self.busy.load(Ordering::Relaxed) as u32)
-            }
-        }
         let writes = Arc::new(Mutex::new(Vec::new()));
         let busy = Arc::new(AtomicU64::new(80));
         let (ui, _, clamps) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], None);
@@ -2150,6 +2179,7 @@ mod tests {
         busy.store(u64::from(BUSY_KEEP_PCT), Ordering::Relaxed);
         assert!(boost.inner.watchdog_step(2_300_000_000).unwrap().is_some());
         assert_eq!(*writes.lock().unwrap(), vec![1]);
+        assert_eq!(*clamps.lock().unwrap(), vec![(100, UI_UCLAMP), (100, 0)]);
 
         // Boot #21 produced a flip every 50 ms with very little actual GPU work.
         busy.store(3, Ordering::Relaxed);
@@ -2177,6 +2207,74 @@ mod tests {
         assert_eq!(writes.lock().unwrap().len(), 4);
         boost.inner.touch_at(7_037_000_000, false);
         assert_eq!(*writes.lock().unwrap(), vec![1, 13, 1, 13, 1]);
+    }
+
+    #[test]
+    fn late_flips_in_a_continuous_stream_do_not_restart_bursts() {
+        let busy = Arc::new(AtomicU64::new(14));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sys = BusySysfs { busy: busy.clone(), writes: writes.clone() };
+        let (ui, _, clamps) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], None);
+        let boost = KgslBoost::with_sysfs(13, 0, 1200, Box::new(sys), false, Some(ui));
+        let k = &boost.inner;
+        let mut now = 1_000_000_000;
+        k.touch_at(now, false);
+        // #467: high-rate scanout with a late commit every four seconds. At the lower
+        // clock even 45% busy does not warrant the steady stream's 70% re-entry.
+        for late_us in [29_081, 40_109, 34_719, 30_990, 40_315, 35_370] {
+            for _ in 0..475 {
+                now += 8_333_333;
+                k.on_frame_at(now);
+            }
+            assert_eq!(k.watchdog_step(now), Some(None));
+            busy.store(45, Ordering::Relaxed);
+            now += late_us * 1000;
+            k.on_frame_at(now);
+            now += 8_333_333;
+            k.on_frame_at(now);
+            assert_eq!(*writes.lock().unwrap(), [0, 13]);
+        }
+        // Saturation can still raise the GPU floor. It is not a new CPU interaction.
+        busy.store(85, Ordering::Relaxed);
+        now += 8_333_333;
+        k.on_frame_at(now);
+        assert_eq!(*writes.lock().unwrap(), [0, 13, 0]);
+        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, 0)]);
+        // A missing busy counter cannot renew a hold forever.
+        busy.store(u64::MAX, Ordering::Relaxed);
+        for _ in 0..150 {
+            now += 8_333_333;
+            k.on_frame_at(now);
+        }
+        assert_eq!(k.watchdog_step(now), Some(None));
+        // Slow ticks through a real pause must not prevent the next animation from boosting.
+        for _ in 0..6 {
+            now += 50_000_000;
+            k.on_frame_at(now);
+        }
+        assert_eq!(writes.lock().unwrap().len(), 4);
+        k.on_frame_at(now + 8_333_333);
+        assert_eq!(*writes.lock().unwrap(), [0, 13, 0, 13, 0]);
+        assert_eq!(clamps.lock().unwrap().last(), Some(&(100, UI_UCLAMP)));
+    }
+
+    #[test]
+    fn input_immediately_restores_ui_during_gpu_only_extension() {
+        let sys = BusySysfs { busy: Arc::new(AtomicU64::new(92)), writes: Default::default() };
+        let (ui, _, clamps) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], None);
+        let boost = KgslBoost::with_sysfs(13, 0, 1200, Box::new(sys.clone()), false, Some(ui));
+        let k = &boost.inner;
+        k.touch_at(1_000_000_000, false);
+        assert!(k.watchdog_step(2_200_000_000).unwrap().is_some());
+        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, 0)]);
+        k.touch_at(2_210_000_000, false);
+        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, 0), (100, UI_UCLAMP)]);
+        assert_eq!(*sys.writes.lock().unwrap(), [0]);
+        // A probe that was queued before the touch cannot replace its hold.
+        let mut state = k.state.lock().unwrap();
+        assert!(!state.arm_from_probe(2_220_000_000, k.hold_ns));
+        assert_eq!(state.hold_until_ns, 3_410_000_000);
+        assert!(!state.gpu_only);
     }
 
     #[test]
