@@ -1,11 +1,8 @@
 # Foldable Devices and Experimental iPhone Duo (`iPhone19,4`) Support
 
-**Status: Experimental -- NOT booted on hardware yet.**
-
-None of the book-style foldable host profiles (`galaxy-fold5`, `galaxy-fold6`, `galaxy-fold7`) or the iPhone Duo
-(`iPhone19,4`, `V68AP`, iOS 27.2.1 `24B91034`) IPSW profile have been booted on physical hardware yet. Every
-foldable entry keeps `takeover = false` (hosted sessions only) and leaves Samsung Galaxy S24 Ultra defaults
-untouched.
+**Experimental.** The unfolded Galaxy Z Fold5 booted iOS 27.2.1 `24B156` with iKernel in
+[report #453](https://github.com/akshaynexus/OneiOS/issues/453). Live cover switching, Fold6 and Fold7
+boots and the iPhone Duo (`iPhone19,4`, `V68AP`, `24B91034`) guest remain unverified.
 
 If you own a rooted Galaxy Z Fold5, Fold6, Fold7, or Galaxy Z Flip5, Flip6, Flip7 and can run a probe or test
 session, please report what works and what fails using the Tester Feedback Checklist at the end of this document.
@@ -33,7 +30,7 @@ from SoC family / published specs, `[U]` unverified until probed on a phone.
 
 | Device | Models / Codename | SoC / GPU | Inner / Main Panel | Cover Panel | Target IPSW Profile | Status |
 |---|---|---|---|---|---|---|
-| Galaxy Z Fold5 | `SM-F946` / `q5q` | SM8550 / Adreno 740 | `1812x2176@120` [I] | `904x2316@120` [I] | `profiles/ios-27.2.1-iPhone19,4.toml` (`24B91034`) | Experimental -- not booted |
+| Galaxy Z Fold5 | `SM-F946` / `q5q` | SM8550 / Adreno 740 | `2176x1812@120` [F] | `904x2316@120` [F] | `profiles/ios-27.2.1-iPhone19,4.toml` (`24B91034`) | Unfolded `24B156` verified, Duo untested |
 | Galaxy Z Fold6 | `SM-F956` / `q6q` | SM8650 / Adreno 750 | `1856x2160@120` [I] | `968x2376@120` [I] | `profiles/ios-27.2.1-iPhone19,4.toml` (`24B91034`) | Experimental -- not booted |
 | Galaxy Z Fold7 | `SM-F966` / `q7q` | SM8750 / Adreno 830 | `1968x2184@120` [I] | `1080x2520@120` [I] | `profiles/ios-27.2.1-iPhone19,4.toml` (`24B91034`) | Experimental -- not booted |
 | Galaxy Z Flip5 | `SM-F731` / `b5q` | SM8550 / Adreno 740 | `1080x2640@120` [I] | `720x748@60` [I] | `profiles/ios-27.2.1-iPhone18,2.toml` (`24B156`) | Experimental -- not booted |
@@ -46,6 +43,22 @@ Host profile records:
 - `profiles/host-galaxy-fold6-sm8650.toml`
 - `profiles/host-galaxy-fold7-sm8750.toml`
 - `profiles/host-galaxy-flip6-sm8650.toml`
+
+## Galaxy Z Fold5 measurements
+
+[Issue #453](https://github.com/akshaynexus/OneiOS/issues/453) records the following One UI mappings.
+Both panels expose command modes at 120, 96 and 60 Hz. Both touch devices report X and Y in `0..4095`.
+
+| Panel | Connector and CRTC | Native mode | Backlight and maximum | Touch device |
+|---|---|---|---|---|
+| Inner | `card0-DSI-1`, 181 | `2176x1812` | `panel0-backlight`, 765 | `sec_touchscreen`, event8, `tsp1` |
+| Cover | `card0-DSI-2`, 243 | `904x2316` portrait | `panel1-backlight`, 765 | `sec_touchscreen2`, event13, `tsp2` |
+
+One UI reported `SW_LID` on `flip` (event2) and a `1 → 0` transition in `hall_ic/flip_status`.
+Panel and touch handover took about 2.4 seconds. Half-fold information appeared only through
+the sensor hub (`65686`, hinge angle type 36 and `65695`). These observations do not establish guest switching.
+The 0.1.108 session log shows `KMS atomic modeset 2176x1812@120` on CRTC 181 and
+`panel-rotate: iOS draws 1812x2176` with a 270-degree clockwise rotation.
 
 ## iPhone Duo (`iPhone19,4`, `V68AP`) IPSW Profile
 
@@ -84,7 +97,7 @@ The native runtime (`ikernel` + `ikernel-gpuhost`) and `oneios-fwprep` were buil
    `has-exclaves` removal on `/product`, publishes `AppleARMBacklight` and `AppleSPUHapticsAudioDriver`, and fills
    `V68AP` (`chip_id = 0x8160`, `board_id = 0x0E`) syscfg placeholders.
 3. **120 Hz KMS / linear SDR scanout**: The Fold5, Fold6, and Fold7 rows set `panel-fallback` to each device's
-   inner unfolded 120 Hz mode (`1812x2176@120`, `1856x2160@120`, `1968x2184@120`). `oneios-display` and
+   portrait fallback at 120 Hz (`1812x2176@120`, `1856x2160@120`, `1968x2184@120`). `oneios-display` and
    `ikernel-gpuhost` negotiate 256-byte row-aligned linear SDR surfaces while keeping `takeover: false` (hosted
    SurfaceFlinger composition) until fold-safe DRM ownership is tested.
 4. **Adreno 740 / 750 / 830 GPU stack (Turnip / KGSL)**: Fold5 (SM8550 / Adreno 740), Fold6 (SM8650 / Adreno 750),
@@ -111,10 +124,10 @@ probed and validated on physical hardware:
 - **First-boot `V68AP` dyld shared cache (`DSC`) patches**: `oneios-fwprep/src/cache.rs` pins the `24B156`
   `iPhone18,2` shared-cache UUID and `QuartzCore` (`AccelServer::renderer`, `CAMetalContextCreate`) patch offsets.
   The `24B91034` (`iPhone19,4`) DSC UUID and patch offsets have not yet been extracted from a decrypted `systemos.img`.
-- **Dual touchscreens and S Pen Fold Edition**: Verifying which evdev node maps to the inner vs cover touchscreen
+- **Dual touchscreens and S Pen Fold Edition**: Verifying the Fold6 and Fold7 inner and cover touch mappings
   (so touch input does not bind to the wrong panel), and verifying whether Fold5 / Fold6 inner S Pen digitizer
   events match the S24 Ultra pen bridge (pen stays disabled by default on foldables).
-- **Backlight caps and thermal zones**: Measuring `panel0-backlight` / `panel1-backlight` manual maxima and
+- **Backlight caps and thermal zones**: Measuring Fold6 and Fold7 backlight maxima and
   skin/SoC thermal trip points on Fold5 / Fold6 / Fold7 (SM8750 Oryon thermal trips on Fold7 in particular).
 - **Hosted XNU vs native `ikernel` kernel bring-up**: `24B91034` ships `kernelcache.release.v6x-pandia` (`T8160`),
   whose prelink and `xnu` patch compatibility have not been tested; native `ikernel` bring-up is the expected
