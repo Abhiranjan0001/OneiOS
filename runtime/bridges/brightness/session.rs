@@ -1194,7 +1194,7 @@ const OLED_CODENAMES: &[&str] = &[
 
 fn model_is_known_oled(model: &str, device: &str) -> bool {
     let m = model.trim();
-    if !m.is_empty() && OLED_MODEL_PREFIXES.iter().any(|p| m.len() >= p.len() && m[..p.len()].eq_ignore_ascii_case(p)) {
+    if OLED_MODEL_PREFIXES.iter().any(|p| m.get(..p.len()).is_some_and(|name| name.eq_ignore_ascii_case(p))) {
         return true;
     }
     let d = device.trim();

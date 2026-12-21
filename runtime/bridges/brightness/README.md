@@ -263,3 +263,8 @@ ceiling itself rounds to Off. If the first distinct step is at most 1%
 of the configured range the bridge uses it for the default ceiling.
 This leaves the S23 and S24 Ultra ranges unchanged. An explicit
 `ONEIOS_AOD_DIM_LEVEL` still wins, even if it rounds to the floor.
+
+The known-model check accepts UTF-8 device names. If a prefix would
+end inside a character, the bridge skips that prefix and continues
+checking the panel. A model name outside the list still needs OLED or
+LTPO evidence such as a `vrr_lfd` node to enable AOD automatically.

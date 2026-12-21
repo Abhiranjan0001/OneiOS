@@ -6563,6 +6563,11 @@ test covers the S23 Ultra 1–612 range, a stricter output cap, wake and
 One UI restoration. The [brightness bridge](../runtime/bridges/brightness/README.md)
 uses the existing OLED detection and overrides.
 
+A host regression with an unlisted UTF-8 model reproduced a panic before
+the bridge could inspect the panel. The model check now skips partial
+characters and the test reaches the LTPO `vrr_lfd` marker. This covers
+detection only. No new panel was tested on a phone.
+
 The same host replay on a 1–127 Treble backlight found that the default
 squared dim ceiling itself rounded to 1. On such short OLED ranges the
 default uses the first distinct step when it is at most 1% of the range.

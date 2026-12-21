@@ -1011,7 +1011,8 @@ fn oled_aod_gating_and_three_state_power_transitions() {
         probe.close();
     }
 
-    // Sysfs LTPO `vrr_lfd` marker enables OLED AOD even on an uncatalogued OLED phone.
+    // An uncatalogued UTF-8 model must reach the LTPO probe even if a known
+    // model's ASCII prefix length would split a multibyte character.
     let ltpo_lcd = tmp.path("lcd-ltpo");
     mkdir(&ltpo_lcd);
     put(&ltpo_lcd, "vrr_lfd", "1\n");
@@ -1019,7 +1020,7 @@ fn oled_aod_gating_and_three_state_power_transitions() {
         backlight_dir: Some(tmp.0.clone()),
         touch_dir: Some(sec.clone()),
         lcd_dir: Some(ltpo_lcd),
-        device_model: Some("Unknown-LTPO-Phone".into()),
+        device_model: Some("小米手机旗舰".into()),
         no_als: true,
         aot_enable: true,
         trace: Some(trace.hook()),
