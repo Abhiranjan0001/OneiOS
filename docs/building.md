@@ -2684,8 +2684,9 @@ On Mac roots, Data and job preparation also seed [desktop preferences](port-hand
 With the updated kernel, run `out/ikernel/host/fwprep job -root DIR` on a stopped
 Mac root to restore [Shortcuts action listeners](port-handoff/fwprep.md#mac-shortcuts).
 
-The Rust [firmware preparer](port-handoff/fwprep.md) validates DeviceTree padding and
-the bounds of each cache slide table and mapping. `out/ikernel/host/fwprep registry -root DIR`
+The Rust [firmware preparer](port-handoff/fwprep.md) validates DeviceTree padding,
+IPSW sections, APFS extents and the bounds of each cache slide table and mapping.
+`out/ikernel/host/fwprep registry -root DIR`
 repairs missing or corrupt registries from the retained DeviceTree. A successful refresh
 invalidates stale MobileGestalt files. An up-to-date root keeps its regenerated caches.
 
@@ -2763,7 +2764,7 @@ The offline command `out/ikernel/host/fwprep camera ROOT PROVIDER CAPABILITIES.j
 uses the saved firmware profile. Include `-microphone` only with a microphone-capable guest audio driver.
 
 For fresh native iPhone roots, `oneios-tool build ikernel fwprep` builds host and Android tools
-with the v27 launchd policy. For an offline copy of a v14 through v26 iPhone root,
+with the v31 launchd policy. For an offline copy of a v14 through v30 iPhone root,
 `out/ikernel/host/fwprep job -root DIR` updates the cache in place using its stock backup.
 Keep the previous cache, disabled plist and prune stamp together for rollback. For an existing
 takeover root, rebuilding the host CLI and running `phone ikernel sync-v54` also refreshes baseband
