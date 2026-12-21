@@ -3067,8 +3067,13 @@ The Rust runtime (2026-11-23, branch `rust-runtime`; every C test was ported wit
 | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check` | PC; clippy also for `aarch64-linux-android` | clean |
 | the phone | - | **not run yet** with the Rust runtime |
 
-`runtime/host-tests.sh` runs all of these with the rest of the runtime ([building.md](building.md) section 4). The C
-runtime's record, kept for its numbers:
+`runtime/host-tests.sh` runs these checks with the rest of the runtime ([building.md](building.md) section 4).
+The Android Clippy pass keeps the explicit `const` initializers for image reads, refault tracking,
+encoder warm-up and network batching. Rust 1.100 expands them into functions on Android and reports
+`missing_const_for_thread_local` on the macro itself. Only those five declarations on Android
+allow this lint. The host still checks them.
+
+The C runtime's record, kept for its numbers:
 
 | Test | Where it runs | Result (2026-11-10, the C runtime) |
 | --- | --- | --- |
