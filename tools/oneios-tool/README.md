@@ -2760,6 +2760,11 @@ of up to 22 runtime and guest files including `libreims_vgpu.so`, `ikernel-gpuho
 is unchanged before writing `SHA256SUMS`. Review the manifest for coverage. Preserve any other
 files you will replace separately. The backup excludes user data. Keep it private.
 
+Both `prepare-v54` and `sync-v54` seed [ReplayKit recording](../../docs/userland.md#screen-recording)
+when the domain lacks a codec choice. Manual sync checks for a linked path and
+a changed file before writing. Malformed overrides stay in place. A fresh
+domain gets mode 0644, existing files retain their mode and guest metadata.
+
 [`clockcheck`](../../docs/port-handoff/clockcheck.md) runs the signed guest test in the stopped
 takeover root with the installed kernel. It checks the 125/3 timebase, session identity,
 system and calendar services, a 10 ms wait and two local clock conversions. The result

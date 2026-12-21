@@ -56,6 +56,16 @@ everything around it so that launchd, backboardd and SpringBoard come up under O
 Galaxy S24 Ultra: which daemons run, the preferences of the first boot, the iPhone identity and display the
 booter must present, where our own programs and the Metal plugin go, and how they are trusted.
 
+## Screen recording
+
+The [ReplayKit update](https://github.com/tiann/iDroid/commit/2b1227b2)
+defaults SDR recordings to H.264. In
+`/private/var/preferences/FeatureFlags/Domain/ReplayKit.plist` it adds
+`recordingHEVC` with `Enabled` false only if that key is missing. An explicit
+true selects HEVC again. Camera recording and AirPlay negotiate their own codec.
+The update retains other settings and skips malformed files and symbolic links.
+[Host checks and phone validation steps](port-handoff/fwprep.md#replaykit-recording-on-updated-roots).
+
 ## 1. How to run it
 
 The image build runs it (`oneios-tool build image` calls the userland hook, hook API 1 of

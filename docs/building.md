@@ -1109,7 +1109,9 @@ missing directory. Rebuilding the image preserves the existing native root.
 
 **Normal updates need no host tool.** Install the new runtime in OneOS and switch to
 iKernel. Before stopping Android, the switch updates the default 24B156 root with
-the matching Reims bundle, DNS, audio, camera, GPS and AirPlay settings. It also
+the matching Reims bundle, DNS, audio, camera, GPS and AirPlay settings. It seeds
+[ReplayKit AVC](port-handoff/fwprep.md#replaykit-recording-on-updated-roots) on
+fresh and upgraded roots unless the guest already chose a recording codec. It also
 [restores the seven parked wallpaper providers](userland.md) and refreshes
 LaunchServices registration on the next boot when a provider moves. It checks
 the V54 tree and avoids custom roots. Island controls and SAPD remain opt-in.
@@ -2656,6 +2658,10 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+`fwprep data`, `fwprep job`, `phone ikernel prepare-v54` and `phone ikernel sync-v54`
+share the [screen recording preference](userland.md#screen-recording). No image rebuild
+is required for an existing default root.
 
 The Rust [firmware preparer](port-handoff/fwprep.md) validates DeviceTree padding and
 the bounds of each cache slide table and mapping. `out/ikernel/host/fwprep registry -root DIR`

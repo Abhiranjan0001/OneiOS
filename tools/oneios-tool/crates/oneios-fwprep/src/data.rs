@@ -151,7 +151,8 @@ pub fn prepare_data_with_island_fill(root: &Path, ikernel: &str, lockscreen: boo
     }
     apply_hosted_ios_prefs_inner(&v, island_fill != "keep")?;
     if !watch {
-        // Seed only new domains here. sync-v54 handles the guarded merge
+        seed_screen_recording(root);
+        // Seed only new AirPlay domains here. sync-v54 handles the guarded merge
         // of existing guest files, including their ownership metadata.
         let airplay = root.join(AIRPLAY_PREFS);
         if fs::symlink_metadata(&airplay).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
@@ -174,23 +175,78 @@ pub const AIRPLAY_PREFS: &str = "private/var/mobile/Library/Preferences/com.appl
 /// its stock NTP clock with the receiver. Preserve explicit choices and
 /// peer data. A malformed file must never turn into an empty dictionary.
 pub fn airplay_clock_default(existing: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
-    const KEY: &str = "forceAirPlay2NTP";
+    preference_default(existing, "forceAirPlay2NTP", int(1))
+}
+
+pub const REPLAYKIT_PREFS: &str = "private/var/preferences/FeatureFlags/Domain/ReplayKit.plist";
+
+/// Use ReplayKit's SDR AVC writer unless the guest already chose a codec. This
+/// affects recording alone. Camera and AirPlay can still negotiate HEVC.
+pub fn replaykit_codec_default(existing: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    preference_default(existing, "recordingHEVC", dict([("Enabled", b(false))]))
+}
+
+fn preference_default(existing: Option<&[u8]>, key: &str, value: Value) -> Result<Option<Vec<u8>>> {
     let mut values = match existing {
         Some(raw) => {
-            unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("AirPlay preferences require a dictionary"))?
+            unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("{key} preferences require a dictionary"))?
         }
         None => Dictionary::new(),
     };
-    if values.contains_key(KEY) {
+    if values.contains_key(key) {
         return Ok(None);
     }
-    values.insert(KEY.into(), int(1));
+    values.insert(key.into(), value);
     let values = Value::Dictionary(values);
     if existing.is_some_and(|raw| !raw.starts_with(b"bplist")) {
         marshal_xml_indent(&values).map(Some)
     } else {
-        crate::plistx::marshal_binary(&values).map(Some)
+        marshal_binary(&values).map(Some)
     }
+}
+
+/// A malformed override must not hold up an install or a boot.
+pub fn seed_screen_recording(root: &Path) {
+    if let Err(err) = seed_recording_codec(root) {
+        eprintln!("fwprep: keeping current screen recording preferences: {err}");
+    }
+}
+
+fn seed_recording_codec(root: &Path) -> Result<()> {
+    // The guest is stopped. Reject links at every level including dangling ones.
+    let mut dir = root.to_path_buf();
+    for name in Path::new(REPLAYKIT_PREFS).parent().unwrap().components() {
+        dir.push(name);
+        match fs::symlink_metadata(&dir) {
+            Ok(info) if info.is_dir() => (),
+            Ok(_) => return Err(errorf!("expected a directory at {}", dir.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&dir).map_err(path_err("mkdir", &dir))?;
+                chmod(&dir, 0o755)?;
+            }
+            Err(err) => return Err(path_err("lstat", &dir)(err)),
+        }
+    }
+    let path = root.join(REPLAYKIT_PREFS);
+    let (old, mode, metadata) = match fs::symlink_metadata(&path) {
+        Ok(info) if info.is_file() => {
+            let mut src = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+                .map_err(path_err("open", &path))?;
+            let mut raw = Vec::new();
+            src.read_to_end(&mut raw).map_err(path_err("read", &path))?;
+            (Some(raw), info.permissions().mode() & 0o777, read_guest_meta_xattrs(src.as_raw_fd()))
+        }
+        Ok(_) => return Err(errorf!("{REPLAYKIT_PREFS}: not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, 0o644, Vec::new()),
+        Err(err) => return Err(path_err("lstat", &path)(err)),
+    };
+    if let Some(bytes) = replaykit_codec_default(old.as_deref())? {
+        write_file_atomic_with_xattrs(path, &bytes, mode, &metadata)?;
+    }
+    Ok(())
 }
 
 fn merge_plist_entries(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Result<()> {
@@ -994,6 +1050,83 @@ mod tests {
     };
     use crate::util::testutil::TempDir;
     use std::collections::HashSet;
+
+    #[test]
+    fn replaykit_seeds_only_recording_and_keeps_existing_choices() {
+        let tmp = TempDir::new();
+        let path = tmp.join(REPLAYKIT_PREFS);
+        let flag = dict([("Enabled", b(false))]);
+        seed_recording_codec(tmp.path()).unwrap();
+        assert_eq!(unmarshal(&fs::read(&path).unwrap()).unwrap(), dict([("recordingHEVC", flag.clone())]));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+        for choice in [dict([("Enabled", b(true))]), flag.clone(), b(false), s("custom")] {
+            let raw = marshal_xml_indent(&dict([("recordingHEVC", choice)])).unwrap();
+            fs::write(&path, &raw).unwrap();
+            seed_recording_codec(tmp.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), raw);
+        }
+        let other = dict([("unrelated", Value::Data(vec![1, 4, 5]))]);
+        for raw in [marshal_xml_indent(&other).unwrap(), marshal_binary(&other).unwrap()] {
+            fs::write(&path, &raw).unwrap();
+            chmod(&path, 0o640).unwrap();
+            seed_recording_codec(tmp.path()).unwrap();
+            let merged = fs::read(&path).unwrap();
+            assert_eq!(merged.starts_with(b"bplist"), raw.starts_with(b"bplist"));
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+            let mut doc = unmarshal(&merged).unwrap();
+            assert_eq!(doc.as_dictionary_mut().unwrap().remove("recordingHEVC"), Some(flag.clone()));
+            assert_eq!(doc, other);
+            seed_recording_codec(tmp.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), merged);
+        }
+    }
+
+    #[test]
+    fn replaykit_leaves_damaged_and_linked_domains_alone() {
+        let tmp = TempDir::new();
+        let outside = TempDir::new();
+        let path = tmp.join(REPLAYKIT_PREFS);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for raw in [b"broken".to_vec(), marshal_binary(&s("value")).unwrap()] {
+            fs::write(&path, &raw).unwrap();
+            assert!(seed_recording_codec(tmp.path()).is_err());
+            seed_screen_recording(tmp.path());
+            assert_eq!(fs::read(&path).unwrap(), raw);
+        }
+        fs::remove_file(&path).unwrap();
+        symlink(outside.join("other"), &path).unwrap();
+        assert!(seed_recording_codec(tmp.path()).is_err());
+        assert!(path.is_symlink());
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+        symlink(outside.path(), path.parent().unwrap()).unwrap();
+        assert!(seed_recording_codec(tmp.path()).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn replaykit_preserves_darwin_uid_and_mode() {
+        let tmp = TempDir::new();
+        let path = tmp.join(REPLAYKIT_PREFS);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let attrs = vec![
+            ("user.idroid.mode".into(), 0o644u16.to_le_bytes().to_vec()),
+            ("user.idroid.owner".into(), vec![0; 8]),
+        ];
+        let raw = marshal_binary(&dict([])).unwrap();
+        write_file_atomic_with_xattrs(&path, &raw, 0o600, &attrs).unwrap();
+        let before = read_guest_meta_xattrs(File::open(&path).unwrap().as_raw_fd());
+        if before.is_empty() {
+            // The atomic writer supports filesystems without user xattrs.
+            return;
+        }
+        assert_eq!(before.len(), attrs.len());
+        seed_recording_codec(tmp.path()).unwrap();
+        let f = File::open(&path).unwrap();
+        let restored = read_guest_meta_xattrs(f.as_raw_fd());
+        assert_eq!(restored.len(), attrs.len());
+        assert!(attrs.iter().all(|pair| restored.contains(pair)));
+    }
 
     #[test]
     fn airplay_ntp_defaults_are_lossless_and_respect_explicit_choices() {

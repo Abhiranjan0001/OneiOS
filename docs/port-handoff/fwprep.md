@@ -1,5 +1,25 @@
 # Firmware preparation port
 
+## ReplayKit recording on updated roots
+
+[ReplayKit's AVC default](https://github.com/tiann/iDroid/commit/2b1227b2)
+applies when `recordingHEVC` is absent. Rust `fwprep data`, `fwprep job`,
+the V54 runtime installer and the verified private copy in a firmware
+migration seed the same feature flag. The watch and macOS job paths skip it.
+The installer changes the domain atomically and retains its encoding,
+Unix mode and Darwin metadata. A broken or redirected domain is left alone.
+A manual `phone ikernel sync-v54` uses an on-device hash, reads privately and
+checks the original hash again before replacing a file. A new file cannot
+overwrite a choice created during sync.
+
+Host only, not booted. In `tools/oneios-tool`, `cargo test --offline --locked
+-p oneios-fwprep -p oneios-phone --lib` passed 175 firmware and 287 phone
+library tests with four ignored. These include the job refresh, binary
+and XML merges, stale snapshots, link handling and metadata preservation.
+After staging a matching guest and graphics bundle, verify an SDR recording
+plays in Photos, has populated luma and chroma and a decodable AVC key frame.
+Check that ReplayKit no longer stops at the first sample with `-11834`.
+
 ## December 21 cache and registry checks
 
 Rust now checks [v5 slide chains](https://github.com/tiann/iDroid/commit/e3042914)

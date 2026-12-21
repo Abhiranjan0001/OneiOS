@@ -912,6 +912,7 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
     prune_launchd_cache(root)?;
     crate::cache::refresh_watch_cache_patches(root)?;
     if !watch {
+        crate::data::seed_screen_recording(root);
         if let Err(err) = crate::data::seed_managed_global_prefs(root, false) {
             eprintln!("fwprep: cannot set managed global preferences: {err}");
         }
@@ -2266,6 +2267,8 @@ mod tests {
                 .unwrap();
         assert_eq!(gp.get(crate::data::DEEP_FRAMEBUFFER_KEY), Some(&b(false)));
         assert_eq!(gp.get(crate::data::ARKIT_PLANE_ML_KEY), Some(&b(false)));
+
+        assert!(root.join(crate::data::REPLAYKIT_PREFS).is_file());
 
         // -island-fill no removes only the island key.
         job_cmd(&["-root".into(), root.to_string_lossy().into_owned(), "-island-fill".into(), "no".into()]).unwrap();
