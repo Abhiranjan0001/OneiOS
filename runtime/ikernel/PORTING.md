@@ -23,6 +23,13 @@ for the exact upstream changes and the phone results.
 
 ## Native media I/O
 
+For [AirPlay HEVC](../../docs/port-handoff/airplay-mirroring.md),
+[the loader](src/loader/airplay.rs) applies iDroid's
+[phone-11](https://github.com/tiann/iDroid/commit/2ec513e1) rate-control
+selection only in the verified AVConference sender. The private cache
+write forces remapping on the next exec. Cameras, ReplayKit and the
+on-disk firmware retain their original code.
+
 The [file worker](src/bsd_aio.rs) implements the positional regular-file subset used by
 MediaToolbox with `SIGEV_NONE`. A running operation owns its buffer until completion.
 Close, descriptor replacement and exec drain outstanding work. Forked children start

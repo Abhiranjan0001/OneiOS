@@ -1,0 +1,45 @@
+# Native screen mirroring and recording
+
+## VideoProcessing rate control
+
+[The upstream sender](https://github.com/tiann/iDroid/commit/2ec513e1)
+needs HEVC stream rate control to run on the phone encoder. Apple's
+VideoProcessing stream controller expects Apple per-frame statistics.
+MediaCodec cannot supply them, so this path rejects the frame with `-12902`.
+[The earlier S24 measurements](airplay-codec.md) include a separate AVC
+stream and do not establish an HEVC failure on OneiOS.
+
+[The loader](../../runtime/ikernel/src/loader/airplay.rs) makes this change
+after exec, including a reused cache, before the first guest instruction.
+It requires the stock `/usr/libexec/avconferenced` executable or its
+Cryptex path, a configured live codec socket path, an exact cache UUID,
+and a 196-byte SHA-256 match spanning the selection and both branches.
+Only the private mapping of this sender changes. The normal MediaCodec
+controls remain in effect. A subsequent exec remaps a dirty cache.
+No firmware reinstall is needed. Reverting the runtime restores the old
+behaviour on the next session.
+
+| V54 build | VideoProcessing subcache | HEVC decision | Ordinary encoder path |
+| --- | --- | --- | --- |
+| 24B156 | `.38` | `0x22c7a5298` | `0x22c7a5314` |
+| 24C69 | `.40` | `0x230435f28` | `0x230435fa4` |
+
+On the host, the two locally supplied cache files have the same decision
+and destination relative to one another, with different relocated calls.
+Both match the original instruction digest in iDroid's phone-11 change.
+The two cache UUIDs differ from the upstream iPhone 14 cache. Unknown
+caches and modified code remain untouched. The [ReplayKit codec preference](fwprep.md#replaykit-recording-on-updated-roots)
+selects AVC independently.
+
+Host only, not booted. From `runtime/ikernel`, run `cargo test --locked --
+loader::airplay`. To include the stock-cache check, set
+`ONEIOS_TEST_CACHE_24B156` and `ONEIOS_TEST_CACHE_24C69` to private directories
+containing each main cache and the indicated subcache and add
+`--include-ignored` after the test filter. All three tests passed on this
+host, including both local caches and altered bytes at the destination.
+
+With a matching runtime staged, select a nearby receiver and start mirroring.
+Check for `ikernel: avconferenced: using host rate control for HEVC streams`,
+an actual mirror-size encoder session and increasing receiver bytes.
+Verify motion through a rotation and a refresh, stop, reconnect and return to
+One UI. The rate-control line alone proves no video was delivered.

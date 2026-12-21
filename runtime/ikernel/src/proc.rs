@@ -1632,6 +1632,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         unsafe { shm::wait(&(*self_ptr()).suspend_seq, seq, -1, None) };
     }
 
+    loader::airplay::prepare(path_cstr);
     loader::radio::prepare(path_cstr);
     wait_for_backboard(path_cstr);
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
