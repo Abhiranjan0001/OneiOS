@@ -41,6 +41,7 @@ static CLIENTS: Mutex<Clients> = Mutex::new(Clients { next: 1, clients: BTreeMap
 static ACTIVE_IMAGE: AtomicBool = AtomicBool::new(false);
 static MARKERS: AtomicU32 = AtomicU32::new(0);
 static FIRST_SURFACE_WRITE: AtomicBool = AtomicBool::new(false);
+static SURFACE_EVENTS: AtomicU32 = AtomicU32::new(0);
 pub(crate) const VIRTGPU_ENV: &CStr = c"TU_DARWIN_VIRTGPU=0";
 pub(crate) const LINEAR_ENV: &CStr = c"TU_DEBUG=noubwc,nocb";
 
@@ -82,10 +83,22 @@ pub fn record_marker(marker: u16) {
         0x6803 => 8,
         0x68f1 => 16,
         0x68f2 => 32,
+        0x68d0 => 64,
+        0x68df => 128,
         _ => return,
     };
     if MARKERS.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-        logf!("ikernel: NativeAdreno Metal marker %#x", marker as libc::c_uint);
+        match marker {
+            0x68d0 => logf!("ikernel: Calculator NativeAdreno IOSurface test: GPU blit and CPU readback passed"),
+            0x68df => logf!("ikernel: Calculator NativeAdreno IOSurface test failed"),
+            _ => logf!("ikernel: NativeAdreno Metal marker %#x", marker as libc::c_uint),
+        }
+    }
+}
+
+fn report_surface_event(bit: u32, phase: &CStr, status: i32) {
+    if SURFACE_EVENTS.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        logf!("ikernel: NativeAdreno IOSurface %s (status %#x)", phase.as_ptr(), status as u32);
     }
 }
 
@@ -137,6 +150,7 @@ pub fn enter_image(exe: &CStr) {
     if ACTIVE_IMAGE.swap(false, Ordering::AcqRel) {
         MARKERS.store(0, Ordering::Relaxed);
         FIRST_SURFACE_WRITE.store(false, Ordering::Relaxed);
+        SURFACE_EVENTS.store(0, Ordering::Relaxed);
         // The exec loader resets the entire guest VM after disconnecting.
         let mut state = clients();
         for (_, c) in core::mem::take(&mut state.clients) {
@@ -327,19 +341,28 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
     for &surface in surfaces.keys() {
         let status = gpu::surface_lock(surface, true);
         if status != 0 {
+            report_surface_event(1 << 4, c"producer wait failed", status);
             return Err(status);
         }
     }
-    let (_, output, _) = c.call(gpulink::kMethod, selector, input, out_max, false)?;
+    let (_, output, _) = c.call(gpulink::kMethod, selector, input, out_max, false).inspect_err(|&status| {
+        if !surfaces.is_empty() {
+            report_surface_event(1 << 5, c"submission failed", status);
+        } else if matches!(selector, 5 | 19 | 21) {
+            report_surface_event(1 << 6, c"no mapped surface on rejected submission", status);
+        }
+    })?;
     if !surfaces.is_empty() {
         let mut wait = [0u8; 16];
         wait[..8].copy_from_slice(output.get(..8).ok_or(IPC_ERROR)?);
         wait[8..].copy_from_slice(&2_000_000_000u64.to_le_bytes());
-        c.call(gpulink::kMethod, WAIT_FENCE, &wait, 0, false)?;
+        c.call(gpulink::kMethod, WAIT_FENCE, &wait, 0, false)
+            .inspect_err(|&status| report_surface_event(1 << 7, c"fence wait failed", status))?;
         for (surface, permissions) in surfaces {
             if permissions & 2 != 0 {
                 let status = gpu::surface_lock(surface, false);
                 if status != 0 {
+                    report_surface_event(1 << 8, c"compositor handoff failed", status);
                     return Err(status);
                 }
                 if !FIRST_SURFACE_WRITE.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -356,6 +379,9 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
             }
         } else if let Some(import) = c.imports.get_mut(&handle) {
             import.permissions = u32::from_le_bytes(input.get(16..20).ok_or(BAD_ARGUMENT)?.try_into().unwrap());
+            if import.permissions & 2 != 0 {
+                report_surface_event(1 << 3, c"mapped writable", 0);
+            }
         }
     }
     if selector == CPU_MAP {
@@ -386,7 +412,9 @@ fn import_surface(id: u64, input: &[u8], out_max: u64) -> Result<Vec<u8>, i32> {
     }
     // Resolve and pin under the local IOSurface lock before taking CLIENTS.
     // A fork takes those locks in the same order.
-    let pixels = iosurface::native_pixels(address, len).ok_or(BAD_ARGUMENT)?;
+    let pixels = iosurface::native_pixels(address, len)
+        .ok_or(BAD_ARGUMENT)
+        .inspect_err(|&status| report_surface_event(1, c"guest backing rejected", status))?;
     let mut state = clients();
     let Some(c) = state.clients.get_mut(&id) else {
         pixels.release();
@@ -398,6 +426,7 @@ fn import_surface(id: u64, input: &[u8], out_max: u64) -> Result<Vec<u8>, i32> {
     let output = match c.call_with_fd(IMPORT_SURFACE, 0, &body, out_max, false, Some(pixels.fd.as_raw_fd())) {
         Ok((_, output, _)) => output,
         Err(e) => {
+            report_surface_event(1 << 1, c"host import failed", e);
             if c.healthy {
                 pixels.release();
             }
@@ -409,6 +438,7 @@ fn import_surface(id: u64, input: &[u8], out_max: u64) -> Result<Vec<u8>, i32> {
         return Err(IPC_ERROR);
     }
     c.imports.insert(handle, SurfaceImport { pixels, permissions: 0 });
+    report_surface_event(1 << 2, c"imported", 0);
     Ok(output)
 }
 
