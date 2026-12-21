@@ -112,6 +112,11 @@ struct Knobs {
     mic_fail_mono: bool,
     mic_short_chunk: i32,
     mic_disconnect_once: bool,
+    mic_opened: Option<mpsc::Sender<StreamRequest>>,
+    mic_open_gate: Option<mpsc::Receiver<()>>,
+    mic_stopped: Option<mpsc::Sender<()>>,
+    mic_closed: Option<mpsc::Sender<bool>>,
+    mic_start_fails_once: bool,
     /// An input open takes this long inside AAudio (S24 Ultra Boot 15b: about 5 s in a session).
     mic_open_delay_s: f64,
 }
@@ -151,6 +156,11 @@ impl Knobs {
             mic_fail_mono: false,
             mic_short_chunk: 0,
             mic_disconnect_once: false,
+            mic_opened: None,
+            mic_open_gate: None,
+            mic_stopped: None,
+            mic_closed: None,
+            mic_start_fails_once: false,
             mic_open_delay_s: 0.0,
         }
     }
@@ -327,11 +337,24 @@ impl AStream for FakeStream {
         if self.mmap && self.fake.k().mmap_start_fails {
             return AAUDIO_ERROR_DISCONNECTED;
         }
-        self.st().t0 = time::monotonic_s();
+        if self.channels == 1 && std::mem::take(&mut self.fake.k().mic_start_fails_once) {
+            return AAUDIO_ERROR_DISCONNECTED;
+        }
+        let mut state = self.st();
+        if self.channels == 1 {
+            state.read = 0; // AudioRecord flushes old input at start
+        }
+        state.t0 = time::monotonic_s();
         0
     }
     fn request_stop(&self) -> i32 {
         0
+    }
+    fn input_stopped(&self) -> bool {
+        if let Some(stopped) = &self.fake.k().mic_stopped {
+            let _ = stopped.send(());
+        }
+        true
     }
     fn close(&self) {
         // the stream is kept for the checks; its server stops
@@ -340,6 +363,11 @@ impl AStream for FakeStream {
             let _ = t.join();
         }
         self.closed.store(true, Ordering::Relaxed);
+        if self.channels == 1 {
+            if let Some(closed) = &self.fake.k().mic_closed {
+                let _ = closed.send(self.st().t0 != 0.0);
+            }
+        }
     }
     fn write(&self, pcm: &[i16], frames: i32, timeout_ns: i64) -> i32 {
         {
@@ -503,6 +531,14 @@ impl AAudio for FakeAAudio {
         }
         let mut k = self.0.k();
         if !r.output {
+            if let Some(tx) = &k.mic_opened {
+                let _ = tx.send(*r);
+            }
+            if let Some(gate) = k.mic_open_gate.take() {
+                drop(k);
+                gate.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+                k = self.0.k();
+            }
             if k.mic_fail_mono && r.channels == 1 {
                 return Err(-895);
             }
@@ -1883,30 +1919,18 @@ fn recv_mic_pcm(fd: RawFd, need_periods: usize) -> Vec<(u32, Vec<i16>)> {
     out
 }
 
-/// #467 and #468. The first native demand must be able to use the HAL's direct input without opening an
-/// AudioRecord stream first. Shared MMAP must never reach requestStart during takeover.
+/// Native input uses one AudioRecord route independent of the output driver's capabilities.
 #[test]
-fn mic_native_demand_selects_exclusive_and_recovers_to_audio_record() {
+fn mic_native_always_uses_mono_audio_record_and_recovers_on_the_same_route() {
     let _env = env_lock();
     std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
     std::env::set_var("ONEIOS_MODE", "ikernel");
     std::env::remove_var("ONEIOS_AUDIO_PERF");
     std::env::remove_var("ONEIOS_AUDIO_MMAP");
-    for (hal, start_fails, disconnect, stall) in [
-        (Hal::MmapExclusive, false, false, false),
-        (Hal::MmapExclusive, true, false, false),
-        (Hal::MmapExclusive, false, true, false),
-        (Hal::MmapExclusive, false, false, true),
-        (Hal::MmapShared, false, false, false),
-        (Hal::NoMmap, false, false, false),
-    ] {
-        let knobs = Knobs {
-            hal,
-            mmap_start_fails: start_fails,
-            mic_disconnect_once: disconnect,
-            dead_mmap: stall,
-            ..Knobs::base()
-        };
+    for (hal, disconnect) in
+        [(Hal::MmapExclusive, false), (Hal::MmapExclusive, true), (Hal::MmapShared, false), (Hal::NoMmap, false)]
+    {
+        let knobs = Knobs { hal, mic_disconnect_once: disconnect, ..Knobs::base() };
         let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
         let run = Run::up(&fake, "0");
         assert_eq!(fake.k().in_opens, 0);
@@ -1918,19 +1942,124 @@ fn mic_native_demand_selects_exclusive_and_recovers_to_audio_record() {
         let k = fake.k();
         let first = k.first_in.as_ref().unwrap();
         let last = k.last_in.as_ref().unwrap();
-        let fallback = start_fails || disconnect || stall || hal == Hal::MmapShared;
-        assert_eq!(k.in_opens, if fallback { 2 } else { 1 });
-        assert_eq!(first.perf, PERF_LOW_LATENCY);
-        assert_eq!(first.sharing == SHARING_EXCLUSIVE, hal == Hal::MmapExclusive);
-        assert_eq!(first.st().t0 == 0.0, hal == Hal::MmapShared || start_fails);
-        assert_eq!(last.perf == PERF_NONE, fallback);
-        assert_eq!(last.mmap, hal == Hal::MmapExclusive && !fallback);
+        assert_eq!(k.in_opens, if disconnect { 2 } else { 1 });
+        for input in [first, last] {
+            assert_eq!((input.rate, input.channels), (48000, 1));
+            assert_eq!((input.perf, input.sharing, input.mmap), (PERF_NONE, SHARING_SHARED, false));
+        }
         assert_eq!(k.last_in_preset, INPUT_PRESET_VOICE_RECOGNITION);
         assert!(first.closed.load(Ordering::Relaxed) && last.closed.load(Ordering::Relaxed));
         assert_eq!(k.mmap_policy_set, -1, "capture must not change the process-wide policy");
     }
     std::env::remove_var("ONEIOS_MODE");
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+#[test]
+fn mic_native_prepares_without_recording_and_reuses_the_stopped_input() {
+    use super::{AudioBackend, AudioHelper};
+    use std::time::Duration;
+    let _env = env_lock();
+    let (opened, requests) = mpsc::channel();
+    let (stopped, stops) = mpsc::channel();
+    let knobs = Knobs {
+        hal: Hal::MmapExclusive,
+        mic_opened: Some(opened),
+        mic_stopped: Some(stopped),
+        mic_short_chunk: 96,
+        mic_open_delay_s: 5.194, // SM-S928B first open in #467, longer than all five recordings
+        ..Knobs::base()
+    };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up(&fake, "0");
+    let backend = AudioHelper::from_fd(run.guest.try_clone().unwrap()).prepare_native_mic().unwrap();
+    let expected = StreamRequest {
+        output: false,
+        rate: RATE,
+        channels: 1,
+        perf: PERF_NONE,
+        sharing: SHARING_SHARED,
+        input_preset: INPUT_PRESET_VOICE_RECOGNITION,
+        capacity_frames: 3840,
+    };
+    assert_eq!(requests.recv_timeout(Duration::from_secs(10)).unwrap(), expected);
+    fake.k().mic_open_delay_s = 0.0;
+    let first = fake.k().first_in.clone().unwrap();
+    assert_eq!(first.st().t0, 0.0);
+    assert!(!run.helper.streams_open().1);
+    for _ in 0..2 {
+        let started = std::time::Instant::now();
+        backend.start(false, RATE, 1).unwrap();
+        let mut pcm = [0; 240];
+        assert_eq!(backend.read(&mut pcm), 240);
+        let elapsed = started.elapsed();
+        eprintln!("prepared mic first packet in {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(300), "no data within the shortest recorded demand");
+        assert_eq!((pcm[0], pcm[239]), (100, 339));
+        backend.stop(false).unwrap();
+        stops.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(fake.k().in_opens, 1);
+        assert!(!first.closed.load(Ordering::Acquire));
+    }
+    // A route change while stopped invalidates this handle. The next START
+    // can recreate only this exact same source and format.
+    fake.k().mic_start_fails_once = true;
+    backend.start(false, RATE, 1).unwrap();
+    assert_eq!(requests.recv_timeout(Duration::from_secs(3)).unwrap(), expected);
+    assert_eq!(backend.read(&mut [0; 240]), 240);
+    assert!(first.closed.load(Ordering::Acquire));
+    assert_eq!(fake.k().in_opens, 2);
+    backend.stop(false).unwrap();
+    stops.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop(backend);
+    run.down();
+    assert!(fake.k().last_in.as_ref().unwrap().closed.load(Ordering::Acquire));
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+#[test]
+fn mic_native_cancel_during_prepare_cannot_start_capture_or_hold_up_shutdown() {
+    use super::{AudioBackend, AudioHelper};
+    use std::time::Duration;
+    let _env = env_lock();
+    let (opened, requests) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let (closed, was_started) = mpsc::channel();
+    let knobs =
+        Knobs { mic_opened: Some(opened), mic_open_gate: Some(gate), mic_closed: Some(closed), ..Knobs::base() };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up(&fake, "0");
+    let backend = AudioHelper::from_fd(run.guest.try_clone().unwrap()).prepare_native_mic().unwrap();
+    requests.recv_timeout(Duration::from_secs(3)).unwrap();
+    backend.start(false, RATE, 1).unwrap();
+    backend.stop(false).unwrap();
+    drop(backend);
+    run.down(); // only the control socket has closed, open is still blocked
+    release.send(()).unwrap();
+    assert!(!was_started.recv_timeout(Duration::from_secs(3)).unwrap());
+    assert_eq!(fake.k().in_opens, 1);
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+#[test]
+fn mic_native_rejection_does_not_probe_other_presets_or_input_layouts() {
+    use super::{AudioBackend, AudioHelper};
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_MODE", "ikernel");
+    let (opened, requests) = mpsc::channel();
+    let knobs =
+        Knobs { mic_opened: Some(opened), mic_fail_presets: vec![INPUT_PRESET_VOICE_RECOGNITION], ..Knobs::base() };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up(&fake, "0");
+    let backend = AudioHelper::from_fd(run.guest.try_clone().unwrap());
+    backend.start(false, RATE, 1).unwrap();
+    assert_eq!(backend.read(&mut [0; 240]), -libc::EIO);
+    drop(backend);
+    run.down();
+    assert_eq!(requests.try_iter().count(), 1);
+    assert_eq!(fake.k().in_opens, 0);
+    std::env::remove_var("ONEIOS_MODE");
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
 }
 
@@ -2075,11 +2204,11 @@ fn mic_slow_open_does_not_block_and_stop_during_open_closes() {
         nap_s(0.01);
     }
     assert!(in_stream.closed.load(Ordering::Relaxed), "a STOP during the open left the microphone open");
-    assert!(in_stream.mmap && in_stream.sharing == SHARING_SHARED);
+    assert!(!in_stream.mmap && in_stream.sharing == SHARING_SHARED);
     assert_eq!(in_stream.st().t0, 0.0, "a STOP during the open must close before requestStart");
     assert!(!run.helper.streams_open().1);
     assert!(recv_mic_pcm(run.guest.as_raw_fd(), 1).is_empty());
-    assert_eq!(fake.k().in_opens, 1, "STOP must cancel the fallback after a slow shared MMAP open");
+    assert_eq!(fake.k().in_opens, 1, "STOP must cancel a slow AudioRecord open");
     run.header(AU_STOP, true, 0, 0);
     run.down();
 

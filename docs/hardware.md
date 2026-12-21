@@ -3949,9 +3949,9 @@ Actuator only, and Voice Memos, dictation, Camera video and every recording app 
   `audiomxd` on an iPhone identity, non-blocking, and only when the FIFO is ours, 0600 and has one link.
 - `runtime/xnuhost/src/ikernel_host/mic_link.rs` (started with the device readers, before ikernel): makes the two FIFOs,
   waits on the demand FIFO with no timer, starts the capture at iOS's first request and stops it 200 ms after the last.
-  It records through the same `onebridges::audio::AudioBackend` as the hosted virtio-snd card: a second
-  `bin/oneios-audio` process of its own (AAudio MMAP exclusive / LOW_LATENCY, VOICE_RECOGNITION first, 5 ms periods),
-  so the speaker's helper never waits on the microphone and the other way round. Each 5 ms period goes into the FIFO
+  Its own `bin/oneios-audio` process prepares one shared AudioRecord through the NDK
+  (`VOICE_RECOGNITION`, 48 kHz mono PCM16). The speaker and microphone helpers never
+  wait on one another. Each 5 ms period goes into the FIFO
   at once: mono doubled to stereo S16LE, iDroid's -18 dB headroom (the guest applies its own input gain;
   `ONEIOS_IKERNEL_MIC_HEADROOM_DB` changes it), a 1 ms fade-in, and 10 ms of silence ahead of a recording's first period.
 - Latency is bounded, not left to grow: the FIFO never holds more than two of iOS's input cycles (measured from the
@@ -3988,18 +3988,22 @@ creating a replacement), and `MicLink::stop()` only unlinks the FIFOs when it ac
 
 **Short native recordings** ([S24 Ultra](https://github.com/akshaynexus/OneiOS/issues/467),
 [S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).
-On 0.1.110 both FIFOs opened. Shared Android input took about five seconds to start,
-leaving short recordings with zero frames. Native 48 kHz mono capture now requests
-low latency and exclusive sharing when iOS asks for the microphone. The helper closes
-shared MMAP before start and can reuse AAudio's AudioRecord fallback. A failed start,
-disconnect or three empty reads can retry the standard path until STOP. Hosted capture,
-`ONEIOS_AUDIO_MMAP=off` or `shared`, and `ONEIOS_AUDIO_PERF=none` retain shared input.
+On 0.1.110 both FIFOs opened. The S24 Ultra requested input five times for
+0.3–2.4 seconds. The Android input opens completed after 5,017–5,194 ms.
+All five recordings ended with zero frames. The owner still reported a silent
+microphone after 0.1.111 introduced an exclusive input attempt.
 
-Stage `bin/oneios-audio`. Check `microphone open` for `low latency asked` and
-`sharing exclusive, mmap 1` where available. Check `opened and started in N ms`
-before STOP, a nonzero `mic PCM peak` while speaking, positive frames to iOS and
-audible playback of a short Voice Memo. A device limited to shared input may still
-open slowly.
+Native input now uses [one AudioRecord route](../drivers/audio/README.md#native-ikernel-recording-on-the-s24-and-s26-ultra).
+The helper can open it during boot without starting the microphone. In a host
+replay with a simulated 5,194 ms open, the first 240 samples arrived about
+5.5 ms after START on both recordings. This tests preparation and reuse.
+It does not measure the physical microphone or Android's start latency.
+
+Stage `bin/xnuhost` and `bin/oneios-audio` together. Check for
+`shared AudioRecord prepared, capture stopped` before recording, then
+`sharing shared, mmap 0`, `opened and started in N ms`, a nonzero `mic PCM peak`
+while speaking and positive `frames to iOS`. Check audible playback of two
+short Voice Memos, Camera video sound and silence between recordings.
 
 The same reports also show `cameracaptured` crashing in the Audio Remix path
 through SoundAnalysis and BNNS streaming setup. V54 preparation previously
