@@ -207,6 +207,10 @@ pub trait Codec: Send {
     /// An output buffer's index (its description into `info`), or an INFO_* value or another error (< 0).
     fn dequeue_output(&mut self, info: &mut BufferInfo, timeout_us: i64) -> isize;
     fn output_buffer(&mut self, index: usize) -> Option<&[u8]>;
+    /// Annex-B parameter sets, when present in the output format.
+    fn output_headers(&mut self) -> Option<OutputHeaders> {
+        None
+    }
     fn release_output(&mut self, index: usize);
     /// Requests an immediate IDR sync frame (`AMediaCodec_setParameters` with `"request-sync" = 1`).
     fn request_sync(&mut self) -> bool {
@@ -356,11 +360,97 @@ impl Layout {
     }
 }
 
+/// MediaCodec publishes H.264 Annex B in csd-0 and csd-1 or both in
+/// csd-0. Read the borrowed spans before releasing the media format.
+/// A format can supplement a missing configuration packet only if it
+/// describes one unambiguous pair. In-band packets remain authoritative.
+#[cfg(any(target_os = "android", test))]
+fn avc_headers(csd0: &[u8], csd1: &[u8]) -> Option<Vec<u8>> {
+    fn take<'a>(bytes: &mut &'a [u8], kind: u8) -> Option<&'a [u8]> {
+        let prefix = bytes.iter().position(|&b| b != 0)?;
+        if prefix < 2 || bytes[prefix] != 1 {
+            return None;
+        }
+        let data = &bytes[prefix + 1..];
+        let end = crate::decoder::find_start_code(data, 0).unwrap_or(data.len());
+        let (nal, rest) = data.split_at(end);
+        *bytes = rest;
+        let nal = &nal[..=nal.iter().rposition(|&b| b != 0)?];
+        let header = nal[0];
+        ((2..=u16::MAX as usize).contains(&nal.len())
+            && header & 0x80 == 0
+            && header & 0x60 != 0
+            && header & 0x1f == kind)
+            .then_some(nal)
+    }
+    let mut first = csd0;
+    let sps = take(&mut first, 7)?;
+    let mut second = if first.is_empty() {
+        csd1
+    } else if csd1.is_empty() {
+        first
+    } else {
+        return None;
+    };
+    let pps = take(&mut second, 8)?;
+    if !second.is_empty() {
+        return None;
+    }
+    let start = [0, 0, 0, 1];
+    Some([&start[..], sps, &start, pps].concat())
+}
+
+/// Android's screen encoder puts all three HEVC parameter sets in one
+/// Annex-B span, sometimes with access-unit delimiters or SEI. Keep the
+/// first of each, in decoder order, and drop the Annex-B trailing zeros.
+#[cfg(any(target_os = "android", test))]
+fn hevc_headers(csd: &[u8]) -> Option<Vec<u8>> {
+    let mut sets = [None; 3];
+    for nal in crate::decoder::nal_units(csd) {
+        let ty = (nal[0] >> 1) & 63;
+        if (32..=34).contains(&ty) {
+            let nal = &nal[..=nal.iter().rposition(|&b| b != 0)?];
+            if !(3..=u16::MAX as usize).contains(&nal.len()) || nal[0] & 0x80 != 0 || nal[1] & 7 == 0 {
+                return None;
+            }
+            sets[usize::from(ty - 32)].get_or_insert(nal);
+        }
+    }
+    let start = &[0, 0, 0, 1][..];
+    Some([start, sets[0]?, start, sets[1]?, start, sets[2]?].concat())
+}
+
+/// A complete configuration borrowed from the codec's output format and
+/// copied into Annex-B before the format is released.
+pub enum OutputHeaders {
+    Avc(Vec<u8>),
+    Hevc(Vec<u8>),
+}
+
+impl OutputHeaders {
+    // Only the first non-empty packet after a format change can need
+    // this. Inspect just the leading NAL, with no second frame scan.
+    fn prefix(&self, packet: &[u8], flags: u32) -> &[u8] {
+        if flags & BUFFER_FLAG_CODEC_CONFIG != 0 {
+            return &[];
+        }
+        let first =
+            packet.strip_prefix(&[0, 0, 0, 1]).or_else(|| packet.strip_prefix(&[0, 0, 1])).and_then(|nal| nal.first());
+        match (self, first) {
+            (Self::Avc(sets), Some(h)) if !matches!(h & 31, 7 | 8) => sets,
+            (Self::Hevc(sets), Some(h)) if !matches!((h >> 1) & 63, 32..=34) => sets,
+            _ => &[],
+        }
+    }
+}
+
 /// One encoder session over a codec (`br_enc_session` of backend_ndk.c).
 pub struct CodecSession<C: Codec> {
     codec: C,
     layout: Layout,
     coding: Coding,
+    /// One fallback per output format. An in-band configuration takes precedence.
+    pending_headers: Option<OutputHeaders>,
     /// a drain's end of stream is in the codec and has not come out yet
     eos_queued: bool,
     /// the codec was given an end of stream: it takes no frame until it is flushed
@@ -372,7 +462,7 @@ pub static RESTARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 impl<C: Codec> CodecSession<C> {
     pub fn new(codec: C, layout: Layout, coding: Coding) -> CodecSession<C> {
-        CodecSession { codec, layout, coding, eos_queued: false, ended: false }
+        CodecSession { codec, layout, coding, pending_headers: None, eos_queued: false, ended: false }
     }
 
     /// A codec past its end of stream flushed before its next frame or drain (2026-12-11, zm110). CMCapture keeps one
@@ -459,7 +549,11 @@ impl<C: Codec> Session for CodecSession<C> {
     fn poll_with_config(&mut self, buf: &mut [u8]) -> Result<(Polled, bool), i32> {
         let mut info = BufferInfo::default();
         let ix = self.codec.dequeue_output(&mut info, 0);
-        if matches!(ix, INFO_TRY_AGAIN_LATER | INFO_OUTPUT_FORMAT_CHANGED | INFO_OUTPUT_BUFFERS_CHANGED) {
+        if ix == INFO_OUTPUT_FORMAT_CHANGED {
+            self.pending_headers = self.codec.output_headers();
+            return Ok((Polled::default(), false));
+        }
+        if matches!(ix, INFO_TRY_AGAIN_LATER | INFO_OUTPUT_BUFFERS_CHANGED) {
             return Ok((Polled::default(), false));
         }
         if ix < 0 {
@@ -471,13 +565,24 @@ impl<C: Codec> Session for CodecSession<C> {
         let size = info.size.max(0) as usize;
         let at = info.offset.max(0) as usize;
         match self.codec.output_buffer(ix) {
-            Some(out) if size <= buf.len() && at + size <= out.len() => {
-                buf[..size].copy_from_slice(&out[at..at + size]);
-                p.bytes = size;
+            Some(out) if info.size >= 0 && info.offset >= 0 && size <= buf.len() && at + size <= out.len() => {
+                let packet = &out[at..at + size];
+                let prefix = self.pending_headers.as_ref().map_or(&[][..], |csd| csd.prefix(packet, info.flags));
+                if prefix.len() <= buf.len() - size {
+                    buf[..prefix.len()].copy_from_slice(prefix);
+                    buf[prefix.len()..prefix.len() + size].copy_from_slice(packet);
+                    p.bytes = size + prefix.len();
+                    if size > 0 {
+                        self.pending_headers = None;
+                    }
+                } else {
+                    result = Err(libc::ENOSPC);
+                }
                 p.pts_us = info.presentation_time_us;
                 p.key = info.flags & (BUFFER_FLAG_KEY_FRAME | BUFFER_FLAG_CODEC_CONFIG) != 0;
             }
             _ if size > buf.len() => result = Err(libc::ENOSPC),
+            _ if size > 0 || info.size < 0 => result = Err(libc::EIO),
             _ => {}
         }
         p.eos = info.flags & BUFFER_FLAG_END_OF_STREAM != 0;
@@ -512,7 +617,7 @@ pub use ffi::{caps, Caps, NdkBackend};
 mod ffi {
     use super::{
         coded_size, resolve_codec_params, set_open_step, BufferInfo, Codec, CodecSession, Layout, MediaCodecParams,
-        BITRATE_MODE_VBR, COLOR_FORMAT_NV12, COLOR_FORMAT_P010, HEVC_PROFILE_MAIN10,
+        OutputHeaders, BITRATE_MODE_VBR, COLOR_FORMAT_NV12, COLOR_FORMAT_P010, HEVC_PROFILE_MAIN10,
     };
     use crate::backend::{Backend, Coding, EncoderConfig, Session};
     use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010};
@@ -552,6 +657,13 @@ mod ffi {
         fn AMediaCodec_delete(c: *mut AMediaCodec) -> i32;
         fn AMediaCodec_setParameters(c: *mut AMediaCodec, params: *const AMediaFormat) -> i32;
         fn AMediaCodec_getInputFormat(c: *mut AMediaCodec) -> *mut AMediaFormat;
+        fn AMediaCodec_getOutputFormat(c: *mut AMediaCodec) -> *mut AMediaFormat;
+        fn AMediaFormat_getBuffer(
+            f: *mut AMediaFormat,
+            key: *const c_char,
+            data: *mut *mut c_void,
+            len: *mut usize,
+        ) -> bool;
         fn AMediaCodec_dequeueInputBuffer(c: *mut AMediaCodec, timeout_us: i64) -> isize;
         fn AMediaCodec_getInputBuffer(c: *mut AMediaCodec, idx: usize, size: *mut usize) -> *mut u8;
         fn AMediaCodec_queueInputBuffer(
@@ -788,7 +900,7 @@ mod ffi {
     }
 
     /// A started MediaCodec encoder; stopped and deleted on drop.
-    struct MediaCodec(*mut AMediaCodec);
+    struct MediaCodec(*mut AMediaCodec, u32);
 
     // SAFETY: an AMediaCodec may be used from any thread, one at a time (the session is behind the device's lock or
     // the helper's one thread).
@@ -886,7 +998,7 @@ mod ffi {
                     AMediaFormat_delete(input);
                 }
                 set_open_step(0);
-                Some((MediaCodec(c), stride, slice))
+                Some((MediaCodec(c, codec), stride, slice))
             }
         }
     }
@@ -932,6 +1044,35 @@ mod ffi {
             unsafe {
                 let p = AMediaCodec_getOutputBuffer(self.0, index, &mut cap);
                 (!p.is_null()).then(|| std::slice::from_raw_parts(p, cap))
+            }
+        }
+
+        fn output_headers(&mut self) -> Option<OutputHeaders> {
+            // SAFETY: this encoder just reported a format change. MediaCodec
+            // owns the two read-only buffers while the returned format lives.
+            unsafe {
+                let format = AMediaCodec_getOutputFormat(self.0);
+                if format.is_null() {
+                    return None;
+                }
+                let csd = |key: &CStr| {
+                    let (mut data, mut len) = (std::ptr::null_mut(), 0usize);
+                    if AMediaFormat_getBuffer(format, key.as_ptr(), &mut data, &mut len)
+                        && !data.is_null()
+                        && len <= isize::MAX as usize
+                    {
+                        std::slice::from_raw_parts(data.cast::<u8>(), len)
+                    } else {
+                        &[]
+                    }
+                };
+                let result = if self.1 == MEDIA_PIXFMT_HEVC {
+                    super::hevc_headers(csd(c"csd-0")).map(OutputHeaders::Hevc)
+                } else {
+                    super::avc_headers(csd(c"csd-0"), csd(c"csd-1")).map(OutputHeaders::Avc)
+                };
+                AMediaFormat_delete(format);
+                result
             }
         }
 
@@ -1057,6 +1198,7 @@ mod tests {
         sync_requests: Vec<usize>,
         bitrates: Vec<i32>,
         outputs: Vec<(Vec<u8>, BufferInfo)>,
+        format_headers: Option<OutputHeaders>,
         released: Vec<usize>,
         busy: bool,
         refuse: bool,
@@ -1100,6 +1242,9 @@ mod tests {
             !self.refuse
         }
         fn dequeue_output(&mut self, info: &mut BufferInfo, _timeout_us: i64) -> isize {
+            if self.format_headers.is_some() {
+                return INFO_OUTPUT_FORMAT_CHANGED;
+            }
             match self.outputs.first() {
                 Some((_, i)) => {
                     *info = *i;
@@ -1107,6 +1252,9 @@ mod tests {
                 }
                 None => INFO_TRY_AGAIN_LATER,
             }
+        }
+        fn output_headers(&mut self) -> Option<OutputHeaders> {
+            self.format_headers.take()
         }
         fn output_buffer(&mut self, _index: usize) -> Option<&[u8]> {
             self.outputs.first().map(|o| o.0.as_slice())
@@ -1205,6 +1353,98 @@ mod tests {
         assert_eq!(s.feed(&NV12_2X2, 4, false), Ok(()));
         assert_eq!(s.codec.flushes, 4);
         assert_eq!(s.poll(&mut buf).map(|p| p.pts_us), Ok(4));
+    }
+
+    #[test]
+    fn avc_csd_reads_split_or_packed_sets_without_consuming_their_buffers() {
+        let sps = [0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0d, 0, 0, 3, 0, 0x10];
+        let pps = [0, 0, 1, 0x68, 0xcb, 0x83, 0xcb, 0x20];
+        let packed = [&[9][..], &sps, &pps, &[0, 0, 8]].concat();
+        let view = &packed[1..packed.len() - 1];
+        let expected = [&sps[..], &[0], &pps].concat();
+        assert_eq!(avc_headers(&sps, &pps), Some(expected.clone()));
+        assert_eq!(avc_headers(view, &[]), Some(expected.clone()));
+        assert_eq!(avc_headers(view, &[]), Some(expected));
+        assert_eq!(packed, [&[9][..], &sps, &pps, &[0, 0, 8]].concat());
+        for bad in [
+            &[][..],
+            &[0x67, 0x42],
+            &[0, 0, 1],
+            &[0, 0, 1, 0x67],
+            &[0, 0, 1, 0xe7, 0x42],
+            &[0, 0, 1, 0x07, 0x42],
+            &[0, 0, 1, 0x65, 0x42],
+            &pps,
+        ] {
+            assert!(avc_headers(bad, &pps).is_none());
+        }
+        assert!(avc_headers(&sps, &[]).is_none());
+        assert!(avc_headers(view, &pps).is_none());
+        assert!(avc_headers(&sps, &sps).is_none());
+        assert!(avc_headers(&[view, &[0, 0, 1]].concat(), &[]).is_none());
+        let mut long = vec![0x55; 4 + 65536];
+        long[..5].copy_from_slice(&[0, 0, 0, 1, 0x67]);
+        assert!(avc_headers(&long, &pps).is_none());
+        assert!(avc_headers(&long[..long.len() - 1], &pps).is_some());
+    }
+
+    #[test]
+    fn screen_hevc_csd_requires_all_three_sets_and_only_fills_a_missing_prefix() {
+        let vps = [0, 0, 0, 1, 64, 1, 0x45];
+        let sps = [0, 0, 1, 66, 1, 0x81, 0, 0, 3, 0, 0x13];
+        let pps = [0, 0, 0, 1, 68, 1, 0x55];
+        let sei = [0, 0, 1, 78, 1, 0x67];
+        let packed = [&sei[..], &sps, &vps, &pps, &[0, 0]].concat();
+        let expected = [&vps[..], &[0], &sps, &pps].concat();
+        assert_eq!(hevc_headers(&packed), Some(expected.clone()));
+        assert!(hevc_headers(&packed[..packed.len() - 4]).is_none());
+        assert!(hevc_headers(&[&sps[..], &pps].concat()).is_none());
+        let frame = [0, 0, 0, 1, 38, 1, 0x81];
+        let headers = OutputHeaders::Hevc(expected.clone());
+        assert_eq!(headers.prefix(&frame, BUFFER_FLAG_KEY_FRAME), expected);
+        assert!(headers.prefix(&vps, BUFFER_FLAG_KEY_FRAME).is_empty());
+        assert!(headers.prefix(&sps, BUFFER_FLAG_CODEC_CONFIG).is_empty());
+        let mut codec = Fake { format_headers: Some(headers), ..Fake::default() };
+        codec.outputs.push((
+            frame.to_vec(),
+            BufferInfo { size: frame.len() as i32, flags: BUFFER_FLAG_KEY_FRAME, ..BufferInfo::default() },
+        ));
+        let mut session = CodecSession::new(codec, Layout::new(1, 1, 2, 2, 2, 2), Coding::Eight);
+        let mut short = [0xaa; 8];
+        assert_eq!(session.poll(&mut short), Ok(Polled::default()));
+        assert_eq!(session.poll(&mut short), Err(libc::ENOSPC));
+        assert_eq!(short, [0xaa; 8]);
+        assert_eq!(session.codec.released, [0]);
+    }
+
+    #[test]
+    fn format_headers_fill_only_a_missing_output_configuration() {
+        let headers = vec![0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0d, 0, 0, 0, 1, 0x68, 0x83];
+        let frame = [0, 0, 1, 0x65, 0x8f];
+        let inline = [&headers[..], &frame].concat();
+        for (first, flags, expect) in [
+            (&frame[..], BUFFER_FLAG_KEY_FRAME, &inline[..]),
+            (&inline[..], BUFFER_FLAG_KEY_FRAME, &inline[..]),
+            (&headers[..], BUFFER_FLAG_CODEC_CONFIG, &headers[..]),
+        ] {
+            let mut fake = Fake { format_headers: Some(OutputHeaders::Avc(headers.clone())), ..Fake::default() };
+            for (packet, flags) in [(first, flags), (&frame[..], BUFFER_FLAG_KEY_FRAME)] {
+                fake.outputs.push((
+                    [&[0x11, 0x22][..], packet, &[0xee]].concat(),
+                    BufferInfo { offset: 2, size: packet.len() as i32, presentation_time_us: 12, flags },
+                ));
+            }
+            let mut session = CodecSession::new(fake, Layout::new(1, 1, 2, 2, 2, 2), Coding::Eight);
+            let mut out = [0xaa; 64];
+            assert_eq!(session.poll(&mut out), Ok(Polled::default()));
+            let (p, config) = session.poll_with_config(&mut out).unwrap();
+            assert_eq!(p.pts_us, 12);
+            assert_eq!(config, flags == BUFFER_FLAG_CODEC_CONFIG);
+            assert_eq!(&out[..p.bytes], expect);
+            let next = session.poll(&mut out).unwrap();
+            assert_eq!(&out[..next.bytes], &frame);
+            assert_eq!(session.codec.released.len(), 2);
+        }
     }
 
     #[test]

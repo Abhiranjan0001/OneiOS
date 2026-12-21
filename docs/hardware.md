@@ -274,6 +274,14 @@ the Android arm64 compile check cover this behavior. The change still needs a ph
 
 ### AirPlay on native iKernel
 
+The [screen sender](port-handoff/airplay-mirroring.md) uses the same
+VideoToolbox service and [MediaCodec helper](../runtime/bridges/encoder/README.md)
+as Camera. Devices that supply the parameter sets only at format change now
+provide the AVC or HEVC stream description with the first picture. On the
+phone, verify a receiver can decode the first picture and that the saved
+[ReplayKit recording](userland.md#screen-recording) plays through the end.
+The format changes are host-tested only.
+
 Bonjour sockets can bind to a guest interface and read back that binding with
 `IP_BOUND_IF` or `IPV6_BOUND_IF`. Setting interface zero clears the binding after a Wi-Fi
 change. iKernel now does all three through the Linux socket and returns an error if the

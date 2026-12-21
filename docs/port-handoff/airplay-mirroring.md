@@ -1,5 +1,21 @@
 # Native screen mirroring and recording
 
+## Android encoder output
+
+[Packed AVC](https://github.com/tiann/iDroid/commit/89f12b6e) and
+[HEVC](https://github.com/tiann/iDroid/commit/2ec513e1) use the existing
+`oneios-encoder` binary. The [MediaCodec backend](../../runtime/bridges/encoder/backend_ndk.rs)
+reads the format while it owns it, accepts a split or packed AVC pair and
+a complete HEVC triple, and accounts for both three- and four-byte start
+codes. An absent or malformed format leaves the original in-band path
+available. The host suite checks offsets, unchanged inputs, duplicate and
+truncated sets, first-picture timing, a separate configuration packet,
+a short destination and output release.
+
+From `runtime`, `cargo test --offline --locked -p oneencoder` passed 64
+checks with one ignored. Host and Android Clippy passed with warnings
+denied. The encoder bridge has not been phone-booted in this update.
+
 ## VideoProcessing rate control
 
 [The upstream sender](https://github.com/tiann/iDroid/commit/2ec513e1)

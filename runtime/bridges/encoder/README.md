@@ -10,6 +10,15 @@ The native iKernel VideoToolbox bridge converts packed BGRA compositor frames to
 submitting 8-bit streaming input to this helper. The conversion respects the IOSurface's crop,
 stride, and visible offset and uses parallel strips. See [native runtime](../../../docs/native-runtime.md).
 
+On an output format change the Android helper reads [AVC](https://github.com/tiann/iDroid/commit/89f12b6e)
+parameter sets from separate `csd-0` and `csd-1` buffers or from a packed `csd-0`.
+[HEVC](https://github.com/tiann/iDroid/commit/2ec513e1) uses the three sets in
+`csd-0`. The helper copies only complete, bounded Annex-B sets before the
+format is released. A codec that sends an in-band configuration packet
+keeps that path. Otherwise the first picture gets the missing prefix in
+its existing output copy. There is no extra coded packet, key frame or
+timestamp. This covers the native VideoToolbox and hosted device links.
+
 **State (2026-11-15, hevc-guest):** host and guest are built, and proven together on the PC as far as a PC boot goes
 (the kernel's codec archive brings the device up and publishes the service; `codec/README.md` has the boot's lines).
 The Android build (`encctl`, the helper, the device library) builds on the Linux PC with NDK r28c and is in the
