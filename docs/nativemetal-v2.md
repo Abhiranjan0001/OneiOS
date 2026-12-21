@@ -95,9 +95,9 @@ iKernel it talks to the host above. Upstream made V2 the default for every guest
 oneios-tool build guest metal --device iPad17,3 --build 24C69 --metal-runtime nativemetal --out out/userland
 ```
 
-CI builds the same on Linux with the xtool SDK: the `ipad-metal-24c69-nativemetal` job of `tab-s9-ipados`
-(`metal-plugin` with `metal_runtime: nativemetal`), artifact `NativeAdrenoMetal-24C69-nativemetal`. It is not in the
-runtime package.
+CI builds the same on Linux with the iPhoneOS 27 SDK in its own workflow, `nativemetal-v2` (`metal-plugin` with
+`metal_runtime: nativemetal`, cached oneios-tool and Mesa builds, about 11 minutes cold), artifact
+`NativeAdrenoMetal-24C69-nativemetal`. It is not in the runtime package.
 
 ### First tablet run of the V2 bundle (2026-12-22)
 

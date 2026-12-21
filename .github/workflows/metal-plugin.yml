@@ -558,6 +558,24 @@ jobs:
             echo "::error::The iOS linker toolchain check failed."
             exit 1
           fi
+      # NativeMetal V2 only: reuse oneios-tool's release build (about 4 min) and the Mesa IR3 libraries (about 2.5 min;
+      # build_nativemetal.rs reuses them only for the same pin, options and cross file).
+      - name: Restore the oneios-tool build
+        if: inputs.metal_runtime == 'nativemetal'
+        id: tool-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: tools/oneios-tool/target
+          key: oneios-tool-${{ runner.os }}-${{ hashFiles('tools/oneios-tool/Cargo.lock', 'tools/oneios-tool/**/*.rs', 'tools/oneios-tool/**/Cargo.toml') }}
+          restore-keys: oneios-tool-${{ runner.os }}-
+      - name: Restore the NativeMetal Mesa build
+        if: inputs.metal_runtime == 'nativemetal'
+        id: mesa-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: out/nativemetal/mesa-ios27
+          key: nm-mesa-ios27-${{ runner.os }}-${{ hashFiles('scripts/setup/get-references.sh', 'tools/oneios-tool/crates/oneios-tool/src/build_nativemetal.rs') }}
+          restore-keys: nm-mesa-ios27-${{ runner.os }}-
       - name: Build the bundle and the GPU addon
         timeout-minutes: 120
         env:
@@ -574,6 +592,18 @@ jobs:
           (cd out/m2v-rt/src && rustup component add rust-src)
           # shellcheck disable=SC2086 # CLIENT_ONLY is empty or one flag
           "$tool" build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" $CLIENT_ONLY $METAL_RUNTIME --out out/userland 2>&1 | tee metal-build.log
+      - name: Save the oneios-tool build
+        if: inputs.metal_runtime == 'nativemetal' && steps.tool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: tools/oneios-tool/target
+          key: ${{ steps.tool-cache.outputs.cache-primary-key }}
+      - name: Save the NativeMetal Mesa build
+        if: inputs.metal_runtime == 'nativemetal' && steps.mesa-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: out/nativemetal/mesa-ios27
+          key: ${{ steps.mesa-cache.outputs.cache-primary-key }}
       - name: Build the capture plug-in for the same guest runtime
         if: startsWith(inputs.target, 'iPhone18,2 ')
         timeout-minutes: 10

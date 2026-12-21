@@ -688,6 +688,14 @@ The `apk` verdict requires both the verified build and every shell-test shard.
 `runtime` requires either a successful `reims` job or verified guest files from the main cache. APK-only and docs-only runs skip both.
 The Reims Mac job restores compiled Cargo inputs for its `oneios-tool` builder. On a runtime CI push to `main`,
 an exact hit can also reuse the signed Reims bundle and guest helpers from a previous main run.
+
+`.github/workflows/nativemetal-v2.yml` builds UniXNU/NativeMetal V2 for the Tab S9 (`iPad17,3 24C69`) alone, through
+`metal-plugin.yml` with `metal_runtime: nativemetal`, on pushes that touch V2's own files (its patches and hooks,
+`build_nativemetal.rs`, `oneios-ios`, the two workflows). For V2 builds `metal-plugin` caches `tools/oneios-tool/target`
+and `out/nativemetal/mesa-ios27`; `build_nativemetal.rs` reuses the Mesa libraries only when the pin, meson options and
+cross file match its `.oneios-mesa-built` stamp. The V2 builder runs every step to its end and reports all failures
+together (Mesa, the Rust FFI, every C++/Objective-C++ unit). The artifact is `NativeAdrenoMetal-24C69-nativemetal`; it
+is not in the runtime package.
 `.github/scripts/reims-guest-cache.sh` hashes the guest producer and its source and signing inputs, including the
 shared Rust CLI and the pinned iKernel source. Unrelated Android host runtime edits do not change the key.
 Only a fresh build whose Xcode, iPhoneOS SDK and Rust build IDs match the script's pin can seed the cache. If the

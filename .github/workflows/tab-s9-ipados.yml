@@ -180,18 +180,7 @@ jobs:
       xtool_sdk_url: ${{ secrets.TAB_S9_XTOOL_URL }}
       xtool_sdk_key: ${{ secrets.TAB_S9_XIP_KEY }}
 
-  # UniXNU/NativeMetal V2 (AIR -> NIR -> IR3 -> PM4, no metal2vulkan or Turnip) for the same guest, built with xtool beside
-  # the default rt add-on. Not part of the runtime package: stage it by hand (docs/nativemetal-v2.md).
-  ipad-metal-24c69-nativemetal:
-    if: ${{ github.event_name == 'push' || (inputs.build_runtime && inputs.build_kernel) }}
-    uses: ./.github/workflows/metal-plugin.yml
-    with:
-      target: 'iPad17,3 24C69'
-      metal_runtime: nativemetal
-      metal_artifact: NativeAdrenoMetal-24C69-nativemetal
-    secrets:
-      xtool_sdk_url: ${{ secrets.TAB_S9_XTOOL_URL }}
-      xtool_sdk_key: ${{ secrets.TAB_S9_XIP_KEY }}
+  # UniXNU/NativeMetal V2 for the same guest is built by its own workflow, nativemetal-v2.yml.
 
   native-input:
     if: ${{ github.event_name == 'push' || (inputs.build_runtime && inputs.build_kernel) }}

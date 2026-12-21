@@ -1,0 +1,32 @@
+# UniXNU/NativeMetal V2 for the Tab S9 (iPad17,3 24C69) alone: the Metal bundle and its NGPUADD2 add-on, on Linux with
+# the iPhoneOS 27 SDK, in about 5 minutes with the caches of metal-plugin (oneios-tool's build, Mesa's IR3 libraries).
+# The full tab-s9-ipados pipeline (Reims bundles, kernel, APK, runtime package) is not run for these changes.
+# Artifact NativeAdrenoMetal-24C69-nativemetal; staging it on the tablet: docs/nativemetal-v2.md.
+name: nativemetal-v2
+on:
+  push:
+    branches:
+      - native-runtime/ikernel-rust
+    paths:
+      - userland/metal/nativemetal/**
+      - userland/metal/hooks/iPad17,3-24C69.json
+      - tools/oneios-tool/crates/oneios-tool/src/build_nativemetal.rs
+      - tools/oneios-tool/crates/oneios-ios/src/**
+      - .github/workflows/nativemetal-v2.yml
+      - .github/workflows/metal-plugin.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nativemetal-v2-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ipad-24c69:
+    uses: ./.github/workflows/metal-plugin.yml
+    with:
+      target: 'iPad17,3 24C69'
+      metal_runtime: nativemetal
+      metal_artifact: NativeAdrenoMetal-24C69-nativemetal
+    secrets:
+      xtool_sdk_url: ${{ secrets.TAB_S9_XTOOL_URL }}
+      xtool_sdk_key: ${{ secrets.TAB_S9_XIP_KEY }}
