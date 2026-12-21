@@ -49,6 +49,23 @@ interleaved cursors, an empty cache, a rollover during paging, and a second
 rollover. From `runtime`, run `cargo test --locked -p xnuhost --lib -- net_uplink::`
 for host scan completion and event socket fan-out.
 
+## Fallible Mach receive
+
+[Mach receive copyout](https://github.com/tiann/iDroid/commit/bfb3e0a5)
+returns `MACH_RCV_INVALID_DATA` if a header, descriptor, body, trailer or
+auxiliary vector cannot be delivered. Arm64 stores retry ordinary CoW and
+remote mapping faults before returning an error. Rollback drops only rights
+inserted for this delivery and frees its out-of-line mappings. An oversized
+message stays queued with `MACH_RCV_LARGE`. The two most common rights fit on
+the stack, with no per-descriptor syscall on Android.
+
+`cargo test --locked -- ipc::tests::receive_ mach::tests::msg2` uses actual
+protected pages, checks no writes on a timeout or send-only vector, and covers
+merged send/receive rights, send-once notification and mapping retirement.
+The Android arm64 binary linked. Its fault landing path still needs a device
+run. OneiOS fwprep currently restores mode and owner metadata only, so the
+upstream HFS FinderInfo cleanup has no equivalent attribute to remove.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

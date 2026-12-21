@@ -21,6 +21,8 @@ use crate::signals::{create_host_thread, thread_ending, wait_interruptibly, Wait
 use crate::trap::Ctx;
 use crate::{bsd_misc, commpage, gpu, iosurface, lock, memobj, mig, proc, shm, sys, trap, vm};
 
+mod copyout;
+
 // Fixed names of this task's kernel-object ports (as XNU hands them out at exec).
 pub const kTaskName: u32 = 0x103;
 pub const kHostName: u32 = 0x203;
@@ -50,6 +52,7 @@ pub const MACH_SEND_INVALID_HEADER: u32 = 0x10000010;
 pub const MACH_RCV_INVALID_NAME: u32 = 0x10004002;
 pub const MACH_RCV_TIMED_OUT: u32 = 0x10004003;
 pub const MACH_RCV_TOO_LARGE: u32 = 0x10004004;
+pub const MACH_RCV_INVALID_DATA: u32 = 0x10004008;
 pub const MACH_RCV_INTERRUPTED: u32 = 0x10004005;
 pub const MACH_RCV_PORT_CHANGED: u32 = 0x10004006;
 pub const MACH_RCV_PORT_DIED: u32 = 0x10004009;
@@ -76,6 +79,7 @@ pub struct MsgArgs {
     pub rcv_size: u32,
     pub rcv_name: u32,
     pub timeout_ms: u64,
+    pub aux: u64, // optional empty vector receive header
 }
 
 /// kevent hooks: a knote is told when its port or set gets a message.
@@ -2491,8 +2495,9 @@ fn free_msg_storage(m: *mut Msg) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct CopyoutMeta {
+    rights: copyout::Rights,
     size: u32,
     reply_name: u32,
     local_name: u32,
@@ -2563,7 +2568,7 @@ fn prepare_copyout_msg(m: *mut Msg, dest_id: u32) -> CopyoutMeta {
             (*m).reply_port = if id != 0 { id } else { kDead };
             (*m).reply_right = R_SEND;
         }
-        meta.reply_name = insert((*m).reply_port, (*m).reply_right);
+        meta.reply_name = meta.rights.insert((*m).reply_port, (*m).reply_right);
         (*m).reply_port = 0;
         let dp = port_ptr(dest_id);
         let idx = *rev(cur_task()).add(dest_id as usize);
@@ -2579,10 +2584,10 @@ fn prepare_copyout_msg(m: *mut Msg, dest_id: u32) -> CopyoutMeta {
                     if (*m).starts_io_interest {
                         meta.io_interest = port_key(id);
                     }
-                    (*d).port = insert(id, (*d).right);
+                    (*d).port = meta.rights.insert(id, (*d).right);
                 } else if (*d).type_ == 2 {
                     for k in 0..(*d).count as usize {
-                        *(*d).ports.add(k) = insert(*(*d).ports.add(k), *(*d).rights.add(k));
+                        *(*d).ports.add(k) = meta.rights.insert(*(*d).ports.add(k), *(*d).rights.add(k));
                     }
                 }
             }
@@ -2614,18 +2619,37 @@ fn trailer(m: &Msg, size: u32, seqno: u32, context: u64) -> [u8; 68] {
 
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
 // buffer, map/copy OOL buffers, and free arena storage.
-fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u64) {
-    // SAFETY: caller owns m; out points to a guest buffer of at least meta.size + trailer_size(options) bytes.
+fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u64, aux: u64) -> Result<(), ()> {
+    let mut mapped = copyout::Mappings::default();
+    let result = write_message(m, meta, out, options, aux, &mut mapped);
+    if result.is_err() {
+        mapped.undo();
+        meta.rights.undo();
+    }
+    free_msg_storage(m);
+    result
+}
+
+fn write_message(
+    m: *mut Msg,
+    meta: &CopyoutMeta,
+    out: *mut u8,
+    options: u64,
+    aux: u64,
+    mapped: &mut copyout::Mappings,
+) -> Result<(), ()> {
+    // SAFETY: the receiver exclusively owns the message and its serialized
+    // descriptors. Guest buffers are passed only to the checked copy helper.
     let (m_id, m_body, m_body_len) = unsafe {
         let bits = (*m).bits
             | (u32::from((*m).dest_right) << 8)
             | if meta.reply_name != 0 { (*m).reply_right as u32 } else { 0 };
         let h: [u32; 6] = [bits, meta.size, meta.reply_name, meta.local_name, 0, (*m).id];
-        ptr::copy_nonoverlapping(h.as_ptr().cast::<u8>(), out, 24);
-        let mut p = out.add(24);
+        copyout::write(out, h.map(u32::to_ne_bytes).as_flattened())?;
+        let mut p = out.wrapping_add(24);
         if ((*m).bits & 0x80000000u32) != 0 {
-            ptr::copy_nonoverlapping((*m).ndesc.to_ne_bytes().as_ptr(), p, 4);
-            p = p.add(4);
+            copyout::write(p, &(*m).ndesc.to_ne_bytes())?;
+            p = p.wrapping_add(4);
             for i in 0..(*m).ndesc as usize {
                 let d = (*m).descs.add(i);
                 let mut raw = [0u8; 16];
@@ -2644,8 +2668,7 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
                 } else if (*d).type_ == 1 || (*d).type_ == 3 {
                     let mut addr: u64 = 0;
                     if (*d).size != 0 {
-                        vm::map_anon(&mut addr, (*d).size, 0, 1, 3);
-                        ptr::copy_nonoverlapping((*d).data, addr as *mut u8, (*d).size as usize);
+                        addr = mapped.map(core::slice::from_raw_parts((*d).data, (*d).size as usize))?;
                     }
                     let sz = (*d).size as u32;
                     raw[..8].copy_from_slice(&addr.to_ne_bytes());
@@ -2656,8 +2679,8 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
                 } else if (*d).type_ == 2 {
                     let mut addr: u64 = 0;
                     if (*d).count != 0 {
-                        vm::map_anon(&mut addr, (*d).count as u64 * 4, 0, 1, 3);
-                        ptr::copy_nonoverlapping((*d).ports.cast::<u8>(), addr as *mut u8, (*d).count as usize * 4);
+                        addr = mapped
+                            .map(core::slice::from_raw_parts((*d).ports.cast::<u8>(), (*d).count as usize * 4))?;
                     }
                     raw[..8].copy_from_slice(&addr.to_ne_bytes());
                     raw[10] = if (*d).count != 0 { *(*d).rights } else { R_SEND };
@@ -2665,30 +2688,30 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
                     raw[12..16].copy_from_slice(&(*d).count.to_ne_bytes());
                 }
                 let dsz = desc_size((*d).type_) as usize;
-                ptr::copy_nonoverlapping(raw.as_ptr(), p, dsz);
-                p = p.add(dsz);
+                copyout::write(p, &raw[..dsz])?;
+                p = p.wrapping_add(dsz);
             }
         }
         if (*m).body_len != 0 {
-            ptr::copy_nonoverlapping((*m).body(), p, (*m).body_len as usize);
+            copyout::write(p, core::slice::from_raw_parts((*m).body(), (*m).body_len as usize))?;
         }
         let tsize = trailer_size(options);
         let tr = trailer(&*m, tsize, meta.seqno, meta.context);
-        ptr::copy_nonoverlapping(tr.as_ptr(), out.add(meta.size as usize), tsize as usize);
+        copyout::write(out.wrapping_add(meta.size as usize), &tr[..tsize as usize])?;
+        if aux != 0 {
+            copyout::write(aux as *mut u8, &[0; 8])?;
+        }
         ((*m).id, (*m).body(), (*m).body_len)
     };
     if log_on(Log::kTrap) {
         let mut hex = [0u8; 3 * 96 + 1];
         let nshow = if meta.size < 96 { meta.size } else { 96 } as usize;
-        for i in 0..nshow {
-            // SAFETY: out has meta.size bytes; hex has 3*96+1 bytes.
+        let mut shown = [0u8; 96];
+        let nshow = if trap::copy_in(shown.as_mut_ptr().cast(), out as u64, nshow) { nshow } else { 0 };
+        for (i, b) in shown[..nshow].iter().enumerate() {
+            // SAFETY: hex has 3*96+1 bytes and the format takes a promoted byte.
             unsafe {
-                libc::snprintf(
-                    hex.as_mut_ptr().add(3 * i).cast::<c_char>(),
-                    4,
-                    c"%02x ".as_ptr(),
-                    *out.add(i) as c_int,
-                );
+                libc::snprintf(hex.as_mut_ptr().add(3 * i).cast::<c_char>(), 4, c"%02x ".as_ptr(), *b as c_int);
             }
         }
         logf!("  rcv id %u size %u: %s", m_id, meta.size, hex.as_ptr().cast::<c_char>());
@@ -2738,7 +2761,7 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
             }
         }
     }
-    free_msg_storage(m);
+    Ok(())
 }
 
 /// The port a receive on `name` takes its message from, 0: none has one. A `key` other than 0 is the port or set the
@@ -2796,10 +2819,18 @@ fn dequeue(id: u32) -> *mut Msg {
 }
 
 pub(crate) fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out_size: &mut u32) -> u64 {
-    receive_of(name, 0, options, buf, cap, timeout_ms, out_size)
+    receive_of(name, 0, options, (buf, 0), cap, timeout_ms, out_size)
 }
 
-fn receive_of(name: u32, key: u64, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out_size: &mut u32) -> u64 {
+fn receive_of(
+    name: u32,
+    key: u64,
+    options: u64,
+    (buf, aux): (*mut u8, u64),
+    cap: u32,
+    timeout_ms: i64,
+    out_size: &mut u32,
+) -> u64 {
     let mut waited_on: Option<(*mut Port, u32, u32)> = None;
     let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if timeout_ms > 0 {
@@ -2850,13 +2881,18 @@ fn receive_of(name: u32, key: u64, options: u64, buf: *mut u8, cap: u32, timeout
                             // The message stays queued. The header gets the size to come back with
                             // (trailer included) and, with MACH_RCV_LARGE_IDENTITY, the name of the
                             // port it waits on: a receiver on a port set retries on that port.
-                            if cap >= 8 {
-                                ptr::copy_nonoverlapping(need.to_ne_bytes().as_ptr(), buf.add(4), 4);
-                            }
-                            if (options & 0x8) != 0 && cap >= 16 {
+                            let identity = if (options & 0x8) != 0 && cap >= 16 {
                                 let idx = *rev(cur_task()).add(id as usize);
-                                let on = if idx != 0 { name_of(idx) } else { 0 };
-                                ptr::copy_nonoverlapping(on.to_ne_bytes().as_ptr(), buf.add(12), 4);
+                                Some(if idx != 0 { name_of(idx) } else { 0 })
+                            } else {
+                                None
+                            };
+                            drop(_h);
+                            if (cap >= 8 && copyout::write(buf.wrapping_add(4), &need.to_ne_bytes()).is_err())
+                                || identity
+                                    .is_some_and(|on| copyout::write(buf.wrapping_add(12), &on.to_ne_bytes()).is_err())
+                            {
+                                return MACH_RCV_INVALID_DATA as u64;
                             }
                             *out_size = need;
                             return MACH_RCV_TOO_LARGE as u64;
@@ -2886,7 +2922,10 @@ fn receive_of(name: u32, key: u64, options: u64, buf: *mut u8, cap: u32, timeout
             }
         }
         if !got.is_null() {
-            finish_copyout_msg(got, &meta, buf, options);
+            if finish_copyout_msg(got, &meta, buf, options, aux).is_err() {
+                *out_size = 0;
+                return MACH_RCV_INVALID_DATA as u64;
+            }
             if meta.io_interest != 0 {
                 let _h = IpcHold::new();
                 activate_io_interest(meta.io_interest);
@@ -5657,7 +5696,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
     if (a.options & 2) != 0 {
         let timeout = if (a.options & 0x100) != 0 { a.timeout_ms as i64 } else { -1 };
         let mut out_size = 0u32;
-        return receive(a.rcv_name, a.options, a.buf as *mut u8, a.rcv_size, timeout, &mut out_size);
+        return receive_of(a.rcv_name, 0, a.options, (a.buf as *mut u8, a.aux), a.rcv_size, timeout, &mut out_size);
     }
     MACH_MSG_SUCCESS as u64
 }
@@ -5688,7 +5727,7 @@ pub fn peek_watched(name: u32, key: u64, size: &mut u32, member_name: Option<&mu
 
 /// Receives into buf for a knote that watches `key` (MACH_RCV_MSG); returns a mach_msg return code.
 pub fn receive_watched(name: u32, key: u64, options: u64, buf: u64, size: u32, out_size: &mut u32) -> u64 {
-    receive_of(name, key, options, buf as *mut u8, size, 0, out_size)
+    receive_of(name, key, options, (buf as *mut u8, 0), size, 0, out_size)
 }
 
 #[cfg(test)]
@@ -6056,6 +6095,7 @@ mod tests {
                 rcv_size: 0,
                 rcv_name: 0,
                 timeout_ms,
+                aux: 0,
             };
             mach_msg(&mut Ctx { uc: ptr::null_mut(), th: ptr::null_mut() }, &a) as u32
         };
@@ -6427,6 +6467,126 @@ mod tests {
         assert_eq!(ThreadPort::from_name(other.name), other);
         other.terminate(other.name);
         task_destroy(child, 2);
+    }
+
+    #[test]
+    fn receive_faults_retire_names_and_mappings_without_losing_existing_refs() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let used = || {
+            let _hold = IpcHold::new();
+            // SAFETY: the IPC lock protects this task's name table.
+            unsafe { (0..kMaxNames).filter(|&i| (*names(cur_task()).add(i)).used).count() }
+        };
+        let port = port_allocate(1);
+        let reply = port_allocate(1);
+        let mut buf = [0u32; 48];
+        let addr = buf.as_mut_ptr() as u64;
+        let fault = MACH_RCV_INVALID_DATA as u64;
+        let base = used();
+        // A send-once reply must get its destruction notification even
+        // when no header bytes could reach the receiver.
+        let msg = MsgArgs {
+            options: 1,
+            remote: port,
+            local: reply,
+            bits: 20 | 21 << 8,
+            send_size: 24,
+            buf: addr,
+            ..Default::default()
+        };
+        assert_eq!(mach_msg(&mut ctx, &msg), 0);
+        assert_eq!(receive_into(port, 4, 1, 8, &mut 0), fault);
+        assert!(peek(port, &mut 0, None)); // MACH_RCV_LARGE kept the message
+        assert_eq!(receive_into(port, 0, 1, 64, &mut 0), fault);
+        assert_eq!(used(), base);
+        assert!(!peek(port, &mut 0, None));
+        assert_eq!(receive_into(reply, 0, addr, 128, &mut 0), 0);
+        assert_eq!(buf[5], 71);
+        let q = port_allocate(1);
+        assert_eq!(port_insert_right(q, q, 20), 0);
+        let refs = |name, right| {
+            let mut n = 0;
+            assert_eq!(port_get_refs(current_task(), name, right, &mut n), 0);
+            n
+        };
+        // One inline reference, two out of line, plus a memory descriptor.
+        // Fail only at the final vector header, after both mappings exist.
+        let array = [q, q];
+        let a = array.as_ptr() as u64;
+        let mut req = [0u32; 18];
+        req[6] = 3;
+        req[7] = q;
+        req[9] = 19 << 16;
+        req[10..14].copy_from_slice(&[a as u32, (a >> 32) as u32, 2 << 24 | 19 << 16, 2]);
+        req[14..18].copy_from_slice(&[a as u32, (a >> 32) as u32, 1 << 24, 8]);
+        let send = MsgArgs {
+            options: 1,
+            remote: port,
+            bits: 0x80000000 | 20,
+            send_size: 72,
+            buf: req.as_ptr() as u64,
+            ..Default::default()
+        };
+        assert_eq!(mach_msg(&mut ctx, &send), 0);
+        let recv =
+            MsgArgs { options: 2 | 0x100, rcv_name: port, rcv_size: 128, buf: addr, aux: 1, ..Default::default() };
+        assert_eq!(mach_msg(&mut ctx, &recv), fault);
+        assert_eq!((refs(q, 0), refs(q, 1)), (1, 1));
+        for at in [10, 14] {
+            let map = buf[at] as u64 | (buf[at + 1] as u64) << 32;
+            assert_ne!(map, 0);
+            assert!(crate::regions::find(map, 8, false).is_none());
+            assert!(!trap::copy_in(buf.as_mut_ptr().cast(), map, 8));
+        }
+        assert_eq!(used(), base + 1);
+        // Roll back the extra send first. Only a pre-existing reference
+        // survives destruction of an undelivered MOVE_RECEIVE.
+        for previous in [false, true] {
+            let p = port_allocate(1);
+            if previous {
+                assert_eq!(port_insert_right(p, p, 20), 0);
+            }
+            req[6] = 2;
+            req[7] = p;
+            req[9] = 20 << 16;
+            req[10] = p;
+            req[11] = 0;
+            req[12] = 16 << 16;
+            assert_eq!(mach_msg(&mut ctx, &MsgArgs { send_size: 52, buf: req.as_ptr() as u64, ..send }), 0);
+            assert_eq!(mach_msg(&mut ctx, &recv), fault);
+            assert_eq!(used(), base + 1 + usize::from(previous));
+            if previous {
+                assert_eq!(refs(p, 4), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn receive_reports_header_body_and_trailer_faults_at_a_protected_page() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let mut mapping = 0;
+        let size = vm::kPage;
+        assert_eq!(vm::map_anon(&mut mapping, size * 2, 0, 1, 3), 0);
+        // SAFETY: both guest pages are newly allocated and page aligned.
+        assert_eq!(unsafe { libc::mprotect((mapping + size) as *mut c_void, size as usize, libc::PROT_READ) }, 0);
+        let port = port_allocate(1);
+        for available in [0, 12, 24, 27, 28, 35] {
+            assert_eq!(kernel_send(port, 20, &[0; 28], 0), 0);
+            let mut got = 0;
+            assert_eq!(receive_into(port, 0, mapping + size - available, 36, &mut got), MACH_RCV_INVALID_DATA as u64);
+            assert_eq!(got, 0);
+            assert!(!peek(port, &mut 0, None));
+        }
+        assert_eq!(kernel_send(port, 20, &[0; 28], 0), 0);
+        assert_eq!(receive_into(port, 0, mapping + size - 36, 36, &mut 0), 0);
+        assert_eq!(vm::deallocate(mapping, size * 2), 0);
     }
 
     #[test]

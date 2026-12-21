@@ -2705,6 +2705,16 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
     if sig == libc::SIGSEGV && si_code == SEGV_ACCERR && pc != addr && memobj::on_write_fault(addr) {
         return;
     }
+    // Guest copyout is fallible even after the CoW and remote-mapping paths.
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    if (sig == libc::SIGSEGV || sig == libc::SIGBUS)
+        && pc >= (&raw const idroid_guest_write_fault_lo) as u64
+        && pc < (&raw const idroid_guest_write_fault_hi) as u64
+    {
+        // SAFETY: uc is the live signal frame and entry.S provides the return site.
+        unsafe { (*uc).uc_mcontext.pc = (&raw const idroid_guest_write_recover) as u64 };
+        return;
+    }
     // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
     #[cfg(all(target_arch = "aarch64", target_os = "android"))]
     if (sig == libc::SIGSEGV || sig == libc::SIGBUS)
@@ -2821,6 +2831,10 @@ extern "C" {
     pub static idroid_guest_cas32_fault_lo: [u8; 0];
     pub static idroid_guest_cas32_fault_hi: [u8; 0];
     pub static idroid_guest_cas32_recover: [u8; 0];
+    pub fn idroid_guest_write(dst: *mut u8, src: *const u8, n: usize) -> c_int;
+    static idroid_guest_write_fault_lo: [u8; 0];
+    static idroid_guest_write_fault_hi: [u8; 0];
+    static idroid_guest_write_recover: [u8; 0];
 }
 
 // Host-build stand-ins when entry.S is not assembled (unit tests on x86_64/non-Android).
