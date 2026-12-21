@@ -5,8 +5,9 @@ follows the [previous handoff](idroid-225b97ce.md) and [OneiOS #422](https://git
 The [pin and graphics update](https://github.com/akshaynexus/OneiOS/commit/baa806cac695fd9bbe8c051a93abf5687ad159dc)
 sets the gitlink and `IDROID_COMMIT` to the same target on the
 [OneiOS base](https://github.com/akshaynexus/OneiOS/commit/130ca49c6094bfc89dc5c15f80140fbc5eb32b0e).
-This records the December 21 snapshot. Later upstream changes and the final
-integration pin belong to the parent series. **Host tested only, not booted.**
+This records the December 21 snapshot through the AirPlay change. The
+[next 25 commits](idroid-40914818.md) bring [OneiOS #475](https://github.com/akshaynexus/OneiOS/pull/475)
+to [the final pin at 40914818](https://github.com/akshaynexus/OneiOS/commit/f8384dc6). **Host tested only, not booted.**
 
 ## What ships
 
@@ -18,16 +19,17 @@ integration pin belong to the parent series. **Host tested only, not booted.**
   reserve and fixed guest RAM. Battery, thermal and return safeguards are unchanged.
 - **Video and graphics.** [Mirroring](airplay-mirroring.md) uses the existing
   native VideoToolbox bridge, without registering a second camera encoder or
-  installing the APK socket plug-in. The parent integrates the remaining codec
-  negotiation and recovery. [ReplayKit](fwprep.md#replaykit-recording-on-updated-roots)
+  installing the APK socket plug-in. OneiOS also handles [stream descriptions](https://github.com/akshaynexus/OneiOS/commit/80747c03)
+  and [slice loss](https://github.com/akshaynexus/OneiOS/commit/c905a244). [ReplayKit](fwprep.md#replaykit-recording-on-updated-roots)
   selects AVC for missing defaults. The [GPU inventory](gpu-patches.md) records
   every upstream and local patch layer and clean replay trees.
 - **Hardware and preparation.** [CarPlay receiver touch](../carplay.md#receiver-touch)
   remains opt-in. [Firmware updates](fwprep.md) cover service upgrades, registry
   repair and Mac preparation. [Icon recovery](../userland.md#persistent-icon-recovery)
   is an explicit stopped-root operation. The S24 Ultra hardware defaults stay as
-  shipped. The parent handles microphone, native playback, device profiles, newer
-  Metal overlays and the separate Wi-Fi join work.
+  shipped. The integrated runtime also includes [microphone preparation](https://github.com/akshaynexus/OneiOS/commit/70d85342),
+  [adaptive playback](https://github.com/akshaynexus/OneiOS/commit/acaa21ca), [Wi-Fi association](https://github.com/akshaynexus/OneiOS/commit/dca81b31)
+  and [scan invalidation across power cycles](https://github.com/akshaynexus/OneiOS/commit/8839aa2b).
 
 ## Host checks and remaining device proof
 
@@ -40,7 +42,7 @@ part of the commits.
 | Pin and builds | `oneios-tool build ikernel ref` and `oneios-tool build ikernel guest` passed. The signed guest build includes the installer, graphics programs and new NECP, socket and pipe tests. 62 filtered builder tests passed. |
 | Kernel | `cargo test --locked` in `runtime/ikernel` passed 628 unit and six integration tests, six ignored. A separate three-test rate-control run used local 24B156 and 24C69 shared caches. Android arm64 linked. |
 | Graphics | `oneios-tool build ikernel gpu --gpu-parts sources` replayed 83 Reims, 135 Metal and 12 Mesa entries plus separate Reims preparation. The Android host, recorder, Turnip and signed 79-object bundle built. GPU host passed 109 unit and 11 integration tests plus the separately enabled Reims header check. |
-| Metal | 2,792 translator tests passed serially, 18 ignored. Concurrent runs shared a relocation counter. Runtime passed 395 with two ignored. Targeted Lavapipe passed 199 with one ignored. A desktop visibility query mismatch prompted a separate run with the parent's two pending overlays, 204 desktop and 200 Lavapipe checks passed, one ignored per run. The parent's overlays and the adjustment to the old local patch-count assertion belong to integration. |
+| Metal | 2,792 translator tests passed serially, 18 ignored. Concurrent runs shared a relocation counter. Runtime passed 395 with two ignored. Targeted Lavapipe passed 199 with one ignored. A desktop visibility query mismatch prompted a separate run with two further OneiOS overlays, 204 desktop and 200 Lavapipe checks passed, one ignored per run. The integrated series uses 137 Metal patches including [eight local overlays](https://github.com/akshaynexus/OneiOS/commit/bfaa0f07). |
 | Firmware and CLI | `cargo test --locked -p oneios-fwprep` passed 185 with one ignored. Separate stock 24B156 listener refresh passed. No stock 24C69 launchd fixture was available. `cargo test --locked -p oneios-phone` passed 288 with four ignored. Linux and Android CLIs linked. |
 | Encoder | 65 host tests passed, one ignored. Host and Android Clippy passed, and both Android helpers linked. No hardware encoder or receiver was exercised. |
 | Formatting | `cargo fmt --all --check` passed in runtime, iKernel, GPU host and oneios-tool. The branch passed `git diff --check`. |
@@ -61,13 +63,13 @@ Each row identifies one upstream commit and links its pull request where the
 subject names one. **Ported** covers 45 native changes. **Adapted** covers 12
 changes with a different host path or stated limitation. **Pinned** covers four
 changes supplied by guest or graphics sources. **Existing** covers 22 earlier
-equivalents. **Outside** covers 33 external components and **Parent** marks the
-one speaker change assigned to integration. A dash means no local patch in this
+equivalents. **Outside** covers 33 external components and **Integrated** marks the
+one speaker change delivered separately in OneiOS. A dash means no local patch in this
 series. The table follows the upstream log from newest to oldest.
 
 | Upstream | Status | OneiOS commits | Coverage and evidence |
 | --- | --- | --- | --- |
-| [2ec513e1](https://github.com/tiann/iDroid/commit/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1) [#4136](https://github.com/tiann/iDroid/pull/4136) | Adapted | [a000e3f0](https://github.com/akshaynexus/OneiOS/commit/a000e3f089d6c85cb28b30b76ef0babba902b7f8) [51ba0238](https://github.com/akshaynexus/OneiOS/commit/51ba023888c72e9d32385f6133da210af9eb1f5f) [e86e979f](https://github.com/akshaynexus/OneiOS/commit/e86e979f287c8263c5f8ea733c8d479cd5aa8631) [0e66496f](https://github.com/akshaynexus/OneiOS/commit/0e66496f9916802e91f7dea861c806315f41c021) [0e434cc8](https://github.com/akshaynexus/OneiOS/commit/0e434cc830f66459f82e9e0df9b58166f3695afc) [baa806ca](https://github.com/akshaynexus/OneiOS/commit/baa806cac695fd9bbe8c051a93abf5687ad159dc) | AirPlay mirroring uses native UDP, NECP handoff, scoped rate control, codec selection, on-demand jobs and Metal entry 92. The parent owns the matching VideoToolbox session changes. See [mirroring](airplay-mirroring.md). |
+| [2ec513e1](https://github.com/tiann/iDroid/commit/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1) [#4136](https://github.com/tiann/iDroid/pull/4136) | Adapted | [a000e3f0](https://github.com/akshaynexus/OneiOS/commit/a000e3f089d6c85cb28b30b76ef0babba902b7f8) [51ba0238](https://github.com/akshaynexus/OneiOS/commit/51ba023888c72e9d32385f6133da210af9eb1f5f) [e86e979f](https://github.com/akshaynexus/OneiOS/commit/e86e979f287c8263c5f8ea733c8d479cd5aa8631) [0e66496f](https://github.com/akshaynexus/OneiOS/commit/0e66496f9916802e91f7dea861c806315f41c021) [0e434cc8](https://github.com/akshaynexus/OneiOS/commit/0e434cc830f66459f82e9e0df9b58166f3695afc) [baa806ca](https://github.com/akshaynexus/OneiOS/commit/baa806cac695fd9bbe8c051a93abf5687ad159dc) | AirPlay mirroring uses native UDP, NECP handoff, scoped rate control, codec selection, on-demand jobs and Metal entry 92. See also [VideoToolbox recovery](https://github.com/akshaynexus/OneiOS/commit/c905a244). See [mirroring](airplay-mirroring.md). |
 | [686d425c](https://github.com/tiann/iDroid/commit/686d425c412f8f5d0680e20b2fcaba60c13596ea) [#4219](https://github.com/tiann/iDroid/pull/4219) | Existing | – | Each native supplicant has its own SupSink with Weak<Ctl>. Session teardown drops the forwarder. No static Android Wi-Fi listener is reused. |
 | [89f12b6e](https://github.com/tiann/iDroid/commit/89f12b6e8432255ac1a21718178f61e6adf333fb) [#4218](https://github.com/tiann/iDroid/pull/4218) | Ported | [ff62a3ca](https://github.com/akshaynexus/OneiOS/commit/ff62a3cac1dc1ad3d57e0022c43c43edebd657b1) | Android MediaCodec extracts AVC parameter sets from packed and split configuration buffers without advancing them. HEVC handles packed headers too. |
 | [b9405663](https://github.com/tiann/iDroid/commit/b9405663e6d95a2f9f81f6d72627321a18883497) [#4217](https://github.com/tiann/iDroid/pull/4217) | Ported | [cd69ace7](https://github.com/akshaynexus/OneiOS/commit/cd69ace7c4b0af77e6e58076e90a8001cd8c7695) [93d5aef3](https://github.com/akshaynexus/OneiOS/commit/93d5aef3094b801dfeeac48bd4347c6c2b535dc8) | Dynamic HID matching, separate display and two-contact queues with releases. [CarPlay](../carplay.md) remains opt-in pending hardware tests. |
@@ -79,8 +81,8 @@ series. The table follows the upstream log from newest to oldest.
 | [d10d0d8f](https://github.com/tiann/iDroid/commit/d10d0d8f85891c18aad847f340c556b81d1fc6ad) [#3916](https://github.com/tiann/iDroid/pull/3916) | Outside | – | The iDroid APK jar packager is absent from the Rust runtime and guest builds. |
 | [4f25194a](https://github.com/tiann/iDroid/commit/4f25194a940172e5e558e632f58894560c13e7ee) [#4110](https://github.com/tiann/iDroid/pull/4110) | Existing | [b4cb8bdd](https://github.com/akshaynexus/OneiOS/commit/b4cb8bddcae85fc1d63a0d977ee56065ad779196) | The iPhone cache already restores DeviceConfiguration services on demand. |
 | [9bfeddca](https://github.com/tiann/iDroid/commit/9bfeddcaa9f0a24ebf090c4bad4d97a66787fac2) [#4109](https://github.com/tiann/iDroid/pull/4109) | Existing | [853fdeb4](https://github.com/akshaynexus/OneiOS/commit/853fdeb43907509f35a96194eeded71533af8c4d) | mach.rs wait_until already maps EINTR to KERN_ABORTED and rechecks early returns. Boundary tests cover large waits. |
-| [80c74d00](https://github.com/tiann/iDroid/commit/80c74d00c8068e63ed8b8361e7910ecb56eaf39e) [#4106](https://github.com/tiann/iDroid/pull/4106) | Existing | [9d53ad52](https://github.com/akshaynexus/OneiOS/commit/9d53ad5299e57d777bb2cec36b6c60bfb6e9fb0c) [43bcbdda](https://github.com/akshaynexus/OneiOS/commit/43bcbdda4eabaabd569abeecb31daf009ce37cef) | V54 camera profiles already retain mono audio processing for available inputs. The parent owns microphone work. |
-| [8261a01c](https://github.com/tiann/iDroid/commit/8261a01cf5afd4677eba64fb8f7cce0c3f738aad) [#3878](https://github.com/tiann/iDroid/pull/3878) | Outside | – | AudioManager focus belongs to the foreground APK. Android system_server and apps leave during takeover. The parent owns native speaker changes. |
+| [80c74d00](https://github.com/tiann/iDroid/commit/80c74d00c8068e63ed8b8361e7910ecb56eaf39e) [#4106](https://github.com/tiann/iDroid/pull/4106) | Existing | [9d53ad52](https://github.com/akshaynexus/OneiOS/commit/9d53ad5299e57d777bb2cec36b6c60bfb6e9fb0c) [43bcbdda](https://github.com/akshaynexus/OneiOS/commit/43bcbdda4eabaabd569abeecb31daf009ce37cef) | V54 camera profiles already retain mono audio processing for available inputs. See [the microphone path](https://github.com/akshaynexus/OneiOS/commit/70d85342). |
+| [8261a01c](https://github.com/tiann/iDroid/commit/8261a01cf5afd4677eba64fb8f7cce0c3f738aad) [#3878](https://github.com/tiann/iDroid/pull/3878) | Outside | – | AudioManager focus belongs to the foreground APK. Android system_server and apps leave during takeover. See [native speaker handling](https://github.com/akshaynexus/OneiOS/commit/acaa21ca). |
 | [c1df61b6](https://github.com/tiann/iDroid/commit/c1df61b67677c9e18569f8408a32cd2329217e3e) [#3866](https://github.com/tiann/iDroid/pull/3866) | Outside | – | The Android app child-process quota does not govern xnuhost's takeover cgroup. No Android process-limit settings are changed. |
 | [45586cfe](https://github.com/tiann/iDroid/commit/45586cfe97aff67b6b1bd9a89f922a1c39d4501b) [#3509](https://github.com/tiann/iDroid/pull/3509) | Outside | – | No Activity gesture exclusion rectangles in the raw touchscreen path. Android side keys remain available for return. |
 | [e2612044](https://github.com/tiann/iDroid/commit/e2612044e469f380bd2bcb64d7ff4d42dfd47609) [#3095](https://github.com/tiann/iDroid/pull/3095) | Outside | – | The upstream retouch ticket belongs to PanelView and ASurfaceTransaction OnCommit. The native scanout has no such Java drag handoff or ticket to retain. |
@@ -169,7 +171,7 @@ series. The table follows the upstream log from newest to oldest.
 | [6235e64d](https://github.com/tiann/iDroid/commit/6235e64d281f2bb975d2a87ba2dc93ea5419dd6e) [#3776](https://github.com/tiann/iDroid/pull/3776) | Ported | [2e8626a5](https://github.com/akshaynexus/OneiOS/commit/2e8626a5eae3930ac058b3e99030020c84a1968b) | Recheck anonymous pipe identity and close-on-exec flags across guest exec and spawn. Retain AIO and fork safeguards. |
 | [674774ac](https://github.com/tiann/iDroid/commit/674774acb1c8283e110eb0d09b600d7864644d9e) [#4008](https://github.com/tiann/iDroid/pull/4008) | Ported | [82eb70e3](https://github.com/akshaynexus/OneiOS/commit/82eb70e3ecdc9d0fa8f00fa28f5bed2b91ecd683) | Reclaim only retired dirs_cleaner entries on stopped roots, including Mac Data and job preparation. |
 | [37b7b0a2](https://github.com/tiann/iDroid/commit/37b7b0a269f77c9f37381996ec3c19d115041535) [#4007](https://github.com/tiann/iDroid/pull/4007) | Ported | [5132cd4d](https://github.com/akshaynexus/OneiOS/commit/5132cd4d85aa56ac18445f10ebd4be8fadc86d46) | Guest links inherit directory ownership and report missing quarantine metadata without changing the referent. |
-| [da4f736e](https://github.com/tiann/iDroid/commit/da4f736ebc0d18e68e463d761e6854774899435f) [#3621](https://github.com/tiann/iDroid/pull/3621) | Parent | – | Adaptive silence hold for the native speaker belongs to the integration branch. This series does not change the playback worker or its tests. |
+| [da4f736e](https://github.com/tiann/iDroid/commit/da4f736ebc0d18e68e463d761e6854774899435f) [#3621](https://github.com/tiann/iDroid/pull/3621) | Integrated | [acaa21ca](https://github.com/akshaynexus/OneiOS/commit/acaa21ca) | The native playback worker pauses after bursts drain and retains PCM across resume. |
 | [b4fb2650](https://github.com/tiann/iDroid/commit/b4fb26509176c1627e863baac55480faf30030e6) [#3856](https://github.com/tiann/iDroid/pull/3856) | Ported | [556f020b](https://github.com/akshaynexus/OneiOS/commit/556f020b948c243cfd337563f35839a94a4dcdfe) | Back off repeated kills of relaunched extensions from 20 to 640 seconds. Preserve emergency shedding and the return reserve. |
 | [259cc9d5](https://github.com/tiann/iDroid/commit/259cc9d58e521ae11a31a6dcab837fc512da7ad4) [#3773](https://github.com/tiann/iDroid/pull/3773) | Existing | [d01ba278](https://github.com/akshaynexus/OneiOS/commit/d01ba2786abdda83879cc994ff274ad2526ab59b) | VM_SHARE already uses fresh vm_allocate region notes without a maps scan. |
 | [7a4b5300](https://github.com/tiann/iDroid/commit/7a4b5300442f0803d6e295b9def362685939c883) [#3738](https://github.com/tiann/iDroid/pull/3738) | Existing | [d01ba278](https://github.com/akshaynexus/OneiOS/commit/d01ba2786abdda83879cc994ff274ad2526ab59b) | Guest region queries already use fresh anonymous mapping records. |
