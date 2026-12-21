@@ -120,12 +120,15 @@ today's behaviour), S25 Ultra, S25, S26 Ultra, A56 and
 A55. An entry holds only settings that already exist as options (an xnuhost setting `config.rs` merges as a device
 default, or an environment variable a bridge reads), and goes under every explicit setting: the command line > the
 image set's `xnuhost.conf` > the table > the built-in default. `host-device=NAME` forces an entry, `host-device=none`
-turns detection off; an unknown phone keeps today's defaults. xnuhost logs one `host: ...` line at its start (the
+turns detection off. With a complete, unmatched Android model and codename, the runtime generates an untested
+profile in memory for the session. It picks the vendor backend, reads the panel and GPU nodes and requires
+iKernel, DRM and a hardware Metal device. Only incomplete identities reach the chipset fallback.
+The trial creates no host row or Android ROM profile. xnuhost logs one `host: ...` line at its start (the
 entry, the property that matched, each default taken or not); the bridges' ctl tools and `oneios-tool phone status`
 use the same table (oneios-tool's copy, `crates/oneios-phone/src/host.rs`, is checked against the bridges' by a test). A new phone is a new table row plus its
 record, never a fork: [hardware.md](hardware.md) 7h has the table, what is marked unverified per phone, and the tests.
-A row may also allow the opt-in Android takeover (`takeover: true`: the S24 Ultra and the S26 Ultra), which
-`xnuhost --host-info` tells the OneOS switch before it stops anything.
+The `takeover` flag records whether takeover was tested. The switch checks
+`xnuhost --host-info` before it stops anything and warns for untested phones.
 
 ## Two session modes: hosted (the default) and the opt-in Android takeover
 

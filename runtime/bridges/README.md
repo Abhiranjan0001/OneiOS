@@ -185,6 +185,9 @@ adb shell su -c '/data/local/tmp/bridgectl audio-loop /data/local/tmp/oneios-aud
 `host` changes nothing (safe beside One UI and a session): `read: ro.product.model=... ...`, `host: galaxy-s24-ultra
 (matched by ro.product.model=SM-S928B)` on the S24 Ultra, then one line per table entry (`*` marks the one taken) with
 its match strings and defaults; `ONEIOS_HOST_PROPS=FILE` replays another phone's `getprop` dump. Not run on a phone yet.
+On an unlisted phone with a model and codename, `host` prints `host: automatic (untested)` with
+the GPU probe, panel dimensions if available and default backend. No table entry receives a star.
+The probe cannot certify acceleration. The actual iKernel GPU host must open hardware Metal.
 Every command (and `brightctl`, `batteryctl`, `thermalctl`) first prints `host: ...`.
 `bt` takes the controller from One UI's Bluetooth app if that app has it open: turn Bluetooth off first. It prints
 `HAL 1.1 registered`, `bluetooth: HAL 1.1 found, initialising ...`, `bluetooth: HAL initialisation complete: the

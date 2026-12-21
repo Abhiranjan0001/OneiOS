@@ -1610,6 +1610,81 @@ fn a55_serial_follows_host_image_and_cli_precedence() {
 }
 
 #[test]
+fn automatic_profiles_require_ikernel_and_hardware_metal() {
+    let dir = testdir("automatic");
+    let image = image_set(&dir, "image");
+    let root = dir.join("phone");
+    let runtime = dir.join("runtime");
+    let props = dir.join("android.props");
+    let put = |path: &str, data: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(path, data);
+    };
+    write(&props, "ro.product.model=SM-A576B\nro.product.device=a57x\nro.soc.model=s5e8865\n");
+    put("dev/dri/renderD128", "");
+    put("sys/class/drm/renderD128/device/uevent", "DRIVER=amdgpu\n");
+    put("dev/dri/card1", "");
+    put("sys/class/drm/card1-DSI-1/status", "connected\n");
+    put("sys/class/drm/card1-DSI-1/modes", "1080x2340\n720x1560\n");
+    let hp = format!("host-props={}", props.display());
+    let hr = format!("host-root={}", root.display());
+    let base = ["--image", &image, "--runtime", runtime.to_str().unwrap(), "--set", &hp, "--set", &hr];
+    let mut raw = Config::new();
+    args(&mut raw, &base).unwrap();
+    assert_eq!(raw.host_info_line().unwrap(), "host-info: device=automatic takeover=untested engine=ikernel metal=required gpu-probe=drm-amdgpu panel=1080x2340 backend=samsung");
+    assert!(run(&base).unwrap_err().to_string().contains("ikernel-gpuhost"));
+    fs::create_dir_all(runtime.join("bin")).unwrap();
+    write(runtime.join("bin/ikernel-gpuhost"), "fixture");
+    let c = run(&base).unwrap();
+    assert!(c.require_metal && c.host.is_none() && !c.confirmed_s24_ultra_b);
+    assert_eq!(c.engine, Engine::Ikernel);
+    assert_eq!(c.session_mode, SessionMode::Takeover);
+    assert_eq!(c.display, DisplayBackend::Drm);
+    assert!(c.takeover_untested_warning().is_some());
+    assert_eq!(c.panel_fallback, Some(PanelMode { width: 1080, height: 2340, hz: 0 }));
+    assert_eq!(c.hw.all, Backend::Samsung);
+    assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
+    for bad in [
+        "gpu=2d",
+        "engine=xnu",
+        "ikernel-gpu-host=off",
+        "ikernel-gpu-host=/other",
+        "session-mode=hosted",
+        "display=shm",
+    ] {
+        assert!(run(&[&base[..], &["--set", bad]].concat()).is_err(), "{bad}");
+    }
+    write(
+        &props,
+        "ro.product.model=Other\nro.product.device=other\nro.soc.model=SM8650\nro.board.platform=pineapple\n",
+    );
+    put("dev/kgsl-3d0", "");
+    put("sys/class/drm/card1-DSI-1/modes", "8193x10000\n");
+    let c = run(&base).unwrap();
+    assert!(c.host.is_none() && c.require_metal && c.host_line.contains("gpu-probe=kgsl-adreno"));
+    assert_eq!(c.hw.all, Backend::Treble);
+    assert_eq!(c.panel_fallback, None);
+    write(PathBuf::from(&image).join("xnuhost.conf"), "panel-fallback=1000x2000@90\nhw-backend=samsung\n");
+    let c = run(&base).unwrap();
+    assert_eq!(c.panel_fallback().hz, 90);
+    assert_eq!(c.hw.all, Backend::Samsung);
+    let off = run(&[&base[..], &["--set", "host-device=none", "--mode", "ikernel"]].concat()).unwrap();
+    assert!(!off.require_metal);
+    let forced = run(&[&base[..], &["--set", "host-device=galaxy-s24-ultra", "--mode", "ikernel"]].concat()).unwrap();
+    assert!(!forced.require_metal && forced.host.is_some());
+    let mut latched = Config::new();
+    latched
+        .args_with_env(
+            &argv(&[&base[..], &["--set", "host-device=none", "--set", "ikernel-gpu-host=off"]].concat()),
+            |k| (k == "ONEIOS_REQUIRE_METAL").then(|| "1".to_owned()),
+        )
+        .unwrap();
+    assert!(latched.finish_with(&|| false).unwrap_err().to_string().contains("ikernel-gpu-host=auto"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn host_device() {
     let dir = testdir("host");
     let image = image_set(&dir, "host-image");
@@ -3389,12 +3464,14 @@ fn hw_backend_auto_and_s24_ultra_default_invariance() {
     }
 
     // 3. Pixel / MediaTek with explicit hw-backend=auto -> resolves to Treble, honoring per-bridge overrides.
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    write(dir.join("bin/ikernel-gpuhost"), "fixture");
     for props in [&pixel_props, &mtk_props] {
         let c = run(&[
             "--image",
             &image,
-            "--ram",
-            "4G",
+            "--runtime",
+            dir.to_str().unwrap(),
             "--hw-backend",
             "auto",
             "--hw-backend-backlight",
@@ -3405,6 +3482,7 @@ fn hw_backend_auto_and_s24_ultra_default_invariance() {
             &format!("host-root={}", empty_root.display()),
         ])
         .unwrap();
+        assert!(c.require_metal && c.engine == Engine::Ikernel && c.host_line.contains("gpu-probe=unknown"));
         assert_eq!(c.hw.backend(Bridge::Thermal, Backend::Unset), Backend::Treble);
         assert_eq!(c.hw.backend(Bridge::Battery, Backend::Unset), Backend::Treble);
         assert_eq!(c.hw.backend(Bridge::Display, Backend::Unset), Backend::Treble);

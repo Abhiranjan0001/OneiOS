@@ -6113,10 +6113,17 @@ the port docs and are read by no code (the runtime package carries them in `lib/
 **What is read** (once, read only): the properties `ro.product.model`, `ro.product.device`, `ro.board.platform`,
 `ro.soc.model`, `ro.soc.manufacturer` (bionic's property area, as xnuhost's `usb.rs` reads it: `__system_property_find` and
 `__system_property_read_callback`), and as fallbacks `/sys/devices/soc0/machine`, `/sys/devices/soc0/soc_id` (logged
-only) and `/proc/device-tree/compatible`. Matched in this order, the first entry that matches wins: a model prefix, a
-codename, the SoC (`ro.soc.model`, then soc0's machine), the platform, the device tree's compatible list (an entry
-`vendor,NAME` whose NAME is the SoC or the platform [I]: a board's own `qcom,pineapple-mtp` does not match). A SoC or
-platform match alone means "that SoC's entry" (an S24 or S24+ on SM8650 gets the S24 Ultra's: `pen=auto` finds no pen there).
+only) and `/proc/device-tree/compatible`. Named entries match first by their model or codename rules.
+Only incomplete identities fall through to the SoC, soc0 machine, platform and device tree.
+
+**Automatic profiles** are session defaults for Android phones whose nonempty model and codename
+are both different from `unknown` and match no row. An SM8650 alone cannot give such a phone the
+S24 Ultra's tested takeover, clocks, pen or thermal settings. The backend uses the existing Samsung
+or Treble decision, with Treble haptics and evdev fallback under explicit settings. A connected internal
+DRM connector's first valid mode supplies fallback dimensions (240–8192 on each axis). KMS still drives
+the actual session. GPU node discovery is diagnostic. The [iKernel Metal check](gpu.md#automatic-profile-graphics)
+must succeed on the hardware. The 55 °C battery return and latched CPU cap still apply.
+The profile stays out of `devices.json` until a contributor reviews a [device test](../CONTRIBUTING.md#report-a-device-test).
 
 **Precedence:** an explicit setting (the command line; the image set's `xnuhost.conf` or the overlay's; an
 environment variable that is set) > the table's default > the built-in default.
@@ -6127,7 +6134,8 @@ environment variable that is set) > the table's default > the built-in default.
 | `host-props=FILE` (`ONEIOS_HOST_PROPS`) | a getprop dump | read instead of the property area: `adb shell getprop` lines (`[key]: [value]`) or `key=value` (build.prop). Host tests; a PC replaying a phone. A file that cannot be read is refused |
 | `host-root=DIR` (`ONEIOS_HOST_ROOT`) | a folder | stands for `/` for the sysfs and proc fallbacks (tests) |
 
-**The table** (each entry holds only settings that already exist as options; marks as in `docs/s25.md`); `takeover: true` marks the rows that allow `session-mode=takeover`, the S24 Ultra's and the S26 Ultra's only, and `xnuhost --host-info` prints it (`takeover=yes|no`):
+**The table** holds settings that already exist as options. Marks follow `docs/s25.md`.
+`xnuhost --host-info` prints `takeover=yes` on a tested row and `takeover=untested` otherwise.
 
 | Name | Matched by | Defaults it changes | Why, and what is not set |
 |---|---|---|---|
@@ -6153,7 +6161,7 @@ each one below: `runtime/bridges/hw/test_hw_backend.rs`, `host.rs`, `scripts/por
 | SM-S928U, SM-S928U1 | US carrier, US unlocked | e3q, SM8650 [I] (one hardware family); not booted with iOS |
 | SM-S928W | Canada (CSC XAC) | The same path as the B in the runtime and in the OneOS fork (its profile `s-ultra-8650`, the iOS 27 card, the switch's own check, the custom-ROM rule since fork 0.4.89: host-tested there too). the US carrier model's bootloader and vendor partition under its own firmware: `ro.bootloader` `S928USQU6EZIF`, `ro.product.vendor.model` `SM-S928U`, firmware `S928WVLU6EZIF` [F per the OneOS fork's public issue 128, a stock phone, 2026-11-10]. Nothing in the runtime reads either, so its own model matches. e3q, SM8650, pineapple [I]; its side keys, panel, touch and pen nodes, backlight path, thermal zones and HAL instance names [U] (the B's are kept: same hardware [I]). Root: KernelSU as on the B; whether its bootloader can be unlocked is [U] (the user's own matter). Not booted with iOS |
 | SM-S928N, SM-S9280 | Korea, China | e3q, SM8650 [I]; not booted with iOS |
-| SC-52E, SCG26 | Japan (docomo, au) | not `SM-S928`, codename [U]: they get this entry by their SoC (`SM8650`, the SoC's entry, no defaults either); the OneOS fork's profile (`SM-S928*` and `e3q` and `SM8650`, all three) does not match them, so its iOS 27 card warns them as another phone (not refused) |
+| SC-52E, SCG26 | Japan (docomo, au) | Codename [U]. With a complete identity the runtime needs a matching codename to select this row. Sharing SM8650 alone gives no tested status. |
 
 Which keys an entry may hold: xnuhost settings that `config.rs` merges as device defaults (`gpu`, `panel-fallback`, `corner-radius`, `artwork-subtype`, `boot-args-add`, `thermal-cap`, `thermal-cap-dwell-ms`, `thermal-cap-uclamp-max`, `display-ack`, `gpu-anim-hold-ms`, `cpu-ui-hold-ms`, `gpu-level`, `s26-gpu-refresh-budget`, `s26-gpu-blob-prep`, `hz`, `width`, `height` and `scale` (one frame), `ram-heap`, `ios16-serial`, `return-graceful-ms`, `astc`, `pen`, `encoder`, `session-mode`, `wifi`, `sensors-hz`, `memory-class`, `brightness-hold-off`, `task-trim-idle`, `cpu-pin`, `wifi-cell-if-no-wifi`, `cell-iradio`, `touch-rim-mm`, `ram-*`, `hw-backend*`; an entry with another key makes xnuhost refuse to start, and the test `config::tests::host_device` forces every entry and checks each default lands), and environment variables a bridge reads (`ONEIOS_BRIGHT_MAX`, `ONEIOS_THERMAL_SOC_TRIPS`, `ONEIOS_THERMAL_SOC_SAMPLES`, `ONEIOS_THERMAL_CAP_DWELL_MS`, `ONEIOS_CPU_*`; xnuhost sets them while it has one thread, without overwriting a variable the session set). **Unknown Android phones** (no matching row, with Android properties present and `host-device` not `none`) default haptics to the Treble `IVibrator` HAL with evdev fallback (`hw-backend-haptics=treble`, `hw-backend-fallback=1`) unless `hw-backend` or `hw-backend-haptics` is set explicitly; phones with verified native `sec_vibrator_inputff` (`galaxy-s24-ultra`, `galaxy-s25-ultra`, `galaxy-s25`, `galaxy-s26-ultra`) stay on the native evdev backend. `gpu`'s default moved with this: unset until the config's finish (C: `xh_config_finish`), so an image set's `gpu=` is now taken (it was read and dropped before; no image this tree writes has one).
 
@@ -6165,7 +6173,7 @@ host: galaxy-a56 (Galaxy A56 (SM-A566, Exynos 1580)), matched by ro.product.mode
 host: galaxy-a56 (...), ...; defaults: gpu=auto not taken (the command line or the image set gives it)
 host: galaxy-a55 (Galaxy A55 (SM-A556, Exynos 1480)), matched by ro.product.model=SM-A556B; read: ...; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, ios16-serial=ONEIOS16A55, ram-heap=1
 host: galaxy-s26-ultra (...), matched by ro.product.model=SM-S948B; read: ...; defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CAMERA_RAW=0, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, hw-backend-haptics=treble
-host: unknown phone (read: ro.product.model=Pixel 11 Pro ro.product.device=... ...): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1 (host-device=NAME forces one of galaxy-s24-ultra, ...)
+host: automatic (untested), engine=ikernel metal=required gpu-probe=drm-amdgpu panel=1080x2340 backend=samsung; read: ro.product.model=SM-A576B ro.product.device=a57x ...
 host: detection off (host-device=none): today's defaults
 ```
 

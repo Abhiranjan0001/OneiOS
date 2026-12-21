@@ -65,7 +65,13 @@ fn host_cmd() -> i32 {
             }
         };
     println!("read: {}", hw::host_describe(&f));
-    println!("host: {} ({why})", e.map_or("none", |e| e.name));
+    if let Some(row) = e {
+        println!("host: {} ({why})", row.name);
+    } else if let Some(profile) = f.automatic_profile(&var("ONEIOS_HOST_ROOT")) {
+        println!("host: automatic (untested), {}", profile.summary());
+    } else {
+        println!("host: none ({why})");
+    }
     for t in hw::host_table() {
         let mut line = format!(
             "{} {:<17} {}; model",

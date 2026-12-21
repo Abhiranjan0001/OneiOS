@@ -331,7 +331,7 @@ fn host_device() {
             && s25p.takeover
     );
     let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
-    assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
+    assert_eq!(detect(&p, &empty), ("unknown", "unknown phone".to_owned()));
     let p = phone(&tmp, "platform", "", "", "SUN", "", "");
     let (got, why) = detect(&p, &empty);
     assert!(got == "galaxy-s25-ultra" && why.contains("ro.board.platform=SUN"));
@@ -485,8 +485,8 @@ fn host_device() {
     let (e, line) = host_tool(&mut hw).unwrap();
     assert!(
         e.is_none()
-            && line.contains("host: unknown phone (ro.product.model=Pixel 11 Pro ")
-            && line.contains("): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1")
+            && line.starts_with("host: automatic (untested)")
+            && hw.all == Backend::Treble
             && hw.one[Bridge::Haptics as usize] == Backend::Treble
             && hw.fallback == Some(true)
             && hw.one[Bridge::Backlight as usize] == Backend::Treble
@@ -496,7 +496,8 @@ fn host_device() {
     let (e, line) = host_tool(&mut hw_sam).unwrap();
     assert!(
         e.is_none()
-            && line.ends_with("): today's defaults")
+            && line.starts_with("host: automatic (untested)")
+            && hw_sam.all == Backend::Samsung
             && hw_sam.one[Bridge::Haptics as usize] == Backend::Unset
             && hw_sam.fallback.is_none()
     );

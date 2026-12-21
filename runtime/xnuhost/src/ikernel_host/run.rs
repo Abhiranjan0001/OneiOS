@@ -355,6 +355,12 @@ fn follow_thread_with_exit(
 /// engine=ikernel: the whole session.
 pub fn main(config: &Config) -> i32 {
     let s = &config.ikernel;
+    if config.require_metal {
+        logi!("{}", config.host_line);
+        if let Some(warning) = config.takeover_untested_warning() {
+            logi!("{}", warning);
+        }
+    }
     // 1. what iOS gets, while this process has one thread
     let cpus = claim_all_cpus();
     logi!("{}", Resources::of(s, cpus.len(), config.ram_session_reserve).line());
@@ -551,8 +557,10 @@ fn configure_hw_backends(hw: &onebridges::hw::HwSettings) {
     );
 }
 
-fn gpu_ready(pid: libc::pid_t, log: &mut childlog::Log) -> bool {
-    let ready = format!("gpu-host: listening on {}", options::GPU_SOCKET);
+fn gpu_ready(pid: libc::pid_t, log: &mut childlog::Log, require_metal: bool) -> bool {
+    // An older GPU host can listen without initializing a hardware device.
+    let marker = if require_metal { "hardware Metal ready" } else { "listening" };
+    let ready = format!("gpu-host: {marker} on {}", options::GPU_SOCKET);
     let result = childlog::wait_for(log, GPU_HOST_START_MS, &ready);
     if let Err(e) = &result {
         if e.kind() == std::io::ErrorKind::TimedOut {
@@ -615,6 +623,10 @@ fn run_children(
     wire_panel_color(&bridge.panel);
     // 4. the GPU host first: ikernel connects to it at its first Vulkan call
     bridge.panel.set_scanout_active(false);
+    if config.require_metal && (s.gpu_host().is_none() || !super::scanout_link::drm_listening()) {
+        loge!("ikernel: automatic profile requires hardware Metal and a live DRM scanout link");
+        return EXIT_SETUP;
+    }
     let mut gpu_pid: Option<libc::pid_t> = None;
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
@@ -622,6 +634,9 @@ fn run_children(
         let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
+        if config.require_metal {
+            set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
+        }
         if bridge.is_s24_ultra() && gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
         }
@@ -641,7 +656,7 @@ fn run_children(
             Ok(gpu) => {
                 gpu_pid = Some(gpu.pid);
                 let mut log = childlog::reader(gpu.log);
-                if !gpu_ready(gpu.pid, &mut log) {
+                if !gpu_ready(gpu.pid, &mut log, config.require_metal) {
                     supervisor::kill_all();
                     return EXIT_SETUP;
                 }
@@ -797,12 +812,24 @@ mod tests {
     }
 
     #[test]
+    fn automatic_profile_rejects_legacy_listener_without_hardware_confirmation() {
+        let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
+        let argv = ["/bin/sh", "-c", "echo 'gpu-host: listening on @oneios-ikernel-gpu' >&2"].map(String::from);
+        let child = supervisor::spawn(&argv, &[], &policy).unwrap();
+        assert!(!gpu_ready(child.pid, &mut childlog::reader(child.log), true));
+        // SAFETY: only this test's child, which exits unconditionally.
+        unsafe {
+            libc::waitpid(child.pid, std::ptr::null_mut(), 0);
+        }
+    }
+
+    #[test]
     fn gpu_exit_before_ready_blocks_guest_launch() {
         let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
         let argv = ["/bin/sh", "-c", "echo 'gpu-host: listening on @wrong'; echo 'no graphics device' >&2; exit 1"]
             .map(String::from);
         let child = supervisor::spawn(&argv, &[], &policy).unwrap();
-        assert!(!gpu_ready(child.pid, &mut childlog::reader(child.log)));
+        assert!(!gpu_ready(child.pid, &mut childlog::reader(child.log), false));
         // On kernels without pidfd support the child may still need reaping.
         // SAFETY: only this test's child, which exits unconditionally.
         unsafe {
