@@ -327,6 +327,20 @@ the real issue, consume, query, release and exec transitions, truncation,
 the XML byte budget and protection of credential stores. Android linked.
 Mac widgets and file access on a device remain untested.
 
+## ARMv8 signal-frame compatibility
+
+[iDroid #3808](https://github.com/tiann/iDroid/commit/22bd755c) handles a
+WebContent SIGILL at `frint32z d31, d0` on older ARM cores. The Rust SIGILL
+path decodes the scalar FRINT32/64 Z and X forms only where Linux reports
+no FRINTTS. It rounds the saved bits directly and preserves FPCR, exception
+traps and sticky FPSR flags. CPUs without SB use a full barrier. CPUs without
+DIT read it as clear and ignore writes. No software timing guarantee is
+implied, and the commpage still reflects hardware capabilities.
+
+The host suite checks both precisions and widths, all rounding modes, random
+encodings, boundary cases and full signal frames. Android linked. An older
+phone still needs a Safari run with no corresponding WebContent SIGILL.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex
