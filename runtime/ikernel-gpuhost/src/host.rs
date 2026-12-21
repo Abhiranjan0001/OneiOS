@@ -831,7 +831,10 @@ impl Client {
     }
 }
 
+const RETURN_LIMIT: u64 = 4 * 1024 * 1024;
+const RETURN_SLOTS: u32 = 8;
 struct Waiter {
+    release: Option<(u64, u64)>,
     ready: Arc<Condvar>,
     type_: u32,
     reply: Vec<u8>,
@@ -1110,6 +1113,8 @@ pub struct Host {
     trace_lock: Mutex<TraceState>,
 
     blocks_lock: Mutex<FreeBlocks>,
+    returns: OnceLock<std::sync::mpsc::SyncSender<(u64, u64)>>,
+    returning: AtomicU32,
     lock: Arc<Mutex<HostState>>,
     peer_watcher: OnceLock<Option<Watcher>>,
     queues_changed: Condvar,
@@ -1161,6 +1166,8 @@ impl Host {
             post_lock: Mutex::new(PostState { produced: 0, seqno: 0 }),
             trace_lock: Mutex::new(TraceState::default()),
             blocks_lock: Mutex::new(FreeBlocks::default()),
+            returns: OnceLock::new(),
+            returning: AtomicU32::new(0),
             lock: Arc::new(Mutex::new(HostState::new())),
             peer_watcher: OnceLock::new(),
             queues_changed: Condvar::new(),
@@ -1373,6 +1380,9 @@ impl Host {
             blocks.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
         }
 
+        if surfaces_in_place {
+            self.start_returns();
+        }
         self.perf.init();
         let this = Arc::clone(self);
         let _service = std::thread::Builder::new()
@@ -1584,6 +1594,12 @@ impl Host {
                     let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(w) = st.waiters.get_mut(&seqno) {
                         if w.type_ == h_type {
+                            if let Some((offset, size)) = w.release {
+                                st.waiters.remove(&seqno);
+                                drop(st);
+                                self.finish_return(offset, size, status_of(bytes));
+                                continue;
+                            }
                             if len <= small.len() {
                                 w.reply.clear();
                                 w.reply.extend_from_slice(&small[..len]);
@@ -1733,13 +1749,65 @@ impl Host {
         }
     }
 
+    // The guest unmapped the pages before Free. Publish in caller order, then
+    // let the IRQ route the matching answer to one off-frame reclamation worker.
+    fn start_returns(self: &Arc<Self>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, u64)>(RETURN_SLOTS as usize);
+        let weak = Arc::downgrade(self);
+        if std::thread::Builder::new()
+            .name("gpu-return".into())
+            .spawn(move || {
+                while let Ok((offset, bytes)) = rx.recv() {
+                    let Some(host) = weak.upgrade() else { break };
+                    let mut blocks = host.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    blocks.give_block(host.started().region(), offset, bytes);
+                    host.returning.fetch_sub(1, Ordering::Release);
+                }
+            })
+            .is_ok()
+        {
+            let _ = self.returns.set(tx);
+        }
+    }
+
+    fn reserve_return(&self, offset: u64, bytes: u64) -> bool {
+        if self.returns.get().is_none() || offset == 0 || bytes > RETURN_LIMIT {
+            return false;
+        }
+        let Ok(blocks) = self.blocks_lock.try_lock() else { return false };
+        let spare = blocks.free.last_key_value().map_or(0, |(_, n)| *n);
+        let alignment = offset & offset.wrapping_neg();
+        if spare < (RETURN_LIMIT * u64::from(RETURN_SLOTS + 1)).saturating_add(alignment) {
+            return false;
+        }
+        self.returning.try_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n < RETURN_SLOTS).then_some(n + 1)).is_ok()
+    }
+
+    fn finish_return(&self, offset: u64, bytes: u64, status: u32) {
+        if status == RGFX_STATUS_OK && self.returns.get().is_some_and(|tx| tx.try_send((offset, bytes)).is_ok()) {
+            return;
+        }
+        self.returning.fetch_sub(1, Ordering::Release);
+        self.say(&format!("block {offset:#x} stays held after deferred release (status {status})"));
+    }
     fn post_with<G: FnMut() -> bool>(
+        &self,
+        msg: Vec<u8>,
+        reply_type: u32,
+        reply_out: Option<&mut Vec<u8>>,
+        out_seqno: Option<&mut u64>,
+        gone: G,
+    ) -> i32 {
+        self.post_internal(msg, reply_type, reply_out, out_seqno, gone, None)
+    }
+    fn post_internal<G: FnMut() -> bool>(
         &self,
         mut msg: Vec<u8>,
         reply_type: u32,
         mut reply_out: Option<&mut Vec<u8>>,
         out_seqno: Option<&mut u64>,
         mut gone: G,
+        release: Option<(u64, u64)>,
     ) -> i32 {
         let s = self.started();
         let data = RGFX_CONTROL_RING_DATA_SIZE;
@@ -1785,13 +1853,23 @@ impl Host {
                 let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                 st.waiters.insert(
                     seqno,
-                    Waiter { ready: Arc::clone(ready), type_: reply_type, reply: msg, done: false, sent_type: h_type },
+                    Waiter {
+                        release,
+                        ready: Arc::clone(ready),
+                        type_: reply_type,
+                        reply: msg,
+                        done: false,
+                        sent_type: h_type,
+                    },
                 );
             }
             self.publish_posts(&posting);
         }
         if let Some(o) = out_seqno {
             *o = seqno;
+        }
+        if release.is_some() {
+            return K_IO_RETURN_SUCCESS;
         }
         let Some(ready) = ready else { return K_IO_RETURN_SUCCESS };
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2626,6 +2704,9 @@ impl Host {
                     (bytes, cl.context)
                 };
                 let release = block_release(context, offset, bytes);
+                if self.reserve_return(offset, bytes) {
+                    return self.post_internal(release, RGFX_EVT_COMPLETE, None, None, || false, Some((offset, bytes)));
+                }
                 let mut reply = Vec::new();
                 let mut asked = false;
                 self.post_with(release, RGFX_EVT_COMPLETE, Some(&mut reply), None, || {
@@ -5935,6 +6016,41 @@ mod tests {
         assert!(state.id_owners.contains(&new.id));
     }
 
+    #[test]
+    fn deferred_return_waits_for_ack_before_clearing_and_reuse() {
+        let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
+        let host = &h.host;
+        let offset = host.blocks_lock.lock().unwrap().take_block(K_PAGE, K_PAGE).unwrap();
+        assert!(!host.reserve_return(offset, K_PAGE), "synchronous under pressure");
+        let (tx, rx) = std::sync::mpsc::channel();
+        host.blocks_lock.lock().unwrap().before_reclaim = Some(Box::new(move || tx.send(()).unwrap()));
+        let (post, posted) = std::sync::mpsc::channel();
+        let dev = Arc::downgrade(&h.dev);
+        *h.dev.on_control_doorbell.lock().unwrap() =
+            Some(Box::new(move || dev.upgrade().unwrap().drain_control(|_, seq, _| post.send(seq).unwrap())));
+        host.returning.store(1, Ordering::Release);
+        host.post_internal(
+            block_release(1, offset, K_PAGE),
+            RGFX_EVT_COMPLETE,
+            None,
+            None,
+            || false,
+            Some((offset, K_PAGE)),
+        );
+        let seq = posted.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(rx.try_recv().is_err());
+        let mut reply = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+        set(&mut reply, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+        set(&mut reply, RgfxMsgHeader_seqno, seq);
+        set(&mut reply, RgfxComplete_status, RGFX_STATUS_OK as u64);
+        h.dev.push_control_reply(host, &reply);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(host.blocks_lock.lock().unwrap().take_block(K_PAGE, K_PAGE), Some(offset));
+        assert_eq!(host.returning.load(Ordering::Acquire), 0);
+        host.returning.store(1, Ordering::Release);
+        host.finish_return(offset, K_PAGE, RGFX_STATUS_REFUSED);
+        assert_ne!(host.blocks_lock.lock().unwrap().take_block(K_PAGE, K_PAGE), Some(offset));
+    }
     #[test]
     fn control_replies_route_out_of_order_and_preserve_the_full_payload() {
         let h = TestHarness::new(0, false);

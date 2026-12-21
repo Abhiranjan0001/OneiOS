@@ -3561,3 +3561,8 @@ iKernel answers the IOGPU device client's background-role query (trap 13).
 RgfxAccelerator exposes the KGSL busy percentage in PerformanceStatistics
 for both single and aggregate property reads. The shared sample is cached
 for 200 ms so two readers do not separately reset the hardware interval.
+
+In-place GPU blocks up to 4 MiB can be returned asynchronously when the
+allocator has headroom. At most eight returns are outstanding. Free stays
+in submission order and a worker reclaims only device-confirmed releases.
+Pressure or a missing worker keeps the synchronous path.
