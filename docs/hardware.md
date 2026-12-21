@@ -267,6 +267,27 @@ for both ioctl and IO80211 selector 0. Pending authentication and association sn
 are never reused. Stable reads still share a snapshot. Host tests with a local control
 socket cover completion, a rejected key and a successful retry. Phone not booted.
 
+The S24 Ultra in session 63 completed its WPA2 handshake at 90035.145 s,
+but the host reported the join at 90036.935 s with no address. DHCP succeeded
+at 90038.485 s. In sessions 65 and 66 (one S23 Ultra recording), the handshake
+finished at 7540.495 s and the host reported the join at 7543.382 s.
+Both devices connected. Neither capture contains the reported failed manual
+join, so they show the delay but cannot establish the cause of the alert.
+
+The native radio worker used to wait for the entire address configuration
+before reporting a successful association. DHCP alone can spend six seconds
+waiting for a reply. It now sends the link and `ASSOC_DONE` events when the
+supplicant reports `COMPLETED`, with the chosen AP and band from the callback
+or the matching scan entry. `KEV_INET_NEW_ADDR` follows separately once the
+address is configured. A delayed lease cannot complete a newer pending join.
+
+In the local control-socket test the guest received no event while DHCP was
+blocked before this change. It now sees the joined AP with no IPv4, gateway
+or DNS until DHCP completes, then receives one address event. On a phone,
+check that `wifi: supplicant: completed: joined` is followed promptly by
+`wifi control: join done: associated`, then check for an acknowledged lease,
+working DNS and traffic. Also test a rejected password and a correct retry.
+
 **Switches (2026-11-23, docs/switches.md):** `wifi-ring-wait=0` (a frame for iOS on a full ring is dropped at once),
 `wifi-send-wait=0` (EAGAIN fails the frame), `wifi-buffers=0` (the kernel's socket buffers), `wifi-joined-scan=low|plain`
 (no cached answer; plain: no scan flags) and the kernel's `oneios-wifi-rssi=0` (no RSSI_CHANGED) each turn one change of

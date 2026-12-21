@@ -2670,6 +2670,10 @@ trait Radio: Send {
     fn reselect(&mut self) -> bool {
         false
     }
+    /// Snapshot from the supplicant's completion, without waiting on IP setup.
+    fn association(&self) -> Option<([u8; 6], u32)> {
+        None
+    }
     /// After `Joined`: address, routes, DNS, power save. The configured link, None without an address.
     fn configure(&mut self, ssid: &[u8], bssid: Option<[u8; 6]>) -> Option<InterfaceLink>;
     fn lease_deadline(&self) -> Option<Instant> {
@@ -3077,10 +3081,15 @@ impl Worker {
     // DHCP never tears down a healthy Wi-Fi association. Publish only actual IP address changes.
     fn update_address(&self, link: Option<&InterfaceLink>) {
         let (old, new, recovered) = self.ctl.with_live(|live| {
+            if !live.powered || live.link != LINK_UP || live.assoc_result != ASSOC_OK {
+                // Another join can be admitted on the command socket while DHCP
+                // finishes. Its result must stay pending until its own callback.
+                return (None, None, None);
+            }
             let old = live.ipv4;
             if let (None, Some(l)) = (old, link) {
-                // Initial DHCP can fail before configure() discovers the real BSSID
-                // and channel. Complete that association on the successful retry.
+                // A roam or a callback without a BSSID can require a correction
+                // once the driver reports its station information.
                 let prev_bssid = live.bssid;
                 live.set_up(l, live.keyed);
                 return (old, live.ipv4, Some((live.clone(), prev_bssid)));
@@ -3092,7 +3101,7 @@ impl Worker {
         });
         if let Some((st, prev_bssid)) = recovered {
             if st.bssid != prev_bssid {
-                self.remember_current_bss(&st);
+                self.remember_current_bss(st.bssid, &st.ssid);
                 self.ctl.post_80211(APPLE80211_M_BSSID_CHANGED, &[]);
             }
         }
@@ -3322,9 +3331,13 @@ impl Worker {
     fn supplicant_event(&mut self, ev: SupEvent) {
         match ev {
             SupEvent::Joined => {
+                let Some((ap, freq)) = self.radio.association() else { return };
                 let Some(p) = self.pending.take() else { return };
-                let link = self.radio.configure(&p.ssid, (p.bssid != [0; 6]).then_some(p.bssid));
-                self.joined(&p, link);
+                let bssid = if ap != [0; 6] { ap } else { p.bssid };
+                self.joined(&p, bssid, freq);
+                if let Some(link) = self.radio.configure(&p.ssid, (bssid != [0; 6]).then_some(bssid)) {
+                    self.update_address(Some(&link));
+                }
             }
             SupEvent::JoinFailed { status, code } => {
                 if self.pending.is_none() {
@@ -3362,44 +3375,36 @@ impl Worker {
         }
     }
 
-    fn remember_current_bss(&self, st: &LiveWifi) {
+    fn remember_current_bss(&self, bssid: [u8; 6], ssid: &[u8]) -> Option<(u32, i32)> {
         let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.current = cache.list.iter().find(|b| b.bssid == st.bssid && b.ssid.as_bytes() == st.ssid).cloned();
+        cache.current = cache.list.iter().find(|b| b.bssid == bssid && b.ssid.as_bytes() == ssid).cloned();
+        cache.current.as_ref().map(|b| (b.freq_mhz, b.rssi_dbm))
     }
 
-    /// A join that worked, in the hosted driver's order: the link for the network configuration, the join's
-    /// result, the network's name and access point, the Apple80211 link event, then the first signal record.
-    fn joined(&mut self, p: &Pending, link: Option<InterfaceLink>) {
+    /// Post link and association events as soon as authentication completes.
+    /// The address follows only when DHCP and the host route plan are ready.
+    fn joined(&mut self, p: &Pending, bssid: [u8; 6], freq: u32) {
+        let (scan_freq, rssi) = self.remember_current_bss(bssid, &p.ssid).unwrap_or_default();
         let st = self.ctl.with_live(|l| {
-            if let Some(link) = link.as_ref() {
-                l.set_up(link, p.keyed);
-            } else {
-                l.link = LINK_UP;
-                l.assoc_result = ASSOC_OK;
-                l.ssid = p.ssid.clone();
-                l.keyed = p.keyed;
-            }
+            l.link = LINK_UP;
+            l.assoc_result = ASSOC_OK;
+            l.ssid = p.ssid.clone();
+            l.keyed = p.keyed;
+            l.bssid = bssid;
+            l.freq_mhz = if freq > 0 { freq } else { scan_freq };
+            l.rssi_dbm = rssi;
             l.clone()
         });
-        self.remember_current_bss(&st);
-        logi!(
-            "ikernel: wifi control: join done: joined {} ({} MHz, {} dBm, {} Mb/s){}",
-            String::from_utf8_lossy(&st.ssid),
-            st.freq_mhz,
-            st.rssi_dbm,
-            st.tx_rate_mbps,
-            st.ipv4.map_or_else(|| ", no address".into(), |(ip, pfx)| format!(", {ip}/{pfx}"))
-        );
+        logi!("ikernel: wifi control: join done: associated ({} MHz), DHCP pending", st.freq_mhz);
         self.ctl.post_dl(KEV_DL_LINK_ON);
-        if let Some((ip, prefix)) = st.ipv4 {
-            self.ctl.post_inet(KEV_INET_NEW_ADDR, ip, prefix);
-        }
         self.post_assoc_done(ASSOC_OK, p.modern, st.bssid);
         self.ctl.post_80211(APPLE80211_M_SSID_CHANGED, &[]);
         self.ctl.post_80211(APPLE80211_M_BSSID_CHANGED, &[]);
         self.ctl.post_80211(APPLE80211_M_LINK_CHANGED, &link_event_payload(true, st.rssi_dbm, st.noise_dbm, false, 0));
-        self.signal_sent = Some((st.rssi_dbm, st.tx_rate_mbps));
-        self.ctl.post_80211(APPLE80211_M_RSSI_CHANGED, &lqm_payload(st.rssi_dbm, st.noise_dbm, st.tx_rate_mbps));
+        if (-126..0).contains(&st.rssi_dbm) {
+            self.signal_sent = Some((st.rssi_dbm, st.tx_rate_mbps));
+            self.ctl.post_80211(APPLE80211_M_RSSI_CHANGED, &lqm_payload(st.rssi_dbm, st.noise_dbm, st.tx_rate_mbps));
+        }
         self.next_sample = Some(Instant::now() + SIGNAL_PERIOD);
     }
 
@@ -3457,7 +3462,7 @@ impl Worker {
             (l.clone(), changed)
         });
         if changed {
-            self.remember_current_bss(&st);
+            self.remember_current_bss(st.bssid, &st.ssid);
             self.ctl.post_80211(APPLE80211_M_BSSID_CHANGED, &[]);
             self.signal_sent = None;
         }
@@ -3886,6 +3891,10 @@ impl Radio for RealRadio {
 
     fn reselect(&mut self) -> bool {
         self.supplicant.as_mut().is_some_and(Supplicant::try_unpin_and_reselect)
+    }
+
+    fn association(&self) -> Option<([u8; 6], u32)> {
+        self.supplicant.as_ref()?.association()
     }
 
     fn configure(&mut self, ssid: &[u8], bssid: Option<[u8; 6]>) -> Option<InterfaceLink> {
@@ -4566,6 +4575,7 @@ mod tests {
         sink: Arc<SupSink>,
         scan: Vec<ScannedBss>,
         wrong_password_ssid: Vec<u8>,
+        address_ready: Option<std::sync::mpsc::Receiver<()>>,
     }
 
     impl FakeRadio {
@@ -4575,6 +4585,9 @@ mod tests {
     }
 
     impl Radio for FakeRadio {
+        fn association(&self) -> Option<([u8; 6], u32)> {
+            Some(([0; 6], 0))
+        }
         fn reselect(&mut self) -> bool {
             self.note("automatic".into());
             true
@@ -4603,6 +4616,9 @@ mod tests {
         }
         fn configure(&mut self, ssid: &[u8], bssid: Option<[u8; 6]>) -> Option<InterfaceLink> {
             self.note(format!("configure {}", String::from_utf8_lossy(ssid)));
+            if let Some(ready) = self.address_ready.take() {
+                ready.recv_timeout(Duration::from_secs(5)).expect("test did not release DHCP");
+            }
             Some(InterfaceLink {
                 ifname: "wlan0".into(),
                 ip: Ipv4Addr::new(192, 168, 7, 20),
@@ -4645,6 +4661,7 @@ mod tests {
                 sink: SupSink::new(),
                 scan: Vec::new(),
                 wrong_password_ssid: Vec::new(),
+                address_ready: None,
             }),
             pending: None,
             reuse_done_at: None,
@@ -4693,6 +4710,7 @@ mod tests {
                 sink: SupSink::new(),
                 scan: Vec::new(),
                 wrong_password_ssid: Vec::new(),
+                address_ready: None,
             }),
             pending: None,
             reuse_done_at: None,
@@ -4708,7 +4726,7 @@ mod tests {
             keyed: true,
         };
         worker.store_scan(vec![ScannedBss { ssid: "Home".into(), bssid: [7; 6], ..ScannedBss::default() }], true);
-        worker.joined(&p, None);
+        worker.joined(&p, [0; 6], 0);
         assert!(ctl.live_snapshot().ipv4.is_none());
         let link = worker.radio.configure(&p.ssid, None).unwrap();
         worker.update_address(Some(&link));
@@ -4719,6 +4737,16 @@ mod tests {
         worker.update_address(None);
         assert_eq!(ctl.live_snapshot().link, LINK_UP);
         assert!(ctl.live_snapshot().ipv4.is_none());
+        // Delayed callbacks and address completion may race the next join.
+        worker.supplicant_event(SupEvent::Joined);
+        worker.supplicant_event(SupEvent::JoinFailed { status: onebridges::wifi::proto::OW_JOIN_AUTH, code: 15 });
+        assert_eq!(ctl.live_snapshot().assoc_result, ASSOC_OK);
+        let next = jreq(b"New", KEY_PASSPHRASE, b"test-only", true);
+        assert_eq!(ctl.request(-1, CTL_OP_JOIN, &next.encode()).unwrap().0, 0);
+        let before = ctl.live_snapshot();
+        assert_eq!(before.assoc_result, ASSOC_RUNNING);
+        worker.update_address(Some(&link));
+        assert_eq!(ctl.live_snapshot(), before);
         assert_eq!(*log.lock().unwrap(), ["configure Home"]);
     }
 
@@ -4730,7 +4758,13 @@ mod tests {
         sink.forward_to(&ctl);
         let mut worker = Worker {
             ctl: ctl.clone(),
-            radio: Box::new(FakeRadio { log: log.clone(), sink, scan: Vec::new(), wrong_password_ssid: Vec::new() }),
+            radio: Box::new(FakeRadio {
+                log: log.clone(),
+                sink,
+                scan: Vec::new(),
+                wrong_password_ssid: Vec::new(),
+                address_ready: None,
+            }),
             pending: None,
             reuse_done_at: None,
             next_sample: None,
@@ -4859,11 +4893,13 @@ mod tests {
             bss("Home", 1, vec![0, 4, b'H', b'o', b'm', b'e']),
             bss("Cafe", 2, vec![0, 4, b'C', b'a', b'f', b'e']),
         ];
+        let (release_address, address_ready) = std::sync::mpsc::channel();
         let radio = Box::new(FakeRadio {
             log: log.clone(),
             sink: sink.clone(),
             scan: scan.clone(),
             wrong_password_ssid: b"Locked".to_vec(),
+            address_ready: Some(address_ready),
         });
         // Clean unassociated handoff: powered ON, LINK_IDLE, no inherited Android SSID or IPv4.
         let initial = LiveWifi::from_link(true, None, false, Some([2; 6]), *b"IN");
@@ -4909,7 +4945,8 @@ mod tests {
             "GET_SCAN must include at least the reuse delay in the BSS age"
         );
 
-        // JOIN (open, 656-byte layout): link on, address, ASSOC_DONE(1), names, link up, the first signal record.
+        // The supplicant has finished, but DHCP is still blocked. Settings must
+        // receive the association even when no address is ready yet.
         let mut join = jreq(b"Cafe", KEY_NONE, &[], true);
         join.bssid = [2; 6];
         assert_eq!(call(&cmd, CTL_OP_JOIN, &join.encode()).0, 0);
@@ -4919,7 +4956,6 @@ mod tests {
             order,
             vec![
                 (1, KEV_DL_LINK_ON),
-                (1, KEV_INET_NEW_ADDR),
                 (6, APPLE80211_M_ASSOC_DONE),
                 (6, APPLE80211_M_SSID_CHANGED),
                 (6, APPLE80211_M_BSSID_CHANGED),
@@ -4927,16 +4963,27 @@ mod tests {
                 (6, APPLE80211_M_RSSI_CHANGED),
             ]
         );
-        assert_eq!(ev[1].3[24..28], [192, 168, 7, 20]);
-        assert_eq!(ev[2].3.len(), 16 + ASSOC_EVENT27_SIZE);
-        assert_eq!(le_u32(&ev[2].3, 16 + 0x214), u32::from(ASSOC_OK));
-        assert_eq!(ev[5].3[16], 0, "LINK_CHANGED up");
-        assert_eq!(ev[6].3.len(), 16 + LQM_SIZE);
-        assert_eq!(le_u32(&ev[6].3, 16 + 4) as i32, -40);
+        assert_eq!(ev[1].3.len(), 16 + ASSOC_EVENT27_SIZE);
+        assert_eq!(le_u32(&ev[1].3, 16 + 0x214), u32::from(ASSOC_OK));
+        assert_eq!(ev[1].3[16..22], [2; 6]);
+        assert_eq!(ev[4].3[16], 0, "LINK_CHANGED up");
+        assert_eq!(ev[5].3.len(), 16 + LQM_SIZE);
+        assert_eq!(le_u32(&ev[5].3, 16 + 4) as i32, -40);
+        let before = LiveWifi::decode(&call(&cmd, CTL_OP_GET_STATE, &[]).1).unwrap();
+        assert_eq!((before.link, before.assoc_result, before.bssid), (LINK_UP, ASSOC_OK, [2; 6]));
+        assert_eq!(before.freq_mhz, 5180);
+        assert!(before.ipv4.is_none() && before.gateway.is_none() && before.dns.is_empty());
+        assert_eq!(le_u32(&call(&cmd, CTL_OP_CURRENT_BSS, &[]).1, 4), 1);
+        release_address.send(()).unwrap();
+        let address = next_event(&all);
+        assert_eq!((address.0, address.1, address.2), (KEV_NETWORK_CLASS, KEV_INET_SUBCLASS, KEV_INET_NEW_ADDR));
+        assert_eq!(address.3[24..28], [192, 168, 7, 20]);
         let (_, st) = call(&cmd, CTL_OP_GET_STATE, &[]);
         let st = LiveWifi::decode(&st).unwrap();
         assert_eq!((st.link, st.assoc_result, st.ssid.as_slice()), (LINK_UP, ASSOC_OK, &b"Cafe"[..]));
         assert_eq!((st.ipv4, st.tx_rate_mbps, st.freq_mhz), (Some((Ipv4Addr::new(192, 168, 7, 20), 24)), 1200, 5180));
+        assert_eq!(st.gateway, Some(Ipv4Addr::new(192, 168, 7, 1)));
+        assert_eq!(st.dns, vec![Ipv4Addr::new(192, 168, 7, 1)]);
         assert_eq!(
             codes_until(&wifi, (KEV_IEEE80211_CLASS, APPLE80211_M_RSSI_CHANGED))
                 .iter()

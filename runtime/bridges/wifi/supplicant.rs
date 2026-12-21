@@ -397,14 +397,21 @@ struct JoinState {
     not_found: u32,
     shown: u32,
     frequency: i32,
+    bssid: [u8; 6],
 }
 
 impl JoinState {
+    fn association(&self) -> Option<([u8; 6], u32)> {
+        self.joined.then_some((self.bssid, self.frequency.max(0) as u32))
+    }
+
     fn start_selection(&mut self) {
         self.joining = true;
         self.joined = false;
         self.reached = 0;
         self.not_found = 0;
+        self.bssid = [0; 6];
+        self.frequency = 0;
     }
 
     // The worker can retry a scan timeout or the two no-network callbacks.
@@ -518,6 +525,9 @@ impl Shared {
             }
             match e.kind {
                 CB_STATE_CHANGED | CB_SUPPLICANT_STATE_CHANGED => {
+                    if e.state >= ST_ASSOCIATED && e.bssid != [0; 6] && e.bssid[0] & 1 == 0 {
+                        s.bssid = e.bssid;
+                    }
                     if e.frequency > 0 {
                         s.frequency = e.frequency;
                     }
@@ -999,6 +1009,12 @@ impl Supplicant {
         self.shared.lock().frequency.max(0) as u32
     }
 
+    /// The selected AP as soon as the vendor reports COMPLETED. No Binder or
+    /// netlink query on the path from the callback to the guest's ASSOC_DONE.
+    pub fn association(&self) -> Option<([u8; 6], u32)> {
+        self.shared.lock().association()
+    }
+
     /// The interface's address, its networks' ids (at most `max`) and the signal poll; for the tool.
     pub fn status(&self, max: usize) -> Result<Status, i32> {
         let iface = self.iface.ok_or(-libc::ENODEV)?;
@@ -1364,6 +1380,34 @@ mod tests {
         e[6 + 2 + 6] = 200; // a pairwise count past the element
         let s = security_parse(&e);
         assert!(s.rsn && !s.psk && !s.ccmp);
+    }
+
+    #[test]
+    fn association_snapshot_uses_only_the_current_completed_selection() {
+        let mut shared = joining();
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.events = Some(Box::new(move |e| tx.send(e).unwrap()));
+        let mut event = SupEvent {
+            kind: CB_SUPPLICANT_STATE_CHANGED,
+            state: ST_ASSOCIATED,
+            bssid: [2; 6],
+            frequency: 5220,
+            ..Default::default()
+        };
+        shared.callback(&event);
+        assert!(shared.lock().association().is_none());
+        event.state = ST_COMPLETED;
+        event.frequency = 0; // older callback contains no frequency
+        event.bssid = [0; 6];
+        shared.callback(&event);
+        shared.callback(&event);
+        assert_eq!(shared.lock().association(), Some(([2; 6], 5220)));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Joined]);
+        shared.callback(&SupEvent { kind: CB_DISCONNECTED, code: 3, ..Default::default() });
+        assert!(shared.lock().association().is_none());
+        shared.lock().start_selection();
+        shared.callback(&event);
+        assert_eq!(shared.lock().association(), Some(([0; 6], 0)), "no stale AP or band");
     }
 
     // test_wifi.c test_callbacks: the supplicant's callbacks decoded

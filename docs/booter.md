@@ -2927,7 +2927,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   including after a long AOD interval. A stale entry forces discovery. The worker
   indexes children by parent and skips processes already visited. See the
   [scan timings and phone checks](gpu.md#native-aod-input-and-wake-latency).
-- Native network (`net_uplink.rs`): Wi-Fi association and DHCP use separate deadlines. If the
+- Native network (`net_uplink.rs`) reports [Wi-Fi association](hardware.md#native-wi-fi-join-results)
+  as soon as the supplicant completes the join. DHCP has a separate deadline and
+  sends the address event after configuring the lease and routing. If the
   initial address request fails, the radio worker retries after 500 ms with exponential backoff
   up to 15 seconds. Link loss or power-off cancels the deadline. No second supplicant join is
   sent. Normal lease renewal and rebinding use the acknowledged T1 and T2 deadlines.
