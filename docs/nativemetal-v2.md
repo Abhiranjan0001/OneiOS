@@ -64,3 +64,28 @@ Run on the Tab S9 (SM-X710, One UI, no iOS session; 2026-12-21, CI run 508547295
 Logs: `out/session-logs/2026-12-21-x710-nativemetal-v2-kgsl/`. Not yet done: UBWC (refused; KGSL's UBWC mode
 is not queried yet), external imports (IOSurfaces), and the V2 Metal bundle itself for iPadOS 27 in place of
 `NativeAdrenoMetal.bundle`.
+
+## Inside iOS: V2's `backend-xnu-adreno` against our NativeAdreno host
+
+Compared 2026-12-21 (code reading, not booted). V2's in-guest backend speaks UniXNU/Adreno740's `NativeAdrenoABI.h`
+v2, the same header our host decodes (`runtime/ikernel-gpuhost/src/native_adreno.rs`, from Adreno740 `0bd6c5e`):
+
+| | V2 `backend-xnu-adreno` | Our iKernel + gpuhost |
+|---|---|---|
+| Open | `IOServiceOpen(accelerator, 'AG' 0x4147)` on the port Metal hands the bundle | `runtime/ikernel/src/native_adreno.rs` `OPEN_TYPE = 0x4147` |
+| Tunnel | `{'NTNL', method}` header on a probed selector, probe method `0xffffffff` | `untunnel` strips `'NTNL'`; selector `u32::MAX` answers the probe |
+| Struct sizes | `abi.rs` static asserts (Submit 3104, Scoped 3872, Flex 48 + 24 n <= 4080) | the same constants |
+| Methods 1-16, 21 | used | served (`native_adreno_link.rs`) |
+| 17 `SET_PRIORITY` | called by `nm_v2_device_set_priority`; an error is returned, not fatal | unsupported |
+| 18 `NOTE` | diagnostics | unsupported |
+| 19 `SUBMIT_MANIFEST` | falls back to method 5 on `kIOReturnUnsupported` | unsupported (that reply) |
+| 20 `GET_SURFACE_GEN` | one caller | unsupported |
+| Status page (`PARAMS_STATUS_PAGE`) | used only when advertised | not advertised: V2 polls `GET_STATUS` |
+| Flex submit (`PARAMS_SUBMIT_MANIFEST_FLEX`) | used when advertised | advertised and served |
+
+So V2's bundle should drive our existing host as it is; inside iOS the GPU work goes through our host's own
+KGSL code (`native_adreno_kgsl.rs`), not through `backend-android-kgsl` (that one serves the Android-side harness).
+What is left: answer 17 and 18 (success, priority mapped to the KGSL context), build the V2 bundle
+(`objc/NativeAdrenoMetalV2`, `cpp/air-to-nir`, `native-metal-v2-ffi`) for iPadOS 27 with xtool, check its
+QuartzCore and `CAWindowServerDisplay` hooks against the iPad's shared cache, and load it in place of
+`NativeAdrenoMetal.bundle` for one app (`native-adreno-apps`).
