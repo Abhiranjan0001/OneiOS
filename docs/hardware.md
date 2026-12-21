@@ -6568,6 +6568,11 @@ the bridge could inspect the panel. The model check now skips partial
 characters and the test reaches the LTPO `vrr_lfd` marker. This covers
 detection only. No new panel was tested on a phone.
 
+The fake `SAMSUNG_PLS_LCD_1080P` panel also reproduced a false OLED
+match. `AMS` inside the vendor name no longer counts as a panel code.
+The host test verifies that the LCD powers off, ignores late AOD levels
+and restores its brightness on wake. `Samsung_AMS643YE01` still matches.
+
 The same host replay on a 1–127 Treble backlight found that the default
 squared dim ceiling itself rounded to 1. On such short OLED ranges the
 default uses the first distinct step when it is at most 1% of the range.

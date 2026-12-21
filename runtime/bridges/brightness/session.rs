@@ -1203,12 +1203,17 @@ fn model_is_known_oled(model: &str, device: &str) -> bool {
 
 fn panel_name_indicates_oled(text: &str) -> Option<bool> {
     let upper = text.to_ascii_uppercase();
+    // Match Samsung panel families such as AMS643 and AMB655 at the
+    // start of a model token. The vendor name SAMSUNG also contains AMS.
+    let samsung_oled = upper.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|part| {
+        part.strip_prefix("AMS")
+            .or_else(|| part.strip_prefix("AMB"))
+            .is_some_and(|tail| tail.as_bytes().first().is_none_or(u8::is_ascii_digit))
+    });
     if upper.contains("OLED")
-        || upper.contains("AMOLED")
         || upper.contains("LTPO")
         || upper.contains("S6E")
-        || upper.contains("AMB")
-        || upper.contains("AMS")
+        || samsung_oled
         || upper.contains("EA8")
         || upper.contains("NT37")
         || upper.contains("ANA67")
@@ -1440,6 +1445,19 @@ fn poll_in(file: &File, timeout_ms: i32) -> Ready {
 #[cfg(test)]
 mod panel_write_tests {
     use super::*;
+
+    #[test]
+    fn panel_family_is_distinct_from_the_vendor_name() {
+        for text in ["SAMSUNG", "samsung_panel", "ambient"] {
+            assert_eq!(panel_name_indicates_oled(text), None, "{text}");
+        }
+        for text in ["BOE_IPS_LCD_1080P", "SAMSUNG_PLS_LCD", "samsung-tft"] {
+            assert_eq!(panel_name_indicates_oled(text), Some(false), "{text}");
+        }
+        for text in ["Samsung_AMS643YE01", "amb655x", "SAMSUNG S6E3HC4", "AMOLED", "LTPO"] {
+            assert_eq!(panel_name_indicates_oled(text), Some(true), "{text}");
+        }
+    }
 
     fn panel(file: File, node: &str) -> Panel {
         Panel {

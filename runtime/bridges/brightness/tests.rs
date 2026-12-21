@@ -959,9 +959,9 @@ fn oled_aod_gating_and_three_state_power_transitions() {
     touch_node(&sec, "tsp", "sec_touchscreen\n", false);
     put(&tsp, "cmd", "");
 
-    // 1. Non-OLED LCD panel (no OLED model, lcd_type=BOE_IPS_LCD): AOD is disabled and DisplayPower::Aod safely
+    // 1. Non-OLED LCD panel (no OLED model, lcd_type=SAMSUNG_PLS_LCD): AOD is disabled and DisplayPower::Aod safely
     // falls back to Off (backlight floored, touch IC asleep with DT2W).
-    put(&lcd, "lcd_type", "BOE_IPS_LCD_1080P\n");
+    put(&lcd, "lcd_type", "SAMSUNG_PLS_LCD_1080P\n");
     let trace = Trace::default();
     let lcd_opts = Options {
         backlight_dir: Some(tmp.0.clone()),

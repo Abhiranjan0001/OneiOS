@@ -268,3 +268,6 @@ The known-model check accepts UTF-8 device names. If a prefix would
 end inside a character, the bridge skips that prefix and continues
 checking the panel. A model name outside the list still needs OLED or
 LTPO evidence such as a `vrr_lfd` node to enable AOD automatically.
+When reading panel names, `AMS` and `AMB` must identify a panel family
+(for example `AMS643YE01`). A vendor name such as `SAMSUNG` alone
+does not establish OLED support.
