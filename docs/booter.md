@@ -2949,6 +2949,11 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   initial address request fails, the radio worker retries after 500 ms with exponential backoff
   up to 15 seconds. Link loss or power-off cancels the deadline. No second supplicant join is
   sent. Normal lease renewal and rebinding use the acknowledged T1 and T2 deadlines.
+  An accepted Control Center disconnect clears the current network before
+  the command reply. The Settings switch also changes the radio's logical
+  power and clears discovery on power-off. The worker performs the matching
+  radio operations in order. If a power change fails it reconciles the
+  visible switch unless a newer request supersedes it.
   [Temporary AP selection](port-handoff/boot41-bssid.md) lasts only through association.
   A protected network with a fresh, strong 5 GHz candidate can use it for an automatic join.
   If iOS supplies a WPA2 key without naming an AP, a stronger SAE-only radio

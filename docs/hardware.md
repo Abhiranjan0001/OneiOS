@@ -310,6 +310,26 @@ now looks for a fresh protected RSN entry advertising PSK and CCMP or
 GCMP, excluding WPA1, TKIP, enterprise and OWE entries. Android still
 chooses the AP. It receives the original key once. An explicit AP request,
 a password for SAE, or an SAE-only network keeps its existing policy.
+
+### Control Center and Wi-Fi Settings
+
+[Control Center disconnects from a network](https://support.apple.com/en-us/102412)
+while the Wi-Fi switch in Settings controls power. The host used to
+acknowledge a disconnect and wait for its worker to finish DHCP before
+clearing the association. A second control socket still read link 5,
+result 1 and the old network name. The host now clears the AP, address,
+gateway, DNS and successful result before replying. Subscribers receive
+one link-down sequence. The scan list and radio stay available. Powering
+off also clears discovery and cancels old scans and joins. The
+[guest state queries](port-handoff/wifi-control-center.md) distinguish
+an AP in discovery from the one currently associated.
+
+The host regression uses separate command sockets and a third socket
+for events. It covers a disconnect during delayed address configuration,
+another disconnect, a full power cycle, rejoining and a final leave with
+a lease. All 22 network-control tests passed in 32 runs. Phone not booted.
+Check that one tap removes the checkmark and a second client sees the
+same association after reconnecting.
 This case has host test coverage only.
 
 **Switches (2026-11-23, docs/switches.md):** `wifi-ring-wait=0` (a frame for iOS on a full ring is dropped at once),

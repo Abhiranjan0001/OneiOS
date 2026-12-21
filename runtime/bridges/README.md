@@ -62,6 +62,9 @@ The [guest join result](../../docs/hardware.md#native-wi-fi-join-results) comes 
 control reply, even if iOS read the previous state just before the completion event.
 On a wildcard join, a WPA2 key can use a matching recent RSN access point
 when another band with the same name requires SAE. No key is tried as a password.
+A [Control Center disconnect](../../docs/port-handoff/wifi-control-center.md)
+clears the associated network and its address before replying to iOS. Other
+clients can still see the scan list. A power-off in Settings clears both.
 The [native AWDL scheduler](../../docs/port-handoff/boot42-awdl.md) reduces idle
 retunes during a station transfer. On the [S24 Ultra](../../docs/port-handoff/boot43-awdl.md)
 it also releases a shared radio between passive surveys. The adapter marks the

@@ -2348,6 +2348,8 @@ impl LiveWifi {
 
     fn set_down(&mut self) {
         self.link = if self.powered { LINK_IDLE } else { LINK_OFF };
+        self.assoc_result = 0;
+        self.keyed = false;
         self.ssid.clear();
         self.bssid = [0; 6];
         self.freq_mhz = 0;
@@ -2706,6 +2708,12 @@ enum Cmd {
     Sup(u64, SupEvent),
 }
 
+impl Cmd {
+    fn ends_association(&self) -> bool {
+        matches!(self, Self::Disconnect | Self::Power(false))
+    }
+}
+
 #[derive(Default)]
 struct ScanCache {
     // CURRENT_NETWORK must keep the associated AP's RSN and capabilities even when
@@ -2849,13 +2857,72 @@ impl Ctl {
         self.cv.notify_all();
     }
 
-    /// A single worker processes the commands in order. Any JOIN still in
-    /// the queue replaces this attempt. Keep admission and publication of
+    /// A single worker processes the commands in order. Any new join, leave
+    /// or power-off supersedes this attempt. Keep admission and publication of
     /// the result mutually exclusive, including the nonblocking event send.
     /// Never hold this guard over a radio call, DHCP or another enqueue.
     fn join_publication(&self) -> Option<MutexGuard<'_, VecDeque<Cmd>>> {
         let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        (!queue.iter().any(|c| matches!(c, Cmd::Join(_)))).then_some(queue)
+        (!queue.iter().any(|c| c.ends_association() || matches!(c, Cmd::Join(_)))).then_some(queue)
+    }
+
+    /// Acknowledge a guest power or disconnect request against the same state
+    /// used by GET_STATE and CURRENT_BSS. The worker may be waiting for DHCP.
+    /// The control thread never waits for the supplicant to dismantle a link.
+    fn request_link_change(&self, power: Option<bool>) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.clear_link(power, false, 0) {
+            queue.push_back(power.map_or(Cmd::Disconnect, Cmd::Power));
+            drop(queue);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Called under the command queue lock. None disconnects the current
+    /// network but leaves the radio and the scan list available to iOS.
+    fn clear_link(&self, power: Option<bool>, involuntary: bool, reason: u32) -> bool {
+        let Some(old) = self.with_live(|live| {
+            match power {
+                Some(on) if live.powered == on => return None,
+                None if !matches!(live.link, LINK_UP | LINK_AUTH | LINK_ASSOC) => return None,
+                _ => {}
+            }
+            let old = live.clone();
+            if let Some(on) = power {
+                live.powered = on;
+            }
+            live.set_down();
+            Some(old)
+        }) else {
+            return false;
+        };
+        {
+            let mut cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.current = None;
+            if power == Some(false) {
+                *cache = ScanCache { generation: cache.generation.wrapping_add(1), ..Default::default() };
+            }
+        }
+        if old.link == LINK_UP {
+            self.post_left(&old, involuntary, reason);
+        }
+        if power.is_some() {
+            self.post_80211(APPLE80211_M_POWER_CHANGED, &[]);
+        }
+        true
+    }
+
+    fn post_left(&self, old: &LiveWifi, involuntary: bool, reason: u32) {
+        self.post_80211(APPLE80211_M_SSID_CHANGED, &[]);
+        self.post_80211(APPLE80211_M_BSSID_CHANGED, &[]);
+        self.post_dl(KEV_DL_LINK_OFF);
+        if let Some((ip, prefix)) = old.ipv4 {
+            self.post_inet(KEV_INET_ADDR_DELETED, ip, prefix);
+        }
+        self.post_80211(
+            APPLE80211_M_LINK_CHANGED,
+            &link_event_payload(false, old.rssi_dbm, old.noise_dbm, involuntary, reason),
+        );
     }
 
     /// Sends one kernel event to every subscriber whose filter takes it. Never blocks: a subscriber whose socket is
@@ -2921,7 +2988,7 @@ impl Ctl {
             }
             CTL_OP_SET_POWER => {
                 let on = payload.first().copied().unwrap_or(0) != 0;
-                self.enqueue(Cmd::Power(on));
+                self.request_link_change(Some(on));
                 Some((0, Vec::new()))
             }
             CTL_OP_SCAN => {
@@ -2984,7 +3051,7 @@ impl Ctl {
                 Some((0, Vec::new()))
             }
             CTL_OP_DISCONNECT => {
-                self.enqueue(Cmd::Disconnect);
+                self.request_link_change(None);
                 Some((0, Vec::new()))
             }
             CTL_OP_SCAN_CLEAR => {
@@ -3066,6 +3133,16 @@ impl Worker {
     }
 
     fn handle(&mut self, cmd: Cmd) {
+        // Discard work made obsolete while the worker was doing radio I/O.
+        // A new scan or join *after* power-on is behind the power commands.
+        if matches!(cmd, Cmd::Scan(_) | Cmd::ScanReused | Cmd::Join(_)) {
+            let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if queue.iter().any(|c| matches!(c, Cmd::Power(false)))
+                || (matches!(cmd, Cmd::Join(_)) && queue.iter().any(Cmd::ends_association))
+            {
+                return;
+            }
+        }
         match cmd {
             Cmd::Power(on) => self.power(on),
             Cmd::Scan(ssid) => self.scan(ssid.as_deref()),
@@ -3105,11 +3182,14 @@ impl Worker {
         }
         if self.reuse_done_at.is_some_and(|t| t <= now) {
             self.reuse_done_at = None;
-            let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.busy = false;
-            cache.generation = cache.generation.wrapping_add(1); // every reader starts the list again
-            drop(cache);
-            self.ctl.post_80211(APPLE80211_M_SCAN_DONE, &[]);
+            let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if !queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
+                let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
+                cache.busy = false;
+                cache.generation = cache.generation.wrapping_add(1); // every reader starts the list again
+                drop(cache);
+                self.ctl.post_80211(APPLE80211_M_SCAN_DONE, &[]);
+            }
         }
         if self.next_sample.is_some_and(|t| t <= now) {
             self.sample();
@@ -3124,6 +3204,7 @@ impl Worker {
 
     // DHCP never tears down a healthy Wi-Fi association. Publish only actual IP address changes.
     fn update_address(&self, link: Option<&InterfaceLink>) {
+        let Some(_admission) = self.ctl.join_publication() else { return };
         let (old, new, recovered) = self.ctl.with_live(|live| {
             if !live.powered || live.link != LINK_UP || live.assoc_result != ASSOC_OK {
                 // Another join can be admitted on the command socket while DHCP
@@ -3160,47 +3241,21 @@ impl Worker {
     }
 
     fn power(&mut self, on: bool) {
-        let was = self.ctl.with_live(|l| l.powered);
-        if was == on {
-            return; // a set to the state it has says nothing (each POWER_CHANGED makes wifid redraw its clients)
-        }
         if !on {
-            if self.pending.is_some() {
-                self.radio.leave();
-                self.join_failed(ASSOC_FAILED);
-            } else if self.ctl.with_live(|l| l.link == LINK_UP) {
-                self.radio.leave();
-                self.left(false, 0);
-            }
-            if let Err(e) = self.radio.power(false) {
-                loge!("ikernel: wifi control: power off: errno {}", -e);
-            }
-            self.ctl.with_live(|l| {
-                l.powered = false;
-                l.set_down();
-            });
             self.reuse_done_at = None;
-            let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.list.clear();
-            cache.stored_at = None;
-            cache.generation = cache.generation.wrapping_add(1);
-            cache.good_until = None;
-            cache.busy = false;
-            drop(cache);
-            logi!("ikernel: wifi control: power 0");
-            self.ctl.post_80211(APPLE80211_M_POWER_CHANGED, &[]);
+            self.retire_association();
+        }
+        if let Err(e) = self.radio.power(on) {
+            loge!("ikernel: wifi control: power {}: errno {}", u8::from(on), -e);
+            // Reconcile a failed transition unless the guest has already
+            // requested another. Never restore the identity of a former AP.
+            let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if !queue.iter().any(|c| matches!(c, Cmd::Power(_))) {
+                self.ctl.clear_link(Some(!on), false, 0);
+            }
             return;
         }
-        if let Err(e) = self.radio.power(true) {
-            loge!("ikernel: wifi control: power on: errno {}", -e);
-            return;
-        }
-        self.ctl.with_live(|l| {
-            l.powered = true;
-            l.set_down();
-        });
-        logi!("ikernel: wifi control: power 1");
-        self.ctl.post_80211(APPLE80211_M_POWER_CHANGED, &[]);
+        logi!("ikernel: wifi control: power {}", u8::from(on));
     }
 
     fn store_scan(&self, list: Vec<ScannedBss>, good: bool) -> usize {
@@ -3231,6 +3286,10 @@ impl Worker {
             }
         });
         let result = self.radio.scan(ssid);
+        let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
+            return;
+        }
         self.ctl.with_live(|l| {
             if l.link == LINK_SCANNING {
                 l.link = LINK_IDLE;
@@ -3256,14 +3315,15 @@ impl Worker {
             return false;
         }
         p.bssid = [0; 6];
-        self.ctl.with_live(|l| l.bssid = [0; 6]);
+        if let Some(_admission) = self.ctl.join_publication() {
+            self.ctl.with_live(|l| l.bssid = [0; 6]);
+        }
         logi!("ikernel: wifi control: AP unavailable before authentication, automatic selection");
         true
     }
 
     fn join(&mut self, req: JoinRequest) {
-        // SET_POWER is asynchronous. A join admitted before the worker turned the radio off
-        // must still finish the guest request without starting the supplicant.
+        // A request admitted during power-up can outlive a failed radio start.
         if !self.ctl.with_live(|l| l.powered) {
             self.publish_failure(ASSOC_FAILED, req.modern, req.bssid);
             return;
@@ -3314,13 +3374,15 @@ impl Worker {
         join.wipe();
         match rc {
             Ok(()) => {
-                self.ctl.with_live(|l| {
-                    l.link = LINK_AUTH;
-                    l.assoc_result = ASSOC_RUNNING;
-                    l.ssid = ssid.clone();
-                    l.bssid = bssid;
-                    l.keyed = keyed;
-                });
+                if let Some(_admission) = self.ctl.join_publication() {
+                    self.ctl.with_live(|l| {
+                        l.link = LINK_AUTH;
+                        l.assoc_result = ASSOC_RUNNING;
+                        l.ssid = ssid.clone();
+                        l.bssid = bssid;
+                        l.keyed = keyed;
+                    });
+                }
                 let now = Instant::now();
                 let reselect_at = prefer.then_some(now + AP_SEARCH);
                 self.pending = Some(Pending { ssid, bssid, deadline: now + JOIN_TIMEOUT, reselect_at, modern, keyed });
@@ -3340,8 +3402,8 @@ impl Worker {
     fn publish_failure(&self, result: u8, modern: bool, bssid: [u8; 6]) {
         let Some(_admission) = self.ctl.join_publication() else { return };
         self.ctl.with_live(|l| {
-            l.assoc_result = result;
             l.set_down();
+            l.assoc_result = result;
         });
         logi!("ikernel: wifi control: join failed (result {})", result);
         self.post_assoc_done(result, modern, bssid);
@@ -3355,18 +3417,22 @@ impl Worker {
         }
     }
 
+    fn retire_association(&mut self) {
+        self.next_sample = None;
+        self.signal_sent = None;
+        if let Some(p) = self.pending.take() {
+            // A canceled join should end its wait, without changing the
+            // idle state or posting an event for a replacement request.
+            if let Some(_admission) = self.ctl.join_publication() {
+                self.post_assoc_done(ASSOC_FAILED, p.modern, p.bssid);
+            }
+        }
+    }
+
     fn disconnect(&mut self) {
-        if self.pending.is_some() {
-            logi!("ikernel: wifi control: leave (a join cut short)");
-            self.radio.leave();
-            self.join_failed(ASSOC_FAILED);
-            return;
-        }
-        if self.ctl.with_live(|l| l.link == LINK_UP) {
-            logi!("ikernel: wifi control: leave");
-            self.radio.leave();
-            self.left(false, 0);
-        }
+        logi!("ikernel: wifi control: leave");
+        self.retire_association();
+        self.radio.leave();
     }
 
     fn supplicant_event(&mut self, ev: SupEvent) {
@@ -3456,26 +3522,20 @@ impl Worker {
         self.next_sample = Some(Instant::now() + SIGNAL_PERIOD);
     }
 
-    /// The joined network went away (a leave, the link's loss, power off): the events a driver sends.
+    /// The driver lost this network or left it to start a new join.
     fn left(&mut self, involuntary: bool, reason: u32) {
-        self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).current = None;
-        let old = self.ctl.with_live(|l| {
-            let old = l.clone();
-            l.set_down();
-            old
-        });
         self.next_sample = None;
         self.signal_sent = None;
-        self.ctl.post_80211(APPLE80211_M_SSID_CHANGED, &[]);
-        self.ctl.post_80211(APPLE80211_M_BSSID_CHANGED, &[]);
-        self.ctl.post_dl(KEV_DL_LINK_OFF);
-        if let Some((ip, prefix)) = old.ipv4 {
-            self.ctl.post_inet(KEV_INET_ADDR_DELETED, ip, prefix);
+        let _queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.ctl.with_live(|l| l.link == LINK_UP) {
+            self.ctl.clear_link(None, involuntary, reason);
+            if !involuntary {
+                // The worker voluntarily leaves only to replace the AP.
+                // A disconnect during the upcoming radio call must still
+                // be able to cancel the replacement.
+                self.ctl.with_live(|l| l.link = LINK_AUTH);
+            }
         }
-        self.ctl.post_80211(
-            APPLE80211_M_LINK_CHANGED,
-            &link_event_payload(false, old.rssi_dbm, old.noise_dbm, involuntary, reason),
-        );
     }
 
     fn sample(&mut self) {
@@ -3490,6 +3550,7 @@ impl Worker {
             self.left(true, 0);
             return;
         }
+        let Some(_admission) = self.ctl.join_publication() else { return };
         let (st, changed) = self.ctl.with_live(|l| {
             let changed = info.bssid.is_some_and(|b| b != l.bssid && b != [0; 6] && b[0] & 1 == 0);
             if changed {
@@ -4910,7 +4971,9 @@ mod tests {
         worker.supplicant_event(missing());
         worker.supplicant_event(SupEvent::Joined);
         assert_eq!(ctl.live_snapshot().bssid, [7; 6], "report the actual AP after fallback");
-        worker.disconnect();
+        assert_eq!(ctl.request(-1, CTL_OP_DISCONNECT, &[]).unwrap().0, 0);
+        let disconnect = ctl.queue.lock().unwrap().pop_front().unwrap();
+        worker.handle(disconnect);
         assert_eq!(ctl.live_snapshot().rssi_dbm, 0);
         let events = log.lock().unwrap();
         assert_eq!(events.iter().filter(|e| e.as_str() == "automatic").count(), 2);
@@ -4984,29 +5047,77 @@ mod tests {
         };
         worker.store_scan(vec![ScannedBss::default()], true);
         let join = jreq(b"Cafe", KEY_NONE, &[], true).encode();
-        // Server accepts these before the worker has processed POWER 0.
-        assert_eq!(ctl.request(-1, CTL_OP_SET_POWER, &[0]).unwrap().0, 0);
+        let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
+        // Requests accepted before POWER 0 are fenced, the ones after it
+        // are refused even before the worker has reached the power command.
         assert_eq!(ctl.request(-1, CTL_OP_SCAN, &[0]).unwrap().0, 0);
         assert_eq!(ctl.request(-1, CTL_OP_JOIN, &join).unwrap().0, 0);
-        let queued = std::mem::take(&mut *ctl.queue.lock().unwrap());
-        for cmd in queued {
-            worker.handle(cmd);
-        }
+        assert_eq!(ctl.request(-1, CTL_OP_SET_POWER, &[0]).unwrap().0, 0);
+        assert_eq!(ctl.request(-1, CTL_OP_SCAN, &[0]).unwrap().0, -libc::ENETDOWN);
+        assert_eq!(ctl.request(-1, CTL_OP_JOIN, &join).unwrap().0, -libc::ENXIO);
+        worker.handle(next()); // pre-off scan
+        worker.handle(next()); // pre-off join
+        worker.handle(next()); // power 0
         let state = ctl.live_snapshot();
         assert_eq!((state.powered, state.link, state.assoc_result), (false, LINK_OFF, ASSOC_FAILED));
         assert!(worker.pending.is_none() && worker.reuse_done_at.is_none());
         assert!(ctl.scan.lock().unwrap().list.is_empty());
         assert_eq!(*log.lock().unwrap(), ["power 0"]);
-        worker.power(true);
+        let power = |worker: &mut Worker, on| {
+            assert_eq!(ctl.request(-1, CTL_OP_SET_POWER, &[on]).unwrap().0, 0);
+            worker.handle(next());
+        };
+        power(&mut worker, 1);
         worker.handle(Cmd::ScanReused); // queued after off-on: must scan afresh
         assert!(worker.reuse_done_at.is_none());
         worker.handle(Cmd::ScanReused);
         assert!(worker.reuse_done_at.is_some());
-        worker.power(false);
+        power(&mut worker, 0);
         assert!(worker.reuse_done_at.is_none());
-        worker.power(true);
+        power(&mut worker, 1);
         assert_eq!(ctl.live_snapshot().link, LINK_IDLE);
         assert_eq!(*log.lock().unwrap(), ["power 0", "power 1", "scan 0", "power 0", "power 1"]);
+    }
+
+    #[test]
+    fn disassociation_cancels_a_pending_join_without_activating_its_late_result() {
+        let initial = LiveWifi::from_link(true, None, false, None, *b"IN");
+        let ctl = Arc::new(Ctl::new(initial.clone()));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = SupSink::new();
+        sink.forward_to(&ctl);
+        let mut worker = Worker {
+            ctl: ctl.clone(),
+            radio: Box::new(FakeRadio { log: log.clone(), sink, scan: Vec::new(), selection: 0, address_ready: None }),
+            pending: None,
+            reuse_done_at: None,
+            next_sample: None,
+            signal_sent: None,
+        };
+        let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
+        let join = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
+        assert_eq!(ctl.request(-1, CTL_OP_JOIN, &join).unwrap().0, 0);
+        worker.handle(next());
+        assert!(worker.pending.is_some());
+        assert_eq!(ctl.request(-1, CTL_OP_DISCONNECT, &[]).unwrap().0, 0);
+        assert_eq!(ctl.live_snapshot(), initial);
+        worker.handle(next()); // queued COMPLETED
+        assert_eq!(ctl.live_snapshot(), initial);
+        worker.handle(next()); // tear down the radio
+        assert!(worker.pending.is_none());
+        assert_eq!(ctl.live_snapshot(), initial);
+        assert_eq!(*log.lock().unwrap(), ["join Home key=9 ies=false", "leave"]);
+
+        // With no radio, a failed power-on has to retract the request.
+        worker.radio = Box::new(NoRadio);
+        let unavailable = Arc::new(Ctl::new(LiveWifi::from_link(false, None, false, None, *b"IN")));
+        worker.ctl = unavailable.clone();
+        assert_eq!(unavailable.request(-1, CTL_OP_SET_POWER, &[1]).unwrap().0, 0);
+        assert!(unavailable.live_snapshot().powered);
+        let power = unavailable.queue.lock().unwrap().pop_front().unwrap();
+        worker.handle(power);
+        let state = unavailable.live_snapshot();
+        assert!(!state.powered && state.link == LINK_OFF && state.ssid.is_empty());
     }
 
     fn connect_ctl(path: &str) -> OwnedFd {
@@ -5082,6 +5193,90 @@ mod tests {
                 return out;
             }
         }
+    }
+
+    #[test]
+    fn control_center_disconnect_is_visible_to_settings_before_dhcp_returns() {
+        let dir = std::env::temp_dir().join(format!("oneios-wifictl-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = SupSink::new();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let radio = Box::new(FakeRadio {
+            log: log.clone(),
+            sink: sink.clone(),
+            scan: dual_band(Instant::now()).list,
+            selection: 0,
+            address_ready: Some(blocked),
+        });
+        let initial = LiveWifi::from_link(true, None, false, Some([2; 6]), *b"IN");
+        let control = WifiControl::start(&path, radio, initial.clone(), Vec::new()).map_err(|(e, _)| e).unwrap();
+        sink.forward_to(&control.ctl);
+        let center = connect_ctl(&path);
+        let settings = connect_ctl(&path);
+        let events = connect_ctl(&path);
+        send_msg(&events, CTL_OP_FILTER, 0, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(call(&events, CTL_OP_GET_STATE, &[]).0, 0);
+        let state = |fd| LiveWifi::decode(&call(fd, CTL_OP_GET_STATE, &[]).1).unwrap();
+        let current = || le_u32(&call(&settings, CTL_OP_CURRENT_BSS, &[]).1, 4);
+        assert_eq!(call(&settings, CTL_OP_SCAN, &[0]).0, 0);
+        assert_eq!(next_event(&events).2, APPLE80211_M_SCAN_DONE);
+        let initial = LiveWifi { scan_gen: state(&settings).scan_gen, ..initial };
+        let mut join = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true);
+        join.bssid = [2; 6];
+        assert_eq!(call(&settings, CTL_OP_JOIN, &join.encode()).0, 0);
+        codes_until(&events, (KEV_IEEE80211_CLASS, APPLE80211_M_RSSI_CHANGED));
+        assert_eq!(state(&settings).link, LINK_UP);
+        assert_eq!(current(), 1);
+
+        // DHCP holds the worker. The first tap must clear just the current
+        // network before a second client reads it, without a power change.
+        assert_eq!(call(&center, CTL_OP_DISCONNECT, &[]).0, 0);
+        let observed = state(&settings);
+        assert_eq!(observed, initial);
+        assert_eq!(current(), 0);
+        assert_eq!(le_u32(&call(&settings, CTL_OP_GET_SCAN, &[0; 4]).1, 4), 3);
+        let down = codes_until(&events, (KEV_IEEE80211_CLASS, APPLE80211_M_LINK_CHANGED));
+        assert_eq!(
+            down.iter().map(|e| (e.0, e.2)).collect::<Vec<_>>(),
+            [
+                (6, APPLE80211_M_SSID_CHANGED),
+                (6, APPLE80211_M_BSSID_CHANGED),
+                (1, KEV_DL_LINK_OFF),
+                (6, APPLE80211_M_LINK_CHANGED),
+            ]
+        );
+        assert_eq!(down.last().unwrap().3[16], 1);
+        assert_eq!(call(&center, CTL_OP_DISCONNECT, &[]).0, 0);
+        // A true Settings power toggle clears discovery. Both edges are
+        // visible on the other socket before the old lease can arrive.
+        assert_eq!(call(&settings, CTL_OP_SET_POWER, &[0]).0, 0);
+        assert_eq!(next_event(&events).2, APPLE80211_M_POWER_CHANGED);
+        let off = state(&center);
+        assert!(!off.powered && off.link == LINK_OFF);
+        assert_eq!(le_u32(&call(&settings, CTL_OP_GET_SCAN, &[0; 4]).1, 4), 0);
+        assert_eq!(call(&settings, CTL_OP_SET_POWER, &[1]).0, 0);
+        assert_eq!(next_event(&events).2, APPLE80211_M_POWER_CHANGED);
+        let on = state(&center);
+        assert!(on.powered && on.link == LINK_IDLE && on.ssid.is_empty());
+        assert_eq!(call(&center, CTL_OP_JOIN, &join.encode()).0, 0);
+        release.send(()).unwrap();
+        // No old address notification, duplicate disconnect, or failed
+        // association from the previous selection can precede the retry.
+        let up = next_event(&events);
+        assert_eq!((up.0, up.2), (KEV_NETWORK_CLASS, KEV_DL_LINK_ON));
+        codes_until(&events, (KEV_NETWORK_CLASS, KEV_INET_NEW_ADDR));
+        let connected = state(&settings);
+        assert!(connected.link == LINK_UP && connected.keyed && connected.ipv4.is_some());
+        assert_eq!(connected, state(&center));
+        assert_eq!(call(&center, CTL_OP_DISCONNECT, &[]).0, 0);
+        let after = state(&settings);
+        assert_eq!(after, LiveWifi { scan_gen: after.scan_gen, ..initial });
+        let down = codes_until(&events, (KEV_IEEE80211_CLASS, APPLE80211_M_LINK_CHANGED));
+        assert_eq!(down.iter().filter(|e| (e.0, e.1, e.2) == (1, 1, KEV_INET_ADDR_DELETED)).count(), 1);
+        control.stop().teardown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
