@@ -78,7 +78,20 @@ feedback reads.
 
 [0033](0033-preserve-buffer-target-inputs.patch) and
 [0035](0035-keep-fetch-on-linear-retry.patch) keep input-attachment capability
-on linear buffer-backed render targets (including late layout retries) so
-multi-target framebuffer-fetch passes such as Google Maps 3D gradients no
-longer fail with `Unsupported(Draw { kind: FetchedAttachment })`. Host-tested
-only (including indexed MRT Radeon regressions).
+on buffer-backed render targets through linear layout retries.
+
+For [#468](https://github.com/akshaynexus/OneiOS/issues/468), the three-target
+indexed test exposed a layout mismatch on Vulkan drivers that support both
+ordered input attachments and feedback. [Userland 0003](../../../../userland/metal/ikernel-patches/metal2vulkan/0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch)
+chooses feedback layouts before the render pass captures them.
+
+Run from the prepared Metal2Vulkan root with LLVM and the Khronos validation
+layer. The CPU Vulkan run uses Mesa lavapipe with ordered inputs and feedback.
+
+```sh
+RUSTFLAGS="--cfg m2v_cpu_icd" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 tests::fetch::
+RUSTFLAGS="--cfg m2v_gpu" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 tests::fetch::
+```
+
+Host-tested only. The device log does not identify the app that submitted
+the refused draw. See [GPU validation on the phone](../../../../docs/gpu.md#ikernel-maps-rendering-464-and-468).

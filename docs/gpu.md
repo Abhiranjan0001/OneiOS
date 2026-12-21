@@ -3542,7 +3542,7 @@ pass; the runtime and the Reims patch are built by the release): not yet
 phone-booted on the Fold5, so the Fold5 default is pending a boot A/B of
 `frame:`, touch and `thermal:` lines.
 
-### iKernel Maps rendering (#464)
+### iKernel Maps rendering (#464 and #468)
 
 The [route fixes](https://github.com/tiann/iDroid/commit/479a4068) pull scaled vertex attributes where
 fixed-function input lacks the format and use feedback for multisample reads on affected PowerVR builds
@@ -3558,14 +3558,21 @@ scaled-vertex fix’s 2492, so existing devices could otherwise retain cached pi
 0036 checks mixed native and shader-converted attributes and validates the emitted SPIR-V.
 
 0035 preserves input support if the driver rejects the requested pitch after its format query succeeds.
-Its regression draws an indexed triangle into a sampled buffer-backed target alongside two render-only
-targets, forces linear input refusal, and checks the pitched output byte for byte. Run with
-`RUSTFLAGS="--cfg m2v_gpu" cargo test -p metal2vulkan-runtime --lib indexed_fetch_over_buffer_with_two_render_only_targets`
-from the patched Metal checkout with a compatible Vulkan driver and validation layer.
+The indexed regression forces that refusal with a sampled buffer-backed target beside two render-only
+targets.
 
-Host-tested only. Report 61 names a refused indexed gradient draw with three targets, but omits the
-Vulkan image features. On SM-S948B revisit the Colosseum in 3D and check both the gradient and absence
-of Draw-FetchedAttachment for primitive_gradient_fragment. Check XR10 translucency after surface reuse.
+On drivers supporting both ordered inputs and attachment feedback, including the bundled Turnip,
+userland Metal 0003 now selects each feedback layout **before** creating the Vulkan render pass.
+Previously the pass could specify `GENERAL` while the barriers and descriptors used the feedback
+layout.
+
+Host-tested only. The SM-S948B v0.1.110 log shows Maps GPU deliveries with zero rejected placements.
+The first minute, including Maps, recorded 26,097 in-pass barriers and 41,039 in-place reads across
+all apps. The `Draw-FetchedAttachment` for `primitive_gradient_fragment` falls outside the Maps windows,
+so the log cannot identify that draw as the Colosseum glitch. With the updated iKernel GPU runtime on
+24C69, revisit the Colosseum in 3D, pan and rotate, and check the geometry and shading. Check
+`gpu-host: delivery` for Maps, `GPU presents` failures and any new `Draw-FetchedAttachment` lines.
+Check XR10 translucency after surface reuse.
 
 The ADPF worker creates both sessions with three quarters of the panel period and caps each roster at
 31 threads. Only the guest report can grow to reflect measured CPU time on an active app main thread.
