@@ -46,7 +46,7 @@ index b8f5b2851cd5ef39ddbfcdbee0416970c71582d6..323c677933e624f5db2d64303ed8c3b9
 -                    pixel_owed: false,
 +                    pixel_owed: clear_owed,
                      in_place_first_pending: true,
-                     in_place_unflagged: false,
+                     in_place_unflagged: 0,
                      fetch_hazards: FETCH_RESTART,
 @@ -1257,6 +1261,8 @@ enum Deferred {
  }

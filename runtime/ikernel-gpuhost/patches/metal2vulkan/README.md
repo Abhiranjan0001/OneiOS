@@ -125,3 +125,28 @@ using the upstream `no_feedback_loop_icd` and `no_unified_layouts_icd` examples.
 
 Host-tested only. The device log does not identify the app that submitted
 the refused draw. See [GPU validation on the phone](../../../../docs/gpu.md#ikernel-maps-rendering-464-and-468).
+
+## Ordered input barriers on the Galaxy S23 Ultra
+
+For [#469](https://github.com/akshaynexus/OneiOS/issues/469),
+[0041](0041-track-ordered-input-writes-by-colour.patch) tracks which colours an
+ordinary draw can write using the pipeline's Vulkan write masks. When the
+subpass orders input reads, a draw to the foreground can leave repeated
+reads of an unchanged backdrop alone. Writes to the foreground stay pending
+until a barrier covers them. The first read after a load or restart still
+pays its barrier. Unordered reads, cross-pixel sampling and shadow copies keep
+their previous ordering. Userland 0003 has one refreshed context line.
+
+Run the test on a Vulkan implementation with rasterization-order colour
+attachment access and the Khronos validation layer, for example lavapipe.
+Use the prepared Metal2Vulkan tree and LLVM's `llvm-as`.
+
+```sh
+RUSTFLAGS="--cfg m2v_cpu_icd" cargo test -p metal2vulkan-runtime --lib -- \
+  --test-threads=1 --nocapture tests::in_place_reads:: tests::pass_counts:: tests::render_pass:: tests::visibility::
+```
+
+The two-colour regression recorded nine ordered reads with two barriers,
+down from eight. Every texel of both targets matched.
+The ordered-input tests also passed with feedback or unified layouts
+disabled independently. Host-tested only, with no S23 Ultra boot.

@@ -3648,3 +3648,31 @@ claim rotation. Device timing has not been validated.
 A successful direct present also reports work to ADPF, including when the
 device answers without a copy notice. Only an explicit copy notice contributes
 to the swap-to-picture statistics. Refused or blank presents supply no hint.
+
+### Galaxy S23 Ultra notification shade (#469)
+
+The [SM-S918U1 report](https://github.com/akshaynexus/OneiOS/issues/469)
+ran v0.1.110 at 120 Hz. At 7763.908 s the host sent 34 frames in one
+second. BackBoard used 733.1 ms of GPU time for 40 completions. At
+7804.943 s it used 871.5 ms for 47 completions and the host sent 41
+frames. Neither window showed dropped frames or waits for scanout buffer
+release. The minute ending at 7772.358 s recorded 73,222 in-place reads
+and 37,739 in-pass barriers. These counters cover all applications. The
+capture has no gesture markers to identify the shade precisely.
+
+Turnip advertises rasterization-order colour attachment access. The
+`unordered-fetch-within-draw` precision note also covers a shader's
+sampled fallback. An input read in an ordered subpass can still use the
+hardware ordering. [Metal 0041](../runtime/ikernel-gpuhost/patches/metal2vulkan/0041-track-ordered-input-writes-by-colour.patch)
+uses the pipeline's colour write masks to avoid a barrier when foreground
+draws leave a backdrop untouched. A later read of the foreground still
+orders those writes. Loading a target, restarting rendering and sampling
+another pixel retain their existing synchronization.
+
+Host-tested only. The [Vulkan regression](../runtime/ikernel-gpuhost/patches/metal2vulkan/README.md#ordered-input-barriers-on-the-galaxy-s23-ultra)
+reduced eight barriers to two for nine ordered reads with both textures
+pixel-exact. The phone was not booted. Stage the matching iKernel runtime
+including `libreims_vgpu.so`, repeat shade pulls at comparable temperatures
+and check the backdrop visually. Compare `reims-vgpu: passes`,
+`gpu-host: delivery` for BackBoard, `the scanout:` intervals and `thermal:`.
+The host test does not establish a phone frame rate.
