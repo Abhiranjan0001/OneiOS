@@ -833,6 +833,293 @@ mod tests {
 
     /// iDroid #3515 to #3524: the checks XNU makes before it looks at a name or a buffer.
     #[test]
+    fn mac_directory_case_matches_pathconf_descriptor_and_volume_capabilities() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        darwin::g_macos_ssv.store(true, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::fs::File::open(root.join("private/var")).unwrap();
+        let mut flags = 0u32;
+        // SAFETY: FS_IOC_GETFLAGS writes an int. Unsupported filesystems are sensitive.
+        let ok = unsafe { libc::ioctl(dir.as_raw_fd(), 0x80086601u32 as _, &mut flags) } == 0;
+        let sensitive = u64::from(!ok || flags & 0x40000000 == 0);
+        let attrs = in_guest(&[5u32, 2, 0x80020000, 0, 0, 0]);
+        for name in [c"/private/var", c"/private/var/file"] {
+            let path = name.as_ptr() as u64;
+            let fd = syscall(B_open, &[path, 0, 0]);
+            assert_eq!(fd.err, 0);
+            assert_eq!(syscall(B_pathconf, &[path, 11]), Sys::ok(sensitive));
+            assert_eq!(syscall(B_fpathconf, &[fd.v0, 11]), Sys::ok(sensitive));
+            for (call, target) in [(B_getattrlist, path), (B_fgetattrlist, fd.v0)] {
+                let mut caps = [0u32; 10];
+                assert_eq!(syscall(call, &[target, attrs, caps.as_mut_ptr() as u64, 40, 0x21]), Sys::ok(0));
+                assert_eq!(caps[2] & 0x300, 0x200 | ((sensitive as u32) << 8));
+            }
+            assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
+        }
+        assert_eq!(syscall(B_fpathconf, &[999999, 11]), Sys::fail(darwin::EBADF_));
+        assert_eq!(syscall(B_pathconf, &[0, 11]), Sys::fail(darwin::EFAULT_));
+    }
+
+    #[test]
+    fn sealed_system_times_match_across_guest_queries_and_clones() {
+        use crate::gen::*;
+        use std::os::unix::fs::MetadataExt;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        darwin::g_macos_ssv.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut source = CString::new("").unwrap();
+        for path in [c"/System/whole", c"/private/var/data"] {
+            let hp = root.join(&path.to_str().unwrap()[1..]);
+            std::fs::write(&hp, b"data").unwrap();
+            let host = CString::new(hp.as_os_str().as_encoded_bytes()).unwrap();
+            let times = [libc::timespec { tv_sec: 1_700_000_000, tv_nsec: 777777 }; 2];
+            // SAFETY: a temporary test file and its pair of timestamps.
+            assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, host.as_ptr(), times.as_ptr(), 0) }, 0);
+            let sealed = path == c"/System/whole";
+            if sealed {
+                source = host;
+            }
+            let name = path.as_ptr() as u64;
+            let expected = if sealed { 0 } else { 777777 };
+            let fd = syscall(B_open, &[name, 0, 0]);
+            assert_eq!(fd.err, 0);
+            for (call, obj) in [(B_stat64, name), (B_fstat64, fd.v0)] {
+                let mut st = darwin::stat64_::default();
+                assert_eq!(syscall(call, &[obj, &raw mut st as u64]), Sys::ok(0));
+                assert_eq!((st.mtime.sec, st.mtime.nsec), (1_700_000_000, expected));
+                if sealed {
+                    assert_eq!((st.atime.nsec, st.ctime.nsec, st.birthtime.nsec), (0, 0, 0));
+                }
+            }
+            let list = in_guest(&[5u32, 0x400, 0, 0, 0, 0]);
+            let mut bytes = [0u8; 32];
+            assert_eq!(syscall(B_getattrlist, &[name, list, bytes.as_mut_ptr() as u64, 32, 0]), Sys::ok(0));
+            assert_eq!(i64::from_ne_bytes(bytes[12..20].try_into().unwrap()), expected);
+            let info = crate::vm::test_guest_page();
+            for flavor in [1, 2] {
+                assert_eq!(syscall(B_proc_info, &[3, 0, flavor, fd.v0, info, 1200]).err, 0);
+                // SAFETY: proc_fileinfo + vinfo_stat mtime nanoseconds on our guest page.
+                assert_eq!(unsafe { ((info + 24 + 48) as *const i64).read_unaligned() }, expected);
+            }
+            assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
+        }
+        let cwd = darwin::AT_FDCWD_ as u64;
+        assert_eq!(
+            syscall(
+                B_clonefileat,
+                &[cwd, c"/System/whole".as_ptr() as u64, cwd, c"/private/var/copy".as_ptr() as u64, 0]
+            ),
+            Sys::ok(0)
+        );
+        let copy = root.join("private/var/copy");
+        let meta = std::fs::metadata(copy).unwrap();
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (1_700_000_000, 0));
+        assert_eq!(std::fs::metadata(source.to_str().unwrap()).unwrap().mtime_nsec(), 777777);
+    }
+
+    #[test]
+    fn finder_checks_admin_groups_and_read_only_metadata() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        darwin::g_macos_ssv.store(true, std::sync::atomic::Ordering::Relaxed);
+        let apps = root.join("Applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let hp = CString::new(apps.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(darwin::set_guest_mode(Some(&hp), -1, 0o775, true), 0);
+        let dir = c"/Applications".as_ptr() as u64;
+        let file = c"/Applications/staged".as_ptr() as u64;
+        let existing = apps.join("staged");
+        std::fs::write(&existing, b"staged").unwrap();
+        let item = CString::new(existing.as_os_str().as_encoded_bytes()).unwrap();
+        let stat = |call, what| {
+            let mut st = darwin::stat64_::default();
+            assert_eq!(syscall(call, &[what, &raw mut st as u64]), Sys::ok(0));
+            (st.uid, st.gid)
+        };
+        assert_eq!(stat(B_stat64, dir), (0, 80));
+        assert_eq!(stat(B_stat64, file), (0, 0));
+        let fd = syscall(B_open, &[dir, 0, 0]);
+        assert_eq!(fd.err, 0);
+        assert_eq!(darwin::set_owner(Some(&hp), -1, 0, 0, true, false), 0);
+        assert_eq!(stat(B_fstat64, fd.v0), (0, 0));
+        assert_eq!(darwin::set_owner(None, fd.v0 as c_int, 0, 80, true, false), 0);
+        assert_eq!(stat(B_stat64, dir), (0, 80));
+        assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
+        assert_eq!(darwin::set_owner(Some(&item), -1, 0, 80, true, false), 0);
+        assert_eq!(darwin::set_guest_mode(Some(&item), -1, 0o460, true), 0);
+        // SAFETY: this isolated process has one guest task.
+        unsafe {
+            let cr = &mut *crate::proc::cred();
+            cr.euid = 501;
+            cr.ruid = 501;
+            cr.egid = 20;
+            cr.rgid = 20;
+        }
+        let check = |path: &CStr, flags: u32| {
+            let mut input = vec![0u8; 16];
+            input[0..4].copy_from_slice(&16u32.to_ne_bytes());
+            input[4..8].copy_from_slice(&flags.to_ne_bytes());
+            input.extend_from_slice(path.to_bytes_with_nul());
+            let mut result = -1i32;
+            assert_eq!(
+                syscall(B_access_extended, &[input.as_ptr() as u64, input.len() as u64, &raw mut result as u64, 501]),
+                Sys::ok(0)
+            );
+            result
+        };
+        for bit in [15, 17, 19] {
+            assert_eq!(check(c"/System", 1 << bit), 0);
+        }
+        for bit in [10, 12, 13, 14, 16, 18, 20] {
+            assert_eq!(check(c"/System", 1 << bit), darwin::EROFS_);
+        }
+        let trunc = (darwin::O_TRUNC_ | 1) as u64;
+        assert_eq!(check(c"/Applications", 2), darwin::EACCES_);
+        assert_eq!(syscall(B_open, &[file, trunc, 0]), Sys::fail(darwin::EACCES_));
+        assert_eq!(syscall(B_truncate, &[file, 1]), Sys::fail(darwin::EACCES_));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"staged");
+        // SAFETY: add the admin group without changing the primary group.
+        unsafe {
+            let cr = &mut *crate::proc::cred();
+            cr.groups[0] = 80;
+            cr.ngroups = 1;
+        }
+        assert_eq!(check(c"/Applications", 2), 0);
+        assert_eq!(syscall(B_access, &[dir, 2]), Sys::ok(0));
+        assert_eq!(syscall(B_truncate, &[file, 2]), Sys::ok(0));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"st");
+        let write = syscall(B_open, &[file, trunc, 0]);
+        assert_eq!(write.err, 0);
+        assert_eq!(syscall(B_close, &[write.v0]), Sys::ok(0));
+        assert!(std::fs::read(&existing).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unsupported_compression_keeps_the_data_fork() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let file = test_root().join("private/var/bom");
+        std::fs::write(&file, b"original BOM").unwrap();
+        let path = c"/private/var/bom".as_ptr() as u64;
+        let name = c"com.apple.decmpfs".as_ptr() as u64;
+        let fd = syscall(B_open, &[path, 2, 0]);
+        assert_eq!(fd.err, 0);
+        for (call, target) in [(B_setxattr, path), (B_fsetxattr, fd.v0)] {
+            assert_eq!(syscall(call, &[target, name, b"fpmc".as_ptr() as u64, 4, 0, 2]), Sys::fail(darwin::ENOTSUP_));
+        }
+        assert_eq!(syscall(B_getxattr, &[path, name, 0, 0, 0, 0]), Sys::fail(darwin::ENOATTR_));
+        assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
+        assert_eq!(std::fs::read(file).unwrap(), b"original BOM");
+    }
+
+    #[test]
+    fn update_links_keep_directory_ownership_and_target_attributes() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let directory = test_root().join("private/var/folders/ShipIt");
+        std::fs::create_dir_all(&directory).unwrap();
+        let hp = std::ffi::CString::new(directory.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(darwin::set_owner(Some(&hp), -1, 501, 20, true, false), 0);
+        std::fs::write(directory.join("target"), b"original").unwrap();
+        symlink("target", directory.join("link")).unwrap();
+        symlink("missing", directory.join("dangling")).unwrap();
+        let link = c"/private/var/folders/ShipIt/link".as_ptr() as u64;
+        let missing = c"/private/var/folders/ShipIt/dangling".as_ptr() as u64;
+        let target = c"/private/var/folders/ShipIt/target".as_ptr() as u64;
+        let attr = c"com.apple.quarantine".as_ptr() as u64;
+        let value = b"test";
+        let set = |p, options| syscall(B_setxattr, &[p, attr, value.as_ptr() as u64, 4, 0, options]);
+        assert_eq!(set(target, 4), Sys::fail(darwin::ENOATTR_));
+        assert_eq!(set(target, 6), Sys::fail(darwin::EINVAL_));
+        assert_eq!(set(target, 2), Sys::ok(0));
+        assert_eq!(set(target, 2), Sys::fail(darwin::EEXIST_));
+        assert_eq!(set(target, 4), Sys::ok(0));
+        let _ = syscall(B_setxattr, &[link, attr, value.as_ptr() as u64, 2, 0, 1]);
+        assert_eq!(syscall(B_getxattr, &[target, attr, 0, 0, 0, 0]), Sys::ok(4));
+        let opened = syscall(B_open, &[link, darwin::O_SYMLINK_ as u64, 0]);
+        assert_eq!(opened.err, 0);
+        let mut named = darwin::stat64_::default();
+        let mut by_fd = darwin::stat64_::default();
+        assert_eq!(syscall(B_lstat64, &[link, &raw mut named as u64]), Sys::ok(0));
+        assert_eq!(syscall(B_fstat64, &[opened.v0, &raw mut by_fd as u64]), Sys::ok(0));
+        assert_eq!((named.uid, named.gid), (501, 20));
+        assert_eq!((by_fd.uid, by_fd.gid, by_fd.dev, by_fd.ino), (501, 20, named.dev, named.ino));
+        for name in [link, missing] {
+            assert_eq!(syscall(B_removexattr, &[name, attr, 1]), Sys::fail(darwin::ENOATTR_));
+        }
+        assert_eq!(syscall(B_fremovexattr, &[opened.v0, attr, 0]), Sys::fail(darwin::ENOATTR_));
+        assert_eq!(syscall(B_close, &[opened.v0]), Sys::ok(0));
+        assert_eq!(syscall(B_fremovexattr, &[999_999, attr, 0]), Sys::fail(darwin::EBADF_));
+        assert_eq!(syscall(B_getxattr, &[target, attr, 0, 0, 0, 0]), Sys::ok(4));
+        assert_eq!(syscall(B_removexattr, &[link, attr, 0]), Sys::ok(0));
+        assert_eq!(syscall(B_getxattr, &[target, attr, 0, 0, 0, 0]), Sys::fail(darwin::ENOATTR_));
+    }
+
+    #[test]
+    fn pty_grant_uses_guest_real_user_and_recycled_pairs_start_ungranted() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let _root = test_root();
+        let open = |s: &CStr| {
+            let r = syscall(B_open, &[s.as_ptr() as u64, (darwin::O_NOCTTY_ | 2) as u64, 0]);
+            assert_eq!(r.err, 0);
+            r.v0
+        };
+        // SAFETY: the isolated task alone owns these guest credentials and descriptors.
+        unsafe {
+            (*crate::proc::cred()).ruid = 501;
+            let master = open(c"/dev/ptmx");
+            let mut ptn = 0u32;
+            assert_eq!(libc::ioctl(master as c_int, 0x80045430u32 as _, &mut ptn), 0);
+            assert_eq!(syscall(B_ioctl, &[master, 0x20007454, 0]), Sys::ok(0));
+            assert_eq!(syscall(B_ioctl, &[master, 0x20007452, 0]), Sys::ok(0));
+            let mut name = [0u8; 128];
+            assert_eq!(syscall(B_ioctl, &[master, 0x40807453, name.as_mut_ptr() as u64]), Sys::ok(0));
+            let slave = open(cbuf(&name));
+            (*crate::proc::cred()).ruid = 502;
+            let mut st: darwin::stat64_ = core::mem::zeroed();
+            assert_eq!(syscall(B_fstat64, &[slave, &raw mut st as u64]), Sys::ok(0));
+            assert_eq!((st.uid, st.gid), (501, 4));
+            assert_eq!(syscall(B_stat64, &[name.as_ptr() as u64, &raw mut st as u64]), Sys::ok(0));
+            assert_eq!((st.uid, st.gid), (501, 4));
+            assert_eq!(crate::proc::pty_owner(u32::MAX), 502);
+            assert_eq!(syscall(B_close, &[slave]), Sys::ok(0));
+            assert_eq!(syscall(B_close, &[master]), Sys::ok(0));
+            let next = open(c"/dev/ptmx");
+            let mut new_number = 0u32;
+            assert_eq!(libc::ioctl(next as c_int, 0x80045430u32 as _, &mut new_number), 0);
+            assert_eq!(crate::proc::pty_owner(new_number), 502);
+            assert_eq!(syscall(B_close, &[next]), Sys::ok(0));
+        }
+    }
+
+    #[test]
     fn descriptors_and_flags_are_refused_as_xnu_refuses_them() {
         use crate::gen::*;
         use darwin::*;

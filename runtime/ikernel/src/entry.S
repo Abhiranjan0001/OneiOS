@@ -351,4 +351,40 @@ idroid_guest_cas32_recover:
     mov w0, #-1
     ret
 
+// Mach receive: copy into a guest buffer without a syscall per descriptor.
+// The signal handler gives CoW its usual chance to finish before recovery.
+    .globl idroid_guest_write
+    .globl idroid_guest_write_fault_lo
+    .globl idroid_guest_write_fault_hi
+    .globl idroid_guest_write_recover
+    .type idroid_guest_write, %function
+idroid_guest_write:
+idroid_guest_write_fault_lo:
+    cmp x2, #16
+    b.lo 2f
+1:  ldp x3, x4, [x1], #16
+    stp x3, x4, [x0], #16
+    sub x2, x2, #16
+    cmp x2, #16
+    b.hs 1b
+2:  tbz x2, #3, 3f
+    ldr x3, [x1], #8
+    str x3, [x0], #8
+3:  tbz x2, #2, 4f
+    ldr w3, [x1], #4
+    str w3, [x0], #4
+4:  tbz x2, #1, 5f
+    ldrh w3, [x1], #2
+    strh w3, [x0], #2
+5:  tbz x2, #0, 6f
+    ldrb w3, [x1]
+    strb w3, [x0]
+idroid_guest_write_fault_hi:
+6:  mov w0, #0
+    ret
+idroid_guest_write_recover:
+    mov w0, #-1
+    ret
+    .size idroid_guest_write, .-idroid_guest_write
+
     .section .note.GNU-stack,"",%progbits

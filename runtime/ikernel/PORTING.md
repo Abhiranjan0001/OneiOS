@@ -5,6 +5,230 @@ The [reference checkout](../../docs/references.md#native-runtime-reference-pin) 
 `external/ikernel-oneios/kernel`. See the [backport review](../../docs/port-handoff/idroid-c5efe1f5.md)
 for changes already integrated and remaining differences.
 
+## Registry-backed boot UUID
+
+[`kern.bootuuid`](https://github.com/tiann/iDroid/commit/6e739b2a) names the
+Mac System volume. The registry caches its string while holding the loader lock.
+A guest lacking this volume gets `ENOENT`. The per-boot `kern.bootsessionuuid`
+remains independent. From `runtime/ikernel`, `cargo test --locked -- iokit::tests::bootuuid bsd_sysctl::tests`
+covers both results, the terminating NUL and the output boundary.
+
+## Mach port limits
+
+[New receive rights](https://github.com/tiann/iDroid/commit/14f86cca) start at
+five messages. CoreMedia can reserve ten more without exceeding the existing
+1,024 maximum. Explicit limits and the `port-limit` switch still apply.
+`cargo test --locked -- ipc::tests` covers the sixth send timing out, extending
+the queue, and [the 16,383 port descriptor boundary](https://github.com/tiann/iDroid/commit/d426a125)
+with inline and out-of-line names together.
+
+## Mach object ownership
+
+Under [port or name exhaustion](https://github.com/tiann/iDroid/commit/4b6fe7cf),
+new semaphore, thread and timer ports return `MACH_PORT_NULL`. A failed thread
+restoration keeps the owner's existing port alive. Handle-backed objects retain
+their single release hook. The `ipc::tests::full_tables` test fills each table,
+checks the owner chain and restores a previously unnamed thread.
+
+## Kernel notification identity
+
+[Kernel-generated IPC](https://github.com/tiann/iDroid/commit/f740fb17) carries
+the XNU security token `{0, 1}` and a zero audit token. Task messages snapshot
+their sender at send time. `ipc::tests::kernel_sends` checks both peek and
+delivery, including a no-senders notification and the receive port's context.
+
+## Wi-Fi scan generations
+
+[First scan delivery](https://github.com/tiann/iDroid/commit/ea2d3cec) uses
+xnuhost's per-subscriber `SCAN_DONE`, sent on real and reused completions.
+`CURRENT_NETWORK` already has its own radio record. Each of up to eight active
+Apple80211 readers pins one complete list until its own final `EIO`. A second
+reader cannot replace a list in progress. Pages from different generations
+are discarded and retried once. `cargo test --locked -- wifi::tests` checks
+interleaved cursors, an empty cache, a rollover during paging, and a second
+rollover. From `runtime`, run `cargo test --locked -p xnuhost --lib -- net_uplink::`
+for host scan completion and event socket fan-out.
+
+## Fallible Mach receive
+
+[Mach receive copyout](https://github.com/tiann/iDroid/commit/bfb3e0a5)
+returns `MACH_RCV_INVALID_DATA` if a header, descriptor, body, trailer or
+auxiliary vector cannot be delivered. Arm64 stores retry ordinary CoW and
+remote mapping faults before returning an error. Rollback drops only rights
+inserted for this delivery and frees its out-of-line mappings. An oversized
+message stays queued with `MACH_RCV_LARGE`. The two most common rights fit on
+the stack, with no per-descriptor syscall on Android.
+
+`cargo test --locked -- ipc::tests::receive_ mach::tests::msg2` uses actual
+protected pages, checks no writes on a timeout or send-only vector, and covers
+merged send/receive rights, send-once notification and mapping retirement.
+The Android arm64 binary linked. Its fault landing path still needs a device
+run. OneiOS fwprep currently restores mode and owner metadata only, so the
+upstream HFS FinderInfo cleanup has no equivalent attribute to remove.
+
+## IOSurface attachment publication
+
+[Bulk-only metadata](https://github.com/tiann/iDroid/commit/8624d14f) publishes
+a dictionary size of eight bytes and seed three. A full selector 27 update
+holds the local mapping and the same shared lock as selectors 9 to 11.
+`iosurface::tests::bulk_attachments` verifies the exact empty dictionary,
+missing and partial input, the next keyed seed and preservation of keyed data.
+
+## Kqueue readiness
+
+A regular kqueue's nonblocking eventfd now reflects [the first and last
+ready knote](https://github.com/tiann/iDroid/commit/393d2876). `EV_CLEAR`
+watches get one edge per drain and refill. Partial batches leave the queue
+readable. Disabling or deleting the last ready entry clears it. Duplicated
+descriptors share this state and keep the internal eventfd nonblocking.
+`cargo test --locked -- kevent::tests bsd::tests` covers poll, select,
+nested queues, close with waiters and the guest flag setters.
+
+## Thread control and timing
+
+[Self-suspend](https://github.com/tiann/iDroid/commit/5f3f8bc5) increments
+the count and parks on return to the guest. [Signal zero](https://github.com/tiann/iDroid/commit/c94e63f3)
+checks the kernel thread in the caller's task, including after pthread exit.
+[Unsupported state requests](https://github.com/tiann/iDroid/commit/ed132c9c)
+are reported once per flavor and count pair in a bounded table cleared on fork.
+
+The existing wait path returns [`KERN_ABORTED`](https://github.com/tiann/iDroid/commit/9bfeddca)
+on interruption and uses a wide timespec calculation even across the
+[64-bit nanosecond boundary](https://github.com/tiann/iDroid/commit/8891c7c2).
+`cargo test --locked -- signals::tests mach::tests commpage::clock_tests`
+covers both edges, balanced suspension, resumption by another thread and
+the signal-zero result after exit.
+
+## Atomic pselect
+
+[iDroid #3777](https://github.com/tiann/iDroid/commit/de68fdd8)
+shares the pending signal check between `sigsuspend` and both masked `pselect` calls.
+Block deliverable host signals before the check, use `ppoll` for the temporary mask and
+restore the host mask on all exits. A queued or delivered signal reaches the guest
+handler under the temporary guest mask and sigreturn restores the original mask.
+The isolated host test exercises a blocked real SIGUSR1, queued guest signals, a
+readable socket, zero descriptors, timeout and EFAULT. Android link checked, not booted.
+
+## Guest pipe EOF at image replacement
+
+[iDroid #3776](https://github.com/tiann/iDroid/commit/6235e64d)
+tracks anonymous pipes marked by guest `pipe2`, `fcntl`, `FIOCLEX`, fd guards and `dup3`.
+After spawn actions or a guest exec, only matching pipe inodes still marked CLOEXEC
+close. Fileport rights live in the keeper's private descriptor table. The AIO queue
+is released before a possibly lingering descriptor replacement while a slot lock
+still protects submissions. A fork takes a consistent snapshot and rechecks pending
+destinations in the child. Host tests check EOF before child exit, unmarked and
+reused slots, FSEvents and both sides of a fork racing replacement. Android linked.
+The pinned guest `abi-exec_pipe` and `openlock` still require a device run.
+
+## Host VM statistics
+
+[iDroid #3994](https://github.com/tiann/iDroid/commit/91e82e74)
+implements the 12/14/15-word legacy and 24/38/40-word wide statistics replies.
+Both count 16 KiB guest pages from one Linux meminfo snapshot. Missing occupancy
+or an undersized caller returns KERN_FAILURE. Unsupported Darwin event counters
+stay zero. This reporting does not change the RAM reserve or pressure policy.
+Host tests cover the full Mach wire replies and a synthetic snapshot. The remap
+test now creates its IPC task before checking flags, so filtered runs work too.
+Android linked, no boot.
+
+## Resident pages in VM regions
+
+[iDroid #3887](https://github.com/tiann/iDroid/commit/9521395b)
+returns five words for VM_REGION_TOP_INFO. Each guest page counts once if
+any of its host pages is resident. Short and full region-recurse requests
+receive a depth-zero leaf, with a 64 MiB scan bound on the full form.
+Both operations stay within the calling guest task. There is no remote task-info
+port implementation here. Host tests use real shared and private mappings with
+guard pages, including two writes in the same 16 KiB page. Android linked,
+no device run.
+
+## Memory pressure after a restart
+
+The 0.1.110 capture logged 35 jetsam kills, four of MercuryPosterExtension.
+The last two were 20.69 seconds apart at levels 10 and 11.
+[iDroid #3856](https://github.com/tiann/iDroid/commit/b4fb2650)
+backs off repeated successful kills of one executable from 20 to 640 seconds.
+A quiet path resets after two intervals. Severe pressure still uses 20 seconds.
+When the One UI return reserve is at risk a fallback pass can use that same floor
+after other candidates in the tier. The 12% and 6% thresholds, 8/16 process limits,
+camera and protected-daemon exclusions, WebKit rules and reserve are unchanged.
+Within each pass the [S23 Ultra priority rules](https://github.com/akshaynexus/OneiOS/commit/8bfd9dbc)
+still select lower-priority tasks first. The process table is checked again
+before delivery. A promoted task or a process running a different executable
+is skipped without using the budget or recording a restart for its old path.
+
+On macOS, [#3982](https://github.com/tiann/iDroid/commit/1410b2f9)
+and [#4027](https://github.com/tiann/iDroid/commit/861e890d) keep attached
+wallpapers and interactive panes until severe pressure or the last reserve pass.
+Host tests cover doubling, saturation, emergency reuse, reset, bounded eviction
+and extension selection. Android linked, no device comparison yet. Check repeated
+`ikernel: jetsam:` paths and intervals, memory level and the return log together.
+
+## Pseudoterminal ownership
+
+[iDroid #3836](https://github.com/tiann/iDroid/commit/af98ebaa)
+records TIOCPTYGRANT under the granting task's real user in the shared guest
+process table. A stat of the far end reports that user and group tty (4), even
+to another caller. A new master clears the recycled number. The host node and
+mode are untouched. Host tested with a real devpts pair and changed guest user,
+Android linked, no boot.
+
+## Installer links and directory enumeration
+
+[iDroid #4007](https://github.com/tiann/iDroid/commit/37b7b0a2)
+uses the parent directory's recorded guest ownership where a symlink cannot
+carry its own xattrs. The no-follow flag reaches both the name lookup and
+the attribute operation. Clearing quarantine on a link returns ENOATTR,
+including via its O_PATH descriptor. Real bad descriptors keep EBADF.
+[iDroid #4100](https://github.com/tiann/iDroid/commit/3e42983f)
+also lets mkbom enumerate directories opened with O_SYMLINK. Link fstat
+and lstat agree on device and inode per
+[#3215](https://github.com/tiann/iDroid/commit/d5a2e021).
+Host tests verify a staged link, dangling link, target preservation, atomic
+create/replace flags and real getdents. Android linked, no installer boot.
+
+## Uncompressed package data
+
+[iDroid #4101](https://github.com/tiann/iDroid/commit/40aed298)
+returns ENOTSUP on path and descriptor attempts to set `com.apple.decmpfs`.
+AppleFSCompression can then keep the original data fork. There is no transparent
+decompressor in this guest filesystem. The host test checks that no attribute
+was written and the BOM bytes are unchanged. Android linked, no device run.
+
+## Finder copy permissions
+
+[iDroid #3215](https://github.com/tiann/iDroid/commit/d5a2e021)
+uses root and group admin (80) for the Mac Applications directory, root and
+wheel for unmarked children and user 501 with staff (20) in the home directory.
+An explicit root and wheel owner is preserved. Finder's metadata read rights
+no longer request write access to a sealed volume. Mac access checks include
+supplementary groups and apply a virtual mode to the opened inode before
+truncating. Host tests grant and revoke group access on real files, preserving
+the data on denial. Android linked, no Finder run.
+
+## Sealed System timestamps
+
+[iDroid #3798](https://github.com/tiann/iDroid/commit/fe8bd7f1)
+uses whole seconds for a Mac sealed System file's times across stat, fstat,
+getattrlist, process vnode queries and clone sources. The underlying image
+keeps its actual subsecond values. Data files still expose nanoseconds.
+An isolated host test checks both volumes, both vnode reply shapes and
+a real clone into Data. Android linked, not booted.
+
+## Mac casefold volumes
+
+[iDroid #3633](https://github.com/tiann/iDroid/commit/e9e8c479)
+uses FS_IOC_GETFLAGS on a directory, or the parent of a regular file, for
+_PC_CASE_SENSITIVE and VOL_CAP_FMT_CASE_SENSITIVE. Unknown or unsupported
+filesystems remain case-sensitive. The optional `--casefold-volume PATH`
+records a distinct fsid for one existing casefold directory under
+`/Users/darwin/`. The initial walk rejects links, ambiguous components and
+folding or unknown parents. Renaming a mount or its ancestors is busy, and
+cross-volume moves and links return EXDEV. No host flags change. Tests check
+real path and fd APIs and a real directory walk with the flagged inode
+injected. Android linked. No casefold-enabled host volume or Mac boot tested.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex
@@ -22,6 +246,20 @@ UDP batch and cycles 6,000 queues after using an alias. The command
 for the exact upstream changes and the phone results.
 
 ## Native media I/O
+
+For [AirPlay HEVC](../../docs/port-handoff/airplay-mirroring.md),
+[the loader](src/loader/airplay.rs) applies iDroid's
+[phone-11](https://github.com/tiann/iDroid/commit/2ec513e1) rate-control
+selection only in the verified AVConference sender. The private cache
+write forces remapping on the next exec. Cameras, ReplayKit and the
+on-disk firmware retain their original code.
+
+[Datagram controls and watermarks](../../docs/port-handoff/airplay-mirroring.md#video-datagrams)
+follow XNU for Network.framework sends. Per-descriptor socket kinds avoid
+extra host calls per packet. TCP keeps autotuning and UDP keeps its buffer floor.
+[NECP delegation](src/bsd_net/delegation.rs) preserves policy bytes and
+unread results across descriptor transfers. Cross-process offers occupy
+one bounded slot in the session's existing shared arena.
 
 The [file worker](src/bsd_aio.rs) implements the positional regular-file subset used by
 MediaToolbox with `SIGEV_NONE`. A running operation owns its buffer until completion.

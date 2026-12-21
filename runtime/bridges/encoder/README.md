@@ -27,6 +27,24 @@ periodic keyframes. If CBR fails, VBR gets the same settings before
 retrying the old streaming parameters. The default GOP word remains
 `u32::MAX`. Host tests passed, phone not booted.
 
+On Android 16 and later, the helper checks NV12 video streams against
+the hardware encoder's advertised input, coded size, frame rate and bitrate
+at open. An existing matching hardware choice wins. If the first vendor
+encoder lacks that support, the helper tries an advertised hardware encoder
+by canonical name and retains the original open path if configuration fails.
+No new check runs on each frame. P010, still pictures, missing codec-store
+symbols and pre-16 Android keep their previous paths. See the
+[upstream selection](https://github.com/tiann/iDroid/commit/2ec513e1).
+
+On an output format change the Android helper reads [AVC](https://github.com/tiann/iDroid/commit/89f12b6e)
+parameter sets from separate `csd-0` and `csd-1` buffers or from a packed `csd-0`.
+[HEVC](https://github.com/tiann/iDroid/commit/2ec513e1) uses the three sets in
+`csd-0`. The helper copies only complete, bounded Annex-B sets before the
+format is released. A codec that sends an in-band configuration packet
+keeps that path. Otherwise the first picture gets the missing prefix in
+its existing output copy. There is no extra coded packet, key frame or
+timestamp. This covers the native VideoToolbox and hosted device links.
+
 **State (2026-11-15, hevc-guest):** host and guest are built, and proven together on the PC as far as a PC boot goes
 (the kernel's codec archive brings the device up and publishes the service; `codec/README.md` has the boot's lines).
 The Android build (`encctl`, the helper, the device library) builds on the Linux PC with NDK r28c and is in the

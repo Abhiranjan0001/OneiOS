@@ -4,6 +4,11 @@ For native [service staging](sapd.md), an overlay prepared with `--disable-sapd`
 keeps the service off even if OneOS has a separately downloaded kit beside the image.
 An explicit launchd opt-out also continues to take precedence.
 
+The [native registry refresh](port-handoff/fwprep.md) clears stale MobileGestalt
+answers for both the mobile account and the SystemGroup containers. It leaves
+regenerated caches on subsequent boots and preserves valid customised V54 services
+during the cache-only migration.
+
 Native V54 camera preparation and sync keep the microphone presets and stereo
 support for iDroidAudio's 48 kHz input. Its two channels contain the same mono
 samples. The profile therefore omits cinematic array processing for this input.
@@ -38,6 +43,13 @@ the gallery. The downloadable metadata stays in place.
 
 Owner: userland. Code: `userland/`. Date: 2026-11-11.
 
+The [December 21 iDroid guest sources](https://github.com/tiann/iDroid/tree/2ec513e1/guest)
+move encoder registration into the camera provider. OneiOS removes that constructor and
+its header when adapting the provider. The native VideoToolbox service already handles
+AVC and HEVC for Camera and screen capture. The separate Android panel's `camera.sock`
+and its `H264H7.videoencoder` plug-in have no peer here. The signed installer includes
+[the orientation retry](https://github.com/tiann/iDroid/commit/b40e40fc).
+
 **State: run on the real root and booted on the PC; nothing has run on the phone.** `oneios-tool build image` with
 the hook builds the image set of 24A446 from the real images, and the hosted kernel boots that set under
 qemu-aarch64 to launchd and about 120 processes. In that boot launchd applies the daemon policy (section 10 has
@@ -50,6 +62,31 @@ What this part does: it takes Apple's iOS 27.0.1 system for iPhone18,2 (24A446) 
 everything around it so that launchd, backboardd and SpringBoard come up under OneiOS's kernel on the
 Galaxy S24 Ultra: which daemons run, the preferences of the first boot, the iPhone identity and display the
 booter must present, where our own programs and the Metal plugin go, and how they are trusted.
+
+Stopped-root preparation reclaims the [previous boot's retired directories](port-handoff/fwprep.md#retired-boot-directories)
+that launchd moved aside. The current temporary directories remain in service.
+
+The [Mac registry](port-handoff/fwprep.md#mac-volume-identifiers) uses
+36-character synthetic APFS volume UUIDs and repairs older generated values.
+
+The [legacy iPhone 14 GB locale](port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile)
+updates only the stock MPUX3 sales region. V54 keeps its configured identity.
+Separate [Mac defaults](port-handoff/fwprep.md#mac-desktop-preferences) open Finder at home,
+point Safari at its Cryptex and keep a wallpaper tap from moving the windows away.
+
+## Screen recording
+
+A stopped V54 refresh repairs missing stock `replayd`, `airplayd` and
+`avconferenced` Mach listeners [from the saved cache](port-handoff/fwprep.md#screen-service-repair).
+They remain available on demand. Customized jobs and explicit disables stay in place.
+
+The [ReplayKit update](https://github.com/tiann/iDroid/commit/2b1227b2)
+defaults SDR recordings to H.264. In
+`/private/var/preferences/FeatureFlags/Domain/ReplayKit.plist` it adds
+`recordingHEVC` with `Enabled` false only if that key is missing. An explicit
+true selects HEVC again. Camera recording and AirPlay negotiate their own codec.
+The update retains other settings and skips malformed files and symbolic links.
+[Host checks and phone validation steps](port-handoff/fwprep.md#replaykit-recording-on-updated-roots).
 
 ## 1. How to run it
 

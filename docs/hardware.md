@@ -233,6 +233,10 @@ GPU memory on this phone (2026-11-11, `gpuctl` of runtime 0.1.3 as root; `docs/g
 
 ## 3. Wi-Fi and network
 
+The native guest [pins each reader's scan results](../runtime/ikernel/PORTING.md#wi-fi-scan-generations)
+through the terminating `EIO`. A new scan or current-network lookup can refresh
+the cache while another client finishes the previous list. Host tested only.
+
 For native iKernel, see [known-network discovery](port-handoff/wifi-autojoin.md) for guest clock
 conversion and scan cache aging. [Native access point selection](port-handoff/boot41-bssid.md)
 keeps a specific guest choice and favors a strong 5 GHz radio on eligible automatic joins.
@@ -354,6 +358,17 @@ reply from that path also ends the lookup, avoiding a retry through the Android 
 the Android arm64 compile check cover this behavior. The change still needs a phone check.
 
 ### AirPlay on native iKernel
+
+The [screen sender](port-handoff/airplay-mirroring.md) uses the same
+VideoToolbox service and [MediaCodec helper](../runtime/bridges/encoder/README.md)
+as Camera. On Android 16 the helper checks NV12 stream support at open and
+prefers hardware that accepts the requested dimensions and rates. It retains
+the ordinary codec choice if the framework cannot confirm another encoder
+or configuration fails. Devices that supply the parameter sets only at format change now
+provide the AVC or HEVC stream description with the first picture. On the
+phone, verify a receiver can decode the first picture and that the saved
+[ReplayKit recording](userland.md#screen-recording) plays through the end.
+The format changes are host-tested only.
 
 Bonjour sockets can bind to a guest interface and read back that binding with
 `IP_BOUND_IF` or `IPV6_BOUND_IF`. Setting interface zero clears the binding after a Wi-Fi

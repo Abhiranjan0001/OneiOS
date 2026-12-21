@@ -1069,7 +1069,11 @@ pub fn thread_suspend_port(port: u32) -> c_int {
         return 4; // KERN_INVALID_ARGUMENT
     }
     if th == tls_th() {
-        return 4; // suspending oneself: nothing would resume it here
+        // The current syscall must finish its reply. call_leave parks the
+        // caller before re-entering the guest, until resumed or terminated.
+        // SAFETY: th is this thread's live host block.
+        word(unsafe { &raw mut (*th).suspend_count }).fetch_add(1, Ordering::SeqCst);
+        return 0;
     }
     // SAFETY: th is a listed live block.
     let (count, stopped, call_state, host_tid) = unsafe {
@@ -1318,6 +1322,50 @@ pub fn thread_resume_port(port: u32) -> c_int {
     }
 }
 
+// A polling caller can ask for the same unsupported flavor hundreds of
+// times. Keep the first diagnostic for each pair without a lock across fork.
+struct StateReports {
+    zero: AtomicBool,
+    seen: [AtomicU64; 64],
+}
+
+impl StateReports {
+    const fn new() -> Self {
+        Self { zero: AtomicBool::new(false), seen: [const { AtomicU64::new(0) }; 64] }
+    }
+
+    fn first(&self, flavor: u32, count: u32) -> bool {
+        let key = (u64::from(flavor) << 32) | u64::from(count);
+        if key == 0 {
+            return !self.zero.swap(true, Ordering::Relaxed);
+        }
+        let start = (flavor ^ count) as usize;
+        for i in 0..self.seen.len() {
+            let slot = &self.seen[(start + i) % self.seen.len()];
+            let value = slot.load(Ordering::Relaxed);
+            if value == key {
+                return false;
+            }
+            if value == 0 {
+                match slot.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => return true,
+                    Err(other) if other == key => return false,
+                    Err(_) => (),
+                }
+            }
+        }
+        false
+    }
+
+    fn reset(&self) {
+        self.zero.store(false, Ordering::Relaxed);
+        for slot in &self.seen {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+}
+static GET_STATE_REPORTS: StateReports = StateReports::new();
+
 /// ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 /// `out` (room for `*count` words); `*count` becomes the words written.
 pub fn thread_get_state_port(port: u32, flavor: u32, out: *mut u32, count: &mut u32) -> c_int {
@@ -1328,7 +1376,9 @@ pub fn thread_get_state_port(port: u32, flavor: u32, out: *mut u32, count: &mut 
     const kWords: u32 = 68; // ARM_THREAD_STATE64_COUNT
     let head: u32 = if flavor == 1 { 2 } else { 0 };
     if (flavor != 6 && flavor != 1) || *count < head + kWords {
-        logf!("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
+        if GET_STATE_REPORTS.first(flavor, *count) {
+            logf!("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
+        }
         return 4;
     }
     let uc: *mut ucontext_t = if th == tls_th() {
@@ -2245,13 +2295,23 @@ pub fn guest_sigprocmask(th: *mut ThreadHost, how: c_int, set_addr: u64, oset_ad
     0
 }
 
-pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
+pub fn guest_sigsuspend(th: *mut ThreadHost, dmask: u32) -> c_int {
+    masked_wait(th, dmask, None);
+    d::EINTR_
+}
+
+pub(crate) fn guest_masked_poll(th: *mut ThreadHost, dmask: u32, fds: &mut [libc::pollfd], timeout: c_int) -> c_int {
+    masked_wait(th, dmask, Some((fds, timeout)))
+}
+
+// An empty fd array is still a pselect wait, with its own timeout.
+fn masked_wait(th: *mut ThreadHost, mut dmask: u32, poll: Option<(&mut [libc::pollfd], c_int)>) -> c_int {
     dmask &= !kUncatchableDarwinMask;
     // SAFETY: th is null or this thread's live ThreadHost block; sigmask/sigsuspend on locals.
     unsafe {
         let old_dmask = if !th.is_null() { (*th).guest_sigmask } else { read_host_sigmask_darwin() };
         // Block all deliverable host signals before checking pending bits so a signal arriving
-        // right before ::sigsuspend cannot be queued without waking the wait (lost wakeup).
+        // right before the wait cannot be queued without waking it (lost wakeup).
         let mut all_deliv: libc::sigset_t = core::mem::zeroed();
         let mut saved_lmask: libc::sigset_t = core::mem::zeroed();
         libc::sigemptyset(&mut all_deliv);
@@ -2266,6 +2326,11 @@ pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
         apply_darwin_mask_to_sigset(dmask, &mut lmask);
 
         loop {
+            if !th.is_null() && (*th).terminating.load(Ordering::Acquire) != 0 {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &saved_lmask, null_mut());
+                set_errno(libc::EINTR);
+                return -1;
+            }
             if (g_need_reap_children.load(Ordering::Acquire) && g_need_reap_children.swap(false, Ordering::AcqRel))
                 || (g_sigchld_autoreap.load(Ordering::Acquire)
                     && !g_sigchld_caught.load(Ordering::Acquire)
@@ -2279,16 +2344,28 @@ pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
                 0
             };
             let gl_pend = g_pending_guest_sigs.load(Ordering::Acquire);
-            if ((th_pend | gl_pend) & !dmask) != 0 {
-                if !th.is_null() {
-                    (*th).sigsuspend_restore_mask = old_dmask;
-                    (*th).sigsuspend_temp_mask = dmask;
-                    (*th).has_sigsuspend_restore = 1;
-                }
-                libc::pthread_sigmask(libc::SIG_SETMASK, &saved_lmask, null_mut());
-                return d::EINTR_;
+            let (result, error) = if (th_pend | gl_pend) & !dmask != 0 {
+                (-1, libc::EINTR)
+            } else if let Some((fds, timeout)) = poll {
+                let ts = libc::timespec { tv_sec: (timeout / 1000) as _, tv_nsec: ((timeout % 1000) * 1_000_000) as _ };
+                let rc = libc::ppoll(fds.as_mut_ptr(), fds.len() as _, if timeout < 0 { null() } else { &ts }, &lmask);
+                (rc, if rc < 0 { errno() } else { 0 })
+            } else {
+                libc::sigsuspend(&lmask);
+                continue;
+            };
+            // call_leave selects the queued guest handler under the temporary mask.
+            // sigreturn then reinstates the original guest mask.
+            if result < 0 && error == libc::EINTR && !th.is_null() {
+                (*th).sigsuspend_restore_mask = old_dmask;
+                (*th).sigsuspend_temp_mask = dmask;
+                (*th).has_sigsuspend_restore = 1;
             }
-            libc::sigsuspend(&lmask);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &saved_lmask, null_mut());
+            if result < 0 {
+                set_errno(error);
+            }
+            return result;
         }
     }
 }
@@ -2507,6 +2584,7 @@ pub fn guest_signals_reset_default(dmask: u32) {
 }
 
 pub fn guest_signals_on_fork(th: *mut ThreadHost) {
+    GET_STATE_REPORTS.reset();
     g_sigact_lock.store(0, Ordering::Relaxed);
     g_pending_guest_sigs.store(0, Ordering::Relaxed);
     g_need_reap_children.store(false, Ordering::Relaxed);
@@ -2742,6 +2820,16 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
     if sig == libc::SIGSEGV && si_code == SEGV_ACCERR && pc != addr && memobj::on_write_fault(addr) {
         return;
     }
+    // Guest copyout is fallible even after the CoW and remote-mapping paths.
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    if (sig == libc::SIGSEGV || sig == libc::SIGBUS)
+        && pc >= (&raw const idroid_guest_write_fault_lo) as u64
+        && pc < (&raw const idroid_guest_write_fault_hi) as u64
+    {
+        // SAFETY: uc is the live signal frame and entry.S provides the return site.
+        unsafe { (*uc).uc_mcontext.pc = (&raw const idroid_guest_write_recover) as u64 };
+        return;
+    }
     // The CAS32 and RCpc2 guest-word helpers share a recovery range. An access
     // that still faults after the mapping and CoW checks returns -1.
     #[cfg(all(target_arch = "aarch64", target_os = "android"))]
@@ -2859,6 +2947,10 @@ extern "C" {
     pub static idroid_guest_cas32_fault_lo: [u8; 0];
     pub static idroid_guest_cas32_fault_hi: [u8; 0];
     pub static idroid_guest_cas32_recover: [u8; 0];
+    pub fn idroid_guest_write(dst: *mut u8, src: *const u8, n: usize) -> c_int;
+    static idroid_guest_write_fault_lo: [u8; 0];
+    static idroid_guest_write_fault_hi: [u8; 0];
+    static idroid_guest_write_recover: [u8; 0];
 }
 
 // Host-build stand-ins when entry.S is not assembled (unit tests on x86_64/non-Android).
@@ -3004,6 +3096,70 @@ mod tests {
             libc::munmap(sp, 4 * vm::kPage as usize);
         }
         vm::mark(at, 4 * vm::kPage, false);
+    }
+
+    #[test]
+    fn self_suspend_counts_resume_at_the_guest_boundary_and_exited_probes_fail() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::ipc::init(1);
+        proc::init_first(1);
+        let port = ThreadPort::create();
+        // SAFETY: test owns the zero-initialized block through live_remove.
+        let mut th: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+        th.set_thread_port(port);
+        let raw = &raw mut *th;
+        let old = tls_th();
+        set_tls_th(raw);
+        live_add(raw);
+        let probe = |name: u32| {
+            crate::bsd::bsd(
+                &mut trap::Ctx { th: raw, uc: null_mut() },
+                crate::gen::B___pthread_kill,
+                &[u64::from(name), 0],
+            )
+        };
+        assert_eq!(probe(port.name), trap::Sys::ok(0));
+        assert_eq!(probe(crate::ipc::port_allocate(1)), trap::Sys::fail(d::ESRCH_));
+        assert_eq!(thread_suspend_port(port.name), 0);
+        assert_eq!(thread_suspend_port(port.name), 0);
+        assert_eq!(th.suspend_count, 2);
+        assert_eq!(thread_resume_port(port.name), 0);
+        let stopped = word(&raw mut th.stopped);
+        let resumer = std::thread::spawn(move || {
+            let limit = libc::timespec { tv_sec: 2, tv_nsec: 0 };
+            // A single wait covers both registration orders. The waker
+            // always resumes before asserting so a failure cannot park us.
+            futex(stopped, FUTEX_WAIT_PRIVATE, 0, &limit);
+            let at_boundary = stopped.load(Ordering::SeqCst);
+            (at_boundary, thread_resume_port(port.name))
+        });
+        stop_if_suspended(raw, null_mut());
+        assert_eq!(resumer.join().unwrap(), (1, 0));
+        assert_eq!(th.suspend_count, 0);
+        assert_eq!(thread_resume_port(port.name), 5);
+        live_remove(raw);
+        set_tls_th(old);
+        assert_eq!(probe(port.name), trap::Sys::fail(d::ESRCH_));
+        port.terminate(port.name);
+    }
+
+    #[test]
+    fn state_diagnostics_are_bounded_per_pair_and_reset_on_fork() {
+        let reports = StateReports::new();
+        assert!(reports.first(0, 0));
+        assert!(!reports.first(0, 0));
+        for n in 1..=64 {
+            assert!(reports.first(n, n));
+            assert!(!reports.first(n, n));
+        }
+        assert!(!reports.first(6, 1));
+        reports.reset();
+        assert!(reports.first(0, 0));
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..8).map(|_| s.spawn(|| reports.first(6, 1))).collect();
+            assert_eq!(jobs.into_iter().map(|j| j.join().unwrap()).filter(|&b| b).count(), 1);
+        });
     }
 
     #[test]

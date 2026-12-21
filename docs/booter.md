@@ -3280,6 +3280,13 @@ the worker and releases the bearer before the network manager stops.
 
 The SM-S948B experiment publishes the guest baseband descriptor only after the native cellular worker starts and the existing eligibility checks pass. It uses the scalar descriptor variant, without importing device-tree links or opaque firmware configuration. See [cellular.md](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra).
 
+### Native AirPlay sender
+
+In `--mode ikernel`, [HEVC screen mirroring](port-handoff/airplay-mirroring.md)
+uses MediaCodec rate control inside `avconferenced` on verified 24B156 and
+24C69 builds. This is a private change made by the loader at exec, conditional
+on the existing VideoToolbox bridge. No other process inherits it across exec.
+
 ### Native camera stream changes
 
 The camera link validates a new stream before preempting the active one.

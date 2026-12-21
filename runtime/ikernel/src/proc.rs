@@ -186,6 +186,7 @@ fn fork_guest() -> libc::pid_t {
     // AIO submission can check a descriptor under the torch lock. Acquire
     // the queue first here too, before taking the per-driver fork locks.
     let aio = crate::bsd_aio::before_fork();
+    let pipes = crate::bsd::exec_pipes::lock();
     battery::before_fork();
     crate::baseband::before_fork();
     crate::brightness::before_fork();
@@ -215,6 +216,7 @@ fn fork_guest() -> libc::pid_t {
     crate::brightness::after_fork(child == 0);
     crate::baseband::after_fork(child == 0);
     battery::after_fork(child == 0);
+    crate::bsd::exec_pipes::after_fork(pipes, child == 0);
     set_errno(saved_errno);
     child
 }
@@ -286,6 +288,7 @@ struct Table {
     stack_logs: AtomicU32,          // bumped when a thread asked for its stack has logged it
     events: AtomicU32,              // bumped on every process event; slot 0's process watcher sleeps on it
     slots: [*mut c_void; 8],        // shared kernel objects other modules keep (by name below)
+    pty_owners: [AtomicU32; 1024],  // guest real uid + 1, zero until TIOCPTYGRANT
     next_pid: i32,
     pressure_note: AtomicU32,
     mem_level: AtomicI32, // host memory pressure for every guest process (in the arena,
@@ -881,7 +884,24 @@ pub fn linux_signal_to_darwin(sig: c_int) -> c_int {
 }
 
 const kSlotNames: [Option<&CStr>; 8] =
-    [Some(c"personas"), Some(c"fileports"), Some(c"audit"), None, None, None, None, None];
+    [Some(c"personas"), Some(c"fileports"), Some(c"audit"), Some(c"necp-offers"), None, None, None, None];
+
+pub(crate) fn set_pty_owner(number: u32, owner: Option<u32>) {
+    // SAFETY: the shared process table is initialized before guest opens.
+    let owners = unsafe { &(*table_ptr()).pty_owners };
+    if let Some(slot) = owners.get(number as usize) {
+        slot.store(owner.map_or(0, |uid| uid.wrapping_add(1)), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn pty_owner(number: u32) -> u32 {
+    // SAFETY: same shared table, never a host chown.
+    let owners = unsafe { &(*table_ptr()).pty_owners };
+    owners
+        .get(number as usize)
+        .and_then(|owner| owner.load(Ordering::Relaxed).checked_sub(1))
+        .unwrap_or_else(|| cred_copy().ruid)
+}
 
 /// A kernel object shared by every process, created in the first one (names are fixed in
 /// proc.cpp: "personas").
@@ -918,6 +938,7 @@ pub fn init_first(pid: i32) {
         shared_slot(c"personas", 32 * 1024);
         shared_slot(c"fileports", 64 * 1024);
         shared_slot(c"audit", 16 * 1024);
+        shared_slot(c"necp-offers", crate::bsd_net::NECP_OFFER_BYTES);
         let p = addr_of_mut!((*t).procs[0]);
         (*p).used = true;
         (*p).pid = pid;
@@ -1645,6 +1666,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         unsafe { shm::wait(&(*self_ptr()).suspend_seq, seq, -1, None) };
     }
 
+    loader::airplay::prepare(path_cstr);
     loader::radio::prepare(path_cstr);
     wait_for_backboard(path_cstr);
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
@@ -1855,7 +1877,7 @@ struct Victim {
     tier: c_int,
     band: i16,
     slot: usize,
-    path: [u8; 256],
+    path: [u8; 512],
 }
 
 /// RunningBoard sends both ordinary and assertion-driven priority changes.
@@ -1917,12 +1939,61 @@ fn order_victims(victims: &mut [Victim]) {
 struct ShedEntry {
     hash: u64,
     at_ns: i64,
+    again: u8,
 }
 
 const kCooldownCap: usize = 512;
 const kCooldownNs: i64 = 20_000_000_000;
 static g_shed_last_ns: AtomicI64 = AtomicI64::new(0);
-static g_shed: Global<[ShedEntry; kCooldownCap]> = Global::new([ShedEntry { hash: 0, at_ns: 0 }; kCooldownCap]);
+struct ShedHistory([ShedEntry; kCooldownCap]);
+static SHED: std::sync::Mutex<ShedHistory> = std::sync::Mutex::new(ShedHistory::new());
+
+impl ShedHistory {
+    const fn new() -> Self {
+        Self([ShedEntry { hash: 0, at_ns: 0, again: 0 }; kCooldownCap])
+    }
+
+    fn key(path: &[u8]) -> u64 {
+        path.iter().fold(1469598103934665603u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(1099511628211)).max(1)
+    }
+
+    // The usual pass prefers paths which have stayed away. Under pressure
+    // on the One UI reserve, retain a second chance at the old 20 s floor.
+    // This preserves the whole existing relief budget before moving up a tier.
+    fn pass(&self, hash: u64, now: i64, severe: bool, reserve: bool) -> Option<bool> {
+        let Some(e) = self.0.iter().find(|e| e.hash == hash) else { return Some(false) };
+        let elapsed = now.saturating_sub(e.at_ns);
+        if elapsed < kCooldownNs {
+            return None;
+        }
+        if severe || elapsed >= kCooldownNs << e.again {
+            return Some(false);
+        }
+        reserve.then_some(true)
+    }
+
+    fn record(&mut self, hash: u64, now: i64) {
+        let mut oldest = 0;
+        for i in 0..self.0.len() {
+            if self.0[i].hash == hash {
+                let e = &mut self.0[i];
+                let elapsed = now.saturating_sub(e.at_ns);
+                let wait = kCooldownNs << e.again;
+                if elapsed >= 2 * wait {
+                    e.again = 0;
+                } else if elapsed >= wait {
+                    e.again = (e.again + 1).min(5);
+                }
+                e.at_ns = now;
+                return;
+            }
+            if self.0[oldest].hash != 0 && (self.0[i].hash == 0 || self.0[i].at_ns < self.0[oldest].at_ns) {
+                oldest = i;
+            }
+        }
+        self.0[oldest] = ShedEntry { hash, at_ns: now, again: 0 };
+    }
+}
 
 thread_local! {
     static t_victims: RefCell<Vec<Victim>> = const { RefCell::new(Vec::new()) };
@@ -1932,10 +2003,28 @@ thread_local! {
 // Prefer restartable extensions, but keep these helpers eligible whenever
 // available memory has fallen into the One UI return reserve (iDroid #1862).
 fn pressure_tier(path: &[u8], severe: bool, reserve_at_risk: bool) -> Option<c_int> {
-    if find(path, b".appex/").is_some() {
+    pressure_tier_for(path, severe, reserve_at_risk, loader::is_macos())
+}
+
+fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool) -> Option<c_int> {
+    if let Some(end) = find(path, b".appex/") {
         let name = path.rsplit(|b| *b == b'/').next()?;
         if matches!(name, b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.Networking" | b"com.apple.WebKit.GPU") {
             return (severe || reserve_at_risk).then_some(1);
+        }
+        if mac && !severe {
+            let bundle = path[..end].rsplit(|&b| b == b'/').next()?;
+            let wallpaper = path.starts_with(b"/System/Library/ExtensionKit/Extensions/")
+                && matches!(bundle, b"Wallpaper" | b"WallpaperImageExtension" | b"WallpaperAerialsExtension");
+            if wallpaper
+                || ![b"Widget".as_slice(), b"Poster", b"Wallpaper", b"Complication"]
+                    .iter()
+                    .any(|kind| find(bundle, kind).is_some())
+            {
+                // Attached settings panes and wallpaper providers stay live
+                // except as a last resort to protect return or at severe pressure.
+                return reserve_at_risk.then_some(2);
+            }
         }
         return Some(0);
     }
@@ -2034,75 +2123,61 @@ fn shed_under_pressure() {
                     tier,
                     band: reclaim_band(&*p),
                     slot: k,
-                    path: [0; 256],
+                    path: [0; 512],
                 };
                 copy_cstr(&mut v.path, gp);
                 victims.push(v);
             }
         }
-        // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
-        // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-        // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
-        // and entries are recorded only after a successful kill.
+        // One batch a tick. Keep a full 20 s history even at 16 kills/s.
+        // A delayed scan can overlap the next second, so guard the table too.
         let budget = if severe { 16 } else { 8 };
         let mut killed = 0;
-        // SAFETY: serialized by g_shed_last_ns CAS (at most one caller per second).
-        let shed = unsafe { &mut *g_shed.get() };
         order_victims(&mut victims);
-        for v in victims.iter() {
+        let mut history = SHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (tier, fallback) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
             if killed >= budget {
                 break;
             }
-            let mut vh: u64 = 1469598103934665603;
-            for &b in cbuf(&v.path).to_bytes() {
-                vh ^= u64::from(b);
-                vh = vh.wrapping_mul(1099511628211);
+            if fallback && (!reserve_at_risk || severe) {
+                continue;
             }
-            if vh == 0 {
-                vh = 1;
-            }
-            let mut recent = false;
-            let mut free_slot: isize = -1;
-            for (j, entry) in shed.iter().enumerate() {
-                if entry.hash == vh && now - entry.at_ns < kCooldownNs {
-                    recent = true;
+            for v in victims.iter() {
+                if killed >= budget {
                     break;
                 }
-                if free_slot < 0 && (entry.hash == 0 || now - entry.at_ns >= kCooldownNs) {
-                    free_slot = j as isize;
+                if v.tier != tier {
+                    continue;
                 }
+                let key = ShedHistory::key(cbuf(&v.path).to_bytes());
+                if history.pass(key, now, severe, reserve_at_risk) != Some(fallback) {
+                    continue;
+                }
+                // The task can have gained foreground priority or exec'd a new
+                // program since the snapshot. Recheck under the delivery lock.
+                if send_kill_if(v.pid, Some(v.host), KillRequest::jetsam(), |p| {
+                    reclaim_band(p) <= v.band
+                        && cbuf(&p.path) == cbuf(&v.path)
+                        && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.tier)
+                })
+                .is_err()
+                {
+                    continue;
+                }
+                killed += 1;
+                history.record(key, now);
+                // SAFETY: t is the live shared process table.
+                let lvl = unsafe { (*t).mem_level.load(Ordering::SeqCst) };
+                logf!(
+                    "ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
+                    v.pid,
+                    v.path.as_ptr(),
+                    v.host,
+                    lvl,
+                    avail_kb,
+                    total_kb
+                );
             }
-            if recent {
-                continue;
-            }
-            // A lock-screen transition can promote the task between the
-            // snapshot and signal delivery, or an extension can exec an app.
-            // Recheck under the same lock as delivery and try the next entry.
-            if send_kill_if(v.pid, Some(v.host), KillRequest::jetsam(), |p| {
-                reclaim_band(p) <= v.band
-                    && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.tier)
-            })
-            .is_err()
-            {
-                continue;
-            }
-            killed += 1;
-            if free_slot >= 0 {
-                shed[free_slot as usize].hash = vh;
-                shed[free_slot as usize].at_ns = now;
-            }
-            // SAFETY: t is the live shared process table.
-            let lvl = unsafe { (*t).mem_level.load(Ordering::SeqCst) };
-            logf!(
-                "ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB) band %d",
-                v.pid,
-                v.path.as_ptr(),
-                v.host,
-                lvl,
-                avail_kb,
-                total_kb,
-                i32::from(v.band)
-            );
         }
     });
 }
@@ -2802,6 +2877,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     if setexec {
         kevent::reset_after_exec();
     }
+    crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
 }
@@ -2950,6 +3026,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(cbuf(&path_copy), argv.cast(), envp.cast(), true);
 }
@@ -4318,7 +4395,7 @@ pub(crate) mod tests {
         // The S23 reports showed batches of eight in slot order, including
         // a live lock-screen poster. An active extension remains eligible
         // if there is nothing cheaper to shed. WebKit stays in the last tier.
-        let victim = |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, band, slot, path: [0; 256] };
+        let victim = |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, band, slot, path: [0; 512] };
         let mut victims = vec![victim(0, 0, 100), victim(1, 1, 0), victim(2, 0, 80)];
         victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
         order_victims(&mut victims);
@@ -4370,6 +4447,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn repeated_pressure_backs_off_without_spending_the_return_reserve() {
+        let mut history = ShedHistory::new();
+        let k = ShedHistory::key(b"/MercuryPosterExtension.appex/MercuryPosterExtension");
+        let mut now = 0;
+        for exponent in [0, 1, 2, 3, 4, 5, 5] {
+            assert_eq!(history.pass(k, now, false, false), Some(false));
+            history.record(k, now);
+            let wait = kCooldownNs << exponent;
+            assert_eq!(history.pass(k, now + wait - 1, false, false), None);
+            assert_eq!(history.pass(k, now + kCooldownNs - 1, true, true), None);
+            assert_eq!(history.pass(k, now + kCooldownNs, true, false), Some(false));
+            if exponent > 0 {
+                assert_eq!(history.pass(k, now + kCooldownNs, false, true), Some(true));
+            }
+            now += wait;
+        }
+        // Emergency use before normal expiry preserves the wait. After
+        // two quiet intervals it starts again at 20 seconds.
+        history.record(k, now);
+        now += kCooldownNs;
+        history.record(k, now);
+        assert_eq!(history.pass(k, now + (kCooldownNs << 5) - 1, false, false), None);
+        now += kCooldownNs << 6;
+        history.record(k, now);
+        assert_eq!(history.pass(k, now + kCooldownNs, false, false), Some(false));
+        for i in 1..=kCooldownCap as u64 {
+            history.record(i, now + i as i64);
+        }
+        assert_eq!(history.pass(k, now + 1024, false, false), Some(false));
+        assert_eq!(history.pass(1, now + 1024, true, true), None);
+    }
+
+    #[test]
+    fn mac_keeps_the_wallpaper_and_interactive_extensions_attached() {
+        for bundle in ["Wallpaper", "WallpaperImageExtension", "WallpaperAerialsExtension", "PrivacySettings"] {
+            let path = format!("/System/Library/ExtensionKit/Extensions/{bundle}.appex/{bundle}");
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, false, true), None);
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, true, true), Some(2));
+            assert_eq!(pressure_tier_for(path.as_bytes(), true, false, true), Some(0));
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, false, false), Some(0));
+        }
+        for bundle in ["NewsWidget", "WeatherPoster", "MyWallpaper", "WatchComplication"] {
+            let path = format!("/Applications/X.app/PlugIns/{bundle}.appex/{bundle}");
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, false, true), Some(0));
+        }
+    }
+
+    #[test]
     fn webkit_helpers_follow_restartable_extensions_and_respect_return_reserve() {
         for helper in ["WebContent", "Networking", "GPU"] {
             let path = format!(
@@ -4384,6 +4509,85 @@ pub(crate) mod tests {
         assert_eq!(pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
         assert_eq!(pressure_tier(b"/usr/libexec/other", false, true), None);
         assert_eq!(pressure_tier(b"/usr/libexec/other", true, true), Some(1));
+    }
+
+    #[test]
+    fn exec_closes_only_marked_guest_pipe_writers_before_child_exit() {
+        use crate::bsd::{bsd, exec_pipes};
+        use crate::gen::{B_change_fdguard_np, B_dup2, B_dup3, B_fcntl, B_ioctl, B_pipe, B_pipe2};
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        init_first(1);
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        let mut call = |n, args: &[u64]| {
+            let mut registers = [0; 8];
+            registers[..args.len()].copy_from_slice(args);
+            let res = bsd(&mut ctx, n, &registers);
+            assert_eq!(res.err, 0, "call {n}");
+            res
+        };
+        let pair = call(B_pipe, &[]);
+        let r = pair.v0;
+        let w = pair.v1;
+        call(B_fcntl, &[w, 2, 1]);
+        call(B_dup2, &[w, w]); // a spawn DUP2 to self keeps the flag
+        let duplicate = call(B_fcntl, &[w, 67, 42]).v0;
+        let replaced = call(B_fcntl, &[w, 0, 43]).v0;
+        call(B_dup3, &[w, replaced, d::O_CLOEXEC_ as u64]);
+        let guarded = call(B_fcntl, &[w, 0, 44]).v0;
+        call(B_change_fdguard_np, &[guarded, 0, 0, 1, 2, 0]);
+        let ioctl = call(B_fcntl, &[w, 0, 45]).v0;
+        call(B_ioctl, &[ioctl, 0x20006601, 0]);
+        let watch = call(B_pipe2, &[0, d::O_CLOEXEC_ as u64]);
+        crate::fsevents::note(watch.v0 as c_int);
+        let clear = call(B_pipe2, &[0, d::O_CLOEXEC_ as u64]);
+        call(B_fcntl, &[clear.v1, 2, 0]);
+        let inherited = call(B_pipe2, &[0, d::O_CLOEXEC_ as u64]);
+        let other = call(B_fcntl, &[clear.v1, 0, 46]).v0;
+        call(B_dup2, &[inherited.v1, other]);
+        let mut helper = [0; 2];
+        let mut sync = [0; 2];
+        // SAFETY: isolated child owns each fd, including the live synchronization socket.
+        unsafe {
+            assert_eq!(libc::pipe2(helper.as_mut_ptr(), libc::O_CLOEXEC), 0);
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sync.as_mut_ptr()), 0);
+            // A stale registration points at a different host pipe which is also CLOEXEC.
+            assert_eq!(crate::sys::dup3(helper[1], clear.v0 as c_int, libc::O_CLOEXEC), clear.v0 as c_int);
+            let marked = [w, duplicate, replaced, guarded, ioctl, watch.v0, watch.v1];
+            let child = fork_guest();
+            assert!(child >= 0);
+            let mut byte = 0u8;
+            if child == 0 {
+                libc::alarm(4);
+                libc::close(sync[0]);
+                // Spawn INHERIT explicitly clears the flag.
+                assert_eq!(libc::fcntl(inherited.v1 as c_int, libc::F_SETFD, 0), 0);
+                exec_pipes::close_marked();
+                for fd in marked {
+                    assert_eq!(libc::fcntl(fd as c_int, libc::F_GETFD), -1, "fd {fd}");
+                }
+                for fd in [r, clear.v0, clear.v1, inherited.v1, other, helper[0] as u64, helper[1] as u64] {
+                    assert!(libc::fcntl(fd as c_int, libc::F_GETFD) >= 0, "fd {fd}");
+                }
+                assert!(!crate::fsevents::watched(watch.v0 as c_int));
+                assert_eq!(libc::write(sync[1], (&raw const byte).cast(), 1), 1);
+                assert_eq!(libc::read(sync[1], (&raw mut byte).cast(), 1), 1);
+                libc::_exit(0);
+            }
+            libc::close(sync[1]);
+            for fd in marked {
+                assert_eq!(libc::close(fd as c_int), 0);
+            }
+            assert_eq!(libc::read(sync[0], (&raw mut byte).cast(), 1), 1);
+            assert_eq!(libc::fcntl(r as c_int, libc::F_SETFL, libc::O_NONBLOCK), 0);
+            assert_eq!(libc::read(r as c_int, (&raw mut byte).cast(), 1), 0);
+            assert_eq!(libc::write(sync[0], (&raw const byte).cast(), 1), 1);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(child, &mut status, 0), child);
+            assert_eq!(status, 0);
+        }
     }
 
     #[test]
@@ -5265,6 +5469,7 @@ pub(crate) mod tests {
         assert_eq!(shared_slot(c"personas", 32 * 1024), p1);
         assert!(!shared_slot(c"fileports", 64 * 1024).is_null());
         assert!(!shared_slot(c"audit", 16 * 1024).is_null());
+        assert!(!shared_slot(c"necp-offers", crate::bsd_net::NECP_OFFER_BYTES).is_null());
         assert!(shared_slot(c"unknown", 64).is_null());
 
         // PRIO_DARWIN_ROLE, and the task role a task port reads and sets

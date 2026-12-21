@@ -21,6 +21,7 @@ use crate::threads;
 use crate::trap::{bsd_name, copy_in, copy_out, Ctx, Sys};
 
 pub(crate) mod attribution;
+pub(crate) mod casefold;
 pub(crate) mod revision;
 pub(crate) mod storage;
 
@@ -73,7 +74,7 @@ const MAC_MOUNTS: [Mount; 5] = [
 
 fn active_mounts() -> &'static [Mount] {
     if d::g_macos_ssv.load(Relaxed) {
-        &MAC_MOUNTS
+        casefold::mounts()
     } else if storage::has_update_volume() {
         &PHONE_MOUNTS
     } else if storage::capacity().is_some() {
@@ -329,7 +330,7 @@ pub fn fs_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     unsafe { fs_call_inner(c, n, a, out) }
 }
 
-unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
+unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     let mut hp = [0; path::kMax];
     let mut hp2 = [0; path::kMax];
     let mut guest = [0; path::kMax];
@@ -447,6 +448,8 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = at(d::AT_FDCWD_, a[0], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
+            } else if casefold::held(cbuf(&hp)) {
+                Sys::fail(d::EBUSY_)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
@@ -459,6 +462,8 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
+            } else if casefold::held(cbuf(&hp)) {
+                Sys::fail(d::EBUSY_)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
@@ -486,6 +491,10 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = if e != 0 { e } else { at(fd2, a[if isat { 3 } else { 1 }], false, &mut hp2, None) };
             if e != 0 {
                 Sys::fail(e)
+            } else if casefold::held(cbuf(&hp)) || casefold::held(cbuf(&hp2)) {
+                Sys::fail(d::EBUSY_)
+            } else if casefold::crosses(cbuf(&hp), cbuf(&hp2)) {
+                Sys::fail(d::EXDEV_)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) || d::is_macos_sealed_host_path(cbuf(&hp2)) {
                 Sys::fail(d::EROFS_)
             } else {
@@ -540,7 +549,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 Sys::fail(e)
             } else if d::is_macos_sealed_host_path(cbuf(&hp2)) {
                 Sys::fail(d::EROFS_)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if d::is_macos_sealed_host_path(cbuf(&hp)) || casefold::crosses(cbuf(&hp), cbuf(&hp2)) {
                 Sys::fail(d::EXDEV_)
             } else if libc::link(hp.as_ptr().cast(), hp2.as_ptr().cast()) == 0 {
                 Sys::ok(0)
@@ -686,7 +695,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                let result = host(libc::truncate(hp.as_ptr().cast(), a[1] as libc::off_t));
+                let result = crate::bsd::macos::truncate(cbuf(&hp), a[1] as libc::off_t);
                 if result.err == 0 {
                     revision::truncated(cbuf(&hp));
                 }
@@ -788,7 +797,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 let lflags = (if (flags & d::O_NONBLOCK_) != 0 { libc::O_NONBLOCK } else { 0 })
                     | (if (flags & d::O_CLOEXEC_) != 0 { libc::O_CLOEXEC } else { 0 });
                 let mut fds = [0 as c_int; 2];
-                if libc::pipe2(fds.as_mut_ptr(), lflags) != 0 {
+                if crate::bsd::exec_pipes::pipe2(&mut fds, lflags) != 0 {
                     Sys::fail(d::err(errno()))
                 } else {
                     Sys::ok2(fds[0] as u64, fds[1] as u64)
@@ -796,7 +805,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
         }
         B_poll | B_poll_nocancel => do_poll(a),
-        B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(n, a),
+        B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(c, n, a),
         B_flock => do_flock(a[0] as c_int, a[1] as c_int),
         B_getdtablesize => Sys::ok(1000),
         // umask_extended(newmask, xsecurity): XNU sets the mask and does not look at xsecurity.
@@ -816,6 +825,25 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 Sys::fail(d::EROFS_)
             } else {
                 host(libc::mkfifo(hp.as_ptr().cast(), mode as libc::mode_t))
+            }
+        }
+        B_pathconf | B_fpathconf if a[1] == 11 && d::g_macos_ssv.load(Relaxed) => {
+            let mut st = zeroed::<libc::stat>();
+            let fd = if n == B_fpathconf { a[0] as c_int } else { -1 };
+            let result = if n == B_fpathconf {
+                libc::fstat(fd, &mut st)
+            } else {
+                let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
+                if e != 0 {
+                    *out = Sys::fail(e);
+                    return true;
+                }
+                libc::stat(hp.as_ptr().cast(), &mut st)
+            };
+            if result != 0 {
+                Sys::fail(d::err(errno()))
+            } else {
+                Sys::ok(u64::from(!casefold::folds_names(cbuf(&hp), fd, st.st_mode)))
             }
         }
         B_pathconf | B_fpathconf => {
@@ -903,70 +931,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 }
             }
         }
-        B_setxattr | B_fsetxattr => {
-            let mut nm = [0u8; 256];
-            let e = xattr_name(CStr::from_ptr(a[1] as *const c_char), &mut nm);
-            if e != 0 {
-                Sys::fail(e)
-            } else {
-                let r = if n == B_fsetxattr {
-                    if d::is_macos_sealed_fd(a[0] as c_int) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::fsetxattr(a[0] as c_int, nm.as_ptr().cast(), a[2] as *const c_void, a[3] as usize, 0)
-                } else {
-                    let e = at(d::AT_FDCWD_, a[0], (a[5] & 1) == 0, &mut hp, None);
-                    if e != 0 {
-                        *out = Sys::fail(e);
-                        return true;
-                    }
-                    if d::is_macos_sealed_host_path(cbuf(&hp)) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::setxattr(hp.as_ptr().cast(), nm.as_ptr().cast(), a[2] as *const c_void, a[3] as usize, 0)
-                };
-                let e = errno();
-                if r < 0 && (e == libc::ENOTSUP || e == libc::EOPNOTSUPP) {
-                    Sys::ok(0)
-                } else {
-                    host(r)
-                }
-            }
-        }
-        B_removexattr | B_fremovexattr => {
-            let mut nm = [0u8; 256];
-            let e = xattr_name(CStr::from_ptr(a[1] as *const c_char), &mut nm);
-            if e != 0 {
-                Sys::fail(e)
-            } else {
-                let r = if n == B_fremovexattr {
-                    if d::is_macos_sealed_fd(a[0] as c_int) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::fremovexattr(a[0] as c_int, nm.as_ptr().cast())
-                } else {
-                    let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
-                    if e != 0 {
-                        *out = Sys::fail(e);
-                        return true;
-                    }
-                    if d::is_macos_sealed_host_path(cbuf(&hp)) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::removexattr(hp.as_ptr().cast(), nm.as_ptr().cast())
-                };
-                let e = errno();
-                if r < 0 && (e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP) {
-                    Sys::fail(d::ENOATTR_)
-                } else {
-                    host(r)
-                }
-            }
-        }
+        B_setxattr | B_fsetxattr | B_removexattr | B_fremovexattr => change_xattr(n, a, &mut hp),
         B_listxattr | B_flistxattr => Sys::ok(0),
         B_setsid => proc::setsid(),
         B_getsid => proc::getsid(a[0] as i32),
@@ -1324,6 +1289,86 @@ mod tests {
         assert_eq!(std::fs::read_link(dst_dir.join("link")).unwrap(), std::path::Path::new("hello.txt"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pselect_switches_mask_only_for_the_wait() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        const GUEST_USR1: u32 = 1 << 29;
+        static CAUGHT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn caught(_: c_int) {
+            CAUGHT.store(true, Relaxed);
+        }
+        let mut mask_addr = 0;
+        let page = crate::vm::kPage;
+        assert_eq!(crate::vm::map_anon(&mut mask_addr, page, 0, 1, 3), 0);
+        // SAFETY: one isolated process with its own signal action and mapped guest word.
+        // The descriptor set and thread block live throughout each syscall.
+        unsafe {
+            let mut th: crate::signals::ThreadHost = zeroed();
+            th.guest_sigmask = GUEST_USR1;
+            let mut ctx = Ctx { uc: null_mut(), th: &raw mut th };
+            let mut out = Sys::default();
+            let zero = [0u64; 2];
+            let limit = [1u64, 0];
+            let mut args = [0, 0, 0, 0, zero.as_ptr() as u64, 1];
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EFAULT_));
+            args[5] = mask_addr;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&[1]).unwrap();
+            let fd = reader.as_raw_fd() as usize;
+            let mut set = vec![0u32; fd / 32 + 1];
+            set[fd / 32] = 1 << (fd % 32);
+            let ready = [fd as u64 + 1, set.as_mut_ptr() as u64, 0, 0, limit.as_ptr() as u64, mask_addr];
+            assert!(fs_call(&mut ctx, B_pselect_nocancel, &ready, &mut out));
+            assert_eq!(out, Sys::ok(1));
+            assert_eq!(set[fd / 32], 1 << (fd % 32));
+            th.pending_sigs = GUEST_USR1;
+            (mask_addr as *mut u32).write(GUEST_USR1);
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            assert_eq!(th.has_sigsuspend_restore, 0);
+            (mask_addr as *mut u32).write(0);
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EINTR_));
+            assert_eq!(th.has_sigsuspend_restore, 1);
+            assert_eq!(th.sigsuspend_restore_mask, GUEST_USR1);
+            assert_eq!(th.sigsuspend_temp_mask, 0);
+            th.pending_sigs = 0;
+            th.has_sigsuspend_restore = 0;
+            let mut blocked: libc::sigset_t = zeroed();
+            let mut prior: libc::sigset_t = zeroed();
+            libc::sigemptyset(&mut blocked);
+            libc::sigaddset(&mut blocked, libc::SIGUSR1);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut prior), 0);
+            let prev = libc::signal(libc::SIGUSR1, caught as *const () as libc::sighandler_t);
+            assert_ne!(prev, libc::SIG_ERR);
+            assert_eq!(libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1), 0);
+            args[5] = 0;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            assert!(!CAUGHT.load(Relaxed));
+            args[4] = limit.as_ptr() as u64;
+            args[5] = mask_addr;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EINTR_));
+            assert!(CAUGHT.load(Relaxed));
+            assert_eq!(th.has_sigsuspend_restore, 1);
+            assert_eq!(th.guest_sigmask, GUEST_USR1);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, null(), &mut blocked), 0);
+            assert_eq!(libc::sigismember(&blocked, libc::SIGUSR1), 1);
+            libc::signal(libc::SIGUSR1, prev);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, &prior, null_mut()), 0);
+        }
+        assert_eq!(crate::vm::deallocate(mask_addr, page), 0);
     }
 
     #[test]
@@ -1731,6 +1776,8 @@ unsafe fn do_getattrlist(
                 0x1000 => o.reference(mnt.on.to_bytes_with_nul()),
                 0x2000 => o.reference(if macos && mnt.fsid == ROOT.fsid {
                     b"Macintosh HD\0"
+                } else if macos && mnt.fsid == casefold::FSID {
+                    mnt.on.to_bytes_with_nul().rsplit(|&b| b == b'/').next().unwrap()
                 } else if mnt.fsid == UPDATE.fsid {
                     b"Update\0"
                 } else if mnt.fsid == HARDWARE.fsid {
@@ -1751,7 +1798,7 @@ unsafe fn do_getattrlist(
                         | 0x4
                         | 0x40
                         | 0x80
-                        | 0x100
+                        | if casefold::folds_names(host_path, fd, st.st_mode) { 0 } else { 0x100 }
                         | 0x200
                         | 0x400
                         | 0x800
@@ -2111,6 +2158,17 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, depth: c_int) -> c_int {
         d::set_owner(Some(dst), -1, cr.euid, cr.egid, false, true);
     } else {
         d::set_owner(Some(dst), -1, guest.st_uid, guest.st_gid, false, true);
+    }
+    if d::is_macos_sealed_host_path(src) {
+        // Copy the same timestamps the guest read from System, including
+        // on a symlink and after the last child of a directory was added.
+        let times = [
+            libc::timespec { tv_sec: guest.st_atime, tv_nsec: guest.st_atime_nsec },
+            libc::timespec { tv_sec: guest.st_mtime, tv_nsec: guest.st_mtime_nsec },
+        ];
+        if libc::utimensat(libc::AT_FDCWD, dst.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) != 0 {
+            return d::err(errno());
+        }
     }
     0
 }
@@ -2486,6 +2544,82 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     res
 }
 
+// Preserve XATTR_NOFOLLOW throughout path resolution and the host call.
+// Linux rejects user.* on a link. Squirrel expects ENOATTR when it removes
+// quarantine from a link, including one opened with O_SYMLINK.
+unsafe fn change_xattr(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
+    let name = CStr::from_ptr(a[1] as *const c_char);
+    let mut nm = [0u8; 256];
+    let e = xattr_name(name, &mut nm);
+    if e != 0 {
+        return Sys::fail(e);
+    }
+    let set = matches!(n, B_setxattr | B_fsetxattr);
+    // AppleFSCompression truncates the data fork once this succeeds.
+    // There is no decmpfs read path here, so keep the original fork.
+    if set && name == c"com.apple.decmpfs" {
+        return Sys::fail(d::ENOTSUP_);
+    }
+    let by_fd = matches!(n, B_fsetxattr | B_fremovexattr);
+    let options = if set { a[5] } else { a[2] };
+    let nofollow = options & 1 != 0;
+    let fd = a[0] as c_int;
+    let sealed = if by_fd {
+        d::is_macos_sealed_fd(fd)
+    } else {
+        let e = at(d::AT_FDCWD_, a[0], !nofollow, hp, None);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+        d::is_macos_sealed_host_path(cbuf(hp))
+    };
+    if sealed {
+        return Sys::fail(d::EROFS_);
+    }
+    let path = hp.as_ptr().cast();
+    let attr = nm.as_ptr().cast();
+    if set {
+        let value = a[2] as *const c_void;
+        let size = a[3] as usize;
+        let flags = match options & 6 {
+            2 => libc::XATTR_CREATE,
+            4 => libc::XATTR_REPLACE,
+            6 => return Sys::fail(d::EINVAL_),
+            _ => 0,
+        };
+        let result = if by_fd {
+            libc::fsetxattr(fd, attr, value, size, flags)
+        } else if nofollow {
+            libc::lsetxattr(path, attr, value, size, flags)
+        } else {
+            libc::setxattr(path, attr, value, size, flags)
+        };
+        return if result < 0 && errno() == libc::EOPNOTSUPP { Sys::ok(0) } else { host(result) };
+    }
+    let result = if by_fd {
+        libc::fremovexattr(fd, attr)
+    } else if nofollow {
+        libc::lremovexattr(path, attr)
+    } else {
+        libc::removexattr(path, attr)
+    };
+    if result == 0 {
+        return Sys::ok(0);
+    }
+    let saved = errno();
+    if matches!(saved, libc::ENODATA | libc::EOPNOTSUPP) {
+        return Sys::fail(d::ENOATTR_);
+    }
+    if (by_fd && saved == libc::EBADF) || (!by_fd && nofollow && saved == libc::EPERM) {
+        let mut st = zeroed::<libc::stat>();
+        let rc = if by_fd { libc::fstat(fd, &mut st) } else { libc::lstat(path, &mut st) };
+        if rc == 0 && st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Sys::fail(d::ENOATTR_);
+        }
+    }
+    Sys::fail(d::err(saved))
+}
+
 fn xattr_name(darwin_name: &CStr, out: &mut [u8]) -> c_int {
     if revision::reserved(darwin_name) {
         return d::EACCES_;
@@ -2607,9 +2741,9 @@ unsafe fn do_poll(a: &[u64]) -> Sys {
     Sys::ok(r as u64)
 }
 
-unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
+unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
     // (nd, fd_set* in, ou, ex, timeout): timeval for select, timespec (and a signal
-    // mask, not applied) for pselect. The sets are bit arrays in both systems.
+    // mask) for pselect. The sets are bit arrays in both systems.
     let nd = a[0] as c_int;
     if !(0..=4096).contains(&nd) {
         return Sys::fail(d::EINVAL_);
@@ -2647,7 +2781,15 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
             fds.push(libc::pollfd { fd, events: ev, revents: 0 });
         }
     }
-    let r = fds.poll(timeout);
+    let r = if ps && a[5] != 0 {
+        let mut mask = 0u32;
+        if !copy_in((&raw mut mask).cast(), a[5], size_of::<u32>()) {
+            return Sys::fail(d::EFAULT_);
+        }
+        crate::signals::guest_masked_poll(c.th, mask, fds.fds(), timeout)
+    } else {
+        fds.poll(timeout)
+    };
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }

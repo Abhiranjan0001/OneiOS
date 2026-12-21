@@ -34,7 +34,7 @@
 use crate::adb::{last_lines, Adb};
 use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
-use oneios_fwprep::data::{airplay_clock_default, AIRPLAY_PREFS};
+use oneios_fwprep::data::{airplay_clock_default, replaykit_codec_default, AIRPLAY_PREFS, REPLAYKIT_PREFS};
 pub use oneios_fwprep::launchd::DNS_UDP_MARKER;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -1421,6 +1421,34 @@ fn is_network_seed(item: &UpdateItem) -> bool {
         && item.rel.rsplit_once('/').is_some_and(|(dir, name)| dir == NETWORK_DIR && NETWORK_SEEDS.contains(&name))
 }
 
+/// These constant paths may be absent on a first install. Refuse a link at
+/// any component, even a dangling one that would otherwise look absent.
+fn guest_pref_path(root: &str, rel: &str) -> String {
+    let mut condition = String::new();
+    for child in Path::new(rel).ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        let path = child.display();
+        let kind = if child == Path::new(rel) { "-f" } else { "-d" };
+        condition = format!(
+            r#"[ ! -L "{root}/{path}" ] && {{ [ ! -e "{root}/{path}" ] || [ {kind} "{root}/{path}" ]; }} && {condition}"#
+        );
+    }
+    condition.push(':');
+    condition
+}
+
+fn replaykit_snapshot() -> String {
+    let safe = guest_pref_path("$R", REPLAYKIT_PREFS);
+    format!(
+        r#"if {safe}; then
+    if [ -f "$R/{REPLAYKIT_PREFS}" ]; then
+        digest=$(sha256sum "$R/{REPLAYKIT_PREFS}" | cut -d' ' -f1)
+        echo "@@REPLAYKIT_PREFS $digest"
+    else echo '@@REPLAYKIT_PREFS absent'; fi
+else echo '@@REPLAYKIT_PREFS skip'; fi
+"#
+    )
+}
+
 fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
     s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
@@ -1477,10 +1505,17 @@ fi
             );
             continue;
         }
+        if item.in_root && item.rel == REPLAYKIT_PREFS {
+            let safe = guest_pref_path("$S/ikernel-root", REPLAYKIT_PREFS);
+            s += &format!("{safe} || {{ echo '@@REFUSED changed ReplayKit preferences path'; exit 1; }}\n");
+        }
         if let Some((_, original_sha)) = original_files.iter().find(|(rel, _)| item.in_root && *rel == item.rel) {
             // Mobile's guest owner/mode can differ from Linux's via user.idroid.{owner,mode}.
-            let preserve =
-                if matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS) { " -p --preserve=xattr" } else { " -p" };
+            let preserve = if matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS | REPLAYKIT_PREFS) {
+                " -p --preserve=xattr"
+            } else {
+                " -p"
+            };
             s += &format!(
                 "if [ ! -L \"{dst}\" ] && [ -f \"{dst}\" ] && [ \"$(sha256sum \"{dst}\" | cut -d' ' -f1)\" = \"{original_sha}\" ]; then\n\
                    rm -f \"{dst}.part\"\n\
@@ -1496,7 +1531,7 @@ fi
             );
             continue;
         }
-        if item.in_root && matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS) {
+        if item.in_root && matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS | REPLAYKIT_PREFS) {
             // A first-run seed has no previous hash. Never replace a file created since the pull.
             // Root creates the host file. Without an owner xattr, ikernel's darwin::default_owner
             // maps /private/var/mobile to guest 501:501, so mode 0600 gives mobile read/write.
@@ -3010,6 +3045,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
          else echo '@@V54_CAMERA_ABSENT'\n\
          fi\n"
     );
+    pull_script += &replaykit_snapshot();
     if devicetree.is_none() {
         pull_script += "cp \"$R/System/Library/Caches/idroid/DeviceTree\" \"$P/DeviceTree\"\n";
     }
@@ -3206,6 +3242,47 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         let local = root_tmp.join(AIRPLAY_PREFS);
         fs::write(&local, bytes)?;
         items.push(UpdateItem { local, rel: AIRPLAY_PREFS.into(), sha256: String::new(), mode: "0600", in_root: true });
+    }
+    // Keep the guest file out of the shared pull directory. Corrupt or linked
+    // overrides are not evidence of an absent key. Leave them as they are.
+    let replaykit = r
+        .out
+        .lines()
+        .find_map(|s| s.strip_prefix("@@REPLAYKIT_PREFS "))
+        .context("missing ReplayKit snapshot status")?;
+    if replaykit != "skip" {
+        let prior = if replaykit == "absent" {
+            None
+        } else {
+            let safe = guest_pref_path("/data/local/tmp/oneios/ikernel-root", REPLAYKIT_PREFS);
+            let file = format!("/data/local/tmp/oneios/ikernel-root/{REPLAYKIT_PREFS}");
+            let cmd = adb.root_cmd(&format!("{safe} && cat {file}"));
+            let raw = adb.exec_out(&cmd)?.wait_with_output()?;
+            anyhow::ensure!(
+                raw.status.success() && hex(&Sha256::digest(&raw.stdout)) == replaykit,
+                "ReplayKit preferences changed during sync, retry"
+            );
+            Some(raw.stdout)
+        };
+        match replaykit_codec_default(prior.as_deref()) {
+            Ok(Some(bytes)) => {
+                if prior.is_some() {
+                    original_files.push((REPLAYKIT_PREFS.into(), replaykit.to_owned()));
+                }
+                let local = root_tmp.join(REPLAYKIT_PREFS);
+                fs::create_dir_all(local.parent().unwrap())?;
+                fs::write(&local, bytes)?;
+                items.push(UpdateItem {
+                    local,
+                    rel: REPLAYKIT_PREFS.into(),
+                    sha256: String::new(),
+                    mode: "0644",
+                    in_root: true,
+                });
+            }
+            Ok(None) => (),
+            Err(err) => eprintln!("sync-v54: keeping damaged ReplayKit preferences: {err}"),
+        }
     }
     if original_camera_sha.as_ref() != Some(&sha256_file_local(&camera_prefs)?) {
         if let Some(sha) = original_camera_sha {
@@ -4406,8 +4483,35 @@ identity-udid-version=2
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn replaykit_sync_distinguishes_missing_linked_and_existing_domains() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("oneios-replaykit-sync-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(REPLAYKIT_PREFS);
+        let run = || {
+            let script = format!("set -e\nR=$PWD\n{}", replaykit_snapshot());
+            let output = std::process::Command::new("sh").current_dir(&dir).args(["-c", &script]).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(run(), "@@REPLAYKIT_PREFS absent\n");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "prior").unwrap();
+        assert_eq!(run(), format!("@@REPLAYKIT_PREFS {}\n", sha256_file_local(&path).unwrap()));
+        fs::remove_file(&path).unwrap();
+        symlink("absent", &path).unwrap();
+        assert_eq!(run(), "@@REPLAYKIT_PREFS skip\n");
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+        symlink(&dir, path.parent().unwrap()).unwrap();
+        assert_eq!(run(), "@@REPLAYKIT_PREFS skip\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn camera_sync_seeds_once_and_rejects_stale_preference_updates() {
-        for path in [CAMERA_PREFS, AIRPLAY_PREFS] {
+        for path in [CAMERA_PREFS, AIRPLAY_PREFS, REPLAYKIT_PREFS] {
             check_mobile_preference_sync(path);
         }
     }
@@ -4418,6 +4522,7 @@ identity-udid-version=2
         let dir = std::env::temp_dir().join(format!("oneios-camera-sync-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let prefs = dir.join("ikernel-root").join(path);
+        let mode = if path == REPLAYKIT_PREFS { 0o644 } else { 0o600 };
         let run = |contents: &str, old: Option<&str>| {
             let upload = dir.join("upload");
             fs::create_dir(&upload).unwrap();
@@ -4428,7 +4533,7 @@ identity-udid-version=2
                 local,
                 in_root: true,
                 rel: path.into(),
-                mode: "0600",
+                mode: if path == REPLAYKIT_PREFS { "0644" } else { "0600" },
             };
             let snapshots = old.map(|sha| (path.to_owned(), sha.to_owned()));
             let script = update_script(&[item], snapshots.as_slice())
@@ -4447,7 +4552,7 @@ identity-udid-version=2
             String::from_utf8(output.stdout).unwrap()
         };
         assert!(run("seed", None).contains("@@UPDATED"));
-        assert_eq!(fs::metadata(&prefs).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&prefs).unwrap().permissions().mode() & 0o777, mode);
         let seed_sha = sha256_file_local(&prefs).unwrap();
         fs::write(&prefs, "user choice").unwrap();
         assert!(run("second seed", None).contains("@@SKIPPED"));

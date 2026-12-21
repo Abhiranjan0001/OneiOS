@@ -2,7 +2,7 @@
 
 //! kernel/main.cpp. ikernel: runs one iOS program from the firmware root with this process as its kernel.
 //!
-//!   ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--p-cores PROGRAMS] [--e-cores PROGRAMS] /guest/path [args...]
+//!   ikernel --root DIR [--casefold-volume PATH] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--p-cores PROGRAMS] [--e-cores PROGRAMS] /guest/path [args...]
 //!   ikernel --root DIR --check-root
 //!
 //! Rust port of iDroid's kernel/ (tiann/iDroid 2340844). See PORTING.md. One module per kernel/ file.
@@ -155,7 +155,7 @@ mod main_cpp {
     fn usage() -> ! {
         let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... \
 [--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... \
-[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] \
+[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--casefold-volume PATH] \
 [--p-cores PROGRAMS] [--e-cores PROGRAMS] \
 /guest/program [args...]\n       ikernel --root DIR --check-root\n";
         // SAFETY: plain system calls.
@@ -255,6 +255,7 @@ mod main_cpp {
             let mut gpu_record: *const c_char = null();
             let mut gpu_host: *const c_char = null();
             let mut scratch: *const c_char = null();
+            let mut fold_volume: *const c_char = null();
             let mut battery_socket: *const c_char = null();
             let mut torch_socket: *const c_char = null();
             let mut carplay_socket: *const c_char = null();
@@ -402,6 +403,9 @@ mod main_cpp {
                 } else if eq(a, c"--gpu-not") && has {
                     i += 1;
                     gpu::keep_from(cstr(arg(i)));
+                } else if eq(a, c"--casefold-volume") && has && fold_volume.is_null() {
+                    i += 1;
+                    fold_volume = arg(i);
                 } else if eq(a, c"--scratch") && has {
                     i += 1;
                     scratch = arg(i);
@@ -481,6 +485,10 @@ mod main_cpp {
             // Determine System-volume seal policy once from the host-selected guest root and preserve it across all
             // guest fork/exec calls (never derived from guest Mach-O metadata).
             darwin::g_macos_ssv.store(identity::mac(), Ordering::Relaxed);
+            if !fold_volume.is_null() && !crate::bsd_fs::casefold::configure(cstr(fold_volume)) {
+                logf!("ikernel: --casefold-volume requires a casefold directory under /Users/darwin/");
+                usage();
+            }
             {
                 // The volume link's socket, beside the root (the app's files directory): a filesystem socket there
                 // is this app's alone, its directory being 0700.

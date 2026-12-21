@@ -2,6 +2,9 @@
 
 //! Darwin BSD syscall dispatch and host translation (iDroid kernel/bsd.cpp).
 
+pub(crate) mod exec_pipes;
+pub(crate) mod macos;
+
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
 use core::mem::{size_of, zeroed};
@@ -15,7 +18,7 @@ use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::{cbuf, Global};
 use crate::log::{log_on, Log};
-use crate::sys::{self, errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
+use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{bsd_name, Ctx, Sys};
 use crate::{
     bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, fsevents, hostlink, iokit,
@@ -433,16 +436,32 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
                 lflags & O_NONBLOCK != 0,
             ));
         }
-        let fd = open(host_path.as_ptr(), lflags, if narrow { want | 0o600 } else { want });
+        let checked =
+            d::g_macos_ssv.load(Ordering::Relaxed) && lflags & O_PATH == 0 && (lflags & (O_TRUNC | O_ACCMODE)) != 0;
+        let open_flags = if checked { lflags & !O_TRUNC } else { lflags };
+        let fd = open(host_path.as_ptr(), open_flags, if narrow { want | 0o600 } else { want });
+        if fd >= 0 && checked {
+            if let Err(e) = macos::finish_open(fd, lflags) {
+                close(fd);
+                return Sys::fail(e);
+            }
+        }
         if fd >= 0 {
             bsd_fs::revision::opened(fd, host_path, lflags);
         }
-        if fd >= 0 && narrow {
+        if fd >= 0 && narrow && creating {
             d::set_guest_mode(None, fd, want, true);
         }
         if fd >= 0 && creating {
             let cred = &*proc::cred();
             d::set_owner(Some(host_path), fd, cred.euid, cred.egid, true, true);
+        }
+        if fd >= 0 && matches!(host_path.to_bytes(), b"/dev/ptmx" | b"/dev/pts/ptmx") {
+            let mut ptn = 0u32;
+            if ioctl(fd, 0x80045430u32 as _, &mut ptn as *mut u32) == 0 {
+                // devpts recycles numbers after the master and slave close.
+                proc::set_pty_owner(ptn, None);
+            }
         }
         ilog!(kPath, "open %s -> %d", host_path.as_ptr(), fd);
         host(fd)
@@ -750,7 +769,7 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
     unsafe {
         match cmd {
             0 => duplicated(fd, fcntl(fd, F_DUPFD, arg as c_int), false),
-            67 => duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, arg as c_int), false),
+            67 => duplicated(fd, exec_pipes::dupfd(fd, arg as c_int), false),
             1 => {
                 let flags = fcntl(fd, F_GETFD);
                 if flags < 0 {
@@ -760,7 +779,7 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 }
             }
             2 => {
-                let r = fcntl(fd, F_SETFD, arg as c_int);
+                let r = exec_pipes::set_fd_flags(fd, arg as c_int);
                 if r == 0 {
                     bsd_net::necp_clofork(fd, (arg & 2) as c_int);
                 }
@@ -780,6 +799,11 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                     return host(cur);
                 }
                 let mut next = d::open_flags_to_linux(arg as c_int) & (O_NONBLOCK | O_APPEND);
+                // Draining the kqueue readiness word under its lock must
+                // never wait, including through a duplicate descriptor.
+                if cur & O_NONBLOCK != 0 && next & O_NONBLOCK == 0 && kevent::is_kqueue(fd) {
+                    next |= O_NONBLOCK;
+                }
                 // Keep Linux packet mode on pipes.
                 if cur & O_DIRECT != 0 {
                     let mut st = zeroed::<libc::stat>();
@@ -875,7 +899,7 @@ unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
         d::apply_guest_mode(&mut st, hp, fd, true, true, true);
         d::stat_from_linux(&st, out);
         out.flags = d::get_guest_flags(hp, fd, true);
-        if matches!(st.st_mode & S_IFMT, S_IFREG | S_IFDIR) {
+        if matches!(st.st_mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) {
             let dev = hp.map_or_else(|| bsd_fs::volume_dev_fd(fd), bsd_fs::volume_dev);
             if dev >= 0 {
                 out.dev = dev;
@@ -1100,6 +1124,7 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 // The host's refusal varies, so anything else open is ENOTTY.
                 let mut ptn = 0u32;
                 if ioctl(fd, 0x80045430u32 as _, &mut ptn as *mut u32) == 0 {
+                    proc::set_pty_owner(ptn, Some(proc::cred_copy().ruid));
                     return Sys::ok(0);
                 }
                 return Sys::fail(if fcntl(fd, F_GETFD) < 0 { d::EBADF_ } else { d::ENOTTY_ });
@@ -1207,10 +1232,13 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 if fl < 0 {
                     return Sys::fail(d::err(errno()));
                 }
+                if on == 0 && fl & O_NONBLOCK != 0 && kevent::is_kqueue(fd) {
+                    return Sys::ok(0);
+                }
                 return host(fcntl(fd, F_SETFL, if on != 0 { fl | O_NONBLOCK } else { fl & !O_NONBLOCK }));
             }
             0x4004667f => return host(ioctl(fd, 0x541b, gp::<c_void>(arg))),
-            0x20006601 => return host(fcntl(fd, F_SETFD, FD_CLOEXEC)),
+            0x20006601 => return host(exec_pipes::set_fd_flags(fd, FD_CLOEXEC)),
             0x20006602 => return host(fcntl(fd, F_SETFD, 0)),
             0x40046501 => {
                 if arg != 0 {
@@ -2339,7 +2367,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             } else if a[3] == 0 {
                 new_flags = if a[5] != 0 { ptr::read_unaligned(gp::<c_int>(a[5])) & FD_CLOEXEC } else { 0 };
             }
-            if new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0 {
+            if new_flags != old_flags && exec_pipes::set_fd_flags(fd, new_flags) < 0 {
                 return Sys::fail(d::err(errno()));
             }
             if a[5] != 0 {
@@ -2400,7 +2428,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             let result = {
                 let _aio = replacing.then(|| crate::bsd_aio::replacing(to));
-                sys::dup3(from, to, if flags & d::O_CLOEXEC_ != 0 { O_CLOEXEC } else { 0 })
+                exec_pipes::dup3(from, to, if flags & d::O_CLOEXEC_ != 0 { O_CLOEXEC } else { 0 })
             };
             let r = duplicated(from, result, flags & d::O_CLOFORK_ != 0);
             bsd_net::net_lo_closed(lo);
@@ -2493,7 +2521,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if link_itself && lstat(hp.as_ptr(), &mut st) == 0 && st.st_mode & S_IFMT == S_IFLNK {
                 return Sys::ok(0);
             }
-            host(access(hp.as_ptr(), amode))
+            macos::access(hp, amode, flags & d::AT_EACCESS_ as u32 != 0)
         },
         B_access_extended => unsafe {
             // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
@@ -2518,22 +2546,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     res = path::resolve(n, true, &mut hp, None, None);
                     if res == 0 {
                         let hp = cbuf(&hp);
-                        let mut mode = 0;
-                        if flags & ((1 << 9) | 4) != 0 {
-                            mode |= R_OK;
-                        }
-                        if flags & ((1 << 11) | 1) != 0 {
-                            mode |= X_OK;
-                        }
-                        if flags & (0x1ff400 | 2) & !(1 << 11) != 0 {
-                            mode |= W_OK;
-                        }
+                        let mode = macos::extended_mode(flags);
                         res = if mode & W_OK != 0 && d::is_macos_sealed_host_path(hp) {
                             d::EROFS_
-                        } else if access(hp.as_ptr(), mode) == 0 {
-                            0
                         } else {
-                            d::err(errno())
+                            macos::access(hp, mode, true).err
                         };
                     }
                 }
@@ -2767,6 +2784,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B___sigwait => Sys::ok(0),
         B_kill => proc::kill(c, a),
         B___pthread_kill => {
+            // A joinable pthread record may survive the kernel thread.
+            // Signal zero is only an existence check in the calling task.
+            if a[1] as c_int == 0 {
+                return if signals::with_thread(a[0] as u32, |_| {}) { Sys::ok(0) } else { Sys::fail(d::ESRCH_) };
+            }
             ilog!(kMissing, "%s(%llu, %llu)", bsd_name(num).as_ptr(), a[0], a[1]);
             Sys::ok(0)
         }

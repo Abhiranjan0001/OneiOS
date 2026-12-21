@@ -286,6 +286,7 @@ fn region_path(pid: i32, flavor: c_int, arg: u64, buf: u64, cap: u64) -> Sys {
         // SAFETY: zero is a valid stat, which stat(2) fills.
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
         if unsafe { libc::stat(host_path.as_ptr(), &mut st) } == 0 {
+            d::sealed_volume_times(&host_path, &mut st);
             put_vinfo_stat(&mut b[96..96 + 136], &st);
             b[232..236].copy_from_slice(&bsd_fs::vnode_type(st.st_mode).to_ne_bytes());
         }
@@ -556,16 +557,19 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                     }
                     let mut b = [0u8; 24 + 152 + 1024];
                     b[16..20].copy_from_slice(&actual_type.to_ne_bytes());
-                    put_vinfo_stat(&mut b[24..24 + 136], &st);
-                    b[24 + 136..24 + 140].copy_from_slice(&bsd_fs::vnode_type(st.st_mode).to_ne_bytes());
-                    if flavor == 2 {
+                    if flavor == 2 || d::g_macos_ssv.load(Ordering::Relaxed) {
                         let mut link = [0u8; path::kMax];
-                        // SAFETY: readlink writes at most link.len() bytes.
-                        let n = unsafe { libc::readlink(fpath.as_ptr(), link.as_mut_ptr().cast(), link.len()) };
+                        // SAFETY: leave room for cbuf's terminator.
+                        let n = unsafe { libc::readlink(fpath.as_ptr(), link.as_mut_ptr().cast(), link.len() - 1) };
                         if n > 0 {
-                            guest_path_field(&link[..n as usize], &mut b[24 + 152..]);
+                            d::sealed_volume_times(cbuf(&link), &mut st);
+                            if flavor == 2 {
+                                guest_path_field(&link[..n as usize], &mut b[24 + 152..]);
+                            }
                         }
                     }
+                    put_vinfo_stat(&mut b[24..24 + 136], &st);
+                    b[24 + 136..24 + 140].copy_from_slice(&bsd_fs::vnode_type(st.st_mode).to_ne_bytes());
                     let sz = if flavor == 1 { 24 + 152 } else { 24 + 152 + 1024 };
                     copy_out(buf, cap, &b[..sz])
                 }

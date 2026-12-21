@@ -278,6 +278,8 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
         .context("could not verify the iOS data copy. Original installation kept")?;
     payload.verify_migrated_companion(stage, &old, &root)?;
     guest::register_migrated_companion(&old, &root, &work)?;
+    // Only the verified private copy is mutable. The new root's initial Data was replaced.
+    oneios_fwprep::data::seed_screen_recording(&root);
     storage::prepare(&root)?;
     verify_root(&kernel, &root)?;
     disk_space(&lock.0, 2)?;
