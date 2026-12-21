@@ -889,7 +889,7 @@ unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
         d::apply_guest_mode(&mut st, hp, fd, true, true, true);
         d::stat_from_linux(&st, out);
         out.flags = d::get_guest_flags(hp, fd, true);
-        if matches!(st.st_mode & S_IFMT, S_IFREG | S_IFDIR) {
+        if matches!(st.st_mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) {
             let dev = hp.map_or_else(|| bsd_fs::volume_dev_fd(fd), bsd_fs::volume_dev);
             if dev >= 0 {
                 out.dev = dev;

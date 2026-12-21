@@ -903,70 +903,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 }
             }
         }
-        B_setxattr | B_fsetxattr => {
-            let mut nm = [0u8; 256];
-            let e = xattr_name(CStr::from_ptr(a[1] as *const c_char), &mut nm);
-            if e != 0 {
-                Sys::fail(e)
-            } else {
-                let r = if n == B_fsetxattr {
-                    if d::is_macos_sealed_fd(a[0] as c_int) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::fsetxattr(a[0] as c_int, nm.as_ptr().cast(), a[2] as *const c_void, a[3] as usize, 0)
-                } else {
-                    let e = at(d::AT_FDCWD_, a[0], (a[5] & 1) == 0, &mut hp, None);
-                    if e != 0 {
-                        *out = Sys::fail(e);
-                        return true;
-                    }
-                    if d::is_macos_sealed_host_path(cbuf(&hp)) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::setxattr(hp.as_ptr().cast(), nm.as_ptr().cast(), a[2] as *const c_void, a[3] as usize, 0)
-                };
-                let e = errno();
-                if r < 0 && (e == libc::ENOTSUP || e == libc::EOPNOTSUPP) {
-                    Sys::ok(0)
-                } else {
-                    host(r)
-                }
-            }
-        }
-        B_removexattr | B_fremovexattr => {
-            let mut nm = [0u8; 256];
-            let e = xattr_name(CStr::from_ptr(a[1] as *const c_char), &mut nm);
-            if e != 0 {
-                Sys::fail(e)
-            } else {
-                let r = if n == B_fremovexattr {
-                    if d::is_macos_sealed_fd(a[0] as c_int) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::fremovexattr(a[0] as c_int, nm.as_ptr().cast())
-                } else {
-                    let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
-                    if e != 0 {
-                        *out = Sys::fail(e);
-                        return true;
-                    }
-                    if d::is_macos_sealed_host_path(cbuf(&hp)) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::removexattr(hp.as_ptr().cast(), nm.as_ptr().cast())
-                };
-                let e = errno();
-                if r < 0 && (e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP) {
-                    Sys::fail(d::ENOATTR_)
-                } else {
-                    host(r)
-                }
-            }
-        }
+        B_setxattr | B_fsetxattr | B_removexattr | B_fremovexattr => change_xattr(n, a, &mut hp),
         B_listxattr | B_flistxattr => Sys::ok(0),
         B_setsid => proc::setsid(),
         B_getsid => proc::getsid(a[0] as i32),
@@ -2470,6 +2407,77 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     );
     libc::close(held);
     res
+}
+
+// Preserve XATTR_NOFOLLOW throughout path resolution and the host call.
+// Linux rejects user.* on a link. Squirrel expects ENOATTR when it removes
+// quarantine from a link, including one opened with O_SYMLINK.
+unsafe fn change_xattr(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
+    let name = CStr::from_ptr(a[1] as *const c_char);
+    let mut nm = [0u8; 256];
+    let e = xattr_name(name, &mut nm);
+    if e != 0 {
+        return Sys::fail(e);
+    }
+    let set = matches!(n, B_setxattr | B_fsetxattr);
+    let by_fd = matches!(n, B_fsetxattr | B_fremovexattr);
+    let options = if set { a[5] } else { a[2] };
+    let nofollow = options & 1 != 0;
+    let fd = a[0] as c_int;
+    let sealed = if by_fd {
+        d::is_macos_sealed_fd(fd)
+    } else {
+        let e = at(d::AT_FDCWD_, a[0], !nofollow, hp, None);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+        d::is_macos_sealed_host_path(cbuf(hp))
+    };
+    if sealed {
+        return Sys::fail(d::EROFS_);
+    }
+    let path = hp.as_ptr().cast();
+    let attr = nm.as_ptr().cast();
+    if set {
+        let value = a[2] as *const c_void;
+        let size = a[3] as usize;
+        let flags = match options & 6 {
+            2 => libc::XATTR_CREATE,
+            4 => libc::XATTR_REPLACE,
+            6 => return Sys::fail(d::EINVAL_),
+            _ => 0,
+        };
+        let result = if by_fd {
+            libc::fsetxattr(fd, attr, value, size, flags)
+        } else if nofollow {
+            libc::lsetxattr(path, attr, value, size, flags)
+        } else {
+            libc::setxattr(path, attr, value, size, flags)
+        };
+        return if result < 0 && errno() == libc::EOPNOTSUPP { Sys::ok(0) } else { host(result) };
+    }
+    let result = if by_fd {
+        libc::fremovexattr(fd, attr)
+    } else if nofollow {
+        libc::lremovexattr(path, attr)
+    } else {
+        libc::removexattr(path, attr)
+    };
+    if result == 0 {
+        return Sys::ok(0);
+    }
+    let saved = errno();
+    if matches!(saved, libc::ENODATA | libc::EOPNOTSUPP) {
+        return Sys::fail(d::ENOATTR_);
+    }
+    if (by_fd && saved == libc::EBADF) || (!by_fd && nofollow && saved == libc::EPERM) {
+        let mut st = zeroed::<libc::stat>();
+        let rc = if by_fd { libc::fstat(fd, &mut st) } else { libc::lstat(path, &mut st) };
+        if rc == 0 && st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Sys::fail(d::ENOATTR_);
+        }
+    }
+    Sys::fail(d::err(saved))
 }
 
 fn xattr_name(darwin_name: &CStr, out: &mut [u8]) -> c_int {

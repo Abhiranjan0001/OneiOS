@@ -189,18 +189,18 @@ pub fn open_flags_to_linux_at(d: c_int, host_path: Option<&CStr>) -> c_int {
         l |= libc::O_CLOEXEC;
     }
     if d & O_SYMLINK_ != 0 {
-        // O_SYMLINK opens regular files normally. O_PATH would make fremovexattr
-        // fail with EBADF when BrowserEngineKit marks a completed download syncable.
+        // O_PATH prevents fremovexattr on files and getdents64 on directories.
+        // BrowserEngineKit and mkbom need ordinary access to those objects.
         // Keep O_NOFOLLOW even if a link replaces the file between lstat and open.
         l |= libc::O_NOFOLLOW;
-        let is_reg = host_path.is_some_and(|p| {
+        let ordinary = host_path.is_some_and(|p| {
             // SAFETY: zeroed stat is a valid out buffer; p is a NUL-terminated CStr.
             unsafe {
                 let mut st: libc::stat = core::mem::zeroed();
-                libc::lstat(p.as_ptr(), &mut st) == 0 && s_isreg(st.st_mode)
+                libc::lstat(p.as_ptr(), &mut st) == 0 && (s_isreg(st.st_mode) || s_isdir(st.st_mode))
             }
         });
-        if !is_reg {
+        if !ordinary {
             l |= libc::O_PATH;
         }
     }
@@ -581,9 +581,9 @@ pub fn get_guest_flags(host_path: Option<&CStr>, fd: c_int, follow: bool) -> u32
     }
 }
 
-/// darwin.cpp's external helper (not in darwin.h): the owner a file without the owner xattr has.
-/// Without a recorded owner: the mobile user's home is mobile's (501), the rest root's.
-pub fn default_owner(host_path: Option<&CStr>, fd: c_int) -> u32 {
+// Linux cannot store user.* on a symbolic link. Use the enclosing
+// directory's owner, including a user's staging area outside the home.
+fn default_owner(host_path: Option<&CStr>, fd: c_int, link: bool) -> (u32, u32) {
     let mut buf = [0u8; 4096];
     // A descriptor, or a file named through one (/proc/self/fd/N): where it is says whose.
     let through_fd = host_path.is_some_and(|p| p.to_bytes().starts_with(b"/proc/self/fd/"));
@@ -599,25 +599,43 @@ pub fn default_owner(host_path: Option<&CStr>, fd: c_int) -> u32 {
             fd_path(fd, &mut buf)
         };
         if n <= 0 {
-            return 0;
+            return (0, 0);
         }
         &buf[..n as usize]
     } else {
         host_path.map_or(&[][..], |p| p.to_bytes())
     };
+    let hp = if link {
+        if let Some(slash) = hp.iter().rposition(|&b| b == b'/') {
+            let parent = &hp[..slash.max(1)];
+            let mut path = [0u8; path::kMax];
+            if parent.len() < path.len() {
+                path[..parent.len()].copy_from_slice(parent);
+                let mut own = [0u32; 2];
+                if getx(Some(crate::global::cbuf(&path)), -1, false, kOwnerAttr, own.as_mut_ptr().cast(), 8) == 8 {
+                    return (own[0], own[1]);
+                }
+            }
+            parent
+        } else {
+            hp
+        }
+    } else {
+        hp
+    };
     if let Some(i) = find(hp, b"/private/var/mobile") {
         let m = &hp[i + 19..];
         if m.is_empty() || m[0] == b'/' {
-            return 501;
+            return (501, 501);
         }
     }
     if let Some(i) = find(hp, b"/Users/") {
         let u = &hp[i + 7..];
         if !u.is_empty() && !u.starts_with(b"Shared") {
-            return 501;
+            return (501, 501);
         }
     }
-    0
+    (0, 0)
 }
 
 /// strstr: the first index of needle in hay.
@@ -633,9 +651,9 @@ pub fn set_owner(host_path: Option<&CStr>, fd: c_int, uid: u32, gid: u32, follow
         return EROFS_;
     }
     let v: [u32; 2] = [uid, gid];
-    let def = default_owner(host_path, fd);
+    let def = default_owner(host_path, fd, false);
     let r;
-    if uid == def && gid == def {
+    if (uid, gid) == def {
         if is_new {
             return 0;
         }
@@ -711,9 +729,7 @@ pub fn apply_guest_mode(
             st.st_uid = own[0];
             st.st_gid = own[1];
         } else {
-            let d = default_owner(host_path, fd);
-            st.st_uid = d;
-            st.st_gid = d;
+            (st.st_uid, st.st_gid) = default_owner(host_path, fd, s_islnk(st.st_mode));
         }
     }
     if !need_mode || s_islnk(st.st_mode) {
@@ -748,7 +764,7 @@ mod tests {
         let missing_c = CString::new(missing.to_str().unwrap()).unwrap();
         let dflags = O_SYMLINK_ | O_NONBLOCK_;
 
-        // Without a host path or on non-regular files, O_SYMLINK maps to O_NOFOLLOW | O_PATH.
+        // Missing paths and links keep O_NOFOLLOW | O_PATH.
         assert_eq!(open_flags_to_linux(dflags), libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_PATH);
         assert_eq!(open_flags_to_linux_at(dflags, Some(&lnk_c)), libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_PATH);
         assert_eq!(
@@ -760,6 +776,13 @@ mod tests {
         let reg_flags = open_flags_to_linux_at(dflags, Some(&reg_c));
         assert_eq!(reg_flags, libc::O_NONBLOCK | libc::O_NOFOLLOW);
         unsafe {
+            let directory = CString::new(dir.to_str().unwrap()).unwrap();
+            let dfd = libc::open(directory.as_ptr(), open_flags_to_linux_at(dflags, Some(&directory)));
+            assert!(dfd >= 0);
+            let mut entries = [0u8; 1024];
+            let n = libc::syscall(libc::SYS_getdents64, dfd, entries.as_mut_ptr(), entries.len());
+            assert!(n > 0 && entries[..n as usize].windows(4).any(|s| s == b"reg\0"));
+            libc::close(dfd);
             let fd = libc::open(reg_c.as_ptr(), reg_flags);
             assert!(fd >= 0);
             let mut st: libc::stat = core::mem::zeroed();

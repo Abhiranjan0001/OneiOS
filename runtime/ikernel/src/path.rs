@@ -833,6 +833,53 @@ mod tests {
 
     /// iDroid #3515 to #3524: the checks XNU makes before it looks at a name or a buffer.
     #[test]
+    fn update_links_keep_directory_ownership_and_target_attributes() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let directory = test_root().join("private/var/folders/ShipIt");
+        std::fs::create_dir_all(&directory).unwrap();
+        let hp = std::ffi::CString::new(directory.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(darwin::set_owner(Some(&hp), -1, 501, 20, true, false), 0);
+        std::fs::write(directory.join("target"), b"original").unwrap();
+        symlink("target", directory.join("link")).unwrap();
+        symlink("missing", directory.join("dangling")).unwrap();
+        let link = c"/private/var/folders/ShipIt/link".as_ptr() as u64;
+        let missing = c"/private/var/folders/ShipIt/dangling".as_ptr() as u64;
+        let target = c"/private/var/folders/ShipIt/target".as_ptr() as u64;
+        let attr = c"com.apple.quarantine".as_ptr() as u64;
+        let value = b"test";
+        let set = |p, options| syscall(B_setxattr, &[p, attr, value.as_ptr() as u64, 4, 0, options]);
+        assert_eq!(set(target, 4), Sys::fail(darwin::ENOATTR_));
+        assert_eq!(set(target, 6), Sys::fail(darwin::EINVAL_));
+        assert_eq!(set(target, 2), Sys::ok(0));
+        assert_eq!(set(target, 2), Sys::fail(darwin::EEXIST_));
+        assert_eq!(set(target, 4), Sys::ok(0));
+        let _ = syscall(B_setxattr, &[link, attr, value.as_ptr() as u64, 2, 0, 1]);
+        assert_eq!(syscall(B_getxattr, &[target, attr, 0, 0, 0, 0]), Sys::ok(4));
+        let opened = syscall(B_open, &[link, darwin::O_SYMLINK_ as u64, 0]);
+        assert_eq!(opened.err, 0);
+        let mut named = darwin::stat64_::default();
+        let mut by_fd = darwin::stat64_::default();
+        assert_eq!(syscall(B_lstat64, &[link, &raw mut named as u64]), Sys::ok(0));
+        assert_eq!(syscall(B_fstat64, &[opened.v0, &raw mut by_fd as u64]), Sys::ok(0));
+        assert_eq!((named.uid, named.gid), (501, 20));
+        assert_eq!((by_fd.uid, by_fd.gid, by_fd.dev, by_fd.ino), (501, 20, named.dev, named.ino));
+        for name in [link, missing] {
+            assert_eq!(syscall(B_removexattr, &[name, attr, 1]), Sys::fail(darwin::ENOATTR_));
+        }
+        assert_eq!(syscall(B_fremovexattr, &[opened.v0, attr, 0]), Sys::fail(darwin::ENOATTR_));
+        assert_eq!(syscall(B_close, &[opened.v0]), Sys::ok(0));
+        assert_eq!(syscall(B_fremovexattr, &[999_999, attr, 0]), Sys::fail(darwin::EBADF_));
+        assert_eq!(syscall(B_getxattr, &[target, attr, 0, 0, 0, 0]), Sys::ok(4));
+        assert_eq!(syscall(B_removexattr, &[link, attr, 0]), Sys::ok(0));
+        assert_eq!(syscall(B_getxattr, &[target, attr, 0, 0, 0, 0]), Sys::fail(darwin::ENOATTR_));
+    }
+
+    #[test]
     fn pty_grant_uses_guest_real_user_and_recycled_pairs_start_ungranted() {
         use crate::gen::*;
         if !crate::kevent::tests::isolated_kevent_test() {

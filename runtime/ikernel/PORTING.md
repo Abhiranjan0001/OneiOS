@@ -170,6 +170,20 @@ to another caller. A new master clears the recycled number. The host node and
 mode are untouched. Host tested with a real devpts pair and changed guest user,
 Android linked, no boot.
 
+## Installer links and directory enumeration
+
+[iDroid #4007](https://github.com/tiann/iDroid/commit/37b7b0a2)
+uses the parent directory's recorded guest ownership where a symlink cannot
+carry its own xattrs. The no-follow flag reaches both the name lookup and
+the attribute operation. Clearing quarantine on a link returns ENOATTR,
+including via its O_PATH descriptor. Real bad descriptors keep EBADF.
+[iDroid #4100](https://github.com/tiann/iDroid/commit/3e42983f)
+also lets mkbom enumerate directories opened with O_SYMLINK. Link fstat
+and lstat agree on device and inode per
+[#3215](https://github.com/tiann/iDroid/commit/d5a2e021).
+Host tests verify a staged link, dangling link, target preservation, atomic
+create/replace flags and real getdents. Android linked, no installer boot.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex
