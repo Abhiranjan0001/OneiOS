@@ -3576,6 +3576,11 @@ protection against uploads over live pixels. In the [host regression](../runtime
 the stale vertex colours produced black instead of white. A disjoint buffer in the same allocation
 requires no interruption.
 
+Metal 0040 tests the exact ordering and copy counts for each attachment path. A clear before a
+same-pixel read still needs a barrier when the layout is ready at pass start. A subsequent read
+of another pixel still requires global ordering. Both the 35 focused tests and the overlapping
+57-test suite passed on hardware Vulkan and Mesa lavapipe with no Vulkan validation errors.
+
 Host-tested only. The SM-S948B v0.1.110 log shows Maps GPU deliveries with zero rejected placements.
 The first minute, including Maps, recorded 26,097 in-pass barriers and 41,039 in-place reads across
 all apps. The `Draw-FetchedAttachment` for `primitive_gradient_fragment` falls outside the Maps windows,

@@ -97,13 +97,31 @@ the attachment's actual layout between renderings. Unbound accesses still
 cannot overwrite the attachment. The regression checks the visible clear,
 the final store and a disjoint buffer in the same allocation.
 
+[0040](0040-check-attachment-ordering-and-feedback-counts.patch) updates only
+the renderer tests. A clear followed by a read of the same pixel requires
+an in-pass barrier when the pass starts in the feedback layout or uses an
+input attachment. A later layout move still costs one interruption. A read
+of another pixel after a barrier requires global ordering even if an earlier
+read already ordered its own pixel. The tests check exact counts for inputs,
+feedback and shadow copies, including the XR10 alpha descriptor for render-only
+feedback. They retain the pixel comparisons.
+
 Run from the prepared Metal2Vulkan root with LLVM and the Khronos validation
-layer. The CPU Vulkan run uses Mesa lavapipe with ordered inputs and feedback.
+layer. Select the intended driver with `VK_DRIVER_FILES` if necessary. The
+CPU Vulkan run uses Mesa lavapipe with ordered inputs and feedback.
 
 ```sh
-RUSTFLAGS="--cfg m2v_cpu_icd" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 tests::fetch:: every_device_begins_twice
-RUSTFLAGS="--cfg m2v_gpu" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 tests::fetch:: every_device_begins_twice
+RUSTFLAGS="--cfg m2v_cpu_icd" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 \
+  tests::fetch:: tests::render_pass:: tests::texture_barrier:: tests::one_path:: tests::in_place_reads:: tests::pass_counts::
+RUSTFLAGS="--cfg m2v_gpu" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 \
+  tests::fetch:: tests::render_pass:: tests::texture_barrier:: tests::one_path:: tests::in_place_reads:: tests::pass_counts::
 ```
+
+Both host runs passed 57 tests. The ordered-instance case requires raster
+order, which lavapipe exercised and both desktop GPUs lacked. The 30
+`in_place_reads`, `pass_counts` and `render_pass` tests also passed with
+lavapipe's feedback and unified-layout extensions hidden in separate runs
+using the upstream `no_feedback_loop_icd` and `no_unified_layouts_icd` examples.
 
 Host-tested only. The device log does not identify the app that submitted
 the refused draw. See [GPU validation on the phone](../../../../docs/gpu.md#ikernel-maps-rendering-464-and-468).
