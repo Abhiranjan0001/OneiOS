@@ -1,0 +1,28 @@
+From 949f997ee256eab59b066ceb8ae64d6db414894f Mon Sep 17 00:00:00 2001
+From: Abhiranjan0001 <Abhiranjan0001@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:38:50 +0530
+Subject: [PATCH] nm-harness: link the NDK's libc++ when built for Android
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rust/harness-host/build.rs | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/rust/harness-host/build.rs b/rust/harness-host/build.rs
+index e6f7873..72e2169 100644
+--- a/rust/harness-host/build.rs
++++ b/rust/harness-host/build.rs
+@@ -76,6 +76,10 @@ fn main() {
+     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "linux".to_string());
+     if target_os == "macos" {
+         println!("cargo:rustc-link-lib=c++");
++    } else if target_os == "android" {
++        // The NDK ships LLVM libc++, not libstdc++: link it statically so the binary needs no libc++_shared.so.
++        println!("cargo:rustc-link-lib=static=c++_static");
++        println!("cargo:rustc-link-lib=static=c++abi");
+     } else {
+         println!("cargo:rustc-link-lib=stdc++");
+     }
+-- 
+2.56.1.windows.2
+

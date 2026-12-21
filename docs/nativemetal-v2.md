@@ -24,7 +24,8 @@ drives the GPU through Qualcomm KGSL (`/dev/kgsl-3d0`).
    sizes against `msm_kgsl.h`, timestamp wrap, millisecond rounding, the PM4 type-7 header, the chip check.
 2. `0002` `pm4-runner --kgsl`: the NMRP server (`runner-tablet`) picks drm/msm or KGSL by node, so upstream's
    `nm-harness` smoke tests run unchanged on the tablet. `--kgsl-selftest` is a harness-free check: one
-   `CP_MEM_WRITE` into a fresh buffer, submitted, waited and read back.
+. `0003` `nm-harness` links the NDK's libc++ (static) when built for Android; the workflow builds
+   `cpp/pm4-a740` with the NDK's clang++ (`CXX`, `AR`).
 
 ## Building
 
