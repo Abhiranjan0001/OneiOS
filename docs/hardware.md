@@ -318,6 +318,31 @@ GCMP, excluding WPA1, TKIP, enterprise and OWE entries. Android still
 chooses the AP. It receives the original key once. An explicit AP request,
 a password for SAE, or an SAE-only network keeps its existing policy.
 
+Additional native Wi-Fi join, scan, and capability fixes (host-tested only,
+not yet phone-booted):
+
+- `IOC_CARD_CAPABILITIES` in `runtime/ikernel/src/wifi.rs` now replies with
+  `Answer::Bytes` so 0-length size probes succeed and `rq.req_len` is updated
+  to 12 bytes, matching `OneiOSWifi.cpp`.
+- `channel_of()` in `runtime/ikernel/src/wifi.rs` maps 6 GHz channel 2
+  (`5935 MHz`) safely without integer underflow.
+- `parse_associate()` accepts 64-byte ASCII hex PSKs (decoded into a 32-byte
+  `KEY_PMK`, with temporary key buffers wiped) and rate-limits concise
+  non-secret rejection logs (request length, version, auth flags, key length,
+  cipher; never SSID or key bytes) for the first 8 rejected `IOC_ASSOCIATE`
+  requests.
+- `IOC_SCAN_REQ` forwards directed SSIDs from `apple80211_scan_data` v1 into
+  `CTL_OP_SCAN` for hidden-network discovery (`"Other..."`), while keeping
+  `IOC_SCAN_REQ_MULTIPLE` and invalid inputs as wildcard probes.
+- `plan_join()` in `runtime/bridges/wifi/supplicant.rs` sets `set_pmf = true`
+  and `require_pmf = true` whenever the scanned BSS advertises mandatory PMF
+  (`pmf_required`), fixing 4-way handshake failures on WPA2-PSK-SHA256 and
+  transition networks with mandatory PMF.
+- `nl80211_dump_scan()` in `runtime/xnuhost/src/ikernel_host/net_uplink.rs`
+  falls back to `NL80211_BSS_BEACON_IES` when `NL80211_BSS_INFORMATION_ELEMENTS`
+  is empty or omits an SSID element, and `scan done:` logs a compact PII-free
+  band and security summary (`2.4G`/`5G`/`6G`, `open`/`wpa2`/`wpa3`/`trans`/`pmf`).
+
 ### Control Center and Wi-Fi Settings
 
 [Control Center disconnects from a network](https://support.apple.com/en-us/102412)
