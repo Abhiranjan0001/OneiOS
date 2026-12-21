@@ -4018,6 +4018,27 @@ and a Voice Memos recording that plays back.
 
 ## 7. Camera (fable-camera, 2026-11-11; camera, 2026-11-12)
 
+**iKernel Video mode ([Fold5 #453](https://github.com/akshaynexus/OneiOS/issues/453),
+[S25 Ultra #460](https://github.com/akshaynexus/OneiOS/issues/460), host-tested only).**
+On 0.1.108 the Fold5 front preview streamed 1920x1080 NV12 but H.264 opened at the still size
+3648x2736. After 35 input frames, CMCapture reported a stop timeout in the capture graph.
+Both phones streamed rear 1920x1080 NV12 without a corresponding recording session.
+The host logs cannot identify which Fig property the graph chose or prove where it blocked.
+
+The native ISP now describes continuous samples at the PrimaryScaler dimensions. The named
+sensor mode and full-resolution StillImage output stay separate. A VGA preset sharing the
+Photo entry no longer overrides the preview when the profile has dedicated video modes.
+Photo and Video can switch on a running transport with matching dimensions and rate.
+The provider applies per-output updates without discarding the other ports, checks for a
+stopped session before delivery and keeps incompatible changes behind pump teardown.
+
+The signed provider built from iDroid `60710777dd40`. Linux host tests covered transport reuse
+and delivery guards. The Objective-C Fold5 front and rear tests were syntax-checked against the
+iOS SDK. After [staging the ISP](building.md#updating-native-v54-camera-support), select 1080p30
+on both lenses. Verify `role 1 streaming 1920x1080 NV12` and `role 2 streaming 1920x1080 NV12`,
+an encode session at 1920x1080, a clean codec close, a saved playable movie with audio and a
+full-resolution photo after switching back. Check for any recurrence of `BWPixelTransferNode`.
+
 **iKernel RAW startup recovery ([#452](https://github.com/akshaynexus/OneiOS/issues/452), host-tested only).**
 The Galaxy S23 SM-S911U1 retains the usual RAW16 opt-in from the guest. If an automatic RAW start
 misses its acknowledgement or first usable preview deadline before the stream header, xnuhost reaps
