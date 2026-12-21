@@ -6,7 +6,9 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fmt::Write as _;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use gpuhost::display_out::DisplayOut;
@@ -522,6 +524,88 @@ fn native_adreno_peer_allowed(fd: c_int) -> bool {
     }
 }
 
+fn native_adreno_worker() -> std::io::Result<()> {
+    let peer = libc::STDIN_FILENO;
+    let mut kind: c_int = 0;
+    let mut size = std::mem::size_of_val(&kind) as libc::socklen_t;
+    // SAFETY: Both output pointers are valid for SO_TYPE.
+    let socket_type =
+        unsafe { libc::getsockopt(peer, libc::SOL_SOCKET, libc::SO_TYPE, (&mut kind as *mut c_int).cast(), &mut size) };
+    if socket_type != 0 || kind != libc::SOCK_SEQPACKET || !native_adreno_peer_allowed(peer) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "invalid NativeAdreno peer"));
+    }
+    let (backend, default_q) = gpuhost::native_adreno_kgsl::RealKgslBackend::open()?;
+    let session = gpuhost::native_adreno_backend::NativeAdrenoSession::new(backend, default_q);
+    let id = u64::from(std::process::id());
+    let key = id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+    gpuhost::native_adreno_link::serve_connection(peer, session, id, key);
+    Ok(())
+}
+
+fn native_adreno_listener(path: &str) -> Result<(), i32> {
+    const MAX_CLIENTS: usize = 16;
+    let listener = bind_listener(path)?;
+    // SAFETY: bind_listener returned a new, owned descriptor.
+    let _listener = unsafe { OwnedFd::from_raw_fd(listener) };
+    let executable = std::env::current_exe().map_err(|e| {
+        say(&format!("native-adreno cannot resolve its executable: {e}"));
+        1
+    })?;
+    let active = Arc::new(AtomicUsize::new(0));
+    say(&format!("native-adreno listening on {path}"));
+    loop {
+        let peer = unsafe { libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
+        if peer < 0 {
+            if scanout::errno() == libc::EINTR {
+                continue;
+            }
+            say(&format!("native-adreno accept failed: {}", std::io::Error::last_os_error()));
+            return Err(1);
+        }
+        // SAFETY: accept4 returned a new, owned descriptor.
+        let socket = unsafe { OwnedFd::from_raw_fd(peer) };
+        if !native_adreno_peer_allowed(peer) {
+            continue;
+        }
+        if active.load(Ordering::Acquire) >= MAX_CLIENTS {
+            say(&format!("native-adreno refused a client: {MAX_CLIENTS} workers are active"));
+            continue;
+        }
+
+        // KGSL user-address mappings are fixed at the requested GPU IOVA.
+        // A worker needs its own address space even when clients use the same IOVA.
+        let parent = std::process::id() as libc::pid_t;
+        let mut worker = Command::new(&executable);
+        worker.arg("--native-adreno-worker").stdin(Stdio::from(socket));
+        // SAFETY: Only Linux syscalls and errno access run between fork and exec.
+        unsafe {
+            worker.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    // The listener exited before the death signal was armed.
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+        match worker.spawn() {
+            Ok(mut child) => {
+                active.fetch_add(1, Ordering::AcqRel);
+                let active = Arc::clone(&active);
+                std::thread::spawn(move || {
+                    if let Err(err) = child.wait() {
+                        say(&format!("native-adreno worker wait failed: {err}"));
+                    }
+                    active.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+            Err(err) => say(&format!("native-adreno cannot start worker: {err}")),
+        }
+    }
+}
+
 fn bind_listener(path: &str) -> Result<c_int, i32> {
     let bytes = path.as_bytes();
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -556,6 +640,13 @@ fn bind_listener(path: &str) -> Result<c_int, i32> {
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let [option] = raw_args.as_slice() {
+        if option == "--native-adreno-worker" {
+            if let Err(err) = native_adreno_worker() {
+                say(&format!("native-adreno worker failed: {err}"));
+                std::process::exit(1);
+            }
+            return;
+        }
         if option == "--selftest-native-adreno" {
             match gpuhost::native_adreno_kgsl::selftest_native_adreno() {
                 Ok(summary) => println!("{summary}"),
@@ -591,45 +682,9 @@ fn main() {
     }
     if let [option, path] = raw_args.as_slice() {
         if option == "--native-adreno-socket" {
-            let listener = match bind_listener(path) {
-                Ok(fd) => fd,
-                Err(code) => std::process::exit(code),
-            };
-            say(&format!("native-adreno listening on {path}"));
-            let mut next_client: u64 = 1;
-            loop {
-                let peer =
-                    unsafe { libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
-                if peer < 0 {
-                    if scanout::errno() == libc::EINTR {
-                        continue;
-                    }
-                    say(&format!("native-adreno accept failed: {}", std::io::Error::last_os_error()));
-                    break;
-                }
-                if !native_adreno_peer_allowed(peer) {
-                    // SAFETY: This accepted socket is owned by the listener loop.
-                    unsafe { libc::close(peer) };
-                    continue;
-                }
-                let (backend, default_q) = match gpuhost::native_adreno_kgsl::RealKgslBackend::open() {
-                    Ok(v) => v,
-                    Err(err) => {
-                        say(&format!("native-adreno KGSL open failed: {err}"));
-                        // SAFETY: This accepted socket is owned by the listener loop.
-                        unsafe { libc::close(peer) };
-                        continue;
-                    }
-                };
-                // An EOF drops this peer's context and buffers before the next connection opens.
-                let session = gpuhost::native_adreno_backend::NativeAdrenoSession::new(backend, default_q);
-                let id = next_client;
-                next_client += 1;
-                let key = id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
-                gpuhost::native_adreno_link::serve_connection(peer, session, id, key);
-                unsafe { libc::close(peer) };
+            if let Err(code) = native_adreno_listener(path) {
+                std::process::exit(code);
             }
-            unsafe { libc::close(listener) };
             return;
         }
         if option == "--check-native-adreno-submit" {

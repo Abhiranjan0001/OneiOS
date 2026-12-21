@@ -273,3 +273,10 @@ Runtime 0.99.27 batches Reims synchronization for up to 15 mapped IOSurfaces
 in one request. NativeAdreno still waits for Reims producers before submitting
 and for KGSL retirement before publishing writes. Single surfaces and older
 Reims hosts use the individual lock path.
+
+Runtime 0.99.28 serves each NativeAdreno connection in its own worker
+process with its own KGSL session, up to 16 at once. In the 0.99.25 session
+Calculator opened two connections 2 ms apart; the earlier listener served
+connections one at a time, so the second waited until the first closed.
+A refused client logs `native-adreno refused a client: 16 workers are active`.
+This is host-built only until a tablet session shows both connections served.

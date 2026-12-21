@@ -241,8 +241,11 @@ GPU virtual address range. The test consumes two small buffers plus the
 import and checks GPU execution independently of guest Metal and scanout.
 
 The standalone `--native-adreno-socket PATH` listener accepts peers with
-the same Linux UID. It opens a separate KGSL session for each connection,
-serves peers in order, and destroys the context and buffers on disconnect.
+the same Linux UID. It runs up to 16 concurrent worker processes, each with
+its own address space and KGSL session. Clients may choose the same GPU
+virtual address without colliding in the host's CPU mappings. Disconnect
+destroys that client's context and buffers. The listener reaps each worker,
+and workers terminate if the listener exits.
 The iKernel trial connects Calculator to this listener. After OPEN, METHOD
 requests carry NativeAdreno ABI v2 structure bodies and the returned client
 ID and key. The guest strips the NTNL envelope before sending the request.
