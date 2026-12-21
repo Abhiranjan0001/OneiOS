@@ -1,5 +1,17 @@
 # Releases
 
+## v0.1.113
+
+Stop iOS and install **OneOS 0.5.220** (versionCode **349**, [OneOS #39](https://github.com/akshaynexus/OneOS/pull/39), [app pin](https://github.com/akshaynexus/OneOS/commit/0d97452c24f6b3a64234f4ddd43e07fd353f710f)) together with **OneiOS runtime 0.1.113**. Keep your existing iKernel image and data. Named device profiles keep their existing behavior unchanged.
+
+- **Device detection** — [Runtime profile selection](https://github.com/akshaynexus/OneiOS/commit/21147f03) and [phone status](https://github.com/akshaynexus/OneiOS/commit/f1e153ff) keep an identified, unlisted ARM64 phone separate from a tested model sharing its chipset and generate an experimental automatic profile from its detected hardware.
+- **Graphics and startup guard** — [Switch preflight](https://github.com/akshaynexus/OneiOS/commit/f1accb66) and [hardware Metal readiness](https://github.com/akshaynexus/OneiOS/commit/1146e38b) require native iKernel, DRM takeover, and a hardware Vulkan device on automatic profiles. Software-only rendering and missing or incompatible GPU helpers fail setup cleanly and restore Android. Ship the switch script, `xnuhost`, GPU host, Reims library, and guest bundle together.
+- **OneOS** — [Automatic profile offer](https://github.com/akshaynexus/OneOS/commit/50b13f5f) requires a matching runtime with iKernel and hardware Metal and retains both untested warnings. After returning to Android, [Report a device test](https://github.com/akshaynexus/OneOS/commit/90d89e87) prepares an editable GitHub support request with separate boot, display, touch, GPU, and return fields; GPU acceleration starts as unknown until confirmed, and promotion to a named profile remains separate.
+
+### Validation
+
+**Host-tested only. Phone not booted.** Validated with host fixtures (including simulated Galaxy A57 properties and S24 Ultra chipset-collision checks), Android ARM64 builds, 860 OneOS unit tests (7 skipped), the full Rust workspace and GPU tests, and all 43 packaging checks. No change to the public support table. See the [device test checklist](../CONTRIBUTING.md#report-a-device-test).
+
 ## v0.1.112
 
 Stop iOS and install **OneOS 0.5.217** (versionCode **346**,
