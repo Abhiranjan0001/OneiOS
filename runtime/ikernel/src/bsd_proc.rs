@@ -4,7 +4,7 @@
 //! libdispatch and Foundation make about themselves.
 
 use core::ffi::c_int;
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::bsd_net::tcp_endpoints;
 use crate::darwin as d;
@@ -21,18 +21,6 @@ fn exe_name(path: &[u8]) -> &[u8] {
         None => path,
     }
 }
-
-/// time_t g_start = time(nullptr): C++ dynamic initialization, so set by a constructor at load.
-static g_start: AtomicI64 = AtomicI64::new(0);
-
-extern "C" fn init_g_start() {
-    // SAFETY: time(NULL) has no precondition.
-    g_start.store(unsafe { libc::time(core::ptr::null_mut()) } as i64, Ordering::Relaxed);
-}
-
-#[used]
-#[link_section = ".init_array"]
-static INIT_G_START: extern "C" fn() = init_g_start;
 
 /// copy_out(buf, cap, src, len) of bsd_proc.cpp's anonymous namespace.
 fn copy_out(buf: u64, cap: u64, src: &[u8]) -> Sys {
@@ -437,8 +425,8 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                     b[96..100].copy_from_slice(&nfiles.to_ne_bytes());
                     let pgid = pid as u32;
                     b[100..104].copy_from_slice(&pgid.to_ne_bytes());
-                    let start = g_start.load(Ordering::Relaxed) as u64;
-                    b[120..128].copy_from_slice(&start.to_ne_bytes());
+                    b[120..128].copy_from_slice(&(info.started_us / 1_000_000).to_ne_bytes());
+                    b[128..136].copy_from_slice(&(info.started_us % 1_000_000).to_ne_bytes());
                     if flavor == 3 {
                         return copy_out(buf, cap, &b[..136]);
                     }

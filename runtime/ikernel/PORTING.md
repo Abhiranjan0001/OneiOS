@@ -235,6 +235,18 @@ the payload and never contacts Android's audit or power services. The host
 test covers the limit, oversized records and an assumed non-root identity.
 Guest restart has not been tested on a phone.
 
+## Process birth and guest arguments
+
+[iDroid #3838](https://github.com/tiann/iDroid/commit/d6b1fdd0) fixes `ps` and
+`pkill -f`. The Rust process slot takes a wall-clock timestamp at creation once.
+Fork and spawn get a new timestamp. Exec preserves it. `kinfo_proc` and
+`PROC_PIDTBSDINFO` return the same seconds and microseconds. Each exec publishes
+its path, UUID and up to 1 KiB of complete initial arguments together. Fork copies
+that image. `KERN_PROCARGS2` is read-only for root or a matching effective UID,
+excludes exited processes and never returns environment variables. Linux tests
+exercise the real sysctl copyout, 8-byte path padding, size-only and short reads,
+exec replacement and identity checks. `abi-psinfo` is built, unbooted.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

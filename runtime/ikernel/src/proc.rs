@@ -120,8 +120,9 @@ pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Info {
     pub pid: i32,
-    pub comm: [u8; 17], // the executable's name (p_comm)
-    pub uuid: [u8; 16], // main executable, shared by fork until the next exec
+    pub started_us: u64, // UTC since the Unix epoch, unchanged by exec
+    pub comm: [u8; 17],  // the executable's name (p_comm)
+    pub uuid: [u8; 16],  // main executable, shared by fork until the next exec
     pub ppid: i32,
     pub pgid: i32,
     pub cred: Cred,
@@ -219,6 +220,42 @@ fn fork_guest() -> libc::pid_t {
     child
 }
 
+// The guest can inspect whole initial arguments through KERN_PROCARGS2.
+// Keep only a bounded prefix and never publish the environment.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExecArgs {
+    pub argc: u32,
+    len: u16,
+    bytes: [u8; 1024],
+}
+
+impl ExecArgs {
+    fn capture<'a>(argv: impl IntoIterator<Item = &'a CStr>) -> Self {
+        let mut saved = Self { argc: 0, len: 0, bytes: [0; 1024] };
+        for s in argv {
+            let arg = s.to_bytes_with_nul();
+            let at = saved.len as usize;
+            if arg.len() > saved.bytes.len() - at {
+                break;
+            }
+            saved.bytes[at..at + arg.len()].copy_from_slice(arg);
+            saved.len += arg.len() as u16;
+            saved.argc += 1;
+        }
+        saved
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
+
+// Capture once per new process so BSD and sysctl agree even across a clock change.
+fn start_time_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64
+}
+
 #[repr(C)]
 struct Proc {
     used: bool,
@@ -241,7 +278,9 @@ struct Proc {
     // The slots of the processes with an EVFILT_PROC knote on this one (watch_proc). A bit may outlive its knote or
     // its process, until the slot is taken again: that costs a spurious wakeup, never a lost one.
     watchers: Slots,
+    started_us: u64,
     path: [u8; 512],
+    args: ExecArgs,
     uuid: [u8; 16],
     comm: [u8; 17],               // the executable's name (p_comm, MAXCOMLEN), from its full path
     cred: Cred,                   // inherited by spawned children
@@ -263,6 +302,7 @@ impl Proc {
     fn info(&self) -> Info {
         Info {
             pid: self.pid,
+            started_us: self.started_us,
             comm: self.comm,
             uuid: self.uuid,
             ppid: self.ppid,
@@ -435,9 +475,14 @@ unsafe fn set_comm(p: *mut Proc, full_path: &CStr) {
     unsafe { copy_cstr(&mut (*p).comm, base) };
 }
 
-/// Publish path and UUID together before waking NOTE_EXEC observers. First
-/// images (including posix_spawn) have no previous image to replace.
+#[cfg(test)]
 fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
+    publish_exec(path, uuid, ExecArgs::capture([]), replacing);
+}
+
+/// Publish path, arguments and UUID together before waking NOTE_EXEC observers.
+/// First images (including posix_spawn) have no previous image to replace.
+fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe {
@@ -445,6 +490,7 @@ fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
             let _h = shm::Hold::new(&(*t).lock);
             let s = self_ptr();
             copy_cstr(&mut (*s).path, path.to_bytes());
+            (*s).args = args;
             set_comm(s, path);
             (*s).uuid = uuid;
             // XNU's exec_handle_sugid: every exec clears the taint. No image here is run set-ID, so none sets it again.
@@ -941,6 +987,7 @@ pub fn init_first(pid: i32) {
         shared_slot(c"necp-offers", crate::bsd_net::NECP_OFFER_BYTES);
         let p = addr_of_mut!((*t).procs[0]);
         (*p).used = true;
+        (*p).started_us = start_time_us();
         (*p).pid = pid;
         (*p).ppid = 0;
         (*p).pgid = pid;
@@ -1590,7 +1637,10 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         // SAFETY: _exit has no preconditions.
         unsafe { libc::_exit(127) };
     }
-    publish_image(path_cstr, exe.uuid, replacing);
+    // SAFETY: this process owns argc NUL-terminated strings copied above,
+    // still needed below for the new image's stack.
+    let args = ExecArgs::capture((0..argc as usize).map(|i| unsafe { CStr::from_ptr(*argv.add(i)) }));
+    publish_exec(path_cstr, exe.uuid, args, replacing);
     // The Sandbox policy puts a program into a sandbox as it is entered when its signature
     // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
     // is the profile of daemons that have none of their own yet: it restricts nothing, and
@@ -2530,6 +2580,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             ptr::write_bytes(p, 0, 1);
             (*p).used = true;
             (*p).pid = new_pid;
+            (*p).started_us = start_time_us();
             (*p).ppid = (*s).pid;
             (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
             (*p).sid = if (*s).sid != 0 { (*s).sid } else { kProcessGroup };
@@ -2844,6 +2895,7 @@ pub fn fork() -> Sys {
         (*p).used = true;
         (*p).pid = pid;
         (*p).ppid = (*s).pid;
+        (*p).started_us = start_time_us();
         (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
         (*p).sid = if (*s).sid != 0 { (*s).sid } else { kProcessGroup };
         (*p).host_pgid = (*s).host_pgid;
@@ -2854,6 +2906,7 @@ pub fn fork() -> Sys {
         (*p).container = (*s).container;
         (*p).task = slot;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
+        (*p).args = (*s).args;
         (*p).comm = (*s).comm;
         (*p).uuid = (*s).uuid;
         reset_watch_slot(t, ps);
@@ -4130,6 +4183,26 @@ pub fn info_with_path(pid: i32, path: &mut [u8]) -> Option<Info> {
     }
 }
 
+/// KERN_PROCARGS2 checks caller and target and takes one image under the same
+/// lock. Never hold that lock across guest copyout.
+pub fn exec_snapshot(pid: i32) -> Option<([u8; 512], ExecArgs)> {
+    if pid <= 0 {
+        return None;
+    }
+    let t = table_ptr();
+    // SAFETY: procs and the current process credential are protected by the
+    // table lock. An assumed credential is confined to the calling thread.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let target = by_pid(t, pid).as_ref()?;
+        let caller = (*cred()).euid;
+        if target.exited || (caller != 0 && caller != target.cred.euid) {
+            return None;
+        }
+        Some((target.path, target.args))
+    }
+}
+
 /// Every process `wanted` picks, selected and read under one hold of the table's lock, so what is given is what was
 /// selected. One that is being made has no host process yet; one that exited is listed until its parent reaps it.
 pub fn infos(wanted: impl Fn(&Info) -> bool) -> Vec<Info> {
@@ -5005,6 +5078,68 @@ pub(crate) mod tests {
         // SAFETY: as above.
         assert_ne!(unsafe { (*table_ptr()).stack_logs.load(Ordering::SeqCst) }, before);
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn ps_reads_one_exec_with_padded_path_whole_arguments_and_stable_process_birth() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        let before = start_time_us();
+        init_first(42);
+        let start = info_with_path(42, &mut []).unwrap().started_us;
+        assert!((before..=start_time_us()).contains(&start));
+        let large = std::ffi::CString::new(vec![b'x'; 1023]).unwrap();
+        let args = ExecArgs::capture([c"custom name", c"child", c"", large.as_c_str(), c"too late"]);
+        publish_exec(c"/bin/ps", [23; 16], args, true);
+        let page = crate::vm::test_guest_page();
+        let out = page + 64;
+        let len = page + 32;
+        let ask = |oid: &[i32], target: u64, cap: u64, newp: u64| {
+            // SAFETY: the page is private to this test, with disjoint regions for OID, length and data.
+            unsafe {
+                ptr::copy_nonoverlapping(oid.as_ptr(), page as *mut i32, oid.len());
+                (len as *mut u64).write(cap);
+            }
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            let r = crate::bsd_sysctl::sysctl(&mut ctx, &[page, oid.len() as u64, target, len, newp, 0]);
+            // SAFETY: the size word belongs to this test.
+            (r, unsafe { *(len as *const u64) })
+        };
+        let arg_oid = [1, 49, 42];
+        let expected = b"\x03\0\0\0/bin/ps\0custom name\0child\0\0\0";
+        assert_eq!(ask(&arg_oid, 0, 0, 0), (Sys::ok(0), expected.len() as u64));
+        assert_eq!(ask(&arg_oid, out, 4, 0).0, Sys::fail(d::EINVAL_));
+        assert_eq!(ask(&arg_oid, out, 1_048_581, 0).0, Sys::fail(d::EINVAL_));
+        assert_eq!(ask(&arg_oid, 1, 1024, 0).0, Sys::fail(d::EFAULT_));
+        assert_eq!(ask(&arg_oid, out, 1024, 1).0, Sys::fail(d::EPERM_));
+        assert_eq!(ask(&arg_oid, out, 7, 0), (Sys::ok(0), 7));
+        // SAFETY: each read copies materialized output from this test's private page.
+        let read = |len: usize| unsafe { core::slice::from_raw_parts(out as *const u8, len).to_vec() };
+        assert_eq!(read(8), [3, 0, 0, 0, b'/', b'b', b'i', 0]);
+        assert_eq!(ask(&arg_oid, out, 1024, 0), (Sys::ok(0), expected.len() as u64));
+        assert_eq!(read(expected.len()), expected);
+        assert_eq!(assume_identity(501, 20), 0);
+        let other_uid = ask(&arg_oid, out, 1024, 0);
+        assert_eq!(assume_identity(kAuthIdNone, 0), 0);
+        assert_eq!(other_uid.0, Sys::fail(d::EINVAL_));
+        publish_image(c"/sbin/foo", [8; 16], true);
+        let padded = b"\x01\0\0\0/sbin/foo\0\0\0\0\0\0\0/sbin/foo\0\0";
+        assert_eq!(ask(&arg_oid, out, 2048, 0), (Sys::ok(0), padded.len() as u64));
+        assert_eq!(read(padded.len()), padded);
+        let exact = ExecArgs::capture([large.as_c_str(), c""]);
+        assert_eq!((exact.argc, exact.bytes().len()), (1, 1024));
+        assert_eq!(ask(&[1, 14, 1, 42], out, 2048, 0), (Sys::ok(0), 648));
+        let timeval = read(16);
+        assert_eq!(&timeval[..8], &(start / 1_000_000).to_ne_bytes());
+        assert_eq!(&timeval[8..], &(start % 1_000_000).to_ne_bytes());
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        assert_eq!(crate::bsd_proc::proc_info(&mut ctx, &[2, 42, 3, 0, out, 136]), Sys::ok(136));
+        assert_eq!(read(136)[120..], timeval);
+        // SAFETY: this test owns the process table.
+        unsafe { (*self_ptr()).exited = true };
+        assert_eq!(ask(&arg_oid, out, 1024, 0).0, Sys::fail(d::EINVAL_));
+        assert!(exec_snapshot(-1).is_none());
+        assert!(exec_snapshot(43).is_none());
     }
 
     /// iDroid #3329: the list ps and killall read.
