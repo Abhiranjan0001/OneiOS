@@ -97,5 +97,23 @@ oneios-tool build guest metal --device iPad17,3 --build 24C69 --metal-runtime na
 
 CI builds the same on Linux with the xtool SDK: the `ipad-metal-24c69-nativemetal` job of `tab-s9-ipados`
 (`metal-plugin` with `metal_runtime: nativemetal`), artifact `NativeAdrenoMetal-24C69-nativemetal`. It is not in the
-runtime package. What is left: boot it on the tablet in place of `NativeAdrenoMetal.bundle` for one app
-(`native-adreno-apps`) and compare it with Reims.
+runtime package.
+
+### First tablet run of the V2 bundle (2026-12-22)
+
+CI run 50881280938 (3c32a77b) built it: arm64e, `ios macho-check` 599/599 symbols bound against the SDK stubs, no
+Turnip, 3.9 MB add-on. On the Tab S9 (runtime 0.99.35, iPadOS 27.3 24C69) it went in place of the runtime's
+`kernel/24C69/gpuaddon` with `ikernel-native-adreno-apps=Preferences,MobileSlideShow,Calculator`; the switch first
+refused it (`fwprep tab-s9-metal` required Turnip; fixed in 68c30db1) and then booted. The session ran, and xnuhost
+logged `NativeAdreno is available to Preferences,MobileSlideShow,Calculator`, but no app opened a NativeAdreno
+connection (0 `native-adreno client` lines, no `org.unixnu.nativemetal` log entry in iOS's log): Settings and
+Photos create no Metal device in this sequence, because their layers are drawn by backboardd. So the app-only trial
+cannot compare V2 with Reims. The portrait bench (Settings, Photos, Home pages) gave Reims 63.1 and 65.9 busy fps;
+the two runs with V2 staged gave 57.9 and 51.9, but those apps still drew through Reims, the first ran 11 C hotter
+(SoC average 55.5 C) and the screen turned to landscape during the second, so they measure noise and heat, not V2.
+Logs: `out/session-logs/2026-12-22-x710-nativemetal-v2-bundle/` (local).
+
+What is left for a real comparison: V2 in backboardd, the compositor, through the compositor add-on slot
+(`kernel/24C69/compositor/gpuaddon`, `ikernel-native-adreno-compositor=1`). That needs a V2 build without
+`BacklightMode.inc` (the iKernel backboardd abort of 2026-12-21, docs/tab-s9.md) and V2's framebuffers presented
+by the host's NativeAdreno present path.
