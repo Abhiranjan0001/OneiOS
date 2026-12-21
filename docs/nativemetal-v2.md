@@ -114,6 +114,9 @@ the two runs with V2 staged gave 57.9 and 51.9, but those apps still drew throug
 Logs: `out/session-logs/2026-12-22-x710-nativemetal-v2-bundle/` (local).
 
 What is left for a real comparison: V2 in backboardd, the compositor, through the compositor add-on slot
-(`kernel/24C69/compositor/gpuaddon`, `ikernel-native-adreno-compositor=1`). That needs a V2 build without
-`BacklightMode.inc` (the iKernel backboardd abort of 2026-12-21, docs/tab-s9.md) and V2's framebuffers presented
-by the host's NativeAdreno present path.
+(`kernel/24C69/compositor/gpuaddon`, `ikernel-native-adreno-compositor=1`). From 2026-12-22 the V2 build for `iPad17,3 24C69`
+leaves `BacklightMode.inc` out of `OneiOSHooks.mm` (`ONEIOS_HOOKS_NO_BACKLIGHT_MODE`, as the Reims build does; it
+made backboardd abort under iKernel on 2026-12-21, docs/tab-s9.md), so the same artifact serves both slots. V2's own
+backboardd hooks (`CAWindowServerDisplay`) go through the Objective-C runtime, not shared-cache addresses. Its
+framebuffers reach the panel through the host's NativeAdreno present path (`DISPLAY_SURFACE`), as for the Reims
+compositor bundle.

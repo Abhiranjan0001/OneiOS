@@ -12,7 +12,12 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include "OneiOSHooksTarget.h"
+// Left out for iPad17,3 24C69 (iKernel only, its own backlight path): BacklightMode.inc's NO to
+// useSyncBrightnessTransactionForDisplay: sends CoreBrightness to Display.m's legacy path, where backboardd aborts
+// (context.display) without the hosted kernel's backlight display. build_nativemetal.rs defines the switch.
+#if !ONEIOS_HOOKS_NO_BACKLIGHT_MODE
 #include "drivers/brightness/BacklightMode.inc"
+#endif
 #include "userland/metal/DisplayWide.inc"
 #include "userland/metal/ScreenRecord.inc"
 #include "userland/metal/DisplayLinks.inc"

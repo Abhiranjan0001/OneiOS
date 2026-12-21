@@ -480,11 +480,15 @@ impl<'a> NativeMetalBuild<'a> {
 
         // OneiOSHooks.mm (runtime-independent iOS 27 hooks: backlight, display-wide, screenrec, display-links, snapshots)
         let hooks_obj = obj_dir.join("OneiOSHooks.o");
+        // iPad17,3 24C69 runs on iKernel only, with its own backlight path: no BacklightMode.inc (OneiOSHooks.mm).
+        let no_backlight =
+            format!("-DONEIOS_HOOKS_NO_BACKLIGHT_MODE={}", u8::from(self.target == metal::CLIENT_ONLY_TARGET));
         compile_jobs.push((
             "OneiOSHooks.mm".into(),
             self.ios_clangxx(),
             vec![
                 "-std=c++20".into(),
+                no_backlight,
                 "-include".into(),
                 compat_h.to_string_lossy().into_owned(),
                 "-O2".into(),
