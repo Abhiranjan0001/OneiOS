@@ -53,6 +53,12 @@ interleaved cursors, an empty cache, a rollover during paging, and a second
 rollover. From `runtime`, run `cargo test --locked -p xnuhost --lib -- net_uplink::`
 for host scan completion and event socket fan-out.
 
+## Thread policy test
+
+`cargo test --locked a_policy_reaches_the_thread_its_port_names` initializes
+its own task and protects the shared port table until the worker exits. It
+can run alone or alongside the tests that exhaust the available port names.
+
 ## Fallible Mach receive
 
 [Mach receive copyout](https://github.com/tiann/iDroid/commit/bfb3e0a5)
