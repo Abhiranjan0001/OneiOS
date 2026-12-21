@@ -282,6 +282,13 @@ impl<'a> NativeMetalBuild<'a> {
     fn rust_ffi(&self, jobs: usize) -> Result<PathBuf> {
         job::step("NativeMetal Rust FFI (arm64e-apple-ios)");
         let target_dir = self.work.join("cargo-target");
+        // arm64e-apple-ios has no prebuilt std: -Z build-std needs rust-src in the toolchain that builds here (a CI
+        // runner's default stable has none). Without rustup the toolchain must already carry it.
+        if Command::new("rustup").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let mut src = Command::new("rustup");
+            src.current_dir(&self.src).args(["component", "add", "rust-src"]);
+            checked(&mut src, "rustup component add rust-src (for -Z build-std)")?;
+        }
         let mut cargo = Command::new("cargo");
         cargo
             .current_dir(&self.src)
