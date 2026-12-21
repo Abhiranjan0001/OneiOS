@@ -5879,6 +5879,15 @@ the phone).** No tile was coded, for two reasons ([codec README](../kernel/patch
      `ignore_open_step_on_thread()` so warm-up calls cannot overwrite the main thread's global `OPEN_STEP` watchdog
      state. Not booted on the phone yet.
 
+### Native AirPlay receiver recovery
+
+When `avconferenced` reports the slices a receiver kept, the native encoder
+requests a sync picture on the existing session. Even a report with no
+slices triggers recovery. The [codec test](port-handoff/airplay-codec.md#receiver-reports-of-missing-slices)
+checks the refresh request, bitrate change, HEVC dependency flags and
+both NV12 planes. Host-tested only, phone not booted. Check sustained
+motion on the receiver and playback of a separately saved screen recording.
+
 ### The video decoder (fix/hw-decode, 2026-11-24; host-tested, built; not yet booted on the phone)
 
 The Rust iKernel route uses its own codec socket and the same MediaCodec helper. Boot 23 advertised an

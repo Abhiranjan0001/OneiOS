@@ -9,6 +9,10 @@ encoder, so CMPhoto writes HEIC: chronod's widget snapshots, screenshots, the ph
 The native iKernel VideoToolbox bridge converts packed BGRA compositor frames to NV12 before
 submitting 8-bit streaming input to this helper. The conversion respects the IOSurface's crop,
 stride, and visible offset and uses parallel strips. See [native runtime](../../../docs/native-runtime.md).
+An AirPlay report of missing slices now sends a sync request through the same
+codec socket and MediaCodec session. The [guest test](../../../docs/port-handoff/airplay-codec.md#receiver-reports-of-missing-slices)
+checks HEVC recovery after a missed request, including the response metadata
+and the packed contents of both NV12 planes. Host-tested only, phone not booted.
 
 **State (2026-11-15, hevc-guest):** host and guest are built, and proven together on the PC as far as a PC boot goes
 (the kernel's codec archive brings the device up and publishes the service; `codec/README.md` has the boot's lines).

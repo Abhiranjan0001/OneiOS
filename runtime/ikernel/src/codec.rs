@@ -1165,6 +1165,12 @@ fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> Fram
     for (key, value) in entries {
         match key {
             "EncoderForceKeyframe" => options.force_key |= list.boolean(value) == Some(true),
+            // avconferenced reports the slices an AirPlay receiver kept. An empty
+            // report means it lost the entire picture. MediaCodec cannot refresh
+            // individual slices, so use the existing in-flight recovery request.
+            "EncoderFirstMbInRecvSlices" => {
+                options.restore |= list.object(value).is_some_and(|(marker, _)| marker != 0);
+            }
             // A VideoProcessing discard rolls the guest back to an older set
             // of references. MediaCodec cannot import a guest DPB. Start a
             // clean prediction chain without draining or restarting the codec.
@@ -3364,9 +3370,9 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     };
                     if let Some(frame) = matched {
                         if pending_restore.is_some_and(|t| pts >= t) {
-                            // Coalesce while a sync request is in flight. Retry
-                            // if a vendor returned an inter picture instead.
-                            request_sync |= !idr;
+                            // AVC SetDPB needs an IDR. A HEVC receiver can also
+                            // restart at a clean random-access picture (CRA).
+                            request_sync |= if hevc { !key } else { !idr };
                             pending_restore = None;
                         }
                         if !described {
@@ -4850,6 +4856,29 @@ mod tests {
     }
 
     #[test]
+    fn airplay_missing_slices_request_recovery_even_when_no_slice_survived() {
+        let mut p = Plist::default();
+        let loss = p.string("EncoderFirstMbInRecvSlices");
+        let key = p.string("EncoderForceKeyframe");
+        let no = p.boolean(false);
+        let first = p.integer(0);
+        let received = [p.array(&[]), p.array(&[first]), p.data(&[])];
+        let options = |p: &Plist, top, codec| {
+            let mut frame = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &[0; 16], 1);
+            assert!(frame.plist(cc(b",fpr"), p, top));
+            frame_options(&frame.into_bytes(), codec, &EncoderProperties::default())
+        };
+        for value in received {
+            let top = p.dict(&[(loss, value), (key, no)]);
+            for codec in [cc(b"hvc1"), cc(b"hev1"), cc(b"avc1")] {
+                assert_eq!(options(&p, top, codec), FrameOptions { restore: true, ..Default::default() });
+            }
+        }
+        let top = p.dict(&[(key, no)]);
+        assert_eq!(options(&p, top, cc(b"hvc1")), FrameOptions::default());
+    }
+
+    #[test]
     fn avc_recovery_honors_frame_rate_limits_and_restore_requests() {
         let mut props = EncoderProperties { limit_bps: 6_000_000, ..Default::default() };
         let mut p = Plist::default();
@@ -5047,6 +5076,7 @@ mod tests {
             let mut enc_feeds = 0;
             let mut changed = false;
             let mut tiles = false;
+            let mut mirroring = false;
             let mut dec_w = 0u32;
             let mut dec_h = 0u32;
             while let Some((h, p)) = recv_ocdc(fd) {
@@ -5089,10 +5119,18 @@ mod tests {
                     }
                     MSG_ENC_OPEN => {
                         tiles = p[8..12] == 96u32.to_le_bytes();
-                        assert_eq!(p[0..4], u32::from(tiles).to_le_bytes());
+                        mirroring = !tiles && p[0..4] == 1u32.to_le_bytes();
+                        assert_eq!(p[0..4], u32::from(tiles || mirroring).to_le_bytes());
                         let config: Vec<_> =
                             p[16..].as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
-                        assert_eq!(config, if tiles { [0, 1, 0, 0, 2] } else { [8_000_000, 90, 60, 1, 2] });
+                        let expected = if tiles {
+                            [0, 1, 0, 0, 2]
+                        } else if mirroring {
+                            [0, u32::MAX, 0, 1, 2]
+                        } else {
+                            [8_000_000, 90, 60, 1, 2]
+                        };
+                        assert_eq!(config, expected);
                         assert_eq!(p[4..8], if tiles { MEDIA_PIXFMT_P010 } else { MEDIA_PIXFMT_NV12 }.to_le_bytes());
                         let mut r = [0u8; 12];
                         r[0..4].copy_from_slice(&h.session.to_le_bytes());
@@ -5109,18 +5147,32 @@ mod tests {
                     MSG_ENC_FEED => {
                         let pts = i64::from_le_bytes(p[0..8].try_into().unwrap());
                         enc_feeds += 1;
-                        assert_eq!(p[8..12], u32::from(matches!(enc_feeds, 1 | 2 | 4)).to_le_bytes());
+                        let sync = if mirroring {
+                            // Loss on the third picture, then a retry because the
+                            // codec ignored the first request. No restart after CRA.
+                            matches!(enc_feeds, 1 | 3 | 4 | 5)
+                        } else {
+                            matches!(enc_feeds, 1 | 2 | 4)
+                        };
+                        assert_eq!(p[8..12], u32::from(sync).to_le_bytes(), "sync on feed {enc_feeds}");
                         if tiles {
                             assert_eq!(p.len(), 12 + 96 * 96 * 3);
                         }
-                        if enc_feeds == 6 {
+                        if mirroring {
+                            assert_eq!(p.len(), 12 + 128 * 128 * 3 / 2);
+                            assert_eq!(changed, enc_feeds > 1);
+                            let (luma, chroma) = p[12..].split_at(128 * 128);
+                            assert!(luma.iter().all(|&v| v == 82));
+                            assert!(chroma.chunks_exact(2).all(|pair| pair == [90, 240]));
+                        }
+                        if enc_feeds == 6 && !mirroring {
                             continue;
                         } // outstanding until the test's failed drain
-                        if enc_feeds == 5 {
+                        if enc_feeds == 5 && !mirroring {
                             // The guest has queued its completions and the next frame before this P-frame arrives.
                             frame_gate.as_ref().unwrap().recv_timeout(HOST_WAIT_TIMEOUT).unwrap();
                         }
-                        if enc_feeds == 2 {
+                        if enc_feeds == 2 && !mirroring {
                             assert!(changed);
                             assert_eq!(pts, 1_250_000);
                             // A delayed duplicate of frame 0 must not consume frame 501.
@@ -5136,7 +5188,12 @@ mod tests {
                         let mut coded = Vec::new();
                         coded.extend_from_slice(&pts.to_le_bytes());
                         coded.extend_from_slice(&0u32.to_le_bytes()); // infer sync from the actual IDR
-                        if tiles {
+                        if mirroring && enc_feeds > 1 {
+                            // Return CRA on the retry and the second loss report.
+                            // All other non-initial pictures are TRAIL_R.
+                            let nal = if matches!(enc_feeds, 4 | 5) { 21 } else { 1 };
+                            coded.extend_from_slice(&[0, 0, 1, nal << 1, 1, 0xaa]);
+                        } else if tiles || mirroring {
                             coded.extend_from_slice(&[0, 0, 1, 0x40, 1, 0x0c, 1]);
                             coded.extend_from_slice(&[
                                 0, 0, 1, 0x42, 1, 1, 2, 0x60, 0, 0, 3, 0, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 153, 0xa0, 2,
@@ -5401,13 +5458,8 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
-    fn encoder_session_lifecycle_emits_efds_and_eemt() {
-        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        let path = temp_sock_path("enc");
-        let (release_frame, gate) = std::sync::mpsc::channel();
-        let server = spawn_mock_host_with_gate(&path, Some(gate));
-        let cpath = CString::new(path.clone()).unwrap();
+    fn open_streaming_test_client(path: &str) -> (u64, u64, u64) {
+        let cpath = CString::new(path).unwrap();
         set_socket(&cpath);
         let handle = open_user_client(0).expect("open_user_client");
 
@@ -5426,6 +5478,121 @@ mod tests {
         let send_addr = resp0.scalars[1];
         let queue_addr = resp0.scalars[2];
         assert_eq!(register_notification_port(handle, 0, 0x1004), kIOReturnSuccess);
+        (handle, send_addr, queue_addr)
+    }
+
+    fn install_streaming_test_surface(surf_id: u32) {
+        let bpr = 256u64;
+        let y_bytes = bpr * 128;
+        let uv_bytes = bpr * 64;
+        // Video-range red with padding in both planes. The packed socket
+        // frame must retain chroma and leave out the row padding.
+        let mut pixels = vec![0xcdu8; (y_bytes + uv_bytes) as usize];
+        let (y, uv) = pixels.split_at_mut(y_bytes as usize);
+        for row in y.chunks_exact_mut(bpr as usize) {
+            row[..128].fill(82);
+        }
+        let red_uv = [90, 240].repeat(64);
+        for row in uv.chunks_exact_mut(bpr as usize) {
+            row[..128].copy_from_slice(&red_uv);
+        }
+        host_bridge::test_surfaces().lock().unwrap().insert(
+            surf_id,
+            host_bridge::TestSurface {
+                layout: SurfaceLayout {
+                    alloc_size: y_bytes + uv_bytes,
+                    pixel_format: cc(b"420v"),
+                    plane_count: 2,
+                    planes: [
+                        SurfacePlane { width: 128, height: 128, offset: 0, bytes_per_row: bpr },
+                        SurfacePlane { width: 64, height: 64, offset: y_bytes, bytes_per_row: bpr },
+                    ],
+                },
+                pixels,
+                seed: 7,
+                locks: 0,
+                unlocks: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn airplay_hevc_retries_lost_slices_and_returns_independent_samples() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = temp_sock_path("mirror");
+        let server = spawn_mock_host(&path);
+        let (handle, send, queue) = open_streaming_test_client(&path);
+        let uuid = [0x38; 16];
+        let surface = 9006;
+        install_streaming_test_surface(surface);
+        let mut add = VtWriter::new(cc(b"+enc"), FLAG_REQUEST, &uuid, 1);
+        add.s32(cc(b",cod"), cc(b"hvc1") as i32);
+        send_guest_msg(handle, send, &add.into_bytes(), &[]);
+        assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+        let mut start = VtWriter::new(cc(b"esta"), FLAG_REQUEST, &uuid, 2);
+        start.size32(cc(b",vdi"), 128, 128);
+        send_guest_msg(handle, send, &start.into_bytes(), &[]);
+        assert_eq!(parse_vt_header(&dequeue_guest(queue)).unwrap().msg_type, cc(b"Epba"));
+        assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+        let acknowledge = |msg: &[u8], kind| {
+            let h = parse_vt_header(msg).unwrap();
+            assert_eq!(h.msg_type, kind);
+            let mut reply = VtWriter::new(kind, FLAG_GUEST_REPLY, &uuid, h.request);
+            reply.s32(cc(b",err"), 0);
+            send_guest_msg(handle, send, &reply.into_bytes(), &[]);
+        };
+        // IDR, inter, ignored sync request, retry gets CRA, another loss
+        // immediately gets CRA, ordinary inter. The last feed must not ask
+        // for another IDR just because the recovery picture was a CRA.
+        for id in 1..=6 {
+            let mut properties = Plist::default();
+            if id == 2 {
+                let key = properties.string("AverageBitRate");
+                let value = properties.integer(4_000_000);
+                let mut set = VtWriter::new(cc(b"eset"), FLAG_REQUEST, &uuid, 3);
+                assert!(set.plist(cc(b",key"), &properties, key));
+                assert!(set.plist(cc(b",val"), &properties, value));
+                send_guest_msg(handle, send, &set.into_bytes(), &[]);
+                assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+            }
+            let mut frame = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &uuid, 10 + id as u64);
+            frame.s64(cc(b",frm"), id);
+            frame.para(cc(b",pts"), cc(b"=tim"), &test_time(id, 60, 1));
+            frame.uuid(cc(b",uui"), &[0x39; 16]);
+            if matches!(id, 3 | 5) {
+                let key = properties.string("EncoderFirstMbInRecvSlices");
+                let empty = properties.array(&[]);
+                let loss = properties.dict(&[(key, empty)]);
+                assert!(frame.plist(cc(b",fpr"), &properties, loss));
+            }
+            send_guest_msg(handle, send, &frame.into_bytes(), &[surface]);
+            assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+            if id == 1 {
+                let description = dequeue_guest(queue);
+                assert_eq!(param_s32(&description, cc(b",cod")), Some(cc(b"hvc1") as i32));
+                acknowledge(&description, cc(b"Efds"));
+            }
+            let msg = dequeue_guest(queue);
+            assert_eq!(param_s64(&msg, cc(b",frm")), Some(id));
+            assert_eq!(param_s32(&msg, cc(b",err")), Some(0));
+            let sample = sample_body(&msg);
+            let depends = !matches!(id, 1 | 4 | 5);
+            assert_eq!(sample_flag(sample, "DependsOnOthers"), Some(depends));
+            assert_eq!(sample_flag(sample, "NotSync"), depends.then_some(true));
+            acknowledge(&msg, cc(b"Eemt"));
+        }
+        assert_eq!(close_user_client(handle), kIOReturnSuccess);
+        server.join().unwrap();
+        host_bridge::test_surfaces().lock().unwrap().remove(&surface);
+    }
+
+    #[test]
+    fn encoder_session_lifecycle_emits_efds_and_eemt() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = temp_sock_path("enc");
+        let (release_frame, gate) = std::sync::mpsc::channel();
+        let server = spawn_mock_host_with_gate(&path, Some(gate));
+        let (handle, send_addr, queue_addr) = open_streaming_test_client(&path);
 
         let uuid = [0x33u8; 16];
         // `encs` lists H.264 & HEVC; `jcap` returns -12908.
@@ -5473,27 +5640,7 @@ mod tests {
 
         // Submit `efrm` with a 128x128 `420v` surface -> receive `Efds` + `Eemt`.
         let surf_id = 9002u32;
-        let bpr = 256u64;
-        let y_bytes = bpr * 128;
-        let uv_bytes = bpr * 64;
-        host_bridge::test_surfaces().lock().unwrap().insert(
-            surf_id,
-            host_bridge::TestSurface {
-                layout: SurfaceLayout {
-                    alloc_size: y_bytes + uv_bytes,
-                    pixel_format: cc(b"420v"),
-                    plane_count: 2,
-                    planes: [
-                        SurfacePlane { width: 128, height: 128, offset: 0, bytes_per_row: bpr },
-                        SurfacePlane { width: 64, height: 64, offset: y_bytes, bytes_per_row: bpr },
-                    ],
-                },
-                pixels: vec![0x42u8; (y_bytes + uv_bytes) as usize],
-                seed: 7,
-                locks: 0,
-                unlocks: 0,
-            },
-        );
+        install_streaming_test_surface(surf_id);
 
         let mut w_frm = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &uuid, 5);
         w_frm.s64(cc(b",frm"), 500);

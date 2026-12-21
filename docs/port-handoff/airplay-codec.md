@@ -149,6 +149,35 @@ latency still needs a receiver test.
 For rollback use the matching pre-test iKernel and encoder from
 `phone ikernel backup`. Keep the active image and guest data intact.
 
+### Receiver reports of missing slices
+
+[iDroid's mirroring change](https://github.com/tiann/iDroid/commit/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1)
+identifies a second kind of recovery request. When a receiver loses part
+of a picture, `avconferenced` can send the first macroblock of each slice
+it kept in `EncoderFirstMbInRecvSlices`. Even an empty list is a request.
+OneiOS previously ignored the field. The older S24 Ultra recordings above
+do not identify which options the sender supplied.
+
+The [native VideoToolbox driver](../../runtime/ikernel/src/codec.rs)
+now asks the existing MediaCodec session for a whole independent picture.
+It coalesces requests while one is pending and asks again if the encoder
+returns a predicted picture. HEVC can start again at a clean random-access
+picture (CRA). AVC reference restoration still needs an IDR. The encoded
+sample determines `DependsOnOthers` and `NotSync`, so a request alone cannot
+turn a dependent picture into a sync sample. The sender can still update
+the bitrate without reopening the encoder.
+
+Host-tested only, phone not booted. Run
+`runtime/ikernel/test-host.sh codec:: -- --test-threads=4`.
+The regression failed before the fix. The new HEVC test submits six pictures
+through the guest queue and a mock codec socket. It checks a live bitrate
+change, an ignored request, a successful retry, another loss and a return
+to normal inter frames. The host receives the correct luma and interleaved
+chroma bytes from a padded video-range red surface. The separate AVC test
+still exercises BGRA conversion, format changes and completion. These tests
+do not establish that an AirPlay receiver plays the stream or that ReplayKit
+saves a playable recording.
+
 ## Phone verification
 
 Stage the rebuilt native runtime with matching `bin/ikernel`,
@@ -167,3 +196,6 @@ Collect the host and guest logs for the same session.
   Expect sustained delivery, at least one IDR, and zero failures.
 - Verify moving video and recovery on the receiver. A warm-up, an open
   session, or a sync request alone cannot prove playback.
+- Separately record a moving screen with distinct red and blue regions.
+  Stop recording, open the result in Photos and check color, duration,
+  motion and audio. Repeat with microphone input enabled and disabled.
