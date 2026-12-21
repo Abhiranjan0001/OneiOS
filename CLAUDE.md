@@ -41,6 +41,12 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > build, and test directly on the phone attached to this machine (`adb devices -l`, `oneios-tool phone`): the phone is
 > the test. If no phone is currently attached, say "not booted" and list what to stage and the proof lines.
 
+> **Device testing is non-mandatory for issue fixes; close fixed issues automatically (2026-12-21).** Do not block
+> fixing or closing issues on device/phone testing unless the owner explicitly asks for device testing in that session.
+> When a PR fixes issues, include GitHub closing keywords (`Closes #N` / `Fixes #N`) in the PR description so merging
+> closes them automatically. Continue noting clearly in PRs and release notes whether changes were host-tested only or
+> phone-booted.
+
 > **No unbooted S24 Ultra default flips in releases (2026-11-29).** Never change an S24 Ultra default
 > (`runtime/xnuhost/src/config.rs`, `kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp`,
 > `userland/metal/rt/RtSwitches.inc`, `userland/metal/rt/bridge/src/abi/device.rs` capability flags) in a tagged release
