@@ -46,15 +46,31 @@ for en0. The [hosted driver](../../kernel/patches/oneios-hosted/net/OneiOSWifi.c
 also raises the link before DHCP starts. An idle station returns status 1
 and keeps the IEEE 802.11 medium, so IO80211 can still find the radio.
 Without a control socket the original IPv4-based fallback applies. The
-media query changes neither address assignment nor route availability.
+media query leaves address assignment and routing to the host.
+
+## Address and route notifications
+
+The worker removes the old Linux address after announcing the leave.
+The first `SIOCGIFFLAGS` in the guest could therefore return `0x8863`
+(up and running) even though the media query already reported no carrier.
+The regression reproduced this result after populating the client's cache.
+
+Interface flags, link quality, address queries and route listings now check
+the same association as the media query. While idle, en0 retains its name,
+MAC, MTU and `IFF_UP` (`0x8823`). Power-off clears that flag (`0x8822`).
+Neither state exposes the old IPv4 address, IPv6 aliases or Wi-Fi routes.
+The guest leaves the cellular and AWDL records alone. These checks apply to
+interface queries. They add no control socket calls to packet processing.
 
 ## Verification
 
 The regression in `runtime/ikernel/src/wifi.rs` exercises a second socket
 disconnecting and reconnecting inside the cache interval, a rapid power
 cycle, both guest leave commands, a visible AP while disconnected and
-both en0 media requests on each link transition.
-Run `runtime/ikernel/test-host.sh -- wifi::tests::` and
+both en0 media requests on each link transition. The interface fixture
+also checks that removing Wi-Fi leaves cellular and AWDL records byte-for-byte
+unchanged. All 28 Wi-Fi and interface tests passed in 48 runs on Linux.
+Run `runtime/ikernel/test-host.sh -- wifi::tests:: bsd_if::tests::` and
 `(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android)`.
 
 Host-tested only. The change has not been booted on a phone. Stage the

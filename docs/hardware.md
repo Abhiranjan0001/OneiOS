@@ -323,6 +323,9 @@ one link-down sequence. The scan list and radio stay available. Powering
 off also clears discovery and cancels old scans and joins. The
 [guest state queries](port-handoff/wifi-control-center.md) distinguish
 an AP in discovery from the one currently associated.
+During the short interval before Linux removes the old address, guest
+interface queries already show en0 as idle with no routes to that AP.
+Cellular and AWDL keep their addresses.
 
 The radio worker can interrupt a DHCP exchange as soon as the user leaves
 or retries. A disconnect or supplicant death ends the exchange only for

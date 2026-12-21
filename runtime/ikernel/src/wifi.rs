@@ -1223,10 +1223,10 @@ pub fn state(fallback: impl FnOnce() -> WifiState) -> WifiState {
     state_inner(false, fallback)
 }
 
-/// A media query can be the first observation of a link event in this
+/// An interface query can be the first observation of a link event in this
 /// process. Use the same fresh association as an Apple80211 state query.
-pub(crate) fn media_active(fallback: impl FnOnce() -> WifiState) -> bool {
-    state_inner(true, fallback).up()
+pub(crate) fn link_state(fallback: impl FnOnce() -> WifiState) -> WifiState {
+    state_inner(true, fallback)
 }
 
 fn state_for_get(ty: i32, fallback: impl FnOnce() -> WifiState) -> WifiState {
@@ -1234,7 +1234,11 @@ fn state_for_get(ty: i32, fallback: impl FnOnce() -> WifiState) -> WifiState {
     // Refresh association identity before consulting scan records. A visible AP
     // can remain in the scan after DISASSOCIATE. Other gets share the snapshot.
     let fresh = matches!(ty, IOC_POWER | IOC_ASSOCIATE_RESULT | IOC_STATE | IOC_SSID | IOC_BSSID | IOC_CURRENT_NETWORK);
-    state_inner(fresh, fallback)
+    if fresh {
+        link_state(fallback)
+    } else {
+        state(fallback)
+    }
 }
 
 fn invalidate_state() {
@@ -1826,12 +1830,15 @@ pub fn kev_ioctl(fd: c_int, cmd: u32, arg: u64) -> Option<Sys> {
     })
 }
 
+// The interface ioctls share the command socket, cached state and power
+// flag with the Apple80211 tests. Do not let them use a peer's fake radio.
+#[cfg(test)]
+pub(crate) static CONTROL_TEST: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-    static CONTROL_TEST: Mutex<()> = Mutex::new(());
 
     fn state_bytes() -> Vec<u8> {
         // The bytes xnuhost's LiveWifi::encode writes (net_uplink.rs checks the same offsets).
@@ -2726,17 +2733,18 @@ mod tests {
         // Apple80211 identity. A join precedes DHCP and a leave precedes
         // removal of the old address. Neither edge can wait for the IP layer.
         let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
-        let media = |cmd| {
+        let interface_query = |cmd, expected| {
             let mut request = [0u8; 44];
             request[..3].copy_from_slice(b"en0");
             assert!(copy_out(rq_addr, request.as_ptr().cast(), request.len()));
             let mut result = Sys::default();
             assert!(crate::bsd_if::net_ioctl(socket.as_raw_fd(), cmd, rq_addr, &mut result));
-            assert_eq!(result, Sys::ok(0));
+            assert_eq!(result, expected);
             let mut words = [0i32; 5];
             assert!(copy_in(words.as_mut_ptr().cast(), rq_addr + 16, core::mem::size_of_val(&words)));
             words
         };
+        let media = |cmd| interface_query(cmd, Sys::ok(0));
         for cmd in [0xc02c6938, 0xc02c6948] {
             let mut before_dhcp = state_bytes();
             before_dhcp[60..88].fill(0);
@@ -2747,6 +2755,20 @@ mod tests {
             *host_state.lock().unwrap() = leaving;
             assert_eq!(media(cmd), [0x80, 0, 1, 0x80, 1], "idle while address lingers");
         }
+        // Each may be the first query after a notification in another process.
+        // A cached association or an address still present on Linux must not
+        // keep en0 marked running after a disconnect.
+        *STATE.lock().unwrap() = Some((Instant::now(), live.clone()));
+        assert_eq!(media(0xc0206911)[0] & 0xffff, 0x8823, "powered but not running");
+        *STATE.lock().unwrap() = Some((Instant::now(), live.clone()));
+        assert_eq!(media(0xc020698a)[0], -2, "inactive link quality");
+        for cmd in [0xc0206921, 0xc0206923, 0xc0206925] {
+            *STATE.lock().unwrap() = Some((Instant::now(), live.clone()));
+            interface_query(cmd, Sys::fail(d::EADDRNOTAVAIL_));
+        }
+        *host_state.lock().unwrap() = encode_test_state(false, b"");
+        *STATE.lock().unwrap() = Some((Instant::now(), live.clone()));
+        assert_eq!(media(0xc0206911)[0] & 0xffff, 0x8822, "powered off");
         *host_state.lock().unwrap() = encode_test_state(true, b"Home");
 
         // The event subscription and the command socket are independent. Reading
@@ -2843,10 +2865,10 @@ mod tests {
         assert!(STATE.lock().unwrap().is_none(), "fallback POWER must invalidate cached state");
         let fb = WifiState { powered: true, link: LINK_UP, ssid: b"Fallback".to_vec(), ..WifiState::default() };
         assert!(!state(|| fb.clone()).powered, "fallback state respects guest off");
-        assert!(!media_active(|| fb.clone()));
+        assert!(!link_state(|| fb.clone()).up());
         assert_eq!(ioctl_power_set(0, 0, 1), Sys::ok(0));
-        assert!(media_active(|| fb.clone()));
-        assert!(!media_active(|| WifiState { powered: true, link: LINK_IDLE, ..WifiState::default() }));
+        assert!(link_state(|| fb.clone()).up());
+        assert!(!link_state(|| WifiState { powered: true, link: LINK_IDLE, ..WifiState::default() }).up());
         assert!(state(|| fb).powered, "fallback POWER on restores host fallback state");
 
         set_sock_path_for_test(None);
