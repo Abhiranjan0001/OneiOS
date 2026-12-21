@@ -54,6 +54,8 @@ Native iKernel uses [guest scan timestamps and elapsed scan ages](../../docs/por
 for known-network discovery. The [native supplicant](../../docs/port-handoff/boot41-bssid.md)
 can select a specific AP or prefer strong 5 GHz on a compatible automatic join. It clears
 the transient selection before DHCP. Initial address retries preserve the association.
+The [guest join result](../../docs/hardware.md#native-wi-fi-join-results) comes from a fresh
+control reply, even if iOS read the previous state just before the completion event.
 The [native AWDL scheduler](../../docs/port-handoff/boot42-awdl.md) reduces idle
 retunes during a station transfer. On the [S24 Ultra](../../docs/port-handoff/boot43-awdl.md)
 it also releases a shared radio between passive surveys. The adapter marks the

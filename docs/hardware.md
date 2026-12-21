@@ -258,6 +258,15 @@ Host tests cover delayed DHCP, retry bounds, cellular failover and offline DNS.
 On the phone, check the time from `join done` to `DHCP lease` when the first attempt fails,
 then confirm `phone ikernel status` shows an address, gateway and DNS servers.
 
+### Native Wi-Fi join results
+
+The Wi-Fi control socket and the Apple80211 event socket deliver messages independently.
+In a host replay a fresh `ASSOC_DONE` could leave Settings reading 0 (still running)
+from a 250 ms state cache. The native guest now reads the current `ASSOCIATE_RESULT`
+for both ioctl and IO80211 selector 0. Pending authentication and association snapshots
+are never reused. Stable reads still share a snapshot. Host tests with a local control
+socket cover completion, a rejected key and a successful retry. Phone not booted.
+
 **Switches (2026-11-23, docs/switches.md):** `wifi-ring-wait=0` (a frame for iOS on a full ring is dropped at once),
 `wifi-send-wait=0` (EAGAIN fails the frame), `wifi-buffers=0` (the kernel's socket buffers), `wifi-joined-scan=low|plain`
 (no cached answer; plain: no scan flags) and the kernel's `oneios-wifi-rssi=0` (no RSSI_CHANGED) each turn one change of

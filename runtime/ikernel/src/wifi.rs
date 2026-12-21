@@ -1197,7 +1197,7 @@ fn state_inner(fresh: bool, fallback: impl FnOnce() -> WifiState) -> WifiState {
     if !fresh {
         let cached = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, st)) = cached.as_ref() {
-            if at.elapsed() < STATE_FRESH {
+            if !matches!(st.link, LINK_AUTH | LINK_ASSOC) && at.elapsed() < STATE_FRESH {
                 return apply_guest_power(st.clone(), guest_on);
             }
         }
@@ -1220,8 +1220,11 @@ pub fn state(fallback: impl FnOnce() -> WifiState) -> WifiState {
     state_inner(false, fallback)
 }
 
-fn state_fresh(fallback: impl FnOnce() -> WifiState) -> WifiState {
-    state_inner(true, fallback)
+fn state_for_get(ty: i32, fallback: impl FnOnce() -> WifiState) -> WifiState {
+    // The event socket delivers ASSOC_DONE separately from GET_STATE, sometimes
+    // to a different process. A previous result can still be in its burst cache.
+    // Refresh on the result query and share that snapshot with follow-up gets.
+    state_inner(matches!(ty, IOC_POWER | IOC_ASSOCIATE_RESULT), fallback)
 }
 
 fn invalidate_state() {
@@ -1518,7 +1521,7 @@ pub fn ioctl(set_req: bool, arg: u64, fallback: impl FnOnce() -> WifiState) -> S
             Err(e) => Sys::fail(e),
         };
     }
-    let st = if rq.req_type == IOC_POWER { state_fresh(fallback) } else { state(fallback) };
+    let st = state_for_get(rq.req_type, fallback);
     let rc = match get(rq.req_type, &st) {
         Answer::Err(e) => Err(e),
         Answer::Value(v) => {
@@ -1627,7 +1630,7 @@ pub fn userclient_request(
         set_with_val(rq.req_type, &in_payload[..len], req_len, has_payload, rq.req_val)?;
         return Ok(Vec::new());
     }
-    let st = if rq.req_type == IOC_POWER { state_fresh(fallback) } else { state(fallback) };
+    let st = state_for_get(rq.req_type, fallback);
     let mut bytes = match get(rq.req_type, &st) {
         Answer::Err(e) => return Err(e),
         Answer::Value(v) => {
@@ -2609,6 +2612,32 @@ mod tests {
         };
 
         assert_eq!(ioctl_power_get(), 1);
+
+        // The event subscription and the command socket are independent. Reading
+        // ASSOC_DONE does not evict the state fetched during authentication.
+        let mut waiting = live.clone();
+        waiting.link = LINK_AUTH;
+        waiting.assoc_result = 0;
+        *STATE.lock().unwrap() = Some((Instant::now(), waiting.clone()));
+        assert_eq!(state(WifiState::default).link, LINK_UP, "do not cache an in-progress association");
+        *STATE.lock().unwrap() = Some((Instant::now(), waiting));
+        let result = Apple80211Req { req_type: IOC_ASSOCIATE_RESULT, ..Default::default() };
+        // SAFETY: the ioctl request and response fit on this test's guest page.
+        unsafe { rq_ptr.write(result) };
+        assert_eq!(ioctl(false, rq_addr, WifiState::default), Sys::ok(0));
+        // SAFETY: the ioctl wrote a complete scalar reply to this request.
+        assert_eq!(unsafe { (*rq_ptr).req_val }, i32::from(ASSOC_OK));
+        // A separate process may have cached the previous successful link before
+        // a new attempt failed. A new failure must be visible on selector 0 too.
+        let mut failed = encode_test_state(true, b"");
+        failed[1] = LINK_IDLE;
+        failed[2] = 21;
+        *host_state.lock().unwrap() = failed;
+        assert_eq!(userclient_request(false, &result, &[], 8, WifiState::default), Ok(u32s(&[1, 21])));
+        assert_eq!(state(WifiState::default).link, LINK_IDLE);
+        *host_state.lock().unwrap() = encode_test_state(true, b"Home");
+        assert_eq!(userclient_request(false, &result, &[], 4, WifiState::default), Ok(u32s(&[1])));
+        assert_eq!(state(WifiState::default).ssid, b"Home");
 
         // Turn Wi-Fi off via 24-byte payload; host still reports powered=true (async worker or Android radio),
         // and updates its network to "Elsewhere" while the guest is off.
