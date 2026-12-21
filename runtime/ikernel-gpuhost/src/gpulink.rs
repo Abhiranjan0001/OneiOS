@@ -48,6 +48,13 @@ pub const SURFACE_LOCK: u32 = 13;
 pub const SURFACE_GONE: u32 = 14;
 /// A SurfaceLock for each ID in input[1..], in order, with read-only in input[0].
 pub const SURFACE_LOCK_BATCH: u32 = 30;
+/// The display shows the surface in[0], which no client of Reims's made a texture over (a NativeAdreno compositor's
+/// framebuffer), from its pages: in[1] their offset in the surface RAM and in[2] their length (whole 16 KiB pages),
+/// in[3] and in[4] its width and height, in[5] its bytes per row, in[6] its IOSurface pixel format and in[7] its bytes
+/// per element. The display makes its own block, buffer and texture over the pages, once; each PRESENT of the surface
+/// then has Reims fill its GPU copy from them. kIOReturnUnsupported for a format the display does not take. Of no
+/// client.
+pub const DISPLAY_SURFACE: u32 = 31;
 
 /// `struct Request`: 48 bytes of header, then 16 scalars.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

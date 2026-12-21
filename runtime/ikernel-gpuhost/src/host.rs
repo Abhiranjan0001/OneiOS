@@ -716,6 +716,9 @@ struct SurfaceBlock {
     syncing: bool,
     written: bool,
     writes: Vec<(u64, u64)>,
+    /// The display's texture over the surface, where the display made the block (`display_surface`): each present
+    /// of it is of a new generation, so Reims fills its GPU copy from the pages a GPU of the host wrote.
+    display: Option<DisplayTexture>,
 }
 
 /// A shared event's port, by its name: what the kext keeps of one (`RgfxPortName`), and the display's event made of
@@ -931,6 +934,77 @@ impl HostState {
 struct DisplayState {
     failed: bool,
     ids: u64,
+    /// The display context's next resource id and the end of its chunk (`display_surface`'s textures).
+    resource_next: u64,
+    resource_end: u64,
+}
+
+/// What the display made over a surface no client of Reims's made a texture over (`display_surface`): a NativeAdreno
+/// compositor's framebuffer. Its objects are the display context's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DisplayTexture {
+    buffer: u64,
+    texture: u64,
+}
+
+/// The holder of a surface block the display made (`display_surface`): no client's id.
+const K_DISPLAY_HOLDER: u64 = u64::MAX;
+
+/// A `DISPLAY_SURFACE` call's inputs (gpulink.rs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DisplaySurfaceAsk {
+    surface: u32,
+    ram_offset: u64,
+    length: u64,
+    width: u64,
+    height: u64,
+    bytes_per_row: u64,
+    pixel_format: u32,
+    bytes_per_element: u64,
+}
+
+impl DisplaySurfaceAsk {
+    fn from_input(input: &[u64]) -> Option<Self> {
+        let &[surface, ram_offset, length, width, height, bytes_per_row, pixel_format, bytes_per_element] = input else {
+            return None;
+        };
+        Some(Self {
+            surface: u32::try_from(surface).ok().filter(|&s| s != 0)?,
+            ram_offset,
+            length,
+            width,
+            height,
+            bytes_per_row,
+            pixel_format: u32::try_from(pixel_format).ok()?,
+            bytes_per_element,
+        })
+    }
+
+    /// The `MTLPixelFormat` of a framebuffer of this IOSurface pixel format: 8-bit B,G,R,A ('BGRA'), R,G,B,A
+    /// ('RGBA') or half floats ('RGhA'). None for any other.
+    fn metal_format(&self) -> Option<u32> {
+        match (self.pixel_format, self.bytes_per_element) {
+            (0x4247_5241, 4) => Some(80),  // 'BGRA': MTLPixelFormatBGRA8Unorm
+            (0x5247_4241, 4) => Some(70),  // 'RGBA': MTLPixelFormatRGBA8Unorm
+            (0x5247_6841, 8) => Some(115), // 'RGhA': MTLPixelFormatRGBA16Float
+            _ => None,
+        }
+    }
+
+    /// Whether it is a whole surface of pages inside surface RAM of `ram_size` bytes whose rows fit its pages.
+    fn fits(&self, ram_size: u64) -> bool {
+        let rows = self.bytes_per_row.checked_mul(self.height);
+        let row_bytes = self.width.checked_mul(self.bytes_per_element);
+        (1..=16384).contains(&self.width)
+            && (1..=16384).contains(&self.height)
+            && row_bytes.is_some_and(|r| r <= self.bytes_per_row)
+            && rows.is_some_and(|r| r <= self.length)
+            && self.length != 0
+            && self.ram_offset.is_multiple_of(K_PAGE)
+            && self.length.is_multiple_of(K_PAGE)
+            && self.ram_offset <= ram_size
+            && self.length <= ram_size - self.ram_offset
+    }
 }
 
 #[derive(Default)]
@@ -1089,6 +1163,52 @@ pub struct Host {
     pipelines_refused: AtomicU32,
 }
 
+/// `BUFFER_OVER_SURFACE_PAGES` for the display (`display_surface`): a Shared buffer of `length` bytes over the pages of
+/// the display's surface block at `block`.
+fn display_buffer_message(buffer: u64, block: u64, length: u64) -> Vec<u8> {
+    let mut m = message(RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, SIZEOF_RgfxBufferOverSurfacePages);
+    set(&mut m, RgfxBufferOverSurfacePages_obj_id, buffer);
+    set(&mut m, RgfxBufferOverSurfacePages_block_offset, block);
+    set(&mut m, RgfxBufferOverSurfacePages_block_size, K_SURFACE_SPAN);
+    set(&mut m, RgfxBufferOverSurfacePages_length, length);
+    set(&mut m, RgfxBufferOverSurfacePages_options, 0); // MTLResourceStorageModeShared
+    m
+}
+
+/// `TEXTURE_FROM_IOSURFACE` for the display (`display_surface`): a 2D texture of `format` (`MTLPixelFormat`) over the
+/// surface's one plane in `buffer`, which shaders read, with no writers to wait for (Adreno's writes are done when
+/// the compositor swaps the surface).
+fn display_texture_message(
+    texture: u64,
+    resource_id: u64,
+    buffer: u64,
+    ask: &DisplaySurfaceAsk,
+    format: u32,
+) -> Vec<u8> {
+    let mut m = message(RGFX_CMD_TEXTURE_FROM_IOSURFACE, SIZEOF_RgfxTextureFromIOSurface);
+    set(&mut m, RgfxTextureFromIOSurface_obj_id, texture);
+    set(&mut m, RgfxTextureFromIOSurface_resource_id, resource_id);
+    set(&mut m, RgfxTextureFromIOSurface_buffer_obj_id, buffer);
+    set(&mut m, RgfxTextureFromIOSurface_offset, 0);
+    set(&mut m, RgfxTextureFromIOSurface_bytes_per_row, ask.bytes_per_row);
+    set(&mut m, RgfxTextureFromIOSurface_iosurface_id, u64::from(ask.surface));
+    set(&mut m, RgfxTextureFromIOSurface_plane, 0);
+    set(&mut m, RgfxTextureFromIOSurface_writers_offset, RGFX_SURFACE_NO_WRITERS);
+    let desc = &mut m[RgfxTextureFromIOSurface_desc.0..];
+    set(desc, RgfxTextureDescriptor_pixel_format, u64::from(format));
+    set(desc, RgfxTextureDescriptor_texture_type, 2); // MTLTextureType2D
+    set(desc, RgfxTextureDescriptor_width, ask.width);
+    set(desc, RgfxTextureDescriptor_height, ask.height);
+    set(desc, RgfxTextureDescriptor_depth, 1);
+    set(desc, RgfxTextureDescriptor_mipmap_level_count, 1);
+    set(desc, RgfxTextureDescriptor_array_length, 1);
+    set(desc, RgfxTextureDescriptor_sample_count, 1);
+    set(desc, RgfxTextureDescriptor_usage, 1); // MTLTextureUsageShaderRead
+    set(desc, RgfxTextureDescriptor_options, 0); // MTLResourceStorageModeShared
+    set(desc, RgfxTextureDescriptor_swizzle, 0x0504_0302); // red, green, blue, alpha
+    m
+}
+
 /// Whether `RGFX_CMD_TEXTURE_FROM_IOSURFACE` needs a host-side CPU wait for pending cross-context GPU writers.
 /// When `RGFX_FEATURE_SURFACE_ORDER` is negotiated, every command buffer emits `RGFX_OP_SURFACE_ORDER` GPU timeline
 /// waits for all cross-queue RAW/WAR/WAW IOSurface hazards, so the CPU wait is skipped. Otherwise, wait for any
@@ -1120,7 +1240,7 @@ impl Host {
             peer_watcher: OnceLock::new(),
             queues_changed: Condvar::new(),
             events_changed: Arc::default(),
-            display_lock: Mutex::new(DisplayState { failed: false, ids: 1 }),
+            display_lock: Mutex::new(DisplayState { failed: false, ids: 1, resource_next: 0, resource_end: 0 }),
             display_complete: AtomicU64::new(0),
             display_consumed: AtomicU64::new(0),
             surface_lock: Mutex::new(SurfaceState::default()),
@@ -2017,7 +2137,16 @@ impl Host {
                     }
                 }
                 gpulink::SURFACE_GONE => {
+                    self.display_let_go(rq.input[0] as u32);
                     rp.result = self.surface_gone(fd, rq.input[0] as u32);
+                }
+                gpulink::DISPLAY_SURFACE => {
+                    let scalars = (rq.scalars_in as usize).min(gpulink::SCALARS);
+                    let ask = DisplaySurfaceAsk::from_input(&rq.input[..scalars]);
+                    rp.result = match ask {
+                        Some(ask) if struct_in.is_empty() => self.display_surface(&ask),
+                        _ => K_IO_RETURN_BAD_ARGUMENT,
+                    };
                 }
                 gpulink::EVENT_EXPORT | gpulink::EVENT_IMPORT | gpulink::METHOD => {
                     if let Some(ref c) = client {
@@ -3832,6 +3961,170 @@ impl Host {
         obj
     }
 
+    /// The display's own texture over a surface no client of Reims's made one over (gpulink's `DISPLAY_SURFACE`): a
+    /// NativeAdreno compositor's framebuffer, which Adreno draws into the surface's pages through KGSL. A block of the
+    /// display's context names the pages (`SURFACE_PAGES`, cached), a buffer lies over them
+    /// (`BUFFER_OVER_SURFACE_PAGES`) and a texture over the buffer (`TEXTURE_FROM_IOSURFACE`), named by the surface's
+    /// id, so the surface's `PRESENT_SURFACE` finds it: Reims fills its GPU copy from the pages at each present
+    /// (`post_present_locked`) and its window's pass draws it to the scanout, with no CPU copy. Once a surface; a
+    /// surface a client's block already names is left to that client.
+    fn display_surface(&self, ask: &DisplaySurfaceAsk) -> i32 {
+        let s = self.started();
+        let Some(format) = ask.metal_format() else { return K_IO_RETURN_UNSUPPORTED };
+        if !s.surfaces_in_place {
+            return K_IO_RETURN_UNSUPPORTED;
+        }
+        if !ask.fits(s.ram_size) {
+            return K_IO_RETURN_BAD_ARGUMENT;
+        }
+        let mut disp = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(b) = surf.surfaces.get(&ask.surface) {
+                return match b.display {
+                    Some(_) if b.ram_offset != ask.ram_offset || b.length != ask.length => K_IO_RETURN_BAD_ARGUMENT,
+                    _ if b.quarantined => K_IO_RETURN_ABORTED,
+                    _ => K_IO_RETURN_SUCCESS,
+                };
+            }
+        }
+        if !self.display_start_locked(&mut disp) {
+            return K_IO_RETURN_NOT_READY;
+        }
+        let context = self.lock.lock().unwrap_or_else(|e| e.into_inner()).display_context;
+        if disp.resource_next >= disp.resource_end {
+            let word = (s.features & 7) | (s.taken & !7u64);
+            let g = {
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                rgfx_id_chunk_grant(&mut st.id_owners, word, K_DISPLAY_HOLDER)
+            };
+            if g.first < 0 {
+                self.say("the display: every resource-id chunk is held: no texture over a NativeAdreno surface");
+                return K_IO_RETURN_NO_RESOURCES;
+            }
+            let mut grant = message(g.type_, SIZEOF_RgfxResourceIdChunk);
+            set(&mut grant, RgfxResourceIdChunk_context, context as u64);
+            set(&mut grant, RgfxResourceIdChunk_chunk, g.chunk as u64);
+            self.post_fire(grant);
+            disp.resource_next = g.first_id;
+            disp.resource_end = g.first_id + u64::from(g.units) * RGFX_RESOURCE_ID_SMALL_CHUNK;
+        }
+        let offset = {
+            let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(off) = blocks.take_block(K_SURFACE_TAKEN, K_PAGE) else { return K_IO_RETURN_NO_RESOURCES };
+            off
+        };
+        {
+            let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if surf.surfaces.contains_key(&ask.surface) {
+                // A client's block came first: the surface is its.
+                drop(surf);
+                let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+                blocks.give_block(s.region(), offset, K_SURFACE_TAKEN);
+                return K_IO_RETURN_SUCCESS;
+            }
+            surf.serials += 1;
+            let serial = surf.serials;
+            let mut holds = BTreeMap::new();
+            holds.insert(K_DISPLAY_HOLDER, 1);
+            surf.surfaces.insert(
+                ask.surface,
+                SurfaceBlock {
+                    offset,
+                    size: K_SURFACE_SPAN,
+                    serial,
+                    ram_offset: ask.ram_offset,
+                    length: ask.length,
+                    holds,
+                    making: true,
+                    ..Default::default()
+                },
+            );
+            unsafe {
+                std::ptr::write_bytes(s.region().add(offset as usize), 0, K_SURFACE_TAKEN as usize);
+                store32(s.region().add((offset + K_SURFACE_CLIENTS_AT) as usize), 1);
+                let mut run = [0u8; SIZEOF_RgfxPageRun];
+                run[0..8].copy_from_slice(&(K_SURFACE_RAM_BASE + ask.ram_offset).to_le_bytes());
+                run[8..16].copy_from_slice(&ask.length.to_le_bytes());
+                std::ptr::copy_nonoverlapping(
+                    run.as_ptr(),
+                    s.region().add((offset + K_SURFACE_RUNS_FROM) as usize),
+                    SIZEOF_RgfxPageRun,
+                );
+            }
+        }
+        let msg_size = RGFX_SURFACE_PAGES_LAYOUT_OFFSET as usize + SIZEOF_RgfxSurfacePagesLayout;
+        let mut msg = message(RGFX_CMD_SURFACE_PAGES, msg_size);
+        set(&mut msg, RgfxSurfacePages_context, context as u64);
+        set(&mut msg, RgfxSurfacePages_run_count, 1);
+        set(&mut msg, RgfxSurfacePages_block_offset, offset);
+        set(&mut msg, RgfxSurfacePages_block_size, K_SURFACE_TOTAL);
+        set(&mut msg, RgfxSurfacePages_runs_offset, offset + K_SURFACE_RUNS_FROM);
+        set(&mut msg, RgfxSurfacePages_length, ask.length);
+        let cache = &mut msg[RGFX_SURFACE_PAGES_CACHE_OFFSET as usize..];
+        set(cache, RgfxSurfacePagesCache_flags, RGFX_SURFACE_PAGES_CACHED as u64);
+        let layout = &mut msg[RGFX_SURFACE_PAGES_LAYOUT_OFFSET as usize..];
+        set(layout, RgfxSurfacePagesLayout_plane_count, 1);
+        let plane = &mut layout[RgfxSurfacePagesLayout_planes.0..];
+        set(plane, RgfxSurfacePlaneLayout_offset, 0);
+        set(plane, RgfxSurfacePlaneLayout_bytes_per_row, ask.bytes_per_row);
+        set(plane, RgfxSurfacePlaneLayout_row_bytes, ask.width * ask.bytes_per_element);
+        set(plane, RgfxSurfacePlaneLayout_rows, ask.height);
+        let mut reply = Vec::new();
+        self.post_wait(msg, RGFX_EVT_COMPLETE, &mut reply);
+        let status = status_of(&reply);
+        if status != RGFX_STATUS_OK {
+            self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner()).give_block(s.region(), offset, K_SURFACE_TAKEN);
+            let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            surf.remove_surface(ask.surface);
+            surf.refused += 1;
+            if surf.refused <= 8 {
+                self.say(&format!("the display: surface {}: its pages were refused (status {status})", ask.surface));
+            }
+            self.surface_changed.notify_all();
+            return K_IO_RETURN_UNSUPPORTED;
+        }
+        self.post_fire(block_grant(RGFX_CMD_BLOCK_SHARE, context, offset, K_SURFACE_SPAN));
+        disp.ids += 1;
+        let buffer = ((context as u64) << RGFX_CONTEXT_OBJ_ID_SHIFT) | disp.ids;
+        disp.ids += 1;
+        let texture = ((context as u64) << RGFX_CONTEXT_OBJ_ID_SHIFT) | disp.ids;
+        let resource_id = disp.resource_next;
+        disp.resource_next += 1;
+        self.post_fire(display_buffer_message(buffer, offset, ask.bytes_per_row * ask.height));
+        self.post_fire(display_texture_message(texture, resource_id, buffer, ask, format));
+        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = surf.surfaces.get_mut(&ask.surface) {
+            b.making = false;
+            b.display = Some(DisplayTexture { buffer, texture });
+        }
+        self.surface_changed.notify_all();
+        self.say(&format!(
+            "the display: surface {} ({}x{}, format {:#x}) from its pages: block {offset:#x}, texture {texture:#x}",
+            ask.surface, ask.width, ask.height, ask.pixel_format
+        ));
+        K_IO_RETURN_SUCCESS
+    }
+
+    /// Lets go of what `display_surface` made over surface `surface` (its texture, buffer and block), as the surface
+    /// leaves every process; nothing for a surface the display made nothing over.
+    fn display_let_go(&self, surface: u32) {
+        let _display = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (offset, made) = {
+            let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(b) = surf.surfaces.get_mut(&surface) else { return };
+            if b.making || b.releasing {
+                return;
+            }
+            let Some(made) = b.display.take() else { return };
+            (b.offset, made)
+        };
+        let context = self.lock.lock().unwrap_or_else(|e| e.into_inner()).display_context;
+        self.post_fire(object_destroy(made.texture));
+        self.post_fire(object_destroy(made.buffer));
+        self.surface_let_go(K_DISPLAY_HOLDER, context, offset, true);
+    }
+
     fn display_wait(&self, fd: RawFd, name: u64, value: u64, timeout_ms: u64, now_val: &mut u64) -> i32 {
         if self.display_event(name) == 0 {
             return K_IO_RETURN_NOT_READY;
@@ -3959,10 +4252,17 @@ impl Host {
         let mut block = 0;
         let mut cpu_gen = 0;
         if surface != 0 {
-            let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(b) = surf.surfaces.get(&surface) {
+            let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(b) = surf.surfaces.get_mut(&surface) {
                 if b.making || b.releasing || b.quarantined {
                     return None;
+                }
+                if b.display.is_some() {
+                    // Adreno wrote the pages through KGSL, which no lock of the CPU's counts: a new generation, so
+                    // Reims fills its GPU copy from them before it shows them (a copy on the GPU).
+                    b.cpu_gen += 1;
+                    // SAFETY: the block's header lies in the region while the block is held (the display holds it).
+                    unsafe { store64(self.started().region().add((b.offset + K_SURFACE_GEN_AT) as usize), b.cpu_gen) };
                 }
                 block = b.offset;
                 cpu_gen = b.cpu_gen;
@@ -4874,6 +5174,74 @@ mod tests {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     fn quiet(_: &str) {}
+
+    /// The Tab S9's NativeAdreno framebuffer: 1600x2560 'BGRA', 6400 bytes a row, in whole 16 KiB pages.
+    fn x710_framebuffer() -> DisplaySurfaceAsk {
+        DisplaySurfaceAsk {
+            surface: 9,
+            ram_offset: 0x40_0000,
+            length: 1000 * K_PAGE,
+            width: 1600,
+            height: 2560,
+            bytes_per_row: 6400,
+            pixel_format: 0x4247_5241,
+            bytes_per_element: 4,
+        }
+    }
+
+    #[test]
+    fn a_display_surface_ask_takes_whole_framebuffers_only() {
+        let ask = x710_framebuffer();
+        let input = [9, 0x40_0000, 1000 * K_PAGE, 1600, 2560, 6400, 0x4247_5241, 4];
+        assert_eq!(DisplaySurfaceAsk::from_input(&input), Some(ask));
+        assert_eq!(DisplaySurfaceAsk::from_input(&input[..7]), None);
+        let no_surface = [0, 0x40_0000, 1000 * K_PAGE, 1600, 2560, 6400, 0x4247_5241, 4];
+        assert_eq!(DisplaySurfaceAsk::from_input(&no_surface), None);
+        assert_eq!(ask.metal_format(), Some(80));
+        let half = DisplaySurfaceAsk { pixel_format: 0x5247_6841, bytes_per_element: 8, ..ask };
+        assert_eq!(half.metal_format(), Some(115));
+        assert_eq!(DisplaySurfaceAsk { pixel_format: 0x7733_3072, ..ask }.metal_format(), None); // 'w30r'
+        assert_eq!(DisplaySurfaceAsk { bytes_per_element: 8, ..ask }.metal_format(), None);
+        let ram = 0x1000_0000;
+        assert!(ask.fits(ram));
+        // Rows past the pages, rows shorter than the pixels, pages not whole, pages past the surface RAM.
+        assert!(!DisplaySurfaceAsk { length: 999 * K_PAGE, ..ask }.fits(ram));
+        assert!(!DisplaySurfaceAsk { bytes_per_row: 6396, ..ask }.fits(ram));
+        assert!(!DisplaySurfaceAsk { ram_offset: 0x40_1000, ..ask }.fits(ram));
+        assert!(!DisplaySurfaceAsk { ram_offset: ram - 999 * K_PAGE, ..ask }.fits(ram));
+        assert!(!DisplaySurfaceAsk { width: 0, ..ask }.fits(ram));
+        assert!(!DisplaySurfaceAsk { height: u64::MAX, ..ask }.fits(ram));
+    }
+
+    #[test]
+    fn the_display_s_buffer_and_texture_lie_over_the_framebuffer() {
+        let ask = x710_framebuffer();
+        let b = display_buffer_message(0x7_0000_0002, 0x8_0000, 6400 * 2560);
+        assert_eq!(b.len(), SIZEOF_RgfxBufferOverSurfacePages);
+        assert_eq!(get32(&b, RgfxMsgHeader_type), RGFX_CMD_BUFFER_OVER_SURFACE_PAGES);
+        assert_eq!(get(&b, RgfxBufferOverSurfacePages_obj_id), 0x7_0000_0002);
+        assert_eq!(get(&b, RgfxBufferOverSurfacePages_block_offset), 0x8_0000);
+        assert_eq!(get(&b, RgfxBufferOverSurfacePages_block_size), K_SURFACE_SPAN);
+        assert_eq!(get(&b, RgfxBufferOverSurfacePages_length), 6400 * 2560);
+        let t = display_texture_message(0x7_0000_0003, 17, 0x7_0000_0002, &ask, 80);
+        assert_eq!(t.len(), SIZEOF_RgfxTextureFromIOSurface);
+        assert_eq!(get32(&t, RgfxMsgHeader_type), RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+        assert_eq!(get(&t, RgfxTextureFromIOSurface_obj_id), 0x7_0000_0003);
+        assert_eq!(get(&t, RgfxTextureFromIOSurface_resource_id), 17);
+        assert_eq!(get(&t, RgfxTextureFromIOSurface_buffer_obj_id), 0x7_0000_0002);
+        assert_eq!(get(&t, RgfxTextureFromIOSurface_bytes_per_row), 6400);
+        assert_eq!(get32(&t, RgfxTextureFromIOSurface_iosurface_id), 9);
+        assert_eq!(get(&t, RgfxTextureFromIOSurface_writers_offset), RGFX_SURFACE_NO_WRITERS);
+        let desc = &t[RgfxTextureFromIOSurface_desc.0..];
+        assert_eq!(get32(desc, RgfxTextureDescriptor_pixel_format), 80);
+        assert_eq!(get32(desc, RgfxTextureDescriptor_texture_type), 2);
+        assert_eq!((get32(desc, RgfxTextureDescriptor_width), get32(desc, RgfxTextureDescriptor_height)), (1600, 2560));
+        assert_eq!(get32(desc, RgfxTextureDescriptor_mipmap_level_count), 1);
+        assert_eq!(get32(desc, RgfxTextureDescriptor_usage), 1);
+        // The fields after the descriptor lie past its 48 bytes: the writers' place is not overwritten.
+        let desc_end = RgfxTextureFromIOSurface_desc.0 + SIZEOF_RgfxTextureDescriptor;
+        assert_eq!(desc_end, RgfxTextureFromIOSurface_writers_offset.0);
+    }
 
     struct FakeDevice {
         region: usize,
@@ -6000,6 +6368,88 @@ mod tests {
         let surf = h.host.surface_lock.lock().unwrap();
         assert!(surf.surfaces[&77].writes.is_empty());
         assert!(surf.surfaces[&77].written);
+    }
+
+    #[test]
+    fn the_display_shows_a_native_adreno_surface_from_its_pages_and_lets_go_of_it() {
+        let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (dev_cb, host_cb, seen_cb) = (Arc::clone(&h.dev), Arc::clone(&h.host), Arc::clone(&seen));
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev_cb.drain_control(|ty, seqno, _| {
+                seen_cb.lock().unwrap().push(ty);
+                if matches!(ty, RGFX_CMD_SURFACE_PAGES | RGFX_CMD_BLOCK_RELEASE | RGFX_CMD_QUEUE_CREATE) {
+                    let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                }
+            });
+        }));
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let link = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let host_srv = Arc::clone(&h.host);
+        let srv_fd = sv[1];
+        let server = std::thread::spawn(move || host_srv.serve(srv_fd));
+
+        // A 16x16 'BGRA' framebuffer in the surface RAM's second page.
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::DISPLAY_SURFACE,
+            scalars_in: 8,
+            ..Default::default()
+        };
+        rq.input[..8].copy_from_slice(&[9, K_PAGE, K_PAGE, 16, 16, 64, 0x4247_5241, 4]);
+        let (rp, _, _) = h.rpc(link.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        let (offset, made) = {
+            let surf = h.host.surface_lock.lock().unwrap();
+            let b = &surf.surfaces[&9];
+            assert_eq!((b.ram_offset, b.length, b.making), (K_PAGE, K_PAGE, false));
+            assert_eq!(b.holds.get(&K_DISPLAY_HOLDER), Some(&1));
+            (b.offset, b.display.expect("the display's texture"))
+        };
+        let context = h.host.lock.lock().unwrap().display_context;
+        assert_eq!(made.texture >> RGFX_CONTEXT_OBJ_ID_SHIFT, context as u64);
+        {
+            let kinds = seen.lock().unwrap();
+            for kind in [RGFX_CMD_SURFACE_PAGES, RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, RGFX_CMD_TEXTURE_FROM_IOSURFACE] {
+                assert_eq!(kinds.iter().filter(|&&k| k == kind).count(), 1, "command {kind}");
+            }
+        }
+        // Once a surface: a second ask makes nothing; another place for the same surface is refused.
+        let (rp, _, _) = h.rpc(link.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(seen.lock().unwrap().iter().filter(|&&k| k == RGFX_CMD_SURFACE_PAGES).count(), 1);
+        rq.input[1] = 2 * K_PAGE;
+        let (rp, _, _) = h.rpc(link.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        // Each present is of a new generation, in the block's header too.
+        for generation in 1..=2 {
+            let mut p = h.host.present_lock.lock().unwrap();
+            assert!(h.host.post_present_locked(&mut p, 9, 0).is_some());
+            drop(p);
+            assert_eq!(h.host.surface_lock.lock().unwrap().surfaces[&9].cpu_gen, generation);
+            assert_eq!(unsafe { load64(h.region.add((offset + K_SURFACE_GEN_AT) as usize)) }, generation);
+        }
+
+        // Gone: the texture and buffer are destroyed and the block released.
+        let mut gone =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::SURFACE_GONE, scalars_in: 1, ..Default::default() };
+        gone.input[0] = 9;
+        let (rp, _, _) = h.rpc(link.as_raw_fd(), &gone, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert!(!h.host.surface_lock.lock().unwrap().surfaces.contains_key(&9));
+        assert_eq!(seen.lock().unwrap().iter().filter(|&&k| k == RGFX_CMD_OBJECT_DESTROY).count(), 2);
+        assert!(seen.lock().unwrap().contains(&RGFX_CMD_BLOCK_RELEASE));
+        drop(link);
+        server.join().unwrap();
     }
 
     #[test]

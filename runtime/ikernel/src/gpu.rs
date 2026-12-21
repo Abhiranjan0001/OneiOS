@@ -98,6 +98,12 @@ pub mod gpulink {
     pub const kSurfaceGone: Op = 14;
     /// A SurfaceLock for each ID in in[1..], in order, with read-only in in[0].
     pub const kSurfaceLockBatch: Op = 30;
+    /// The display shows the surface in[0], which no client of the host's GPU made a texture over (a NativeAdreno
+    /// compositor's framebuffer, drawn by Adreno into its pages), from its pages: in[1] their offset in the surface
+    /// RAM and in[2] their length (whole 16 KiB pages), in[3] and in[4] its width and height, in[5] its bytes per row,
+    /// in[6] its pixel format and in[7] its bytes per element. Once a surface, before its first kPresent; the host
+    /// lets go of it at kSurfaceGone. kIOReturnUnsupported for a format the display does not take. Of no client.
+    pub const kDisplaySurface: Op = 31;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default, Debug)]
@@ -1821,6 +1827,22 @@ pub fn event_wait(name: u64, value: u64, timeout_ms: u32) -> bool {
 /// Sets the event of port `name` to `value`.
 pub fn event_signal(name: u64, value: u64) {
     display_call(gpulink::kEventSignal, &[name, value], None);
+}
+
+/// Has the host's display show surface `id` from its pages `pages` (gpulink's kDisplaySurface): a surface Adreno draws
+/// through NativeAdreno, over which no client of the host's GPU made a texture. True once the host holds it.
+pub fn display_surface(id: u32, pages: &iosurface::DisplayPages) -> bool {
+    let args = [
+        id as u64,
+        pages.at,
+        pages.length,
+        pages.width,
+        pages.height,
+        pages.bytes_per_row,
+        pages.pixel_format as u64,
+        pages.bytes_per_element,
+    ];
+    display_call(gpulink::kDisplaySurface, &args, None) == 0
 }
 
 /// Shows surface `surface` on the display from the GPU's own picture of it (the host's display

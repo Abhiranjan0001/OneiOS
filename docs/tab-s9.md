@@ -310,6 +310,27 @@ source's cache lines. Every frame is still a 16 MB copy over the panel link
 and a CPU turn, so this path stays slower than Reims; the GPU host's scanout
 is the fix for that. Not yet run on a tablet.
 
+The GPU path for those framebuffers (next runtime, not yet run on a tablet):
+at the first swap of a framebuffer that NativeAdreno was given
+(`iosurface::display_pages`: in the surface RAM, one plane, never handed to
+the GPU host by a Metal client of Reims), iKernel asks the GPU host to show it
+(gpulink op 31, `DISPLAY_SURFACE`). The GPU host makes, in its display
+context, a cached surface block over the framebuffer's pages, a buffer over
+them and a texture named by the surface's id (`TEXTURE_FROM_IOSURFACE`), so
+the Reims present that answered 3 now finds it. Each present of that surface
+carries a new generation, so Reims refills its GPU copy from the pages (a copy
+on the GPU) and draws it to the scanout through its own pass, the X710 turn
+included; no frame crosses the panel link. When the surface is freed, the GPU
+host destroys the texture and buffer and releases the block. Host tests:
+`the_display_shows_a_native_adreno_surface_from_its_pages_and_lets_go_of_it`,
+`a_display_surface_ask_takes_whole_framebuffers_only`,
+`the_display_s_buffer_and_texture_lie_over_the_framebuffer`. Proof lines on
+the tablet: `ikernel: display: IOSurface N (1600x2560, 6400 bytes a row) shown
+from its pages by the host's GPU`, `the display: surface N ... from its
+pages`, no `answered 3`, and `frame:` and `thermal:` against a Reims session.
+Open risk: the texture waits for no writer, so a frame Adreno has not finished
+drawing may show torn.
+
 The Android-side two-buffer readback passed on SM-X710. On 2026-12-21 the
 SM-X710 ran runtime 0.99.26 with iPadOS 27.3 (24C69): Calculator opened its
 native Metal device, imported and mapped a writable IOSurface, retired the

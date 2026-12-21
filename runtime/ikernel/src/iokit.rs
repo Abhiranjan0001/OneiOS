@@ -3285,6 +3285,19 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     }
     let mut result = SwapResult { gpu_attempted: by_host, ..Default::default() };
     if by_host {
+        // A framebuffer Adreno draws through NativeAdreno has no texture of the host's GPU over it: the host's display
+        // makes one over its pages, once, so its present is a copy on the GPU, not this process's scan of its pixels.
+        if let Some(pages) = iosurface::display_pages(surface.id) {
+            let held = gpu::display_surface(surface.id, &pages);
+            logf!(
+                "ikernel: display: IOSurface %u (%llux%llu, %llu bytes a row) %s",
+                surface.id as c_uint,
+                pages.width as c_ulonglong,
+                pages.height as c_ulonglong,
+                pages.bytes_per_row as c_ulonglong,
+                if held { c"shown from its pages by the host's GPU".as_ptr() } else { c"refused by the host".as_ptr() }
+            );
+        }
         let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
         let period_ns = refresh_period_ns(hz);
         let start = frames_now_ns();

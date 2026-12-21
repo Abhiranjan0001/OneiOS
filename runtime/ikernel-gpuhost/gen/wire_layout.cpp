@@ -132,6 +132,9 @@ int main(int argc, char **argv) {
   FIELD(RgfxTextureDescriptor, "pixel_format", pixel_format); FIELD(RgfxTextureDescriptor, "width", width);
   FIELD(RgfxTextureDescriptor, "height", height); FIELD(RgfxTextureDescriptor, "usage", usage);
   FIELD(RgfxTextureDescriptor, "options", options); FIELD(RgfxTextureDescriptor, "swizzle", swizzle);
+  FIELD(RgfxTextureDescriptor, "texture_type", texture_type); FIELD(RgfxTextureDescriptor, "depth", depth);
+  FIELD(RgfxTextureDescriptor, "mipmap_level_count", mipmap_level_count);
+  FIELD(RgfxTextureDescriptor, "array_length", array_length); FIELD(RgfxTextureDescriptor, "sample_count", sample_count);
   SIZE(RgfxSizeAndAlign);
   FIELD(RgfxSizeAndAlign, "status", status);
   FIELD(RgfxSizeAndAlign, "size", size); FIELD(RgfxSizeAndAlign, "align", align);
@@ -209,6 +212,15 @@ int main(int argc, char **argv) {
   FIELD(RgfxTextureCreate, "desc", desc); FIELD(RgfxTextureCreate, "heap_obj_id", heap_obj_id);
   SIZE(RgfxTextureFromIOSurface);
   FIELD(RgfxTextureFromIOSurface, "desc", desc); FIELD(RgfxTextureFromIOSurface, "iosurface_id", iosurface_id);
+  FIELD(RgfxTextureFromIOSurface, "obj_id", obj_id); FIELD(RgfxTextureFromIOSurface, "resource_id", resource_id);
+  FIELD(RgfxTextureFromIOSurface, "buffer_obj_id", buffer_obj_id); FIELD(RgfxTextureFromIOSurface, "offset", offset);
+  FIELD(RgfxTextureFromIOSurface, "bytes_per_row", bytes_per_row); FIELD(RgfxTextureFromIOSurface, "plane", plane);
+  FIELD(RgfxTextureFromIOSurface, "writers_offset", writers_offset);
+  C64(RGFX_SURFACE_NO_WRITERS);
+  SIZE(RgfxBufferOverSurfacePages);
+  FIELD(RgfxBufferOverSurfacePages, "obj_id", obj_id); FIELD(RgfxBufferOverSurfacePages, "block_offset", block_offset);
+  FIELD(RgfxBufferOverSurfacePages, "block_size", block_size); FIELD(RgfxBufferOverSurfacePages, "length", length);
+  FIELD(RgfxBufferOverSurfacePages, "options", options);
   SIZE(RgfxManagedTextureCreate);
   FIELD(RgfxManagedTextureCreate, "desc", desc);
   SIZE(RgfxTextureFromBuffer);
@@ -246,6 +258,10 @@ int main(int argc, char **argv) {
   SIZE(RgfxSurfacePagesCache);
   FIELD(RgfxSurfacePagesCache, "flags", flags);
   SIZE(RgfxSurfacePagesLayout);
+  FIELD(RgfxSurfacePagesLayout, "plane_count", plane_count); FIELD(RgfxSurfacePagesLayout, "planes", planes);
+  SIZE(RgfxSurfacePlaneLayout);
+  FIELD(RgfxSurfacePlaneLayout, "offset", offset); FIELD(RgfxSurfacePlaneLayout, "bytes_per_row", bytes_per_row);
+  FIELD(RgfxSurfacePlaneLayout, "row_bytes", row_bytes); FIELD(RgfxSurfacePlaneLayout, "rows", rows);
   SIZE(RgfxPageRun);
   SIZE(RgfxSurfaceDownload);
   FIELD(RgfxSurfaceDownload, "block_offset", block_offset);

@@ -139,6 +139,10 @@ struct Surface {
     // again until the GPU's host uses it no more.
     dying: bool,
     on_gpu: bool, // the GPU was asked to work on it in place
+    // NativeAdreno was given its pixels (native_pixels): Adreno may draw into them through KGSL.
+    native: bool,
+    // The host's display was asked to show it from its pages (display_pages): the host is told when it is gone.
+    display_gpu: bool,
     ram_at: u64,
     ram_len: u64,
     // Canonical OSSerializeBinary dictionary, owned by the surface in the shared arena.
@@ -1003,7 +1007,7 @@ fn release_ref(id: u32, client: Option<c_int>) {
                 s.attachment_seed = 0;
                 gone = true;
                 in_ram = s.in_ram;
-                on_gpu = s.on_gpu;
+                on_gpu = s.on_gpu || s.display_gpu;
                 ram_at = s.ram_at;
                 ram_len = s.ram_len;
                 if in_ram {
@@ -1370,6 +1374,8 @@ pub fn method(
                         in_ram,
                         dying: false,
                         on_gpu: false,
+                        native: false,
+                        display_gpu: false,
                         ram_at,
                         ram_len,
                         attachments: core::ptr::null_mut(),
@@ -1724,6 +1730,7 @@ pub(crate) fn native_pixels(address: u64, bytes: u64) -> Option<NativePixels> {
         let _global = shm::Hold::new(&t.lock);
         let s = find(&mut t.data, l.id)?;
         s.refs = s.refs.checked_add(1)?;
+        s.native = true;
         (l.id, offset, s.on_gpu)
     };
     let export = (|| {
@@ -1771,6 +1778,48 @@ pub fn pages_for_gpu(id: u32, base: u64, length: u64, at: &mut u64, pages_length
     *at = l.ram_at + kStatePage;
     *pages_length = l.len - kStatePage;
     true
+}
+
+/// Where the pixels of a surface the host's display shows from its pages lie, and their layout (gpu::display_surface).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayPages {
+    /// Their offset in the surface RAM and their length, whole pages.
+    pub at: u64,
+    pub length: u64,
+    pub width: u64,
+    pub height: u64,
+    pub bytes_per_row: u64,
+    pub pixel_format: u32,
+    pub bytes_per_element: u64,
+}
+
+/// For the display (a swap): where the pixels of surface `id` lie in the surface RAM and how, where NativeAdreno was
+/// given them and the GPU's host was not (a NativeAdreno compositor's framebuffer, which only Adreno draws), so the
+/// host's display shows them from the pages. None for any other surface, and for one of planes or a visible origin
+/// past its first byte, and once a surface: the host is told when the surface is gone from here on.
+pub fn display_pages(id: u32) -> Option<DisplayPages> {
+    let t = table();
+    let _h = shm::Hold::new(&t.lock);
+    let s = find(&mut t.data, id)?;
+    if !s.in_ram || !s.native || s.on_gpu || s.display_gpu || s.dying || s.p.plane_count > 1 || s.p.offset != 0 {
+        return None;
+    }
+    let length = s.ram_len.checked_sub(kStatePage).filter(|&l| l != 0)?;
+    s.display_gpu = true;
+    Some(DisplayPages {
+        at: s.ram_at + kStatePage,
+        length,
+        width: s.p.width,
+        height: s.p.height,
+        bytes_per_row: s.p.bytes_per_row,
+        pixel_format: s.p.pixel_format,
+        // Where its creator gave none: the format's, for the formats the display takes (4 bytes, 8 for half floats).
+        bytes_per_element: match (s.p.bytes_per_element, &s.p.pixel_format.to_be_bytes()) {
+            (0, b"RGhA") => 8,
+            (0, _) => 4,
+            (n, _) => u64::from(n),
+        },
+    })
 }
 
 /// Before this process reads the pixels of surface `id` without a lock of the client's (the

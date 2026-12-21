@@ -9,6 +9,13 @@ For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.
 
+A NativeAdreno compositor's framebuffer (drawn by Adreno through KGSL, not by
+a Reims client) reaches the scanout through the GPU host's display: gpulink
+op 31 (`DISPLAY_SURFACE`) has the host make a cached surface block, a buffer
+and a texture over its pages in the display context, and every present of it
+bumps the block's generation so Reims refills its GPU copy before its pass
+draws it ([tab-s9.md](tab-s9.md#nativeadreno-metal-trial)).
+
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
 attachments before Reims processes them. This keeps the packed XR layout
