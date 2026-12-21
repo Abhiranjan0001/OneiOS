@@ -4018,6 +4018,17 @@ and a Voice Memos recording that plays back.
 
 ## 7. Camera (fable-camera, 2026-11-11; camera, 2026-11-12)
 
+**iKernel RAW startup recovery ([#452](https://github.com/akshaynexus/OneiOS/issues/452), host-tested only).**
+The Galaxy S23 SM-S911U1 retains the usual RAW16 opt-in from the guest. If an automatic RAW start
+misses its acknowledgement or first usable preview deadline before the stream header, xnuhost reaps
+the helper and retries once with YUV stills on the same socket. The new helper receives the selected
+lens, size, rate and controls. Further opens in that session use YUV. A second timeout closes the
+connection. Once a header has gone out, a wedged lens switch requires a new open. An explicit
+`ONEIOS_CAMERA_RAW=1` keeps RAW enabled and `ONEIOS_CAMERA_RAW=0` keeps it off.
+After staging xnuhost, check for `retrying role ... with YUV stills on the same connection` followed
+by `role ... streaming` with a new helper PID in the start line. The S23 failure mechanism still
+needs confirmation on the phone.
+
 **iKernel flashlight (SM-S928 and SM-S931, host-tested only).** On S24 Ultra Boot 24, direct Qualcomm
 switch writes succeeded but the LED stayed dark. The [base Galaxy S25 report](https://github.com/akshaynexus/OneiOS/issues/308)
 also showed a software ON state without visible light. The [torch bridge](../runtime/bridges/camera/README.md)

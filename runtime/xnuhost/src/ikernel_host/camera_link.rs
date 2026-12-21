@@ -1234,7 +1234,7 @@ struct HelperSession {
 struct Incoming {
     listener: OwnedFd,
     pending: Option<OwnedFd>,
-    /// A start with RAW stills hung once: no later one asks for them.
+    /// An automatic RAW start hung. Subsequent opens default to YUV.
     raw_hung: bool,
 }
 
@@ -1436,12 +1436,14 @@ fn raw_camera_allowed(setting: Option<&std::ffi::OsStr>, yuv_default: bool) -> b
     }
 }
 
-/// After a start that never answered: if it had asked for RAW stills, the next one opens the lens without them.
-fn note_raw_hang(raw_still: bool, raw_hung: &mut bool) {
-    if raw_still && !*raw_hung {
+/// Only automatic RAW can fall back. The session latch bounds retries across all guest opens.
+fn note_raw_hang(raw_still: bool, forced: bool, raw_hung: &mut bool) -> bool {
+    if raw_still && !forced && !*raw_hung {
         *raw_hung = true;
         logi!("ikernel: camera: that start asked for RAW16 stills: YUV stills from now on in this session");
+        return true;
     }
+    false
 }
 
 /// S26 preview and still outputs share the 4:3 aspect ratio on the HAL side. A 16:9 preview makes the
@@ -1618,29 +1620,7 @@ fn restart_before_header(
     Ok(())
 }
 
-fn stream_peer(
-    peer: OwnedFd,
-    incoming: &mut Incoming,
-    stop: &OwnedFd,
-    stopped: &AtomicBool,
-    source: &SharedCamera,
-    timeouts: ServerTimeouts,
-    helper: &mut Option<HelperSession>,
-) {
-    set_send_buffer_size(peer.as_raw_fd(), PEER_SNDBUF_BYTES);
-    // Read the 1-byte stream selector (5 = back, 7 = front).
-    let Some(mode) = read_mode_byte(peer.as_raw_fd(), stop.as_raw_fd(), stopped) else {
-        return;
-    };
-    let opened = Instant::now();
-    // Native iKernel does not run the hosted session's host_env_apply. Detect the
-    // physical model when no override is supplied; other devices keep RAW by default.
-    let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
-    let model = onebridges::hw::host_read("", "").ok().map(|facts| facts.model);
-    let yuv_default = raw_setting.is_none() && model.as_deref().is_some_and(yuv_still_model);
-    let raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default) && !incoming.raw_hung;
-    let is_s26 = model.as_deref().is_some_and(|model| model.starts_with("SM-S948"));
-
+fn camera_session<'a>(helper: &'a mut Option<HelperSession>, source: &SharedCamera) -> Option<&'a HelperSession> {
     if helper.as_ref().is_some_and(|h| h.camera.is_gone()) {
         logi!("ikernel: camera: previous helper exited; respawning");
         close_helper(helper, source);
@@ -1648,74 +1628,27 @@ fn stream_peer(
     if helper.is_none() {
         let Some(camera) = source.acquire() else {
             loge!("ikernel: camera: failed to start helper");
-            return;
+            return None;
         };
         let cameras = camera.list(8, Duration::from_secs(3));
         if camera.is_gone() {
             loge!("ikernel: camera: helper exited before listing cameras");
             source.recycle(&camera);
-            return;
+            return None;
         }
         if cameras.is_empty() {
             loge!("ikernel: camera: helper pid {} listed 0 cameras; recycling helper", camera.pid());
             source.recycle(&camera);
-            return;
+            return None;
         }
         *helper = Some(HelperSession { camera, cameras });
     }
-    let Some(session) = helper.as_ref() else {
-        return;
-    };
-    // Drain any immediately-queued extended control packets (e.g. OP_SELECT_ROLE for Ultrawide/Telephoto or initial
-    // AF/AE/Zoom overrides sent right after open("/dev/idroid-camera-stream")) before opening the HAL stream.
-    let mut parser = ControlStreamParser::default();
-    let mut initial_cmds = Vec::new();
-    if !parser.initial_batch(peer.as_raw_fd(), stop.as_raw_fd(), opened, &mut initial_cmds) {
-        return;
-    }
-    let Some(mut requested_role) = mode_role(mode) else { return };
-    let mut selected = select_camera(mode, &session.cameras);
-    let mut requested_size: Option<(u32, u32)> = None;
-    let mut requested_fps: Option<u32> = None;
-    let mut initial_controls = Vec::new();
-    let mut initial_torch: Option<u32> = None;
-    let mut initial_stills = 0u32;
-    let mut feedback = false;
-    let mut raw_still = false;
-    for cmd in initial_cmds {
-        match cmd {
-            GuestCommand::SelectRole(r) => {
-                if let Some(sel) = select_camera_for_role(r, &session.cameras) {
-                    if requested_role != r {
-                        initial_controls.retain(|c| !matches!(c, CameraControl::ZoomRatio(_)));
-                    }
-                    requested_role = r;
-                    selected = Some(sel);
-                }
-            }
-            GuestCommand::SetSize(w, h) => requested_size = Some((w, h)),
-            GuestCommand::SetFps(fps) => requested_fps = Some(fps),
-            GuestCommand::Control(c) => initial_controls.push(c),
-            GuestCommand::Torch(lvl) => initial_torch = Some(lvl),
-            GuestCommand::Still => initial_stills = initial_stills.saturating_add(1),
-            GuestCommand::Feedback => feedback = true,
-            GuestCommand::RawStill => raw_still = raw_allowed,
-            GuestCommand::RawRendered(_) => {} // No still delivered on this connection yet.
-        }
-    }
-    let Some((mut role, mut req_w, mut req_h, default_orientation)) = selected else {
-        return;
-    };
-    if let Some((sw, sh)) = requested_size {
-        // OP_SET_SIZE was validated, bounded and aligned by the parser.
-        (req_w, req_h) = (sw, sh);
-    }
-    if peer_already_closed(peer.as_raw_fd()) {
-        return;
-    }
+    helper.as_ref()
+}
 
+fn listen_camera(session: &HelperSession) -> Option<Arc<StreamNotify>> {
     let Ok(wake_fd) = new_eventfd() else {
-        return;
+        return None;
     };
     let notify = Arc::new(StreamNotify {
         frame_ready: AtomicBool::new(false),
@@ -1738,6 +1671,82 @@ fn stream_peer(
         }
         signal_eventfd(notify_cb.wake_fd.as_raw_fd());
     })));
+    Some(notify)
+}
+
+fn stream_peer(
+    peer: OwnedFd,
+    incoming: &mut Incoming,
+    stop: &OwnedFd,
+    stopped: &AtomicBool,
+    source: &SharedCamera,
+    timeouts: ServerTimeouts,
+    helper: &mut Option<HelperSession>,
+) {
+    set_send_buffer_size(peer.as_raw_fd(), PEER_SNDBUF_BYTES);
+    // Read the 1-byte stream selector (5 = back, 7 = front).
+    let Some(mode) = read_mode_byte(peer.as_raw_fd(), stop.as_raw_fd(), stopped) else {
+        return;
+    };
+    let opened = Instant::now();
+    // Native iKernel does not run the hosted session's host_env_apply. Detect the
+    // physical model when no override is supplied; other devices keep RAW by default.
+    let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
+    let model = onebridges::hw::host_read("", "").ok().map(|facts| facts.model);
+    let yuv_default = model.as_deref().is_some_and(yuv_still_model);
+    let mut raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default || incoming.raw_hung);
+    let is_s26 = model.as_deref().is_some_and(|model| model.starts_with("SM-S948"));
+
+    let Some(mut session) = camera_session(helper, source) else { return };
+    // Drain any immediately-queued extended control packets (e.g. OP_SELECT_ROLE for Ultrawide/Telephoto or initial
+    // AF/AE/Zoom overrides sent right after open("/dev/idroid-camera-stream")) before opening the HAL stream.
+    let mut parser = ControlStreamParser::default();
+    let mut initial_cmds = Vec::new();
+    if !parser.initial_batch(peer.as_raw_fd(), stop.as_raw_fd(), opened, &mut initial_cmds) {
+        return;
+    }
+    let Some(mut requested_role) = mode_role(mode) else { return };
+    let mut selected = select_camera(mode, &session.cameras);
+    let mut requested_size: Option<(u32, u32)> = None;
+    let mut requested_fps: Option<u32> = None;
+    let mut initial_controls = Vec::new();
+    let mut requested_torch: Option<u32> = None;
+    let mut initial_stills = 0u32;
+    let mut feedback = false;
+    let mut raw_still = false;
+    for cmd in initial_cmds {
+        match cmd {
+            GuestCommand::SelectRole(r) => {
+                if let Some(sel) = select_camera_for_role(r, &session.cameras) {
+                    if requested_role != r {
+                        initial_controls.retain(|c| !matches!(c, CameraControl::ZoomRatio(_)));
+                    }
+                    requested_role = r;
+                    selected = Some(sel);
+                }
+            }
+            GuestCommand::SetSize(w, h) => requested_size = Some((w, h)),
+            GuestCommand::SetFps(fps) => requested_fps = Some(fps),
+            GuestCommand::Control(c) => initial_controls.push(c),
+            GuestCommand::Torch(lvl) => requested_torch = Some(lvl),
+            GuestCommand::Still => initial_stills = initial_stills.saturating_add(1),
+            GuestCommand::Feedback => feedback = true,
+            GuestCommand::RawStill => raw_still = raw_allowed,
+            GuestCommand::RawRendered(_) => {} // No still delivered on this connection yet.
+        }
+    }
+    let Some((mut role, mut req_w, mut req_h, default_orientation)) = selected else {
+        return;
+    };
+    if let Some((sw, sh)) = requested_size {
+        // OP_SET_SIZE was validated, bounded and aligned by the parser.
+        (req_w, req_h) = (sw, sh);
+    }
+    if peer_already_closed(peer.as_raw_fd()) {
+        return;
+    }
+
+    let Some(mut notify) = listen_camera(session) else { return };
     let mut active_rotation = sensor_to_guest_rotation(default_orientation);
     let mut zoom_factor = zoom_scale(requested_role, role, &session.cameras);
     let mut active_controls = ControlState::default();
@@ -1779,10 +1788,13 @@ fn stream_peer(
     }
     // Send after Start on the ordered helper socket so the HAL patches the active
     // capture request instead of engaging an idle torch lock before opening the lens.
-    if let Some(lvl) = initial_torch {
+    if let Some(lvl) = requested_torch {
         let _ = session.camera.set_torch(role, lvl);
     }
 
+    // A late RAW opt-in only affects the next Start, not the one in flight.
+    let mut started_raw = raw_still && still_req.is_some();
+    let mut invalid_first_frame = false;
     let mut frame = OcFrame::default();
     let mut still_frame = OcFrame::default();
     let mut tx = StreamTx::new();
@@ -1840,44 +1852,86 @@ fn stream_peer(
     };
 
     while !stopped.load(Ordering::Acquire) {
-        let mut poll_timeout_ms = if stream_started {
-            if header_sent {
-                -1
-            } else {
-                match first_frame_remaining(header_deadline, Instant::now()) {
-                    Some(rem) if rem.is_zero() => {
-                        if notify.frame_ready.load(Ordering::Acquire) || candidate_frame.is_some() {
-                            // Decide with what already arrived instead of waiting for another frame.
-                            1
-                        } else {
-                            loge!(
-                                "ikernel: camera: role {} acknowledged the start but sent no preview frame in {} ms; recycling helper (helper pid {})",
-                                role,
-                                FIRST_FRAME_WAIT.as_millis(),
-                                session.camera.pid()
-                            );
-                            recycle_helper = true;
-                            break;
-                        }
-                    }
-                    Some(rem) => rem.as_millis().clamp(1, i32::MAX as u128) as i32,
-                    None => -1,
-                }
-            }
-        } else {
-            let rem = start_deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
+        let now = Instant::now();
+        let frame_remaining = first_frame_remaining(header_deadline, now);
+        let start_timeout = !stream_started && now >= start_deadline;
+        let frame_timeout = stream_started
+            && !header_sent
+            && frame_remaining == Some(Duration::ZERO)
+            && (invalid_first_frame || !notify.frame_ready.load(Ordering::Acquire))
+            && candidate_frame.is_none();
+        if start_timeout || frame_timeout {
+            if start_timeout {
                 loge!(
                     "ikernel: camera: role {} start timed out after {} ms (helper pid {} wedged); recycling helper",
                     role,
                     timeouts.start_ack_ms,
                     session.camera.pid()
                 );
-                note_raw_hang(tx.raw_still, &mut incoming.raw_hung);
-                recycle_helper = true;
-                break;
+            } else {
+                loge!("ikernel: camera: role {} acknowledged the start but sent no usable preview frame in {} ms; recycling helper (helper pid {})",
+                    role, FIRST_FRAME_WAIT.as_millis(), session.camera.pid());
             }
-            rem.as_millis().clamp(1, i32::MAX as u128) as i32
+            let retry = note_raw_hang(started_raw, raw_setting.is_some(), &mut incoming.raw_hung);
+            close_helper(helper, source);
+            if !retry || header_sent || stopped.load(Ordering::Acquire) || peer_already_closed(peer.as_raw_fd()) {
+                return;
+            }
+            // Keep the socket, partial command parser and requested options. A fresh
+            // listener and sequence prevent a stale State or frame satisfying Start.
+            let Some(fresh) = camera_session(helper, source) else { return };
+            session = fresh;
+            if stopped.load(Ordering::Acquire) || peer_already_closed(peer.as_raw_fd()) {
+                return;
+            }
+            let Some(listener) = listen_camera(session) else { return };
+            notify = listener;
+            raw_allowed = false;
+            started_raw = false;
+            invalid_first_frame = false;
+            tx.raw_still = false;
+            expected_start_seq = 0;
+            header_deadline = None;
+            header_wait = None;
+            deferred_stills =
+                deferred_stills.saturating_add(pending_still_tags.len() as u32).min(MAX_PENDING_STILLS as u32);
+            logi!("ikernel: camera: retrying role {} with YUV stills on the same connection", role);
+            if let Err(e) = restart_before_header(
+                &session.camera,
+                &notify,
+                role,
+                is_s26,
+                false,
+                (req_w, req_h),
+                requested_fps,
+                &session.cameras,
+                &active_controls,
+                active_rotation,
+                timeouts.start_ack_ms,
+                PendingStreamStart {
+                    expected_start_seq: &mut expected_start_seq,
+                    start_deadline: &mut start_deadline,
+                    stream_started: &mut stream_started,
+                    negotiated_still: &mut negotiated_still,
+                    pending_still_tags: &mut pending_still_tags,
+                    header_mode: &mut pending_header_mode,
+                },
+            ) {
+                loge!("ikernel: camera: YUV retry failed (errno {}); recycling helper", e);
+                close_helper(helper, source);
+                return;
+            }
+            if let Some(lvl) = requested_torch {
+                let _ = session.camera.set_torch(role, lvl);
+            }
+            continue;
+        }
+        let mut poll_timeout_ms = if !stream_started {
+            start_deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32
+        } else if header_sent {
+            -1
+        } else {
+            frame_remaining.map_or(-1, |rem| rem.as_millis().clamp(1, i32::MAX as u128) as i32)
         };
         if tx.is_busy() {
             if tx.timed_out(timeouts.write_stall_ms) {
@@ -1913,17 +1967,6 @@ fn stream_peer(
             break;
         }
         if r == 0 {
-            if !stream_started && Instant::now() >= start_deadline {
-                loge!(
-                    "ikernel: camera: role {} start timed out after {} ms (helper pid {} wedged); recycling helper",
-                    role,
-                    timeouts.start_ack_ms,
-                    session.camera.pid()
-                );
-                note_raw_hang(tx.raw_still, &mut incoming.raw_hung);
-                recycle_helper = true;
-                break;
-            }
             if tx.timed_out(timeouts.write_stall_ms) {
                 loge!(
                     "ikernel: camera: role {} peer write stalled for {} ms; closing stream",
@@ -1993,6 +2036,8 @@ fn stream_peer(
                             requested_size = Some((sw, sh));
                             (req_w, req_h) = (sw, sh);
                             candidate_frame = None;
+                            started_raw = tx.raw_still
+                                && camera_still_request(is_s26 && !tx.raw_still, role, &session.cameras).is_some();
                             if let Err(e) = restart_before_header(
                                 &session.camera,
                                 &notify,
@@ -2027,6 +2072,8 @@ fn stream_peer(
                         if !header_sent && requested_fps != Some(fps) {
                             requested_fps = Some(fps);
                             candidate_frame = None;
+                            started_raw = tx.raw_still
+                                && camera_still_request(is_s26 && !tx.raw_still, role, &session.cameras).is_some();
                             if let Err(e) = restart_before_header(
                                 &session.camera,
                                 &notify,
@@ -2056,6 +2103,7 @@ fn stream_peer(
                         }
                     }
                     GuestCommand::Torch(lvl) => {
+                        requested_torch = Some(lvl);
                         let _ = session.camera.set_torch(role, lvl);
                     }
                     GuestCommand::SelectRole(wanted_role) => {
@@ -2111,6 +2159,7 @@ fn stream_peer(
                                 expected_start_seq += 1;
                                 start_deadline =
                                     Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
+                                started_raw = tx.raw_still && target_still.is_some();
                                 if let Err(e) = session.camera.start_with_raw_still_and_fps(
                                     role,
                                     preview_w,
@@ -2242,13 +2291,8 @@ fn stream_peer(
                     }
                 }
                 FirstFrameChoice::Recycle => {
-                    loge!(
-                        "ikernel: camera: role {} has no usable preview frame at the deadline; recycling helper (helper pid {})",
-                        role,
-                        session.camera.pid()
-                    );
-                    recycle_helper = true;
-                    break;
+                    invalid_first_frame = true;
+                    continue;
                 }
                 FirstFrameChoice::Wait => continue,
             }
@@ -2271,7 +2315,7 @@ fn stream_peer(
         }
         if !header_sent {
             active_rotation = sensor_to_guest_rotation(frame.orientation);
-            let (out_w, out_h) = if is_s26 && role == OC_ROLE_TELE5 && !raw_still {
+            let (out_w, out_h) = if is_s26 && role == OC_ROLE_TELE5 && !started_raw {
                 rotated_dimensions(req_w, req_h, active_rotation)
             } else {
                 rotated_dimensions(frame.width, frame.height, active_rotation)
@@ -2503,9 +2547,12 @@ mod tests {
         assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B"));
         assert!(!yuv_still_model("SM-S928B") && !yuv_still_model(""));
         let mut hung = false;
-        note_raw_hang(false, &mut hung);
+        assert!(!yuv_still_model("SM-S911U1"));
+        assert!(!note_raw_hang(true, true, &mut hung), "forced RAW must stay enabled");
+        assert!(!note_raw_hang(false, false, &mut hung));
         assert!(!hung, "a hang without RAW says nothing about RAW");
-        note_raw_hang(true, &mut hung);
+        assert!(note_raw_hang(true, false, &mut hung));
+        assert!(!note_raw_hang(true, false, &mut hung));
         assert!(hung);
     }
 
@@ -2794,6 +2841,7 @@ mod tests {
             torch_log,
             frame_gate,
             None,
+            None,
         )
     }
 
@@ -2808,6 +2856,7 @@ mod tests {
         torch_log: Option<TorchLog>,
         frame_gate: Option<Arc<AtomicBool>>,
         state_override: Option<(u32, u32, u32)>,
+        raw_starts: Option<Arc<Mutex<Vec<bool>>>>,
     ) -> Option<Camera> {
         use onecamera::core::Core;
         use onecamera::msg::{self, Kind, Msg};
@@ -2862,6 +2911,9 @@ mod tests {
                 }
                 match Kind::from_wire(m.kind) {
                     Some(Kind::Start) => {
+                        if let Some(log) = &raw_starts {
+                            log.lock().unwrap().push(m.seq & msg::START_FLAG_RAW_STILL != 0);
+                        }
                         if hang_on_start {
                             // Simulate a helper wedged inside HalBackend::open until its socket closes.
                             while let Ok(events) = poll_one(theirs.as_fd(), libc::POLLIN, -1, false) {
@@ -3118,6 +3170,61 @@ mod tests {
     }
 
     #[test]
+    fn raw_start_timeout_retries_once_on_the_same_socket_and_reaps_helpers() {
+        use std::io::{Read, Write};
+        for retry_hangs in [false, true] {
+            let path = format!("/tmp/oneios-cam-{}-raw-{retry_hangs}.sock", std::process::id());
+            let spawns = Arc::new(AtomicU64::new(0));
+            let live = Arc::new(AtomicU64::new(0));
+            let joins = Arc::new(Mutex::new(Vec::new()));
+            let starts = Arc::new(Mutex::new(Vec::new()));
+            let (count, active, threads, log) = (spawns.clone(), live.clone(), joins.clone(), starts.clone());
+            let mut server = CameraServer::start_with_factory(
+                path.clone(),
+                Box::new(move || {
+                    let first = count.load(Ordering::Acquire) == 0;
+                    spawn_inproc_helper_full(
+                        first || retry_hangs,
+                        |_| true,
+                        count.clone(),
+                        active.clone(),
+                        threads.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(log.clone()),
+                    )
+                }),
+                ServerTimeouts { start_ack_ms: 250, ..ServerTimeouts::default() },
+            )
+            .unwrap();
+            let mut client = connect_unix_client(&path);
+            let mut options = vec![MODE_BACK, CMD_RAW_STILL];
+            push_ext(&mut options, OP_SET_SIZE, &[1280u32.to_le_bytes(), 720u32.to_le_bytes()].concat());
+            client.write_all(&options).unwrap();
+            let mut header = [0u8; 16];
+            if retry_hangs {
+                assert_eq!(client.read(&mut header).unwrap(), 0);
+            } else {
+                client.read_exact(&mut header).unwrap();
+                assert_eq!(&header[..8], &[1280u32.to_le_bytes(), 720u32.to_le_bytes()].concat());
+                let mut frame = vec![0u8; HEADER_LEN + 1280 * 720 * 3 / 2];
+                client.read_exact(&mut frame).unwrap();
+                assert_eq!(frame[0], 0);
+            }
+            drop(client);
+            server.stop();
+            for thread in joins.lock().unwrap().drain(..) {
+                thread.join().unwrap();
+            }
+            assert_eq!(*starts.lock().unwrap(), [true, false]);
+            assert_eq!(spawns.load(Ordering::Acquire), 2);
+            assert_eq!(live.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
     fn camera_server_kills_wedged_helper_on_start_timeout_and_recovers_on_next_open() {
         use std::io::{Read, Write};
 
@@ -3238,6 +3345,7 @@ mod tests {
                     None,
                     Some(gate_f.clone()),
                     Some((1280, 720, 30)),
+                    None,
                 )
             }),
             ServerTimeouts { start_ack_ms: 150, stop_ack_ms: 150, write_stall_ms: WRITE_STALL_TIMEOUT_MS },
