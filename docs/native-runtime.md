@@ -610,6 +610,10 @@ backtrace. The stack buffer cursor advances only by the bytes actually written. 
 or a formatting error ends the line at a valid terminator without allocating. The
 `diagnostic_fragments` host test checks truncation, errors and a full buffer. Phone not booted.
 
+The same cursor bounds apply to Mach message string fragments, numeric XPC values
+and hexadecimal error fields ([iDroid #4161](https://github.com/tiann/iDroid/commit/f21924e6)).
+The existing trap logging gate, line limits and message delivery behavior are unchanged.
+
 ### Call services and BackBoard startup
 
 On S24 Ultra Boot 36 (24B156), the first BackBoard process exited with host signal 6

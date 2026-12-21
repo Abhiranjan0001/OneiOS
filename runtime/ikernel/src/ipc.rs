@@ -1604,10 +1604,10 @@ fn enqueue(id: u32, m: *mut Msg) {
     if log_on(Log::kTrap) && !m_body.is_null() && m_body_len != 0 {
         // Readable strings in the message (XPC keys and values, service names).
         let mut out = [0u8; 4200];
-        let mut n: c_int = 0;
+        let mut n = 0usize;
         let mut run: u32 = 0;
         // SAFETY: getenv on a static C string.
-        let kStop: c_int = if unsafe { !libc::getenv(c"IDROID_LONG_STRINGS".as_ptr()).is_null() } { 4100 } else { 180 };
+        let kStop: usize = if unsafe { !libc::getenv(c"IDROID_LONG_STRINGS".as_ptr()).is_null() } { 4100 } else { 180 };
         for i in 0..m_body_len {
             if n >= kStop {
                 break;
@@ -1622,16 +1622,19 @@ fn enqueue(id: u32, m: *mut Msg) {
                 let end = if pr { i + 1 } else { i };
                 if run >= 5 {
                     let len = if run < 60 { run } else { 60 };
-                    // SAFETY: out + n has room >= 100 bytes; m_body + end - run has len bytes.
-                    unsafe {
-                        n += libc::snprintf(
-                            out.as_mut_ptr().add(n as usize).cast::<c_char>(),
-                            out.len() - n as usize,
+                    let separator = if n != 0 { c"|" } else { c"" };
+                    // SAFETY: append supplies the remaining space. The run has at least len bytes.
+                    if !crate::log::append(&mut out, &mut n, |dst, room| unsafe {
+                        libc::snprintf(
+                            dst,
+                            room,
                             c"%s%.*s".as_ptr(),
-                            if n != 0 { c"|".as_ptr() } else { c"".as_ptr() },
+                            separator.as_ptr(),
                             len as c_int,
                             m_body.add((end - run) as usize).cast::<c_char>(),
-                        );
+                        )
+                    }) {
+                        break;
                     }
                     // An XPC dictionary key followed by an integer value (int64 0x3000, uint64
                     // 0x4000): show the value, error codes travel this way.
@@ -1644,14 +1647,11 @@ fn enqueue(id: u32, m: *mut Msg) {
                     if (type_ == 0x3000 || type_ == 0x4000) && n < kStop {
                         // SAFETY: v + 12 <= m_body_len.
                         let val = unsafe { ptr::read_unaligned(m_body.add((v + 4) as usize).cast::<i64>()) };
-                        // SAFETY: out + n has room.
-                        unsafe {
-                            n += libc::snprintf(
-                                out.as_mut_ptr().add(n as usize).cast::<c_char>(),
-                                out.len() - n as usize,
-                                c"=%lld".as_ptr(),
-                                val as libc::c_longlong,
-                            );
+                        // SAFETY: append supplies the remaining space.
+                        if !crate::log::append(&mut out, &mut n, |dst, room| unsafe {
+                            libc::snprintf(dst, room, c"=%lld".as_ptr(), val as libc::c_longlong)
+                        }) {
+                            break;
                         }
                     }
                 }
@@ -2702,14 +2702,11 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
                 j = (j + 4) & !3u32;
                 let mut z = 0u32;
                 while z < 16 && i + j + z < m_body_len {
-                    // SAFETY: h has 200 bytes; k <= 41 + 32 = 73 < 200.
-                    unsafe {
-                        k += libc::snprintf(
-                            h.as_mut_ptr().add(k).cast::<c_char>(),
-                            h.len() - k,
-                            c"%02x".as_ptr(),
-                            *q.add((j + z) as usize) as c_int,
-                        ) as usize;
+                    // SAFETY: i + j + z is within m_body. append bounds the output.
+                    if !crate::log::append(&mut h, &mut k, |dst, room| unsafe {
+                        libc::snprintf(dst, room, c"%02x".as_ptr(), *q.add((j + z) as usize) as c_int)
+                    }) {
+                        break;
                     }
                     z += 1;
                 }
