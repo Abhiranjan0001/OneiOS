@@ -5474,12 +5474,12 @@ pub(crate) mod tests {
         assert!(!sched_log_once(&flag));
 
         let before = read_current_sched().expect("SYS_sched_getattr must succeed on Linux");
-        assert_eq!(before.policy, libc::SCHED_OTHER as u32, "test thread must run under normal CFS");
+        assert_eq!(before.policy, crate::sys::SCHED_OTHER as u32, "test thread must run under normal CFS");
 
         // Default tier resets nice=0, uclamp.min=0 and must never switch to realtime.
         apply_ui_sched_tier(b"/sbin/launchd");
         let after = read_current_sched().expect("SYS_sched_getattr must succeed after apply_ui_sched_tier");
-        assert_eq!(after.policy, libc::SCHED_OTHER as u32);
+        assert_eq!(after.policy, crate::sys::SCHED_OTHER as u32);
         assert_eq!(after.util_min, 0);
     }
 
