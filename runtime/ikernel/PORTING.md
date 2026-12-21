@@ -66,6 +66,14 @@ The Android arm64 binary linked. Its fault landing path still needs a device
 run. OneiOS fwprep currently restores mode and owner metadata only, so the
 upstream HFS FinderInfo cleanup has no equivalent attribute to remove.
 
+## IOSurface attachment publication
+
+[Bulk-only metadata](https://github.com/tiann/iDroid/commit/8624d14f) publishes
+a dictionary size of eight bytes and seed three. A full selector 27 update
+holds the local mapping and the same shared lock as selectors 9 to 11.
+`iosurface::tests::bulk_attachments` verifies the exact empty dictionary,
+missing and partial input, the next keyed seed and preservation of keyed data.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

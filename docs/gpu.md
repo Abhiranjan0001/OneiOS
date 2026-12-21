@@ -24,6 +24,9 @@ release with this default).
 For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.
+For a [bulk-only surface](../runtime/ikernel/PORTING.md#iosurface-attachment-publication),
+QuartzCore can copy an empty attachment dictionary before the first keyed
+write. The Rust IOSurface and IOKit host suites passed. Not booted.
 
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
