@@ -286,10 +286,14 @@ pin changed; the commits are those read. Taken since (fix/s24-fps-heat-camera, 2
 
 ## Native runtime reference pin
 
-The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1)
+The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/409148180bd899feae6a7394d98bbe96addc552f)
 at `external/ikernel-oneios` and [IDROID_COMMIT](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs)
-both pin `2ec513e1971d42efa8d1fbec820fa7d23a3f06e1`. Update the gitlink and constant together.
+both pin `409148180bd899feae6a7394d98bbe96addc552f`. Update the gitlink and constant together.
 These supply the C++ reference, iOS guest sources and tests, and optional Go firmware tool.
+The [25 commits after the AirPlay sender](port-handoff/idroid-40914818.md)
+include changes to the native scheduler, IOKit, motion and GPU helpers.
+The runtime uses the Rust port in `bin/ikernel`. The C++ reference binary
+is built separately with `oneios-tool build ikernel ref`.
 For clones that still point at the old fork or skip submodule updates, run both commands.
 
 ```sh
@@ -302,7 +306,7 @@ from `IDROID_REF`, the submodule, `out/ref/idroid` or `out/ikernel-cache/idroid.
 Missing revisions are shallow-fetched from upstream into the last store. A checkout is optional.
 
 The [GPU builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
-reads [the lock at 2ec513e1](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/gpu/sources.lock).
+reads [the lock at 40914818](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/sources.lock).
 It pairs [Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
 with [Metal2Vulkan e57bd01c](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2).
 Mesa remains at `fe24cbae` and libadrenotools at `8fae8ce2`. Each upstream patch is applied

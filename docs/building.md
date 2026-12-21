@@ -611,7 +611,7 @@ An unfiltered guest build without an NDK skips the Android peer with a notice.
 in the build output for `phone ikernel netbench` and is excluded from the runtime package.
 
 The [iDroid submodule and source pins](references.md#native-runtime-reference-pin) select
-`2ec513e1971d42efa8d1fbec820fa7d23a3f06e1` for `ref`, `fwprep --fwprep-ref`, upstream guest
+`409148180bd899feae6a7394d98bbe96addc552f` for `ref`, `fwprep --fwprep-ref`, upstream guest
 sources and the native GPU stack. A combined build extracts the exact revision once
 with `git archive`, ignoring working edits. The builder tries `IDROID_REF`,
 `external/ikernel-oneios`, `out/ref/idroid` and finally `out/ikernel-cache/idroid.git`, fetching missing
@@ -2696,7 +2696,7 @@ the bounds of each cache slide table and mapping. `out/ikernel/host/fwprep regis
 repairs missing or corrupt registries from the retained DeviceTree. A successful refresh
 invalidates stale MobileGestalt files. An up-to-date root keeps its regenerated caches.
 
-The [iDroid source update](https://github.com/tiann/iDroid/compare/60710777...2ec513e1)
+The [iDroid source update](https://github.com/tiann/iDroid/compare/60710777...40914818)
 supplies the C++ reference and the [native graphics stack](port-handoff/gpu-patches.md).
 From `tools/oneios-tool`, run
 `cargo test --locked -p oneios-tool metal_ikernel_patches_carry_cc_widget_and_clock_fixes`

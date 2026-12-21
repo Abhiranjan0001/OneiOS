@@ -5122,7 +5122,7 @@ Supply the tree if the retained copy cannot restore a corrupt registry.
 slide and DeviceTree checks.
 
 `oneios-tool build ikernel ref`, `fwprep --fwprep-ref` and the upstream guest helpers
-use [iDroid 2ec513e1](https://github.com/tiann/iDroid/commit/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1).
+use [iDroid 40914818](https://github.com/tiann/iDroid/commit/409148180bd899feae6a7394d98bbe96addc552f).
 From this workspace, `cargo test --locked -p oneios-tool metal_ikernel_patches_carry_cc_widget_and_clock_fixes`
 checks all eight userland Metal2Vulkan patches in order, including feedback layout,
 XR10 alpha and submission tracking across device reuse.

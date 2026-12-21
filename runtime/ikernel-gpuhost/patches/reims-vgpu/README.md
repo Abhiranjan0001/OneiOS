@@ -3,7 +3,7 @@
 [iDroid PR 4215](https://github.com/tiann/iDroid/pull/4215) pins
 [Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1).
 The GPU builder enables Linux configuration sites for Android, applies all 56 patches
-in [iDroid manifest order](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/gpu/patches/reims-vgpu/series),
+in [iDroid manifest order](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/patches/reims-vgpu/series),
 then the 24 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.

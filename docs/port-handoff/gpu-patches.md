@@ -2,7 +2,7 @@
 
 ## GPU compatibility at the December 21 iDroid update
 
-The [iDroid 2ec513e1 lock](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/gpu/sources.lock)
+The [iDroid 40914818 lock](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/sources.lock)
 includes the [December 21 rebase](https://github.com/tiann/iDroid/pull/4215).
 The builder applies the full manifests and each local mail patch in order.
 

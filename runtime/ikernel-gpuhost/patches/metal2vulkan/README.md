@@ -61,7 +61,7 @@ an exception. Host-tested only.
 
 ## Maps rendering, XR10 alpha, and buffer-backed framebuffer fetch
 
-The [December 21 manifest](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/gpu/patches/metal2vulkan/series)
+The [December 21 manifest](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/patches/metal2vulkan/series)
 replaces five overlays. Entries 88 and 89 handle scaled vertex formats for
 Maps routes and multisample tile reads on PowerVR DXT build 6967606 (0030 and
 0031), including the scaled attribute test previously in 0036.

@@ -3240,7 +3240,7 @@ planes of a padded recording surface after a Metal store.
 
 ### Native Android GPU port, 21 December 2026
 
-The native GPU stack now follows the [iDroid 2ec513e1 lock](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/gpu/sources.lock).
+The native GPU stack now follows the [iDroid 40914818 lock](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/sources.lock).
 [Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
 and [Metal2Vulkan e57bd01c](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2)
 build together. The [patch inventory](port-handoff/gpu-patches.md) records which Android
