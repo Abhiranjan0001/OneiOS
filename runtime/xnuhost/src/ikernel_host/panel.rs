@@ -172,6 +172,7 @@ impl Panel {
             panel_on: AtomicBool::new(true),
             panel_aod: AtomicBool::new(false),
             scanout_active: AtomicBool::new(false),
+            turned: AtomicBool::new(false),
             scanout_owns_kms: Mutex::new(Arc::new(AtomicBool::new(false))),
         })
     }
