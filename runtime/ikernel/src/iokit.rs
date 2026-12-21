@@ -5751,6 +5751,15 @@ fn mccamy_cct(x: f64, y: f64, z: f64) -> f64 {
 }
 
 fn build_ambient_light_event(timestamp: u64, sender: u64, x: f64, y: f64, z: f64) -> HidAmbientLightEvent {
+    // #467: a dark front sensor sends (0,0,0). Normalizing that as CIE XYZ loses
+    // the white point and yields a 0 K HID event. Supply D65 at the smallest
+    // positive bridge step for the colour fields alone. Keep actual lux below.
+    let color = if [x, y, z] == [0.0; 3] {
+        const STEP: f64 = 0.001;
+        [STEP * 0.3127 / 0.3290, STEP, STEP * 0.3583 / 0.3290]
+    } else {
+        [x, y, z]
+    };
     let level = if !y.is_finite() || y < 0.0 {
         0
     } else if y > 1_000_000.0 {
@@ -5771,8 +5780,8 @@ fn build_ambient_light_event(timestamp: u64, sender: u64, x: f64, y: f64, z: f64
             brightness_changed: 0,
             color_space: 1, // CIE XYZ
             pad: [0; 2],
-            color: [x, y, z],
-            color_temperature: mccamy_cct(x, y, z),
+            color,
+            color_temperature: mccamy_cct(color[0], color[1], color[2]),
             illuminance: y,
         },
     }
@@ -10143,6 +10152,29 @@ mod tests {
     }
 
     #[test]
+    fn ambient_light_in_darkness_retains_daylight_chromaticity_and_zero_lux() {
+        let ev = build_ambient_light_event(10, 20, 0.0, 0.0, 0.0);
+        assert_eq!({ ev.e.level }, 0);
+        assert_eq!({ ev.e.channel }, [0; 4]);
+        assert_eq!({ ev.e.illuminance }, 0.0);
+        assert_eq!({ ev.e.color_space }, 1);
+        let [x, y, z] = ev.e.color;
+        let total = x + y + z;
+        assert!(y > 0.0 && y <= 0.001);
+        assert!((x / total - 0.3127).abs() < 0.0001);
+        assert!((y / total - 0.3290).abs() < 0.0001);
+        assert!((ev.e.color_temperature - 6504.0).abs() < 25.0);
+
+        // Real sub-lux colour still wins even when the integer level is zero.
+        let warm = [0.00056, 0.0005, 0.000158];
+        let ev = build_ambient_light_event(11, 20, warm[0], warm[1], warm[2]);
+        assert_eq!({ ev.e.level }, 0);
+        assert_eq!({ ev.e.illuminance }, warm[1]);
+        assert_eq!({ ev.e.color }, warm);
+        assert!((ev.e.color_temperature - 2700.0).abs() < 50.0);
+    }
+
+    #[test]
     fn ambient_light_service_properties_report_interval_and_xyz_delivery() {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -10241,6 +10273,18 @@ mod tests {
         assert_eq!(reading.sequence, 1);
         assert_eq!(reading.xyz, [190.1, 200.0, 217.8]);
         assert_eq!(reading.timestamp, 987_654_321);
+
+        // Keep the raw reading for auto-brightness and subscribers that attach in darkness.
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kSensor,
+            a: hostlink::kAmbientLight as u32,
+            time_ns: 987_654_322,
+            ..Default::default()
+        });
+        // SAFETY: the same isolated shared slot as above.
+        let dark = unsafe { (**g_environment.get()).latest[0] };
+        assert_eq!(dark.sequence, 2);
+        assert_eq!(dark.xyz, [0.0; 3]);
 
         {
             let mut st = hid_lock();

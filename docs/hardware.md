@@ -4761,6 +4761,15 @@ Details and the phone test: `runtime/bridges/brightness/README.md`, `drivers/bri
 per-VRR brightness/gamma banks and HBM↔refresh coupling (why a 120 Hz jump can flicker without both banks eager):
 `docs/s24u-firmware-mining.md` §1.3.
 
+In [report 467](https://github.com/akshaynexus/OneiOS/issues/467) the Galaxy S24 Ultra's
+front sensor first reported 0.000 lux. At zero the XYZ triplet has no chromaticity.
+Native iKernel now supplies D65 at one millilux in the HID colour fields alone. The
+illuminance, integer level, raw reading and auto-brightness input remain zero. Even
+sub-lux readings with real colour keep their original XYZ. Host-tested only. Stage
+the updated `bin/ikernel` and compare True Tone in darkness and daylight with Night
+Shift off. Check `brightness/als: first ALS reading`, `HID ambient light sensor (XYZ)`
+and `display colour matrix`, then verify the white point and auto-brightness on the panel.
+
 ### The phone
 
 - Panel: `E3_S6E3HAF_AMB679FN01`, command mode, `qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_dcs"`,
