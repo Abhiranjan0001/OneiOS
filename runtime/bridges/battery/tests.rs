@@ -374,6 +374,11 @@ impl Heard {
         }
         false
     }
+    /// Whether a report for which `done` holds came within 2 s of report `from`, after at most one other: two node
+    /// writes are two steps, and a poll between them reports the state in between (plugged, still Discharging).
+    fn wait_for(&self, from: usize, done: impl Fn(&Sample) -> bool) -> bool {
+        (self.wait(from + 1) && done(&self.last())) || (self.wait(from + 2) && done(&self.last()))
+    }
 }
 
 fn ms(n: u64) {
@@ -453,16 +458,12 @@ fn session_on_charger() {
 
     write_node(r0, "usb", "online", "0\n");
     write_node(r0, "battery", "status", "Discharging\n");
-    assert!(heard.wait(1));
-    let last = heard.last();
-    assert!(!last.plugged && !last.full && !last.charging);
+    assert!(heard.wait_for(0, |s| !s.plugged && !s.full && !s.charging), "{:?}", heard.last());
 
     let n = heard.count();
     write_node(r0, "usb", "online", "1\n");
     write_node(r0, "battery", "status", "Charging\n");
-    assert!(heard.wait(n + 1));
-    let last = heard.last();
-    assert!(last.plugged && last.charging);
+    assert!(heard.wait_for(n, |s| s.plugged && s.charging), "{:?}", heard.last());
     let n = heard.count();
     ms(60);
     assert_eq!(heard.count(), n); // one report per change
