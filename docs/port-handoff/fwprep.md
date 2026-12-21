@@ -1,5 +1,24 @@
 # Firmware preparation port
 
+## December 21 cache and registry checks
+
+Rust now checks [v5 slide chains](https://github.com/tiann/iDroid/commit/e3042914)
+against the source mapping and bounds the page table by its declared length.
+It rejects [truncated final property padding](https://github.com/tiann/iDroid/commit/ed5890e1)
+in a DeviceTree, including placeholder properties.
+
+After a successful [registry refresh](https://github.com/tiann/iDroid/commit/0800a4db),
+`fwprep registry -root DIR` removes stale MobileGestalt files from the mobile account
+and SystemGroup containers. It skips linked directories, linked files and non-files.
+The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-3. The previous generation
+keeps a valid customised registry byte for byte. Only its cache and stamp change.
+Older versions regenerate from a retained or supplied DeviceTree or migrate a legacy
+registry. A corrupt registry cannot pass on its stamp alone.
+
+Host only, not booted. In `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep`
+passed 172 tests, including a jump into a neighbouring mapping, short padding, a
+corrupt registry with a current stamp, camera service preservation and linked caches.
+
 ## A. AEA and small modules
 
 Slice A is complete.

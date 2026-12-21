@@ -5090,6 +5090,11 @@ instead of overwriting it. See [camera deployment](../../docs/building.md#updati
 
 ### Native iDroid and Metal source selection
 
+Rust `fwprep registry -root DIR [DEVICETREE]` checks both the registry and its stamp.
+Supply the tree if the retained copy cannot restore a corrupt registry.
+[Firmware preparation](../../docs/port-handoff/fwprep.md) covers cache invalidation and the
+slide and DeviceTree checks.
+
 `oneios-tool build ikernel ref`, `fwprep --fwprep-ref` and the upstream guest helpers
 use [iDroid 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851).
 For `build ikernel guest --guest-parts tests` the Linux xtool SDK builds

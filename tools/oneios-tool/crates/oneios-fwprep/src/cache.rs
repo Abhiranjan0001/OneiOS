@@ -184,12 +184,11 @@ fn plain_mappings(b: &[u8]) -> Result<Vec<Mapping>> {
 }
 
 fn apply_slide_v5(b: &mut [u8], m: Mapping) -> Result<usize> {
-    let len = b.len() as u64;
-    if m.sfoff > len {
+    if !m.in_file(b) {
         return Err(errorf!("slide info out of range (mapping at {:#x})", m.addr));
     }
     let s_off = m.sfoff as usize;
-    let s_len = b.len() - s_off;
+    let s_len = m.sfsize;
     if s_len < 24 {
         return Err(errorf!("short slide info (mapping at {:#x})", m.addr));
     }
@@ -199,10 +198,15 @@ fn apply_slide_v5(b: &mut [u8], m: Mapping) -> Result<usize> {
     if version != 5 {
         return Err(errorf!("slide info v{version} not handled (mapping at {:#x})", m.addr));
     }
-    if u64::from(count) * 2 + 24 > s_len as u64 {
+    if page_size == 0 {
+        return Err(errorf!("slide info page size is zero (mapping at {:#x})", m.addr));
+    }
+    if u64::from(count) * 2 + 24 > s_len {
         return Err(errorf!("slide info page table out of range (mapping at {:#x})", m.addr));
     }
     let value_add = u64_le(b, s_off + 16);
+    // A malformed chain must never write through to the next mapping or slide table.
+    let end = m.foff + m.size;
     let mut fixed = 0usize;
     for page in 0..count {
         let start = u16_le(b, s_off + 24 + (page as usize) * 2);
@@ -215,7 +219,7 @@ fn apply_slide_v5(b: &mut [u8], m: Mapping) -> Result<usize> {
             return Err(errorf!("rebase chain out of range (mapping at {:#x})", m.addr));
         };
         loop {
-            if loc > len || len - loc < 8 {
+            if loc > end || end - loc < 8 {
                 return Err(errorf!("rebase chain out of range (mapping at {:#x})", m.addr));
             }
             let raw = u64_le(b, loc as usize);
@@ -1014,6 +1018,41 @@ mod tests {
     use super::*;
     use crate::util::testutil::TempDir;
     use crate::util::write_file;
+
+    #[test]
+    fn slide_v5_stays_inside_its_mapping_and_slide_table() {
+        // Both mappings and extra table bytes are inside the file. The first
+        // mapping must never treat any of those neighbouring bytes as its own.
+        let m = Mapping { foff: 32, size: 16, sfoff: 0, sfsize: 26, ..Mapping::default() };
+        let mut file = [0u8; 80];
+        put_u32_le(&mut file, 0, 5);
+        put_u32_le(&mut file, 4, 16);
+        put_u32_le(&mut file, 8, 1);
+        put_u64_le(&mut file, 16, 0x1000);
+        put_u64_le(&mut file, 32, (1 << 52) | 5);
+        put_u64_le(&mut file, 40, (1 << 63) | 12);
+        file[48..].fill(0xff);
+        let mut valid = file;
+        assert_eq!(apply_slide_v5(&mut valid, m).unwrap(), 2);
+        assert_eq!(u64_le(&valid, 32), 0x1005);
+        assert_eq!(u64_le(&valid, 40), 0x100c);
+        for (field, value) in [(4, 0), (8, 2), (24, 9), (24, 16)] {
+            let mut bad = file;
+            put_u32_le(&mut bad, field, value);
+            let before = bad;
+            assert!(apply_slide_v5(&mut bad, m).is_err());
+            assert_eq!(bad, before);
+        }
+        let mut jumped = file;
+        put_u64_le(&mut jumped, 32, 2 << 52);
+        assert!(apply_slide_v5(&mut jumped, m).is_err());
+        assert_eq!(jumped[48..], file[48..]);
+        let mut page = file;
+        put_u32_le(&mut page, 8, 2);
+        put_u32_le(&mut page, 24, u32::from(PAGE_ATTR_NO_REBASE));
+        assert!(apply_slide_v5(&mut page, Mapping { sfsize: 28, ..m }).is_err());
+        assert_eq!(page[32..], file[32..]);
+    }
 
     // Encodings from the assembler (clang -arch arm64e).
     const PAUTH_CASES: &[(&str, u32, u32)] = &[

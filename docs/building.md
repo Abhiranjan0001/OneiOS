@@ -2657,6 +2657,11 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+The Rust [firmware preparer](port-handoff/fwprep.md) validates DeviceTree padding and
+the bounds of each cache slide table and mapping. `out/ikernel/host/fwprep registry -root DIR`
+repairs missing or corrupt registries from the retained DeviceTree. A successful refresh
+invalidates stale MobileGestalt files. An up-to-date root keeps its regenerated caches.
+
 `oneios-tool image patches --stage DIR` retains the 16-row format. Its `conf` row
 includes `sheng-gpu-addon=0` and service sources staged with `--disable-sapd`.
 See [native service checks](sapd.md) for the expected rows before and after a kit is staged.
