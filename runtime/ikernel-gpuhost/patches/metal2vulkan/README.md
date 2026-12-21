@@ -49,3 +49,11 @@ RUSTFLAGS="--cfg m2v_gpu" cargo test --lib -p metal2vulkan-runtime tests::imageb
 Phone not booted. After staging the rebuilt iKernel GPU runtime, exercise camera
 capture and check for successful output and no pipeline or dispatch refusals for
 `H13FastPostDemosaicProc::postDemosaicProcStage_dotFix` in the Reims log.
+
+## Driver selection
+
+[0029](0029-table-mali-subpass-ordering.patch) moves the existing proprietary
+Mali subpass ordering check into the driver table. It preserves all driver
+versions and the rasterization-order capability gate. The driver table tests
+cover the selection. The source check `tests::one_path` now passes without
+an exception. Host-tested only.
