@@ -446,6 +446,13 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             let cred = &*proc::cred();
             d::set_owner(Some(host_path), fd, cred.euid, cred.egid, true, true);
         }
+        if fd >= 0 && matches!(host_path.to_bytes(), b"/dev/ptmx" | b"/dev/pts/ptmx") {
+            let mut ptn = 0u32;
+            if ioctl(fd, 0x80045430u32 as _, &mut ptn as *mut u32) == 0 {
+                // devpts recycles numbers after the master and slave close.
+                proc::set_pty_owner(ptn, None);
+            }
+        }
         ilog!(kPath, "open %s -> %d", host_path.as_ptr(), fd);
         host(fd)
     }
@@ -1107,6 +1114,7 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 // The host's refusal varies, so anything else open is ENOTTY.
                 let mut ptn = 0u32;
                 if ioctl(fd, 0x80045430u32 as _, &mut ptn as *mut u32) == 0 {
+                    proc::set_pty_owner(ptn, Some(proc::cred_copy().ruid));
                     return Sys::ok(0);
                 }
                 return Sys::fail(if fcntl(fd, F_GETFD) < 0 { d::EBADF_ } else { d::ENOTTY_ });

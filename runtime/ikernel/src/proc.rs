@@ -283,6 +283,7 @@ struct Table {
     stack_logs: AtomicU32,          // bumped when a thread asked for its stack has logged it
     events: AtomicU32,              // bumped on every process event; slot 0's process watcher sleeps on it
     slots: [*mut c_void; 8],        // shared kernel objects other modules keep (by name below)
+    pty_owners: [AtomicU32; 1024],  // guest real uid + 1, zero until TIOCPTYGRANT
     next_pid: i32,
     pressure_note: AtomicU32,
     mem_level: AtomicI32, // host memory pressure for every guest process (in the arena,
@@ -884,6 +885,23 @@ pub fn linux_signal_to_darwin(sig: c_int) -> c_int {
 
 const kSlotNames: [Option<&CStr>; 8] =
     [Some(c"personas"), Some(c"fileports"), Some(c"audit"), Some(c"necp-offers"), None, None, None, None];
+
+pub(crate) fn set_pty_owner(number: u32, owner: Option<u32>) {
+    // SAFETY: the shared process table is initialized before guest opens.
+    let owners = unsafe { &(*table_ptr()).pty_owners };
+    if let Some(slot) = owners.get(number as usize) {
+        slot.store(owner.map_or(0, |uid| uid.wrapping_add(1)), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn pty_owner(number: u32) -> u32 {
+    // SAFETY: same shared table, never a host chown.
+    let owners = unsafe { &(*table_ptr()).pty_owners };
+    owners
+        .get(number as usize)
+        .and_then(|owner| owner.load(Ordering::Relaxed).checked_sub(1))
+        .unwrap_or_else(|| cred_copy().ruid)
+}
 
 /// A kernel object shared by every process, created in the first one (names are fixed in
 /// proc.cpp: "personas").

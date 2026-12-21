@@ -833,6 +833,48 @@ mod tests {
 
     /// iDroid #3515 to #3524: the checks XNU makes before it looks at a name or a buffer.
     #[test]
+    fn pty_grant_uses_guest_real_user_and_recycled_pairs_start_ungranted() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let _root = test_root();
+        let open = |s: &CStr| {
+            let r = syscall(B_open, &[s.as_ptr() as u64, (darwin::O_NOCTTY_ | 2) as u64, 0]);
+            assert_eq!(r.err, 0);
+            r.v0
+        };
+        // SAFETY: the isolated task alone owns these guest credentials and descriptors.
+        unsafe {
+            (*crate::proc::cred()).ruid = 501;
+            let master = open(c"/dev/ptmx");
+            let mut ptn = 0u32;
+            assert_eq!(libc::ioctl(master as c_int, 0x80045430u32 as _, &mut ptn), 0);
+            assert_eq!(syscall(B_ioctl, &[master, 0x20007454, 0]), Sys::ok(0));
+            assert_eq!(syscall(B_ioctl, &[master, 0x20007452, 0]), Sys::ok(0));
+            let mut name = [0u8; 128];
+            assert_eq!(syscall(B_ioctl, &[master, 0x40807453, name.as_mut_ptr() as u64]), Sys::ok(0));
+            let slave = open(cbuf(&name));
+            (*crate::proc::cred()).ruid = 502;
+            let mut st: darwin::stat64_ = core::mem::zeroed();
+            assert_eq!(syscall(B_fstat64, &[slave, &raw mut st as u64]), Sys::ok(0));
+            assert_eq!((st.uid, st.gid), (501, 4));
+            assert_eq!(syscall(B_stat64, &[name.as_ptr() as u64, &raw mut st as u64]), Sys::ok(0));
+            assert_eq!((st.uid, st.gid), (501, 4));
+            assert_eq!(crate::proc::pty_owner(u32::MAX), 502);
+            assert_eq!(syscall(B_close, &[slave]), Sys::ok(0));
+            assert_eq!(syscall(B_close, &[master]), Sys::ok(0));
+            let next = open(c"/dev/ptmx");
+            let mut new_number = 0u32;
+            assert_eq!(libc::ioctl(next as c_int, 0x80045430u32 as _, &mut new_number), 0);
+            assert_eq!(crate::proc::pty_owner(new_number), 502);
+            assert_eq!(syscall(B_close, &[next]), Sys::ok(0));
+        }
+    }
+
+    #[test]
     fn descriptors_and_flags_are_refused_as_xnu_refuses_them() {
         use crate::gen::*;
         use darwin::*;

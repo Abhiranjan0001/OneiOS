@@ -161,6 +161,15 @@ Host tests cover doubling, saturation, emergency reuse, reset, bounded eviction
 and extension selection. Android linked, no device comparison yet. Check repeated
 `ikernel: jetsam:` paths and intervals, memory level and the return log together.
 
+## Pseudoterminal ownership
+
+[iDroid #3836](https://github.com/tiann/iDroid/commit/af98ebaa)
+records TIOCPTYGRANT under the granting task's real user in the shared guest
+process table. A stat of the far end reports that user and group tty (4), even
+to another caller. A new master clears the recycled number. The host node and
+mode are untouched. Host tested with a real devpts pair and changed guest user,
+Android linked, no boot.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

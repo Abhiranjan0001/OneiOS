@@ -692,6 +692,11 @@ pub fn apply_guest_mode(
     if !need_owner && !need_mode {
         return;
     }
+    if need_owner && st.st_mode & libc::S_IFMT == libc::S_IFCHR && libc::major(st.st_rdev) == 136 {
+        st.st_uid = crate::proc::pty_owner(libc::minor(st.st_rdev) as u32);
+        st.st_gid = 4; // tty
+        return;
+    }
     if host_path.is_some() && is_immutable_system_path(host_path) {
         if need_owner {
             st.st_uid = 0;
