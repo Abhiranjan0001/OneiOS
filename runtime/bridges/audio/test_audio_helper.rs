@@ -671,7 +671,7 @@ impl Run {
 
 /// The guest: `seconds` of 240-frame periods, its clock `ppm` faster than the server's. A quiet sine, or digital
 /// silence (iOS's engine running with nothing to play). Every `mark_every`-th period is a marker (0: none). Every
-/// `late_every`-th period the guest's vCPU is late by `late` periods: they come back to back after it.
+/// `late_every` periods the guest's vCPU stalls for `late` periods, then catches up before the next block.
 #[derive(Clone, Copy, Default)]
 struct GuestPlay {
     seconds: f64,
@@ -694,7 +694,8 @@ impl Player {
         let mut phase = 0f64;
         let mut lost = 0u32; // periods of lateness so far (the schedule catches up)
         let mut pcm = vec![0i16; 480];
-        for n in 0..(g.seconds * 200.0) as u32 {
+        let periods = (g.seconds * 200.0) as u32;
+        for n in 0..periods {
             let mark = g.mark_every != 0 && n % g.mark_every == g.mark_every / 2 && self.marks_sent < MARKS;
             for i in 0..240 {
                 let v = if mark {
@@ -714,9 +715,11 @@ impl Player {
             }
             let h = AuHeader { kind: AU_PCM, output: 1, channels: 2, value: 240, ..Default::default() };
             send(run.guest.as_raw_fd(), &au_message(h, &pcm));
-            // Late: nothing for `late` periods, then those come back to back (the schedule is absolute).
-            let next = if g.late_every != 0 && n % g.late_every == g.late_every - 1 {
+            // Stall halfway through each block. A stall after the very last packet shifted the next
+            // play() by 40 ms without sending the catch-up packets. That polluted its quiet window.
+            let next = if g.late_every != 0 && n % g.late_every == (g.late_every - 1) / 2 {
                 lost = g.late;
+                assert!(lost < periods - n, "synthetic stall must fit its catch-up packets");
                 start + f64::from(n + 1 + lost) * period
             } else if lost != 0 {
                 lost -= 1;
@@ -727,6 +730,7 @@ impl Player {
             sleep_until(next);
             self.fake.late(time::monotonic_s() - next);
         }
+        assert_eq!(lost, 0, "synthetic guest did not catch up before the next playback phase");
     }
 
     fn play(&mut self, run: &Run, seconds: f64, ppm: f64) {

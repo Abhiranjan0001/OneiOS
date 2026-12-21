@@ -79,6 +79,9 @@ The native Skywalk read filter checks for slots consumed directly in shared memo
 Once the ring and pending queue are both empty it drains the stale notification under
 the channel lock before rearming the read filter. A defunct channel still delivers EOF.
 
+The speaker latency regression in `audio/test_audio_helper.rs` covers both mixer and exclusive MMAP
+playback. The simulated guest must send its full backlog before the on-time recovery phase.
+
 The Bluetooth bridge clears its connection and LE state on successful HCI Reset completion.
 The hosted Wonder bridge reserves queue space for an AWDL disable command during saturation,
 while bridge shutdown takes priority over queued commands.

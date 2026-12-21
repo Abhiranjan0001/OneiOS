@@ -3372,6 +3372,11 @@ expected; the helper's `speaker open` line says it (`sharing exclusive, mmap 1, 
 - The phone check: `bridgectl audio-loop` (runtime/bridges/README.md, "On the phone"): clicks into the helper, heard
   by the microphone: the round trip bounds the speaker's part from above.
 
+The Rust speaker test (`audio::test_audio_helper::audio_helper`) inserts four 40 ms stalls in two seconds
+of playback on both the mixer and exclusive MMAP paths. Each stall starts midway through a half-second
+block so all eight late packets can catch up before the six seconds of on-time playback. The test
+checks that the playback target rises during underruns and decays once packet arrivals settle.
+
 **Tested on the PC** (the C's `runtime/bridges/tests/test_audio_helper.c`, 20219 checks, 0 failed; the box had a load of 12-40
 on 4 CPUs from other agents' qemu boots and builds, so every timing check was skipped with its line and the figures
 below are under that load): a fake HAL with MMAP exclusive (burst 192 taken at once every 4 ms, a timestamp 240
