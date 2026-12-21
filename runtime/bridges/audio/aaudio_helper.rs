@@ -8,8 +8,9 @@
 //! level: the frames in the ring plus those AAudio holds and its server has not read yet.
 //! Native IDAU playback (AU_START_PASSTHROUGH) keeps the samples and their spacing intact. AAudio consumes silence
 //! until its first read, so a dead MMAP stream cannot swallow the start of a sound. The writer sends even a partial
-//! chunk unchanged and only supplies silence during priming and starvation. The drift and silence policies below apply to
-//! hosted virtio-snd, which runs on its own clock.
+//! chunk unchanged. After the endpoint drains, it bridges short gaps with silence, then pauses AAudio and sleeps
+//! until more PCM arrives (ONEIOS_AUDIO_NATIVE_IDLE=0 keeps continuous playback). The drift and silence policies
+//! below apply to hosted virtio-snd, which runs on its own clock.
 //!   - The server's pulls: a normal mixer track is read by AudioFlinger's mixer a whole mixer period at a time
 //!     (AAudioStream_getFramesRead jumps by it: 1600 frames, 33 ms, on the phone's primary output [I]), and the mixer
 //!     takes a track's frames only when it holds a whole period. The writer watches the jumps: their size (the median
@@ -109,6 +110,7 @@
 #[path = "speaker_handoff.rs"]
 mod speaker_handoff;
 
+use super::idle::NativeIdle;
 use super::proto::{
     AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_NATIVE_LEVEL_PCM, AU_PCM, AU_PREPARE_INPUT, AU_PROBE, AU_START,
     AU_START_PASSTHROUGH, AU_STATE, AU_STOP, AU_TOLD,
@@ -194,6 +196,11 @@ pub trait AAudio: Send + Sync {
 pub trait AStream: Send + Sync {
     fn request_start(&self) -> i32;
     fn request_stop(&self) -> i32;
+    /// Speaker writer only. True means PAUSED, false leaves an unsupported route running.
+    /// An uncertain transition or lost route needs a fresh stream on the next packet.
+    fn pause_output(&self) -> Result<bool, i32> {
+        Ok(false)
+    }
     /// A stream may be reused only after a confirmed STOP, with the reader joined.
     fn input_stopped(&self) -> bool {
         false
@@ -246,6 +253,12 @@ enum Start {
     PrefillProbe,
     Passthrough,
     ResumePassthrough,
+}
+
+enum SpeakerResume {
+    PauseUnsupported,
+    Started { read_before_start: i64 },
+    Exit,
 }
 
 struct MicOpen {
@@ -371,6 +384,8 @@ pub struct Settings {
     /// ONEIOS_AUDIO_BURSTS; 0: the buffer follows the need (buffer_fit)
     pub buffer_bursts: u32,
     pub linger_s: u32,
+    /// Pause a drained native speaker between bursts. Independent of hosted STOP linger.
+    pub native_idle: bool,
     /// ONEIOS_AUDIO_UCLAMP (0..1024; 0: none)
     pub uclamp_min: u32,
     /// ONEIOS_AUDIO_PERF=none: NONE
@@ -405,6 +420,7 @@ impl Settings {
             target_decay_s: env_ms("ONEIOS_AUDIO_TARGET_DECAY_S", 20, 1, 3600),
             buffer_bursts: env_ms("ONEIOS_AUDIO_BURSTS", 0, 1, 8),
             linger_s: env_ms("ONEIOS_AUDIO_LINGER_S", 60, 0, 600),
+            native_idle: std::env::var("ONEIOS_AUDIO_NATIVE_IDLE").as_deref() != Ok("0"),
             uclamp_min: env_ms("ONEIOS_AUDIO_UCLAMP", 512, 0, 1024),
             perf_mode: if perf == "none" { PERF_NONE } else { PERF_LOW_LATENCY },
             mmap_want: match mmap.as_str() {
@@ -423,6 +439,7 @@ impl Settings {
 pub struct OutStats {
     pub r#in: u64,
     pub played: u64,
+    pub idle_pauses: u64,
     pub underruns: u64,
     pub overflows: u64,
     pub dropped: u64,
@@ -1684,7 +1701,7 @@ impl Helper {
         eprintln!(
             "oneios-audio: speaker {when}: {:.1} s, {} frames in, {} played, {} underruns, {} overflows ({} frames \
              dropped), slips +{}/-{}, {} frames of silence cut, ring {} ms ({}..{}, target {}, peak {}), margin {} ms, \
-             {pulled}, AAudio {} ms queued, {xruns} xruns; latency about {} ms; {e2e}; {signal}",
+             {pulled}, AAudio {} ms queued, {xruns} xruns; latency about {} ms; {e2e}; {signal}; {} idle pauses",
             time::monotonic_s() - started,
             s.r#in,
             s.played,
@@ -1701,7 +1718,8 @@ impl Helper {
             frames_ms(s.target_peak.max(aim)),
             s.margin * 1000 / RATE as i32,
             ms_of(queued),
-            ms_of(queued.map(|q| q + i64::from(fill)))
+            ms_of(queued.map(|q| q + i64::from(fill))),
+            s.idle_pauses
         );
     }
 
@@ -1718,6 +1736,43 @@ impl Helper {
         d.stream.set_buffer_size(if capacity > 0 && frames > capacity { capacity } else { frames });
     }
 
+    /// The native link remains open between sounds. Only the writer changes playback state.
+    /// Never hold the ring across a HAL transition. A packet that races the pause stays queued,
+    /// and teardown clears run and wakes the same condition before joining the writer.
+    fn park_native_speaker(&self, d: &Dir) -> SpeakerResume {
+        let paused = d.stream.pause_output();
+        if paused == Ok(false) {
+            return SpeakerResume::PauseUnsupported;
+        }
+        let mut r = self.ring();
+        if paused.is_ok() {
+            r.stats.idle_pauses += 1;
+        }
+        let mut r = self
+            .ring_more
+            .wait_while(r, |r| r.count == 0 && d.run.load(Ordering::Acquire))
+            .unwrap_or_else(PoisonError::into_inner);
+        if !d.run.load(Ordering::Acquire) {
+            return SpeakerResume::Exit;
+        }
+        r.consuming = false;
+        drop(r);
+        // Pause preserves the buffer, which contains only our silence. A stale read counter
+        // from the previous burst cannot establish that a resumed route is consuming PCM.
+        let read_before_start = d.stream.frames_read();
+        let rc = match paused {
+            Ok(_) => d.stream.request_start(),
+            Err(error) => error,
+        };
+        if rc != AAUDIO_OK {
+            eprintln!("oneios-audio: speaker: idle transition failed ({}), reconnecting", self.aaudio.result_text(rc));
+            self.ring().reopen = Reopen::Reconnect;
+            return SpeakerResume::Exit;
+        }
+        demote_realtime();
+        SpeakerResume::Started { read_before_start }
+    }
+
     /// The writer moves CHUNK frames at a time from the ring to AAudio (a blocking write: the server paces it). It
     /// waits while the ring has less than a chunk and AAudio still holds what its next pull needs; only when AAudio is
     /// about to run dry does it play what the ring has and silence for the rest (an underrun), and prime again.
@@ -1725,6 +1780,8 @@ impl Helper {
     /// target); the guest's audio starts on that level, so the pull after it still finds a margin of the target.
     fn writer(self: Arc<Helper>, d: Arc<Dir>) {
         let passthrough = self.ring().passthrough;
+        let mut native_idle = (passthrough && self.settings.native_idle).then(NativeIdle::default);
+        let mut resume_read: Option<i64> = None;
         // Positions in this stream of guest audio still in flight. The original PCM remains just behind
         // the ring head. Keep positions only, so an MMAP stall can rewind past a partial write and any
         // earlier writes the DSP never took, excluding the silence supplied by the helper.
@@ -1791,6 +1848,11 @@ impl Helper {
                     );
                     break;
                 }
+                if resume_read.is_some() && now - read_moved >= 1.0 {
+                    r.reopen = Reopen::Reconnect;
+                    eprintln!("oneios-audio: speaker: mixer did not resume in 1 s, reconnecting");
+                    break;
+                }
             }
             let (mut take, mut length) = (0u32, CHUNK);
             let (mut play, mut cut, mut discontinuity) = (false, false, false);
@@ -1831,7 +1893,15 @@ impl Helper {
                 (level, reference, settled, phase_chunks) = (-1.0, -1.0, 0, 0);
             }
             let ahead_v = ahead.unwrap_or(-1);
-            let taken = read > 0;
+            // A HAL that resets its position on restart must advance from the new position.
+            // A downward correction to an interpolated count is not a fresh read either.
+            if let Some(before) = &mut resume_read {
+                *before = (*before).min(read.max(0));
+            }
+            let taken = read > 0 && resume_read != Some(read);
+            if taken {
+                resume_read = None;
+            }
             if taken && !r.consuming {
                 r.allowance = r.count; // the stall is over: what it left is the allowance
             }
@@ -1909,6 +1979,32 @@ impl Helper {
             if passthrough {
                 while pending.front().is_some_and(|span| span.end <= read) {
                     pending.pop_front();
+                }
+                // A short IDAU sound can end in a partial chunk. The ring drains as soon as
+                // we write it, while the endpoint can still have the entire sound queued.
+                if native_idle
+                    .as_mut()
+                    .is_some_and(|policy| policy.should_pause((now * 1000.0) as u64, count == 0 && pending.is_empty()))
+                {
+                    r.priming = true;
+                    r.clock = GuestClock::default();
+                    drop(r);
+                    match self.park_native_speaker(&d) {
+                        SpeakerResume::Exit => break,
+                        SpeakerResume::PauseUnsupported => native_idle = None,
+                        SpeakerResume::Started { read_before_start } => {
+                            // Neither the pause nor the previous burst is evidence of a DSP stall.
+                            // Rebuild pull timing and wait for a new read before consuming the ring.
+                            read_seen = read_before_start;
+                            resume_read = Some(read_before_start);
+                            read_moved = time::monotonic_s();
+                            quiet_since = read_moved;
+                            prime_since = None;
+                            xruns_seen = d.stream.xrun_count();
+                            self.ring().pulls = Pulls::reset(read_before_start);
+                        }
+                    }
+                    continue;
                 }
                 // A mixer empties a whole period at once. An empty queue right after that read still
                 // leaves a period for the next guest packet. Allow it until one chunk before the next
@@ -2189,6 +2285,11 @@ impl Helper {
                                 );
                                 break;
                             }
+                            if resume_read.is_some() && time::monotonic_s() - read_moved >= 1.0 {
+                                r.reopen = Reopen::Reconnect;
+                                eprintln!("oneios-audio: speaker: no mixer write after resume, reconnecting");
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -2386,7 +2487,7 @@ impl Helper {
         *locked(if output { &self.out } else { &self.inp }) = None;
     }
 
-    /// The guest's STOP of the speaker: the stream plays silence and stays open for linger_s.
+    /// The guest's STOP keeps the speaker open for linger_s. Native playback can pause in place.
     fn pause_output(&self) {
         if self.dir(true).is_none() || !self.ring().guest_on {
             return;
@@ -2806,11 +2907,12 @@ impl Helper {
                 }
                 continue;
             }
-            let active_native_mmap = {
+            let watch_output = {
                 let r = self.ring();
-                r.passthrough && r.continuous && (!r.consuming || !r.priming || r.count != 0)
+                // Watch for a failed restart while the first packet waits, even on a mixer.
+                r.passthrough && (r.count != 0 || (r.continuous && (!r.consuming || !r.priming)))
             };
-            let poll_ms = if active_native_mmap || self.dir(false).is_some() { 100 } else { 1000 };
+            let poll_ms = if watch_output || self.dir(false).is_some() { 100 } else { 1000 };
             let mut wait = libc::pollfd { fd: self.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
             let polled = unsafe { libc::poll(&mut wait, 1, poll_ms) };

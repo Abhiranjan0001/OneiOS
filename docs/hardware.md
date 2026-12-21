@@ -3003,6 +3003,32 @@ The sender now starts independently of the read-only index query and retains pen
 recovery work. See [Safari and AirPlay playback](port-handoff/boot45-playback.md)
 for the separate media cache and renderer waits.
 
+#### Quiet gaps between native sounds
+
+The S24 Ultra session 63 reports exactly 5,846,656 frames received and played from
+260.1 through 330.1 seconds (lines 3847–4227). The S23 Ultra session 65 reports
+1,778,560 from 140 through 200 seconds (lines 2530–2747). The guest kept its
+audio connection open. The writer continued feeding the speaker zeros throughout
+those gaps. The logs establish idle work, with no measurement of its battery cost.
+
+The native speaker now follows [iDroid's adaptive hold](https://github.com/tiann/iDroid/commit/da4f736ebc0d18e68e463d761e6854774899435f).
+Once the last guest frame has left the ring and Android has read it, the writer
+allows 100 ms for the next sound. Closely spaced bursts can raise the hold to
+400 ms. It then [pauses AAudio](https://developer.android.com/ndk/guides/audio/aaudio/aaudio)
+and waits for a packet or shutdown. Guest silence inside a packet still plays.
+The next burst uses the same output stream and waits for a fresh read before
+releasing the first samples. A failed restart leaves the samples queued for
+reconnection. This changes neither microphone demand nor hosted virtio-snd.
+
+Host-tested only, not booted. The host test reproduced continuous silent output
+before the fix. It now preserves the first stereo pair after a pause, including
+on a failed restart, a stalled DSP and a stalled mixer. On device, update
+`bin/oneios-audio`, play two short
+sounds a minute apart and compare the final `idle pauses`, played frames and drops
+with `ikernel: audio link ended`. Listen for the end of the first sound and start of
+the second, then verify One UI volume on return. Set `ONEIOS_AUDIO_NATIVE_IDLE=0`
+to retain continuous output for a route comparison.
+
 ### The phone [F]
 
 - One ALSA card, `pineapple-mtp-snd-card`. Codec WCD939x (`qcom,wcd939x-codec`, DT line 24679; modules

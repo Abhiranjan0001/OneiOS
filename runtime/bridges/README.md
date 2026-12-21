@@ -286,10 +286,18 @@ unscaled stereo with IDVL f32 bits in value. Only the receive loop can take or r
 the detached diagnostics worker never writes. Test with `cargo test -p onebridges --lib speaker_handoff`.
 
 Native playback targets 32 ms by default (`ONEIOS_AUDIO_TARGET_MS` overrides it). Its initial ring holds
-72,000 stereo frames (1.5 seconds) for bursts. The writer supplies silence while priming and after the
-queue runs dry. A stalled MMAP stream reopens on the mixer and requeues guest frames the server has
+72,000 stereo frames (1.5 seconds) for bursts. The writer supplies silence while priming and to cover
+short gaps. A stalled MMAP stream reopens on the mixer and requeues guest frames the server has
 yet to read. On native reopen the ring can grow by up to 24,000 frames to accommodate that tail without
 changing the playback target. A route change can still leave a gap and delay the queued audio.
+
+After Android reads the last guest frame, the [native idle policy](../../docs/hardware.md#quiet-gaps-between-native-sounds)
+holds the speaker for 100–400 ms. A restart during that hold or within two seconds of a pause
+doubles the next hold. Five seconds of stable playback halves it. Longer pauses reset it to
+100 ms. The writer waits on the ring condition with no timer after a confirmed pause. A route
+that refuses pause continues playing. `ONEIOS_AUDIO_NATIVE_IDLE=0` keeps the old continuous
+output. Hosted STOP linger is independent. Run `cargo test --locked -p onebridges --lib -- audio::idle:: native_idle`
+in `runtime/` to exercise the policy and both output paths.
 
 The native writer starts without waiting for Android's read-only volume report. The helper
 allows only one outstanding report across stream reopens. A new guest START keeps any
