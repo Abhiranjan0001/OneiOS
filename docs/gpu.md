@@ -2523,7 +2523,7 @@ and refuses to go on if the arm64e code holds an address the file does not name.
 
 **On a CI runner (2026-12-21).** `.github/workflows/metal-hooks.yml` does the same reading on GitHub's Linux
 runner, for a build whose cache is on no machine of ours (first: iPadOS 27.3 24C69, for the Tab S9 compositor). It
-fetches the profile's SystemOS member with `build fetch --only systemos`, decrypts it with `image aea-decrypt`,
+fetches the profile's SystemOS member with `build fetch --only systemos` (which decrypts it),
 copies `System/Library/Caches/com.apple.dyld` out with `image apfs-copy` and runs `sym find --no-index`, `sym dis`,
 `sym cstr`, `sym ptrs` and `sym refs` for the symbols of this section. Only the text report (`metal-hooks-report`, kept 7
 days) leaves the runner; the hooks file is written from it by hand. It runs on a push that changes the workflow,

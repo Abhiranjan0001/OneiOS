@@ -1,7 +1,7 @@
 # Finds the QuartzCore addresses the NativeAdreno Metal plug-in's compositor path needs in one iPadOS build's
 # dyld shared cache (docs/gpu.md section 7, "The shared cache addresses"), the way
 # userland/metal/hooks/iPhone18,2-24B156.json was found, without a Mac or a mount: the IPSW's SystemOS cryptex is
-# fetched, decrypted and its cache copied out on the runner with oneios-tool, then read with oneios-tool sym.
+# fetched (and decrypted by the fetch) and its cache copied out on the runner with oneios-tool, then read with oneios-tool sym.
 # Only a text report of symbol addresses and the few instructions that read them is uploaded. No Apple file leaves the
 # runner, and the report is turned into userland/metal/hooks/<target>.json by hand.
 name: metal-hooks
@@ -53,12 +53,12 @@ jobs:
           sudo mkdir -p "$W"
           sudo chown "$(id -u):$(id -g)" "$W"
           df -h / /mnt
+          # The fetch decrypts the AEA member itself and checks the plain image against the profile.
           "$TOOL" build fetch --only systemos --indir "$W/ipsw" "$PROF"
-          M=$("$TOOL" image profile --members "$PROF" | awk -F'\t' '$1=="systemos"{print $3}')
-          "$TOOL" image aea-decrypt "$W/ipsw/$M" "$W/systemos.dmg" --profile "$PROF" --key-cache "$W/keys"
-          rm -f "$W/ipsw/$M"
-          "$TOOL" image apfs-copy "$W/systemos.dmg" System/Library/Caches/com.apple.dyld "$W/dsc"
-          rm -f "$W/systemos.dmg"
+          ls -la "$W/ipsw"
+          IMG=$(ls -S "$W"/ipsw/*.dmg | head -n 1)
+          "$TOOL" image apfs-copy "$IMG" System/Library/Caches/com.apple.dyld "$W/dsc"
+          rm -f "$W"/ipsw/*.dmg "$W"/ipsw/*.aea
           ls -la "$W/dsc" | head -40
       - name: Read QuartzCore's addresses
         run: |
