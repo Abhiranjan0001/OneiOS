@@ -344,6 +344,17 @@ impl<'a> NativeMetalBuild<'a> {
 
         let obj_dir = self.work.join("obj");
         fs::create_dir_all(&obj_dir)?;
+        // The SDK's <math.h> leaves INFINITY and NAN to <float.h>, which defines them from clang 20 (Apple's clang
+        // too); the Linux cross clang 19 has neither, so ir3_pipeline.cpp and Metal.h fail. Defined only when missing.
+        let compat_h = obj_dir.join("nm-compat.h");
+        fs::write(
+            &compat_h,
+            concat!(
+                "#include <math.h>\n",
+                "#ifndef INFINITY\n#define INFINITY __builtin_inff()\n#endif\n",
+                "#ifndef NAN\n#define NAN __builtin_nanf(\"\")\n#endif\n",
+            ),
+        )?;
 
         let pm4_dir = self.src.join("cpp/pm4-a740");
         let air_dir = self.src.join("cpp/air-to-nir");
@@ -383,9 +394,8 @@ impl<'a> NativeMetalBuild<'a> {
                 "-fstack-protector-strong".into(),
                 "-Wall".into(),
                 "-Wextra".into(),
-                // INFINITY: Apple's clang reaches <math.h> through the SDK headers, the Linux cross clang does not.
                 "-include".into(),
-                "math.h".into(),
+                compat_h.to_string_lossy().into_owned(),
                 "-DHAVE_FUNC_ATTRIBUTE_PACKED=1".into(),
                 "-DNM_AIR_HAS_MESA=1".into(),
                 "-DNDEBUG".into(),
@@ -454,7 +464,7 @@ impl<'a> NativeMetalBuild<'a> {
                 "-fobjc-arc".into(),
                 "-fno-objc-exceptions".into(),
                 "-include".into(),
-                "math.h".into(),
+                compat_h.to_string_lossy().into_owned(),
                 "-Wno-deprecated-declarations".into(),
                 format!("-I{}", schema_inc.display()),
                 format!("-I{}", pm4_dir.join("include").display()),
@@ -476,7 +486,7 @@ impl<'a> NativeMetalBuild<'a> {
             vec![
                 "-std=c++20".into(),
                 "-include".into(),
-                "math.h".into(),
+                compat_h.to_string_lossy().into_owned(),
                 "-O2".into(),
                 "-g".into(),
                 "-fstack-protector-strong".into(),
