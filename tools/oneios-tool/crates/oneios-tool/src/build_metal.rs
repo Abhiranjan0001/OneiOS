@@ -305,6 +305,14 @@ impl<'a> MetalBuild<'a> {
             {
                 continue;
             }
+            // iPad17,3 24C69 runs on iKernel only, whose backlight is its own (the samsung backend), not the hosted
+            // kernel's backlight display. BacklightMode.inc's NO to useSyncBrightnessTransactionForDisplay: sends
+            // CoreBrightness to Display.m's legacy path, where DisplayCreateWithCapabilitiesAndID asserts
+            // context.display: backboardd aborted at every start of the 2026-12-21 compositor session on SM-X710.
+            if self.target == metal::CLIENT_ONLY_TARGET && *include == "drivers/brightness/BacklightMode.inc" {
+                say(&format!("left out {include} for {}: iKernel keeps its own backlight path", self.target));
+                continue;
+            }
             append_file(&self.root.join(include), &plugin)?;
             say(&format!("staged {include}: {description}"));
         }

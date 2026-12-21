@@ -264,6 +264,21 @@ check that the home screen draws and updates, look for `native-adreno client
 N:` lines from backboardd's connection, and return to One UI. Set the
 switch back to `0` to restore the Reims compositor.
 
+The first tablet run (2026-12-21, runtime 0.99.31, 24C69) showed a blank
+screen. backboardd opened NativeAdreno and made one submit, then aborted at
+each start with `Assertion failed: (context.display), function
+DisplayCreateWithCapabilitiesAndID, file Display.m`. SpringBoard and then
+launchd aborted, and the session returned to One UI in place about 90 s
+after the switch. iOS's log (`oneios-tool ioslog show ... --proc backboardd`,
+run on the tablet with the runtime's own `bin/oneios-tool`) traced it to
+`drivers/brightness/BacklightMode.inc`, the hosted kernel's brightness fix.
+Its NO to CoreBrightness's `useSyncBrightnessTransactionForDisplay:` sends
+CoreBrightness to Display.m's legacy path. That path needs the hosted
+kernel's backlight display, which iKernel does not have. From runtime
+0.99.32 the 24C69 compositor add-on is built without that file. iKernel
+keeps its own backlight path, as in the Reims sessions, where the file is
+not loaded in backboardd. Not yet run on a tablet.
+
 The Android-side two-buffer readback passed on SM-X710. On 2026-12-21 the
 SM-X710 ran runtime 0.99.26 with iPadOS 27.3 (24C69): Calculator opened its
 native Metal device, imported and mapped a writable IOSurface, retired the
