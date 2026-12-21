@@ -1245,7 +1245,7 @@ mod tests {
                     nice: 4,
                     util_min: 0,
                     util_max: 1024,
-                    proc_comm: "cameracaptured".into(),
+                    proc_comm: "photoanalysisd".into(),
                 },
             ],
             false,
@@ -1256,6 +1256,32 @@ mod tests {
         backoff.update(0, 1_000_000_000);
         backoff.update(10, 2_000_000_000);
         assert!(ops.set_calls.lock().unwrap().is_empty());
+
+        // A positive-nice helper in these processes can still be on the critical path.
+        for (i, comm) in [
+            "MediaRemoteUI",
+            "mediaremoted",
+            "WidgetRenderer_Default",
+            "chronod",
+            "MobileSafari",
+            "com.apple.WebKit.GPU",
+            "cameracaptured",
+            "Camera",
+            "coreaudiod",
+            "avconferenced",
+        ]
+        .iter()
+        .enumerate()
+        {
+            ops.threads.lock().unwrap().push(BgThreadSched {
+                tid: 109 + i as i32,
+                policy: 0,
+                nice: 4,
+                util_min: 0,
+                util_max: 1024,
+                proc_comm: comm[..comm.len().min(15)].to_owned(),
+            });
+        }
 
         // Moderate (20) caps ONLY tids 107 & 108 to 512.
         backoff.update(20, 3_000_000_000);
@@ -1273,6 +1299,9 @@ mod tests {
         backoff.update(40, 5_000_000_000);
         assert_eq!(ops.util_max_of(107), 192);
         assert_eq!(ops.util_max_of(108), 192);
+        for tid in 109..119 {
+            assert_eq!(ops.util_max_of(tid), 1024);
+        }
 
         // Cooldown back to light (10) restores both background threads to 1024.
         backoff.update(10, 6_000_000_000);
