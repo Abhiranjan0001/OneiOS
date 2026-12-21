@@ -2950,9 +2950,12 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
 - Motion sensors (`sensors.rs`) use the same SSC worker as the environmental sensors.
   On Always On Display, the [active motion subscriptions](hardware.md#native-motion-during-always-on-display)
   select which streams stay open. A new `IDSR` during AOD takes effect without waking
-  the display. Full Off still pauses the hub and On restores the configured streams. Only
-  what iOS asks for with `IDSR`, at most at its interval (`IDTM` + `IDSN`); the accelerometer as the gravity vector in
-  g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla. Orientation (sensor 5) is sent when it changes, from
+  the display. Full Off still pauses the hub and On restores the configured streams.
+  If the brightness bridge declines AOD on an LCD or with `ONEIOS_AOD=0`,
+  the host applies Off to the sensor hub, GPU and control status. The bridge sends
+  only the motion samples requested with `IDSR`, at most at the requested rate
+  (`IDTM` + `IDSN`). The accelerometer gives the gravity vector in g (face up z = -1),
+  the gyroscope rad/s and the magnetometer microtesla. Orientation (sensor 5) is sent when it changes, from
   gravity with iDroid's 60-degree hysteresis, whenever iOS asks for it (backboardd does at boot), even with
   DeviceMotion off. From portrait or landscape, entering face-up or face-down requires two consecutive matching
   motion frames. First delivery, lift from flat and in-plane rotation remain immediate. DeviceMotion (`IDDM`) from a Mahony fusion of the accelerometer and gyroscope, at its interval.

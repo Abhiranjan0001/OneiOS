@@ -984,6 +984,8 @@ fn oled_aod_gating_and_three_state_power_transitions() {
     assert!(!display_on());
     assert!(!is_aod());
     assert!(trace.is("t:1,0 t:1,1 p:1") && get(&tsp, "enabled") == 1 && get(&panel, "brightness") == 1);
+    // The guest may still send an AOD level after the host declined AOD.
+    b.set_native(232, true, 0);
     b.display_power(DisplayPower::On, Some("wake-lcd"));
     ms(80);
     assert_eq!(display_power(), DisplayPower::On);
@@ -1087,16 +1089,39 @@ fn oled_aod_gating_and_three_state_power_transitions() {
     assert_eq!(Options::from_env().oled_aod, None);
     std::env::set_var("ONEIOS_AOD", "0");
     assert_eq!(Options::from_env().oled_aod, Some(false));
+    let (sent, received) = std::sync::mpsc::channel();
     let forced_off = Bright::open(&Options {
         backlight_dir: Some(tmp.0.clone()),
         touch_dir: Some(tmp.path("no-touch")),
         device_model: Some("SM-S928B".into()),
         oled_aod: Some(false),
         no_als: true,
+        trace: Some(Arc::new(move |event, value| {
+            if event == "panel" {
+                sent.send(value.parse::<u32>().unwrap()).unwrap();
+            }
+        })),
         ..Options::default()
     })
     .unwrap();
     assert!(!forced_off.info().aod_supported);
+    let next = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+    forced_off.set_native(FULL, true, 0);
+    assert_eq!(next(), 25500);
+    assert_eq!(forced_off.display_power(DisplayPower::Aod, Some("IDPW")), DisplayPower::Off);
+    assert_eq!(next(), 1);
+    forced_off.set_native(232, true, 0);
+    forced_off.display_aod(Some("brightness.sock"));
+    forced_off.display(true, Some("wake"));
+    assert_eq!(next(), 25500);
+    forced_off.display(false, Some("ordinary Off"));
+    assert_eq!(next(), 1);
+    forced_off.set_native(FULL / 2, true, 0);
+    assert_eq!(next(), map(FULL / 2, true, 1, 25500));
+    forced_off.display_aod(Some("blocked AOD from Off"));
+    assert_eq!(next(), 1);
+    forced_off.display(true, Some("wake"));
+    assert_eq!(next(), map(FULL / 2, true, 1, 25500));
     forced_off.close();
     std::env::set_var("ONEIOS_AOD", "1");
     assert_eq!(Options::from_env().oled_aod, Some(true));

@@ -6522,6 +6522,12 @@ The 1–127 test now dims to 2, honors a temporary cap of 0 and restores
 the original level on wake. Configured dim ceilings still take precedence.
 This is a simulated range, not a measurement of phone luminance.
 
+With `ONEIOS_AOD=0` or an LCD, the host declines AOD. A host replay
+found that a late linear 232 request then replaced the wake brightness
+of 25500 with 91. The bridge now ignores these clock updates while
+AOD is blocked, keeps the panel at its floor and restores the saved
+brightness on wake. This does not change ordinary Off requests.
+
 The [iKernel framebuffer](native-runtime.md#always-on-display-on-existing-v54-and-v68-registries)
 keeps the last surface during a lock while AOD is armed and accepts new clock
 frames. Guest VSync drops to 1 Hz, clock updates skip interactive Android

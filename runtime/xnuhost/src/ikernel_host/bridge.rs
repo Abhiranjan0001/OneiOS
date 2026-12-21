@@ -253,36 +253,37 @@ impl Bridge {
                 }
             }),
             Box::new(move |on, hz| {
-                let mode = super::panel::classify_power(on, hz);
+                use super::panel::PowerMode;
+                let mut mode = super::panel::classify_power(on, hz);
+                if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    match mode {
+                        PowerMode::Off => {
+                            b.display_power(bright::DisplayPower::Off, Some("ikernel IDPW"));
+                            b.set_output_cap(None);
+                        }
+                        PowerMode::Aod => {
+                            // LCD and explicitly disabled AOD use the same host idle path as Off.
+                            let applied = b.display_power(bright::DisplayPower::Aod, Some("ikernel IDPW (AOD)"));
+                            if applied == bright::DisplayPower::Off {
+                                mode = PowerMode::Off;
+                            }
+                        }
+                        PowerMode::On => {
+                            b.display_power(bright::DisplayPower::On, Some("ikernel IDPW"));
+                            b.set_output_cap(None);
+                        }
+                    }
+                }
                 power_rates.display(mode);
                 if let Some(c) = &control_power {
-                    let is_aod = matches!(mode, super::panel::PowerMode::Aod);
-                    let is_off = matches!(mode, super::panel::PowerMode::Off);
+                    let is_aod = matches!(mode, PowerMode::Aod);
+                    let is_off = matches!(mode, PowerMode::Off);
                     c.report(|r| {
                         r.display.aod = Some(is_aod);
                         if is_off {
                             r.display.fps = None;
                         }
                     });
-                }
-                match mode {
-                    super::panel::PowerMode::Off => {
-                        if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display_power(bright::DisplayPower::Off, Some("ikernel IDPW"));
-                            b.set_output_cap(None);
-                        }
-                    }
-                    super::panel::PowerMode::Aod => {
-                        if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display_power(bright::DisplayPower::Aod, Some("ikernel IDPW (AOD)"));
-                        }
-                    }
-                    super::panel::PowerMode::On => {
-                        if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display_power(bright::DisplayPower::On, Some("ikernel IDPW"));
-                            b.set_output_cap(None);
-                        }
-                    }
                 }
                 if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     k.on_display_power(mode);
