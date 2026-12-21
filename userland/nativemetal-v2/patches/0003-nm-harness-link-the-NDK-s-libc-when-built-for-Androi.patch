@@ -1,25 +1,26 @@
-From 949f997ee256eab59b066ceb8ae64d6db414894f Mon Sep 17 00:00:00 2001
+From eeb2dd76965266aac42ec4fd66bdd07fd58523a7 Mon Sep 17 00:00:00 2001
 From: Abhiranjan0001 <Abhiranjan0001@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 22:38:50 +0530
 Subject: [PATCH] nm-harness: link the NDK's libc++ when built for Android
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- rust/harness-host/build.rs | 4 ++++
- 1 file changed, 4 insertions(+)
+ rust/harness-host/build.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
 
 diff --git a/rust/harness-host/build.rs b/rust/harness-host/build.rs
-index e6f7873..72e2169 100644
+index e6f7873..7b7960b 100644
 --- a/rust/harness-host/build.rs
 +++ b/rust/harness-host/build.rs
-@@ -76,6 +76,10 @@ fn main() {
+@@ -76,6 +76,11 @@ fn main() {
      let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "linux".to_string());
      if target_os == "macos" {
          println!("cargo:rustc-link-lib=c++");
 +    } else if target_os == "android" {
 +        // The NDK ships LLVM libc++, not libstdc++: link it statically so the binary needs no libc++_shared.so.
-+        println!("cargo:rustc-link-lib=static=c++_static");
-+        println!("cargo:rustc-link-lib=static=c++abi");
++        // As linker arguments, the NDK's clang finds both in its own sysroot (rustc's `static=` would not).
++        println!("cargo:rustc-link-arg=-lc++_static");
++        println!("cargo:rustc-link-arg=-lc++abi");
      } else {
          println!("cargo:rustc-link-lib=stdc++");
      }
