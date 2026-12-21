@@ -1,5 +1,32 @@
 # Native screen mirroring and recording
 
+## Network policy handoff
+
+For the [iDroid sender](https://github.com/tiann/iDroid/commit/2ec513e1),
+[NECP](../../runtime/ikernel/src/bsd_net/delegation.rs) retains the original
+parameters on ADD (one to 2048 bytes). COPY_PARAMETERS returns the whole
+value without consuming notification state. CLAIM requires the guest
+unique ID in TLV 210, the same ID as `PROC_PIDUNIQIDENTIFIERINFO`.
+Only root or an executable carrying
+`com.apple.private.network.socket-delegate` can name another process.
+
+A local claim transfers the unread state, flows and the native socket
+aliases. An inherited descriptor shares its mapping. For other processes
+the session has 32 offers in a 72 KiB shared slot. Claiming one recreates
+the recipient's policy from the original parameters with an unread result.
+The producer reconciles the transfer on its next NECP call or route tick,
+even when the route and DNS haven't changed. Removal and last close
+withdraw offers. A dead producer's unclaimed offer cannot be redeemed.
+The existing Wi-Fi route, local-peer selection and QUIC checks still apply.
+
+From `runtime/ikernel`, `cargo test --offline --locked -- bsd_net:: proc::tests::process_table_lifecycle`
+passed 62 tests with four separate network fixture or benchmark cases ignored.
+This includes a real host fork through the guest process code, a shared
+descriptor, same-process socket aliases, denied delegation, offer capacity,
+cleanup and eventfd readiness. Android compilation passed. Host only,
+not booted. On a staged runtime, check AirPlay pairing, continued video and
+a clean second connection after the first sender disconnects.
+
 ## Video datagrams
 
 [iDroid's sender](https://github.com/tiann/iDroid/commit/2ec513e1)

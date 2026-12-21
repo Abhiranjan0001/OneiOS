@@ -20,6 +20,9 @@ use crate::sys::{dup3, errno, set_errno};
 use crate::trap::Sys;
 use crate::{bsd_if, kevent, lock, path, shm, vm};
 
+mod delegation;
+pub(crate) const NECP_OFFER_BYTES: usize = delegation::OFFER_BYTES;
+
 const INTERFACE_INDEX: u32 = bsd_if::IFINDEX_WIFI;
 const CELL_INTERFACE_INDEX: u32 = bsd_if::IFINDEX_CELL;
 const IP_OUT_IF: c_int = 0x25e0;
@@ -4866,8 +4869,10 @@ struct NecpInner {
     flow_updates: bool,
     routes: NecpRoutes,
     dns_hash: u32,
+    noffered: usize,
     client: [NecpClient; 4096],
     flow: [NecpFlow; 16384],
+    parameters: [delegation::Parameters; 4096],
 }
 
 #[repr(C)]
@@ -4967,7 +4972,13 @@ impl Drop for NecpMapped {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: self.0 was returned by mmap(size_of::<NecpState>()).
-            unsafe { munmap(self.0.cast(), size_of::<NecpState>()) };
+            unsafe {
+                {
+                    let _hold = shm::Hold::new(&(*self.0).lock);
+                    (*self.0).inner.withdraw_all();
+                }
+                munmap(self.0.cast(), size_of::<NecpState>());
+            }
         }
     }
 }
@@ -5090,6 +5101,7 @@ fn necp_socket_uuid(fd: c_int, a: &[u64], get: bool, stream: bool) -> Sys {
             }
             let _hold = shm::Hold::new(&(*desc.state.0).lock);
             let state = &mut (*desc.state.0).inner;
+            state.withdraw_claimed(desc);
             if let Some(existing) = state.flow[..state.nflows].iter().find(|flow| flow.cookie == cookie) {
                 let id = existing.socket_id();
                 if !desc.sockets.iter().any(|alias| alias.cookie == cookie) {
@@ -5303,6 +5315,7 @@ unsafe fn refresh_route() {
             let state_ptr = desc.state.0;
             let _hold = shm::Hold::new(&(*state_ptr).lock);
             let state = &mut (*state_ptr).inner;
+            state.withdraw_claimed(desc);
             let old = state.routes;
             let old_dns = state.dns_hash;
             if old == routes && old_dns == dns_hash {
@@ -5602,6 +5615,7 @@ fn necp_interface(
 }
 
 fn necp_action(a: &[u64]) -> Sys {
+    use crate::bsd_sysctl::{copy_in, copy_out};
     let fd = a[0] as c_int;
     let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
@@ -5612,7 +5626,7 @@ fn necp_action(a: &[u64]) -> Sys {
         let id = gp::<u8>(a[2]);
         let buf = gp::<u8>(a[4]);
         let size = a[5] as usize;
-        if a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
+        if a[2] != 0 && a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
             return Sys::fail(d::EFAULT_);
         }
         if size != 0 && !vm::range_in_guest(a[4], a[5]) {
@@ -5620,7 +5634,7 @@ fn necp_action(a: &[u64]) -> Sys {
         }
         if a[1] == 9 {
             // COPY_INTERFACE
-            if a[3] != 4 || size < size_of::<NecpInterface>() {
+            if a[2] == 0 || a[3] != 4 || size < size_of::<NecpInterface>() {
                 return Sys::fail(d::EINVAL_);
             }
             let req_index = id.cast::<u32>().read_unaligned();
@@ -5673,16 +5687,23 @@ fn necp_action(a: &[u64]) -> Sys {
         if copy && a[2] != 0 && a[3] != 16 {
             return Sys::fail(d::ERANGE_);
         }
-        if !copy && a[3] != 16 {
+        if !copy && (a[2] == 0 || a[3] != 16) {
             return Sys::fail(d::EINVAL_);
         }
         let mut want = WILDCARD;
-        if a[2] != 0 {
-            ptr::copy_nonoverlapping(id, want.as_mut_ptr(), 16);
+        if a[2] != 0 && action != 1 && !copy_in(want.as_mut_ptr().cast(), a[2], want.len()) {
+            return Sys::fail(d::EFAULT_);
         }
-
+        if action == 19 {
+            if let Err(e) = delegation::claim(fd, want) {
+                return Sys::fail(e);
+            }
+            start_route_watch();
+            refresh_route();
+            return Sys::ok(0);
+        }
         if action == 1 {
-            if size == 0 {
+            if size == 0 || size > delegation::PARAMETERS_MAX {
                 return Sys::fail(d::EINVAL_);
             }
             start_route_watch(); // subscribe before sampling
@@ -5690,50 +5711,51 @@ fn necp_action(a: &[u64]) -> Sys {
         } else if copy && (action == 4 || *G_ROUTE_SOURCE.get() < 0) {
             refresh_route();
         }
+        // Route refresh may have visited the entire list. Reborrow this descriptor.
+        let Some(owner) = necp_descriptor(fd) else { return Sys::fail(d::EBADF_) };
         let _hold = shm::Hold::new(&(*state_ptr).lock);
         let state = &mut (*state_ptr).inner;
+        state.withdraw_claimed(owner);
         let mut result = Sys::ok(0);
         match action {
             1 => {
                 // ADD
-                let nclients = state.nclients.load(Ordering::SeqCst);
-                if nclients == state.client.len() {
-                    return Sys::fail(d::ENOMEM_);
-                }
-                let parameters = core::slice::from_raw_parts(buf, size);
-                let (scope, socket_wifi) = necp_policy(parameters);
-                let mut c = NecpClient { id: [0u8; 16], read: false, scope, socket_wifi, pid: getpid() };
-                if !fill_random(&mut c.id) {
+                if !fill_random(&mut want) {
                     return Sys::fail(d::EIO_);
                 }
-                c.id[9] &= !1;
-                ptr::copy_nonoverlapping(c.id.as_ptr(), id, 16);
-                state.client[nclients] = c;
-                state.nclients.store(nclients + 1, Ordering::SeqCst);
+                want[9] &= !1;
+                let mut params = [0u8; delegation::PARAMETERS_MAX];
+                if !copy_in(params.as_mut_ptr().cast(), a[4], size) {
+                    return Sys::fail(d::EFAULT_);
+                }
+                if let Err(e) = state.add_client(want, &params[..size]) {
+                    return Sys::fail(e);
+                }
+                if !copy_out(a[2], want.as_ptr().cast(), want.len()) {
+                    let _ = state.remove_client(want, &mut owner.sockets);
+                    return Sys::fail(d::EFAULT_);
+                }
             }
             2 => {
                 // REMOVE
-                let mut nf = 0;
-                for i in 0..state.nflows {
-                    if state.flow[i].client != want {
-                        state.flow[nf] = state.flow[i];
-                        nf += 1;
-                    } else if state.flow[i].cookie != 0 {
-                        owner.sockets.retain(|alias| alias.cookie != state.flow[i].cookie);
-                    }
+                if let Err(e) = state.remove_client(want, &mut owner.sockets) {
+                    return Sys::fail(e);
                 }
-                state.nflows = nf;
-                state.flow_updates = state.flow[..nf].iter().any(|f| f.updated);
-                let nclients = state.nclients.load(Ordering::SeqCst);
-                let mut nc = 0;
-                for i in 0..nclients {
-                    if state.client[i].id != want {
-                        state.client[nc] = state.client[i];
-                        nc += 1;
-                    }
-                }
-                state.nclients.store(nc, Ordering::SeqCst);
                 stop_unused_route_watch();
+            }
+            3 => {
+                // COPY_PARAMETERS does not consume a pending result.
+                if size == 0 || a[4] == 0 {
+                    return Sys::fail(d::EINVAL_);
+                }
+                let Some(params) = state.parameters_for(want) else { return Sys::fail(d::ENOENT_) };
+                if size < params.len() {
+                    return Sys::fail(d::EINVAL_);
+                }
+                if !copy_out(a[4], params.as_ptr().cast(), params.len()) {
+                    return Sys::fail(d::EFAULT_);
+                }
+                result = Sys::ok(params.len() as u64);
             }
             18 => {
                 // REMOVE_FLOW
@@ -5754,11 +5776,8 @@ fn necp_action(a: &[u64]) -> Sys {
                 if size == 0 || a[4] == 0 {
                     return Sys::fail(d::EINVAL_);
                 }
-                // refresh_route traverses the descriptor list. Borrow the
-                // current aliases after that walk, still under G_NECP_LOCK.
-                let Some(desc) = necp_descriptor(fd) else { return Sys::fail(d::EBADF_) };
                 result =
-                    necp_copy_result(state, &desc.sockets, action, want, core::slice::from_raw_parts_mut(buf, size));
+                    necp_copy_result(state, &owner.sockets, action, want, core::slice::from_raw_parts_mut(buf, size));
             }
             17 => {
                 // ADD_FLOW

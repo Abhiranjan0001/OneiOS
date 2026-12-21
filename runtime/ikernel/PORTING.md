@@ -33,6 +33,9 @@ on-disk firmware retain their original code.
 [Datagram controls and watermarks](../../docs/port-handoff/airplay-mirroring.md#video-datagrams)
 follow XNU for Network.framework sends. Per-descriptor socket kinds avoid
 extra host calls per packet. TCP keeps autotuning and UDP keeps its buffer floor.
+[NECP delegation](src/bsd_net/delegation.rs) preserves policy bytes and
+unread results across descriptor transfers. Cross-process offers occupy
+one bounded slot in the session's existing shared arena.
 
 The [file worker](src/bsd_aio.rs) implements the positional regular-file subset used by
 MediaToolbox with `SIGEV_NONE`. A running operation owns its buffer until completion.

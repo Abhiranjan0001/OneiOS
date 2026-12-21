@@ -881,7 +881,7 @@ pub fn linux_signal_to_darwin(sig: c_int) -> c_int {
 }
 
 const kSlotNames: [Option<&CStr>; 8] =
-    [Some(c"personas"), Some(c"fileports"), Some(c"audit"), None, None, None, None, None];
+    [Some(c"personas"), Some(c"fileports"), Some(c"audit"), Some(c"necp-offers"), None, None, None, None];
 
 /// A kernel object shared by every process, created in the first one (names are fixed in
 /// proc.cpp: "personas").
@@ -918,6 +918,7 @@ pub fn init_first(pid: i32) {
         shared_slot(c"personas", 32 * 1024);
         shared_slot(c"fileports", 64 * 1024);
         shared_slot(c"audit", 16 * 1024);
+        shared_slot(c"necp-offers", crate::bsd_net::NECP_OFFER_BYTES);
         let p = addr_of_mut!((*t).procs[0]);
         (*p).used = true;
         (*p).pid = pid;
@@ -5088,6 +5089,7 @@ pub(crate) mod tests {
         assert_eq!(shared_slot(c"personas", 32 * 1024), p1);
         assert!(!shared_slot(c"fileports", 64 * 1024).is_null());
         assert!(!shared_slot(c"audit", 16 * 1024).is_null());
+        assert!(!shared_slot(c"necp-offers", crate::bsd_net::NECP_OFFER_BYTES).is_null());
         assert!(shared_slot(c"unknown", 64).is_null());
 
         // PRIO_DARWIN_ROLE, and the task role a task port reads and sets
