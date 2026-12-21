@@ -287,3 +287,12 @@ stalled any other client's OPEN for up to the guest's 3 s timeout. In the
 so the first connection had already closed and no stall was seen there.
 A refused client logs `native-adreno refused a client: 16 workers are active`.
 This is host-built only until a tablet session runs it.
+
+Each NativeAdreno client also logs `gpu-host: native-adreno client N:` every
+10 s while it is active and once at disconnect: submits, IBs and failures,
+the host's CPU waits on submit dependencies (count, waits over 1 ms,
+timeouts, total and longest), and the guest's fence waits. Compare these
+with the Reims `delivery` lines from the same workload. Many dependency
+waits over 1 ms would mean the host holds GPU work back on the CPU, and
+that KGSL timestamp syncpoints are worth adding. The format is in
+`runtime/ikernel-gpuhost/PROTOCOL.md`.

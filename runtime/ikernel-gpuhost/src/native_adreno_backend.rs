@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
+use std::time::{Duration, Instant};
 
 use crate::native_adreno::{
     self, AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, Access, Ib, ScopedImport,
@@ -68,6 +69,76 @@ struct BoEntry {
     last_fence: u64,
 }
 
+/// How often a busy client's `native-adreno client N:` summary line is written.
+pub const STATS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// A dependency wait at least this long counts as one that held up the submit.
+const DEPENDENCY_BLOCKED_NS: u64 = 1_000_000;
+
+/// Time spent in one kind of fence wait: how many, how many timed out, the total and the longest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaitStats {
+    pub count: u64,
+    pub timeouts: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+}
+
+impl WaitStats {
+    fn record(&mut self, ns: u64, done: bool) {
+        self.count += 1;
+        self.timeouts += u64::from(!done);
+        self.total_ns = self.total_ns.saturating_add(ns);
+        self.max_ns = self.max_ns.max(ns);
+    }
+}
+
+/// Per-client counters behind the `native-adreno client N:` summary line, reset at each report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub submits: u64,
+    pub ibs: u64,
+    pub submit_errors: u64,
+    /// Waits the host makes on a submit's `wait_fence` before handing it to KGSL.
+    pub dependency: WaitStats,
+    /// Dependency waits of at least 1 ms: submits the CPU held back.
+    pub dependency_blocked: u64,
+    /// Method 6 waits the guest asked for.
+    pub fence: WaitStats,
+}
+
+fn ms(ns: u64) -> f64 {
+    ns as f64 / 1e6
+}
+
+impl SessionStats {
+    /// One summary line for `secs` seconds of activity.
+    pub fn summary(&self, secs: f64) -> String {
+        let d = &self.dependency;
+        let f = &self.fence;
+        format!(
+            "{secs:.1} s: {} submits ({} IBs, {} failed); submit dependencies {} waited, {} over 1 ms, \
+             {} timed out, {:.1} ms total, {:.2} ms max; fence waits {} ({} timed out), {:.1} ms total, {:.2} ms max",
+            self.submits,
+            self.ibs,
+            self.submit_errors,
+            d.count,
+            self.dependency_blocked,
+            d.timeouts,
+            ms(d.total_ns),
+            ms(d.max_ns),
+            f.count,
+            f.timeouts,
+            ms(f.total_ns),
+            ms(f.max_ns),
+        )
+    }
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Per-client `NativeAdreno ABI v2` state machine validating requests before calling [`KgslBackend`].
 pub struct NativeAdrenoSession<B: KgslBackend> {
     backend: B,
@@ -79,6 +150,8 @@ pub struct NativeAdrenoSession<B: KgslBackend> {
     last_fence: u64,
     retired_fence: u64,
     shared_status: SharedStatus,
+    stats: SessionStats,
+    stats_since: Instant,
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -117,7 +190,26 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
             last_fence: 0,
             retired_fence: 0,
             shared_status,
+            stats: SessionStats::default(),
+            stats_since: Instant::now(),
         }
+    }
+
+    /// The counters since the last report.
+    pub fn stats(&self) -> &SessionStats {
+        &self.stats
+    }
+
+    /// The summary of the counters since the last report, once [`STATS_REPORT_INTERVAL`] has passed (or at once
+    /// with `force`, at disconnect), then resets them. `None` when nothing was submitted or waited for.
+    pub fn take_report(&mut self, now: Instant, force: bool) -> Option<String> {
+        let window = now.saturating_duration_since(self.stats_since);
+        if !force && window < STATS_REPORT_INTERVAL {
+            return None;
+        }
+        let stats = std::mem::take(&mut self.stats);
+        self.stats_since = now;
+        (stats != SessionStats::default()).then(|| stats.summary(window.as_secs_f64()))
     }
 
     pub fn backend(&self) -> &B {
@@ -273,17 +365,33 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
 
     /// Decode and submit a Method 5 (`Submit` / `SubmitScoped`) record.
     pub fn submit_method_5(&mut self, body: &[u8]) -> io::Result<u64> {
-        let submit = native_adreno::decode_submit(body)?;
-        self.dispatch_submit(&submit)
+        let result = native_adreno::decode_submit(body).and_then(|submit| self.dispatch_submit(&submit));
+        self.count_submit(result)
     }
 
     /// Decode and submit a Method 21 (`SubmitManifestFlex`) record.
     pub fn submit_method_21(&mut self, body: &[u8]) -> io::Result<u64> {
-        let submit = native_adreno::decode_manifest_flex(body)?;
-        self.dispatch_submit(&submit)
+        let result = native_adreno::decode_manifest_flex(body).and_then(|submit| self.dispatch_submit(&submit));
+        self.count_submit(result)
     }
 
+    fn count_submit(&mut self, result: io::Result<u64>) -> io::Result<u64> {
+        match result {
+            Ok(_) => self.stats.submits += 1,
+            Err(_) => self.stats.submit_errors += 1,
+        }
+        result
+    }
+
+    /// A Method 6 wait the guest asked for; counted in the summary's fence waits.
     pub fn wait_fence(&mut self, req: AbiWaitFence) -> io::Result<bool> {
+        let start = Instant::now();
+        let done = self.wait_fence_uncounted(req)?;
+        self.stats.fence.record(elapsed_ns(start), done);
+        Ok(done)
+    }
+
+    fn wait_fence_uncounted(&mut self, req: AbiWaitFence) -> io::Result<bool> {
         if req.fence == 0 || req.fence > self.last_fence {
             return Err(invalid("unknown or future fence"));
         }
@@ -317,16 +425,23 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         self.validate_scoped(&submit.scoped)?;
         self.validate_accesses(&submit.accesses)?;
 
-        if submit.wait_fence != 0
-            && !self.wait_fence(AbiWaitFence { fence: submit.wait_fence, timeout_ns: submit.wait_timeout_ns })?
-        {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "submit dependency has not retired"));
+        if submit.wait_fence != 0 {
+            let dependency = AbiWaitFence { fence: submit.wait_fence, timeout_ns: submit.wait_timeout_ns };
+            let start = Instant::now();
+            let done = self.wait_fence_uncounted(dependency)?;
+            let ns = elapsed_ns(start);
+            self.stats.dependency.record(ns, done);
+            self.stats.dependency_blocked += u64::from(ns >= DEPENDENCY_BLOCKED_NS);
+            if !done {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "submit dependency has not retired"));
+            }
         }
         let fence = self.backend.submit_ibs(backend_queue, &resolved_ibs, submit.wait_fence)?;
         if fence == 0 {
             return Err(io::Error::other("backend returned zero fence"));
         }
         self.last_fence = self.last_fence.max(fence);
+        self.stats.ibs += submit.buffers.len() as u64;
         for ib in &submit.buffers {
             if let Some(entry) = self.bos.get_mut(&ib.handle) {
                 entry.last_fence = fence;
@@ -560,6 +675,21 @@ mod tests {
         assert_eq!(st.magic, STATUS_PAGE_MAGIC);
         assert_eq!(st.seq & 1, 0);
         assert_eq!((st.submitted, st.global_retired), (2, 2));
+
+        // The summary counts both submits, f2's wait on f1 as a dependency and the guest's own wait.
+        let stats = *s.stats();
+        assert_eq!((stats.submits, stats.ibs, stats.submit_errors), (2, 2, 0));
+        assert_eq!((stats.dependency.count, stats.dependency.timeouts, stats.fence.count), (1, 0, 1));
+        assert!(s.submit_method_21(&[0u8; 4]).is_err());
+        assert_eq!(s.stats().submit_errors, 1);
+        let now = Instant::now();
+        assert_eq!(s.take_report(now, false), None, "not due before the interval");
+        let line = s.take_report(now, true).unwrap();
+        assert!(line.contains("2 submits (2 IBs, 1 failed)"), "{line}");
+        assert!(line.contains("submit dependencies 1 waited, 0 over 1 ms, 0 timed out"), "{line}");
+        assert!(line.contains("fence waits 1 (0 timed out)"), "{line}");
+        assert_eq!(*s.stats(), SessionStats::default());
+        assert_eq!(s.take_report(now + STATS_REPORT_INTERVAL, false), None, "an idle window writes nothing");
 
         s.bo_free(tex_bo).unwrap();
         s.bo_free(ib_bo).unwrap();

@@ -246,6 +246,14 @@ its own address space and KGSL session. Clients may choose the same GPU
 virtual address without colliding in the host's CPU mappings. Disconnect
 destroys that client's context and buffers. The listener reaps each worker,
 and workers terminate if the listener exits.
+
+Each worker logs one summary line every 10 s while its client submits or
+waits, and once at disconnect. An idle client logs nothing:
+
+    gpu-host: native-adreno client ID: 10.0 s: S submits (I IBs, E failed); submit dependencies D waited, B over 1 ms, T timed out, X ms total, Y ms max; fence waits W (T timed out), X ms total, Y ms max
+
+Submit dependencies are the host's CPU waits on a submit's `wait_fence`
+before the work reaches KGSL. Fence waits are the guest's Method 6 waits.
 The iKernel trial connects Calculator to this listener. After OPEN, METHOD
 requests carry NativeAdreno ABI v2 structure bodies and the returned client
 ID and key. The guest strips the NTNL envelope before sending the request.

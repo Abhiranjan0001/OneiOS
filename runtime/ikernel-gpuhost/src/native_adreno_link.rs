@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::time::Instant;
 
 use crate::gpulink;
 use crate::native_adreno::{
@@ -396,6 +397,13 @@ fn send_reply(fd: RawFd, rp: &gpulink::Reply, struct_out: &[u8], backing: Option
     n == (gpulink::REPLY_SIZE + struct_out.len()) as isize
 }
 
+/// Writes the client's `native-adreno client N:` summary line when one is due (or at once with `force`).
+fn report_stats<B: KgslBackend>(session: &mut NativeAdrenoSession<B>, client_id: u64, force: bool) {
+    if let Some(line) = session.take_report(Instant::now(), force) {
+        crate::host::say(&format!("native-adreno client {client_id}: {line}"));
+    }
+}
+
 /// Serve one `SOCK_SEQPACKET` connection until EOF or malformed framing.
 pub fn serve_connection<B: KgslBackend>(
     fd: RawFd,
@@ -434,6 +442,7 @@ pub fn serve_connection<B: KgslBackend>(
             // KGSL owns imported pages until its contexts have been destroyed. Only then can the guest
             // release its IOSurface references and let its allocator reuse the ranges.
             let result = session.drain().err().as_ref().map_or(0, io_err_to_ioret);
+            report_stats(&mut session, client_id, true);
             drop(session);
             let reply = gpulink::Reply { result, ..Default::default() };
             let _ = send_reply(fd, &reply, &[], None);
@@ -477,7 +486,9 @@ pub fn serve_connection<B: KgslBackend>(
         if !send_reply(fd, &rp, &struct_out, None) {
             break;
         }
+        report_stats(&mut session, client_id, false);
     }
+    report_stats(&mut session, client_id, true);
 }
 
 #[cfg(test)]
