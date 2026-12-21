@@ -383,6 +383,9 @@ impl<'a> NativeMetalBuild<'a> {
                 "-fstack-protector-strong".into(),
                 "-Wall".into(),
                 "-Wextra".into(),
+                // INFINITY: Apple's clang reaches <math.h> through the SDK headers, the Linux cross clang does not.
+                "-include".into(),
+                "math.h".into(),
                 "-DHAVE_FUNC_ATTRIBUTE_PACKED=1".into(),
                 "-DNM_AIR_HAS_MESA=1".into(),
                 "-DNDEBUG".into(),
@@ -450,6 +453,8 @@ impl<'a> NativeMetalBuild<'a> {
                 "-fstack-protector-strong".into(),
                 "-fobjc-arc".into(),
                 "-fno-objc-exceptions".into(),
+                "-include".into(),
+                "math.h".into(),
                 "-Wno-deprecated-declarations".into(),
                 format!("-I{}", schema_inc.display()),
                 format!("-I{}", pm4_dir.join("include").display()),
@@ -470,6 +475,8 @@ impl<'a> NativeMetalBuild<'a> {
             self.ios_clangxx(),
             vec![
                 "-std=c++20".into(),
+                "-include".into(),
+                "math.h".into(),
                 "-O2".into(),
                 "-g".into(),
                 "-fstack-protector-strong".into(),
