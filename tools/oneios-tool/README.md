@@ -866,6 +866,11 @@ tests (paths, selectors, the written bytes against `json.dumps`' for the same ed
 
 ## devices: the supported OneiOS host phones (2026-12-03)
 
+`oneios-tool phone status` reports `host: automatic (untested), engine=ikernel metal=required`
+when the model and codename are known but have no matching row. This reports the required
+session mode. Verify actual acceleration in the session log. Automatic profiles do not appear
+in `devices --json` and never inherit another phone's tested status from a shared SoC.
+
 `oneios-tool devices` (crate `crates/oneios-phone`, `devices.rs`) prints the OneiOS host table — the phones xnuhost
 knows, from `runtime/bridges/hw/host_device.rs` (the source of truth; `crates/oneios-phone/src/host.rs` mirrors it and
 `table_matches_the_bridges` keeps them in sync) — so the OneOS app's device-support check can read the host-device list

@@ -4,9 +4,17 @@
 [Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1).
 The GPU builder enables Linux configuration sites for Android, applies all 56 patches
 in [iDroid manifest order](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/patches/reims-vgpu/series),
-then the 24 numbered patches here, then the three
+then the 25 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
+
+[0029](0029-android-require-hardware-metal.patch) handles automatic profiles with
+`ONEIOS_REQUIRE_METAL=1`. Reims filters Vulkan candidates before selecting a
+device and confirms hardware device creation to the GPU host through
+`rvg_android_hardware_gpu_opened`. The GPU host checks that result during the
+[startup handshake](../../PROTOCOL.md#automatic-profile-startup). The existing
+Vulkan capabilities and queue requirements still apply. Build both components
+with `oneios-tool build ikernel gpuhost gpu --gpu-parts sources,lib`.
 
 | Previous OneiOS patch | Where the change now lives |
 | --- | --- |

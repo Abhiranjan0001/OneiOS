@@ -5,6 +5,21 @@
 hooks file checked against the pinned plug-in source; **not run in a guest**.
 # GPU: virtio-gpu 3D on the phone's Adreno
 
+## Automatic profile graphics
+
+Unlisted phones using an automatic profile take the native iKernel path. The guest's Reims Metal bundle
+connects to `ikernel-gpuhost` through `--gpu @oneios-ikernel-gpu`. The GPU host can use bundled Turnip
+on compatible Adreno hardware or the device's Vulkan driver. Reims patch 0029 requires an integrated or
+discrete hardware device and rejects CPU, virtual and known software drivers. The supervisor needs a
+live DRM link and the [hardware readiness message](../runtime/ikernel-gpuhost/PROTOCOL.md) before
+launching iKernel. Failure ends setup and the normal return path restores Android.
+
+Check for `reims-vgpu: hardware Metal via Vulkan on`, `gpu-host: hardware Metal ready on @oneios-ikernel-gpu`
+and `ikernel: scanout: first flip committed`. A GPU node or a standalone self-test cannot prove a working
+guest display. Confirm usable frames, input and return separately. Host-tested only.
+
+## Hosted XNU graphics
+
 **Hosted XNU default Metal runtime: `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, 2026-12-20).**
 `oneios-tool build guest metal`, `build all`, and `release` now default to
 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) (`24d15979`) for hosted XNU (`xnuhost`),

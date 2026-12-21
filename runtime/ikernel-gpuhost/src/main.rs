@@ -578,6 +578,18 @@ fn bind_listener(path: &str) -> Result<c_int, i32> {
     Ok(listener)
 }
 
+/// Ask the same Reims library that created the Metal device. A node or a
+/// different loader's enumeration cannot establish which GPU it actually used.
+fn require_hardware_metal(opened: Option<rvg::HardwareGpuOpenedFn>) -> Result<(), &'static str> {
+    let check = opened.ok_or("Metal requires an updated libreims_vgpu.so with hardware selection")?;
+    // SAFETY: a no-argument getter in the process-lifetime Reims DSO, after Host::start.
+    if unsafe { check() } {
+        Ok(())
+    } else {
+        Err("Metal requires a working hardware Vulkan device, none was opened")
+    }
+}
+
 fn main() {
     exit_on_sigterm();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -593,7 +605,11 @@ fn main() {
         }
     };
 
+    let strict = std::env::var_os("ONEIOS_REQUIRE_METAL").as_deref() == Some(std::ffi::OsStr::new("1"));
     for (k, v) in &cli.envs {
+        if strict && k == "ONEIOS_REQUIRE_METAL" {
+            continue;
+        }
         if let (Ok(ck), Ok(cv)) = (CString::new(k.as_str()), CString::new(v.as_str())) {
             unsafe { libc::setenv(ck.as_ptr(), cv.as_ptr(), 1) };
         }
@@ -631,6 +647,7 @@ fn main() {
     // The scanout's buffers are the panel's mode. Its sides are the guest's exchanged where the picture is turned.
     let (panel_width, panel_height) =
         if cli.scanout_turn == 0 { (cli.mode_width, cli.mode_height) } else { (cli.mode_height, cli.mode_width) };
+    let scanout = matches!(cli.display, DisplayMode::Scanout(_));
     let display: Option<Arc<DisplayOut>> = match cli.display {
         DisplayMode::None => None,
         DisplayMode::Relay(relay) => DisplayOut::start_relay(cli.mode_width, cli.mode_height, relay, say),
@@ -647,6 +664,10 @@ fn main() {
         ),
     };
 
+    if strict && (!scanout || display.as_ref().is_none_or(|d| d.window().is_null())) {
+        say("Metal requires a working scanout window");
+        std::process::exit(1);
+    }
     let diagnostic_display = display.as_ref().map(Arc::downgrade);
     let host = Host::new(HostConfig { scanout_turn: cli.scanout_turn, ..cli.host }, say);
     let _ = LIVE_HOST.set(Arc::downgrade(&host));
@@ -654,7 +675,17 @@ fn main() {
         host.close_frame_hint();
     }
     if !host.start(display, cli.surface_ram_mib << 20) {
+        if strict {
+            say("Metal startup failed, hardware Vulkan and the matching Reims runtime are required");
+        }
         std::process::exit(1);
+    }
+    if strict {
+        let opened = rvg::loaded().and_then(|r| r.android_hardware_gpu_opened);
+        if let Err(why) = require_hardware_metal(opened) {
+            say(why);
+            std::process::exit(1);
+        }
     }
     STARTED.store(true, Ordering::Release);
     #[cfg(target_os = "android")]
@@ -677,6 +708,9 @@ fn main() {
         }
     });
 
+    if strict {
+        say(&format!("hardware Metal ready on {}", cli.socket));
+    }
     say(&format!("listening on {}", cli.socket));
     let mut spawn_failed = false;
     loop {
@@ -708,6 +742,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal_requires_positive_confirmation_from_the_rendering_library() {
+        unsafe extern "C" fn hardware() -> bool {
+            true
+        }
+        unsafe extern "C" fn unopened() -> bool {
+            false
+        }
+        assert!(require_hardware_metal(None).is_err());
+        assert!(require_hardware_metal(Some(unopened)).is_err());
+        assert!(require_hardware_metal(Some(hardware)).is_ok());
+    }
 
     #[test]
     fn rejected_peer_job_closes_socket_without_running() {

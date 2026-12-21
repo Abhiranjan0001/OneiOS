@@ -10,9 +10,8 @@
 //!     (bionic's property area; or a getprop dump given as a file: tests, a PC replaying a phone)
 //!   and as fallbacks /sys/devices/soc0/machine, /sys/devices/soc0/soc_id (logged only) and /proc/device-tree/compatible
 //!     (under a root folder that tests replace)
-//! and matches, in this order: a model prefix (ro.product.model), a codename (ro.product.device), the SoC (ro.soc.model,
-//! then soc0's machine), the platform (ro.board.platform), the device tree's compatible list. The first entry that
-//! matches wins. No match: no entry (today's defaults) and a line that says the phone is unknown and what was read.
+//! Match by model prefix and codename first. Unlisted phones with a full Android identity get an untested
+//! automatic profile. Only incomplete identities fall through to SoC, platform and device tree matches.
 //!
 //! Precedence (xnuhost's config; the ctl tools likewise): an explicit setting (the command line, the image set's
 //! xnuhost.conf, an environment variable that is set) > the entry's default > the built-in default.
@@ -71,6 +70,49 @@ pub struct HostFacts {
     pub props: bool,
 }
 
+/// Ephemeral defaults for an identified Android phone without a table row. A GPU
+/// node is evidence for probing, never evidence of a working 3D session.
+pub struct AutomaticProfile {
+    pub gpu_probe: &'static str,
+    pub panel: Option<(u32, u32)>,
+    pub backend: super::hw_backend::Backend,
+}
+
+impl AutomaticProfile {
+    pub fn summary(&self) -> String {
+        let panel = self.panel.map_or_else(|| "unknown".to_owned(), |(w, h)| format!("{w}x{h}"));
+        format!("gpu-probe={} panel={} backend={}", self.gpu_probe, panel, self.backend.name())
+    }
+}
+
+impl HostFacts {
+    fn identified(&self) -> bool {
+        [&self.model, &self.device].iter().all(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown"))
+    }
+
+    /// Call only for the unmatched result of host_choose. host-device=none
+    /// clears the facts so it never probes /dev or sysfs here.
+    pub fn automatic_profile(&self, root: &str) -> Option<AutomaticProfile> {
+        use super::treble;
+        if !self.props || !self.identified() {
+            return None;
+        }
+        let gpu = treble::probe_gpu(root, &Default::default());
+        let panel = treble::discover_drm_card(root).and_then(|card| {
+            let (w, h) = card.mode.split_once('x')?;
+            let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+            ((240..=8192).contains(&w) && (240..=8192).contains(&h)).then_some((w, h))
+        });
+        Some(AutomaticProfile {
+            // The hosted backend's "software-2d" means no familiar device
+            // node. iKernel may still find hardware via the system Vulkan ICD.
+            gpu_probe: if matches!(gpu.accel, treble::GpuAccel::Software2d) { "unknown" } else { gpu.accel.name() },
+            panel,
+            backend: treble::resolve_auto_backend(self, None),
+        })
+    }
+}
+
 const NONE: &[&str] = &[];
 
 // ---- the table ------------------------------------------------------------------------------------------------------
@@ -82,11 +124,11 @@ const NONE: &[&str] = &[];
 //   - the home device (the S24 Ultra) defaults pen=auto, encoder=auto, session-mode=takeover, ONEIOS_CPU_FAST_FIRST=1,
 //     and ONEIOS_CPU_PIN_CORE_CTL=1 (Boot11 A/B-proved 2026-12-06);
 //   - takeover: true allows session-mode=takeover on S23/S24/S25/S26 Snapdragon Galaxy flagships (docs/booter.md 2.9d);
-//     explicit session-mode=hosted still opts out cleanly, and non-matching/unknown/Treble/Exynos rows keep hosted;
+//     automatic profiles require iKernel takeover and never receive a tested flag;
 //   - a value the docs mark unverified on that phone is not set (today's default is the conservative one) and is said
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
-// a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
+// A SoC or platform is a fallback only when the Android phone identity is incomplete.
 static TABLE: [HostDevice; 22] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
@@ -97,7 +139,7 @@ static TABLE: [HostDevice; 22] = [
     // ro.product.vendor.model=SM-S928U [F per the OneOS fork's public issue 128]): nothing here reads either, so it is
     // matched by its own ro.product.model. e3q and SM8650 on the U, U1, W, N and 0 [I] (one hardware family; only the B
     // has booted iOS). The Japanese ones (SC-52E, SCG26) are not SM-S928 and their codename is [U]: they
-    // get this entry by their SoC (SM8650, the SoC's entry), which has no defaults either.
+    // need the matching codename if the phone reports a full identity.
     // takeover: session-mode=takeover is allowed and default on S24 Ultra (docs/booter.md 2.9d; explicit
     // session-mode=hosted still overrides cleanly, and bench / --no-input runs stay hosted).
     // config (2026-11-28, updated 2026-12-11): full GPU/CPU ramping on usage while keeping thermals in check —
@@ -1055,6 +1097,12 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     if let Some(e) = candidates().find(|e| any_case(e.devices, &f.device)) {
         return Some((e, format!("ro.product.device={}", f.device)));
     }
+    // A different phone with the same chip must not inherit a tested
+    // takeover, clocks, pen or thermal policy. Keep the board-only fallback
+    // for hosts without Android identity.
+    if f.identified() {
+        return None;
+    }
     for e in candidates() {
         for soc in e.socs {
             if !f.soc_model.is_empty() && soc.eq_ignore_ascii_case(&f.soc_model) {
@@ -1192,7 +1240,12 @@ pub fn host_tool(hw: &mut HwSettings) -> Result<(Option<&'static HostDevice>, St
                 }
                 haptics_default = true;
             }
-            if haptics_default {
+            if let Some(profile) = f.automatic_profile(&var("ONEIOS_HOST_ROOT")) {
+                if hw.all == super::hw_backend::Backend::Unset {
+                    hw.all = profile.backend;
+                }
+                format!("host: automatic (untested), {}; read: {}", profile.summary(), host_describe(&f))
+            } else if haptics_default {
                 format!(
                     "host: unknown phone ({}): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1",
                     host_describe(&f)

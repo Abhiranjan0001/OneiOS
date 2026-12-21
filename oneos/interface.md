@@ -583,6 +583,22 @@ S24 Ultra the entry holds no defaults, and the session's command line is unchang
 table ends xnuhost at start (exit 2) with `xnuhost: host-device=NAME is not a known phone (...)`. xnuhost's log says
 the result in one line after its first, `host: NAME (...), matched by ro.product.model=...; read: ...; defaults: ...`.
 
+### Automatic profile contract
+
+For an unlisted ARM64 phone with a complete identity, OneOS can request
+`status ikernel-metal` or `switch VERSION 1 takeover ikernel-metal`.
+The app launcher sets `ONEIOS_ENGINE=ikernel`, `ONEIOS_SESSION_MODE=takeover`
+and `ONEIOS_REQUIRE_METAL=1` for this request. Saved engine preferences stay intact.
+The staged switch asks xnuhost for `--host-info` before selecting the engine.
+It requires the prefix `host-info: device=automatic takeover=untested engine=ikernel metal=required `
+and prints `Automatic profile: iKernel with hardware Metal required` when the takeover checks pass.
+OneOS requires that exact line as well as successful preflight. The detached switch checks again,
+records `control/base/require-metal` and passes the requirement to the inner xnuhost.
+
+The GPU host must confirm a hardware Metal device before iKernel can start. A missing helper,
+old library, software renderer or missing scanout fails setup. The normal return and battery
+guards remain active. For the log messages, see [automatic profile graphics](../docs/gpu.md#automatic-profile-graphics).
+
 ## 7. Overlay mode
 
 Not part of this interface. The fork only does the takeover session.
