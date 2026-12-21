@@ -858,8 +858,7 @@ static FIRST_JOIN_SAID: AtomicBool = AtomicBool::new(false);
 /// After a failed connect the next try waits this long (an xnuhost without the control: en0's flags are asked often).
 static RETRY_AT: Mutex<Option<Instant>> = Mutex::new(None);
 const RETRY_AFTER: Duration = Duration::from_secs(2);
-/// The radio's power as this process last set it: the fallback state's, without the control (iOS boots with
-/// Wi-Fi on).
+/// Last known power for the fallback path without control (iOS boots with Wi-Fi on).
 static LOCAL_POWER: AtomicBool = AtomicBool::new(true);
 
 pub fn local_power() -> bool {
@@ -971,7 +970,9 @@ fn call_on(conn: &mut Conn, op: u16, payload: &[u8]) -> Result<(i32, Vec<u8>), c
     if !send_packet(conn.fd, op, conn.seq, payload) {
         return Err(libc::EPIPE);
     }
-    let mut buf = vec![0u8; CTL_MAX_MSG];
+    // State replies have a fixed size. Association identity reads must not
+    // allocate a full 32 KiB scan page for each small control response.
+    let mut buf = vec![0u8; if op == CTL_OP_GET_STATE { CTL_REPLY_HDR_LEN + CTL_STATE_LEN } else { CTL_MAX_MSG }];
     loop {
         // SAFETY: receives one packet into our buffer (SO_RCVTIMEO bounds the wait).
         let n = unsafe { libc::recv(conn.fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
@@ -1172,7 +1173,7 @@ fn live_card_caps() -> [u8; 12] {
     caps
 }
 
-/// Masks the host's state while the guest has turned Wi-Fi off (`IOC_POWER` 0), hiding power,
+/// Masks the fallback state while the guest has turned Wi-Fi off (`IOC_POWER` 0), hiding power,
 /// association, network identity, channel and signal while keeping `en0`'s IPv4/MAC/country intact
 /// (the host control owns interface addresses and posts its own link/address events).
 /// Turning Wi-Fi back on shows the host's latest state again, so a guest "on" never claims a radio
@@ -1193,26 +1194,28 @@ pub fn apply_guest_power(mut st: WifiState, guest_on: bool) -> WifiState {
 }
 
 fn state_inner(fresh: bool, fallback: impl FnOnce() -> WifiState) -> WifiState {
-    let guest_on = local_power();
+    // Hold through publication so a GET_STATE started before a local leave
+    // cannot repopulate the cache after the leave invalidated it.
+    let mut cached = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !fresh {
-        let cached = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, st)) = cached.as_ref() {
             if !matches!(st.link, LINK_AUTH | LINK_ASSOC) && at.elapsed() < STATE_FRESH {
-                return apply_guest_power(st.clone(), guest_on);
+                return st.clone();
             }
         }
     }
-    let raw = match call(CTL_OP_GET_STATE, &[]) {
-        Ok((0, b)) => match WifiState::decode(&b) {
-            Some(st) => {
-                *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), st.clone()));
-                st
-            }
-            None => fallback(),
-        },
-        _ => fallback(),
-    };
-    apply_guest_power(raw, guest_on)
+    if let Ok((0, b)) = call(CTL_OP_GET_STATE, &[]) {
+        if let Some(st) = WifiState::decode(&b) {
+            // The control projects accepted power changes for every process.
+            // A local off switch must not mask another client's later power-on.
+            LOCAL_POWER.store(st.powered, Ordering::Relaxed);
+            *cached = Some((Instant::now(), st.clone()));
+            return st;
+        }
+    }
+    *cached = None;
+    drop(cached);
+    apply_guest_power(fallback(), local_power())
 }
 
 /// The radio's state: GET_STATE (cached for a burst of gets), or `fallback` (uplink.state) without the control.
@@ -1221,10 +1224,11 @@ pub fn state(fallback: impl FnOnce() -> WifiState) -> WifiState {
 }
 
 fn state_for_get(ty: i32, fallback: impl FnOnce() -> WifiState) -> WifiState {
-    // The event socket delivers ASSOC_DONE separately from GET_STATE, sometimes
-    // to a different process. A previous result can still be in its burst cache.
-    // Refresh on the result query and share that snapshot with follow-up gets.
-    state_inner(matches!(ty, IOC_POWER | IOC_ASSOCIATE_RESULT), fallback)
+    // Control Center and Settings can hold separate command and event sockets.
+    // Refresh association identity before consulting scan records. A visible AP
+    // can remain in the scan after DISASSOCIATE. Other gets share the snapshot.
+    let fresh = matches!(ty, IOC_POWER | IOC_ASSOCIATE_RESULT | IOC_STATE | IOC_SSID | IOC_BSSID | IOC_CURRENT_NETWORK);
+    state_inner(fresh, fallback)
 }
 
 fn invalidate_state() {
@@ -1417,11 +1421,14 @@ fn set_with_val(ty: i32, data: &[u8], req_len: u32, has_payload: bool, req_val: 
                 }
                 // Without the control the switch is kept here (en0's flags and POWER answer it), as before.
                 Ok(_) | Err(_) => {
-                    LOCAL_POWER.store(on, Ordering::Relaxed);
+                    {
+                        let mut cached = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        LOCAL_POWER.store(on, Ordering::Relaxed);
+                        *cached = None;
+                    }
                     if !on {
                         clear_scan_view();
                     }
-                    invalidate_state();
                     return Ok(());
                 }
             }
@@ -2449,9 +2456,11 @@ mod tests {
     fn encode_test_state(powered: bool, ssid: &[u8]) -> Vec<u8> {
         let mut b = state_bytes();
         b[0] = u8::from(powered);
-        b[1] = if powered && !ssid.is_empty() { LINK_UP } else { LINK_OFF };
-        b[2] = u8::from(powered && !ssid.is_empty());
-        b[3] = u8::from(powered && !ssid.is_empty());
+        if !powered || ssid.is_empty() {
+            b[1] = if powered { LINK_IDLE } else { LINK_OFF };
+            b[2..88].fill(0);
+            return b;
+        }
         let n = ssid.len().min(32);
         b[4] = n as u8;
         b[5..37].fill(0);
@@ -2497,7 +2506,21 @@ mod tests {
                 let (rc, payload): (i32, Vec<u8>) = match op {
                     CTL_OP_GET_STATE => (0, host_state.lock().unwrap().clone()),
                     CTL_OP_SET_POWER => {
-                        power_sets.lock().unwrap().push(m.get(CTL_HDR_LEN).copied().unwrap_or(0xff));
+                        let on = m[CTL_HDR_LEN];
+                        power_sets.lock().unwrap().push(on);
+                        let mut state = host_state.lock().unwrap();
+                        if state[0] != on {
+                            *state = encode_test_state(on != 0, b"");
+                        }
+                        (0, Vec::new())
+                    }
+                    CTL_OP_DISCONNECT => {
+                        *host_state.lock().unwrap() = encode_test_state(true, b"");
+                        (0, Vec::new())
+                    }
+                    CTL_OP_JOIN => {
+                        let request = &m[CTL_HDR_LEN..];
+                        *host_state.lock().unwrap() = encode_test_state(true, &request[1..1 + request[0] as usize]);
                         (0, Vec::new())
                     }
                     CTL_OP_GET_SCAN => {
@@ -2522,6 +2545,73 @@ mod tests {
                 unsafe { libc::send(c, r.as_ptr().cast(), r.len(), 0) };
             }
         })
+    }
+
+    #[test]
+    fn control_center_disconnect_and_reconnect_reach_a_second_client_in_the_same_burst() {
+        let _guard = CONTROL_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("oneios-ik-wifi-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned();
+        let writer_path = dir.join("writer.sock").to_string_lossy().into_owned();
+        // Two independent command sockets share a single radio. The second
+        // connection cannot invalidate the first process's cached state.
+        let host = std::sync::Arc::new(Mutex::new(state_bytes()));
+        let powers = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let reader = stateful_control(&path, host.clone(), powers.clone());
+        let writer = stateful_control(&writer_path, host, powers.clone());
+        set_sock_path_for_test(Some(path));
+        // SAFETY: the test takes sole ownership of a new command socket.
+        let fd = unsafe { OwnedFd::from_raw_fd(connect_control(&writer_path, true, 3).unwrap()) };
+        let mut other = Conn { fd: fd.as_raw_fd(), pid: 0, seq: 0 };
+        let read = |req_type| {
+            let rq = Apple80211Req { req_type, ..Default::default() };
+            userclient_request(false, &rq, &[], SCAN_RECORD27, || panic!("control unavailable"))
+        };
+        let connected = state(WifiState::default);
+        assert!(connected.up());
+        assert!(read(IOC_SCAN_RESULT).is_ok());
+        assert_eq!(call_on(&mut other, CTL_OP_DISCONNECT, &[]).unwrap().0, 0);
+        for ty in [IOC_CURRENT_NETWORK, IOC_SSID, IOC_BSSID, IOC_STATE] {
+            // Model each as the first request from a process with a recent
+            // connected snapshot, independently of test scheduling.
+            *STATE.lock().unwrap() = Some((Instant::now(), connected.clone()));
+            let expected = if ty == IOC_STATE { Ok(u32s(&[1, 0])) } else { Err(d::ENOENT_) };
+            assert!(read(ty) == expected, "stale association for request {ty}");
+        }
+        let idle = state(WifiState::default);
+        assert!(idle.powered && idle.link == LINK_IDLE && idle.ssid.is_empty());
+        assert!(powers.lock().unwrap().is_empty());
+        assert_eq!(read(IOC_SCAN_RESULT), Err(d::EIO_)); // end of this reader's scan
+        assert!(read(IOC_SCAN_RESULT).is_ok(), "scanning stays available");
+
+        let join =
+            Join { ssid: b"Home".to_vec(), bssid: connected.bssid, key_kind: KEY_NONE, key: vec![], modern: true };
+        for ty in [IOC_DISASSOCIATE, IOC_DEAUTH] {
+            assert_eq!(call_on(&mut other, CTL_OP_JOIN, &join.encode()).unwrap().0, 0);
+            *STATE.lock().unwrap() = Some((Instant::now(), idle.clone()));
+            assert_eq!(read(IOC_SSID).unwrap(), join.ssid);
+            assert!(read(IOC_CURRENT_NETWORK).is_ok());
+            assert_eq!(set(ty, &[], 0), Ok(()));
+            assert_eq!(state(WifiState::default), idle);
+        }
+        assert!(powers.lock().unwrap().is_empty());
+        assert_eq!(set(IOC_POWER, &u32s(&[1, 1, 0]), 12), Ok(()));
+        let off = state(WifiState::default);
+        assert!(!off.powered);
+        assert_eq!(call_on(&mut other, CTL_OP_SET_POWER, &[1]).unwrap().0, 0);
+        *STATE.lock().unwrap() = Some((Instant::now(), off));
+        assert_eq!(read(IOC_POWER), Ok(u32s(&[1, 1, 1, 0, 0, 0])));
+        assert_eq!(state(WifiState::default), idle);
+        assert!(local_power(), "fallback follows the last acknowledged radio state");
+        assert_eq!(*powers.lock().unwrap(), [0, 1]);
+        drop(fd);
+        clear_scan_view();
+        set_sock_path_for_test(None);
+        LOCAL_POWER.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        writer.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2613,6 +2703,20 @@ mod tests {
 
         assert_eq!(ioctl_power_get(), 1);
 
+        // A leave from another socket must also invalidate the ioctl caller's
+        // view before it can reconstruct the old AP from discovery records.
+        *host_state.lock().unwrap() = encode_test_state(true, b"");
+        let current = Apple80211Req {
+            req_type: IOC_CURRENT_NETWORK,
+            req_len: SCAN_RECORD27 as u32,
+            req_data: buf_addr,
+            ..Default::default()
+        };
+        // SAFETY: the request and output buffer fit within our private page.
+        unsafe { rq_ptr.write(current) };
+        assert_eq!(ioctl(false, rq_addr, WifiState::default), Sys::fail(d::ENOENT_));
+        *host_state.lock().unwrap() = encode_test_state(true, b"Home");
+
         // The event subscription and the command socket are independent. Reading
         // ASSOC_DONE does not evict the state fetched during authentication.
         let mut waiting = live.clone();
@@ -2639,13 +2743,12 @@ mod tests {
         assert_eq!(userclient_request(false, &result, &[], 4, WifiState::default), Ok(u32s(&[1])));
         assert_eq!(state(WifiState::default).ssid, b"Home");
 
-        // Turn Wi-Fi off via 24-byte payload; host still reports powered=true (async worker or Android radio),
-        // and updates its network to "Elsewhere" while the guest is off.
+        // The control acknowledges a power change with the new visible state
+        // even while the hardware worker is finishing the previous operation.
         write_power_payload(0);
         assert_eq!(ioctl_power_set(buf_addr, 24, 1), Sys::ok(0));
         assert!(!local_power());
         assert_eq!(ioctl_power_get(), 0, "guest immediately sees Wi-Fi off");
-        *host_state.lock().unwrap() = encode_test_state(true, b"Elsewhere");
         let st_off = state(WifiState::default);
         assert!(!st_off.powered && st_off.ssid.is_empty());
         assert_eq!(get(IOC_SSID, &st_off), Answer::Err(d::ENOENT_));
@@ -2668,9 +2771,10 @@ mod tests {
         assert_eq!(ioctl_power_get(), 0, "invalid requests must not turn Wi-Fi back on");
         assert_eq!(*power_sets.lock().unwrap(), vec![0], "invalid requests must not send CTL_OP_SET_POWER");
 
-        // Turning Wi-Fi on reveals the latest host network reported while the guest was off.
+        // Turning Wi-Fi on reveals the newly joined host network.
         write_power_payload(1);
         assert_eq!(ioctl_power_set(buf_addr, 24, 0), Sys::ok(0));
+        *host_state.lock().unwrap() = encode_test_state(true, b"Elsewhere");
         assert!(local_power());
         assert_eq!(ioctl_power_get(), 1);
         assert_eq!(state(WifiState::default).ssid.as_slice(), b"Elsewhere");
@@ -2680,9 +2784,9 @@ mod tests {
         // radio comes back on the very next IOC_POWER get sees it immediately (no 250 ms stale-cache snap-back).
         write_power_payload(0);
         assert_eq!(ioctl_power_set(buf_addr, 24, 0), Sys::ok(0));
-        *host_state.lock().unwrap() = encode_test_state(false, b"");
         write_power_payload(1);
         assert_eq!(ioctl_power_set(buf_addr, 24, 0), Sys::ok(0));
+        *host_state.lock().unwrap() = encode_test_state(false, b"");
         assert_eq!(ioctl_power_get(), 0, "guest on cannot claim a radio that is off on the host");
         *host_state.lock().unwrap() = encode_test_state(true, b"Elsewhere");
         assert_eq!(ioctl_power_get(), 1, "IOC_POWER get refreshes across STATE_FRESH once host radio comes back");
