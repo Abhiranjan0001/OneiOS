@@ -120,3 +120,26 @@ made backboardd abort under iKernel on 2026-12-21, docs/tab-s9.md), so the same 
 backboardd hooks (`CAWindowServerDisplay`) go through the Objective-C runtime, not shared-cache addresses. Its
 framebuffers reach the panel through the host's NativeAdreno present path (`DISPLAY_SURFACE`), as for the Reims
 compositor bundle.
+
+### First compositor run (2026-12-22)
+
+CI run 50895783523 (70dec249, `BacklightMode.inc` left out) went into `kernel/24C69/compositor/gpuaddon` with
+`ikernel-native-adreno=1` and `ikernel-native-adreno-compositor=1`. backboardd loaded V2 and opened NativeAdreno
+(`IOSurface imported`, `mapped writable`, both status 0), then aborted about 10 s later each time, 16 times, with
+`Metal failed to build render pipeline`; no frame reached the panel and the session returned to One UI on request.
+iOS's log (`ioslog show ... --subsystem org.unixnu.nativemetal`) gave the cause, 20 `nmv2-err` lines per start:
+
+- Every owned buffer, linear texture and shader BO failed at `BO_CPU_MAP` (`IoKitError { method: 13, status:
+  kIOReturnBadArgument }`). V2 allocates with `BO_ALLOC`, takes the CPU view (`BO_CPU_MAP`, `IOConnectMapMemory64`)
+  and calls `BO_MAP` last; our host gave a CPU view only to a BO already mapped on the GPU (`CPU backing needs a
+  mapped, owned BO`). With no shader BO, `newRenderPSO` failed and backboardd aborted. Fixed: `cpu_backing` now
+  serves any owned BO, since the memfd made at `BO_ALLOC` is the same pages the GPU map uses later, and the client's
+  lease still keeps `BO_FREE` away (host test `cpu_map_lease_before_the_gpu_map_transfers_backing_and_blocks_free`).
+- Mipmapped private textures (776x24, 10 levels; formats 10 and 43) failed at `BO_MAP` itself, with
+  `kIOReturnBadArgument` and `kIOReturnError`. The host did not log why. From this change gpu-host logs each refusal
+  with its reason, `native-adreno refused #N: <reason> (<code>)` and `native-adreno refused #N: method M -> <code>`
+  (the first 64, then every 1024th; unsupported selectors 19 and 20 are V2's fallback probe and are not logged), so the
+  next run names that cause in `xnuhost.log`.
+- V2 also reports `MTLBinaryArchive is unsupported` (not fatal).
+
+Logs: `out/session-logs/2026-12-22-x710-nativemetal-v2-compositor/` (local).

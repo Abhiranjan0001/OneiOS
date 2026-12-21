@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::gpulink;
@@ -47,15 +48,29 @@ fn le_u64(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
 
+/// Refusals a gpu-host logs in full before it keeps to every 1024th: enough to name each cause in a session.
+const REFUSALS_LOGGED: u64 = 64;
+static REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// A lasting `native-adreno refused` line with the reason a client only sees as an IOReturn code.
+fn note_refusal(what: std::fmt::Arguments<'_>) {
+    let n = REFUSALS.fetch_add(1, Ordering::Relaxed);
+    if n < REFUSALS_LOGGED || n % 1024 == 0 {
+        crate::host::say(&format!("native-adreno refused #{}: {what}", n + 1));
+    }
+}
+
 fn io_err_to_ioret(err: &io::Error) -> i32 {
-    match err.kind() {
+    let code = match err.kind() {
         io::ErrorKind::InvalidInput => K_IO_RETURN_BAD_ARGUMENT,
         io::ErrorKind::NotFound => K_IO_RETURN_NOT_FOUND,
         io::ErrorKind::Unsupported => K_IO_RETURN_UNSUPPORTED,
         io::ErrorKind::TimedOut => K_IO_RETURN_TIMEOUT,
         io::ErrorKind::WouldBlock | io::ErrorKind::ResourceBusy => K_IO_RETURN_BUSY,
         _ => K_IO_RETURN_ERROR,
-    }
+    };
+    note_refusal(format_args!("{err} ({:#x})", code as u32));
+    code
 }
 
 fn encode_params(p: &AbiParams) -> [u8; 24] {
@@ -127,6 +142,10 @@ fn dispatch_request<B: KgslBackend>(
                 rp.result = K_IO_RETURN_NOT_OPEN;
             } else {
                 rp.result = dispatch_method(session, connection, rq, struct_in, dmabuf_fd, struct_out);
+                // Unsupported selectors are the client's probe for a fallback (19, 20), not a fault.
+                if rp.result != K_IO_RETURN_SUCCESS && rp.result != K_IO_RETURN_UNSUPPORTED {
+                    note_refusal(format_args!("method {} -> {:#x}", rq.selector, rp.result as u32));
+                }
             }
         }
         IMPORT_SURFACE => {
@@ -738,19 +757,10 @@ mod tests {
     }
 
     #[test]
-    fn cpu_map_lease_transfers_backing_and_blocks_free() {
+    fn cpu_map_lease_before_the_gpu_map_transfers_backing_and_blocks_free() {
         let mut session = NativeAdrenoSession::new(MockKgsl::default(), 9);
+        // UniXNU's driver takes the CPU view first (BO_ALLOC, BO_CPU_MAP, map memory) and calls BO_MAP last.
         let handle = session.bo_alloc(AbiBoAlloc { bytes: 16384, align_log2: 14, contiguous: 0 }).unwrap();
-        session
-            .bo_map(AbiBoMap {
-                handle,
-                iova: 0x1_0000_0000,
-                permissions: 3,
-                writeback: 0,
-                shareability: 2,
-                reserved: 0,
-            })
-            .unwrap();
         let mut sockets = [-1; 2];
         // SAFETY: The array provides two writable fd slots.
         assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sockets.as_mut_ptr()) }, 0);
@@ -788,6 +798,13 @@ mod tests {
             let (mapping, _, fd) = call(MAP_MEMORY, token, &[], 0);
             assert_eq!((mapping.result, mapping.map_offset, mapping.map_size), (0, 0, 16384));
             assert!(fd.is_some());
+            let mut map = [0; 32];
+            map[..8].copy_from_slice(&handle.to_le_bytes());
+            map[8..16].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+            map[16..20].copy_from_slice(&3u32.to_le_bytes());
+            map[24..28].copy_from_slice(&2u32.to_le_bytes());
+            let (mapped, iova, _) = call(gpulink::METHOD, METHOD_BO_MAP, &map, 8);
+            assert_eq!((mapped.result, le_u64(&iova, 0)), (0, 0x1_0000_0000));
             let mut metadata = [0; 80];
             metadata[..8].copy_from_slice(&handle.to_le_bytes());
             metadata[8..12].copy_from_slice(&4u32.to_le_bytes());

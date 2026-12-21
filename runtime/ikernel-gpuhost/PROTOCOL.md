@@ -252,6 +252,18 @@ waits, and once at disconnect. An idle client logs nothing:
 
     gpu-host: native-adreno client ID: 10.0 s: S submits (I IBs, E failed); submit dependencies D waited, B over 1 ms, T timed out, X ms total, Y ms max; fence waits W (T timed out), X ms total, Y ms max
 
+A worker logs each refused request with the reason the client only sees as an
+IOReturn code (the first 64, then every 1024th; selectors 19 and 20, the
+client's fallback probe, are not logged):
+
+    gpu-host: native-adreno refused #N: <reason> (<IOReturn>)
+    gpu-host: native-adreno refused #N: method M -> <IOReturn>
+
+`BO_CPU_MAP` serves any owned buffer, mapped on the GPU or not yet: UniXNU's
+driver takes the CPU view right after `BO_ALLOC` and calls `BO_MAP` last. Both
+views share the backing made at `BO_ALLOC`, and the CPU lease keeps `BO_FREE`
+away until `BO_CPU_UNMAP`.
+
 Submit dependencies are the host's CPU waits on a submit's `wait_fence`
 before the work reaches KGSL. Fence waits are the guest's Method 6 waits.
 The iKernel trial connects Calculator to this listener. After OPEN, METHOD

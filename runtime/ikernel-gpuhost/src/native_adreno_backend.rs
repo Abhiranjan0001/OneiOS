@@ -322,10 +322,12 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         Ok(iova)
     }
 
+    /// An owned BO's pages, mapped or not yet: UniXNU's driver takes the CPU view before `BO_MAP`, and both views
+    /// share the backing made at `BO_ALLOC` (the client's lease keeps `BO_FREE` away).
     pub fn cpu_backing(&self, handle: u64) -> io::Result<(OwnedFd, u64)> {
         let bo = self.bos.get(&handle).ok_or_else(|| not_found("unknown BO handle"))?;
-        if bo.is_import || bo.mapped_iova.is_none() {
-            return Err(invalid("CPU backing needs a mapped, owned BO"));
+        if bo.is_import {
+            return Err(invalid("CPU backing needs an owned BO"));
         }
         self.backend.cpu_backing(bo.backend_handle)
     }

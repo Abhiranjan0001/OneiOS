@@ -994,7 +994,7 @@ impl KgslBackend for RealKgslBackend {
         let backing = bo
             .backing
             .as_ref()
-            .filter(|_| bo.mapped_ptr.is_some() && bo.surface_offset.is_none())
+            .filter(|_| bo.surface_offset.is_none())
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "BO has no shareable CPU mapping"))?;
         Ok((backing.try_clone()?, bo.mmapsize as u64))
     }
