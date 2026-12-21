@@ -2521,6 +2521,14 @@ and refuses to go on if the arm64e code holds an address the file does not name.
 | `CADeviceIsVirtualized::once` | `0x1e7020780` | `0x1e7024780` |
 | the constant CFString of that query (a diagnostic note) | `0x1e9021680` | `0x1e9025680` |
 
+**On a CI runner (2026-12-21).** `.github/workflows/metal-hooks.yml` does the same reading on GitHub's Linux
+runner, for a build whose cache is on no machine of ours (first: iPadOS 27.3 24C69, for the Tab S9 compositor). It
+fetches the profile's SystemOS member with `build fetch --only systemos`, decrypts it with `image aea-decrypt`,
+copies `System/Library/Caches/com.apple.dyld` out with `image apfs-copy` and runs `sym find --no-index`, `sym dis`,
+`sym cstr`, `sym ptrs` and `sym refs` for the symbols of this section. Only the text report (`metal-hooks-report`, kept 7
+days) leaves the runner; the hooks file is written from it by hand. It runs on a push that changes the workflow,
+or by hand with another `profile`.
+
 **iOS 27.2.1 (24B156)** has its own hooks file, `userland/metal/hooks/iPhone18,2-24B156.json` (cache UUID
 `78B55CFF-20F4-3A39-81AF-B6530B7E9789`, read 2026-11-25 from 24B156's SystemOS cryptex with `image apfs-copy`, then
 `oneios-tool sym find`, `sym find --no-index` for the data symbols and `sym dis` of the three functions; no `ipsw`).

@@ -1,0 +1,123 @@
+# Finds the QuartzCore addresses the NativeAdreno Metal plug-in's compositor path needs in one iPadOS build's
+# dyld shared cache (docs/gpu.md section 7, "The shared cache addresses"), the way
+# userland/metal/hooks/iPhone18,2-24B156.json was found, without a Mac or a mount: the IPSW's SystemOS cryptex is
+# fetched, decrypted and its cache copied out on the runner with oneios-tool, then read with oneios-tool sym.
+# Only a text report of symbol addresses and the few instructions that read them is uploaded. No Apple file leaves the
+# runner, and the report is turned into userland/metal/hooks/<target>.json by hand.
+name: metal-hooks
+
+on:
+  push:
+    branches:
+      - native-runtime/ikernel-rust
+    paths:
+      - .github/workflows/metal-hooks.yml
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: IPSW profile whose shared cache to read
+        required: true
+        default: profiles/ipados-27.3-iPad17,3.toml
+
+permissions:
+  contents: read
+
+jobs:
+  map:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PROF: ${{ inputs.profile || 'profiles/ipados-27.3-iPad17,3.toml' }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install llvm-mc
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq llvm
+          ls /usr/bin/llvm-mc* | head -3
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/oneios-tool
+          shared-key: tab-s9-kernel-tool
+      - name: Build oneios-tool
+        run: cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+      - name: Fetch the SystemOS cryptex and copy its shared cache out
+        run: |
+          set -euo pipefail
+          TOOL=$(pwd)/tools/oneios-tool/target/release/oneios-tool
+          W=/mnt/hooks
+          sudo mkdir -p "$W"
+          sudo chown "$(id -u):$(id -g)" "$W"
+          df -h / /mnt
+          "$TOOL" build fetch --only systemos --indir "$W/ipsw" "$PROF"
+          M=$("$TOOL" image profile --members "$PROF" | awk -F'\t' '$1=="systemos"{print $3}')
+          "$TOOL" image aea-decrypt "$W/ipsw/$M" "$W/systemos.dmg" --profile "$PROF" --key-cache "$W/keys"
+          rm -f "$W/ipsw/$M"
+          "$TOOL" image apfs-copy "$W/systemos.dmg" System/Library/Caches/com.apple.dyld "$W/dsc"
+          rm -f "$W/systemos.dmg"
+          ls -la "$W/dsc" | head -40
+      - name: Read QuartzCore's addresses
+        run: |
+          set -uo pipefail
+          TOOL=$(pwd)/tools/oneios-tool/target/release/oneios-tool
+          export ONEIOS_DSC_DIR=/mnt/hooks/dsc
+          LLVM_MC=$(ls /usr/bin/llvm-mc /usr/bin/llvm-mc-* 2>/dev/null | head -n 1)
+          export LLVM_MC
+          mkdir -p out/hooks-report
+          R=out/hooks-report/report.txt
+          say() { printf '\n== %s\n' "$*" | tee -a "$R"; }
+          run() { "$TOOL" sym "$@" 2>&1 | tee -a "$R"; }
+          addr() { "$TOOL" sym find --no-index "$1" 2>/dev/null | awk -v n="$1" '$3 == n { print $1; exit }'; }
+          dis() { if [ -n "$1" ]; then run dis "$1" "$2"; else echo "(no address)" | tee -a "$R"; fi; }
+
+          say "profile $PROF"
+          say "index (its folder name is the cache UUID)"
+          run find _CARenderServerStart
+          ls out/dsc-index | tee -a "$R"
+          for n in CARenderServerStart framebuffer_pixel_format CADeviceIsVirtualized init_debug debug_values \
+            ca_debug_options edr_headroom ScalerUtil get_io_service; do
+            say "find --no-index $n"
+            run find --no-index "$n"
+          done
+
+          FPF=$(addr __ZN2CA12WindowServer12IOMFBDisplay24framebuffer_pixel_formatEv)
+          VIRT=$(addr ___CADeviceIsVirtualized_block_invoke)
+          INIT=$(addr __ZL10init_debugPv)
+          EDR=$("$TOOL" sym find --no-index edr_headroom 2>/dev/null | awk '$3 ~ /Display12edr_headroom/ { print $1; exit }')
+          SCALER=$("$TOOL" sym find --no-index get_io_service 2>/dev/null | awk '$3 ~ /ScalerUtil/ && $3 !~ /once|service$/ { print $1; exit }')
+          say "dis framebuffer_pixel_format $FPF (its loads: FP16 headroom, the two options, once, is_virtualized; the tbnz)"
+          dis "$FPF" 0x80
+          say "dis CADeviceIsVirtualized block $VIRT (the CFString and the is_virtualized store)"
+          dis "$VIRT" 0x30
+          say "dis Display::edr_headroom $EDR (debug_values[21])"
+          dis "$EDR" 0x20
+          say "dis init_debug $INIT (the option-name table)"
+          dis "$INIT" 0x80
+          say "dis ScalerUtil::get_io_service $SCALER (once token and service)"
+          dis "$SCALER" 0x30
+
+          say "the two bool options' names and what points at them (their number is their place in init_debug's table)"
+          run cstr CA_FORCE_FP16_FRAMEBUFFER CA_ALLOW_EDR_MIRRORING CA_DISPLAY_EDR_HEADROOM CA_FP16_MIN_HEADROOM
+          for s in CA_FORCE_FP16_FRAMEBUFFER CA_ALLOW_EDR_MIRRORING; do
+            for a in $("$TOOL" sym cstr "$s" 2>/dev/null | awk '{ print $1 }'); do
+              say "ptrs $s $a"
+              run ptrs "$a"
+            done
+          done
+
+          TOKEN=$("$TOOL" sym find --no-index get_io_service 2>/dev/null | awk '$3 ~ /ScalerUtil/ && $3 ~ /once/ { print $1; exit }')
+          SERVICE=$("$TOOL" sym find --no-index get_io_service 2>/dev/null | awk '$3 ~ /ScalerUtil/ && $3 ~ /service$/ { print $1; exit }')
+          say "refs of the scaler's once token $TOKEN and service $SERVICE (ScreenRecord.inc checks these pairs)"
+          [ -n "$TOKEN" ] && run refs "$TOKEN"
+          [ -n "$SERVICE" ] && run refs "$SERVICE"
+          wc -l "$R"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: metal-hooks-report
+          path: out/hooks-report/
+          retention-days: 7
