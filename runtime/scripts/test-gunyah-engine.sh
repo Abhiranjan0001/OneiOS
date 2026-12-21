@@ -313,4 +313,54 @@ echo 512  > "$HP_FAKE_PARAM/pool_avail_cma_able"
 echo 1536 > "$HP_FAKE_PARAM/pool_cma"
 check_hp 0 0 ''
 
+# 7) Temproot late-loaded hugepages gap (#431): when gh_hugepage_reserve.ko is absent at preflight,
+#    quick check stays read-only, while a real Switch stages/repairs, runs synchronous runtime load +
+#    bounded live acquire, succeeds if >= 288 MiB is harvested, and refuses with temproot/iKernel guidance
+#    if physical RAM is already too fragmented.
+HP_LOAD_HOOK="$FIXTURE/hp-load-late.sh"
+cat > "$HP_LOAD_HOOK" <<'LOADHOOK'
+#!/bin/sh
+# Assert load_hp_module_now passes GH_BOOT=0 and boot_acquire=0 while loading synchronously.
+[ "${GH_BOOT:-}" = "0" ] || exit 9
+grep -q '^boot_acquire=0$' "$1/settings.prop" || exit 8
+mkdir -p "$2"
+echo 24 > "$2/pool_avail"
+echo 24 > "$2/pool_avail_cma_able"
+echo 0  > "$2/pool_cma"
+echo 0  > "$2/boot_acquire"
+printf 'acquire_active=0\nacquire_mode=0\nacquire_stop_reason=idle\n' > "$2/refill_stat"
+LOADHOOK
+chmod 700 "$HP_LOAD_HOOK"
+
+check_hp_load() { # <quick> <want_rc> <want_substr> <load_hook> <acquire_hook>
+    RC=0
+    OUTPUT=$(PATH="$FIXTURE/bin:$PATH" ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_RUNTIME="$R" ONEIOS_GUNYAH_STAGE="$G" \
+        ONEIOS_GUNYAH_CONF="$CONF" ONEIOS_GUNYAH_HP_PARAM="$HP_FAKE_PARAM" ONEIOS_GUNYAH_HP_DIR="$HP_FAKE_DIR" \
+        ONEIOS_GUNYAH_HP_POLL_SEC=0 ONEIOS_GUNYAH_HP_BOOT_WAIT=3 ONEIOS_GUNYAH_HP_LIVE_WAIT=2 \
+        ONEIOS_GUNYAH_HP_LOAD_HOOK="$4" ONEIOS_GUNYAH_HP_ACQUIRE_HOOK="$5" \
+        ONEIOS_CHECK_QUICK="$1" "$TEST_SH" "$R/scripts/oneios_gunyah.sh" --check-stage 2>&1) || RC=$?
+    [ "$RC" -eq "$2" ] || fail "temproot hugepage preflight(quick=$1) exited $RC, want $2"
+    [ -z "$3" ] || contains "$3"
+}
+
+# 7a) Quick check stays strictly read-only when module is absent (never invokes load hook).
+rm -rf "$HP_FAKE_PARAM" "$HP_FAKE_DIR"
+check_hp_load 1 1 'Tap Switch to install it, then reboot' "$HP_LOAD_HOOK" "$HP_HOOK_OK"
+[ ! -d "$HP_FAKE_PARAM" ] || fail 'quick check must not load gh_hugepage_reserve'
+[ ! -d "$HP_FAKE_DIR" ] || fail 'quick check must not create hp-mod'
+
+# 7b) Real Switch with absent module: stages, late-loads synchronously, runs live acquire, and PASSES at >= 288 MiB.
+check_hp_load 0 0 '' "$HP_LOAD_HOOK" "$HP_HOOK_OK"
+[ -d "$HP_FAKE_PARAM" ] || fail 'temproot late-load did not expose hp-param'
+grep -q '^boot_acquire=3$' "$HP_FAKE_DIR/settings.prop" || fail 'temproot late-load did not restore boot_acquire=3'
+
+# 7c) Real Switch with absent module on fragmented RAM: late-loads, live acquire stays < 288 MiB -> refuses with temproot + iKernel guidance.
+rm -rf "$HP_FAKE_PARAM"
+check_hp_load 0 1 'Only 48 MiB of 2 MiB hugepages are reserved after late-loading gh-hugepage-reserve' "$HP_LOAD_HOOK" "$HP_HOOK_LOW"
+contains 'stop=migration exhausted'
+contains 'temproot'
+contains 'fragmented'
+contains 'iKernel'
+grep -q '^boot_acquire=3$' "$HP_FAKE_DIR/settings.prop" || fail 'temproot late-load refusal did not restore boot_acquire=3'
+
 echo 'gunyah engine test: pass (probes the phone, needs /dev/gunyah, the Gunyah runtime files and the images, S25 tested, others warned, no xnuhost takeover checks)'

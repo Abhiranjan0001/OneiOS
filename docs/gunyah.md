@@ -467,8 +467,14 @@ configured for early-boot reservation (`pool_want=512`, `pool_want_with_cma=2048
 `cma_movable_lever=hook`, `system_reserve_mb=768`, `boot_acquire=3`, `boot_acquire_runs=3`, `boot_acquire_wait=25`).
 Before stopping One UI, `oneios_gunyah.sh --check-stage` verifies `pool_avail + pool_cma >= 144` (288 MiB), repairs
 incomplete legacy `settings.prop` or stale `disable`/`crash` stamps, waits briefly if `boot_acquire` is still running,
-and tries a bounded live `acquire` pass (`3 -> 2 -> 1`) before asking for a reboot (`gunyah-force=1` bypasses this check;
-host-tested only). Then pick the Gunyah engine in the app, or run the session
+and tries a bounded live `acquire` pass (`3 -> 2 -> 1`) before refusing (`gunyah-force=1` bypasses this check;
+host-tested only). On temproot, where KernelSU starts after Android boot and cannot persist across a reboot,
+`gh_hugepage_reserve.ko` is not loaded at early boot: during a real Switch (not a read-only quick status check),
+`--check-stage` stages/repairs the module, attempts a synchronous runtime load (`GH_BOOT=0 load.sh`), and runs the
+bounded live `acquire` pass before deciding. If late loading reaches at least 288 MiB, Gunyah proceeds without asking
+for a reboot; if Android has already fragmented physical RAM below the 288 MiB / Stage-2 safety limit, preflight still
+refuses before stopping One UI and recommends iKernel on temproot (or a full reboot on persistent KernelSU; host-tested
+only). Then pick the Gunyah engine in the app, or run the session
 from the KernelSU module's action button.
 
 Every runtime package of CI and of `oneios-tool release` carries the Gunyah runtime by default. The

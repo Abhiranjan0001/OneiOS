@@ -10,6 +10,7 @@ struct StreamState {
   NSMutableDictionary *properties;
   int width, height, fallbackVideoWidth, fallbackVideoHeight, fallbackVideoFPS;
   int formatIndex, videoWidth, videoHeight, videoFPS;
+  int wireWidth, wireHeight, wireFPS;
   int control;
   BOOL pumping;
 };
@@ -85,8 +86,8 @@ static void test_all_named_modes_and_lower_rate(void) {
   NSDictionary *photoFormat = supported[photoIndex];
   CMVideoFormatDescriptionRef photoDescription = (CMVideoFormatDescriptionRef)photoFormat[@"FormatDescription"];
   assert(photoDescription != NULL);
-  assert(CMVideoFormatDescriptionGetDimensions(photoDescription).width == 4000);
-  assert(CMVideoFormatDescriptionGetDimensions(photoDescription).height == 3000);
+  assert(CMVideoFormatDescriptionGetDimensions(photoDescription).width == fallbackWidth);
+  assert(CMVideoFormatDescriptionGetDimensions(photoDescription).height == fallbackHeight);
   assert([photoFormat[@"VideoMinFrameRate"] doubleValue] == 2.0);
   assert([photoFormat[@"VideoMaxFrameRate"] intValue] == 30);
   assert([photoFormat[@"VideoMaxIntegrationTime"] intValue] == 1000000 / 15);
@@ -117,7 +118,57 @@ static void test_all_named_modes_and_lower_rate(void) {
   // Once the new graph starts, another different selection is again rejected.
   state.control = 4;
   state.pumping = YES;
-  assert(!oneios_format_change_allowed_locked(&state, (int)index));
+  assert(!oneios_format_change_allowed_locked(&state, (int)photoIndex));
+}
+
+static void test_fold5_graph(int width, int height) {
+  NSDictionary *formats = @{@"Photo": mode(width, height, 30), @"1080p30": mode(1920, 1080, 30)};
+  NSDictionary *devices = @{
+    @"Photo": @{@"CaptureStreamFormat": @"Photo"},
+    @"1080p30": @{@"CaptureStreamFormat": @"1080p30"},
+    @"VGA": @{@"CaptureStreamFormat": @"Photo", @"Width": @640, @"Height": @480}
+  };
+  NSDictionary *presets = @{
+    @"AVCaptureSessionPresetPhoto": @{@"DeviceFormat": @"Photo"},
+    @"AVCaptureSessionPresetHigh": @{@"DeviceFormat": @"1080p30"},
+    @"AVCaptureSessionPreset640x480": @{@"DeviceFormat": @"VGA", @"MaxFrameRate": @30}
+  };
+  struct StreamState state = {.width = width, .height = height, .properties = [NSMutableDictionary dictionary]};
+  state.supportedFormats = oneios_supported_formats(formats, devices, presets, width, height, &state.videoFormatNames,
+      &state.fallbackVideoWidth, &state.fallbackVideoHeight, &state.fallbackVideoFPS);
+  assert(state.supportedFormats.count == 2);
+  int video = oneios_default_format_index(state.supportedFormats, state.videoFormatNames);
+  assert(video == 0);
+  int photo = 1;
+  assert(oneios_select_format_locked(&state, photo));
+  state.wireWidth = state.videoWidth;
+  state.wireHeight = state.videoHeight;
+  state.control = 4;
+  state.pumping = YES;
+  for (NSNumber *index in @[@(video), @(photo)]) {
+    assert(oneios_format_change_allowed_locked(&state, index.intValue));
+    assert(oneios_select_format_locked(&state, index.intValue));
+    NSDictionary *entry = state.supportedFormats[index.unsignedIntegerValue];
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)entry[@"FormatDescription"]);
+    assert(dims.width == 1920 && dims.height == 1080);
+    assert(state.videoWidth == 1920 && state.videoHeight == 1080);
+    NSDictionary *outputs = state.properties[@"VideoOutputConfigurations"];
+    assert([outputs[@"StillImage"][@"Width"] intValue] == width);
+    assert([outputs[@"StillImage"][@"Height"] intValue] == height);
+    assert([entry[@"SupportedOutputs"][@"StillImage"][@"NativeWidth"] intValue] == width);
+  }
+  NSDictionary *graph = @{@"PrimaryScaler": @1, @"IntermediateTap": @2};
+  graph = oneios_update_outputs(graph, @{@"SecondaryScaler": @3});
+  assert(graph.count == 3 && [graph[@"PrimaryScaler"] intValue] == 1);
+  graph = oneios_update_outputs(graph, @{@"IntermediateTap": [NSNull null]});
+  assert(graph.count == 2 && !graph[@"IntermediateTap"]);
+  assert(oneios_update_outputs(graph, @{}).count == 0);
+  state.control = 0;
+  assert(!oneios_format_change_allowed_locked(&state, video));
+  assert(!oneios_can_emit(2, 1, state.control, false));
+  state.pumping = NO;
+  assert(oneios_format_change_allowed_locked(&state, video));
+  [state.videoFormatNames release];
 }
 
 static void test_legacy_photo_key_uses_video_preset_fallback(void) {
@@ -169,6 +220,8 @@ static void test_legacy_photo_key_uses_video_preset_fallback(void) {
 int main(void) {
   @autoreleasepool {
     test_all_named_modes_and_lower_rate();
+    test_fold5_graph(3648, 2736);
+    test_fold5_graph(4080, 3060);
     test_legacy_photo_key_uses_video_preset_fallback();
   }
   return 0;

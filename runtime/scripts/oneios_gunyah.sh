@@ -285,6 +285,27 @@ wait_hp_acquire() { # <hp_param> <max_polls> <poll_sec>
     return 0
 }
 
+load_hp_module_now() { # <hp_dir> [hp_param]: synchronously load gh_hugepage_reserve at runtime
+    hp_l_dir="$1"
+    hp_l_param="${2:-/sys/module/gh_hugepage_reserve/parameters}"
+    if [ -d "${hp_l_dir}" ]; then
+        [ -f "${hp_l_dir}/settings.prop.bak" ] || cp "${hp_l_dir}/settings.prop" "${hp_l_dir}/settings.prop.bak" 2>/dev/null || true
+        # Load with boot_acquire=0 right now so load.sh does not fork a background ba_sequence loop
+        # that races with our own harvest passes and crosvm launch; restore boot_acquire=3 below for
+        # early boot on the next reboot.
+        write_hp_settings "${hp_l_dir}" 0 1 0
+    fi
+    rm -f "${hp_l_dir}/disable" "${hp_l_dir}/crash" "${hp_l_dir}/stamp"
+    if [ -x "${ONEIOS_GUNYAH_HP_LOAD_HOOK:-}" ]; then
+        GH_BOOT=0 "${ONEIOS_GUNYAH_HP_LOAD_HOOK}" "${hp_l_dir}" "${hp_l_param}" || true
+    elif [ -f "${hp_l_dir}/load.sh" ]; then
+        GH_BOOT=0 sh "${hp_l_dir}/load.sh" || true
+    fi
+    if [ -d "${hp_l_dir}" ]; then
+        write_hp_settings "${hp_l_dir}" 3 3 25
+    fi
+}
+
 check_hugepage_preflight() {
     # Skip on fake-phone test runs unless explicitly pointed at a test sysfs directory.
     if [ -n "${ONEIOS_TEST_ROOT:-}" ] && [ -z "${ONEIOS_GUNYAH_HP_PARAM:-}" ]; then
@@ -301,21 +322,34 @@ check_hugepage_preflight() {
     hp_poll_sec="${ONEIOS_GUNYAH_HP_POLL_SEC:-1}"
     hp_boot_wait="${ONEIOS_GUNYAH_HP_BOOT_WAIT:-15}"
     hp_live_wait="${ONEIOS_GUNYAH_HP_LIVE_WAIT:-10}"
+    hp_repaired=0
+    hp_late_loaded=0
     if [ ! -d "${hp_param}" ]; then
-        if [ -d "${HP_MODULE_SRC}" ] && [ ! -x "${hp_dir}/load.sh" ]; then
-            if [ "${ONEIOS_CHECK_QUICK:-0}" != "1" ]; then
-                ensure_hp_module_ready "${hp_dir}"
-                echo "Gunyah needs 2 MiB hugepages reserved at early boot. Installed gh-hugepage-reserve at ${hp_dir}; reboot your phone once, then switch to Gunyah again (or set gunyah-force=1 to try without rebooting)." >&2
+        if [ "${ONEIOS_CHECK_QUICK:-0}" = "1" ]; then
+            if [ -d "${HP_MODULE_SRC}" ] && [ ! -x "${hp_dir}/load.sh" ]; then
+                echo "Gunyah needs the gh-hugepage-reserve KernelSU boot module. Tap Switch to install it, then reboot your phone once (or Switch will try loading it live on temproot)." >&2
             else
-                echo "Gunyah needs the gh-hugepage-reserve KernelSU boot module. Tap Switch to install it, then reboot your phone once." >&2
+                echo "Gunyah needs 2 MiB hugepages reserved at early boot: gh-hugepage-reserve is staged at ${hp_dir} but not loaded yet. Tap Switch to try loading it now, or reboot your phone once on persistent KernelSU (or set gunyah-force=1 to try without rebooting)." >&2
             fi
             return 1
         fi
-        if [ "${ONEIOS_CHECK_QUICK:-0}" != "1" ]; then
-            ensure_hp_module_ready "${hp_dir}"
+        hp_newly_installed=0
+        if [ -d "${HP_MODULE_SRC}" ] && [ ! -x "${hp_dir}/load.sh" ]; then
+            hp_newly_installed=1
         fi
-        echo "Gunyah needs 2 MiB hugepages reserved at early boot: gh-hugepage-reserve is staged at ${hp_dir} but not loaded yet. Reboot your phone once, then switch to Gunyah again (or set gunyah-force=1 to try without rebooting)." >&2
-        return 1
+        ensure_hp_module_ready "${hp_dir}"
+        # On temproot (where KernelSU runs after Android boot and cannot persist across reboot),
+        # try the synchronous runtime load + bounded live acquire path before refusing (#431).
+        load_hp_module_now "${hp_dir}" "${hp_param}" >/dev/null 2>&1
+        if [ ! -d "${hp_param}" ]; then
+            if [ "${hp_newly_installed}" = "1" ]; then
+                echo "Gunyah needs 2 MiB hugepages reserved at early boot. Installed gh-hugepage-reserve at ${hp_dir}, but runtime loading did not expose ${hp_param}; reboot your phone once on persistent KernelSU, or use iKernel on temproot (or set gunyah-force=1 to try without rebooting)." >&2
+            else
+                echo "Gunyah needs 2 MiB hugepages reserved at early boot: gh-hugepage-reserve is staged at ${hp_dir} but not loaded yet after a runtime load attempt. Reboot your phone once on persistent KernelSU, or use iKernel on temproot (or set gunyah-force=1 to try without rebooting)." >&2
+            fi
+            return 1
+        fi
+        hp_late_loaded=1
     fi
     read_hp_counts "${hp_param}"
     if [ "${hp_total}" -lt 144 ] 2>/dev/null; then
@@ -330,7 +364,9 @@ check_hugepage_preflight() {
             return 1
         fi
         # Ensure module files and early-boot settings.prop are repaired for the next boot if needed.
-        ensure_hp_module_ready "${hp_dir}"
+        if [ "${hp_late_loaded}" != "1" ]; then
+            ensure_hp_module_ready "${hp_dir}"
+        fi
         # Wait briefly if early-boot boot_acquire is still actively running right after reboot.
         case "$(cat "${hp_param}/refill_stat" 2>/dev/null || true)" in
             *acquire_active=1*)
@@ -366,10 +402,12 @@ check_hugepage_preflight() {
         [ -n "${hp_boot_acq}" ] && hp_diag="${hp_diag}, boot_acquire=${hp_boot_acq}"
         [ -n "${hp_mode}" ] && hp_diag="${hp_diag}, mode=${hp_mode}"
         [ -n "${hp_stop}" ] && hp_diag="${hp_diag}, stop=${hp_stop}"
-        if [ "${hp_repaired}" = "1" ] || [ "${hp_boot_acq}" = "0" ]; then
-            echo "Only ${hp_mib} MiB of 2 MiB hugepages are reserved (avail=${hp_cur}, cma=${hp_cma}${hp_diag}; need >= 288 MiB so Gunyah stays within Stage-2 limits). Updated ${hp_dir}/settings.prop for early-boot reservation; perform a full reboot once, then switch to Gunyah again (or set gunyah-force=1 to try anyway)." >&2
+        if [ "${hp_late_loaded}" = "1" ]; then
+            echo "Only ${hp_mib} MiB of 2 MiB hugepages are reserved after late-loading gh-hugepage-reserve (avail=${hp_cur}, cma=${hp_cma}${hp_diag}; need >= 288 MiB so Gunyah stays within Stage-2 limits). Because temproot loads late after Android boot, physical RAM may already be too fragmented for 2 MiB hugepages; use iKernel instead (or on persistent KernelSU perform a full reboot once so it loads at early boot; set gunyah-force=1 to try anyway)." >&2
+        elif [ "${hp_repaired}" = "1" ] || [ "${hp_boot_acq}" = "0" ]; then
+            echo "Only ${hp_mib} MiB of 2 MiB hugepages are reserved (avail=${hp_cur}, cma=${hp_cma}${hp_diag}; need >= 288 MiB so Gunyah stays within Stage-2 limits). Updated ${hp_dir}/settings.prop for early-boot reservation; perform a full reboot once on persistent KernelSU, or use iKernel on temproot where RAM may already be fragmented (or set gunyah-force=1 to try anyway)." >&2
         else
-            echo "Only ${hp_mib} MiB of 2 MiB hugepages are reserved (avail=${hp_cur}, cma=${hp_cma}${hp_diag}; need >= 288 MiB so Gunyah stays within Stage-2 limits). Perform a full reboot once so KernelSU loads gh-hugepage-reserve at early boot, then switch to Gunyah again (or set gunyah-force=1 to try anyway)." >&2
+            echo "Only ${hp_mib} MiB of 2 MiB hugepages are reserved (avail=${hp_cur}, cma=${hp_cma}${hp_diag}; need >= 288 MiB so Gunyah stays within Stage-2 limits). Perform a full reboot once on persistent KernelSU so gh-hugepage-reserve loads at early boot, or use iKernel on temproot where RAM may already be fragmented (or set gunyah-force=1 to try anyway)." >&2
         fi
         return 1
     fi
@@ -1317,20 +1355,7 @@ if [ ! -d "${HP_PARAM}" ]; then
         install_hp_module || true
     fi
     echo "==> Configuring & loading gh_hugepage_reserve with One UI stopped (system_reserve_mb=768, One UI CMA cap=2048)..."
-    if [ -d "${HP_DIR}" ]; then
-        [ -f "${HP_DIR}/settings.prop.bak" ] || cp "${HP_DIR}/settings.prop" "${HP_DIR}/settings.prop.bak" 2>/dev/null || true
-        # Load with boot_acquire=0 right now so load.sh does not fork a background ba_sequence loop
-        # that races with our own harvest passes and crosvm launch; restore boot_acquire=3 below for
-        # early boot on the next reboot.
-        write_hp_settings "${HP_DIR}" 0 1 0
-    fi
-    rm -f "${HP_DIR}/disable" "${HP_DIR}/crash" "${HP_DIR}/stamp"
-    if [ -f "${HP_DIR}/load.sh" ]; then
-        GH_BOOT=0 sh "${HP_DIR}/load.sh" || true
-    fi
-    if [ -d "${HP_DIR}" ]; then
-        write_hp_settings "${HP_DIR}" 3 3 25
-    fi
+    load_hp_module_now "${HP_DIR}" "${HP_PARAM}"
 fi
 if [ -d "${HP_PARAM}" ] && [ "${SWITCH_MODE}" = "full" ]; then
     CUR_AVAIL="$(cat "${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
@@ -1448,7 +1473,7 @@ SAFE_TAIL_MIB=$(( HOST_NONCMA_MIB - HOST_RESERVE_MB ))
 [ "${SAFE_TAIL_MIB}" -lt 0 ] && SAFE_TAIL_MIB=0
 if ! compute_gunyah_mem_mib; then
     echo "==> ERROR: Only ${POOL_MIB} MiB of 2 MiB hugepages available (avail=${A1}, cma_able=${A2}; max safe Gunyah VM RAM is ${MAX_LAUNCHABLE_MIB} MiB within the ${SAFE_4K_CAP} MiB 4 KiB Stage-2 limit, need >= ${MIN_USABLE_MEM_MIB} MiB)."
-    echo "==> gh-hugepage-reserve is staged at ${HP_MODULE_DIR}. Reboot once so KernelSU reserves hugepages at early boot before One UI fragments RAM, then switch to Gunyah again."
+    echo "==> gh-hugepage-reserve is staged at ${HP_MODULE_DIR}. On persistent KernelSU, reboot once so hugepages reserve at early boot before One UI fragments RAM; on temproot, RAM may already be too fragmented after late load, so use iKernel instead."
     exit 1
 fi
 echo "==> Hugepages: avail=${A1}, cma_able=${A2} (${POOL_MIB} MiB 2 MiB folios) + coalesce=${EFF_COALESCE}/${COALESCE_MB} MiB (4k_cap=${SAFE_4K_CAP} MiB, host_noncma=${HOST_NONCMA_MIB} MiB, reserve=${HOST_RESERVE_MB} MiB) -> VM --mem ${MEM_MIB} MiB"

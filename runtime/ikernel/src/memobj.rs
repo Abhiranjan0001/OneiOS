@@ -3918,13 +3918,27 @@ mod tests {
         assert!(rest.is_empty());
     }
 
+    fn scratch_dir() -> std::path::PathBuf {
+        let name = format!("ikernel-memobj-{}", std::process::id());
+        let shm = std::path::Path::new("/dev/shm");
+        if shm.is_dir() {
+            let candidate = shm.join(&name);
+            if candidate.exists() || std::fs::create_dir(&candidate).is_ok() {
+                return candidate;
+            }
+        }
+        let fallback = std::env::temp_dir().join(name);
+        let _ = std::fs::create_dir(&fallback);
+        fallback
+    }
+
     /// Runs the calling test alone in a process of its own, as the table, the process list and the directory of the
     /// entries' files are the whole process's. True: this is that process.
     fn alone(test: &str) -> bool {
         const CHILD: &str = "IKERNEL_TEST_MEMOBJ";
         if std::env::var(CHILD).as_deref() == Ok(test) {
-            let scratch = std::env::temp_dir().join(format!("ikernel-memobj-{}", std::process::id()));
-            std::fs::create_dir(&scratch).unwrap();
+            let scratch = scratch_dir();
+            assert!(scratch.is_dir(), "scratch dir missing: {}", scratch.display());
             crate::path::set_shm_parent(&std::ffi::CString::new(scratch.as_os_str().as_encoded_bytes()).unwrap());
             shm::init();
             ipc::init(1);
@@ -3944,7 +3958,9 @@ mod tests {
     }
 
     fn scratch_gone() {
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("ikernel-memobj-{}", std::process::id())));
+        let name = format!("ikernel-memobj-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(std::path::Path::new("/dev/shm").join(&name));
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(&name));
     }
 
     fn dead() -> (i32, i64) {
@@ -4139,6 +4155,9 @@ mod tests {
         }
         let page = vm::kPage;
         let addr = guest(16, 1, 0);
+        // Prevent host mTHP/khugepaged from populating untouched pages alongside the 3 touched ones.
+        // SAFETY: `addr..addr + 16 * page` is this test's anonymous guest mapping.
+        unsafe { libc::madvise(addr as *mut c_void, (16 * page) as usize, libc::MADV_NOHUGEPAGE) };
         for i in [2, 3, 15] {
             at(addr + i * page).store(i as u32, Ordering::Relaxed);
         }

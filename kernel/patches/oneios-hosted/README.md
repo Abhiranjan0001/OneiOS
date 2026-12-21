@@ -3235,3 +3235,25 @@ for 24A446/24B156 compatibility), sets `IMGPF2_CALLER_PLATFORM` / `IMGPF2_CALLER
 prelinked and audited against `out/kernel-inputs/24C69/kernelcache.macho` (2712 paired, 666 good stubs, 0 audit
 failures), plus `kernel/tests/host.sh` (39/39) and `.github/scripts/check-invariants.sh`. **Host-tested and audited
 only; not yet phone-booted.**
+
+## 0135-hosted-halt-restart.patch (2026-12-21)
+
+In [#459](https://github.com/akshaynexus/OneiOS/issues/459) on the Galaxy S26 Ultra, SpringBoard requested
+power-off (`reboot(2)` flags `0x8`). The r58 log shows `launchd quiesce complete`, Data unmount, the verified
+read-only root exception from 0132, `vfs_unmountall(system) end` and `CPU halted`. One core stayed busy in
+`kernel_task` until `Halt/Restart Timed Out` 30 seconds later. The resulting panic correctly produced `exit 4`.
+
+ARM64 prints `CPU halted` **before** calling `PEHaltRestart`. The hosted board has no `PE_halt_restart` callback.
+After PM returns, the default platform expert returns -1 and `halt_all_cpus` spins with the watchdog armed.
+Under `XNU_HOSTED`, 0135 calls `hosted_halt` once `handlePlatformHaltRestart` returns. This keeps the watchdog
+active through driver notifications and PM quiescence. Restart sends `XH_HALT_RESTART`, and power-off (including
+UPS delay, as on the default platform) sends `XH_HALT_OFF`. Panic callouts and the panic reboot fallback bypass
+this branch.
+
+**Host-tested only, not booted.** The 24B156 and 24C69 series applied to pinned XNU `ac9718fb1af6`, and
+`IOPlatformExpert.cpp` compiled for arm64e with each profile's build flags. `kernel/tests/host.sh` passed all
+39 tests and `.github/scripts/check-invariants.sh` passed. A local harness
+exercised the patched function with mocked PM and platform calls, including a stalled driver and panic restart.
+For phone validation, stage the rebuilt `kernel.kc` and `kernel.kc.hashes` with `oneios-tool phone manifest DIR --stage`.
+After the final unmount, check for `reason 0, code 0` and `exit 0` on power-off. A guest restart outside a return
+request should log `reason 1, code 0` and `the guest asked for a restart: starting again`.

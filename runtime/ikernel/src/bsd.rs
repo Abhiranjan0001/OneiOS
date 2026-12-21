@@ -305,6 +305,10 @@ fn open_microphone(flags: c_int, demand: bool) -> Sys {
     r
 }
 
+fn private_mic_fifo(st: &libc::stat, uid: uid_t) -> bool {
+    st.st_mode & S_IFMT == S_IFIFO && st.st_uid == uid && st.st_mode & 0o7777 == 0o600 && st.st_nlink == 1
+}
+
 fn open_microphone_fifo(flags: c_int, demand: bool) -> Sys {
     let mode = if demand { O_RDWR } else { O_RDONLY };
     unsafe {
@@ -328,12 +332,7 @@ fn open_microphone_fifo(flags: c_int, demand: bool) -> Sys {
             return host(fd);
         }
         let mut st = zeroed::<libc::stat>();
-        if fstat(fd, &mut st) != 0
-            || st.st_mode & S_IFMT != S_IFIFO
-            || st.st_uid != getuid()
-            || st.st_mode & 0o7777 != 0o600
-            || st.st_nlink != 1
-        {
+        if fstat(fd, &mut st) != 0 || !private_mic_fifo(&st, getuid()) {
             close(fd);
             return Sys::fail(d::EACCES_);
         }
@@ -400,8 +399,6 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
                 }
                 return host(open(fifo.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
             }
-            b"/dev/idroid-mic-pcm" => return open_microphone(dflags, false),
-            b"/dev/idroid-mic-demand" => return open_microphone(dflags, true),
             b"/dev/idroid-camera-stream" => return open_camera(lflags, 5),
             b"/dev/idroid-camera-front-stream" => return open_camera(lflags, 7),
             b"/dev/idroid-haptic" => return open_haptic(lflags),
@@ -3219,6 +3216,66 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn microphone_device_open_translates_flags_and_checks_both_fifos() {
+        // The guest root and executable identity are process-wide.
+        const CHILD: &str = "IKERNEL_MIC_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stderr.contains("checked microphone devices"), "{stderr}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ikernel-mic-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.join("root");
+        std::fs::create_dir(&root).unwrap();
+        path::set_root(&std::ffi::CString::new(root.as_os_str().as_encoded_bytes()).unwrap());
+        let page = vm::test_guest_page();
+        assert_eq!(d::O_NONBLOCK_, 4);
+        for (device, name, mode) in
+            [(c"/dev/idroid-mic-pcm", "mic-pcm.fifo", O_RDONLY), (c"/dev/idroid-mic-demand", "mic-demand.fifo", O_RDWR)]
+        {
+            let fifo = dir.join(name);
+            let file = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            let flags = mode | d::O_NONBLOCK_ | d::O_CLOEXEC_;
+            let denied = Sys::fail(d::EACCES_);
+            // SAFETY: the isolated child owns the guest page, identity, FIFOs and returned fd.
+            unsafe {
+                ptr::copy_nonoverlapping(device.as_ptr(), page as *mut c_char, device.to_bytes_with_nul().len());
+                let open_device = |flags| do_open(d::AT_FDCWD_.into(), page, flags, 0);
+                assert_eq!(mkfifo(file.as_ptr(), 0o600), 0);
+                crate::global::copy_cstr(&mut *crate::g_exe_path.get(), b"/tmp/audiomxd");
+                assert_eq!(open_device(flags), denied);
+                crate::global::copy_cstr(&mut *crate::g_exe_path.get(), b"/usr/libexec/audiomxd");
+                assert_eq!(open_device(mode), denied);
+                assert_eq!(open_device(flags ^ O_RDWR), denied);
+                assert_eq!(open_device(O_WRONLY | d::O_NONBLOCK_), denied);
+                let result = open_device(flags);
+                assert_eq!(result.err, 0);
+                let fd = result.v0 as c_int;
+                assert_eq!(fcntl(fd, F_GETFL) & (O_ACCMODE | O_NONBLOCK), mode | O_NONBLOCK);
+                assert_eq!(fcntl(fd, F_GETFD), FD_CLOEXEC);
+                let mut st = zeroed::<libc::stat>();
+                assert_eq!(fstat(fd, &mut st), 0);
+                assert!(!private_mic_fifo(&st, getuid().wrapping_add(1)));
+                assert_eq!(close(fd), 0);
+                assert_eq!(chmod(file.as_ptr(), 0o644), 0);
+                assert_eq!(open_device(flags), denied);
+                std::fs::remove_file(&fifo).unwrap();
+                std::fs::write(&fifo, b"").unwrap();
+                assert_eq!(chmod(file.as_ptr(), 0o600), 0);
+                assert_eq!(open_device(flags), denied);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("checked microphone devices");
+    }
     use super::*;
 
     #[test]

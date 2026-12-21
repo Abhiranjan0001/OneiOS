@@ -3931,9 +3931,11 @@ uid 0, section 6 "Missing, unknown").
 
 **Update (issue #444; host-tested, not booted):** `Bridge::start_devices()` previously called `MicLink::start()` twice
 and stored the second instance over the first; dropping the first instance unlinked the shared `mic-pcm.fifo` and
-`mic-demand.fifo` files right after the second instance created them, causing `audiomxd` to receive `EACCES` (`errno 13`,
-`iOS has no microphone`). `Bridge::start_devices()` now starts `MicLink` once (and stops any prior instance before
+`mic-demand.fifo` files right after the second instance created them, leaving the driver without
+its FIFOs. `Bridge::start_devices()` now starts `MicLink` once (and stops any prior instance before
 creating a replacement), and `MicLink::stop()` only unlinks the FIFOs when it actually stops a running worker thread.
+
+**Microphone device opens ([#453](https://github.com/akshaynexus/OneiOS/issues/453), [#460](https://github.com/akshaynexus/OneiOS/issues/460), host-tested, not booted).** The Fold5 and S25 Ultra logs on 0.1.108 show `audiomxd: pcm REFUSED` with errno 13. Duplicate dispatch entries passed Darwin `O_NONBLOCK` (0x4) to a Linux flag check before opening either FIFO. Both devices now use the translated flags. Only iPhone `/usr/libexec/audiomxd` can open the private, single-link, owner-only FIFOs. Verify `audiomxd: pcm opened` and `audiomxd: demand opened` after staging the updated iKernel, then check recorded audio.
 
 ### iKernel: VirtualAudio's sources are refused (fix-ikernel-mic-sources, 2026-12-19; host-tested, not booted)
 
@@ -4015,6 +4017,38 @@ and a Voice Memos recording that plays back.
   the haptics bridge, not to virtio-snd and this helper.
 
 ## 7. Camera (fable-camera, 2026-11-11; camera, 2026-11-12)
+
+**iKernel Video mode ([Fold5 #453](https://github.com/akshaynexus/OneiOS/issues/453),
+[S25 Ultra #460](https://github.com/akshaynexus/OneiOS/issues/460), host-tested only).**
+On 0.1.108 the Fold5 front preview streamed 1920x1080 NV12 but H.264 opened at the still size
+3648x2736. After 35 input frames, CMCapture reported a stop timeout in the capture graph.
+Both phones streamed rear 1920x1080 NV12 without a corresponding recording session.
+The host logs cannot identify which Fig property the graph chose or prove where it blocked.
+
+The native ISP now describes continuous samples at the PrimaryScaler dimensions. The named
+sensor mode and full-resolution StillImage output stay separate. A VGA preset sharing the
+Photo entry no longer overrides the preview when the profile has dedicated video modes.
+Photo and Video can switch on a running transport with matching dimensions and rate.
+The provider applies per-output updates without discarding the other ports, checks for a
+stopped session before delivery and keeps incompatible changes behind pump teardown.
+
+The signed provider built from iDroid `60710777dd40`. Linux host tests covered transport reuse
+and delivery guards. The Objective-C Fold5 front and rear tests were syntax-checked against the
+iOS SDK. After [staging the ISP](building.md#updating-native-v54-camera-support), select 1080p30
+on both lenses. Verify `role 1 streaming 1920x1080 NV12` and `role 2 streaming 1920x1080 NV12`,
+an encode session at 1920x1080, a clean codec close, a saved playable movie with audio and a
+full-resolution photo after switching back. Check for any recurrence of `BWPixelTransferNode`.
+
+**iKernel RAW startup recovery ([#452](https://github.com/akshaynexus/OneiOS/issues/452), host-tested only).**
+The Galaxy S23 SM-S911U1 retains the usual RAW16 opt-in from the guest. If an automatic RAW start
+misses its acknowledgement or first usable preview deadline before the stream header, xnuhost reaps
+the helper and retries once with YUV stills on the same socket. The new helper receives the selected
+lens, size, rate and controls. Further opens in that session use YUV. A second timeout closes the
+connection. Once a header has gone out, a wedged lens switch requires a new open. An explicit
+`ONEIOS_CAMERA_RAW=1` keeps RAW enabled and `ONEIOS_CAMERA_RAW=0` keeps it off.
+After staging xnuhost, check for `retrying role ... with YUV stills on the same connection` followed
+by `role ... streaming` with a new helper PID in the start line. The S23 failure mechanism still
+needs confirmation on the phone.
 
 **iKernel flashlight (SM-S928 and SM-S931, host-tested only).** On S24 Ultra Boot 24, direct Qualcomm
 switch writes succeeded but the LED stayed dark. The [base Galaxy S25 report](https://github.com/akshaynexus/OneiOS/issues/308)

@@ -270,6 +270,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  NSSet *videoFormatNames;\n",
             "  int fallbackVideoWidth, fallbackVideoHeight, fallbackVideoFPS;\n",
             "  int formatIndex, videoWidth, videoHeight, videoFPS;\n",
+            "  int wireWidth, wireHeight, wireFPS; // Snapshot at Start, before later graph writes.\n",
+            "  unsigned outputWrites; // Maps supplied since the last Stop.\n",
             "  uint32_t pendingFormatIndexPlusOne;\n",
             "  bool formatStopPending;\n",
             "  float zoomFactor;\n",
@@ -356,7 +358,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  *out = (uint32_t)number;\n",
             "  return true;\n",
             "}\n",
-            "static void oneios_send_requested_modes_locked(struct StreamState *state, int fd) {\n",
+            "static void oneios_send_requested_modes_locked(struct StreamState *state, int fd, int wire[3]) {\n",
             "  id outputValue = state->properties[@\"VideoOutputConfigurations\"];\n",
             "  NSDictionary *outputs = [outputValue isKindOfClass:[NSDictionary class]] ? outputValue : nil;\n",
             "  id primaryValue = outputs[@\"PrimaryScaler\"];\n",
@@ -364,11 +366,21 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  uint32_t width, height;\n",
             "  if (oneios_positive_u32(primary[@\"Width\"], &width) &&\n",
             "      oneios_positive_u32(primary[@\"Height\"], &height))\n",
+            "  {\n",
             "    oneios_send_size_ctrl(fd, width, height);\n",
+            "    wire[0] = (int)width; wire[1] = (int)height;\n",
+            "  }\n",
+            "  else if (state->videoWidth > 0 && state->videoHeight > 0) {\n",
+            "    wire[0] = state->videoWidth; wire[1] = state->videoHeight;\n",
+            "    oneios_send_size_ctrl(fd, wire[0], wire[1]);\n",
+            "  }\n",
             "  uint32_t minFps, maxFps;\n",
             "  if (oneios_positive_u32(state->properties[@\"MinimumFrameRate\"], &minFps) &&\n",
             "      oneios_positive_u32(state->properties[@\"MaximumFrameRate\"], &maxFps) && minFps == maxFps)\n",
+            "  {\n",
             "    oneios_send_u32_ctrl(fd, ONEIOS_OP_SET_FPS, maxFps);\n",
+            "    wire[2] = (int)maxFps;\n",
+            "  }\n",
             "}\n",
             "static void oneios_send_f32_ctrl(int fd, uint8_t op, float v) {\n",
             "  oneios_send_ctrl(fd, op, &v, 4);\n",
@@ -1010,6 +1022,26 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    }\n",
             "    return err;\n",
             "  }\n",
+            r#"  if (CFEqual(k, CFSTR("VideoOutputConfigurations")) || CFEqual(k, CFSTR("VideoOutputsEnabled")) ||
+      CFEqual(k, CFSTR("VideoOutputHandlers"))) {
+    if (v && ![(id)v isKindOfClass:[NSDictionary class]]) return -12780;
+    pthread_mutex_lock(&state->lock);
+    NSString *key = (NSString *)k;
+    NSDictionary *previous = [state->properties[key] retain];
+    // Keep bindings for a plain Stop/Start. The first replacement of each
+    // map after Stop must not inherit handlers or pools from the old graph.
+    unsigned map = CFEqual(k, CFSTR("VideoOutputConfigurations")) ? 1 :
+                   CFEqual(k, CFSTR("VideoOutputsEnabled")) ? 2 : 4;
+    NSDictionary *base = (state->outputWrites & map) ? previous : nil;
+    state->outputWrites |= map;
+    if (v) state->properties[key] = oneios_update_outputs(base, (NSDictionary *)v);
+    else [state->properties removeObjectForKey:key];
+    state->outputsChanged = true;
+    pthread_mutex_unlock(&state->lock);
+    [previous release];
+    return 0;
+  }
+"#,
             "  oneios_handle_control_set(state, k, v);\n",
             "  // Do not let a command dictionary shadow the numeric property readback.\n",
             "  if (CFEqual(k, CFSTR(\"ExposureBias\")) || CFEqual(k, CFSTR(\"ExposureTargetBias\"))) return 0;"
@@ -1358,11 +1390,21 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          }\n",
             "          CVBufferSetAttachment(pixel, CFSTR(\"MetadataDictionary\"), (CFTypeRef)metadata,\n",
             "                                kCVAttachmentMode_ShouldPropagate);\n",
+            "          // Stop or reconfiguration can race conversion or an outstanding still callback.\n",
+            "          pthread_mutex_lock(&state->lock);\n",
+            "          bool current = oneios_can_emit(state->session, session, state->control, state->outputsChanged);\n",
+            "          pthread_mutex_unlock(&state->lock);\n",
+            "          if (!current) { CVPixelBufferRelease(pixel); break; }\n",
             "          if (still && stillQueue) {\n",
+            "            CFRetain(stream);\n",
             "            CVPixelBufferRetain(pixel);\n",
             "            FrameHandler copiedEmit = Block_copy(emit);\n",
             "            dispatch_async(stillQueue, ^{\n",
-            "              copiedEmit(pixel, pts);\n",
+            "              pthread_mutex_lock(&state->lock);\n",
+            "              bool live = state->session == session && state->control != 0;\n",
+            "              pthread_mutex_unlock(&state->lock);\n",
+            "              if (live) copiedEmit(pixel, pts);\n",
+            "              CFRelease(stream);\n",
             "              CVPixelBufferRelease(pixel);\n",
             "              Block_release(copiedEmit);\n",
             "            });\n",
@@ -1407,7 +1449,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  int nosig = 1;\n",
             "  (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));\n",
             "  pthread_mutex_lock(&state->lock);\n",
-            "  oneios_send_requested_modes_locked(state, fd);\n",
+            "  int wire[3] = {0};\n",
+            "  oneios_send_requested_modes_locked(state, fd, wire);\n",
             "  pthread_mutex_unlock(&state->lock);\n",
             "  const uint8_t requestFeatures[] = {3, 2}; // sensor RAW stills, then preview feedback\n",
             "  (void)send(fd, requestFeatures, sizeof(requestFeatures), MSG_DONTWAIT);\n",
@@ -1424,6 +1467,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         &out,
         "  state->control = control + 1;\n  state->pumping = true;",
         concat!(
+            "  state->wireWidth = wire[0]; state->wireHeight = wire[1]; state->wireFPS = wire[2];\n",
             "  // A group can change primary while open() is outside the lock. Commit its latest role here.\n",
             "  state->feedbackRole = 0;\n",
             "  state->previewFeedback = 0;\n",
@@ -1445,6 +1489,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         concat!(
             "  int fd = state->control ? state->control - 1 : -1;\n",
             "  state->control = 0;\n",
+            "  state->outputWrites = 0;\n",
             "  state->standbyPort = false;\n",
             "  state->clientZoom = 0;\n",
             "  if (state->role != state->physicalRole) {\n",
@@ -4975,12 +5020,24 @@ static void record(int fd, int op, int value) { sends[op]++; last[op] = value; }
 #define oneios_send_region_ctrl(fd, op, r) record(fd, op, r[0])
 "#,
             section("#define ONEIOS_ROLE_WIDE", "#include <objc/message.h>"),
+            section("static bool oneios_reuse_transport", "static BOOL oneios_format_change_allowed_locked"),
             section("static int32_t oneios_bias_milli_ev", "static void oneios_replay_controls_locked"),
             section("static void oneios_apply_rear_zoom_and_lens_locked", "static int oneios_stream_copy_impl"),
             section("static float oneios_mux_camera_base_zoom", "typedef float (*OneIOSStreamBaseZoom)"),
             section("enum { STILL_WIDE", "static unsigned oneios_still_port(id"),
             r#"
 int main(void) {
+  // Photo -> Video -> Photo on the same 1080p transport. Never reuse
+  // across a rate or size change, or when Stop has begun draining.
+  assert(oneios_reuse_transport(true, 4, 1920, 1080, 0, 1920, 1080, 30));
+  assert(oneios_reuse_transport(true, 4, 1920, 1080, 30, 1920, 1080, 0));
+  assert(!oneios_reuse_transport(true, 4, 1920, 1080, 30, 1920, 1080, 60));
+  assert(!oneios_reuse_transport(true, 4, 1920, 1080, 30, 1280, 720, 30));
+  assert(!oneios_reuse_transport(true, 0, 1920, 1080, 30, 1920, 1080, 30));
+  assert(oneios_can_emit(3, 3, 4, false));
+  assert(!oneios_can_emit(3, 3, 0, false));
+  assert(!oneios_can_emit(4, 3, 4, false));
+  assert(!oneios_can_emit(3, 3, 4, true));
   // Boot 47: three preview sources, one or two real still inputs. Never lose
   // a primary, an independently selected physical lens, or a foreign graph.
   assert(oneios_still_port_mask(7, STILL_WIDE, 0) == STILL_WIDE);
@@ -5514,6 +5571,11 @@ int main(void) {
             "oneios.camera.still",
             "lastPts[tag]",
             "oneios_pick_stream_format",
+            "oneios_update_outputs(base, (NSDictionary *)v)",
+            "state->outputWrites = 0;",
+            "oneios_can_emit(state->session, session, state->control, state->outputsChanged)",
+            "if (live) copiedEmit(pixel, pts)",
+            "CMVideoFormatDescriptionCreate(NULL, 0x34323066u, previewWidth, previewHeight",
             "oneios_install_still_sink();",
             "oneios_install_preview();",
             "port->standbyPort = grouped",

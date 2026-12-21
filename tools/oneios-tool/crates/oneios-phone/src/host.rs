@@ -533,6 +533,25 @@ pub const TABLE: &[HostDevice] = &[
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
+    HostDevice {
+        name: "galaxy-s25-fe",
+        label: "Galaxy S25 FE (SM-S731B, Exynos 2400)",
+        models: &["SM-S731B"],
+        devices: &["r13s"],
+        socs: &["s5e9945"],
+        platforms: &["erd9945"],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+        ],
+        env: &[],
+        takeover: false,
+    },
 ];
 
 /// What was read (an empty string: not there).
@@ -612,7 +631,17 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35"));
+    // S25 FE defaults require the exact SM-S731B + r13s + s5e9945 tuple so other Exynos 2400 phones
+    // (S24/S24+/S24 FE/Flip7 FE) and the documented A56 model spoof (SM-S731B on a56x/s5e8855) never match it.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-s25-fe"
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
+    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe"));
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {
@@ -856,6 +885,68 @@ mod tests {
         ] {
             assert!(matched(&facts(model, device, "s5e8835", soc)).is_none());
         }
+    }
+
+    #[test]
+    fn s25_fe_matches_exact_tuple_and_rejects_spoofs() {
+        let good = facts("SM-S731B", "r13s", "erd9945", "s5e9945");
+        let (row, why) = matched(&good).expect("exact S25 FE tuple must match");
+        assert_eq!(row.name, "galaxy-s25-fe");
+        assert_eq!(why, "ro.product.model=SM-S731B");
+        assert!(!row.takeover);
+        assert!(row.config.contains(&"gpu=2d"));
+        assert!(row.config.contains(&"session-mode=hosted"));
+        assert!(row.config.contains(&"panel-fallback=1080x2340@120"));
+        assert!(row.config.contains(&"width=720"));
+        assert!(row.config.contains(&"height=1560"));
+        assert!(row.config.contains(&"scale=2"));
+        assert!(row.config.contains(&"hz=60"));
+
+        // Case-insensitive exact tuple match.
+        assert_eq!(
+            matched(&facts("sm-s731b", "R13S", "ERD9945", "S5E9945")).map(|(r, _)| r.name),
+            Some("galaxy-s25-fe")
+        );
+
+        // Missing fields, other suffixes, and other Exynos 2400 phones must not match.
+        for (model, device, platform, soc) in [
+            ("SM-S731U", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731E", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731B-test", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731B", "", "erd9945", "s5e9945"),
+            ("SM-S731B", "r13s", "erd9945", ""),
+            ("", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731B", "", "", ""),
+            ("", "r13s", "", ""),
+            ("", "", "erd9945", ""),
+            ("", "", "", "s5e9945"),
+            ("SM-S921B", "e1s", "erd9945", "s5e9945"),
+            ("SM-S926B", "e2s", "erd9945", "s5e9945"),
+            ("SM-S721B", "r12s", "erd9945", "s5e9945"),
+        ] {
+            assert!(
+                matched(&facts(model, device, platform, soc)).is_none(),
+                "unexpected match for {model}/{device}/{platform}/{soc}"
+            );
+        }
+
+        // Device-tree and soc0.machine fallbacks alone must not match galaxy-s25-fe.
+        let dt = Facts { compatible: "samsung,s5e9945,samsung,erd9945".into(), ..Default::default() };
+        assert!(matched(&dt).is_none());
+        let mach = Facts { machine: "s5e9945".into(), ..Default::default() };
+        assert!(matched(&mach).is_none());
+
+        // Flip7 FE (b7r on s5e9945) must never match galaxy-s25-fe.
+        assert_ne!(
+            matched(&facts("SM-F761B", "b7r", "erd9945", "s5e9945")).map(|(r, _)| r.name),
+            Some("galaxy-s25-fe")
+        );
+
+        // Documented A56 model spoof (SM-S731B on a56x/s5e8855) must not match galaxy-s25-fe.
+        let (spoof_row, spoof_why) =
+            matched(&facts("SM-S731B", "a56x", "s5e8855", "s5e8855")).expect("spoofed A56 falls through to A56");
+        assert_eq!(spoof_row.name, "galaxy-a56");
+        assert_eq!(spoof_why, "ro.product.device=a56x");
     }
 
     /// The strings of `field: &["a", "b"],` (or `field: NONE,`) in one entry of the bridges' Rust table.

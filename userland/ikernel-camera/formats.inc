@@ -30,7 +30,18 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
       }
     }];
   }
-  if (photoStreamName && [presets isKindOfClass:[NSDictionary class]] &&
+  NSMutableSet *videoNames = [NSMutableSet set];
+  if (photoStreamName && [deviceFormats isKindOfClass:[NSDictionary class]]) {
+    for (id value in deviceFormats.allValues) {
+      if (![value isKindOfClass:[NSDictionary class]]) continue;
+      id name = value[@"CaptureStreamFormat"];
+      if ([name isKindOfClass:[NSString class]] && [formats[name] isKindOfClass:[NSDictionary class]] &&
+          ![name isEqualToString:photoStreamName]) [videoNames addObject:name];
+    }
+  }
+  // Only legacy profiles share the sensor entry for every video preset. With
+  // named modes, VGA can still share Photo and must not shrink its preview.
+  if (photoStreamName && !videoNames.count && [presets isKindOfClass:[NSDictionary class]] &&
       [deviceFormats isKindOfClass:[NSDictionary class]]) {
     __block long long bestArea = -1;
     [presets enumerateKeysAndObjectsUsingBlock:^(id preset, id value, BOOL *stop) {
@@ -59,20 +70,6 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
   if (outFallbackWidth) *outFallbackWidth = fallbackWidth;
   if (outFallbackHeight) *outFallbackHeight = fallbackHeight;
   if (outFallbackFps) *outFallbackFps = fallbackFps;
-  NSMutableSet *videoNames = [NSMutableSet set];
-  // Older profiles point every device format at one sensor-sized Fig entry.
-  // Without an explicit Photo mapping, do not reinterpret that entry as video.
-  if (photoStreamName && [deviceFormats isKindOfClass:[NSDictionary class]]) {
-    [deviceFormats enumerateKeysAndObjectsUsingBlock:^(id deviceFormatName, id value, BOOL *stop) {
-      (void)stop;
-      if (![value isKindOfClass:[NSDictionary class]]) return;
-      id streamName = value[@"CaptureStreamFormat"];
-      if (![streamName isKindOfClass:[NSString class]] ||
-          ![formats[streamName] isKindOfClass:[NSDictionary class]] ||
-          [streamName isEqualToString:photoStreamName]) return;
-      [videoNames addObject:streamName];
-    }];
-  }
   NSArray *names = [[formats allKeys] sortedArrayUsingSelector:@selector(compare:)];
   NSMutableArray *result = [NSMutableArray arrayWithCapacity:names.count];
   NSDictionary *stillOutput = @{
@@ -91,8 +88,13 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     format[@"FormatName"] = name;
     format[@"SensorWidth"] = @(width);
     format[@"SensorHeight"] = @(height);
+    // Fig matches the named sensor mode above. The continuous sample
+    // description must instead match PrimaryScaler, including in Photo.
+    BOOL videoMode = [videoNames containsObject:name];
+    int previewWidth = videoMode ? width : fallbackWidth;
+    int previewHeight = videoMode ? height : fallbackHeight;
     CMVideoFormatDescriptionRef description = NULL;
-    if (CMVideoFormatDescriptionCreate(NULL, 0x34323066u, width, height, NULL, &description) == noErr &&
+    if (CMVideoFormatDescriptionCreate(NULL, 0x34323066u, previewWidth, previewHeight, NULL, &description) == noErr &&
         description != NULL) {
       format[@"FormatDescription"] = (id)description;
       CFRelease(description);
@@ -103,9 +105,6 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     if ([maxRate isKindOfClass:[NSNumber class]] && [maxRate intValue] > 0) {
       format[@"VideoMaxFrameRate"] = maxRate;
     }
-    BOOL videoMode = [videoNames containsObject:name];
-    int previewWidth = videoMode ? width : fallbackWidth;
-    int previewHeight = videoMode ? height : fallbackHeight;
     NSDictionary *videoOutput = @{
       @"NativeWidth" : @(previewWidth), @"NativeHeight" : @(previewHeight),
       @"SupportedPixelFormats" : @[ @0x34323076, @0x34323066 ]
@@ -151,15 +150,46 @@ static int oneios_default_format_index(NSArray *formats, NSSet *videoNames) {
   return formats.count > 0 ? 0 : -1;
 }
 
-// A stream's output pools belong to the graph configuration that created them.
-// Only permit a different mode between pump sessions; the next Start then opens
-// transport with the selected dimensions/rate and the graph's newly supplied pools.
+// Photo and Video can share the same NV12 transport. A pump draining
+// after Stop cannot accept a new mode, even if its dimensions match.
+static bool oneios_reuse_transport(bool pumping, int control, int width, int height, int fps,
+                                   int nextWidth, int nextHeight, int nextFPS) {
+  return pumping && control != 0 && width == nextWidth && height == nextHeight &&
+         (fps > 0 ? fps : 30) == (nextFPS > 0 ? nextFPS : 30);
+}
+
+static bool oneios_can_emit(uint64_t currentSession, uint64_t session, int control, bool outputsChanged) {
+  return currentSession == session && control != 0 && !outputsChanged;
+}
+
 static BOOL oneios_format_change_allowed_locked(const struct StreamState *state, int index) {
-  return (!state->pumping && state->control == 0) || index == state->formatIndex;
+  if (index < 0 || (NSUInteger)index >= state->supportedFormats.count) return NO;
+  if ((!state->pumping && state->control == 0) || index == state->formatIndex) return YES;
+  NSDictionary *format = state->supportedFormats[(NSUInteger)index];
+  NSDictionary *primary = format[@"SupportedOutputs"][@"PrimaryScaler"];
+  int fps = [state->videoFormatNames containsObject:format[@"FormatName"]]
+      ? [format[@"VideoMaxFrameRate"] intValue] : state->fallbackVideoFPS;
+  return oneios_reuse_transport(state->pumping, state->control, state->wireWidth, state->wireHeight,
+                                state->wireFPS, [primary[@"NativeWidth"] intValue],
+                                [primary[@"NativeHeight"] intValue], fps);
+}
+
+// Fig writes one port at a time. Replace each supplied binding in full so
+// a removed pool or handler cannot survive in that port. An empty map clears all.
+static NSDictionary *oneios_update_outputs(NSDictionary *previous, NSDictionary *update) {
+  if (!update.count || ![previous isKindOfClass:[NSDictionary class]]) return update;
+  NSMutableDictionary *merged = [[previous mutableCopy] autorelease];
+  for (id key in update) {
+    id value = update[key];
+    if (value == [NSNull null]) [merged removeObjectForKey:key];
+    else merged[key] = value;
+  }
+  return merged;
 }
 
 static BOOL oneios_select_format_locked(struct StreamState *state, int index) {
   if (index < 0 || (NSUInteger)index >= state->supportedFormats.count) return NO;
+  if (state->pumping && index == state->formatIndex) return YES;
   NSDictionary *format = state->supportedFormats[(NSUInteger)index];
   NSNumber *width = format[@"SensorWidth"], *height = format[@"SensorHeight"];
   if (![width isKindOfClass:[NSNumber class]] || ![height isKindOfClass:[NSNumber class]]) return NO;
@@ -182,6 +212,9 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index) {
     [state->properties removeObjectForKey:@"MinimumFrameRate"];
     [state->properties removeObjectForKey:@"MaximumFrameRate"];
   }
+  // Compatible live switches keep Fig's pool sizes and bindings. It sends
+  // updates for individual outputs separately as the graph changes.
+  if (state->pumping) return YES;
   NSMutableDictionary *outputs = [state->properties[@"VideoOutputConfigurations"] isKindOfClass:[NSDictionary class]]
       ? [[state->properties[@"VideoOutputConfigurations"] mutableCopy] autorelease] : [NSMutableDictionary dictionary];
   for (NSString *key in @[@"PrimaryScaler", @"SecondaryScaler", @"IntermediateTap", @"Depth",

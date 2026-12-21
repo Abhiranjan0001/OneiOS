@@ -275,10 +275,12 @@ impl Proc {
 struct Table {
     lock: shm::Lock,
     display_starts: [DisplayStart; DISPLAY_CLIENTS.len()],
-    backboard_input: AtomicU32, // 1 once backboardd opened a HID service
-    stack_logs: AtomicU32,      // bumped when a thread asked for its stack has logged it
-    events: AtomicU32,          // bumped on every process event; slot 0's process watcher sleeps on it
-    slots: [*mut c_void; 8],    // shared kernel objects other modules keep (by name below)
+    backboard_input: AtomicU32,     // 1 once backboardd opened a HID service
+    backboard_swaps: AtomicU32,     // 1 once backboardd's swap worker published readiness
+    backboard_restarted: AtomicU32, // 1 once startup hang recovery has claimed its single restart
+    stack_logs: AtomicU32,          // bumped when a thread asked for its stack has logged it
+    events: AtomicU32,              // bumped on every process event; slot 0's process watcher sleeps on it
+    slots: [*mut c_void; 8],        // shared kernel objects other modules keep (by name below)
     next_pid: i32,
     pressure_note: AtomicU32,
     mem_level: AtomicI32, // host memory pressure for every guest process (in the arena,
@@ -1313,15 +1315,57 @@ impl DisplayStart {
 
 pub(crate) fn backboard_swaps_started() {
     // SAFETY: the swap worker runs after init_first. The table is shared across fork.
-    for start in unsafe { &(*table_ptr()).display_starts } {
+    let t = unsafe { &*table_ptr() };
+    t.backboard_swaps.store(1, Ordering::Release);
+    for start in &t.display_starts {
         start.ready();
     }
+}
+
+/// True once `backboardd`'s swap worker has started and published display swap readiness.
+pub(crate) fn backboard_swaps_ready() -> bool {
+    let t = table_ptr();
+    // SAFETY: table_ptr() is either null (before init_first) or points to the live shared table.
+    !t.is_null() && unsafe { (*t).backboard_swaps.load(Ordering::Acquire) != 0 }
 }
 
 /// backboardd opened one of the HID services: its event system runs, so it is past its early start-up.
 pub(crate) fn backboard_input_started() {
     // SAFETY: the registry is served after init_first. The table is shared across fork.
     unsafe { (*table_ptr()).backboard_input.store(1, Ordering::Release) };
+}
+
+/// Bounded post-chronod grace window when `backboardd` already opened HID services but still has
+/// produced zero display swaps (issue #414, Galaxy S23 boot-logo hang with `display_on=true, linked=false`).
+const BACKBOARD_POST_HID_GRACE_NS: i64 = 12_000_000_000;
+
+/// Why startup recovery decided to restart a hung `backboardd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackboardHangReason {
+    /// `backboardd` had not opened any HID service when `chronod` timed out.
+    BeforeHid,
+    /// `backboardd` opened HID services, waited through the post-chronod grace window,
+    /// and still produced zero display swaps.
+    AfterHidNoSwap,
+}
+
+/// Check whether `backboardd` is eligible for startup hang recovery without yet consuming the
+/// single per-boot restart bound.
+fn backboard_hang_reason(t: &Table, after_post_hid_grace: bool) -> Option<BackboardHangReason> {
+    if t.backboard_swaps.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    if t.backboard_restarted.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    let hid_opened = t.backboard_input.load(Ordering::Acquire) != 0;
+    if !hid_opened {
+        Some(BackboardHangReason::BeforeHid)
+    } else if after_post_hid_grace {
+        Some(BackboardHangReason::AfterHidNoSwap)
+    } else {
+        None
+    }
 }
 
 /// The live guest process `name` (an executable's file name): its guest and host pids.
@@ -1337,35 +1381,84 @@ fn live_program(name: &[u8]) -> Option<(i32, libc::pid_t)> {
     }
 }
 
-/// A backboardd with no frame after `DISPLAY_CLIENTS`' wait that has not even opened the HID services (about 1 s
-/// after its start on a healthy boot) hangs, and SpringBoard, audiomxd and bluetoothd wait for it behind the Apple
-/// logo (issue 414, Galaxy S23). Log its threads' stacks and end it as iOS's watchdog does, so launchd starts
-/// another. The caller runs this at most once per session. True: it was ended.
-fn restart_hung_backboard() -> bool {
-    // SAFETY: init_first allocated the process table before this child forked.
-    if unsafe { (*table_ptr()).backboard_input.load(Ordering::Acquire) } != 0 {
+/// Startup hang recovery core with injectable lookup and kill hooks so host tests cover the exact
+/// pre-HID, post-HID-no-swap, swaps-ready, and single-restart-bound transitions without signaling
+/// live host processes.
+fn try_restart_hung_backboard<F, K>(after_post_hid_grace: bool, find_backboard: F, kill_backboard: K) -> bool
+where
+    F: FnOnce() -> Option<(i32, libc::pid_t)>,
+    K: FnOnce(i32, libc::pid_t, BackboardHangReason) -> bool,
+{
+    let t_ptr = table_ptr();
+    if t_ptr.is_null() {
         return false;
     }
-    let Some((pid, host)) = live_program(b"backboardd") else {
-        logf!("ikernel: backboardd: no HID services opened and no such process");
+    // SAFETY: init_first allocated the process table before this child forked.
+    let t = unsafe { &*t_ptr };
+    let Some(reason) = backboard_hang_reason(t, after_post_hid_grace) else {
         return false;
     };
-    logf!("ikernel: backboardd pid %d hangs before it opened the HID services: its stacks, then a restart", pid);
-    // A fault signal sent by kill(2) makes the handler (signals.rs) log every waiting guest thread and the recent
-    // kevents. It resets the disposition and returns, so the process is ended here.
-    // SAFETY: plain kill(2) to the guest's host pid, then a bounded wait for its log lines.
-    unsafe {
-        libc::kill(host, libc::SIGSEGV);
-        libc::usleep(500_000);
-    }
-    match send_kill(pid, Some(host), KillRequest::signal()) {
-        Ok(()) => true,
-        Err(e) => {
-            // ESRCH: the signal above already ended it.
-            logf!("ikernel: backboardd pid %d: kill: errno %d", pid, e);
-            e == d::ESRCH_
+    let Some((pid, host)) = find_backboard() else {
+        match reason {
+            BackboardHangReason::BeforeHid => {
+                logf!("ikernel: backboardd: no HID services opened and no such process");
+            }
+            BackboardHangReason::AfterHidNoSwap => {
+                logf!("ikernel: backboardd: HID opened with no display swaps and no such process");
+            }
         }
+        return false;
+    };
+    // Recheck swap readiness right before claiming the single restart slot.
+    if t.backboard_swaps.load(Ordering::Acquire) != 0 {
+        return false;
     }
+    // Strictly at most one startup recovery restart per boot: never restart-loop.
+    if t.backboard_restarted.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    kill_backboard(pid, host, reason)
+}
+
+/// A backboardd with no frame after `DISPLAY_CLIENTS`' wait that either:
+///   (a) has not even opened the HID services (about 1 s after its start on a healthy boot), or
+///   (b) opened HID services yet still produced zero display swaps after `BACKBOARD_POST_HID_GRACE_NS`
+/// hangs, and SpringBoard, audiomxd and bluetoothd wait for it behind the Apple logo (issue 414,
+/// Galaxy S23). Log its threads' stacks and end it as iOS's watchdog does, so launchd starts
+/// another. Strictly bounded to at most one restart per boot via `Table::backboard_restarted`.
+/// True: it was ended.
+fn restart_hung_backboard(after_post_hid_grace: bool) -> bool {
+    try_restart_hung_backboard(
+        after_post_hid_grace,
+        || live_program(b"backboardd"),
+        |pid, host, reason| {
+            match reason {
+                BackboardHangReason::BeforeHid => logf!(
+                    "ikernel: backboardd pid %d hangs before it opened the HID services: its stacks, then a restart",
+                    pid
+                ),
+                BackboardHangReason::AfterHidNoSwap => logf!(
+                    "ikernel: backboardd pid %d hangs after opening HID with no display swaps: its stacks, then a restart",
+                    pid
+                ),
+            }
+            // A fault signal sent by kill(2) makes the handler (signals.rs) log every waiting guest thread
+            // and the recent kevents. It resets the disposition and returns, so the process is ended here.
+            // SAFETY: plain kill(2) to the guest's host pid, then a bounded wait for its log lines.
+            unsafe {
+                libc::kill(host, libc::SIGSEGV);
+                libc::usleep(500_000);
+            }
+            match send_kill(pid, Some(host), KillRequest::signal()) {
+                Ok(()) => true,
+                Err(e) => {
+                    // ESRCH: the signal above already ended it.
+                    logf!("ikernel: backboardd pid %d: kill: errno %d", pid, e);
+                    e == d::ESRCH_
+                }
+            }
+        },
+    )
 }
 
 fn wait_for_backboard(path: &CStr) {
@@ -1387,9 +1480,21 @@ fn wait_for_backboard(path: &CStr) {
             if ready { c"BackBoard swaps ready" } else { c"bounded fallback" }.as_ptr()
         );
         // chronod has the longest wait. After a restart it waits for the new backboardd as it did for the first.
-        if !ready && client.name == c"chronod" && restart_hung_backboard() {
-            let ready = start.wait_again(client.timeout_ns);
-            logf!("ikernel: backboardd restart: %s", if ready { c"swaps ready" } else { c"no swap" }.as_ptr());
+        if !ready && client.name == c"chronod" {
+            let mut restarted = restart_hung_backboard(false);
+            if !restarted && !backboard_swaps_ready() {
+                // backboardd opened HID before chronod's timeout; give it one bounded grace window
+                // to produce its first swap before treating it as hung behind the boot logo.
+                if start.wait_again(BACKBOARD_POST_HID_GRACE_NS) {
+                    logf!("ikernel: backboardd post-HID grace: swaps ready");
+                } else {
+                    restarted = restart_hung_backboard(true);
+                }
+            }
+            if restarted {
+                let ready = start.wait_again(client.timeout_ns);
+                logf!("ikernel: backboardd restart: %s", if ready { c"swaps ready" } else { c"no swap" }.as_ptr());
+            }
         }
     }
 }
@@ -5190,5 +5295,127 @@ pub(crate) mod tests {
         let after = read_current_sched().expect("SYS_sched_getattr must succeed after apply_ui_sched_tier");
         assert_eq!(after.policy, libc::SCHED_OTHER as u32);
         assert_eq!(after.util_min, 0);
+    }
+
+    #[test]
+    fn backboard_startup_recovery_pre_hid_hang_restarts_once() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(1);
+        assert!(!backboard_swaps_ready());
+
+        // Missing backboardd process must not consume the single-restart slot.
+        let mut kills = Vec::new();
+        assert!(!try_restart_hung_backboard(
+            false,
+            || None,
+            |pid, host, reason| {
+                kills.push((pid, host, reason));
+                true
+            }
+        ));
+        assert!(kills.is_empty());
+
+        // Live pre-HID hung backboardd restarts immediately once.
+        assert!(try_restart_hung_backboard(
+            false,
+            || Some((42, 4200)),
+            |pid, host, reason| {
+                kills.push((pid, host, reason));
+                true
+            }
+        ));
+        assert_eq!(kills, vec![(42, 4200, BackboardHangReason::BeforeHid)]);
+
+        // Single-restart bound prevents any second restart (pre-HID or post-HID).
+        assert!(!try_restart_hung_backboard(
+            false,
+            || Some((43, 4300)),
+            |pid, host, reason| {
+                kills.push((pid, host, reason));
+                true
+            }
+        ));
+        assert!(!try_restart_hung_backboard(
+            true,
+            || Some((43, 4300)),
+            |pid, host, reason| {
+                kills.push((pid, host, reason));
+                true
+            }
+        ));
+        assert_eq!(kills.len(), 1);
+    }
+
+    #[test]
+    fn backboard_startup_recovery_post_hid_zero_swaps_restarts_once_after_grace() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(1);
+        backboard_input_started();
+        assert!(!backboard_swaps_ready());
+
+        let mut kills = Vec::new();
+        // Before the post-HID grace window elapses, do not restart and do not consume the bound.
+        assert!(!try_restart_hung_backboard(
+            false,
+            || Some((51, 5100)),
+            |pid, host, reason| {
+                kills.push((pid, host, reason));
+                true
+            }
+        ));
+        assert!(kills.is_empty());
+
+        // After the bounded post-HID grace window with zero swaps, restart once with AfterHidNoSwap.
+        assert!(try_restart_hung_backboard(
+            true,
+            || Some((51, 5100)),
+            |pid, host, reason| {
+                kills.push((pid, host, reason));
+                true
+            }
+        ));
+        assert_eq!(kills, vec![(51, 5100, BackboardHangReason::AfterHidNoSwap)]);
+
+        // Single-restart bound prevents a second restart even if replacement also stalls.
+        assert!(!try_restart_hung_backboard(
+            true,
+            || Some((52, 5200)),
+            |pid, host, reason| {
+                kills.push((pid, host, reason));
+                true
+            }
+        ));
+        assert_eq!(kills.len(), 1);
+    }
+
+    #[test]
+    fn backboard_startup_recovery_skips_when_swaps_ready() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(1);
+        backboard_input_started();
+        backboard_swaps_started();
+        assert!(backboard_swaps_ready());
+
+        let mut kills = 0usize;
+        assert!(!try_restart_hung_backboard(
+            false,
+            || Some((60, 6000)),
+            |_, _, _| {
+                kills += 1;
+                true
+            }
+        ));
+        assert!(!try_restart_hung_backboard(
+            true,
+            || Some((60, 6000)),
+            |_, _, _| {
+                kills += 1;
+                true
+            }
+        ));
+        assert_eq!(kills, 0);
     }
 }
