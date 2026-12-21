@@ -2801,10 +2801,18 @@ clamp elevated and triggered recurring thread scans.
 The ikernel hold accepts unattended bursts with flip gaps of at most 25 ms, and gaps of at most 250 ms within
 500 ms of touch or panel wake. A slower unattended flip can still start a boost at 10 percent GPU busy.
 Boot 31 showed continuous 120 Hz redraws holding 1 GHz at 14 percent busy before a drag. After two seconds
-of fast uninterrupted flips without recent input, the watchdog now requires 20 percent busy to extend a hold
+of fast flips without recent input, the watchdog requires 20 percent busy to extend a hold
 and 70 percent to raise a released floor. This hysteresis accounts for rising utilization at lower clocks.
 Touch and panel wake still boost immediately. KGSL remains free to use peak clocks, and the thermal limits
 are unchanged. Active thread scans are spaced at least five seconds apart.
+
+In [S24 Ultra report 467](https://github.com/akshaynexus/OneiOS/issues/467), an otherwise continuous
+120 Hz stream had individual gaps of 29–40 ms about four seconds apart. Each gap restarted the two-second
+burst and the configured 1200 ms hold. The host now remembers the last fast flip for up to 250 ms. A late
+flip within that interval retains the steady thresholds. Sustained slow ticks cannot extend that interval.
+GPU-only renewals and steady re-entry release the UI CPU minima. An unavailable busy counter grants no
+extension. These paths are host-tested with the reported gaps, including touch during a GPU-only hold.
+The change has not been phone-booted. See the [comparison procedure](port-handoff/ikernel-power.md#validation).
 
 The host regression replays the 50 ms idle flips and checks GPU and CPU boost release, then restores the boost with a
 fast flip. On S24 Ultra Boot 33 the boost released at idle, with KGSL reaching 231 MHz
@@ -3534,7 +3542,7 @@ pass; the runtime and the Reims patch are built by the release): not yet
 phone-booted on the Fold5, so the Fold5 default is pending a boot A/B of
 `frame:`, touch and `thermal:` lines.
 
-### iKernel Maps rendering (#464)
+### iKernel Maps rendering (#464 and #468)
 
 The [route fixes](https://github.com/tiann/iDroid/commit/479a4068) pull scaled vertex attributes where
 fixed-function input lacks the format and use feedback for multisample reads on affected PowerVR builds
@@ -3550,14 +3558,36 @@ scaled-vertex fix’s 2492, so existing devices could otherwise retain cached pi
 0036 checks mixed native and shader-converted attributes and validates the emitted SPIR-V.
 
 0035 preserves input support if the driver rejects the requested pitch after its format query succeeds.
-Its regression draws an indexed triangle into a sampled buffer-backed target alongside two render-only
-targets, forces linear input refusal, and checks the pitched output byte for byte. Run with
-`RUSTFLAGS="--cfg m2v_gpu" cargo test -p metal2vulkan-runtime --lib indexed_fetch_over_buffer_with_two_render_only_targets`
-from the patched Metal checkout with a compatible Vulkan driver and validation layer.
+The indexed regression forces that refusal with a sampled buffer-backed target beside two render-only
+targets. It now checks the pitched output byte for byte after two draws, covering reads of both the
+clear and the first draw.
 
-Host-tested only. Report 61 names a refused indexed gradient draw with three targets, but omits the
-Vulkan image features. On SM-S948B revisit the Colosseum in 3D and check both the gradient and absence
-of Draw-FetchedAttachment for primitive_gradient_fragment. Check XR10 translucency after surface reuse.
+On drivers supporting both ordered inputs and attachment feedback, including the bundled Turnip,
+userland Metal 0003 now selects each feedback layout **before** creating the Vulkan render pass.
+Previously the pass could specify `GENERAL` while the barriers and descriptors used the feedback
+layout. Metal 0037 matches the in-pass barrier to the subpass's feedback flags and shader read mask.
+0038 resolves two-plane RGB8 fetches through the target's descriptor. The internal RGBA16Float image
+has no index of its own.
+
+Metal 0039 handles an explicit buffer read that overlaps a render target backed by a separate image.
+The GPU copies the live image back between renderings and restores its current layout. This lets
+vertex data see the clear or preceding draw while keeping the final store and userland 0004's
+protection against uploads over live pixels. In the [host regression](../runtime/ikernel-gpuhost/patches/metal2vulkan/README.md#maps-rendering-xr10-alpha-and-buffer-backed-framebuffer-fetch)
+the stale vertex colours produced black instead of white. A disjoint buffer in the same allocation
+requires no interruption.
+
+Metal 0040 tests the exact ordering and copy counts for each attachment path. A clear before a
+same-pixel read still needs a barrier when the layout is ready at pass start. A subsequent read
+of another pixel still requires global ordering. Both the 35 focused tests and the overlapping
+57-test suite passed on hardware Vulkan and Mesa lavapipe with no Vulkan validation errors.
+
+Host-tested only. The SM-S948B v0.1.110 log shows Maps GPU deliveries with zero rejected placements.
+The first minute, including Maps, recorded 26,097 in-pass barriers and 41,039 in-place reads across
+all apps. The `Draw-FetchedAttachment` for `primitive_gradient_fragment` falls outside the Maps windows,
+so the log cannot identify that draw as the Colosseum glitch. With the updated iKernel GPU runtime on
+24C69, revisit the Colosseum in 3D, pan and rotate, and check the geometry and shading. Check
+`gpu-host: delivery` for Maps, `GPU presents` failures and any new `Draw-FetchedAttachment` lines.
+Check XR10 translucency after surface reuse.
 
 The ADPF worker creates both sessions with three quarters of the panel period and caps each roster at
 31 threads. Only the guest report can grow to reflect measured CPU time on an active app main thread.

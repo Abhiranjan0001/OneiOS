@@ -1080,7 +1080,8 @@ oneios-tool image patches [--stage DIR]   # the app's status screen: whether the
                                             #  owner trust, the three config files xnuhost reads (image/xnuhost.conf,
                                             #  image/overlay/userland/xnuhost.conf, config/xnuhost.conf, in that order;
                                             #  the `conf` item names the file a kill-switch came from) and the newest
-                                            #  session log
+                                            #  session log. The same row also flags sheng-gpu-addon=0 and an image
+                                            #  sidecar or overlay prepared with --disable-sapd.
 oneios-tool image addon-merge --stage STAGE --out DIR [--replace]   # the app, on the phone: the staged runtime's boot add-on
                                             #  (runtime/kernel/<build>/gpuaddon, else runtime/kernel/gpuaddon) reaches an
                                             #  image set that already has its own kernel.kc.gpuaddon: every member the
@@ -5059,10 +5060,16 @@ The full sync also migrates preferences.
 A guest runtime update refreshes the camera profile from the saved original
 during preparation. If HAL inventory is unavailable, the current profile
 survives and camera-only sync can retry later. The installed or incoming
-iDroidAudio input driver enables firmware microphone presets. Set
+iDroidAudio input driver enables firmware microphone presets. Its duplicated
+mono input retains stereo output but cannot supply an iPhone microphone
+array for cinematic recording. The `cam3` preparation stamp refreshes this
+profile on existing roots. Both full and camera-only sync use the same rule. Set
 `ONEIOS_IKERNEL_MIC=0` at sync or preparation to omit them. Offline use
 `fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]` with the
-flag only for an input-capable driver.
+flag only for an input-capable driver. That offline flag retains the firmware profile.
+On the Galaxy S26 Ultra, the V54 rear wide profile and matching guest ISP distinguish
+the 4:3 Photo preview from fixed-rate video. Use the same runtime for both during
+preparation or camera-only sync.
 Stage matching `camctl` and `oneios-camera` binaries first. The default
 `--camera-lenses auto` reads HAL characteristics. Only older SM-S928 runtimes
 without inventory support use the original profile automatically. Use `hal`

@@ -1428,8 +1428,10 @@ installation needs the full sync below.
 Full sync and camera-only sync rebuild the profile from the saved original.
 A runtime guest update also regenerates it during `phone ikernel prepare-v54`.
 If the HAL is busy, preparation keeps the previous camera profile. Retry the
-camera-only command when the HAL is available. Both sync paths preserve the
-firmware Microphone entry when the driver includes the microphone FIFO.
+camera-only command when the HAL is available. Both sync paths keep the firmware
+microphone presets and stereo support when the driver includes the microphone FIFO.
+The duplicated mono input has no cinematic microphone array. The `cam3` refresh
+applies this correction to existing 24B156 and 24C69 roots.
 Set `ONEIOS_IKERNEL_MIC=0` in the preparation or sync environment to omit it.
 
 For a [provider-only update](port-handoff/boot39-camera.md) on an existing compatible runtime,
@@ -1439,6 +1441,10 @@ The migration repairs rear stream references and removes stale zoom calibration 
 the user's camera settings. Retry a concurrent preference change after the writer exits. If you
 also changed the host bridge, stage matching `xnuhost`, `oneios-camera` and `camctl` binaries while stopped.
 See [camera routing](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).
+
+On SM-S948, install the matching ISP and V54 profile together. The rear wide
+Photo preview and fixed-rate video need distinct HAL requests even at the same
+nominal Fig dimensions and rate. A normal runtime preparation supplies both.
 
 `sync-v54 --camera-lenses auto` reads the installed HAL inventory when supported.
 Only an SM-S928 without inventory support falls back to the recorded S24 Ultra map.
@@ -1954,7 +1960,7 @@ $S/runtime/bin/oneios-tool image sapd-place --stage $S --out DIR --kit KITDIR  #
   `corefp-kit`, `conf`, `boot`) and then `@@PATCHES done: N items, A applied, M missing, U unknown`, which is what
   proves it ran; `@@PATCHES error: WHY` (exit 1) for an unreadable stage, exit 3 for a wrong command line. The `conf`
   item names the file each kill-switch came from, with xnuhost's precedence (the last file's line wins, `boot-args`
-  beats `boot-args-add`).
+  beats `boot-args-add`). A disabled SAPD sidecar or overlay also marks `conf` missing.
 - **`image addon-merge --stage STAGE --out DIR [--replace]`**: the staged runtime's boot add-on (`runtime/kernel/<build>/gpuaddon`,
   else `runtime/kernel/gpuaddon`) reaches an image set that already has its own `kernel.kc.gpuaddon`. A member the
   sidecar lacks is added, the sidecar's own members are kept in their order, and a member both hold differently is
@@ -2650,6 +2656,14 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+`oneios-tool image patches --stage DIR` retains the 16-row format. Its `conf` row
+includes `sheng-gpu-addon=0` and service sources staged with `--disable-sapd`.
+See [native service checks](sapd.md) for the expected rows before and after a kit is staged.
+
+Native `phone ikernel prepare-v54` and `sync-v54` select the microphone profile
+from the installed or incoming audio driver. See [phone setup](#6-on-the-phone).
+Offline `fwprep camera -microphone` still preserves the original firmware entry.
 
 `oneios-tool build guest sapd --component host,ios` builds both binaries without fetching storefront assets.
 Use `--unicorn-tarball FILE` for a local copy of the pinned Unicorn 2.1.4 source archive. Both source builds

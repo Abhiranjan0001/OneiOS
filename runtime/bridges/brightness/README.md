@@ -152,6 +152,16 @@ this guest is what the next boot's `ONEIOS BACKLIGHT: display off: backboardd[N]
 
 ## The light sensor
 
+Native sessions can feed the sensor hub's front `ambient_light` readings through
+`Bright::als_feed` instead of opening the rear evdev sensor. Sensor 6 on the panel
+link carries CIE XYZ with Y in lux. At zero lux all three components are zero, which
+previously produced 0 K for True Tone on the [Galaxy S24 Ultra](https://github.com/akshaynexus/OneiOS/issues/467).
+The iKernel HID event now supplies a D65 white point at one millilux in its colour
+fields only. Its illuminance, auto-brightness input and cached reading stay zero.
+Any nonzero colour sample passes through unchanged. Host-tested only.
+
+### Rear sensor fallback
+
 `als_rear`, an evdev device (`/dev/input/event9` on the owner's phone; found by name). It is a Sensortek STK6D2x
 on I2C, Samsung's rear flicker sensor (`drivers/optics/stk6d2x_sec.c`). Opened read-only and never grabbed.
 
@@ -165,7 +175,8 @@ on I2C, Samsung's rear flicker sensor (`drivers/optics/stk6d2x_sec.c`). Opened r
   divide.
 - Sent to the guest when it changes by a tenth (or 1 lux), at most 5 a second, and every 2 s.
 - **It looks out of the back of the phone.** Face up on a table it reads darkness and iOS's auto-brightness
-  would dim the screen. The front sensor is on the sensor hub (SSC, behind the sensors HAL): not bridged.
+  would dim the screen. Check for `brightness: light sensor on: the sensor hub's front ambient_light`
+  to confirm that the front sensor is in use.
 
 ## Into xnuhost
 

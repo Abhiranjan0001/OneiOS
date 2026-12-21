@@ -2252,6 +2252,10 @@ The station remains on `en0` and `awdl0` carries no IPv4 or default route. Wi-Fi
 stops Wonder. Returning to One UI stops the worker and closes the TAP. An unavailable Wonder
 radio or TAP leaves AWDL capability unadvertised.
 
+The [split discovery schedule](airdrop.md#listening-on-the-station-channel) alternates the
+station and AWDL windows on channels 44 and 149. It covers both halves of the shared
+channel during one sweep without adding away visits. Host-tested with simulated timings.
+
 The shared protocol tests, AirLink ring tests and Linux TAP neighbor lifecycle test passed.
 On the phone, `ikernel: native awdl: awdl0 TAP` and `awdl: Wonder wonder0 up` report interface
 setup and radio activation. Discovery and transfers still need testing on a second device in both directions.
@@ -3368,6 +3372,11 @@ expected; the helper's `speaker open` line says it (`sharing exclusive, mmap 1, 
 - The phone check: `bridgectl audio-loop` (runtime/bridges/README.md, "On the phone"): clicks into the helper, heard
   by the microphone: the round trip bounds the speaker's part from above.
 
+The Rust speaker test (`audio::test_audio_helper::audio_helper`) inserts four 40 ms stalls in two seconds
+of playback on both the mixer and exclusive MMAP paths. Each stall starts midway through a half-second
+block so all eight late packets can catch up before the six seconds of on-time playback. The test
+checks that the playback target rises during underruns and decays once packet arrivals settle.
+
 **Tested on the PC** (the C's `runtime/bridges/tests/test_audio_helper.c`, 20219 checks, 0 failed; the box had a load of 12-40
 on 4 CPUs from other agents' qemu boots and builds, so every timing check was skipped with its line and the figures
 below are under that load): a fake HAL with MMAP exclusive (burst 192 taken at once every 4 ms, a timestamp 240
@@ -3956,6 +3965,30 @@ creating a replacement), and `MicLink::stop()` only unlinks the FIFOs when it ac
 
 **Microphone device opens ([#453](https://github.com/akshaynexus/OneiOS/issues/453), [#460](https://github.com/akshaynexus/OneiOS/issues/460), host-tested, not booted).** The Fold5 and S25 Ultra logs on 0.1.108 show `audiomxd: pcm REFUSED` with errno 13. Duplicate dispatch entries passed Darwin `O_NONBLOCK` (0x4) to a Linux flag check before opening either FIFO. Both devices now use the translated flags. Only iPhone `/usr/libexec/audiomxd` can open the private, single-link, owner-only FIFOs. Verify `audiomxd: pcm opened` and `audiomxd: demand opened` after staging the updated iKernel, then check recorded audio.
 
+**Short native recordings** ([S24 Ultra](https://github.com/akshaynexus/OneiOS/issues/467),
+[S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).
+On 0.1.110 both FIFOs opened. Shared Android input took about five seconds to start,
+leaving short recordings with zero frames. Native 48 kHz mono capture now requests
+low latency and exclusive sharing when iOS asks for the microphone. The helper closes
+shared MMAP before start and can reuse AAudio's AudioRecord fallback. A failed start,
+disconnect or three empty reads can retry the standard path until STOP. Hosted capture,
+`ONEIOS_AUDIO_MMAP=off` or `shared`, and `ONEIOS_AUDIO_PERF=none` retain shared input.
+
+Stage `bin/oneios-audio`. Check `microphone open` for `low latency asked` and
+`sharing exclusive, mmap 1` where available. Check `opened and started in N ms`
+before STOP, a nonzero `mic PCM peak` while speaking, positive frames to iOS and
+audible playback of a short Voice Memo. A device limited to shared input may still
+open slowly.
+
+The same reports also show `cameracaptured` crashing in the Audio Remix path
+through SoundAnalysis and BNNS streaming setup. V54 preparation previously
+copied the iPhone microphone's cinematic array support to the duplicated mono
+bridge. The native profile now describes that input without requesting the
+unsupported graph. Stereo and the firmware recording presets remain available.
+After the update, let `phone ikernel prepare-v54` refresh the profile and check
+for uninterrupted Voice Memos and rear video capture with sound and no new
+`cameracaptured` fault. The profile change is host-tested only.
+
 ### iKernel: VirtualAudio's sources are refused (fix-ikernel-mic-sources, 2026-12-19; host-tested, not booted)
 
 **What VirtualAudio does** (read in 24B156's `VirtualAudio.plugin`): for a recording route it reads the device's
@@ -4037,6 +4070,18 @@ and a Voice Memos recording that plays back.
 
 ## 7. Camera (fable-camera, 2026-11-11; camera, 2026-11-12)
 
+**Galaxy S26 Ultra rear video** ([#468](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).
+On SM-S948B with 24C69 the rear HAL streamed a 1440×1080 Photo preview and flushed.
+The log has no subsequent fixed-rate rear start and does not identify the requested
+Fig property. Fig can report 1920×1080 at 30 fps in both modes. The V54 profile now
+distinguishes the rear wide Photo transport from fixed-rate video on SM-S948.
+The ISP drains an incompatible live stream and reopens the latest selected mode.
+Stop cancels the restart. Compatible modes still share the transport.
+
+Stage the matching ISP and profile. Check `oneios-mode: format restart result=0` on
+a live change, `mode 5 -> starting role 1 1920x1080@30`, sustained frames, encode
+and clean close. Play the saved movie with sound, then take a full-resolution photo.
+
 **iKernel Video mode ([Fold5 #453](https://github.com/akshaynexus/OneiOS/issues/453),
 [S25 Ultra #460](https://github.com/akshaynexus/OneiOS/issues/460), host-tested only).**
 On 0.1.108 the Fold5 front preview streamed 1920x1080 NV12 but H.264 opened at the still size
@@ -4049,7 +4094,7 @@ sensor mode and full-resolution StillImage output stay separate. A VGA preset sh
 Photo entry no longer overrides the preview when the profile has dedicated video modes.
 Photo and Video can switch on a running transport with matching dimensions and rate.
 The provider applies per-output updates without discarding the other ports, checks for a
-stopped session before delivery and keeps incompatible changes behind pump teardown.
+stopped session before delivery and restarts incompatible formats after pump teardown.
 
 The signed provider built from iDroid `60710777dd40`. Linux host tests covered transport reuse
 and delivery guards. The Objective-C Fold5 front and rear tests were syntax-checked against the
@@ -4069,11 +4114,13 @@ After staging xnuhost, check for `retrying role ... with YUV stills on the same 
 by `role ... streaming` with a new helper PID in the start line. The S23 failure mechanism still
 needs confirmation on the phone.
 
-**iKernel flashlight (SM-S928 and SM-S931, host-tested only).** On S24 Ultra Boot 24, direct Qualcomm
+**iKernel flashlight (SM-S928, SM-S931, SM-F946 and SM-S948, host-tested only).** On S24 Ultra Boot 24, direct Qualcomm
 switch writes succeeded but the LED stayed dark. The [base Galaxy S25 report](https://github.com/akshaynexus/OneiOS/issues/308)
-also showed a software ON state without visible light. The [torch bridge](../runtime/bridges/camera/README.md)
+also showed a software ON state without visible light. The [S26 Ultra report](https://github.com/akshaynexus/OneiOS/issues/468)
+described a brief flash while `sysfs-rear-flash` acknowledged ON and the guest still requested light.
+The [torch bridge](../runtime/bridges/camera/README.md)
 prefers the same helper as Camera, uses its reported rear brightness steps and checks the helper result.
-If no rear camera is available from the helper, direct sysfs remains a fallback. Check visible light and
+If no rear camera is available from the helper, direct sysfs remains a fallback. Check steady light after the slider stops and
 `hal: camera 0 torch ... (strength ...)`, then verify OFF and the One UI flashlight after return.
 
 **iKernel V54 rear selection (2026-12-14, host-tested only).** Boot 21 repeatedly reached
@@ -4758,6 +4805,15 @@ single remaining graph-build blocker (188/188 failures):
 Details and the phone test: `runtime/bridges/brightness/README.md`, `drivers/brightness/README.md`. The panel's own
 per-VRR brightness/gamma banks and HBM↔refresh coupling (why a 120 Hz jump can flicker without both banks eager):
 `docs/s24u-firmware-mining.md` §1.3.
+
+In [report 467](https://github.com/akshaynexus/OneiOS/issues/467) the Galaxy S24 Ultra's
+front sensor first reported 0.000 lux. At zero the XYZ triplet has no chromaticity.
+Native iKernel now supplies D65 at one millilux in the HID colour fields alone. The
+illuminance, integer level, raw reading and auto-brightness input remain zero. Even
+sub-lux readings with real colour keep their original XYZ. Host-tested only. Stage
+the updated `bin/ikernel` and compare True Tone in darkness and daylight with Night
+Shift off. Check `brightness/als: first ALS reading`, `HID ambient light sensor (XYZ)`
+and `display colour matrix`, then verify the white point and auto-brightness on the panel.
 
 ### The phone
 

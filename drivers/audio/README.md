@@ -108,3 +108,27 @@ the stream when the open returns (`aaudio_helper.rs`). START, STOP and PROBE wai
 are logged if still lost (`backend.rs`). Each recording ends with one `virtio-snd: microphone capture ended (...)` line
 giving the periods delivered to the guest (`virtio_snd.rs`). `docs/hardware.md` section 6, "The microphone's open off the
 helper's main loop".
+
+## Native iKernel recording on the S24 and S26 Ultra
+
+On v0.1.110 ([#467](https://github.com/akshaynexus/OneiOS/issues/467) and
+[#468](https://github.com/akshaynexus/OneiOS/issues/468)), iOS requested microphone input on both devices.
+The shared Android input took about five seconds to open. Each request ended before the first frame reached iOS.
+
+The native `oneios-audio` helper now asks for a 48 kHz mono `LOW_LATENCY`, `EXCLUSIVE` input on recording demand.
+It keeps the `VOICE_RECOGNITION` preset and the existing 240-frame packets. AAudio can supply an ordinary
+AudioRecord stream directly if exclusive MMAP is unavailable. The helper accepts that stream, but closes a
+shared MMAP endpoint before start because its thread needs Android's scheduling service during takeover.
+It uses the existing shared input and preset fallbacks if the direct route fails to open or start, disconnects
+or returns three consecutive empty reads. A new recording can try exclusive input again.
+
+There is no idle microphone reservation. STOP cancels remaining attempts and closes a late stream before start.
+Hosted virtio-snd and explicit `ONEIOS_AUDIO_MMAP=off`, `ONEIOS_AUDIO_MMAP=shared` or `ONEIOS_AUDIO_PERF=none`
+retain the shared input path.
+
+Host-tested only, not booted. From `runtime/`, run `cargo test --locked -p onebridges --lib audio::test_audio_helper::mic_`
+and `cargo test --locked -p xnuhost --lib ikernel_host::mic_link`. For the capture change, stage the runtime's
+`bin/oneios-audio`. Record a short Voice Memo on each phone and check for a waveform and audible playback.
+Check `microphone open` for the actual route, `opened and started in N ms` before STOP, a nonzero `mic PCM peak`
+while speaking and positive `frames to iOS` in `ikernel: mic: recording ended`. The HAL's input support and
+open time still need device verification.

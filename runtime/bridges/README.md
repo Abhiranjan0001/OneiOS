@@ -56,7 +56,9 @@ can select a specific AP or prefer strong 5 GHz on a compatible automatic join. 
 the transient selection before DHCP. Initial address retries preserve the association.
 The [native AWDL scheduler](../../docs/port-handoff/boot42-awdl.md) reduces idle
 retunes during a station transfer. On the [S24 Ultra](../../docs/port-handoff/boot43-awdl.md)
-it also releases a shared radio between passive surveys. The
+it also releases a shared radio between passive surveys. The adapter marks the
+station slots for each pass of a split search. Wonder keeps those roles even when
+both radios use [the same channel](../../docs/airdrop.md#listening-on-the-station-channel). The
 [resolver](../../docs/port-handoff/native-dns.md) follows the primary network and clears its
 server list while offline. The [AirPlay checks](../../docs/airdrop.md) cover Bonjour after address changes.
 On iKernel, the event stream feeding mDNSResponder stays nonblocking so a drained
@@ -76,6 +78,9 @@ keeps the NAS watcher alive across guest interface closes. There is no periodic 
 The native Skywalk read filter checks for slots consumed directly in shared memory.
 Once the ring and pending queue are both empty it drains the stale notification under
 the channel lock before rearming the read filter. A defunct channel still delivers EOF.
+
+The speaker latency regression in `audio/test_audio_helper.rs` covers both mixer and exclusive MMAP
+playback. The simulated guest must send its full backlog before the on-time recovery phase.
 
 The Bluetooth bridge clears its connection and LE state on successful HCI Reset completion.
 The hosted Wonder bridge reserves queue space for an AWDL disable command during saturation,

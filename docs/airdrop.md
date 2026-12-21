@@ -105,9 +105,9 @@ relatives of the phone's own driver, not its exact source.
 
 The bridge now gives the firmware the whole sequence of 16 slots, with the radio time at which the next slot begins
 (`follow_sequence` in `runtime/bridges/wifi/awdl.rs`). Google's own test tool builds its request the same way. The
-firmware then changes channel by itself. A new request goes out only when the sequence changes, when its phase moves by
+firmware then changes channel by itself. A new request goes out only when the sequence or its radio roles change, when its phase moves by
 more than 3 ms, and every 30 s for clock drift. Slots without AWDL are marked as the station's. When Wi-Fi is on an AWDL
-channel itself, slots 4 to 7 and 12 to 15 are also the station's, so Wi-Fi keeps half of the air time.
+channel itself, the usual station windows are slots 4 to 7 and 12 to 15. Split discovery alternates them as described below.
 
 A radio without schedules or without a readable clock is tuned slot by slot as before. So is a session whose request
 fails; it logs `the radio is tuned slot by slot`. Wonder's handler drops the driver's own result, so a refusal by the
@@ -115,6 +115,23 @@ firmware shows only as an `rx act` count that stays near zero.
 
 Host-tested only. It needs a new `xnuhost` and no image or settings change. On a phone, look for
 `awdl: the radio follows the whole sequence: N of 16 slots AWDL`, then a growing `rx act` in the `awdl: 60 s` line.
+
+### Listening on the station channel
+
+In [report 467](https://github.com/akshaynexus/OneiOS/issues/467), the S24 Ultra used Wi-Fi channel 44.
+A passive survey sent 658 action frames, reported 22 successful schedule changes and received zero frames.
+The shared scheduler visits complementary slot pairs in two passes. Wonder previously gave the same
+eight home-channel slots to the station on both passes, even when the channel list was identical.
+Peers transmitting only in those slots could be missed. Away visits on the second pass also consumed
+extra station time.
+
+The native adapter now selects the radio role with the search pass. A split sweep listens across all
+16 phases on each allowed social channel, with eight station slots per sequence. Peer schedules and
+the slot-by-slot fallback keep their previous timing. The C host test inspects the requested listening
+slots independently of transmissions. The Rust test checks both schedules on the wire.
+Host-tested only. Stage `bin/xnuhost` and check `rx act` and peer presence with a discoverable
+AirDrop-compatible Quick Share peer. Confirm a transfer in both directions and Wi-Fi throughput.
+The radio counters alone cannot establish that the peer was advertising or that firmware followed the plan.
 
 ## AirPlay discovery
 

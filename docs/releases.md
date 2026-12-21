@@ -1,5 +1,41 @@
 # Releases
 
+## v0.1.111
+
+Install **OneOS 0.5.217** (versionCode **346**, [OneOS #38](https://github.com/akshaynexus/OneOS/pull/38),
+[app pin](https://github.com/akshaynexus/OneOS/commit/e8cfa2206f95f30702643803edd35819e04c85d1)) before
+updating the **OneiOS runtime to 0.1.111**. Stop iOS first. The new app checks for missing native services
+during the update. An existing iKernel installation can keep its image and data.
+
+### Galaxy S24 Ultra · SM-S928B · 24B156 ([#467](https://github.com/akshaynexus/OneiOS/issues/467))
+
+- **Heat and frame pacing** — [Stop one late frame from restarting CPU and GPU boosts](https://github.com/akshaynexus/OneiOS/commit/867a61d7) during continuous 120 Hz redraws. After the burst, GPU demand can keep the GPU clock up while the CPU thread minimums return to normal. Touch and wake still boost immediately. The 55 °C battery return and latched 60% CPU ceiling remain in force.
+- **True Tone** — [Keep the white point neutral when the light sensor reports zero lux](https://github.com/akshaynexus/OneiOS/commit/52d9cd7b). Auto-brightness still sees the original reading.
+- **AirDrop and Quick Share** — [Listen during both halves of the discovery schedule](https://github.com/akshaynexus/OneiOS/commit/dbeb849b) when sharing a channel with Wi-Fi, with the same time away from the Wi-Fi network.
+
+### Recording on both devices
+
+- **Voice Memos** — [Try low-latency microphone input on demand](https://github.com/akshaynexus/OneiOS/commit/79c818bd) with shared AudioRecord as the fallback. Both reports showed recording attempts ending before the microphone opened.
+- **Camera audio** — [Use the microphone layout the bridge supplies](https://github.com/akshaynexus/OneiOS/commit/43bcbdda) so duplicated mono samples stay out of the unsupported cinematic microphone-array path.
+
+### Galaxy S26 Ultra · SM-S948B · 24C69 ([#468](https://github.com/akshaynexus/OneiOS/issues/468))
+
+- **Camera and flashlight** — [Reopen the rear camera when switching from Photo to fixed-rate Video](https://github.com/akshaynexus/OneiOS/commit/0e2a17b6) and [keep torch control with Samsung’s camera helper](https://github.com/akshaynexus/OneiOS/commit/b2eb9ab0).
+- **Weather** — [OneOS #38](https://github.com/akshaynexus/OneOS/pull/38) [restores a missing service kit on update](https://github.com/akshaynexus/OneOS/commit/2aa02527) for eligible phone-built images and [protects the installed kit during cleanup](https://github.com/akshaynexus/OneOS/commit/6c569291). The runtime and updater respect [disabled image overlays](https://github.com/akshaynexus/OneiOS/commit/7392b969) and [explicit configuration](https://github.com/akshaynexus/OneiOS/commit/caf439cc). Both reports from this phone showed the service off with no kit staged.
+- **Maps 3D** — Corrected Vulkan [attachment layouts](https://github.com/akshaynexus/OneiOS/commit/9e3ac685), [pixel barriers](https://github.com/akshaynexus/OneiOS/commit/5e2d1dbc), [two-plane texture reads](https://github.com/akshaynexus/OneiOS/commit/fc719ed3) and [stale vertex data](https://github.com/akshaynexus/OneiOS/commit/4fbd9111). The log did not tie the refused draw to the Colosseum scene. That scene still needs a visual check.
+
+### Validation
+
+**Host-tested only. Phone not booted.** The kernel and runtime suites passed, including the battery return,
+[Android lint](https://github.com/akshaynexus/OneiOS/commit/fb8ce6ed), package reproducibility,
+[speaker timing](https://github.com/akshaynexus/OneiOS/commit/42691c40) and the six-gap S24 Ultra replay. The tooling and OneOS tests passed.
+The iKernel camera provider was cross-built. All 159 Metal patches applied to the pinned source, then the
+[35 focused and 57 broader tests](https://github.com/akshaynexus/OneiOS/commit/f71f47ca) passed on software and hardware Vulkan with no validation errors.
+
+On the S24 Ultra, compare case temperature and frame timing during unattended redraws and touch, then
+check True Tone and Quick Share discovery. On both devices, save and play a short Voice Memo. On the
+S26 Ultra, check rear video with sound, sustained torch, Weather and the Colosseum in 3D.
+
 ## v0.1.110
 
 **Fixes Dynamic Island / Now Playing / SpringBoard stalls and S25 Ultra thermal backoff oscillation ([#463](https://github.com/akshaynexus/OneiOS/issues/463)), `reims-vgpu`/`metal2vulkan` integer imageblock slice specialization for `postDemosaicProcStage_dotFix` ([#463](https://github.com/akshaynexus/OneiOS/issues/463)), Google Maps 3D `FetchedAttachment` refusals and Apple/Google Maps CPU+GPU acceleration ([#464](https://github.com/akshaynexus/OneiOS/issues/464)), quiet iKernel speaker audio / system sound and cancelled slow microphone opens ([#463](https://github.com/akshaynexus/OneiOS/issues/463), [#464](https://github.com/akshaynexus/OneiOS/issues/464)), Weather / `weatherd` `LaunchEvents` and native SAPD staged-kit fallback ([#464](https://github.com/akshaynexus/OneiOS/issues/464)), Galaxy S26 Ultra haptics ([#464](https://github.com/akshaynexus/OneiOS/issues/464)), and rear camera video / `DeviceConfiguration` preparation ([#464](https://github.com/akshaynexus/OneiOS/issues/464)).** Update the OneiOS runtime (`0.1.110`); OneOS APK remains at the latest `oneios` commit (`0.5.214`, versionCode `343`, [OneOS 35760d13](https://github.com/akshaynexus/OneOS/commit/35760d13)). **Host-tested and cross-built only; not yet booted on a phone.**

@@ -46,13 +46,11 @@ const PLAN_LEAD_US: u64 = 60_000;
 const PLAN_DRIFT_US: u64 = 3_000;
 const PLAN_REFRESH: Duration = Duration::from_secs(30);
 
-/// The firmware entries for one sequence. Away slots belong to AWDL. Slots on the station's channel are shared: the ones
-/// AWDL peers meet in (0 to 3 and 8 to 11, `switch_awdl_active_slots`) are AWDL's, the others the station's, so Wi-Fi
-/// always keeps at least a part of its air time there.
-fn plan_entries(slots: &[u16; SEQ_SLOTS], station_mhz: u16) -> [WonderScheduleEntry; SEQ_SLOTS] {
+/// The scheduler marks station-only slots as zero. A shared frequency alone cannot tell which role owns a slot.
+fn plan_entries(slots: &[u16; SEQ_SLOTS]) -> [WonderScheduleEntry; SEQ_SLOTS] {
     std::array::from_fn(|i| {
         let freq = slots[i];
-        if freq == 0 || (freq == station_mhz && i % 8 >= 4) {
+        if freq == 0 {
             WonderScheduleEntry { freq_mhz: 0, bw: WONDER_BW_20, role: WONDER_ROLE_STA }
         } else {
             WonderScheduleEntry::nop_20mhz(u32::from(freq))
@@ -646,13 +644,13 @@ impl<O: WonderOps> AwdlSession<O> {
     /// in that slot) and `into_us` how long ago its first slot began. The firmware then changes channel by itself, on
     /// time. One request per slot cannot do that: the driver starts each request 50 ms later, and a slot lasts 65 ms.
     /// `false`: this radio has no schedules, tune it slot by slot.
-    pub fn follow_sequence(&mut self, slots: &[u16; SEQ_SLOTS], into_us: u64, station_mhz: u16) -> bool {
+    pub fn follow_sequence(&mut self, slots: &[u16; SEQ_SLOTS], into_us: u64) -> bool {
         let Some(a) = self.active.as_mut() else { return false };
         if !a.sched_enabled || !a.has_tsf {
             return false;
         }
         let into_us = into_us % SEQ_US;
-        let entries = plan_entries(slots, station_mhz);
+        let entries = plan_entries(slots);
         let now = Instant::now();
         if let Some(plan) = a.plan.as_ref() {
             let expected = now.saturating_duration_since(plan.origin).as_micros() as u64;
@@ -1840,11 +1838,11 @@ mod tests {
         let mut s = AwdlSession::new(mock, "wlan0", [2; 6]);
         s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, ..Default::default() });
 
-        // The station on channel 44, peers active: 149, 6 and 44 in the slots peers meet in, 44 elsewhere.
-        let mut slots = [5220u16; SEQ_SLOTS];
+        // The station on channel 44, peers active: 149, 6 and 44 where peers meet, Wi-Fi elsewhere.
+        let mut slots = std::array::from_fn(|i| if i % 8 < 4 { 5220 } else { 0 });
         (slots[2], slots[8], slots[9], slots[11]) = (5745, 2437, 5745, 5745);
         let into = 3 * SLOT_US + 1_000;
-        assert!(s.follow_sequence(&slots, into, 5220));
+        assert!(s.follow_sequence(&slots, into));
         let (next, tsf, entries) = s.ops().last_plan.clone().unwrap();
         // 64.5 ms are left in slot 3: enough for the driver's 50 ms, so the schedule starts with slot 4.
         assert_eq!(next, 4);
@@ -1863,21 +1861,42 @@ mod tests {
 
         // The same sequence in the same phase is not sent again, and a frame does not retune the radio.
         let calls = s.ops().calls.len();
-        assert!(s.follow_sequence(&slots, into + 500, 5220));
+        assert!(s.follow_sequence(&slots, into + 500));
         s.tx(&OwAwdlTx { freq_mhz: 2437, flags: 0, stay_us: 0 }, &[0xd0; 64]).unwrap();
         assert!(!s.ops().calls[calls..].iter().any(|c| c.starts_with("vendor:")), "{:?}", &s.ops().calls[calls..]);
 
         // Another phase (a new AWDL master) and another sequence are.
-        assert!(s.follow_sequence(&slots, into + 20_000, 5220));
+        assert!(s.follow_sequence(&slots, into + 20_000));
         slots[1] = 5745;
-        assert!(s.follow_sequence(&slots, into + 20_000, 5220));
+        assert!(s.follow_sequence(&slots, into + 20_000));
         assert_eq!(s.ops().calls.iter().filter(|c| *c == "vendor:6").count(), 3);
 
         // A refused schedule leaves this session to the slot by slot path.
         s.ops_mut().sched_fail = Some(-libc::EOPNOTSUPP);
         slots[1] = 0;
-        assert!(!s.follow_sequence(&slots, into, 5220));
-        assert!(!s.follow_sequence(&slots, into, 5220));
+        assert!(!s.follow_sequence(&slots, into));
+        assert!(!s.follow_sequence(&slots, into));
+    }
+
+    #[test]
+    fn shared_channel_listens_in_both_halves_of_a_wildcard_search() {
+        let mut mock = MockWonder::with_wonder();
+        mock.has_wonder16 = true;
+        mock.mac_tsf_us = 100_000;
+        let mut s = AwdlSession::new(mock, "wlan0", [2; 6]);
+        s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, ..Default::default() });
+        for half in 0..2 {
+            let slots = std::array::from_fn(|i| if (i / 4) % 2 == half { 5220 } else { 0 });
+            assert!(s.follow_sequence(&slots, 0));
+            let (_, _, entries) = s.ops().last_plan.as_ref().unwrap();
+            assert_eq!(entries.len(), SEQ_SLOTS);
+            for (i, &entry) in entries.iter().enumerate() {
+                let expected =
+                    if slots[i] == 0 { (0, WONDER_ROLE_STA) } else { (5220, super::super::wonder::WONDER_ROLE_NOP) };
+                assert_eq!(entry, expected, "half {half}, slot {i}");
+            }
+        }
+        assert_eq!(s.ops().calls.iter().filter(|c| *c == "vendor:6").count(), 2);
     }
 
     #[test]
@@ -1894,7 +1913,7 @@ mod tests {
     fn a_station_on_another_channel_gets_every_slot_awdl_leaves_empty() {
         let mut slots = [0u16; SEQ_SLOTS];
         (slots[2], slots[8], slots[10]) = (5745, 2437, 5220);
-        let plan = plan_entries(&slots, 5500);
+        let plan = plan_entries(&slots);
         assert_eq!(plan.iter().filter(|e| e.role == WONDER_ROLE_STA).count(), 13);
         assert_eq!((plan[2].freq_mhz, plan[8].freq_mhz, plan[10].freq_mhz), (5745, 2437, 5220));
     }

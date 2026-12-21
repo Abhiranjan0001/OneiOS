@@ -103,6 +103,7 @@ struct Knobs {
     /// fix-audio-volume-restore's retry).
     media_refuse: u32,
     last_out: Option<Arc<FakeStream>>,
+    first_in: Option<Arc<FakeStream>>,
     last_in: Option<Arc<FakeStream>>,
     out_opens: u32,
     in_opens: u32,
@@ -141,6 +142,7 @@ impl Knobs {
             media_inits: 0,
             media_refuse: 0,
             last_out: None,
+            first_in: None,
             last_in: None,
             out_opens: 0,
             in_opens: 0,
@@ -391,6 +393,9 @@ impl AStream for FakeStream {
                 k.mic_disconnect_once = false;
                 return AAUDIO_ERROR_DISCONNECTED;
             }
+            if self.mmap && k.dead_mmap {
+                return 0;
+            }
             k.mic_short_chunk
         };
         let frames = if short_chunk > 0 { frames.min(short_chunk) } else { frames };
@@ -509,7 +514,7 @@ impl AAudio for FakeAAudio {
         let mut sharing = SHARING_SHARED;
         // AAudio's MMAP: only for LOW_LATENCY, only when the policy is not NEVER (AudioStreamBuilder::build), exclusive
         // only when asked and the HAL has it (else shared).
-        let mmap = r.output && r.perf == PERF_LOW_LATENCY && k.mmap_policy_set != POLICY_NEVER && k.hal != Hal::NoMmap;
+        let mmap = r.perf == PERF_LOW_LATENCY && k.mmap_policy_set != POLICY_NEVER && k.hal != Hal::NoMmap;
         if mmap {
             burst = k.mmap_burst;
             pull = k.mmap_burst;
@@ -549,6 +554,7 @@ impl AAudio for FakeAAudio {
             let server = Arc::clone(&s);
             *s.server.lock().unwrap() = Some(std::thread::spawn(move || server.server()));
         } else {
+            k.first_in.get_or_insert_with(|| Arc::clone(&s));
             k.last_in = Some(Arc::clone(&s));
             k.in_opens += 1;
             k.last_in_preset = r.input_preset;
@@ -665,7 +671,7 @@ impl Run {
 
 /// The guest: `seconds` of 240-frame periods, its clock `ppm` faster than the server's. A quiet sine, or digital
 /// silence (iOS's engine running with nothing to play). Every `mark_every`-th period is a marker (0: none). Every
-/// `late_every`-th period the guest's vCPU is late by `late` periods: they come back to back after it.
+/// `late_every` periods the guest's vCPU stalls for `late` periods, then catches up before the next block.
 #[derive(Clone, Copy, Default)]
 struct GuestPlay {
     seconds: f64,
@@ -688,7 +694,8 @@ impl Player {
         let mut phase = 0f64;
         let mut lost = 0u32; // periods of lateness so far (the schedule catches up)
         let mut pcm = vec![0i16; 480];
-        for n in 0..(g.seconds * 200.0) as u32 {
+        let periods = (g.seconds * 200.0) as u32;
+        for n in 0..periods {
             let mark = g.mark_every != 0 && n % g.mark_every == g.mark_every / 2 && self.marks_sent < MARKS;
             for i in 0..240 {
                 let v = if mark {
@@ -708,9 +715,11 @@ impl Player {
             }
             let h = AuHeader { kind: AU_PCM, output: 1, channels: 2, value: 240, ..Default::default() };
             send(run.guest.as_raw_fd(), &au_message(h, &pcm));
-            // Late: nothing for `late` periods, then those come back to back (the schedule is absolute).
-            let next = if g.late_every != 0 && n % g.late_every == g.late_every - 1 {
+            // Stall halfway through each block. A stall after the very last packet shifted the next
+            // play() by 40 ms without sending the catch-up packets. That polluted its quiet window.
+            let next = if g.late_every != 0 && n % g.late_every == (g.late_every - 1) / 2 {
                 lost = g.late;
+                assert!(lost < periods - n, "synthetic stall must fit its catch-up packets");
                 start + f64::from(n + 1 + lost) * period
             } else if lost != 0 {
                 lost -= 1;
@@ -721,6 +730,7 @@ impl Player {
             sleep_until(next);
             self.fake.late(time::monotonic_s() - next);
         }
+        assert_eq!(lost, 0, "synthetic guest did not catch up before the next playback phase");
     }
 
     fn play(&mut self, run: &Run, seconds: f64, ppm: f64) {
@@ -1873,6 +1883,83 @@ fn recv_mic_pcm(fd: RawFd, need_periods: usize) -> Vec<(u32, Vec<i16>)> {
     out
 }
 
+/// #467 and #468. The first native demand must be able to use the HAL's direct input without opening an
+/// AudioRecord stream first. Shared MMAP must never reach requestStart during takeover.
+#[test]
+fn mic_native_demand_selects_exclusive_and_recovers_to_audio_record() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    std::env::set_var("ONEIOS_MODE", "ikernel");
+    std::env::remove_var("ONEIOS_AUDIO_PERF");
+    std::env::remove_var("ONEIOS_AUDIO_MMAP");
+    for (hal, start_fails, disconnect, stall) in [
+        (Hal::MmapExclusive, false, false, false),
+        (Hal::MmapExclusive, true, false, false),
+        (Hal::MmapExclusive, false, true, false),
+        (Hal::MmapExclusive, false, false, true),
+        (Hal::MmapShared, false, false, false),
+        (Hal::NoMmap, false, false, false),
+    ] {
+        let knobs = Knobs {
+            hal,
+            mmap_start_fails: start_fails,
+            mic_disconnect_once: disconnect,
+            dead_mmap: stall,
+            ..Knobs::base()
+        };
+        let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+        let run = Run::up(&fake, "0");
+        assert_eq!(fake.k().in_opens, 0);
+        run.header(AU_START, false, 1, RATE);
+        let packets = recv_mic_pcm(run.guest.as_raw_fd(), 3);
+        assert_eq!(packets.len(), 3);
+        assert_eq!((packets[0].0, packets[0].1[0], packets[1].1[0]), (240, 100, 340));
+        run.down(); // even a return to One UI without an explicit STOP must close the active route
+        let k = fake.k();
+        let first = k.first_in.as_ref().unwrap();
+        let last = k.last_in.as_ref().unwrap();
+        let fallback = start_fails || disconnect || stall || hal == Hal::MmapShared;
+        assert_eq!(k.in_opens, if fallback { 2 } else { 1 });
+        assert_eq!(first.perf, PERF_LOW_LATENCY);
+        assert_eq!(first.sharing == SHARING_EXCLUSIVE, hal == Hal::MmapExclusive);
+        assert_eq!(first.st().t0 == 0.0, hal == Hal::MmapShared || start_fails);
+        assert_eq!(last.perf == PERF_NONE, fallback);
+        assert_eq!(last.mmap, hal == Hal::MmapExclusive && !fallback);
+        assert_eq!(k.last_in_preset, INPUT_PRESET_VOICE_RECOGNITION);
+        assert!(first.closed.load(Ordering::Relaxed) && last.closed.load(Ordering::Relaxed));
+        assert_eq!(k.mmap_policy_set, -1, "capture must not change the process-wide policy");
+    }
+    std::env::remove_var("ONEIOS_MODE");
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+#[test]
+fn mic_hosted_and_explicit_overrides_keep_shared_audio_record() {
+    let _env = env_lock();
+    for (mode, mmap, perf) in
+        [("takeover", "", ""), ("ikernel", "off", ""), ("ikernel", "shared", ""), ("ikernel", "exclusive", "none")]
+    {
+        std::env::set_var("ONEIOS_MODE", mode);
+        std::env::set_var("ONEIOS_AUDIO_MMAP", mmap);
+        std::env::set_var("ONEIOS_AUDIO_PERF", perf);
+        let knobs = Knobs { hal: Hal::MmapExclusive, ..Knobs::base() };
+        let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+        let run = Run::up(&fake, "0");
+        run.header(AU_START, false, 1, RATE);
+        assert_eq!(recv_mic_pcm(run.guest.as_raw_fd(), 1).len(), 1);
+        run.header(AU_STOP, false, 0, 0);
+        run.down();
+        let k = fake.k();
+        let input = k.last_in.as_ref().unwrap();
+        assert_eq!((k.in_opens, input.perf, input.sharing), (1, PERF_NONE, SHARING_SHARED));
+        assert!(input.closed.load(Ordering::Relaxed));
+    }
+    for name in ["ONEIOS_MODE", "ONEIOS_AUDIO_MMAP", "ONEIOS_AUDIO_PERF", "ONEIOS_AUDIO_LINGER_S"] {
+        std::env::remove_var(name);
+    }
+}
+
 #[test]
 fn mic_open_preset_and_stereo_fallback() {
     let _env = env_lock();
@@ -1962,8 +2049,10 @@ fn mic_short_reads_accumulate_and_reconnects_on_disconnect() {
 fn mic_slow_open_does_not_block_and_stop_during_open_closes() {
     let _env = env_lock();
     std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
-    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
-    fake.k().mic_open_delay_s = 0.6;
+    std::env::set_var("ONEIOS_MODE", "ikernel");
+    // The simultaneous speaker must not change the route seen by the deliberately slow microphone.
+    let knobs = Knobs { hal: Hal::MmapShared, mmap_policy_rc: -1, mic_open_delay_s: 0.6, ..Knobs::base() };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
 
     // 1. A STOP during the open: the main loop answers at once, the stream is closed when the open returns.
     let run = Run::up(&fake, "0");
@@ -1986,13 +2075,16 @@ fn mic_slow_open_does_not_block_and_stop_during_open_closes() {
         nap_s(0.01);
     }
     assert!(in_stream.closed.load(Ordering::Relaxed), "a STOP during the open left the microphone open");
+    assert!(in_stream.mmap && in_stream.sharing == SHARING_SHARED);
     assert_eq!(in_stream.st().t0, 0.0, "a STOP during the open must close before requestStart");
     assert!(!run.helper.streams_open().1);
     assert!(recv_mic_pcm(run.guest.as_raw_fd(), 1).is_empty());
+    assert_eq!(fake.k().in_opens, 1, "STOP must cancel the fallback after a slow shared MMAP open");
     run.header(AU_STOP, true, 0, 0);
     run.down();
 
     // 2. No STOP: after the slow open the microphone runs and its periods reach the guest.
+    std::env::remove_var("ONEIOS_MODE");
     let run = Run::up(&fake, "0");
     run.header(AU_START, false, 1, 48000);
     let pkts = recv_mic_pcm(run.guest.as_raw_fd(), 3);

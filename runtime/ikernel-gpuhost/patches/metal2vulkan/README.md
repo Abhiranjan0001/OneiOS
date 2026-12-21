@@ -78,7 +78,50 @@ feedback reads.
 
 [0033](0033-preserve-buffer-target-inputs.patch) and
 [0035](0035-keep-fetch-on-linear-retry.patch) keep input-attachment capability
-on linear buffer-backed render targets (including late layout retries) so
-multi-target framebuffer-fetch passes such as Google Maps 3D gradients no
-longer fail with `Unsupported(Draw { kind: FetchedAttachment })`. Host-tested
-only (including indexed MRT Radeon regressions).
+on buffer-backed render targets through linear layout retries.
+
+For [#468](https://github.com/akshaynexus/OneiOS/issues/468), the three-target
+indexed test exposed a layout mismatch on Vulkan drivers that support both
+ordered input attachments and feedback. [Userland 0003](../../../../userland/metal/ikernel-patches/metal2vulkan/0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch)
+chooses feedback layouts before the render pass captures them.
+[0037](0037-match-pixel-barriers-to-the-subpass.patch) keeps the in-pass
+dependency flags and read mask consistent with the drawing subpass, including
+sampled reads of array textures. [0038](0038-fetch-two-plane-colours-by-owner.patch)
+uses the original RGB8 two-plane texture's descriptor to read its float backing.
+The existing 4:4:4 and 4:2:0 test previously stopped at `FetchedAttachment`.
+
+[0039](0039-copy-live-targets-for-bound-buffer-reads.patch) pairs with
+userland 0004. An explicit vertex, index or shader buffer read overlapping
+a copied colour target can now see its live bytes. The GPU copies from
+the attachment's actual layout between renderings. Unbound accesses still
+cannot overwrite the attachment. The regression checks the visible clear,
+the final store and a disjoint buffer in the same allocation.
+
+[0040](0040-check-attachment-ordering-and-feedback-counts.patch) updates only
+the renderer tests. A clear followed by a read of the same pixel requires
+an in-pass barrier when the pass starts in the feedback layout or uses an
+input attachment. A later layout move still costs one interruption. A read
+of another pixel after a barrier requires global ordering even if an earlier
+read already ordered its own pixel. The tests check exact counts for inputs,
+feedback and shadow copies, including the XR10 alpha descriptor for render-only
+feedback. They retain the pixel comparisons.
+
+Run from the prepared Metal2Vulkan root with LLVM and the Khronos validation
+layer. Select the intended driver with `VK_DRIVER_FILES` if necessary. The
+CPU Vulkan run uses Mesa lavapipe with ordered inputs and feedback.
+
+```sh
+RUSTFLAGS="--cfg m2v_cpu_icd" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 \
+  tests::fetch:: tests::render_pass:: tests::texture_barrier:: tests::one_path:: tests::in_place_reads:: tests::pass_counts::
+RUSTFLAGS="--cfg m2v_gpu" cargo test -p metal2vulkan-runtime --lib -- --test-threads=1 \
+  tests::fetch:: tests::render_pass:: tests::texture_barrier:: tests::one_path:: tests::in_place_reads:: tests::pass_counts::
+```
+
+Both host runs passed 57 tests. The ordered-instance case requires raster
+order, which lavapipe exercised and both desktop GPUs lacked. The 30
+`in_place_reads`, `pass_counts` and `render_pass` tests also passed with
+lavapipe's feedback and unified-layout extensions hidden in separate runs
+using the upstream `no_feedback_loop_icd` and `no_unified_layouts_icd` examples.
+
+Host-tested only. The device log does not identify the app that submitted
+the refused draw. See [GPU validation on the phone](../../../../docs/gpu.md#ikernel-maps-rendering-464-and-468).

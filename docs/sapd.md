@@ -11,7 +11,9 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    `kernel.kc.gpuaddon` takes precedence for SAPD. A GPU-only sidecar (or no sidecar on an iKernel-only
    build such as 24C69) allows the local `overlay/userland/sapd` kit or the owner-staged `/data/sapd-kit`
    directory (mounted read-only by `oneios_switch.sh`). A disabled or incomplete SAPD sidecar prevents
-   fallback. The tool checks the enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
+   fallback. An overlay containing the service configuration without its enable marker also blocks
+   a separately staged kit, preserving `--disable-sapd` across runtime updates. The tool checks the
+   enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
    against the manifest-listed owner trust file or overlay file digests against the manifest (and rejects
    symlinks in `sapd-kit`), and all four Apple asset sizes and SHA-256 pins. Preparation is offline. When
    SAPD is disabled by boot-args or no staged kit is present, xnuhost logs an explicit `ikernel: sapd: off (...)`
@@ -39,6 +41,15 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    (2026-12-21, issue #464: `weatherd` `LaunchEvents` preservation, `/data/sapd-kit` fallback, non-silent
    `ikernel: sapd: off` logging, `WeatherFace` Mescal client, and `image patches` iKernel recognition are
    host-tested only, not yet phone-booted.)
+
+During the [S26 Ultra report](https://github.com/akshaynexus/OneiOS/issues/468), both 24C69
+sessions recorded `ikernel: sapd: off (no staged SAPD kit ...)`. On a host fixture the runtime's
+GPU-only add-on left `sapd-service` and `sapd-mescal` missing and `sapd-assets` unknown.
+An image with no add-on had all three unknown and `addon missing`. The verified sibling kit
+made all three applied and offline preparation reported `ready (staged kit)`. The existing
+`conf` row now flags `sheng-gpu-addon=0` and disabled service sidecars and overlays so that
+an automatic update can preserve those choices. Host-tested only. Check the ready line
+and a current forecast on the phone. A ready service alone does not prove Weather loaded.
 
 **Validation on 2026-12-14.** Host checks covered both kit sources, missing and damaged inputs,
 directory permissions, preservation of the stock cache, client selection and read-only mount teardown.

@@ -98,7 +98,8 @@ impl Payload {
         let sums = stage.join("runtime.sha256");
         regular(&sums)?;
         let mut stamp = oneios_common::sha256_file(sums)?.1;
-        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam2-muted" } else { ":cam2" });
+        // Regenerate V54 profiles that still advertise the iPhone recording array on the PCM bridge.
+        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam3-muted" } else { ":cam3" });
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
@@ -434,15 +435,20 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result
         let probe_record = std::str::from_utf8(&probe.stdout)?;
         records = merge_video_probe_record(&records, probe_record, "wide")?;
     }
-    let lenses = camera_lens_map(model, CameraLenses::Auto, Some(&records))?;
+    let driver = stage.join("runtime").join(pack::IKERNEL_GUEST).join(super::super::CAMERA_AUDIO_DRIVER);
+    let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
+        && fs::read(driver).is_ok_and(|bytes| super::super::driver_has_microphone(&bytes));
+    stage_camera_profile(root, tmp, model, &records, microphone)
+}
+
+fn stage_camera_profile(root: &Path, tmp: &Path, model: &str, records: &str, microphone: bool) -> Result<()> {
+    let lenses = camera_lens_map(model, CameraLenses::Auto, Some(records))?;
     let saved = optional(&root.join(CAM_ORIG))?.is_some();
     let source = root.join(if saved { CAM_ORIG } else { CAM });
     regular(&source)?;
     let original = fs::read(source)?;
-    let driver = stage.join("runtime").join(pack::IKERNEL_GUEST).join(super::super::CAMERA_AUDIO_DRIVER);
-    let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
-        && fs::read(driver).is_ok_and(|bytes| super::super::driver_has_microphone(&bytes));
-    let patched = camera::configure_camera_profile_with_input(&original, &lenses, model, microphone)
+    let input = camera::CameraMicrophone::idroid_pcm(microphone);
+    let patched = camera::configure_camera_profile_with_input(&original, &lenses, model, input)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     fs::create_dir_all(tmp.join(CAM).parent().unwrap())?;
     if !saved {
@@ -600,9 +606,52 @@ mod tests {
         guest
     }
 
+    const INVENTORY: &str = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7 videoModes=- fpsRanges=-\noneios-camera-v1 role=front id_hex=31 parent_hex=- facing=front logical=0 orientation=270 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm=25 pixel_um=1.12 focal_mm=3.25 aperture=2.2 videoModes=- fpsRanges=-\n";
+
+    #[test]
+    fn camera_pcm_profile_refreshes_saved_and_fresh_roots() {
+        use oneios_fwprep::plistx::unmarshal;
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        member(&guest, pack::IKERNEL_CAMERA_ZOOM, b"camera zoom shim");
+        let stock = br#"<plist version="1.0"><dict><key>AVCaptureDevices</key><array>
+            <dict><key>uniqueName</key><string>Back Camera</string></dict>
+            <dict><key>uniqueName</key><string>Front Camera</string></dict>
+            <dict><key>uniqueName</key><string>Microphone</string>
+            <key>cinematicAudioCaptureSupported</key><true/>
+            <key>stereoAudioCaptureSupported</key><true/></dict></array></dict></plist>"#;
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        member(&root, CAM, stock);
+        let fresh = stage.join("fresh");
+        stage_camera_profile(&root, &fresh, "SM-S948B", INVENTORY, true).unwrap();
+        assert_eq!(fs::read(fresh.join(CAM_ORIG)).unwrap(), stock);
+        let output = fs::read(fresh.join(CAM)).unwrap();
+        let profile = unmarshal(&output).unwrap().into_dictionary().unwrap();
+        let mic = profile["AVCaptureDevices"].as_array().unwrap()[2].as_dictionary().unwrap();
+        assert_eq!(mic["cinematicAudioCaptureSupported"].as_boolean(), Some(false));
+        assert_eq!(mic["stereoAudioCaptureSupported"].as_boolean(), Some(true));
+
+        // Old roots can have a reduced profile with no microphone. Start from the saved stock file.
+        member(&root, CAM_ORIG, stock);
+        member(&root, CAM, b"previous profile");
+        for build in ["24B156", "24C69"] {
+            let payload = Payload::load(&stage, "", "SM-S928B", build).unwrap();
+            assert!(payload.stamp.contains(":cam3"));
+            member(&root, STAMP, payload.stamp.replace(":cam3", ":cam2").as_bytes());
+            assert!(!payload.current(&root).unwrap());
+            member(&root, STAMP, payload.stamp.as_bytes());
+            assert!(payload.current(&root).unwrap());
+        }
+        let updated = stage.join("updated");
+        stage_camera_profile(&root, &updated, "SM-S948B", INVENTORY, true).unwrap();
+        assert_eq!(fs::read(updated.join(CAM)).unwrap(), output);
+        assert!(!updated.join(CAM_ORIG).exists());
+    }
+
     #[test]
     fn camera_probe_replaces_only_matching_hal_role_evidence() {
-        let inventory = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7 videoModes=- fpsRanges=-\noneios-camera-v1 role=front id_hex=31 parent_hex=- facing=front logical=0 orientation=270 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm=25 pixel_um=1.12 focal_mm=3.25 aperture=2.2 videoModes=- fpsRanges=-\n";
+        let inventory = INVENTORY;
         let probe = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7 videoModes=- fpsRanges=- measuredVideoModes=[{\"requestedWidth\":3840,\"requestedHeight\":2160,\"width\":3840,\"height\":2160,\"fps\":60,\"frameTimestampsNs\":[1,2],\"missedFrames\":0}]";
         let merged = merge_video_probe_record(inventory, probe, "wide").unwrap();
         assert!(merged.contains("role=wide"));
@@ -628,7 +677,7 @@ mod tests {
         assert!(!unsupported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
         let newer_build = Payload::load(&stage, "", "SM-S948B", "24C69").unwrap();
         assert!(!newer_build.camera_zoom);
-        assert!(newer_build.stamp.contains(":cam2"));
+        assert!(newer_build.stamp.contains(":cam3"));
         assert!(!newer_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
 
         let root = stage.join("root");

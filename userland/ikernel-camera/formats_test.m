@@ -13,6 +13,8 @@ struct StreamState {
   int wireWidth, wireHeight, wireFPS;
   int control;
   BOOL pumping;
+  bool separateVideoTransport, hasStillOutput, formatRestartPending;
+  uint64_t session;
 };
 #include "formats.inc"
 
@@ -70,7 +72,7 @@ static void test_all_named_modes_and_lower_rate(void) {
   NSUInteger index = NSNotFound;
   for (NSUInteger i = 0; i < supported.count; i++)
     if ([supported[i][@"FormatName"] isEqual:@"720p24"]) index = i;
-  assert(index != NSNotFound && oneios_select_format_locked(&state, (int)index));
+  assert(index != NSNotFound && oneios_select_format_locked(&state, (int)index, NULL));
   assert(state.formatIndex == (int)index && state.videoWidth == 1280 && state.videoHeight == 720 && state.videoFPS == 24);
   assert([state.properties[@"MinimumFrameRate"] intValue] == 24);
   assert([state.properties[@"MaximumFrameRate"] intValue] == 24);
@@ -91,7 +93,7 @@ static void test_all_named_modes_and_lower_rate(void) {
   assert([photoFormat[@"VideoMinFrameRate"] doubleValue] == 2.0);
   assert([photoFormat[@"VideoMaxFrameRate"] intValue] == 30);
   assert([photoFormat[@"VideoMaxIntegrationTime"] intValue] == 1000000 / 15);
-  assert(oneios_select_format_locked(&state, (int)photoIndex));
+  assert(oneios_select_format_locked(&state, (int)photoIndex, NULL));
   NSDictionary *photoOutputs = state.properties[@"VideoOutputConfigurations"];
   assert(state.videoWidth == fallbackWidth && state.videoHeight == fallbackHeight);
   assert([photoOutputs[@"PrimaryScaler"][@"Width"] intValue] == fallbackWidth);
@@ -101,24 +103,30 @@ static void test_all_named_modes_and_lower_rate(void) {
   assert(state.properties[@"MinimumFrameRate"] == nil && state.properties[@"MaximumFrameRate"] == nil);
   state.control = 3;
   state.pumping = YES;
-  // A no-op mode write is harmless, but an active mode switch must not claim
-  // success while the pump still owns the old graph's fixed output pools.
-  assert(oneios_format_change_allowed_locked(&state, (int)photoIndex));
-  assert(!oneios_format_change_allowed_locked(&state, (int)index));
-  assert(state.formatIndex == (int)photoIndex); // rejected changes leave the selected mode intact
-  state.control = 0; // Stop closed transport, but pump teardown still owns old pools.
-  assert(!oneios_format_change_allowed_locked(&state, (int)index));
+  state.session = 8;
+  int retired;
+  assert(oneios_select_format_locked(&state, (int)photoIndex, &retired));
+  assert(retired == -1 && state.control == 3);
+  assert(!oneios_select_format_locked(&state, -1, &retired));
+  assert(state.formatIndex == (int)photoIndex && state.control == 3);
+  assert(oneios_select_format_locked(&state, (int)index, &retired));
+  assert(retired == 2 && state.control == 0 && state.formatRestartPending);
+  assert(!oneios_can_emit(8, 8, state.control, false));
+  assert(!oneios_restart_due_locked(&state, 8));
+  NSDictionary *videoOutputs = state.properties[@"VideoOutputConfigurations"];
+  assert([videoOutputs[@"PrimaryScaler"][@"Width"] intValue] == 1280);
+  assert([videoOutputs[@"PrimaryScaler"][@"Height"] intValue] == 720);
+  assert([videoOutputs[@"StillImage"][@"Width"] intValue] == 4000);
+  // More writes while the pump drains replace the requested mode without
+  // starting another connection or letting the previous session deliver.
+  assert(oneios_select_format_locked(&state, (int)photoIndex, &retired));
+  assert(retired == -1 && state.formatIndex == (int)photoIndex);
+  assert(state.videoWidth == fallbackWidth && state.videoHeight == fallbackHeight);
   state.pumping = NO;
-  state.control = 3; // Start's transport is live before the pump marks itself running.
-  assert(!oneios_format_change_allowed_locked(&state, (int)index));
-  state.control = 0;
-  assert(oneios_format_change_allowed_locked(&state, (int)index));
-  assert(oneios_select_format_locked(&state, (int)index));
-  assert(state.formatIndex == (int)index);
-  // Once the new graph starts, another different selection is again rejected.
-  state.control = 4;
-  state.pumping = YES;
-  assert(!oneios_format_change_allowed_locked(&state, (int)photoIndex));
+  assert(oneios_restart_due_locked(&state, 8));
+  state.session++;
+  assert(!oneios_restart_due_locked(&state, 8));
+  [videoNames release];
 }
 
 static void test_fold5_graph(int width, int height) {
@@ -140,14 +148,14 @@ static void test_fold5_graph(int width, int height) {
   int video = oneios_default_format_index(state.supportedFormats, state.videoFormatNames);
   assert(video == 0);
   int photo = 1;
-  assert(oneios_select_format_locked(&state, photo));
+  assert(oneios_select_format_locked(&state, photo, NULL));
   state.wireWidth = state.videoWidth;
   state.wireHeight = state.videoHeight;
   state.control = 4;
   state.pumping = YES;
   for (NSNumber *index in @[@(video), @(photo)]) {
-    assert(oneios_format_change_allowed_locked(&state, index.intValue));
-    assert(oneios_select_format_locked(&state, index.intValue));
+    assert(oneios_can_keep_transport_locked(&state, index.intValue));
+    assert(oneios_select_format_locked(&state, index.intValue, NULL));
     NSDictionary *entry = state.supportedFormats[index.unsignedIntegerValue];
     CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)entry[@"FormatDescription"]);
     assert(dims.width == 1920 && dims.height == 1080);
@@ -163,11 +171,15 @@ static void test_fold5_graph(int width, int height) {
   graph = oneios_update_outputs(graph, @{@"IntermediateTap": [NSNull null]});
   assert(graph.count == 2 && !graph[@"IntermediateTap"]);
   assert(oneios_update_outputs(graph, @{}).count == 0);
-  state.control = 0;
-  assert(!oneios_format_change_allowed_locked(&state, video));
+  // On the S26 Ultra, Photo uses a 4:3 HAL stream even when the same
+  // 1920x1080 wire size is used for fixed-rate video.
+  state.separateVideoTransport = true;
+  int retired;
+  assert(oneios_select_format_locked(&state, video, &retired));
+  assert(retired == 3 && state.formatRestartPending && state.videoFPS == 30);
   assert(!oneios_can_emit(2, 1, state.control, false));
   state.pumping = NO;
-  assert(oneios_format_change_allowed_locked(&state, video));
+  assert(oneios_can_keep_transport_locked(&state, video));
   [state.videoFormatNames release];
 }
 
@@ -198,7 +210,7 @@ static void test_legacy_photo_key_uses_video_preset_fallback(void) {
                               .fallbackVideoWidth = fallbackWidth, .fallbackVideoHeight = fallbackHeight,
                               .fallbackVideoFPS = fallbackFps, .properties = [NSMutableDictionary dictionary],
                               .width = 4000, .height = 3000};
-  assert(oneios_select_format_locked(&state, 0));
+  assert(oneios_select_format_locked(&state, 0, NULL));
   assert(state.videoWidth == 1920 && state.videoHeight == 1080 && state.videoFPS == 30);
   assert(state.width == 4000 && state.height == 3000);
   assert(state.properties[@"MinimumFrameRate"] == nil);
@@ -209,7 +221,7 @@ static void test_legacy_photo_key_uses_video_preset_fallback(void) {
   };
   state.properties[@"MinimumFrameRate"] = @24;
   state.properties[@"MaximumFrameRate"] = @24;
-  assert(oneios_select_format_locked(&state, 0));
+  assert(oneios_select_format_locked(&state, 0, NULL));
   NSDictionary *selectedOutputs = state.properties[@"VideoOutputConfigurations"];
   assert([selectedOutputs[@"PrimaryScaler"][@"Width"] intValue] == 1280);
   assert([selectedOutputs[@"PrimaryScaler"][@"Height"] intValue] == 720);

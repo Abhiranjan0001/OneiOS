@@ -691,7 +691,8 @@ pub fn camera_cmd(args: &[String]) -> Result<()> {
         }
         Err(err) => return Err(err),
     };
-    let profile = configure_camera_profile_with_input(&source, &lenses, "unknown", microphone)?;
+    let input = if microphone { CameraMicrophone::Firmware } else { CameraMicrophone::Disabled };
+    let profile = configure_camera_profile_with_input(&source, &lenses, "unknown", input)?;
     let module = read_file(&args[1])?;
     if module.is_empty() {
         return Err(errorf!("empty camera provider"));
@@ -706,7 +707,24 @@ pub fn camera_cmd(args: &[String]) -> Result<()> {
 
 /// Configure a camera profile using the physical Android model observed by the caller.
 pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLens>, model: &str) -> Result<Vec<u8>> {
-    configure_camera_profile_with_input(source, lenses, model, false)
+    configure_camera_profile_with_input(source, lenses, model, CameraMicrophone::Disabled)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraMicrophone {
+    Disabled,
+    Firmware,
+    IDroidPcm,
+}
+
+impl CameraMicrophone {
+    pub fn idroid_pcm(available: bool) -> Self {
+        if available {
+            Self::IDroidPcm
+        } else {
+            Self::Disabled
+        }
+    }
 }
 
 /// Keep the firmware audio presets only when the installed guest has microphone input.
@@ -714,7 +732,7 @@ pub fn configure_camera_profile_with_input(
     source: &[u8],
     lenses: &HashMap<String, CameraLens>,
     model: &str,
-    with_mic: bool,
+    input: CameraMicrophone,
 ) -> Result<Vec<u8>> {
     let s26_ultra = model.starts_with("SM-S948");
     let five_only =
@@ -968,7 +986,13 @@ pub fn configure_camera_profile_with_input(
         };
         let raw_name = device.get("uniqueName").and_then(PlistValue::as_string).unwrap_or_default().to_string();
         if raw_name == "Microphone" {
-            if with_mic {
+            if input != CameraMicrophone::Disabled {
+                // /dev/idroid-mic-pcm carries one 48 kHz input duplicated to stereo.
+                // Advertising the iPhone microphone array also selects the cinematic
+                // Audio Remix analysis graph, which crashes cameracaptured in BNNS.
+                if input == CameraMicrophone::IDroidPcm && device.contains_key("cinematicAudioCaptureSupported") {
+                    device.insert("cinematicAudioCaptureSupported".into(), b(false));
+                }
                 mic = Some(PlistValue::Dictionary(device));
             }
             continue;
@@ -1085,6 +1109,13 @@ pub fn configure_camera_profile_with_input(
         let (port_type, role_id) = lens_port_and_role(&name, five_only);
         device.insert("iDroidPortType".into(), s(port_type));
         device.insert("iDroidCameraRole".into(), int(role_id));
+        // On SM-S948, camera_preview_request uses a 4:3 HAL preview for Photo
+        // and a native 16:9 mode for fixed-rate wide video, even at 30 fps.
+        if s26_ultra && name == "Back Camera" {
+            device.insert("iDroidSeparateVideoTransport".into(), b(true));
+        } else {
+            device.remove("iDroidSeparateVideoTransport");
+        }
         let existing_presets = device
             .get("MultiStream")
             .and_then(PlistValue::as_dictionary)
@@ -1505,7 +1536,16 @@ mod tests {
             .unwrap();
         assert!(other_presets.contains_key("AVCaptureSessionPreset3840x2160"));
         assert!(other_presets.contains_key("AVCaptureSessionPresetHigh120"));
+        assert!(!other_model.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap()
+            .contains_key("iDroidSeparateVideoTransport"));
         for device in parsed.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap() {
+            let profile = device.as_dictionary().unwrap();
+            assert_eq!(
+                profile.get("iDroidSeparateVideoTransport").and_then(PlistValue::as_boolean),
+                (profile["uniqueName"].as_string() == Some("Back Camera")).then_some(true)
+            );
             let ms = device.as_dictionary().unwrap()["MultiStream"].as_dictionary().unwrap();
             let formats = ms["AVCaptureDeviceFormats"].as_dictionary().unwrap();
             let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
@@ -2505,7 +2545,14 @@ mod tests {
 
 #[test]
 fn rear_multicam_and_firmware_audio_follow_inventory() {
-    let mic = dict([("uniqueName", s("Microphone")), ("presets", s("original"))]);
+    let mic = dict([
+        ("uniqueName", s("Microphone")),
+        ("mediaType", s("soun")),
+        ("AVCaptureSessionPresetHigh", dict([("RequiredSampleRate", int(48000))])),
+        ("cinematicAudioCaptureSupported", b(true)),
+        ("stereoAudioCaptureSupported", b(true)),
+        ("windNoiseRemovalSupported", b(true)),
+    ]);
     let source = marshal_binary(&dict([
         (
             "AVCaptureDevices",
@@ -2525,13 +2572,17 @@ fn rear_multicam_and_firmware_audio_follow_inventory() {
         ..Default::default()
     };
     let lenses = HashMap::from([("Back Camera".to_string(), lens)]);
-    for enabled in [true, false] {
-        let bytes = configure_camera_profile_with_input(&source, &lenses, "SM-S948B", enabled).unwrap();
+    for input in [CameraMicrophone::Firmware, CameraMicrophone::idroid_pcm(true), CameraMicrophone::idroid_pcm(false)] {
+        let bytes = configure_camera_profile_with_input(&source, &lenses, "SM-S948B", input).unwrap();
         let profile = unmarshal(&bytes).unwrap().into_dictionary().unwrap();
         let devices = profile["AVCaptureDevices"].as_array().unwrap();
-        assert_eq!(devices.len(), 1 + usize::from(enabled));
-        if enabled {
-            assert_eq!(devices[1], mic);
+        assert_eq!(devices.len(), 1 + usize::from(input != CameraMicrophone::Disabled));
+        if input != CameraMicrophone::Disabled {
+            let mut expected = mic.clone();
+            if input == CameraMicrophone::IDroidPcm {
+                expected.as_dictionary_mut().unwrap().insert("cinematicAudioCaptureSupported".into(), b(false));
+            }
+            assert_eq!(devices[1], expected);
         }
         let wide = devices[0].as_dictionary().unwrap();
         assert_eq!(wide["visionDataDeliverySupported"], b(false));

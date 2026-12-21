@@ -7,9 +7,11 @@ Subject: [PATCH] OneiOS: pre-move feedback attachments and order cross-pixel
 Use upstream dynamic state, local-read support and pixel barriers. Keep the
 OneiOS feedback layout optimization, order the load clear before the first
 read, and retain global ordering for cross-pixel and unslotted reads.
+Choose feedback layouts before caching a render pass on devices that
+also support ordered input attachments.
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817ea7b0907 100644
+index b8f5b2851cd5ef39ddbfcdbee0416970c71582d6..323c677933e624f5db2d64303ed8c3b9f3dd36f5 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -889,6 +889,8 @@ struct Declarations {
@@ -55,10 +57,12 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
      pass: Pass,
      command: vk::CommandBuffer,
      visibility: Option<Lent<Buffer>>,
-@@ -1349,6 +1355,38 @@ fn begin(
-     if core.render_pass_inputs && !can_upgrade_own_inputs {
-         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
+@@ -1340,6 +1346,40 @@ fn begin(
+             wider_clear |= t.load == vk::AttachmentLoadOp::CLEAR && y.reach != pass.reach;
+         }
      }
++    // Select the layouts before creating any render pass object. Its initial and final
++    // layouts must agree with the barriers and descriptor writes for this pass.
 +    let looped_layout = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
 +    let mut moved = Vec::new();
 +    let mut clear_owed = false;
@@ -91,10 +95,10 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
 +            }
 +        }
 +    }
-     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
-     // a pass that resolves nothing walks no resolve.
-     let resolves = || {
-@@ -1650,6 +1688,8 @@ fn begin(
+     // When using render pass input attachments, the pass renders through render pass objects
+     // (`crate::render_pass`). On Adreno (`adreno_two_subpasses`), eligible inline passes defer
+     // choosing `own_inputs` (two subpasses) vs `no_inputs` (one subpass) until a draw actually
+@@ -1650,6 +1690,8 @@ fn begin(
          command,
          visibility,
          can_upgrade_own_inputs,
@@ -103,7 +107,7 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
      })
  }
  
-@@ -3192,7 +3232,12 @@ impl RenderCommandEncoder {
+@@ -3192,7 +3234,12 @@ impl RenderCommandEncoder {
      }
  
      fn barrier(&mut self, render_targets: bool) -> Result<(), Error> {
@@ -117,7 +121,7 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
          if plan.clear_shadows {
              for shadowed in &mut self.shadowed {
                  shadowed.barrier();
-@@ -3877,6 +3922,13 @@ impl RenderCommandEncoder {
+@@ -3888,6 +3935,13 @@ impl RenderCommandEncoder {
              access.reads() && (self.pass.held()).any(|attachment| attachment.hazard_id() == id[0]);
          let declared = &mut self.declared;
          declared.held |= held;
@@ -131,7 +135,7 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
          declared.host_write |= access.writes() && host;
          if access.writes() && declared.unstored_write.is_none() {
              declared.unstored_write = unstored;
-@@ -3918,6 +3970,12 @@ impl RenderCommandEncoder {
+@@ -3929,6 +3983,12 @@ impl RenderCommandEncoder {
              building.aliases(&uses, true)?;
          }
          if self.declared.heaps.insert(block) {
@@ -144,7 +148,7 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
              // An attachment in the heap that the pass holds out of its home layout.
              self.declared.held |= (self.pass.held())
                  .any(|attachment| TextureObject::object(attachment).heap_block() == Some(heap));
-@@ -4878,7 +4936,10 @@ impl RenderCommandEncoder {
+@@ -4889,7 +4949,10 @@ impl RenderCommandEncoder {
          };
          // Whether the draw reads an attachment through the feedback loop, which sets the loop's
          // enable to the colour aspect, and every other draw to none.
@@ -156,7 +160,7 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
          if !self.facts.held {
              // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
              // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
-@@ -5033,6 +5094,14 @@ impl RenderCommandEncoder {
+@@ -5044,6 +5107,14 @@ impl RenderCommandEncoder {
          let read = [index_buffer, arguments, patch_indices, control_points];
          self.vertex_waits(commands, read)?;
          self.draw_aliases()?;
@@ -171,7 +175,7 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
          match each {
              true => self.draw_reaches(reads, read, overs, commands)?,
              false => {
-@@ -5173,6 +5242,10 @@ impl RenderCommandEncoder {
+@@ -5186,6 +5257,10 @@ impl RenderCommandEncoder {
              self.fetch_colors = fetch_colors;
          }
          self.fetch_tail = separate_fetches && !split_piece;
@@ -182,7 +186,7 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
          let (bind, first) =
              building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
          // Set 2 before the first draw of the command buffer whose pipeline reads it.
-@@ -6973,6 +7046,7 @@ impl RenderCommandEncoder {
+@@ -6993,6 +7068,7 @@ impl RenderCommandEncoder {
              .chain(
                  moved
                      .iter()
@@ -190,7 +194,7 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
                      .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
              )
              .collect();
-@@ -7796,7 +7870,12 @@ pub(crate) struct BarrierPlan {
+@@ -7816,7 +7892,12 @@ pub(crate) struct BarrierPlan {
  /// moved an image to the feedback layout (`moved`): of memory, a split where a draw wrote it;
  /// of the render targets alone (`render_targets`, `textureBarrier`), never a split, as Metal
  /// orders no buffer or storage write by it.
@@ -204,7 +208,7 @@ index 4aecbda239e34ba50708a7e92331a0dfedd506a3..e3e5dce541a9abcaf3e446d39d949817
      let split = wrote && !render_targets;
      BarrierPlan {
          clear_shadows: drew,
-@@ -7940,3 +8019,24 @@ mod scissor_tests {
+@@ -7960,3 +8041,24 @@ mod scissor_tests {
          }
      }
  }
