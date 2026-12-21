@@ -74,6 +74,16 @@ holds the local mapping and the same shared lock as selectors 9 to 11.
 `iosurface::tests::bulk_attachments` verifies the exact empty dictionary,
 missing and partial input, the next keyed seed and preservation of keyed data.
 
+## Kqueue readiness
+
+A regular kqueue's nonblocking eventfd now reflects [the first and last
+ready knote](https://github.com/tiann/iDroid/commit/393d2876). `EV_CLEAR`
+watches get one edge per drain and refill. Partial batches leave the queue
+readable. Disabling or deleting the last ready entry clears it. Duplicated
+descriptors share this state and keep the internal eventfd nonblocking.
+`cargo test --locked -- kevent::tests bsd::tests` covers poll, select,
+nested queues, close with waiters and the guest flag setters.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

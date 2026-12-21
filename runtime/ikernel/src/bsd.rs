@@ -780,6 +780,11 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                     return host(cur);
                 }
                 let mut next = d::open_flags_to_linux(arg as c_int) & (O_NONBLOCK | O_APPEND);
+                // Draining the kqueue readiness word under its lock must
+                // never wait, including through a duplicate descriptor.
+                if cur & O_NONBLOCK != 0 && next & O_NONBLOCK == 0 && kevent::is_kqueue(fd) {
+                    next |= O_NONBLOCK;
+                }
                 // Keep Linux packet mode on pipes.
                 if cur & O_DIRECT != 0 {
                     let mut st = zeroed::<libc::stat>();
@@ -1206,6 +1211,9 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 let fl = fcntl(fd, F_GETFL);
                 if fl < 0 {
                     return Sys::fail(d::err(errno()));
+                }
+                if on == 0 && fl & O_NONBLOCK != 0 && kevent::is_kqueue(fd) {
+                    return Sys::ok(0);
                 }
                 return host(fcntl(fd, F_SETFL, if on != 0 { fl | O_NONBLOCK } else { fl & !O_NONBLOCK }));
             }
