@@ -870,7 +870,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 ))
             }
         }
-        B_sem_open | B_sem_unlink => do_sem_open(n, a, &mut hp),
+        B_sem_open | B_sem_unlink => do_sem_open(n, a, path::shm_dir(), &mut hp),
         B_sem_close => host(libc::close(a[0] as c_int)),
         B_sem_wait | B_sem_wait_nocancel | B_sem_trywait | B_sem_post => do_sem_op(n, a),
         B_getattrlistbulk => do_getattrlistbulk(a),
@@ -1068,6 +1068,35 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
 mod tests {
     use super::*;
     use core::mem::offset_of;
+
+    #[test]
+    fn named_semaphores_validate_names_and_both_path_boundaries_before_io() {
+        let page = crate::vm::test_guest_page();
+        let mut path = [0u8; path::kMax];
+        let dir = c"/fixture";
+        let save = |addr, data: &[u8]| assert!(copy_out(addr, data.as_ptr().cast(), data.len()));
+        save(page + 32, &[b'a'; 256]);
+        for n in [B_sem_open, B_sem_unlink] {
+            for (addr, err) in [(0, d::EFAULT_), (1, d::EFAULT_), (page, d::EINVAL_), (page + 32, d::ENAMETOOLONG_)] {
+                // No access to the directory is possible for a rejected name.
+                let result = unsafe { do_sem_open(n, &[addr, 0, 0, 0], dir, &mut path) };
+                assert_eq!(result.err, err);
+            }
+        }
+        save(page, &[b'x'; 255]);
+        save(page + 255, &[0]);
+        assert_eq!(sem_host_path(page, dir, &mut path), 0);
+        assert_eq!(cbuf(&path).to_bytes().len(), b"/fixture/sem-".len() + 255);
+        // Valid name straddling two pages, with its final NUL on the second.
+        let addr = page + 4096 - 6;
+        save(addr, b"/ab/cd\0");
+        let len = b"/fixture/sem-_ab_cd\0".len();
+        assert_eq!(sem_host_path(addr, dir, &mut path[..len]), 0);
+        assert_eq!(cbuf(&path), c"/fixture/sem-_ab_cd");
+        assert_eq!(sem_host_path(addr, dir, &mut path[..len - 1]), d::ENAMETOOLONG_);
+        // SAFETY: the page is local to this test.
+        assert_eq!(unsafe { libc::munmap(page as *mut c_void, crate::vm::kPage as usize) }, 0);
+    }
 
     #[test]
     fn named_semaphore_each_post_grants_one_wait() {
@@ -1834,12 +1863,12 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
 const K_DARWIN_PATH_MAX: usize = 1024;
 
 /// A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
-/// ENAMETOOLONG where it does not end within MAXPATHLEN (1024).
-fn copy_in_path(p: u64, out: &mut [u8; K_DARWIN_PATH_MAX]) -> c_int {
+/// ENAMETOOLONG where it does not end within the caller's name or path limit.
+fn copy_in_path(p: u64, out: &mut [u8]) -> c_int {
     let mut len = 0usize;
-    while len < K_DARWIN_PATH_MAX {
+    while len < out.len() {
         let addr = p.wrapping_add(len as u64);
-        let n = (K_DARWIN_PATH_MAX - len).min((4096 - (addr & 4095)) as usize);
+        let n = (out.len() - len).min((4096 - (addr & 4095)) as usize);
         if !copy_in(unsafe { out.as_mut_ptr().add(len).cast() }, addr, n) {
             return d::EFAULT_;
         }
@@ -2580,18 +2609,42 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
     Sys::ok(ready)
 }
 
-unsafe fn do_sem_open(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
+fn sem_host_path(src: u64, dir: &CStr, hp: &mut [u8]) -> c_int {
+    let mut safe = [0u8; 256];
+    let err = copy_in_path(src, &mut safe);
+    if err != 0 {
+        return err;
+    }
+    let len = cbuf(&safe).to_bytes().len();
+    if len == 0 {
+        return d::EINVAL_;
+    }
+    for b in &mut safe[..len] {
+        if *b == b'/' {
+            *b = b'_';
+        }
+    }
+    // SAFETY: both inputs are terminated and snprintf is bounded by the destination.
+    let written =
+        unsafe { libc::snprintf(hp.as_mut_ptr().cast(), hp.len(), c"%s/sem-%s".as_ptr(), dir.as_ptr(), safe.as_ptr()) };
+    if written < 0 || written as usize >= hp.len() {
+        return d::ENAMETOOLONG_;
+    }
+    0
+}
+
+unsafe fn do_sem_open(n: c_int, a: &[u64], hdir: &CStr, hp: &mut PathBuf) -> Sys {
     // POSIX named semaphores: a counter in a file every process can map, kept beside
     // the shared memory objects (so they too last until the next boot). The guest's
     // sem_t* is the descriptor.
-    let mut safe = [0u8; 256];
-    sanitize_ipc_name(a[0], &mut safe);
-    let hdir = path::shm_dir();
-    libc::mkdir(hdir.as_ptr(), 0o777);
-    libc::snprintf(hp.as_mut_ptr().cast(), hp.len(), c"%s/sem-%s".as_ptr(), hdir.as_ptr(), safe.as_ptr());
+    let err = sem_host_path(a[0], hdir, hp);
+    if err != 0 {
+        return Sys::fail(err);
+    }
     if n == B_sem_unlink {
         return host(libc::unlink(hp.as_ptr().cast()));
     }
+    libc::mkdir(hdir.as_ptr(), 0o777);
     let oflag = a[1] as c_int;
     let mut lf = libc::O_RDWR | libc::O_CLOEXEC;
     if (oflag & d::O_CREAT_) != 0 {
@@ -2609,7 +2662,10 @@ unsafe fn do_sem_open(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     }
     if fd < 0 && (lf & libc::O_CREAT) != 0 {
         let mut tmp = [0u8; path::kMax + 32];
-        libc::snprintf(tmp.as_mut_ptr().cast(), tmp.len(), c"%s.%d".as_ptr(), hp.as_ptr(), libc::getpid());
+        let n = libc::snprintf(tmp.as_mut_ptr().cast(), tmp.len(), c"%s.%d".as_ptr(), hp.as_ptr(), libc::getpid());
+        if n < 0 || n as usize >= tmp.len() {
+            return Sys::fail(d::ENAMETOOLONG_);
+        }
         fd = libc::open(
             tmp.as_ptr().cast(),
             libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
