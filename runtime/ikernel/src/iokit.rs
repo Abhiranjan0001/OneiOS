@@ -994,7 +994,7 @@ fn strtoull0(t: &[u8]) -> u64 {
 
 // ---- registry ---------------------------------------------------------------------------------
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -3261,16 +3261,19 @@ fn prop_bytes(v: &Value, out: &mut Vec<u8>) -> bool {
     }
 }
 
-// OOL replies keep their bytes alive until the reply is copied (synchronously).
-static g_ool: Global<Vec<u8>> = Global::new(Vec::new());
+thread_local! {
+    // The MIG descriptor outlives ReplySpec. kernel_send copies the bytes on this
+    // thread before the next request, while other threads can serve their own.
+    static PROPERTY_REPLY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
-fn ool_reply(out: &mut ReplySpec, bytes: &[u8]) {
-    // SAFETY: as the C++ global: the reply is copied before the next request of this thread's.
-    let o = unsafe { &mut *g_ool.get() };
-    *o = bytes.to_vec();
-    out.has_ool = true;
-    out.ool = o.as_ptr() as *const c_void;
-    out.ool_len = o.len() as u32;
+fn ool_reply(out: &mut ReplySpec, bytes: Vec<u8>) {
+    PROPERTY_REPLY.with_borrow_mut(|storage| {
+        *storage = bytes;
+        out.has_ool = true;
+        out.ool = storage.as_ptr().cast();
+        out.ool_len = storage.len() as u32;
+    });
 }
 
 // The display. A swap makes a surface the front buffer: the framebuffer holds it (it
@@ -7076,18 +7079,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if buf != 0 && bufsize >= bytes.len() as u64 {
                     // SAFETY: caller-supplied guest output buffer of bufsize bytes.
                     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
-                    ool_reply(out, &[]);
+                    ool_reply(out, Vec::new());
                     out.u64(bytes.len() as u64);
                     out.u32(0);
                     return true;
                 }
-                ool_reply(out, &bytes);
+                ool_reply(out, bytes);
                 out.u64(0);
-                out.u32(bytes.len() as u32);
+                out.u32(out.ool_len);
                 return true;
             }
-            ool_reply(out, &bytes);
-            out.u32(bytes.len() as u32);
+            ool_reply(out, bytes);
+            out.u32(out.ool_len);
             true
         }
         2811 | 2878 | 2888 => {
@@ -7128,18 +7131,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if buf != 0 && bufsize >= bytes.len() as u64 {
                     // SAFETY: caller-supplied guest output buffer of bufsize bytes.
                     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
-                    ool_reply(out, &[]);
+                    ool_reply(out, Vec::new());
                     out.u64(bytes.len() as u64);
                     out.u32(0);
                     return true;
                 }
-                ool_reply(out, &bytes);
+                ool_reply(out, bytes);
                 out.u64(0);
-                out.u32(bytes.len() as u32);
+                out.u32(out.ool_len);
                 return true;
             }
-            ool_reply(out, &bytes);
-            out.u32(bytes.len() as u32);
+            ool_reply(out, bytes);
+            out.u32(out.ool_len);
             true
         }
         2863 => {
@@ -8658,6 +8661,53 @@ mod tests {
             .iter()
             .filter(|n| n.props.get(b"BSD Name").is_some_and(|v| v.s == b"disk1s1s1s1"))
             .all(|n| n.props.get(b"Leaf").is_none()));
+    }
+
+    #[test]
+    fn concurrent_registry_replies_keep_their_own_bytes_until_ipc_copies_them() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let mut tree = Registry::empty();
+        const READERS: usize = 4;
+        for i in 0..READERS {
+            let mut node = Node { cls: b"IOService".to_vec(), ..Node::default() };
+            set_prop(&mut node.props, b"serial", vbytes(&vec![i as u8; 71 + i * 257]));
+            tree.g_nodes.push(node);
+        }
+        let saved = std::mem::replace(building_registry(), tree);
+        let loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let ready = std::sync::Barrier::new(READERS);
+        let intact = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for index in 0..READERS {
+                let ready = &ready;
+                workers.push(scope.spawn(move || {
+                    let props = &g_nodes()[index].props;
+                    let binary = serialize(props);
+                    let mut text = Vec::new();
+                    xml(&mut text, props);
+                    text.push(0);
+                    let mut ok = true;
+                    for round in 0..64 {
+                        let (id, expected) = if (round + index) % 2 == 0 { (2811, &text) } else { (2878, &binary) };
+                        let req = Request { id, kobj_data: index as u64, ..Request::default() };
+                        let mut reply = ReplySpec::default();
+                        ok &= serve(Kobj::kIoObject, &req, &mut reply);
+                        // Hold every descriptor through the other three property reads.
+                        ready.wait();
+                        ok &= reply.ret == 0 && reply.has_ool && reply.ool_len as usize == expected.len();
+                        ok &= reply.payload == reply.ool_len.to_ne_bytes();
+                        ok &=
+                            PROPERTY_REPLY.with_borrow(|bytes| reply.ool == bytes.as_ptr().cast() && bytes == expected);
+                        ready.wait();
+                    }
+                    ok
+                }));
+            }
+            workers.into_iter().all(|worker| worker.join().unwrap())
+        });
+        *building_registry() = saved;
+        REGISTRY_READY.store(loaded, Ordering::Release);
+        assert!(intact);
     }
 
     #[test]
