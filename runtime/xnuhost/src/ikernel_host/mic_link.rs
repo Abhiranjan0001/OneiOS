@@ -9,11 +9,9 @@
 //!
 //! On each input cycle the driver writes one byte to the demand FIFO and reads, without waiting, what the PCM FIFO
 //! holds: 48 kHz stereo S16LE; missing frames stay silent. This link:
-//! - waits on the demand FIFO only (no timer while iOS records nothing), starts the capture at the first request and
-//!   stops it 200 ms after the last one;
-//! - captures through the same [`AudioBackend`] as the hosted virtio-snd card (`bin/oneios-audio`: AAudio, MMAP
-//!   exclusive / LOW_LATENCY, VOICE_RECOGNITION first), so every runtime records through one path; the helper sends
-//!   5 ms periods as they come;
+//! - asks a dedicated `bin/oneios-audio` helper to prepare a stopped shared VOICE_RECOGNITION input during boot.
+//!   The worker waits on demand or shutdown with no idle timer, START or microphone read. Capture starts at the
+//!   first request and stops 200 ms after the last one. Unread PCM is discarded as the recording ends;
 //! - writes each period at once, mono doubled to stereo, with the driver's headroom (iDroid's 1/8: the guest adds its
 //!   own input gain) and a 1 ms fade-in; a 10 ms lead of silence goes ahead of the first period, so the first cycles
 //!   are whole;
@@ -21,7 +19,7 @@
 //!   rate, 10..100 ms); older frames are read away first. A slow reader in iOS costs dropped frames, never delay.
 
 use std::ffi::CString;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,7 +53,7 @@ const RETRY: Duration = Duration::from_secs(1);
 /// The default headroom: iDroid's MicLink divides by 8 (-18 dB) because the guest applies its own input gain.
 pub const DEFAULT_HEADROOM_DB: f32 = 18.0;
 
-/// What the link was given: where the FIFOs are and how to get a capture backend.
+/// Spawn a helper and request preparation of a stopped input. The helper opens the device asynchronously.
 pub type OpenBackend = Box<dyn FnMut() -> Option<Arc<dyn AudioBackend>> + Send>;
 
 fn cpath(p: &Path) -> io::Result<CString> {
@@ -128,17 +126,30 @@ fn open_fifo(p: &Path) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// Reads what `fd` holds without waiting; returns the bytes read (0: none).
+/// Drain a nonblocking FIFO. New requests must not keep this worker from handling STOP.
 fn drain(fd: RawFd, buf: &mut [u8]) -> usize {
+    let mut pending = buf.len();
     let mut total = 0;
-    loop {
-        // SAFETY: a valid buffer of its length.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    while total < pending {
+        let take = (pending - total).min(buf.len());
+        // SAFETY: a valid buffer of at least `take` bytes.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), take) };
         if n <= 0 {
-            return total;
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
         }
         total += n as usize;
+        if (n as usize) < take {
+            break;
+        }
+        // Snapshot the remainder only for a full first read. Normal demand takes one syscall.
+        if total == buf.len() {
+            pending += queued(fd);
+        }
     }
+    total
 }
 
 /// Bytes queued in a FIFO.
@@ -267,13 +278,13 @@ impl Cycle {
 /// The running link.
 pub struct MicLink {
     dir: PathBuf,
-    stop: OwnedFd,
+    stop: std::fs::File,
     stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl MicLink {
-    /// Makes the FIFOs in `dir` and serves them; `open` gives the capture backend at the first request.
+    /// Make the FIFOs in `dir` and start the worker. Only the worker calls `open`.
     pub fn start(dir: PathBuf, headroom_db: f32, open: OpenBackend) -> Option<Self> {
         if let Err(e) = prepare(&dir) {
             loge!("ikernel: mic: off: cannot make the FIFOs in {}: {}", dir.display(), e);
@@ -289,6 +300,11 @@ impl MicLink {
                 return None;
             }
         };
+        // The guest can post its very first request the moment start returns. Flush any previous session
+        // synchronously, before handing the descriptors to the worker, never after opening the helper.
+        let mut stale = [0u8; 4096];
+        drain(demand.as_raw_fd(), &mut stale);
+        drain(pcm.as_raw_fd(), &mut stale);
         // SAFETY: a non-blocking eventfd for stop.
         let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if efd < 0 {
@@ -297,7 +313,10 @@ impl MicLink {
         }
         // SAFETY: a fresh descriptor.
         let stop = unsafe { OwnedFd::from_raw_fd(efd) };
-        let stop_rx = stop.try_clone().ok()?;
+        let Ok(stop_rx) = stop.try_clone() else {
+            remove(&dir);
+            return None;
+        };
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_t = stopped.clone();
         logi!(
@@ -307,22 +326,23 @@ impl MicLink {
             dir.display(),
             headroom_db
         );
-        let thread = std::thread::Builder::new()
+        let Ok(thread) = std::thread::Builder::new()
             .name("xh-ik-mic".into())
             .spawn(move || serve(pcm, demand, stop_rx, stopped_t, headroom_db, open))
-            .ok()?;
-        Some(Self { dir, stop, stopped, thread: Some(thread) })
+        else {
+            remove(&dir);
+            return None;
+        };
+        Some(Self { dir, stop: stop.into(), stopped, thread: Some(thread) })
     }
 
     pub fn stop(&mut self) {
+        let Some(thread) = self.thread.take() else { return };
         self.stopped.store(true, Ordering::Release);
-        let one: u64 = 1;
-        // SAFETY: wakes poll(2) in serve.
-        unsafe { libc::write(self.stop.as_raw_fd(), (&raw const one).cast(), 8) };
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-            remove(&self.dir);
-        }
+        // Wake the idle poll, retrying an interrupted eventfd write.
+        let _ = self.stop.write_all(&1u64.to_ne_bytes());
+        let _ = thread.join();
+        remove(&self.dir);
     }
 }
 
@@ -346,6 +366,34 @@ struct Recording {
     empty: u64,
 }
 
+/// Consume the prepared helper for one recording. If it died while idle, retry this same demand
+/// once on a fresh helper after dropping the old socket.
+fn start_capture(
+    prepared: Option<Arc<dyn AudioBackend>>,
+    open: &mut OpenBackend,
+    stopped: &AtomicBool,
+) -> Result<Arc<dyn AudioBackend>, i32> {
+    if let Some(b) = prepared {
+        if stopped.load(Ordering::Acquire) {
+            return Err(libc::ECANCELED);
+        }
+        match b.start(false, RATE, 1) {
+            Ok(()) => return Ok(b),
+            Err(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if stopped.load(Ordering::Acquire) {
+        return Err(libc::ECANCELED);
+    }
+    let b = open().ok_or(libc::ENODEV)?;
+    if stopped.load(Ordering::Acquire) {
+        return Err(libc::ECANCELED);
+    }
+    b.start(false, RATE, 1)?;
+    Ok(b)
+}
+
 fn serve(
     pcm: OwnedFd,
     demand: OwnedFd,
@@ -358,12 +406,11 @@ fn serve(
     let mut scratch = vec![0u8; 16 * 1024];
     let mut mono = [0i16; PERIOD];
     let mut writer = Writer::new(headroom_db);
-    let mut backend: Option<Arc<dyn AudioBackend>> = None;
+    // On the S24 Ultra the shared input took 5.0–5.2 s to open. A short memo can end before that.
+    // Prepare once while iOS boots. The worker still sends START only in response to demand.
+    let mut prepared = if stopped.load(Ordering::Acquire) { None } else { open() };
     let mut rec: Option<Recording> = None;
     let mut failed_at: Option<Instant> = None;
-    // What a previous run of the session left is stale.
-    drain(demand.as_raw_fd(), &mut requests);
-    drain(pcm.as_raw_fd(), &mut scratch);
     while !stopped.load(Ordering::Acquire) {
         if rec.is_none() {
             // Idle: wait for a request or stop, no timer.
@@ -382,21 +429,17 @@ fn serve(
             if n == 0 || failed_at.is_some_and(|t| now.duration_since(t) < RETRY) {
                 continue;
             }
-            if backend.is_none() {
-                backend = open();
-            }
-            let Some(b) = backend.clone() else {
-                loge!("ikernel: mic: iOS asks for input, but no capture helper started");
-                failed_at = Some(now);
-                continue;
-            };
             drain(pcm.as_raw_fd(), &mut scratch);
             let t0 = Instant::now();
-            if let Err(e) = b.start(false, RATE, 1) {
-                loge!("ikernel: mic: cannot start the capture: errno {}", e);
-                failed_at = Some(now);
-                continue;
-            }
+            let b = match start_capture(prepared.take(), &mut open, &stopped) {
+                Ok(b) => b,
+                Err(_) if stopped.load(Ordering::Acquire) => break,
+                Err(e) => {
+                    loge!("ikernel: mic: cannot start the capture: errno {}", e);
+                    failed_at = Some(now);
+                    continue;
+                }
+            };
             failed_at = None;
             writer.restart();
             let mut cycle = Cycle::default();
@@ -408,28 +451,32 @@ fn serve(
         let r = rec.as_mut().expect("recording");
         let got = r.backend.read(&mut mono); // up to 100 ms
         let now = Instant::now();
-        let n = drain(demand.as_raw_fd(), &mut requests);
-        if n > 0 {
-            r.last = now;
-            r.cycle.add(now, n);
+        let stopping = stopped.load(Ordering::Acquire);
+        // A failed read ends this helper. Let a pending request start its replacement.
+        if got >= 0 && !stopping {
+            let n = drain(demand.as_raw_fd(), &mut requests);
+            if n > 0 {
+                r.last = now;
+                r.cycle.add(now, n);
+            }
         }
-        let mut gone = false;
-        if got > 0 {
-            writer.push(pcm.as_raw_fd(), &mono[..got as usize], r.cycle.bound(now), &mut scratch);
-        } else if got == 0 {
+        if got == 0 {
             r.empty += 1;
-        } else {
+        } else if got < 0 {
             loge!("ikernel: mic: the capture helper is gone (errno {})", -got);
-            gone = true;
+            // A rejected asynchronous START can surface as the first read error. Apply the
+            // same backoff as a failed START instead of spawning a helper every input cycle.
+            if writer.written == 0 {
+                failed_at = Some(now);
+            }
         }
-        let mut s = [libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-        let stopping = wait_readable(&mut s, 0) || stopped.load(Ordering::Acquire);
-        if gone || stopping || now.duration_since(r.last) > IDLE {
+        if got < 0 || stopping || now.duration_since(r.last) >= IDLE {
             let r = rec.take().expect("recording");
-            if !gone {
-                let _ = r.backend.stop(false);
-            } else {
-                backend = None;
+            // DigitalMic writes a request and immediately reads PCM. Waiting for the next request to
+            // flush the queue leaks the tail of this memo into its successor's first input cycle.
+            drain(pcm.as_raw_fd(), &mut scratch);
+            if r.backend.stop(false).is_ok() && got >= 0 && !stopping {
+                prepared = Some(r.backend);
             }
             logi!(
                 "ikernel: mic: recording ended after {:.1} s: {} frames to iOS, {} read away (latency bound {} frames, \
@@ -448,8 +495,12 @@ fn serve(
             if stopping {
                 break;
             }
+        } else if got > 0 {
+            writer.push(pcm.as_raw_fd(), &mono[..got as usize], r.cycle.bound(now), &mut scratch);
         }
     }
+    drain(pcm.as_raw_fd(), &mut scratch);
+    drain(demand.as_raw_fd(), &mut requests);
     if let Some(r) = rec.take() {
         let _ = r.backend.stop(false);
     }
@@ -459,7 +510,8 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, AtomicUsize};
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{mpsc, Mutex};
 
     fn temp_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -470,33 +522,110 @@ mod tests {
         dir
     }
 
-    /// A capture backend: a ramp of 5 ms periods in real time, counting starts and stops.
-    #[derive(Default)]
+    const WAIT: Duration = Duration::from_secs(3);
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Prepared,
+        Start,
+        Stop,
+        Closed,
+    }
+
     struct FakeMic {
-        starts: AtomicUsize,
-        stops: AtomicUsize,
+        events: mpsc::Sender<Event>,
+        input: Mutex<mpsc::Receiver<Result<i16, i32>>>,
+        active: AtomicBool,
+        start: Result<(), i32>,
+        stop: Result<(), i32>,
+    }
+
+    struct Capture {
+        events: mpsc::Receiver<Event>,
+        input: mpsc::Sender<Result<i16, i32>>,
+    }
+
+    impl Capture {
+        fn expect(&self, event: Event) {
+            assert_eq!(self.events.recv_timeout(WAIT).unwrap(), event);
+        }
+    }
+
+    fn fake_mic() -> (FakeMic, Capture) {
+        let (events, rx) = mpsc::channel();
+        let (tx, input) = mpsc::channel();
+        (
+            FakeMic { events, input: Mutex::new(input), active: AtomicBool::new(false), start: Ok(()), stop: Ok(()) },
+            Capture { events: rx, input: tx },
+        )
+    }
+
+    fn helpers<const N: usize>(mics: [FakeMic; N]) -> OpenBackend {
+        let mut mics = mics.into_iter();
+        Box::new(move || {
+            assert_eq!(std::thread::current().name(), Some("xh-ik-mic"));
+            let mic = mics.next().expect("unexpected helper spawn");
+            let _ = mic.events.send(Event::Prepared);
+            Some(Arc::new(mic))
+        })
+    }
+
+    impl Drop for FakeMic {
+        fn drop(&mut self) {
+            let _ = self.events.send(Event::Closed);
+        }
     }
 
     impl AudioBackend for FakeMic {
         fn start(&self, output: bool, rate: u32, channels: u32) -> Result<(), i32> {
             assert!(!output);
             assert_eq!((rate, channels), (48_000, 1));
-            self.starts.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            assert!(!self.active.swap(self.start.is_ok(), Ordering::SeqCst));
+            let _ = self.events.send(Event::Start);
+            self.start
         }
         fn stop(&self, output: bool) -> Result<(), i32> {
             assert!(!output);
-            self.stops.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            assert!(self.active.swap(false, Ordering::SeqCst));
+            let _ = self.events.send(Event::Stop);
+            self.stop
         }
         fn write(&self, _: &[i16]) -> usize {
-            0
+            panic!("microphone only");
         }
         fn read(&self, pcm: &mut [i16]) -> i32 {
-            std::thread::sleep(Duration::from_millis(5));
-            pcm.fill(8000);
-            pcm.len() as i32
+            assert!(self.active.load(Ordering::SeqCst), "capture without demand");
+            match self.input.lock().unwrap().recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(sample)) => {
+                    pcm.fill(sample);
+                    pcm.len() as i32
+                }
+                Ok(Err(errno)) => -errno,
+                Err(mpsc::RecvTimeoutError::Timeout) => 0,
+                Err(mpsc::RecvTimeoutError::Disconnected) => -libc::EPIPE,
+            }
         }
+    }
+
+    fn request(demand: &OwnedFd) {
+        // SAFETY: one byte, as written by DigitalMic.
+        assert_eq!(unsafe { libc::write(demand.as_raw_fd(), b"R".as_ptr().cast(), 1) }, 1);
+    }
+
+    fn wait_for_pcm(pcm: &OwnedFd) {
+        let mut fds = [libc::pollfd { fd: pcm.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        assert!(wait_readable(&mut fds, WAIT.as_millis() as i32));
+        assert_ne!(fds[0].revents & libc::POLLIN, 0);
+    }
+
+    fn first_period(pcm: &OwnedFd, capture: &Capture, sample: i16) {
+        capture.expect(Event::Start);
+        capture.input.send(Ok(sample)).unwrap();
+        wait_for_pcm(pcm);
+        let mut data = [0u8; (LEAD_FRAMES + PERIOD) * FRAME_BYTES];
+        assert_eq!(drain(pcm.as_raw_fd(), &mut data), data.len());
+        assert!(data[..LEAD_FRAMES * FRAME_BYTES].iter().all(|&b| b == 0));
+        assert_eq!(i16::from_le_bytes(data[data.len() - 2..].try_into().unwrap()), sample);
     }
 
     fn guest_open(dir: &Path, name: &str, flags: i32) -> OwnedFd {
@@ -598,111 +727,154 @@ mod tests {
     }
 
     #[test]
-    fn link_captures_on_demand_and_stops_when_requests_end() {
-        let dir = temp_dir("link");
-        let fake = Arc::new(FakeMic::default());
-        let opened = Arc::new(AtomicUsize::new(0));
-        let (f, o) = (fake.clone(), opened.clone());
+    fn prepare_is_early_and_stopped_and_a_single_request_during_startup_survives() {
+        let dir = temp_dir("early");
+        prepare(&dir).unwrap();
+        // Stale descriptors held open by the previous session must not trigger capture.
+        let demand = guest_open(&dir, DEMAND_FIFO, libc::O_RDWR);
+        let pcm = open_fifo(&dir.join(PCM_FIFO)).unwrap();
+        request(&demand);
+        // SAFETY: an older stereo frame waiting in the PCM FIFO.
+        assert_eq!(unsafe { libc::write(pcm.as_raw_fd(), [7u8; 4].as_ptr().cast(), 4) }, 4);
+        let (mic, capture) = fake_mic();
+        let mut open = helpers([mic]);
+        let (resume, gate) = mpsc::channel();
         let mut link = MicLink::start(
             dir.clone(),
             0.0,
             Box::new(move || {
-                o.fetch_add(1, Ordering::SeqCst);
-                Some(f.clone() as Arc<dyn AudioBackend>)
+                let backend = open();
+                gate.recv_timeout(WAIT).unwrap();
+                backend
             }),
         )
         .unwrap();
-        // iOS's driver: PCM read-only, demand read-write, both non-blocking.
-        let pcm = guest_open(&dir, PCM_FIFO, libc::O_RDONLY);
-        let demand = guest_open(&dir, DEMAND_FIFO, libc::O_RDWR);
-        // No request: no capture.
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
-        // 30 cycles of 10 ms: a request, then a read of what is there.
-        let mut got = 0usize;
-        let mut buf = vec![0u8; 480 * FRAME_BYTES];
-        for _ in 0..30 {
-            // SAFETY: one byte.
-            unsafe { libc::write(demand.as_raw_fd(), b"R".as_ptr().cast(), 1) };
-            std::thread::sleep(Duration::from_millis(10));
-            // SAFETY: a valid buffer.
-            let n = unsafe { libc::read(pcm.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                assert_eq!(n as usize % FRAME_BYTES, 0);
-                got += n as usize;
-            }
-            assert!(queued(pcm.as_raw_fd()) <= MAX_BACKLOG_FRAMES * FRAME_BYTES);
-        }
-        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
-        assert_eq!(opened.load(Ordering::SeqCst), 1);
-        assert!(got > 100 * FRAME_BYTES, "iOS got {got} bytes");
-        // Requests end: the capture stops after 200 ms.
-        std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
-        // A new recording starts the capture again, with the same helper.
-        // SAFETY: one byte.
-        unsafe { libc::write(demand.as_raw_fd(), b"R".as_ptr().cast(), 1) };
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(fake.starts.load(Ordering::SeqCst), 2);
-        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        capture.expect(Event::Prepared);
+        assert_eq!(queued(demand.as_raw_fd()), 0);
+        assert_eq!(queued(pcm.as_raw_fd()), 0);
+        request(&demand);
+        resume.send(()).unwrap();
+        first_period(&pcm, &capture, 8000);
         link.stop();
-        assert_eq!(fake.stops.load(Ordering::SeqCst), 2, "stop ends the capture");
-        assert!(!dir.join(PCM_FIFO).exists(), "FIFOs removed at the end");
-        let _ = std::fs::remove_dir_all(&dir);
+        capture.expect(Event::Stop);
+        capture.expect(Event::Closed);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn restarting_mic_link_via_take_then_start_preserves_new_fifos() {
-        let dir = temp_dir("restart");
-        let make_open =
-            |fake: Arc<FakeMic>| -> OpenBackend { Box::new(move || Some(fake.clone() as Arc<dyn AudioBackend>)) };
-
-        let mut slot: Option<MicLink> = MicLink::start(dir.clone(), 0.0, make_open(Arc::new(FakeMic::default())));
-        assert!(slot.is_some());
-        assert!(dir.join(PCM_FIFO).exists() && dir.join(DEMAND_FIFO).exists());
-
-        // Drop the old MicLink before creating the replacement so the old Drop never unlinks the new FIFOs.
-        let fake2 = Arc::new(FakeMic::default());
-        drop(slot.take());
-        assert!(!dir.join(PCM_FIFO).exists() && !dir.join(DEMAND_FIFO).exists());
-        slot = MicLink::start(dir.clone(), 0.0, make_open(fake2.clone()));
-        assert!(slot.is_some());
-        assert!(dir.join(PCM_FIFO).exists(), "new mic-pcm.fifo must exist after restart");
-        assert!(dir.join(DEMAND_FIFO).exists(), "new mic-demand.fifo must exist after restart");
-
-        // Also verify that dropping an already-stopped MicLink after a replacement started leaves the new FIFOs intact.
-        let mut stopped_old = slot.take().unwrap();
-        stopped_old.stop();
-        let fake3 = Arc::new(FakeMic::default());
-        let mut current = MicLink::start(dir.clone(), 0.0, make_open(fake3.clone())).unwrap();
-        drop(stopped_old);
-        assert!(dir.join(PCM_FIFO).exists(), "dropping already-stopped MicLink must not unlink replacement PCM FIFO");
-        assert!(
-            dir.join(DEMAND_FIFO).exists(),
-            "dropping already-stopped MicLink must not unlink replacement demand FIFO"
-        );
-
+    fn short_memos_reuse_one_helper_and_leave_no_audio_for_the_next_read() {
+        let dir = temp_dir("memo");
+        let (mic, capture) = fake_mic();
+        let mut link = MicLink::start(dir.clone(), 0.0, helpers([mic])).unwrap();
         let pcm = guest_open(&dir, PCM_FIFO, libc::O_RDONLY);
         let demand = guest_open(&dir, DEMAND_FIFO, libc::O_RDWR);
-        // Send demand pulses until serve() exits its startup drain and delivers PCM frames.
-        let mut buf = [0u8; 64];
-        let mut got = 0usize;
-        for _ in 0..30 {
-            // SAFETY: one byte demand signal.
-            unsafe { libc::write(demand.as_raw_fd(), b"R".as_ptr().cast(), 1) };
-            std::thread::sleep(Duration::from_millis(10));
-            // SAFETY: valid buffer.
-            let n = unsafe { libc::read(pcm.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                got += n as usize;
-                break;
-            }
-        }
-        assert_eq!(fake3.starts.load(Ordering::SeqCst), 1);
-        assert!(got > 0, "replacement MicLink must serve PCM after restart");
-
-        current.stop();
+        capture.expect(Event::Prepared);
+        request(&demand);
+        first_period(&pcm, &capture, 8000);
+        // A second input cycle renews demand. Leave its tail unread until the idle cutoff.
+        request(&demand);
+        capture.input.send(Ok(7000)).unwrap();
+        wait_for_pcm(&pcm);
+        capture.expect(Event::Stop);
+        assert_eq!(queued(pcm.as_raw_fd()), 0, "no stale PCM even before the next demand");
+        request(&demand);
+        first_period(&pcm, &capture, -8000);
+        capture.input.send(Ok(3000)).unwrap();
+        wait_for_pcm(&pcm);
+        link.stop();
+        capture.expect(Event::Stop);
+        capture.expect(Event::Closed);
+        assert_eq!(queued(pcm.as_raw_fd()), 0, "shutdown also discards queued audio");
         assert!(!dir.join(PCM_FIFO).exists() && !dir.join(DEMAND_FIFO).exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_start_read_or_stop_drops_the_helper_and_fresh_demand_can_recover() {
+        let dir = temp_dir("recover");
+        let (mut stale, a) = fake_mic();
+        stale.start = Err(libc::EPIPE);
+        let (dead, b) = fake_mic();
+        let (mut broken_stop, c) = fake_mic();
+        broken_stop.stop = Err(libc::EPIPE);
+        let (healthy, d) = fake_mic();
+        let mut link = MicLink::start(dir.clone(), 0.0, helpers([stale, dead, broken_stop, healthy])).unwrap();
+        let pcm = guest_open(&dir, PCM_FIFO, libc::O_RDONLY);
+        let demand = guest_open(&dir, DEMAND_FIFO, libc::O_RDWR);
+        a.expect(Event::Prepared);
+        request(&demand);
+        a.expect(Event::Start);
+        a.expect(Event::Closed);
+        // No second demand is needed if the prepared helper exited while idle.
+        b.expect(Event::Prepared);
+        first_period(&pcm, &b, 2000);
+        b.input.send(Err(libc::EPIPE)).unwrap();
+        b.expect(Event::Stop);
+        b.expect(Event::Closed);
+        request(&demand);
+        c.expect(Event::Prepared);
+        first_period(&pcm, &c, 4000);
+        c.expect(Event::Stop);
+        c.expect(Event::Closed);
+        request(&demand);
+        d.expect(Event::Prepared);
+        first_period(&pcm, &d, 6000);
+        link.stop();
+        d.expect(Event::Stop);
+        d.expect(Event::Closed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_before_start_or_during_reopen_drops_the_stopped_input() {
+        let (prepared, first) = fake_mic();
+        let mut unexpected: OpenBackend = Box::new(|| panic!("should not reopen after shutdown"));
+        let cancelled = AtomicBool::new(true);
+        let result = start_capture(Some(Arc::new(prepared)), &mut unexpected, &cancelled);
+        assert!(matches!(result, Err(libc::ECANCELED)));
+        first.expect(Event::Closed);
+
+        let (replacement, second) = fake_mic();
+        let mut replacement = Some(replacement);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let during_open = cancelled.clone();
+        let mut reopen: OpenBackend = Box::new(move || {
+            during_open.store(true, Ordering::Release);
+            Some(Arc::new(replacement.take().unwrap()))
+        });
+        let result = start_capture(None, &mut reopen, &cancelled);
+        assert!(matches!(result, Err(libc::ECANCELED)));
+        second.expect(Event::Closed);
+    }
+
+    #[test]
+    fn idle_shutdown_never_starts_capture_and_replacement_serves_the_first_request() {
+        let dir = temp_dir("restart");
+        let (mic, capture) = fake_mic();
+        let mut old = MicLink::start(dir.clone(), 0.0, helpers([mic])).unwrap();
+        capture.expect(Event::Prepared);
+        // The worker is parked on demand. Only its cancellation event can wake it.
+        let (done, rx) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            old.stop();
+            done.send(old).unwrap();
+        });
+        let stopped_old = rx.recv_timeout(WAIT).expect("idle cancellation must wake the worker");
+        join.join().unwrap();
+        capture.expect(Event::Closed); // no START, read or STOP on a stopped helper
+        assert!(!dir.join(PCM_FIFO).exists() && !dir.join(DEMAND_FIFO).exists());
+        let (next, recording) = fake_mic();
+        let mut current = MicLink::start(dir.clone(), 0.0, helpers([next])).unwrap();
+        drop(stopped_old);
+        let pcm = guest_open(&dir, PCM_FIFO, libc::O_RDONLY);
+        let demand = guest_open(&dir, DEMAND_FIFO, libc::O_RDWR);
+        request(&demand);
+        recording.expect(Event::Prepared);
+        first_period(&pcm, &recording, 9000);
+        current.stop();
+        recording.expect(Event::Stop);
+        recording.expect(Event::Closed);
+        assert!(!dir.join(PCM_FIFO).exists() && !dir.join(DEMAND_FIFO).exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

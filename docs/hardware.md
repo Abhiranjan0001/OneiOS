@@ -3967,9 +3967,10 @@ N ms` and `microphone running: ... N periods sent, 0 lost`.
 
 **Tested (host):** `cargo test -p xnuhost --lib -- ikernel_host::mic_link`: the FIFOs are made private and a regular
 file in their place is refused; mono becomes stereo with the lead, the fade and the headroom; a reader that stops for
-1 s leaves at most the bound queued, frame-aligned, newest last; the bound follows the request rate; and the whole link
-with a fake capture backend in iOS's order (no capture without a request, one start for 30 cycles of 10 ms, a stop
-200 ms after the last request, a second recording on the same helper, the FIFOs removed at the end).
+1 s leaves at most the bound queued, frame-aligned, newest last. Real FIFO tests with a
+fake backend cover an immediate first request during startup, idle preparation without
+capture, a second short recording on the same helper, stale sample removal, a failed
+start, read or stop, replacement of a dead helper, cancellation and shutdown cleanup.
 
 **Phone proof (not booted; stage `bin/ikernel` and `bin/xnuhost`, no guest rebuild):** `ikernel: mic: on: ...` at the
 start; in iOS's log, audiomxd lists the `DigitalMic` device; while Voice Memos records, `ikernel: mic: iOS started

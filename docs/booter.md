@@ -2973,14 +2973,16 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   Update `bin/oneios-audio` together with xnuhost. See [audio validation](hardware.md#6-audio).
 - The microphone (`mic_link.rs`, 2026-12-18): with the device readers, before ikernel starts, xnuhost makes
   `mic-pcm.fifo` and `mic-demand.fifo` (0600) beside `ikernel-root`; ikernel gives them to audiomxd as
-  `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand`. A request on the demand FIFO starts a second `bin/oneios-audio`
-  capture (5 ms mono periods), written as stereo S16LE with at most two iOS input cycles queued; 200 ms without a
-  request stops it. `ONEIOS_IKERNEL_MIC=0` makes no FIFOs (iOS then has no input);
-  `ONEIOS_IKERNEL_MIC_HEADROOM_DB` (default 18) sets the headroom. The FIFOs are removed at the end of the session.
-  For native 48 kHz mono demand the helper first requests exclusive, low-latency input.
-  Shared MMAP is rejected before start. AAudio's standard AudioRecord fallback is usable
-  directly. Failed starts, disconnects or three empty reads retry with standard capture,
-  and STOP cancels pending retries. See [microphone checks](../drivers/audio/README.md).
+  `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand`. The worker discards stale FIFO
+  data before exposing the link, then asks a dedicated `bin/oneios-audio` process to
+  prepare a stopped 48 kHz mono AudioRecord. Only input demand starts recording.
+  Every 5 ms of mono samples is written as stereo S16LE with a two-cycle queue bound.
+  After 200 ms without demand the worker drains the unread PCM and stops capture.
+  A failed STOP or a disconnected helper releases that socket. If an idle helper
+  died, the first new request can start a replacement. Session exit removes both
+  FIFOs. `ONEIOS_IKERNEL_MIC=0` skips the FIFOs and helper entirely.
+  `ONEIOS_IKERNEL_MIC_HEADROOM_DB` (default 18) sets the headroom.
+  Stage xnuhost and the audio helper together. See [microphone checks](../drivers/audio/README.md).
 - Zero-copy GPU scanout link (`scanout_link.rs`, `runtime/ikernel-gpuhost/PROTOCOL.md`): bound and listening on
   `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.
   With `ikernel-hdr=1`, [native HDR presentation](hdr.md) negotiates AB30 and tests a disposable
