@@ -1757,6 +1757,7 @@ fn release_task(status: c_int) {
         };
     }
     torch::on_process_exit();
+    iokit::on_process_exit();
     ipc::task_destroy(task, pid);
     // SAFETY: lock guards self_ptr().task_gone.
     unsafe {
@@ -2992,6 +2993,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     threads::kill_others();
     crate::bsd_aio::exec();
     kevent::reset_after_exec();
+    iokit::on_process_exit();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();

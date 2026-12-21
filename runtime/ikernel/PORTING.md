@@ -354,6 +354,20 @@ Host tests check the kernel and guest header sizes, coalescing, right cleanup
 and object replacement, alongside the existing modem and battery tests.
 Android linked. No receiver or phone was used.
 
+## External CarPlay digitizer
+
+[iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663) runs in
+[IOHIDResource](src/iokit/car_touch.rs) behind the existing iPhone CarPlay
+gate. Only `/usr/libexec/airplayd` can supply the 109-byte two-finger layout.
+The pre-fork queue carries complete 12-byte snapshots with monotonic timestamps.
+The consumer service's shared futex wakes backboardd for hotplug and input.
+The reader owns the HID mapping, registry generation and contact state.
+Ordinary phone touches never select this service.
+
+Run `cargo test --locked -- iokit::car_touch::` from this directory for
+the descriptor, fork, Mach notification, event queue and replacement tests.
+See [CarPlay](../../docs/carplay.md#receiver-touch) for remaining receiver checks.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

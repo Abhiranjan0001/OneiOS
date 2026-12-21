@@ -278,6 +278,11 @@ the Android arm64 compile check cover this behavior. The change still needs a ph
 
 ### AirPlay on native iKernel
 
+An opted-in [CarPlay receiver](carplay.md#receiver-touch) now has a separate
+display-bound touchscreen. The ordinary phone retains its own digitizer and
+edge gestures throughout receiver connection and removal. Host tests cover
+the guest IOKit route. A physical receiver has not been tested.
+
 The [screen sender](port-handoff/airplay-mirroring.md) uses the same
 VideoToolbox service and [MediaCodec helper](../runtime/bridges/encoder/README.md)
 as Camera. On Android 16 the helper checks NV12 stream support at open and
