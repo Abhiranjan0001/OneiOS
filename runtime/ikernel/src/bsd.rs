@@ -10,7 +10,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
 use core::mem::{size_of, zeroed};
 use core::ptr;
-use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use libc::*;
 
@@ -344,6 +344,18 @@ fn open_microphone_fifo(flags: c_int, demand: bool) -> Sys {
     }
 }
 
+const B_openbyid_np: c_int = 479;
+
+const MAC_CORE_AUDIO_DRIVER_HELPER: &CStr = c"/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/com.apple.audio.Core-Audio-Driver-Service.helper";
+
+fn audio_device_allowed(exe: &CStr, is_mac: bool) -> bool {
+    if is_mac {
+        exe == c"/usr/sbin/coreaudiod" || exe == MAC_CORE_AUDIO_DRIVER_HELPER
+    } else {
+        exe == c"/usr/libexec/audiomxd"
+    }
+}
+
 unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
     let mut host_path = [0; path::kMax];
     let follow = dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_) == 0;
@@ -353,11 +365,14 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
     }
     let host_path = cbuf(&host_path);
     let mut lflags = d::open_flags_to_linux_at(dflags, Some(host_path));
-    if (lflags & O_ACCMODE != O_RDONLY || lflags & (O_CREAT | O_TRUNC | O_APPEND) != 0)
-        && d::is_macos_sealed_host_path(host_path)
-    {
+    let destructive = lflags & O_ACCMODE != O_RDONLY || lflags & (O_CREAT | O_TRUNC | O_APPEND) != 0;
+    if sandbox::host_path_denied(host_path, destructive) {
+        return Sys::fail(d::EPERM_);
+    }
+    if destructive && d::is_read_only_host_path(host_path) {
         return Sys::fail(d::EROFS_);
     }
+    crate::diskimage::opening(host_path, lflags);
     unsafe {
         let exe = cbuf(&*crate::g_exe_path.get());
         if lflags & O_TRUNC != 0 && log::is_log_file(-1, Some(host_path)) {
@@ -422,7 +437,7 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             _ => {}
         }
         if host_path == hostlink::kAudioDevice {
-            if exe != c"/usr/libexec/audiomxd" {
+            if !audio_device_allowed(exe, crate::identity::mac()) {
                 return Sys::fail(d::EPERM_);
             }
             return host(hostlink::audio_open(lflags & O_CLOEXEC != 0));
@@ -436,6 +451,10 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
                 lflags & O_CLOEXEC != 0,
                 lflags & O_NONBLOCK != 0,
             ));
+        }
+        let opening = bsd_fs::VolumeAccess::new(Some(host_path), false);
+        if !opening.allowed() {
+            return Sys::fail(d::EBUSY_);
         }
         let checked =
             d::g_macos_ssv.load(Ordering::Relaxed) && lflags & O_PATH == 0 && (lflags & (O_TRUNC | O_ACCMODE)) != 0;
@@ -2137,29 +2156,91 @@ fn eventlink_wait_trap(a: &[u64], signal: bool) -> Sys {
     eventlink_result(kr, count)
 }
 
-// The token format is ikernel's own, shared by issue and consume below.
-const SANDBOX_TOKEN_PREFIX: &[u8] = b"0000000000000000000000000000000000000000000000000000000000000000;\
-00;00000000;00000000;00000000;000000000000001a;";
-const SANDBOX_CONTAINER_CLASS: &[u8] = b"com.apple.sandbox.container";
-const SANDBOX_TOKEN_SUFFIX: &[u8] = b";01;0;";
+fn is_loopback_addr(ss: &sockaddr_storage) -> bool {
+    if ss.ss_family as c_int == AF_INET {
+        let sin = unsafe { &*(ptr::from_ref(ss).cast::<sockaddr_in>()) };
+        return (u32::from_be(sin.sin_addr.s_addr) >> 24) == 127;
+    }
+    if ss.ss_family as c_int == AF_INET6 {
+        let sin6 = unsafe { &*(ptr::from_ref(ss).cast::<sockaddr_in6>()) };
+        let a6 = sin6.sin6_addr.s6_addr;
+        const V6_LO: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        const V4_MAP: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+        return a6 == V6_LO || (a6[..12] == V4_MAP && a6[12] == 127);
+    }
+    false
+}
 
-fn parse_container_extension_token(tok: &[u8]) -> Option<&CStr> {
-    const OFF: usize = SANDBOX_TOKEN_PREFIX.len() + SANDBOX_CONTAINER_CLASS.len() + SANDBOX_TOKEN_SUFFIX.len();
-    if tok.len() <= OFF {
-        return None;
+fn is_loopback_darwin_addr(addr: u64, len: u64) -> bool {
+    if addr == 0 || len < 8 || !vm::range_in_guest(addr, len.min(28)) {
+        return false;
     }
-    if !tok.starts_with(SANDBOX_TOKEN_PREFIX) {
-        return None;
+    let p = unsafe { core::slice::from_raw_parts(gp::<u8>(addr), len.min(28) as usize) };
+    let af = p[1];
+    if af == 2 && len >= 8 {
+        return p[4] == 127;
     }
-    let after_prefix = &tok[SANDBOX_TOKEN_PREFIX.len()..];
-    if !after_prefix.starts_with(SANDBOX_CONTAINER_CLASS) {
-        return None;
+    if af == 30 && len >= 24 {
+        const V6_LO: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        const V4_MAP: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+        return p[8..24] == V6_LO || (p[8..20] == V4_MAP && p[20] == 127);
     }
-    let after_class = &after_prefix[SANDBOX_CONTAINER_CLASS.len()..];
-    if !after_class.starts_with(SANDBOX_TOKEN_SUFFIX) {
-        return None;
+    false
+}
+
+/// Counts successful guest file I/O (virtual disk) and IPv4/IPv6 socket transfers on macOS,
+/// feeding Activity Monitor / IOKit IOBlockStorageDriver and en0/lo0 counters.
+pub fn transfer(fd: c_int, write: bool, result: Sys, darwin_peer: u64, darwin_peer_len: u64) -> Sys {
+    if result.err != 0 || result.v0 == 0 || !crate::identity::mac() {
+        return result;
     }
-    CStr::from_bytes_with_nul(&tok[OFF..]).ok()
+    let mut st: libc::stat = unsafe { zeroed() };
+    if unsafe { fstat(fd, &mut st) } != 0 {
+        return result;
+    }
+    match st.st_mode & S_IFMT {
+        S_IFREG => {
+            let t = proc::transfers();
+            if write {
+                t.writes.fetch_add(1, Ordering::Relaxed);
+                t.written_bytes.fetch_add(result.v0, Ordering::Relaxed);
+            } else {
+                t.reads.fetch_add(1, Ordering::Relaxed);
+                t.read_bytes.fetch_add(result.v0, Ordering::Relaxed);
+            }
+            iokit::record_io(write, result.v0);
+        }
+        S_IFSOCK => {
+            let mut domain: c_int = 0;
+            let mut ty: c_int = 0;
+            let mut len = size_of::<c_int>() as socklen_t;
+            if unsafe { getsockopt(fd, SOL_SOCKET, SO_DOMAIN, ptr::from_mut(&mut domain).cast(), &mut len) } == 0
+                && matches!(domain, AF_INET | AF_INET6)
+            {
+                len = size_of::<c_int>() as socklen_t;
+                let is_tcp = unsafe { getsockopt(fd, SOL_SOCKET, SO_TYPE, ptr::from_mut(&mut ty).cast(), &mut len) }
+                    == 0
+                    && ty == SOCK_STREAM;
+                let mut is_lo = is_loopback_darwin_addr(darwin_peer, darwin_peer_len);
+                if !is_lo {
+                    let mut ss: sockaddr_storage = unsafe { zeroed() };
+                    let mut slen = size_of::<sockaddr_storage>() as socklen_t;
+                    if unsafe { getpeername(fd, ptr::from_mut(&mut ss).cast(), &mut slen) } == 0 {
+                        is_lo = is_loopback_addr(&ss);
+                    } else {
+                        slen = size_of::<sockaddr_storage>() as socklen_t;
+                        if unsafe { getsockname(fd, ptr::from_mut(&mut ss).cast(), &mut slen) } == 0 {
+                            is_lo = is_loopback_addr(&ss);
+                        }
+                    }
+                }
+                let pkts = if is_tcp { result.v0.saturating_add(1459) / 1460 } else { 1 }.max(1);
+                proc::record_net(is_tcp, write, is_lo, result.v0, pkts);
+            }
+        }
+        _ => {}
+    }
+    result
 }
 
 fn qos_max_parallelism(qos: u64, flags: u64, reserved: u64) -> Sys {
@@ -2211,11 +2292,12 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         | B_aio_return
         | B_aio_cancel => crate::bsd_aio::call(num, a),
         B_read | B_read_nocancel => unsafe {
-            let mut r = read(a[0] as c_int, gp(a[1]), a[2] as usize);
+            let fd = a[0] as c_int;
+            let mut r = read(fd, gp(a[1]), a[2] as usize);
             if r < 0 && errno() == EFAULT && memobj::prepare_write(a[1], a[2]) {
-                r = read(a[0] as c_int, gp(a[1]), a[2] as usize);
+                r = read(fd, gp(a[1]), a[2] as usize);
             }
-            host(r)
+            transfer(fd, false, host(r), 0, 0)
         },
         B_write | B_write_nocancel => unsafe {
             let fd = a[0] as c_int;
@@ -2245,20 +2327,23 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
                 logf!("[pid %d fd %d] %.*s", proc::self_pid(), fd, a[2].min(900) as c_int, gp::<c_char>(a[1]));
             }
-            written(fd, r)
+            transfer(fd, true, written(fd, r), 0, 0)
         },
         B_pread | B_pread_nocancel => unsafe {
-            let mut r = pread(a[0] as c_int, gp(a[1]), a[2] as usize, a[3] as off_t);
+            let fd = a[0] as c_int;
+            let mut r = pread(fd, gp(a[1]), a[2] as usize, a[3] as off_t);
             if r < 0 && errno() == EFAULT && memobj::prepare_write(a[1], a[2]) {
-                r = pread(a[0] as c_int, gp(a[1]), a[2] as usize, a[3] as off_t);
+                r = pread(fd, gp(a[1]), a[2] as usize, a[3] as off_t);
             }
-            host(r)
+            transfer(fd, false, host(r), 0, 0)
         },
         B_pwrite | B_pwrite_nocancel => unsafe {
-            written(a[0] as c_int, pwrite(a[0] as c_int, gp(a[1]), a[2] as usize, a[3] as off_t))
+            let fd = a[0] as c_int;
+            transfer(fd, true, written(fd, pwrite(fd, gp(a[1]), a[2] as usize, a[3] as off_t)), 0, 0)
         },
         B_pwritev | B_pwritev_nocancel => unsafe {
-            written(a[0] as c_int, pwritev(a[0] as c_int, gp::<iovec>(a[1]), a[2] as c_int, a[3] as off_t))
+            let fd = a[0] as c_int;
+            transfer(fd, true, written(fd, pwritev(fd, gp::<iovec>(a[1]), a[2] as c_int, a[3] as off_t)), 0, 0)
         },
         // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
         B_guarded_write_np => unsafe {
@@ -2266,22 +2351,24 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
             }
-            written(fd, write(fd, gp(a[2]), a[3] as usize))
+            transfer(fd, true, written(fd, write(fd, gp(a[2]), a[3] as usize)), 0, 0)
         },
         B_guarded_pwrite_np => unsafe {
-            written(a[0] as c_int, pwrite(a[0] as c_int, gp(a[2]), a[3] as usize, a[4] as off_t))
+            let fd = a[0] as c_int;
+            transfer(fd, true, written(fd, pwrite(fd, gp(a[2]), a[3] as usize, a[4] as off_t)), 0, 0)
         },
         B_guarded_writev_np => unsafe {
             let fd = a[0] as c_int;
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
             }
-            written(fd, writev(fd, gp::<iovec>(a[2]), a[3] as c_int))
+            transfer(fd, true, written(fd, writev(fd, gp::<iovec>(a[2]), a[3] as c_int)), 0, 0)
         },
         B_readv | B_readv_nocancel => unsafe {
+            let fd = a[0] as c_int;
             let iov = gp::<iovec>(a[1]);
             let cnt = a[2] as c_int;
-            let mut r = readv(a[0] as c_int, iov, cnt);
+            let mut r = readv(fd, iov, cnt);
             if r < 0 && errno() == EFAULT && cnt > 0 && cnt <= 1024 {
                 let mut hit = false;
                 for i in 0..cnt as usize {
@@ -2289,10 +2376,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     hit |= memobj::prepare_write(v.iov_base as u64, v.iov_len as u64);
                 }
                 if hit {
-                    r = readv(a[0] as c_int, iov, cnt);
+                    r = readv(fd, iov, cnt);
                 }
             }
-            host(r)
+            transfer(fd, false, host(r), 0, 0)
         },
         B_writev | B_writev_nocancel => unsafe {
             let fd = a[0] as c_int;
@@ -2320,7 +2407,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if r < 0 && bsd_net::net_lo_reconnect(fd) {
                 r = writev(fd, gp::<iovec>(a[1]), a[2] as c_int);
             }
-            written(fd, r)
+            transfer(fd, true, written(fd, r), 0, 0)
         },
         B_guarded_close_np | B_close | B_close_nocancel => unsafe {
             let fd = a[0] as c_int;
@@ -2522,7 +2609,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if crate::baseband::is_available() && crate::baseband::is_device_path(hp) {
                 return if amode & X_OK != 0 { Sys::fail(d::EACCES_) } else { Sys::ok(0) };
             }
-            if amode & W_OK != 0 && d::is_macos_sealed_host_path(hp) {
+            if amode & W_OK != 0 && d::is_read_only_host_path(hp) {
                 return Sys::fail(d::EROFS_);
             }
             // The link itself was asked about: it is there, and a link's own mode refuses nobody.
@@ -2555,7 +2642,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     if res == 0 {
                         let hp = cbuf(&hp);
                         let mode = macos::extended_mode(flags);
-                        res = if mode & W_OK != 0 && d::is_macos_sealed_host_path(hp) {
+                        res = if mode & W_OK != 0 && d::is_read_only_host_path(hp) {
                             d::EROFS_
                         } else {
                             macos::access(hp, mode, true).err
@@ -2812,7 +2899,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             unsafe { ptr::write_unaligned(gp::<u64>(a[0]), (*loader::g_cache.get()).base) };
             Sys::ok(0)
         }
-        B_csops | B_csops_audittoken => codesign::csops(c, a),
+        B_csops => codesign::csops(c, a, false),
+        B_csops_audittoken => codesign::csops(c, a, true),
         B_ptrace => {
             // PT_DENY_ATTACH (31): no debugger is attached; accept cleanly.
             if a[0] == 31 {
@@ -2868,17 +2956,27 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             if policy_bytes == Some(b"Sandbox") && call == 0x42 {
                 // sandbox_set_container_path_for_audit_token: {pid, pidversion, path_ptr}.
-                if !vm::range_in_guest(a[2], 24) {
+                let mut args = [0u64; 3];
+                if !bsd_sysctl::copy_in(args.as_mut_ptr().cast(), a[2], size_of_val(&args)) {
                     return Sys::fail(d::EFAULT_);
                 }
-                let args = ptr::read_unaligned(gp::<[u64; 3]>(a[2]));
-                if args[2] != 0 {
-                    let mut path = [0; bsd_fs::K_DARWIN_PATH_MAX];
-                    let err = bsd_fs::copy_in_path(args[2], &mut path);
-                    if err != 0 {
-                        return Sys::fail(err);
-                    }
-                    proc::set_container(args[0] as i32, cbuf(&path));
+                if !sandbox::caller_may_manage_containers() {
+                    return Sys::fail(d::EPERM_);
+                }
+                if args[2] == 0 {
+                    return Sys::fail(d::EINVAL_);
+                }
+                let mut path = [0u8; bsd_fs::K_DARWIN_PATH_MAX];
+                let err = bsd_fs::copy_in_path(args[2], &mut path);
+                if err != 0 {
+                    return Sys::fail(err);
+                }
+                let cpath = cbuf(&path);
+                if !cpath.to_bytes().is_empty() && !cpath.to_bytes().starts_with(b"/") {
+                    return Sys::fail(d::EINVAL_);
+                }
+                if !proc::set_container(args[0] as i32, cpath) {
+                    return Sys::fail(d::ESRCH_);
                 }
                 return Sys::ok(0);
             }
@@ -2914,14 +3012,12 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             if policy_bytes == Some(b"Sandbox") && call == 5 {
                 // SYSCALL_EXTENSION_ISSUE: {ext_class, type, subject, flags, out_buf, pid, pidversion}.
-                // Callers (notably secinitd via sandbox_extension_issue_file_to_process) expect a
-                // non-empty NUL-terminated token written into out_buf (libsystem_sandbox allocates 0x3ff0).
-                if !vm::range_in_guest(a[2], 56) {
+                let mut args = [0u64; 7];
+                if !bsd_sysctl::copy_in(args.as_mut_ptr().cast(), a[2], size_of_val(&args)) {
                     return Sys::fail(d::EFAULT_);
                 }
-                let args = ptr::read_unaligned(gp::<[u64; 7]>(a[2]));
-                let mut class = [0; bsd_fs::K_DARWIN_PATH_MAX];
-                let mut subject = [0; bsd_fs::K_DARWIN_PATH_MAX];
+                let mut class = [0u8; bsd_fs::K_DARWIN_PATH_MAX];
+                let mut subject = [0u8; bsd_fs::K_DARWIN_PATH_MAX];
                 for (src, buf) in [(args[0], &mut class), (args[2], &mut subject)] {
                     if src != 0 {
                         let err = bsd_fs::copy_in_path(src, buf);
@@ -2932,47 +3028,51 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 }
                 let cls = if args[0] != 0 { cbuf(&class) } else { c"com.apple.app-sandbox.read-write" };
                 let subj = cbuf(&subject);
-                let mut tok = [0u8; 2048];
-                let n = snprintf(
-                    tok.as_mut_ptr().cast(),
-                    tok.len(),
-                    c"%.*s%s;01;0;%s".as_ptr(),
-                    SANDBOX_TOKEN_PREFIX.len() as c_int,
-                    SANDBOX_TOKEN_PREFIX.as_ptr().cast::<c_char>(),
-                    cls.as_ptr(),
-                    subj.as_ptr(),
-                );
-                let len = if n > 0 && (n as usize) < tok.len() { n as usize + 1 } else { tok.len() };
-                tok[len - 1] = 0;
-                if !bsd_sysctl::copy_out(args[4], tok.as_ptr().cast(), len) {
+                let target_pid = args[5] as i32;
+                let mut tok = match sandbox::issue_extension(cls, args[1] as u32, subj, args[3], target_pid) {
+                    Ok(t) => t,
+                    Err(e) => return Sys::fail(e),
+                };
+                tok.push(0);
+                if !bsd_sysctl::copy_out(args[4], tok.as_ptr().cast(), tok.len()) {
                     return Sys::fail(d::EFAULT_);
                 }
-                // macOS secinitd issues this class to a specific pid after spawn. Its HOME is
-                // still the user's home. A file extension alone does not make a container.
-                if n > 0 && (n as usize) < tok.len() && cls.to_bytes() == SANDBOX_CONTAINER_CLASS {
-                    proc::issue_container(args[5] as i32, subj);
+                if cls.to_bytes() == b"com.apple.sandbox.container" {
+                    proc::issue_container(target_pid, subj);
                 }
                 return Sys::ok(0);
             }
             if policy_bytes == Some(b"Sandbox") && call == 6 {
                 // SYSCALL_EXTENSION_CONSUME: {token, token_len, int64_t* handle_out}.
-                if !vm::range_in_guest(a[2], 24) {
+                let mut args = [0u64; 3];
+                if !bsd_sysctl::copy_in(args.as_mut_ptr().cast(), a[2], size_of_val(&args)) {
                     return Sys::fail(d::EFAULT_);
                 }
-                let args = ptr::read_unaligned(gp::<[u64; 3]>(a[2]));
-                static NEXT_EXT_HANDLE: AtomicI64 = AtomicI64::new(1);
-                let h = NEXT_EXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-                // The length includes the trailing NUL. Match the exact class and the path
-                // previously issued to this process before publishing it to call 4.
-                let mut tok = [0u8; 2048];
-                let path = if args[1] <= tok.len() as u64
-                    && bsd_sysctl::copy_in(tok.as_mut_ptr().cast(), args[0], args[1] as usize)
-                {
-                    parse_container_extension_token(&tok[..args[1] as usize])
-                } else {
-                    None
+                if args[0] == 0 || args[1] == 0 || args[1] as usize > sandbox::K_MAX_TOKEN_LEN {
+                    return Sys::fail(d::EINVAL_);
+                }
+                if args[2] != 0 && !vm::range_in_guest(args[2], size_of::<i64>() as u64) {
+                    return Sys::fail(d::EFAULT_);
+                }
+                let mut tok = [0u8; sandbox::K_MAX_TOKEN_LEN];
+                let len = args[1] as usize;
+                if !bsd_sysctl::copy_in(tok.as_mut_ptr().cast(), args[0], len) {
+                    return Sys::fail(d::EFAULT_);
+                }
+                let (h, container) = match sandbox::consume_extension(&tok[..len]) {
+                    Ok(v) => v,
+                    Err(e) => return Sys::fail(e),
                 };
-                return sandbox::consume(h, path, args[2]);
+                if args[2] != 0 && !bsd_sysctl::copy_out(args[2], ptr::from_ref(&h).cast(), size_of::<i64>()) {
+                    sandbox::release_handle(h);
+                    return Sys::fail(d::EFAULT_);
+                }
+                if let Some(cpath) = container {
+                    if let Ok(cs) = std::ffi::CString::new(cpath) {
+                        sandbox::assign_container(h, &cs);
+                    }
+                }
+                return Sys::ok(0);
             }
             if policy_bytes == Some(b"Sandbox") && call == 7 {
                 return sandbox::release(a[2]);
@@ -2981,8 +3081,87 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return Sys::ok(0);
             }
             if policy_bytes == Some(b"Quarantine") {
+                if d::g_macos_ssv.load(Ordering::Relaxed) && (80..=83).contains(&call) {
+                    return bsd_fs::quarantine_file(call, a[2]);
+                }
                 if call == 87 {
                     return Sys::ok(0); // qtn_proc_apply_to_self
+                }
+                if call == 180 {
+                    // responsibility_get_pid_responsible_for_pid: {pid, u64* responsible_pid, u64* unique_id}.
+                    let mut args = [0u64; 3];
+                    if !bsd_sysctl::copy_in(args.as_mut_ptr().cast(), a[2], size_of_val(&args)) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    if args[0] == 0 || args[0] > i32::MAX as u64 {
+                        return Sys::fail(d::ESRCH_);
+                    }
+                    let mut cr = proc::Cred::default();
+                    if !proc::cred_of_pid(args[0] as i32, &mut cr) {
+                        return Sys::fail(d::ESRCH_);
+                    }
+                    if args[1] != 0 && !bsd_sysctl::copy_out(args[1], ptr::from_ref(&args[0]).cast(), 8) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    if args[2] != 0 && !bsd_sysctl::copy_out(args[2], ptr::from_ref(&args[0]).cast(), 8) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    return Sys::ok(0);
+                }
+                if call == 182 {
+                    // responsibility_get_* for macOS tccd attribution chains.
+                    let mut args = [0u64; 10];
+                    if !bsd_sysctl::copy_in(args.as_mut_ptr().cast(), a[2], size_of_val(&args)) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    if args[0] == 0 || args[0] > i32::MAX as u64 {
+                        return Sys::fail(d::ESRCH_);
+                    }
+                    let pid = args[0] as i32;
+                    let mut cr = proc::Cred::default();
+                    if !proc::cred_of_pid(pid, &mut cr) {
+                        return Sys::fail(d::ESRCH_);
+                    }
+                    if args[2] != 0 {
+                        let asid = proc::asid_of_pid(pid);
+                        let auid = crate::trap::audit_auid_of(asid);
+                        let tok: [i32; 8] =
+                            [auid, cr.euid as i32, cr.egid as i32, cr.ruid as i32, cr.rgid as i32, pid, asid, 1];
+                        if !bsd_sysctl::copy_out(args[2], tok.as_ptr().cast(), size_of_val(&tok)) {
+                            return Sys::fail(d::EFAULT_);
+                        }
+                    }
+                    if args[3] != 0 && args[4] != 0 {
+                        let mut cap = 0u64;
+                        if !bsd_sysctl::copy_in(ptr::from_mut(&mut cap).cast(), args[3], 8) {
+                            return Sys::fail(d::EFAULT_);
+                        }
+                        let mut pbuf = [0u8; path::kMax];
+                        if proc::path_of(pid, &mut pbuf) {
+                            let len = (cbuf(&pbuf).to_bytes().len() + 1) as u64;
+                            if cap < len {
+                                return Sys::fail(d::ERANGE_);
+                            }
+                            if !bsd_sysctl::copy_out(args[4], pbuf.as_ptr().cast(), len as usize)
+                                || !bsd_sysctl::copy_out(args[3], ptr::from_ref(&len).cast(), 8)
+                            {
+                                return Sys::fail(d::EFAULT_);
+                            }
+                        } else {
+                            let zero = 0u64;
+                            if !bsd_sysctl::copy_out(args[3], ptr::from_ref(&zero).cast(), 8) {
+                                return Sys::fail(d::EFAULT_);
+                            }
+                        }
+                    }
+                    let zero = 0u64;
+                    if args[6] != 0 && args[7] != 0 && !bsd_sysctl::copy_out(args[6], ptr::from_ref(&zero).cast(), 8) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    if args[8] != 0 && args[9] != 0 && !bsd_sysctl::copy_out(args[8], ptr::from_ref(&zero).cast(), 8) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    return Sys::ok(0);
                 }
                 // macOS xpcproxy sets up process responsibility here. Like call 87 this
                 // is a setter, not a query for an existing quarantine attribute.
@@ -3154,31 +3333,144 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             proc::on_exit(6);
             _exit(134)
         },
+        B_openbyid_np => unsafe {
+            if !vm::range_in_guest(a[0], 8) || !vm::range_in_guest(a[1], 8) {
+                return Sys::fail(d::EFAULT_);
+            }
+            let fsid = ptr::read_unaligned(gp::<i32>(a[0]));
+            let ino = ptr::read_unaligned(gp::<u64>(a[1]));
+            let dflags = (a[2] as c_int) & !d::O_EVTONLY_;
+            let lflags = d::open_flags_to_linux(dflags);
+            let destructive = lflags & (O_TRUNC | O_APPEND);
+            let mut root_buf = [0u8; crate::diskimage::K_MOUNT_POINT_MAX];
+            let is_root = ino == 2;
+            if is_root && !bsd_fs::mount_point_into(fsid, &mut root_buf) {
+                return Sys::fail(d::ENOENT_);
+            }
+            let try_open = |guest: &CStr| -> Result<c_int, (c_int, bool)> {
+                let mut host_p = [0u8; path::kMax];
+                let e = path::resolve(guest, true, &mut host_p, None, None);
+                if e != 0 {
+                    return Err((e, e == d::ENOENT_ || e == d::ENOTDIR_));
+                }
+                let host_c = cbuf(&host_p);
+                let path_stale = || -> bool {
+                    let mut st = zeroed::<libc::stat>();
+                    let rc = if lflags & O_NOFOLLOW != 0 {
+                        lstat(host_c.as_ptr(), &mut st)
+                    } else {
+                        stat(host_c.as_ptr(), &mut st)
+                    };
+                    if rc != 0 {
+                        let e = errno();
+                        return e == ENOENT || e == ENOTDIR;
+                    }
+                    st.st_ino != ino || !bsd_fs::identity_matches(fsid, host_c)
+                };
+                let want_write = (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
+                if sandbox::host_path_denied(host_c, want_write) {
+                    return Err((d::EPERM_, path_stale()));
+                }
+                if want_write && d::is_read_only_host_path(host_c) {
+                    return Err((d::EROFS_, path_stale()));
+                }
+                let opening = bsd_fs::VolumeAccess::new(Some(host_c), false);
+                if !opening.allowed() {
+                    return Err((d::EBUSY_, false));
+                }
+                let fd = open(host_c.as_ptr(), (lflags & !(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0 as c_uint);
+                if fd < 0 {
+                    let e = errno();
+                    return Err((d::err(e), e == ENOENT || e == ENOTDIR || path_stale()));
+                }
+                let mut got = zeroed::<libc::stat>();
+                let mut actual_guest = [0u8; path::kMax];
+                let ok = fstat(fd, &mut got) == 0
+                    && if is_root {
+                        bsd_fs::volume_dev(host_c) == fsid
+                            && got.st_mode & S_IFMT == S_IFDIR
+                            && fd_guest_path(fd, &mut actual_guest)
+                            && cbuf(&actual_guest) == cbuf(&root_buf)
+                    } else {
+                        bsd_fs::identity_matches(fsid, host_c) && got.st_ino == ino
+                    };
+                if !ok {
+                    close(fd);
+                    return Err((d::ENOENT_, true));
+                }
+                Ok(fd)
+            };
+            let mut guest = [0u8; path::kMax];
+            let cached = !is_root && bsd_fs::lookup_inode_path(fsid, ino, &mut guest);
+            let mut res = if is_root {
+                try_open(cbuf(&root_buf))
+            } else if cached {
+                try_open(cbuf(&guest))
+            } else {
+                Err((d::ENOENT_, true))
+            };
+            if !is_root {
+                if let Err((_, true)) = res {
+                    let mut walked = [0u8; path::kMax];
+                    let hint = cached.then(|| cbuf(&guest));
+                    if bsd_fs::find_inode_path(fsid, ino, &mut walked, hint) {
+                        res = try_open(cbuf(&walked));
+                    } else {
+                        ilog!(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, ino);
+                        res = Err((d::ENOENT_, true));
+                    }
+                }
+            }
+            let fd = match res {
+                Ok(fd) => fd,
+                Err((err, _)) => return Sys::fail(err),
+            };
+            if (destructive & O_TRUNC) != 0 && ftruncate(fd, 0) != 0 {
+                let e2 = errno();
+                close(fd);
+                return Sys::fail(d::err(e2));
+            }
+            if (destructive & O_APPEND) != 0 {
+                let fl = fcntl(fd, F_GETFL);
+                if fl >= 0 {
+                    fcntl(fd, F_SETFL, fl | O_APPEND);
+                }
+            }
+            Sys::ok(fd as u64)
+        },
         B_fsgetpath | B_fsgetpath_ext => unsafe {
             // fsgetpath(buf, size, fsid_t*, objid) / fsgetpath_ext(buf, size, fsid_t*, objid, flags)
             let fsid = ptr::read_unaligned(gp::<[u32; 2]>(a[2]));
+            let dev = fsid[0] as i32;
             let mut cached = [0u8; path::kMax];
-            let mut known = loader::known_path(u64::from(fsid[0]), a[3]);
-            if known.is_none() && bsd_fs::lookup_inode_path(fsid[0] as i32, a[3], &mut cached) {
+            let mut root_buf = [0u8; crate::diskimage::K_MOUNT_POINT_MAX];
+            let mut walked = [0u8; path::kMax];
+            let mut known: Option<&CStr> = if a[3] == 2 {
+                bsd_fs::mount_point_into(dev, &mut root_buf).then(|| cbuf(&root_buf))
+            } else {
+                loader::known_path(u64::from(fsid[0]), a[3])
+            };
+            if known.is_none() && bsd_fs::lookup_inode_path(dev, a[3], &mut cached) {
                 let mut hp = [0u8; path::kMax];
                 let mut st = zeroed::<libc::stat>();
                 if path::resolve(cbuf(&cached), false, &mut hp, None, None) == 0
                     && lstat(cbuf(&hp).as_ptr(), &mut st) == 0
-                    && bsd_fs::volume_dev(cbuf(&hp)) == fsid[0] as i32
+                    && bsd_fs::identity_matches(dev, cbuf(&hp))
                     && st.st_ino as u64 == a[3]
                 {
                     known = Some(cbuf(&cached));
                 }
             }
-            // Object 2 is a volume's root directory (Foundation finds the volume of a file
-            // this way before replacing it atomically).
-            if known.is_none() && a[3] == 2 {
-                known = bsd_fs::mount_point(fsid[0] as i32);
+            if known.is_none() && bsd_fs::find_inode_path(dev, a[3], &mut walked, None) {
+                known = Some(cbuf(&walked));
             }
             let Some(known) = known else {
                 ilog!(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], a[3]);
                 return Sys::fail(d::ENOENT_);
             };
+            if sandbox::guest_path_denied(known, false) {
+                return Sys::fail(d::EPERM_);
+            }
             let len = known.to_bytes().len() + 1;
             if (len as u64) > a[1] {
                 return Sys::fail(d::ENOSPC_);
@@ -3189,8 +3481,89 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_crossarch_trap => Sys::fail(d::ENOTSUP_),
         B_fsctl | B_ffsctl => {
             // (path or fd, request, data, options): file-system private requests (APFS 'J'
-            // group, ...). Unhandled reads return zeroed status.
+            // group, FSIOC_CAS_BSDFLAGS, ...). Unhandled reads return zeroed status.
+            const FSIOC_CAS_BSDFLAGS: u32 = 0xc00c4114;
             let req = a[1] as u32;
+            if req == FSIOC_CAS_BSDFLAGS {
+                #[repr(C)]
+                struct CasBsdFlags {
+                    expected: u32,
+                    desired: u32,
+                    actual: u32,
+                }
+                let mut flags = CasBsdFlags { expected: 0, desired: 0, actual: 0 };
+                if !bsd_sysctl::copy_in(ptr::from_mut(&mut flags).cast(), a[2], size_of::<CasBsdFlags>()) {
+                    return Sys::fail(d::EFAULT_);
+                }
+                let held = unsafe {
+                    if num == B_ffsctl {
+                        let fd = a[0] as c_int;
+                        if fd < 0 {
+                            return Sys::fail(d::EBADF_);
+                        }
+                        let mut p = [0u8; 32];
+                        snprintf(p.as_mut_ptr().cast(), p.len(), c"/proc/self/fd/%d".as_ptr(), fd);
+                        let h = open(p.as_ptr().cast(), O_PATH | O_CLOEXEC);
+                        if h < 0 {
+                            return Sys::fail(d::EBADF_);
+                        }
+                        h
+                    } else {
+                        let mut hp = [0u8; path::kMax];
+                        let follow = (a[3] & 1) == 0;
+                        let e = at_path(d::AT_FDCWD_.into(), a[0], follow, &mut hp);
+                        if e != 0 {
+                            return Sys::fail(e);
+                        }
+                        if sandbox::host_path_denied(cbuf(&hp), true) {
+                            return Sys::fail(d::EPERM_);
+                        }
+                        let h = open(hp.as_ptr().cast(), O_PATH | O_CLOEXEC | if follow { 0 } else { O_NOFOLLOW });
+                        if h < 0 {
+                            return Sys::fail(d::err(errno()));
+                        }
+                        h
+                    }
+                };
+                let res = unsafe {
+                    if d::is_read_only_fd(held) {
+                        Sys::fail(d::EROFS_)
+                    } else {
+                        let mut st = zeroed::<libc::stat>();
+                        if fstat(held, &mut st) != 0 {
+                            Sys::fail(d::err(errno()))
+                        } else if !matches!(st.st_mode & S_IFMT, S_IFREG | S_IFDIR) {
+                            Sys::fail(d::ENOTSUP_)
+                        } else {
+                            let mut p = [0u8; 32];
+                            snprintf(p.as_mut_ptr().cast(), p.len(), c"/proc/self/fd/%d".as_ptr(), held);
+                            let hp = cbuf(&p);
+                            d::apply_guest_mode(&mut st, Some(hp), -1, true, true, false);
+                            let e = d::compare_guest_flags(
+                                hp,
+                                proc::cred_copy().euid,
+                                st.st_uid,
+                                flags.expected,
+                                flags.desired,
+                                &mut flags.actual,
+                            );
+                            if e != 0 {
+                                Sys::fail(e)
+                            } else if !bsd_sysctl::copy_out(
+                                a[2],
+                                ptr::from_ref(&flags).cast(),
+                                size_of::<CasBsdFlags>(),
+                            ) {
+                                Sys::fail(d::EFAULT_)
+                            } else {
+                                Sys::ok(0)
+                            }
+                        }
+                    }
+                };
+                unsafe { close(held) };
+                return res;
+            }
             if req == bsd_fs::storage::APFSIOC_ENTITLED_RESERVE && bsd_fs::storage::capacity().is_some() {
                 return bsd_fs::storage::reserve_query(num == B_ffsctl, a[0], a[2]);
             }
@@ -3497,28 +3870,69 @@ mod tests {
     }
 
     #[test]
-    fn container_extension_token_parsing() {
-        let mut valid = Vec::new();
-        valid.extend_from_slice(SANDBOX_TOKEN_PREFIX);
-        valid.extend_from_slice(SANDBOX_CONTAINER_CLASS);
-        valid.extend_from_slice(SANDBOX_TOKEN_SUFFIX);
-        valid.extend_from_slice(b"/Users/mobile/Library/Containers/app\0");
-        assert_eq!(parse_container_extension_token(&valid), Some(c"/Users/mobile/Library/Containers/app"));
+    fn audio_device_policy_allows_macos_coreaudiod_and_driver_helper() {
+        assert!(audio_device_allowed(c"/usr/libexec/audiomxd", false));
+        assert!(!audio_device_allowed(c"/usr/sbin/coreaudiod", false));
+        assert!(audio_device_allowed(c"/usr/sbin/coreaudiod", true));
+        assert!(audio_device_allowed(MAC_CORE_AUDIO_DRIVER_HELPER, true));
+        assert!(!audio_device_allowed(c"/usr/libexec/audiomxd", true));
+        assert!(!audio_device_allowed(c"/bin/sh", true));
+    }
 
-        // Missing trailing NUL is rejected.
-        assert_eq!(parse_container_extension_token(&valid[..valid.len() - 1]), None);
+    #[test]
+    fn quarantine_responsibility_calls_180_and_182_return_self_identity() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let page = vm::test_guest_page();
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
 
-        // Embedded NUL before final byte is rejected.
-        let mut embedded = valid.clone();
-        embedded.push(0);
-        assert_eq!(parse_container_extension_token(&embedded), None);
+        // Call 180: responsibility_get_pid_responsible_for_pid
+        let args180_addr = page;
+        let out_pid_addr = page + 64;
+        let out_uid_addr = page + 72;
+        let args180: [u64; 3] = [1, out_pid_addr, out_uid_addr];
+        assert!(bsd_sysctl::copy_out(args180_addr, args180.as_ptr().cast(), size_of_val(&args180)));
+        let r = bsd(&mut ctx, B___mac_syscall, &[c"Quarantine".as_ptr() as u64, 180, args180_addr]);
+        assert_eq!(r, Sys::ok(0));
+        let mut got_pid = 0u64;
+        let mut got_uid = 0u64;
+        assert!(bsd_sysctl::copy_in(ptr::from_mut(&mut got_pid).cast(), out_pid_addr, 8));
+        assert!(bsd_sysctl::copy_in(ptr::from_mut(&mut got_uid).cast(), out_uid_addr, 8));
+        assert_eq!((got_pid, got_uid), (1, 1));
 
-        // Non-container extension class is rejected.
-        let mut other = Vec::new();
-        other.extend_from_slice(SANDBOX_TOKEN_PREFIX);
-        other.extend_from_slice(b"com.apple.app-sandbox.read-write");
-        other.extend_from_slice(SANDBOX_TOKEN_SUFFIX);
-        other.extend_from_slice(b"/Users/mobile/file\0");
-        assert_eq!(parse_container_extension_token(&other), None);
+        // Non-existent pid returns ESRCH.
+        let bad180: [u64; 3] = [99999, out_pid_addr, out_uid_addr];
+        assert!(bsd_sysctl::copy_out(args180_addr, bad180.as_ptr().cast(), size_of_val(&bad180)));
+        let r = bsd(&mut ctx, B___mac_syscall, &[c"Quarantine".as_ptr() as u64, 180, args180_addr]);
+        assert_eq!(r, Sys::fail(d::ESRCH_));
+
+        // Call 182: responsibility_get_* (audit token + path + secondary zeroed len)
+        let args182_addr = page + 128;
+        let tok_addr = page + 256;
+        let plen_addr = page + 320;
+        let pbuf_addr = page + 336;
+        let sec_len_addr = page + 512;
+        let sec_buf_addr = page + 520;
+        let cap: u64 = 128;
+        let sec_cap: u64 = 64;
+        assert!(bsd_sysctl::copy_out(plen_addr, ptr::from_ref(&cap).cast(), 8));
+        assert!(bsd_sysctl::copy_out(sec_len_addr, ptr::from_ref(&sec_cap).cast(), 8));
+        let args182: [u64; 10] = [1, 0, tok_addr, plen_addr, pbuf_addr, 0, sec_len_addr, sec_buf_addr, 0, 0];
+        assert!(bsd_sysctl::copy_out(args182_addr, args182.as_ptr().cast(), size_of_val(&args182)));
+        let r = bsd(&mut ctx, B___mac_syscall, &[c"Quarantine".as_ptr() as u64, 182, args182_addr]);
+        assert_eq!(r, Sys::ok(0));
+        let mut tok = [0i32; 8];
+        let mut sec_out = 99u64;
+        assert!(bsd_sysctl::copy_in(tok.as_mut_ptr().cast(), tok_addr, size_of_val(&tok)));
+        assert!(bsd_sysctl::copy_in(ptr::from_mut(&mut sec_out).cast(), sec_len_addr, 8));
+        assert_eq!(tok[5], 1);
+        assert_eq!(tok[7], 1);
+        assert_eq!(sec_out, 0);
+
+        unsafe { libc::munmap(page as *mut c_void, vm::kPage as usize) };
     }
 }

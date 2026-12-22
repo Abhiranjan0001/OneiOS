@@ -43,6 +43,27 @@ const DEFAULT_PARTS: [GuestPart; 11] = [
     GuestPart::Netbench,
 ];
 
+const ALL_PARTS: [GuestPart; 14] = [
+    GuestPart::Audio,
+    GuestPart::Camera,
+    GuestPart::Clipboard,
+    GuestPart::Dns,
+    GuestPart::Gpsd,
+    GuestPart::UltraIsland,
+    GuestPart::CameraZoom,
+    GuestPart::OneiosApp,
+    GuestPart::Installer,
+    GuestPart::Tests,
+    GuestPart::Netbench,
+    GuestPart::AudioMac,
+    GuestPart::DnsMac,
+    GuestPart::MacInput,
+];
+
+fn is_mac_guest_part(part: GuestPart) -> bool {
+    matches!(part, GuestPart::AudioMac | GuestPart::DnsMac | GuestPart::MacInput)
+}
+
 const SHADER_TESTS: [&str; 6] = ["metaltri", "metalsurf", "metalblur", "metalfetch", "metalroute", "metalxr"];
 
 const INSTALLER_HEADERS: [&str; 7] = [
@@ -72,11 +93,13 @@ pub(crate) struct GuestUnit {
 }
 
 /// Resolve the guest sub-steps to build in canonical order, deduplicated.
+/// Omitting `--guest-parts` selects the 11 iOS parts so Linux builds never require a macOS SDK;
+/// macOS parts (`audio-mac`, `dns-mac`, `mac-input`) run when explicitly requested.
 pub(crate) fn resolve_parts(requested: &[GuestPart]) -> Vec<GuestPart> {
     if requested.is_empty() {
         return DEFAULT_PARTS.to_vec();
     }
-    DEFAULT_PARTS.into_iter().filter(|part| requested.contains(part)).collect()
+    ALL_PARTS.into_iter().filter(|part| requested.contains(part)).collect()
 }
 
 /// Supply Darwin 27 declarations missing from the Linux toolchain's iOS SDK.
@@ -3724,10 +3747,211 @@ pub(crate) fn plan_units(
                     });
                 }
             }
+            GuestPart::AudioMac | GuestPart::DnsMac | GuestPart::MacInput => {}
         }
     }
 
     Ok((units, skipped))
+}
+
+/// Plan macOS guest helpers (`audio-mac`, `dns-mac`, `mac-input`) into `guest-mac/...`.
+/// Built with the macOS SDK (`xcrun --sdk macosx clang`) on macOS hosts.
+pub(crate) fn plan_mac_units(idroid_src: &Path, parts: &[GuestPart]) -> Result<Vec<GuestUnit>> {
+    let mut units = Vec::new();
+    for &part in parts {
+        match part {
+            GuestPart::AudioMac => {
+                let src = require_file(&idroid_src.join("guest/audio/idroid_audio.c"))?;
+                let plist = require_file(&idroid_src.join("guest/audio/Info-mac.plist"))?;
+                let plist_text = fs::read_to_string(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
+                let sign_id = parse_bundle_id(&plist_text, "dev.idroid.audio");
+                units.push(GuestUnit {
+                    cache_key: "audio-mac".into(),
+                    label: "iDroidAudio.driver (macOS)".into(),
+                    sources: vec![src],
+                    extra_inputs: vec![plist.clone()],
+                    entitlements: None,
+                    plist_copy: Some((
+                        plist,
+                        PathBuf::from("guest-mac/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/Info.plist"),
+                    )),
+                    dest_rel: PathBuf::from(
+                        "guest-mac/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio",
+                    ),
+                    expected_arch: "arm64e",
+                    min_ios: "15.0".into(),
+                    target: "arm64e-apple-macos15.0".into(),
+                    flags: [
+                        "-arch",
+                        "arm64e",
+                        "-mmacosx-version-min=15.0",
+                        "-DIDROID_AUDIO_MAC=1",
+                        "-O1",
+                        "-g",
+                        "-Wall",
+                        "-Wno-unused-parameter",
+                        "-bundle",
+                        "-framework",
+                        "CoreFoundation",
+                        "-framework",
+                        "CoreAudio",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id,
+                });
+            }
+            GuestPart::DnsMac => {
+                let src = require_file(&idroid_src.join("guest/dns/idroid-dns.c"))?;
+                let ent = require_file(&idroid_src.join("guest/dns/idroid-dns.entitlements"))?;
+                units.push(GuestUnit {
+                    cache_key: "dns-mac".into(),
+                    label: "idroid-dns (macOS)".into(),
+                    sources: vec![src],
+                    extra_inputs: vec![],
+                    entitlements: Some(ent),
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest-mac/usr/libexec/idroid-dns"),
+                    expected_arch: "arm64e",
+                    min_ios: "27.0".into(),
+                    target: "arm64e-apple-macos27.0".into(),
+                    flags: [
+                        "-arch",
+                        "arm64e",
+                        "-mmacosx-version-min=27.0",
+                        "-O1",
+                        "-Wall",
+                        "-fblocks",
+                        "-framework",
+                        "CoreFoundation",
+                        "-framework",
+                        "SystemConfiguration",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "idroid-dns".into(),
+                });
+            }
+            GuestPart::MacInput => {
+                let src = require_file(&idroid_src.join("guest/panel/mac-input.c"))?;
+                units.push(GuestUnit {
+                    cache_key: "mac-input".into(),
+                    label: "idroid-mac-input (macOS)".into(),
+                    sources: vec![src],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest-mac/usr/libexec/idroid-mac-input"),
+                    expected_arch: "arm64",
+                    min_ios: "14.0".into(),
+                    target: "arm64-apple-macos14.0".into(),
+                    flags: [
+                        "-arch",
+                        "arm64",
+                        "-mmacosx-version-min=14.0",
+                        "-Os",
+                        "-Wall",
+                        "-framework",
+                        "Carbon",
+                        "-framework",
+                        "CoreFoundation",
+                        "-framework",
+                        "ApplicationServices",
+                        "-framework",
+                        "CoreGraphics",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "idroid-mac-input".into(),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(units)
+}
+
+fn resolve_macos_sdk() -> Result<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Err(
+            "macOS guest parts (audio-mac, dns-mac, mac-input) require a macOS host with the macOS SDK (xcrun --sdk macosx)"
+                .into(),
+        );
+    }
+    let output = Command::new("xcrun")
+        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .output()
+        .map_err(|e| format!("macOS guest build requires xcrun --sdk macosx: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "macOS guest build requires the macOS SDK (xcrun --sdk macosx failed: {})",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+}
+
+fn build_mac_unit(ctx: &Ctx, mac_sdk: &Path, unit: &GuestUnit) -> Result<Vec<PathBuf>> {
+    let stamp = unit_stamp(unit, mac_sdk, Path::new(""), "macos-xcrun-v1")?;
+    let staged = ctx.cache.join("guest/stage").join(&unit.dest_rel);
+    let stamp_path = ctx.cache.join("guest/stamps").join(format!("{}.sha256", unit.cache_key));
+
+    let cached_ok = staged.is_file()
+        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
+        && fs::read(&staged)
+            .ok()
+            .is_some_and(|bytes| MachO::parse(&bytes).is_ok_and(|m| m.arch() == unit.expected_arch));
+
+    if !cached_ok {
+        if let Some(parent) = staged.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        if let Some(parent) = stamp_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let staged_name = staged.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let staged_tmp = staged.with_file_name(format!(".{staged_name}.{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&staged_tmp);
+        let temp = job::temp(staged_tmp.clone());
+
+        let mut cmd = Command::new("xcrun");
+        cmd.args(["-sdk", "macosx", "clang"]).args(&unit.flags).args(&unit.sources).arg("-o").arg(&staged_tmp);
+        let log = ctx.cache.join(format!("logs/guest-{}.log", unit.cache_key));
+        logged(&mut cmd, &log, &format!("xcrun clang ({})", unit.label), |_| {})?;
+        let dsym = PathBuf::from(format!("{}.dSYM", staged_tmp.display()));
+        if dsym.exists() {
+            let _ = fs::remove_dir_all(&dsym);
+        }
+
+        let mut sign = Command::new("codesign");
+        sign.args(["-f", "-s", "-", "-i", &unit.sign_id]);
+        if let Some(ent) = &unit.entitlements {
+            sign.arg("--entitlements").arg(ent);
+        }
+        sign.arg(&staged_tmp);
+        let sign_log = ctx.cache.join(format!("logs/guest-{}-sign.log", unit.cache_key));
+        logged(&mut sign, &sign_log, &format!("codesign ({})", unit.label), |_| {})?;
+
+        fs::rename(temp.path(), &staged)
+            .map_err(|e| format!("{} -> {}: {e}", temp.path().display(), staged.display()))?;
+        temp.keep();
+        fs::write(&stamp_path, &stamp).map_err(|e| format!("{}: {e}", stamp_path.display()))?;
+    }
+
+    let mut outputs = Vec::new();
+    let dest = ctx.out.join(&unit.dest_rel);
+    copy_into_place(&staged, &dest, 0o755)?;
+    outputs.push(dest);
+
+    if let Some((src_plist, dest_plist_rel)) = &unit.plist_copy {
+        let dest_plist = ctx.out.join(dest_plist_rel);
+        copy_into_place(src_plist, &dest_plist, 0o644)?;
+        outputs.push(dest_plist);
+    }
+    Ok(outputs)
 }
 
 /// Stable SHA-256 cache stamp over a guest unit's target, flags, toolchain identity, and every input file.
@@ -4098,6 +4322,8 @@ fn android_netbench(ctx: &Ctx, unit: &GuestUnit) -> Result<PathBuf> {
 
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let parts = resolve_parts(&ctx.guest_parts);
+    let ios_parts: Vec<GuestPart> = parts.iter().copied().filter(|p| !is_mac_guest_part(*p)).collect();
+    let mac_parts: Vec<GuestPart> = parts.iter().copied().filter(|p| is_mac_guest_part(*p)).collect();
     let needs_idroid = parts.iter().any(|p| {
         !matches!(
             p,
@@ -4109,60 +4335,74 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         )
     });
     let idroid_src = if needs_idroid { ctx.source()? } else { ctx.root.clone() };
-    let clang = ctx.root.join("scripts/ios/ios-clang");
-    if !oneios_ios::is_executable(&clang) {
-        return Err(format!("missing iOS clang wrapper at {}", clang.display()));
-    }
-    let ios = IosEnv::load(&ctx.root).map_err(|e| e.to_string())?;
-    let allocate = ios_allocator(&ctx.root)?;
-    let ios_min = std::env::var("IOS_MIN").unwrap_or_else(|_| "27.0".to_owned());
+    let mut outputs = Vec::new();
 
-    let metallib = if parts.contains(&GuestPart::Tests) { resolve_metallib(ctx, &idroid_src, &ios_min)? } else { None };
-
-    let (units, skipped) =
-        plan_units(&ctx.root, &idroid_src, &ctx.cache, &parts, &ios_min, metallib.as_deref(), ctx.fwprep_ref)?;
-    if !skipped.is_empty() {
-        eprintln!(
-            "build ikernel: guest: skipping {} (missing tests/guest/metaltri.metal and IOS_METALLIB)",
-            skipped.join(", ")
-        );
-    }
-
-    let reader = units.iter().find_map(|unit| location_reader(unit, &ctx.out));
-    let total = units.len() + usize::from(reader.is_some());
-    job::step(&format!("compile & sign iKernel guest ({total} binaries)"));
-    let progress = job::Progress::new("build ikernel guest", "binaries", total as u64);
-    let results: Vec<Mutex<Option<Vec<PathBuf>>>> = (0..units.len()).map(|_| Mutex::new(None)).collect();
-    let indexed: Vec<(usize, &GuestUnit)> = units.iter().enumerate().collect();
-
-    let status = run_parallel(&indexed, ctx.jobs, |(idx, unit)| {
-        let mut built = build_unit(ctx, &ios, GuestInput::Clang(&clang), &allocate, unit)?;
-        if let Some(reader) = reader.as_ref().filter(|_| unit.cache_key == "test-location") {
-            built.extend(build_unit(ctx, &ios, GuestInput::Linked, &allocate, reader)?);
-            progress.add(1);
+    if !ios_parts.is_empty() {
+        let clang = ctx.root.join("scripts/ios/ios-clang");
+        if !oneios_ios::is_executable(&clang) {
+            return Err(format!("missing iOS clang wrapper at {}", clang.display()));
         }
-        if unit.cache_key == "netbench" {
-            if ctx.guest_parts.is_empty() && crate::build_runtime::android_ndk().is_err() {
-                eprintln!("build ikernel: guest: skipping Android netbench peer (no Android NDK)");
-            } else {
-                built.push(android_netbench(ctx, unit)?);
+        let ios = IosEnv::load(&ctx.root).map_err(|e| e.to_string())?;
+        let allocate = ios_allocator(&ctx.root)?;
+        let ios_min = std::env::var("IOS_MIN").unwrap_or_else(|_| "27.0".to_owned());
+
+        let metallib =
+            if ios_parts.contains(&GuestPart::Tests) { resolve_metallib(ctx, &idroid_src, &ios_min)? } else { None };
+
+        let (units, skipped) =
+            plan_units(&ctx.root, &idroid_src, &ctx.cache, &ios_parts, &ios_min, metallib.as_deref(), ctx.fwprep_ref)?;
+        if !skipped.is_empty() {
+            eprintln!(
+                "build ikernel: guest: skipping {} (missing tests/guest/metaltri.metal and IOS_METALLIB)",
+                skipped.join(", ")
+            );
+        }
+
+        let reader = units.iter().find_map(|unit| location_reader(unit, &ctx.out));
+        let total = units.len() + usize::from(reader.is_some());
+        job::step(&format!("compile & sign iKernel guest ({total} binaries)"));
+        let progress = job::Progress::new("build ikernel guest", "binaries", total as u64);
+        let results: Vec<Mutex<Option<Vec<PathBuf>>>> = (0..units.len()).map(|_| Mutex::new(None)).collect();
+        let indexed: Vec<(usize, &GuestUnit)> = units.iter().enumerate().collect();
+
+        let status = run_parallel(&indexed, ctx.jobs, |(idx, unit)| {
+            let mut built = build_unit(ctx, &ios, GuestInput::Clang(&clang), &allocate, unit)?;
+            if let Some(reader) = reader.as_ref().filter(|_| unit.cache_key == "test-location") {
+                built.extend(build_unit(ctx, &ios, GuestInput::Linked, &allocate, reader)?);
+                progress.add(1);
+            }
+            if unit.cache_key == "netbench" {
+                if ctx.guest_parts.is_empty() && crate::build_runtime::android_ndk().is_err() {
+                    eprintln!("build ikernel: guest: skipping Android netbench peer (no Android NDK)");
+                } else {
+                    built.push(android_netbench(ctx, unit)?);
+                }
+            }
+            *results[*idx].lock().unwrap() = Some(built);
+            progress.add(1);
+            Ok(())
+        });
+        if status.is_ok() {
+            progress.finish();
+        }
+        status?;
+
+        for slot in results {
+            if let Some(paths) = slot.into_inner().unwrap() {
+                outputs.extend(paths);
             }
         }
-        *results[*idx].lock().unwrap() = Some(built);
-        progress.add(1);
-        Ok(())
-    });
-    if status.is_ok() {
-        progress.finish();
     }
-    status?;
 
-    let mut outputs = Vec::new();
-    for slot in results {
-        if let Some(paths) = slot.into_inner().unwrap() {
-            outputs.extend(paths);
+    if !mac_parts.is_empty() {
+        let mac_sdk = resolve_macos_sdk()?;
+        let mac_units = plan_mac_units(&idroid_src, &mac_parts)?;
+        job::step(&format!("compile & sign macOS guest ({} binaries)", mac_units.len()));
+        for unit in &mac_units {
+            outputs.extend(build_mac_unit(ctx, &mac_sdk, unit)?);
         }
     }
+
     Ok(outputs)
 }
 
@@ -5715,6 +5955,61 @@ int main(void) {
         // Changing the SDK path invalidates the stamp.
         let s4 = unit_stamp(u, Path::new("/sdk/28"), Path::new("/tbd"), "956.6").unwrap();
         assert_ne!(s3, s4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_guest_parts_are_opt_in_and_plan_expected_bundles() {
+        let default = resolve_parts(&[]);
+        for p in [GuestPart::AudioMac, GuestPart::DnsMac, GuestPart::MacInput] {
+            assert!(!default.contains(&p), "{p:?} must not be in default iOS parts");
+        }
+        assert_eq!(
+            resolve_parts(&[GuestPart::MacInput, GuestPart::AudioMac, GuestPart::DnsMac]),
+            [GuestPart::AudioMac, GuestPart::DnsMac, GuestPart::MacInput]
+        );
+
+        let dir = std::env::temp_dir().join(format!("oneios-ikernel-guest-mac-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (rel, content) in [
+            ("guest/audio/idroid_audio.c", "// audio\n"),
+            (
+                "guest/audio/Info-mac.plist",
+                "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string></dict></plist>",
+            ),
+            ("guest/dns/idroid-dns.c", "// dns\n"),
+            ("guest/dns/idroid-dns.entitlements", "<plist><dict/></plist>"),
+            ("guest/panel/mac-input.c", "// mac-input\n"),
+        ] {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, content).unwrap();
+        }
+        let units = plan_mac_units(&dir, &[GuestPart::AudioMac, GuestPart::DnsMac, GuestPart::MacInput]).unwrap();
+        assert_eq!(units.len(), 3);
+
+        let audio = &units[0];
+        assert_eq!(audio.cache_key, "audio-mac");
+        assert_eq!(
+            audio.dest_rel,
+            Path::new("guest-mac/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio")
+        );
+        assert_eq!(
+            audio.plist_copy.as_ref().map(|(_, d)| d.as_path()),
+            Some(Path::new("guest-mac/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/Info.plist"))
+        );
+        assert!(audio.flags.iter().any(|f| f == "-DIDROID_AUDIO_MAC=1"));
+
+        let dns = &units[1];
+        assert_eq!(dns.cache_key, "dns-mac");
+        assert_eq!(dns.dest_rel, Path::new("guest-mac/usr/libexec/idroid-dns"));
+        assert!(dns.entitlements.is_some());
+
+        let input = &units[2];
+        assert_eq!(input.cache_key, "mac-input");
+        assert_eq!(input.dest_rel, Path::new("guest-mac/usr/libexec/idroid-mac-input"));
+        assert_eq!(input.expected_arch, "arm64");
 
         let _ = fs::remove_dir_all(&dir);
     }

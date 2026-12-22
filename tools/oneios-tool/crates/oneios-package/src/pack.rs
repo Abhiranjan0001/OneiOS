@@ -256,6 +256,183 @@ fn own_kernel(path: &Path, relative: &str) -> Result<Value> {
     Ok(record)
 }
 
+/// Optional macOS guest bundles staged beside `lib/guest/` without touching iOS guest slots.
+pub const MAC_GUEST: &str = "lib/guest-mac";
+const MAC_GUEST_PREFIX: &str = "lib/guest-mac/";
+pub const MAC_GPU_BUNDLE: &str = "System/Library/Extensions/reims-graphics.bundle";
+pub const MAC_GPU_BIN: &str = "System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics";
+pub const MAC_GPU_PLIST: &str = "System/Library/Extensions/reims-graphics.bundle/Contents/Info.plist";
+pub const MAC_GPU_WIRE: &str = "System/Library/Extensions/reims-graphics.bundle/wire-version-3";
+pub const MAC_AUDIO_BUNDLE: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver";
+pub const MAC_AUDIO_BIN: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio";
+pub const MAC_AUDIO_PLIST: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/Info.plist";
+pub const MAC_DNS_BIN: &str = "usr/libexec/idroid-dns";
+pub const MAC_INPUT_BIN: &str = "usr/libexec/idroid-mac-input";
+
+const MAC_GUEST_ALLOWED: [&str; 7] =
+    [MAC_GPU_BIN, MAC_GPU_PLIST, MAC_GPU_WIRE, MAC_AUDIO_BIN, MAC_AUDIO_PLIST, MAC_DNS_BIN, MAC_INPUT_BIN];
+
+/// Returns all present macOS guest files under `dir` (an optional `guest-mac/` or `lib/guest-mac/` tree).
+/// Each bundle component is included whole if its directory exists so partial bundles fail validation.
+pub fn mac_guest_files_in(dir: &Path) -> Vec<(&'static str, u32)> {
+    let exists =
+        |name: &str| !dir.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let mut files = Vec::new();
+    if exists(MAC_GPU_BUNDLE) {
+        files.extend([(MAC_GPU_BIN, 0o755), (MAC_GPU_PLIST, 0o644), (MAC_GPU_WIRE, 0o644)]);
+    }
+    if exists(MAC_AUDIO_BUNDLE) {
+        files.extend([(MAC_AUDIO_BIN, 0o755), (MAC_AUDIO_PLIST, 0o644)]);
+    }
+    if exists(MAC_DNS_BIN) {
+        files.push((MAC_DNS_BIN, 0o755));
+    }
+    if exists(MAC_INPUT_BIN) {
+        files.push((MAC_INPUT_BIN, 0o755));
+    }
+    files
+}
+
+fn macho_slice_filetype(data: &[u8]) -> Result<Vec<u32>> {
+    if data.len() < 32 {
+        return refused("Mach-O header is truncated".into());
+    }
+    let be32 = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+    let le32 = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let magic_be = be32(0);
+    if magic_be == 0xcafe_babe || magic_be == 0xcafe_babf {
+        let count = be32(4) as usize;
+        if count == 0 || count > 16 {
+            return refused(format!("invalid fat Mach-O slice count {count}"));
+        }
+        let mut types = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = if magic_be == 0xcafe_babe {
+                let at = 8 + 20 * i;
+                if at + 20 > data.len() {
+                    return refused("fat Mach-O table out of range".into());
+                }
+                be32(at + 8) as usize
+            } else {
+                let at = 8 + 32 * i;
+                if at + 32 > data.len() {
+                    return refused("fat64 Mach-O table out of range".into());
+                }
+                u64::from_be_bytes(data[at + 8..at + 16].try_into().unwrap()) as usize
+            };
+            if off + 32 > data.len() || data.get(off..off + 4) != Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
+                return refused("fat Mach-O slice is not a 64-bit little-endian image".into());
+            }
+            types.push(le32(off + 12));
+        }
+        return Ok(types);
+    }
+    if data.get(..4) != Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        return refused("not a 64-bit little-endian or universal Mach-O".into());
+    }
+    Ok(vec![le32(12)])
+}
+
+fn own_mac_guest_code(dir: &Path, relative: &str, kind: u32, expected_id: Option<&str>) -> Result<()> {
+    let path = dir.join(relative);
+    let data = io(std::fs::read(&path), &path)?;
+    let filetypes = macho_slice_filetype(&data).map_err(|e| match e {
+        Stop::Refused(m) => Stop::Refused(format!("{relative}: {m}")),
+        Stop::Failed(m) => Stop::Failed(m),
+    })?;
+    for ft in filetypes {
+        if ft == MH_FILESET {
+            return refused(format!("{relative}: a kernel collection (MH_FILESET) is refused"));
+        }
+        if ft != kind {
+            return refused(format!("{relative}: expected macOS Mach-O filetype {kind}, got {ft}"));
+        }
+    }
+    let slices = match oneios_tweaks::macho::describe(&data) {
+        Ok(slices) if !slices.is_empty() => slices,
+        Ok(_) => return refused(format!("{relative}: macOS guest Mach-O has no slices")),
+        Err(error) => return refused(format!("{relative}: macOS guest Mach-O without a readable signature ({error})")),
+    };
+    for slice in &slices {
+        if !slice.adhoc {
+            return refused(format!(
+                "{relative}: not signed ad hoc ({}): our builds sign ad hoc, Apple's code never is",
+                slice.identifier
+            ));
+        }
+        if !matches!(slice.arch.as_str(), "arm64" | "arm64e") {
+            return refused(format!("{relative}: unexpected macOS guest arch {}", slice.arch));
+        }
+        if slice.platform.as_deref() != Some("macos") {
+            return refused(format!(
+                "{relative}: built for {}, not macOS",
+                slice.platform.as_deref().unwrap_or("no platform")
+            ));
+        }
+        if let Some(id) = expected_id {
+            if slice.identifier != id {
+                return refused(format!(
+                    "{relative}: expected macOS helper signed as '{id}', got '{}'",
+                    slice.identifier
+                ));
+            }
+        } else if slice.identifier.is_empty() || slice.identifier.starts_with("com.apple.") {
+            return refused(format!("{relative}: signed as {}, not as our own code", repr_str(&slice.identifier)));
+        }
+    }
+    Ok(())
+}
+
+/// Validate all present macOS guest bundles in `dir` (`out/ikernel/guest-mac` or `lib/guest-mac`).
+/// Rejects unknown files, partial bundles, wrong platforms, and non-ad-hoc or Apple-signed binaries.
+pub fn check_mac_guest(dir: &Path) -> Result<()> {
+    for rel in files_of(dir)? {
+        if !MAC_GUEST_ALLOWED.contains(&rel.as_str()) {
+            return refused(format!("{rel}: unexpected macOS guest file"));
+        }
+    }
+    for (relative, _) in mac_guest_files_in(dir) {
+        let path = dir.join(relative);
+        let expect_nonempty = relative != MAC_GPU_WIRE;
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file() && (!expect_nonempty || m.len() > 0)) {
+            return refused(format!("{}: missing or invalid macOS guest file", path.display()));
+        }
+        match relative {
+            MAC_GPU_BIN => own_mac_guest_code(dir, relative, MH_BUNDLE, None)?,
+            MAC_GPU_PLIST => {
+                if let Some(kind) = content_kind(&path)? {
+                    return refused(format!("{}: {kind}", path.display()));
+                }
+                let plist = oneios_tweaks::plist::loads(&io(std::fs::read(&path), &path)?)
+                    .map_err(|e| Stop::Refused(format!("{}: invalid macOS GPU plist ({e})", path.display())))?;
+                if plist.get("CFBundleExecutable").and_then(oneios_tweaks::plist::P::as_str) != Some("reims-graphics") {
+                    return refused(format!("{}: wrong macOS GPU bundle executable", path.display()));
+                }
+            }
+            MAC_GPU_WIRE => {}
+            MAC_AUDIO_BIN => own_mac_guest_code(dir, relative, MH_BUNDLE, Some("dev.idroid.audio"))?,
+            MAC_AUDIO_PLIST => {
+                if let Some(kind) = content_kind(&path)? {
+                    return refused(format!("{}: {kind}", path.display()));
+                }
+                let plist = oneios_tweaks::plist::loads(&io(std::fs::read(&path), &path)?).map_err(|e| {
+                    Stop::Refused(format!("{}: invalid macOS audio driver plist ({e})", path.display()))
+                })?;
+                let field = |key| plist.get(key).and_then(oneios_tweaks::plist::P::as_str);
+                if field("CFBundleIdentifier") != Some("dev.idroid.audio")
+                    || field("CFBundleExecutable") != Some("iDroidAudio")
+                {
+                    return refused(format!("{}: wrong macOS audio driver identity", path.display()));
+                }
+            }
+            MAC_DNS_BIN => own_mac_guest_code(dir, relative, MH_EXECUTE, Some("idroid-dns"))?,
+            MAC_INPUT_BIN => own_mac_guest_code(dir, relative, MH_EXECUTE, Some("idroid-mac-input"))?,
+            _ => return refused(format!("{relative}: unexpected macOS guest file")),
+        }
+    }
+    Ok(())
+}
+
 /// The guest's own code: our iOS plug-ins (runtime/package.sh's METAL_DIR and CAMERA_DIR), built from source against
 /// the SDK's stubs and signed ad hoc by our builds (userland/metal/build.sh, userland/camera/build.sh).
 const GUEST: &str = "lib/guest/";
@@ -819,8 +996,17 @@ fn checked(stage: &Path) -> Result<Checked> {
     let mut kernels: Vec<Value> = Vec::new();
     let mut guest = Vec::new();
     let mut native = false;
+    let mut mac_guest = false;
     for relative in files_of(stage)? {
         let path = stage.join(&relative);
+        if relative.starts_with(MAC_GUEST_PREFIX) {
+            let sub = &relative[MAC_GUEST_PREFIX.len()..];
+            if !MAC_GUEST_ALLOWED.contains(&sub) {
+                return refused(format!("{relative}: unexpected macOS guest file"));
+            }
+            mac_guest = true;
+            continue;
+        }
         if relative.starts_with("lib/guest/ikernel/") {
             if !ikernel_guest_files_in(&stage.join(IKERNEL_GUEST))
                 .any(|(name, _)| relative == format!("{IKERNEL_GUEST}/{name}"))
@@ -885,6 +1071,9 @@ fn checked(stage: &Path) -> Result<Checked> {
     }
     if native {
         check_ikernel_guest(&stage.join(IKERNEL_GUEST))?;
+    }
+    if mac_guest {
+        check_mac_guest(&stage.join(MAC_GUEST))?;
     }
     let (metal, camera, metals, cameras) = guest_entries(stage, &guest)?;
     let metal_a56 = a56_entry(stage, &guest)?;
@@ -1052,3 +1241,68 @@ impl<R: Read> Read for Counted<R> {
 #[cfg(test)]
 #[path = "pack_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod mac_guest_tests {
+    use super::*;
+    use std::fs;
+
+    fn signed_macos_macho(id: &str, filetype: u32, adhoc: bool) -> Vec<u8> {
+        let (mut bytes, _) = oneios_testkit::fixture::signed_macho(id, filetype, adhoc, b"macos-test");
+        // Rewrite LC_BUILD_VERSION platform from 2 (iOS) to 1 (macOS).
+        let ncmds = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let mut at = 32usize;
+        for _ in 0..ncmds {
+            let cmd = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            if cmd == 0x32 {
+                bytes[at + 8..at + 12].copy_from_slice(&1u32.to_le_bytes());
+                break;
+            }
+            at += size;
+        }
+        bytes
+    }
+
+    #[test]
+    fn check_accepts_valid_lib_guest_mac_and_rejects_ios_or_unexpected_files() {
+        let dir = std::env::temp_dir().join(format!("oneios-pack-mac-guest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let stage = dir.join("stage");
+        let mac = stage.join(MAC_GUEST);
+        fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(mac.join(MAC_AUDIO_BUNDLE).join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(mac.join("usr/libexec")).unwrap();
+
+        fs::write(mac.join(MAC_GPU_BIN), signed_macos_macho("org.reims.graphics", MH_BUNDLE, true)).unwrap();
+        fs::write(
+            mac.join(MAC_GPU_PLIST),
+            "<plist><dict><key>CFBundleExecutable</key><string>reims-graphics</string></dict></plist>",
+        )
+        .unwrap();
+        fs::write(mac.join(MAC_GPU_WIRE), b"").unwrap();
+        fs::write(mac.join(MAC_AUDIO_BIN), signed_macos_macho("dev.idroid.audio", MH_BUNDLE, true)).unwrap();
+        fs::write(
+            mac.join(MAC_AUDIO_PLIST),
+            "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string>\
+             <key>CFBundleExecutable</key><string>iDroidAudio</string></dict></plist>",
+        )
+        .unwrap();
+        fs::write(mac.join(MAC_DNS_BIN), signed_macos_macho("idroid-dns", MH_EXECUTE, true)).unwrap();
+        fs::write(mac.join(MAC_INPUT_BIN), signed_macos_macho("idroid-mac-input", MH_EXECUTE, true)).unwrap();
+
+        check(&stage).unwrap();
+
+        // An iOS binary placed under lib/guest-mac must be refused.
+        let (ios_dns, _) = oneios_testkit::fixture::signed_macho("idroid-dns", MH_EXECUTE, true, b"ios");
+        fs::write(mac.join(MAC_DNS_BIN), ios_dns).unwrap();
+        assert!(matches!(check(&stage), Err(Stop::Refused(m)) if m.contains("not macOS")));
+
+        // Restore valid macOS DNS, then add an unexpected file -> refused.
+        fs::write(mac.join(MAC_DNS_BIN), signed_macos_macho("idroid-dns", MH_EXECUTE, true)).unwrap();
+        fs::write(mac.join("usr/libexec/stray"), b"nope").unwrap();
+        assert!(matches!(check(&stage), Err(Stop::Refused(m)) if m.contains("unexpected macOS guest file")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -44,6 +44,7 @@ mod clockcheck;
 mod home;
 mod mercury_cache;
 mod netbench;
+mod prepare_macos;
 mod prepare_v54;
 mod transitions;
 
@@ -270,6 +271,27 @@ pub enum Command {
         #[arg(long, default_value_t = 40)]
         min_free_gb: u64,
         /// Make the root again when one is there
+        #[arg(long)]
+        force: bool,
+    },
+    /// Install and prepare a separate macOS 27.2.1 (MacBookAir10,1, 26B131) root on the phone without touching iOS 27
+    PrepareMacos {
+        /// Run locally on the phone against STAGE (used by oneios_root.sh prepare-macos)
+        #[arg(long, value_name = "STAGE")]
+        local: Option<PathBuf>,
+        /// macOS 27.2.1 (26B131) IPSW https URL or absolute path on the phone (default: UniversalMac_27.2.1_26B131_Restore.ipsw)
+        #[arg(long, value_name = "PATH_OR_URL")]
+        ipsw: Option<String>,
+        /// Target macOS root directory on the phone (defaults to <STAGE>/ikernel-macos-root with --local, or /data/ikernel-macos-root over adb)
+        #[arg(long, value_name = "DIR")]
+        root: Option<String>,
+        /// Target macOS scratch directory on the phone (defaults to <STAGE>/ikernel-macos-scratch with --local, or /data/ikernel-macos-scratch over adb)
+        #[arg(long, value_name = "DIR")]
+        scratch: Option<String>,
+        /// Local directory containing macOS guest bundles (reims-graphics.bundle, iDroidAudio.driver, idroid-dns)
+        #[arg(long, value_name = "DIR")]
+        guest_mac: Option<PathBuf>,
+        /// Rebuild the macOS root even if one already exists
         #[arg(long)]
         force: bool,
     },
@@ -2211,6 +2233,20 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         }
         return prepare_v54::local_with_repair(stage, *check, *repair).map(|_| 0);
     }
+    if let Command::PrepareMacos { local: Some(stage), ipsw, root, scratch, guest_mac, force } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_macos::run_local(
+            stage,
+            ipsw.as_deref(),
+            root.as_deref(),
+            scratch.as_deref(),
+            guest_mac.as_deref(),
+            *force,
+        )
+        .map(|_| 0);
+    }
     if let Command::Stage { dir } = &command {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
@@ -2283,6 +2319,15 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {
             prepare_root(&adb, ipsw.as_deref(), rust, min_free_gb, force).map(|_| 0)
         }
+        Command::PrepareMacos { ipsw, root, scratch, guest_mac, force, .. } => prepare_macos::run(
+            &adb,
+            ipsw.as_deref(),
+            root.as_deref().unwrap_or(prepare_macos::DEFAULT_MAC_ROOT),
+            scratch.as_deref().unwrap_or(prepare_macos::DEFAULT_MAC_SCRATCH),
+            guest_mac.as_deref(),
+            force,
+        )
+        .map(|_| 0),
         Command::Run { opts, timeout, program } => run(&adb, &opts, &program, timeout),
         Command::Boot { opts, gpu, extra } => boot(&adb, &opts, gpu, &extra).map(|_| 0),
         Command::Stop => stop(&adb).map(|_| 0),

@@ -537,6 +537,43 @@ fn lo_convert(fd: c_int, port: u32) -> c_int {
     }
 }
 
+/// Android 10 (API 29) and later deny ordinary app UIDs access to `/proc/net/route` and
+/// `/proc/net/ipv6_route` (iDroid #4310, commit `e38174f2`). Keep route-table probing for
+/// shell, root, and standalone Linux, and skip it cleanly when unreadable.
+pub(crate) fn proc_routes_allowed() -> bool {
+    let uid = unsafe { libc::getuid() };
+    let api = android_api_level();
+    if !proc_routes_allowed_for(api, uid) {
+        return false;
+    }
+    // SAFETY: plain access check on fixed procfs path.
+    unsafe { libc::access(c"/proc/net/route".as_ptr(), libc::R_OK) == 0 }
+}
+
+fn proc_routes_allowed_for(android_api: Option<c_int>, uid: u32) -> bool {
+    if let Some(api) = android_api {
+        let app_id = uid % 100_000; // Android's per-user UID range
+        if api >= 29 && (10_000..=19_999).contains(&app_id) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "android")]
+fn android_api_level() -> Option<c_int> {
+    extern "C" {
+        fn android_get_device_api_level() -> c_int;
+    }
+    // SAFETY: bionic API with no preconditions.
+    Some(unsafe { android_get_device_api_level() })
+}
+
+#[cfg(not(target_os = "android"))]
+fn android_api_level() -> Option<c_int> {
+    None
+}
+
 fn loopback(ss: &sockaddr_storage) -> bool {
     // SAFETY: the family identifies the layout stored at the start of sockaddr_storage.
     unsafe {
@@ -2067,7 +2104,13 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 if r >= 0 && dst != 0 {
                     addr.write(gp(dst), gp(len));
                 }
-                *out = host(r as i64);
+                let res = host(r as i64);
+                *out = if is_recv && (a[3] & 2) == 0 {
+                    let plen = if dst != 0 { u64::from(gp::<u32>(len).read_unaligned()) } else { 0 };
+                    crate::bsd::transfer(fd, false, res, dst, plen)
+                } else {
+                    res
+                };
             }
             true
         }
@@ -2104,7 +2147,8 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 if e == 0 && r < 0 && a[4] == 0 && net_lo_reconnect(fd) {
                     r = send_once();
                 }
-                *out = if e != 0 { Sys::fail(e) } else { lo_sent(&addr, dgram, r, a[2] as usize) };
+                let res = if e != 0 { Sys::fail(e) } else { lo_sent(&addr, dgram, r, a[2] as usize) };
+                *out = crate::bsd::transfer(fd, true, res, a[4], a[5]);
             }
             true
         }
@@ -2114,7 +2158,8 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 *out = Sys::fail(d::EPERM_);
                 return true;
             }
-            *out = socket_message(fd, a[1], message_flags(a[2] as u32), recv);
+            let res = socket_message(fd, a[1], message_flags(a[2] as u32), recv);
+            *out = if recv && (a[2] & 2) != 0 { res } else { crate::bsd::transfer(fd, !recv, res, 0, 0) };
             true
         }
         B_recvmsg_x => {
@@ -8608,5 +8653,15 @@ mod tests {
         assert_eq!(out[1], u32::from_ne_bytes([1, 1, 1, 1]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proc_routes_skip_android_app_uids_on_api_29_and_newer() {
+        assert!(!proc_routes_allowed_for(Some(29), 10_234));
+        assert!(!proc_routes_allowed_for(Some(35), 110_234)); // secondary user app UID
+        assert!(proc_routes_allowed_for(Some(35), 0)); // root
+        assert!(proc_routes_allowed_for(Some(35), 2_000)); // adb shell
+        assert!(proc_routes_allowed_for(Some(28), 10_234)); // pre-Android 10
+        assert!(proc_routes_allowed_for(None, 10_234)); // standalone Linux
     }
 }

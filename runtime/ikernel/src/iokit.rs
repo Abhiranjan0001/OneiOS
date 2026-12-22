@@ -6,7 +6,7 @@
 //! /System/Library/Caches/idroid/registry.bin, built by tools/fwprep/registry.go), matching,
 //! properties in binary and XML form, iterators and user-client connections.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::brightness;
 use crate::global::{cbuf, Global};
@@ -231,8 +231,180 @@ pub fn init() {
         *g_latest_motion.get() = shm::make::<LatestMotion>(1);
         *g_latest_compass.get() = shm::make::<LatestCompassMotion>(1);
     }
+    g_io_stats.store(shm::make::<IoStats>(1), Ordering::Release);
     crate::bsd_fs::storage::init();
     prepare_registry();
+}
+
+#[repr(C)]
+struct IoStats {
+    reads: AtomicU64,
+    writes: AtomicU64,
+    read_bytes: AtomicU64,
+    written_bytes: AtomicU64,
+}
+
+static g_own_io_stats: IoStats = IoStats {
+    reads: AtomicU64::new(0),
+    writes: AtomicU64::new(0),
+    read_bytes: AtomicU64::new(0),
+    written_bytes: AtomicU64::new(0),
+};
+static g_io_stats: AtomicPtr<IoStats> = AtomicPtr::new(core::ptr::null_mut());
+
+fn io_stats() -> &'static IoStats {
+    // SAFETY: null, or init()'s shared arena allocation which lives for the session.
+    unsafe { g_io_stats.load(Ordering::Acquire).as_ref() }.unwrap_or(&g_own_io_stats)
+}
+
+/// Records a completed read or write transfer for macOS `IOBlockStorageDriver` `Statistics`
+/// (Activity Monitor disk counters).
+pub fn record_io(is_write: bool, bytes: u64) {
+    let stats = io_stats();
+    if is_write {
+        stats.writes.fetch_add(1, Ordering::Relaxed);
+        stats.written_bytes.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        stats.reads.fetch_add(1, Ordering::Relaxed);
+        stats.read_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Default)]
+struct PlatformIdentity {
+    serial: Vec<u8>,
+    uuid: Vec<u8>,
+    mlb: Vec<u8>,
+    ecid: u64,
+}
+
+static g_platform_identity: Global<Option<PlatformIdentity>> = Global::new(None);
+
+fn apply_platform_identity(nodes: &mut [Node], dt_root: c_int, id: &PlatformIdentity) {
+    let platform = nodes
+        .iter()
+        .position(|n| n.cls == b"AppleARMPE" || conforms(n, b"IOPlatformExpert"))
+        .map(|i| i as c_int)
+        .unwrap_or(-1);
+    if platform < 0 && dt_root < 0 {
+        return;
+    }
+
+    let serial_str = (!id.serial.is_empty()).then(|| vstr(&id.serial));
+    let serial_data = (!id.serial.is_empty()).then(|| {
+        let mut z = id.serial.clone();
+        z.push(0);
+        vbytes(&z)
+    });
+    let uuid_str = (!id.uuid.is_empty()).then(|| vstr(&id.uuid));
+    let mlb_data = (!id.mlb.is_empty()).then(|| {
+        let mut z = id.mlb.clone();
+        z.push(0);
+        vbytes(&z)
+    });
+    let ecid_data = (id.ecid != 0).then(|| vbytes(&id.ecid.to_le_bytes()));
+
+    if platform >= 0 {
+        let p = &mut nodes[platform as usize];
+        if p.cls == b"AppleARMPE" {
+            let mut ch = vec![
+                b"AppleARMPE".as_slice(),
+                b"IODTPlatformExpert",
+                b"IOPlatformExpert",
+                b"IOService",
+                b"IORegistryEntry",
+                b"OSObject",
+            ];
+            if dt_root < 0 {
+                ch.insert(3, b"IOPlatformExpertDevice");
+            }
+            p.chain = chain(&ch);
+        } else if dt_root < 0 && !conforms(p, b"IOPlatformExpertDevice") {
+            p.chain.push(b"IOPlatformExpertDevice".to_vec());
+        }
+        if let Some(ref s) = serial_str {
+            set_prop(&mut p.props, b"IOPlatformSerialNumber", s.clone());
+        }
+        if let Some(ref s) = serial_data {
+            set_prop(&mut p.props, b"serial-number", s.clone());
+        }
+        if let Some(ref u) = uuid_str {
+            set_prop(&mut p.props, b"IOPlatformUUID", u.clone());
+        }
+    }
+
+    if dt_root >= 0 && (dt_root as usize) < nodes.len() {
+        let fallback_props: Vec<(&[u8], Value)> = if platform >= 0 {
+            [b"IOPlatformUUID".as_slice(), b"model", b"compatible"]
+                .into_iter()
+                .filter_map(|k| nodes[platform as usize].props.get(k).cloned().map(|v| (k, v)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let dt = &mut nodes[dt_root as usize];
+        dt.cls = b"IOPlatformExpertDevice".to_vec();
+        dt.chain = chain(&[b"IOPlatformExpertDevice", b"IOService", b"IORegistryEntry", b"OSObject"]);
+        dt.planes |= 1; // present in both IOService and IODeviceTree planes, as in XNU
+        if let Some(ref s) = serial_str {
+            set_prop(&mut dt.props, b"IOPlatformSerialNumber", s.clone());
+        }
+        if let Some(ref s) = serial_data {
+            set_prop(&mut dt.props, b"serial-number", s.clone());
+        }
+        if let Some(ref u) = uuid_str {
+            set_prop(&mut dt.props, b"IOPlatformUUID", u.clone());
+        }
+        if let Some(ref m) = mlb_data {
+            set_prop(&mut dt.props, b"mlb-serial-number", m.clone());
+        }
+        for (k, v) in fallback_props {
+            if dt.props.get(k).is_none() {
+                set_prop(&mut dt.props, k, v);
+            }
+        }
+    }
+
+    for n in nodes.iter_mut() {
+        if (n.planes & 2) == 0 {
+            continue;
+        }
+        if let Some(ref s) = serial_data {
+            if n.props.get(b"serial-number").is_some() {
+                set_prop(&mut n.props, b"serial-number", s.clone());
+            }
+        }
+        if let Some(ref m) = mlb_data {
+            if n.props.get(b"mlb-serial-number").is_some() {
+                set_prop(&mut n.props, b"mlb-serial-number", m.clone());
+            }
+        }
+        if let Some(ref e) = ecid_data {
+            if n.props.get(b"unique-chip-id").is_some() || n.name == b"chosen" {
+                set_prop(&mut n.props, b"unique-chip-id", e.clone());
+            }
+        }
+    }
+}
+
+/// Injects persistent platform identity fields (`IOPlatformSerialNumber`, `IOPlatformUUID`,
+/// `mlb-serial-number`, `unique-chip-id`) into the IOKit platform / DeviceTree nodes.
+/// May be called during startup before `build_registry()` or after the registry is loaded.
+pub fn inject_platform_identity(serial: &str, uuid: &str, mlb: &str, ecid: u64) {
+    let id = PlatformIdentity {
+        serial: serial.as_bytes().to_vec(),
+        uuid: uuid.as_bytes().to_vec(),
+        mlb: mlb.as_bytes().to_vec(),
+        ecid,
+    };
+    // SAFETY: serialized under REGISTRY_LOCK when the registry is already live, or during
+    // single-threaded startup before fork.
+    let _hold = crate::lock::Hold::new(unsafe { &*REGISTRY_LOCK.get() });
+    unsafe { *g_platform_identity.get() = Some(id.clone()) };
+    if REGISTRY_READY.load(Ordering::Acquire) {
+        let dt_root = reg().g_dt_root;
+        apply_platform_identity(building_nodes(), dt_root, &id);
+    }
 }
 
 static NATIVE_BOOT_HASH: std::sync::OnceLock<[u8; 48]> = std::sync::OnceLock::new();
@@ -1114,6 +1286,10 @@ fn add_node(v: &Value, parent: c_int) -> c_int {
 }
 
 fn add_virtual_services() {
+    add_virtual_services_for(identity::mac());
+}
+
+fn add_virtual_services_for(is_mac: bool) {
     let mut platform: c_int = -1;
     let mut top: u64 = 0;
     for (i, n) in g_nodes().iter().enumerate() {
@@ -1144,6 +1320,14 @@ fn add_virtual_services() {
     hid.cls = hid.name.clone();
     hid.chain = chain(&[b"IOHIDResource", b"IOService", b"IORegistryEntry", b"OSObject"]);
     publish(hid, platform);
+
+    if is_mac && !g_nodes().iter().any(|n| n.cls == b"IOBlockStorageDriver") {
+        let mut disk = Node::default();
+        disk.name = b"IOBlockStorageDriver".to_vec();
+        disk.cls = disk.name.clone();
+        disk.chain = chain(&[b"IOBlockStorageDriver", b"IOService", b"IORegistryEntry", b"OSObject"]);
+        publish(disk, platform);
+    }
 
     // Metal looks up the guest driver bundle on an IOAcceleratorES service.
     if !gpu::present() {
@@ -1549,19 +1733,42 @@ fn make_ios_refresh_dict(hz: u32) -> Value {
     dict
 }
 
+fn make_max_src_pixels_dict() -> Value {
+    // WindowServer's display source limits (update_display_limits, reading IOMFBMaxSrcPixels):
+    // without this dictionary it caps scaled source surfaces at 1920x1200, so display overrides
+    // could not add modes larger than that. Matches iokit.cpp:1203-1213.
+    let mut src = Value { t: T::kDict, ..Default::default() };
+    set_prop(&mut src, b"MaxSrcBufferWidth", make_num(16384, 32));
+    set_prop(&mut src, b"MaxSrcBufferHeight", make_num(16384, 32));
+    set_prop(&mut src, b"MaxSrcRectWidth", make_num(5120, 32));
+    set_prop(&mut src, b"MaxSrcRectTotal", make_num(5120 * 4096, 32));
+    set_prop(&mut src, b"IOMFBMaxCompressedSizeInBytes", make_num(0, 32));
+    src
+}
+
 fn sync_display_timing() {
+    sync_display_timing_on(building_nodes(), identity::mac());
+}
+
+fn sync_display_timing_on(nodes: &mut [Node], is_mac: bool) {
     let refresh_hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
     let (pw, ph) = (g_panel_width.load(Ordering::Relaxed), g_panel_height.load(Ordering::Relaxed));
-    if pw == 0 && ph == 0 && refresh_hz <= 0 {
+    if pw == 0 && ph == 0 && refresh_hz <= 0 && !is_mac {
         return;
     }
     let w = kPanelWidth();
     let h = kPanelHeight();
     let ppi = if kPanelPpi() != 0 { kPanelPpi() } else { 227 };
     let hz: u32 = if refresh_hz > 0 { refresh_hz as u32 } else { 0 };
-    for n in building_nodes().iter_mut() {
+    for n in nodes.iter_mut() {
         if n.cls != b"IOMobileFramebufferShim" {
             continue;
+        }
+        if is_mac {
+            // Respect the registry's IOMFBNumLayers (e.g. MaxNumLayers=1 with CAUseSWCursor=true
+            // for single-plane zero-copy S24 Ultra DMA-BUF scanout) and publish IOMFBMaxSrcPixels
+            // so WindowServer does not clamp scaled displays to 1920x1200.
+            set_prop(&mut n.props, b"IOMFBMaxSrcPixels", make_max_src_pixels_dict());
         }
         let has_timings =
             find_mut(&mut n.props, b"TimingElements").is_some_and(|t| t.t == T::kArray && !t.arr.is_empty());
@@ -1982,7 +2189,12 @@ fn build_registry() {
     prune_unbacked_display_subsystems();
     size_disk();
     add_virtual_services();
-    if !crate::loader::is_macos() {
+    // SAFETY: build_registry runs under REGISTRY_LOCK.
+    if let Some(id) = unsafe { (*g_platform_identity.get()).as_ref() }.cloned() {
+        let dt_root = reg().g_dt_root;
+        apply_platform_identity(building_nodes(), dt_root, &id);
+    }
+    if !identity::mac() {
         time_sync::publish(building_nodes());
         if identity::phone() && GUEST_LOCK_STATE == GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT {
             acm::publish(building_nodes());
@@ -2673,6 +2885,17 @@ fn properties_for<'a>(node: c_int, snapshot: &'a mut Value, sample: bool) -> &'a
         let mut stats = Value::default();
         set_prop(&mut stats, b"Device Utilization %", make_num(gpu_utilization(sample), 64));
         set_prop(snapshot, b"PerformanceStatistics", stats);
+        return snapshot;
+    }
+    if g_nodes()[node as usize].cls == b"IOBlockStorageDriver" {
+        let io = io_stats();
+        *snapshot = props.clone();
+        let mut stats = Value::default();
+        set_prop(&mut stats, b"Operations (Read)", make_num(io.reads.load(Ordering::Relaxed), 64));
+        set_prop(&mut stats, b"Operations (Write)", make_num(io.writes.load(Ordering::Relaxed), 64));
+        set_prop(&mut stats, b"Bytes (Read)", make_num(io.read_bytes.load(Ordering::Relaxed), 64));
+        set_prop(&mut stats, b"Bytes (Write)", make_num(io.written_bytes.load(Ordering::Relaxed), 64));
+        set_prop(snapshot, b"Statistics", stats);
         return snapshot;
     }
     if g_nodes()[node as usize].cls == b"AppleUSBDeviceMux" {
@@ -5475,8 +5698,8 @@ struct HidScrollEventData {
 }
 const _: () = assert!(core::mem::size_of::<HidScrollEventData>() == 28);
 
-fn wheel_from_host(d: &mut HidService, turn: f32) {
-    if !(turn > -4096.0 && turn < 4096.0) {
+fn wheel_from_host(d: &mut HidService, dx: f32, dy: f32, time_ns: u64) {
+    if !(dx > -4096.0 && dx < 4096.0 && dy > -4096.0 && dy < 4096.0) {
         return;
     }
     #[repr(C, packed)]
@@ -5486,7 +5709,7 @@ fn wheel_from_host(d: &mut HidService, turn: f32) {
     }
     let q = ScrollEntry {
         h: HidEventHeader {
-            timestamp: mach_time_of(&mut d.input_time, 0),
+            timestamp: mach_time_of(&mut d.input_time, time_ns),
             sender: g_nodes()[d.node as usize].id,
             options: 0,
             attribute_length: 0,
@@ -5495,7 +5718,8 @@ fn wheel_from_host(d: &mut HidService, turn: f32) {
         e: HidScrollEventData {
             size: core::mem::size_of::<HidScrollEventData>() as u32,
             type_: 6, // scroll
-            y: (turn * 65536.0) as i32,
+            x: (dx * 65536.0) as i32,
+            y: (dy * 65536.0) as i32,
             ..Default::default()
         },
     };
@@ -6181,9 +6405,9 @@ fn input_from_host(in_: &hostlink::Input) {
                     }
                 }
                 if st.trackpad.two_finger {
-                    if fi == 0 && dy.abs() > 0.5 {
+                    if fi == 0 && (dx.abs() > 0.5 || dy.abs() > 0.5) {
                         st.trackpad.moved = true;
-                        wheel_from_host(&mut st.hid[p_idx], (dy * 0.12) as f32);
+                        wheel_from_host(&mut st.hid[p_idx], (dx * 0.12) as f32, (dy * 0.12) as f32, in_.time_ns);
                     }
                 } else if fi == 0 && (dx != 0.0 || dy != 0.0) {
                     pointer::send(&mut st, p_idx, (dx * 0.85, dy * 0.85), false, 0, in_.time_ns);
@@ -6240,12 +6464,12 @@ fn input_from_host(in_: &hostlink::Input) {
             enqueue_key(&mut st.hid[idx], page, usage, in_.b != 0, 0);
         }
     } else if in_.kind == hostlink::input::kWheel {
-        let mut d_idx = hid_service_for_idx(&st, kUsagePageConsumer, kUsageConsumerControl);
+        let mut d_idx = hid_service_for_idx(&st, kUsagePageGenericDesktop, kUsagePointer);
         if d_idx.is_none() {
-            d_idx = hid_service_for_idx(&st, kUsagePageGenericDesktop, kUsagePointer);
+            d_idx = hid_service_for_idx(&st, kUsagePageConsumer, kUsageConsumerControl);
         }
         if let Some(idx) = d_idx {
-            wheel_from_host(&mut st.hid[idx], in_.y);
+            wheel_from_host(&mut st.hid[idx], in_.x, in_.y, in_.time_ns);
         }
     } else if in_.kind == hostlink::input::kSensor {
         for m in &kMotionSensors {
@@ -7591,7 +7815,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let type_ = rd.u32();
-            if acm::local(&g_nodes()[node as usize]) && type_ != 0 {
+            if acm::handles(&g_nodes()[node as usize]) && type_ != 0 {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
@@ -7797,7 +8021,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let async_ = rq.id == 2866;
             if let Some(cn) = conn {
                 let node = &g_nodes()[cn.node as usize];
-                if acm::local(node) {
+                if acm::handles(node) {
                     if async_ || cn.type_ != 0 {
                         out.ret = kIOReturnUnsupported;
                     } else if let Err(err) = acm::call(&rd, out) {
@@ -8126,11 +8350,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     // GetDotPitch
                     oscal[0] = kPanelPpi() as u64;
                 } else if selector == 29 && inband_out >= 8 {
-                    // GetDisplayArea: mm, two floats
-                    let mm0 = kPanelWidth() as f32 * 25.4f32 / kPanelPpi() as f32;
-                    let mm1 = kPanelHeight() as f32 * 25.4f32 / kPanelPpi() as f32;
-                    obytes[0..4].copy_from_slice(&mm0.to_le_bytes());
-                    obytes[4..8].copy_from_slice(&mm1.to_le_bytes());
+                    // GetDisplayArea: inches, {height, width} (matching iokit.cpp:6102-6107)
+                    let ppi = if kPanelPpi() != 0 { kPanelPpi() } else { 227 } as f32;
+                    let h_in = kPanelHeight() as f32 / ppi;
+                    let w_in = kPanelWidth() as f32 / ppi;
+                    obytes[0..4].copy_from_slice(&h_in.to_le_bytes());
+                    obytes[4..8].copy_from_slice(&w_in.to_le_bytes());
                 } else if selector == 12 {
                     let Some(mode) = iomfb_power_request(&scalars) else {
                         out.ret = kIOReturnBadArgument;
@@ -10822,6 +11047,383 @@ mod tests {
         gpu::set_present_and_pci_ids_for_test(saved_present, saved_ids);
         // SAFETY: no borrowed fixture objects remain.
         unsafe { *g_iters.get() = old_iters };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn macos_display_timing_publishes_max_src_pixels_and_preserves_single_layer() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_pw = g_panel_width.swap(3120, Ordering::AcqRel);
+        let saved_ph = g_panel_height.swap(1440, Ordering::AcqRel);
+        let saved_ppi = g_panel_ppi.swap(227, Ordering::AcqRel);
+        let saved_hz = hostlink::g_refresh_hz.swap(120, Ordering::AcqRel);
+
+        let mut layers = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut layers, b"MaxNumLayers", make_num(1, 32));
+        set_prop(&mut layers, b"FullFrameRequired", vflag(true));
+        let mut timing = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut timing, b"HorizontalAttributes", Value { t: T::kDict, ..Default::default() });
+        set_prop(&mut timing, b"VerticalAttributes", Value { t: T::kDict, ..Default::default() });
+        let timings = Value { t: T::kArray, arr: vec![timing], ..Default::default() };
+        let mut shim = Node { cls: b"IOMobileFramebufferShim".to_vec(), id: 5, ..Default::default() };
+        set_prop(&mut shim.props, b"TimingElements", timings);
+        set_prop(&mut shim.props, b"IOMFBNumLayers", layers);
+        set_prop(&mut shim.props, b"CAUseSWCursor", vflag(true));
+
+        let mut nodes = vec![shim];
+        sync_display_timing_on(&mut nodes, true);
+
+        let src = nodes[0].props.get(b"IOMFBMaxSrcPixels").expect("IOMFBMaxSrcPixels published on macOS");
+        assert_eq!(src.get(b"MaxSrcBufferWidth").map(|v| v.num), Some(16384));
+        assert_eq!(src.get(b"MaxSrcBufferHeight").map(|v| v.num), Some(16384));
+        assert_eq!(src.get(b"MaxSrcRectWidth").map(|v| v.num), Some(5120));
+        assert_eq!(src.get(b"MaxSrcRectTotal").map(|v| v.num), Some(5120 * 4096));
+        assert_eq!(src.get(b"IOMFBMaxCompressedSizeInBytes").map(|v| v.num), Some(0));
+
+        // Registry's MaxNumLayers=1 + CAUseSWCursor=true must remain intact.
+        let got_layers = nodes[0].props.get(b"IOMFBNumLayers").unwrap();
+        assert_eq!(got_layers.get(b"MaxNumLayers").map(|v| v.num), Some(1));
+        assert_eq!(nodes[0].props.get(b"CAUseSWCursor").map(|v| v.b), Some(true));
+
+        // iOS path does not synthesize IOMFBMaxSrcPixels.
+        let mut ios_nodes = vec![Node { cls: b"IOMobileFramebufferShim".to_vec(), id: 6, ..Default::default() }];
+        sync_display_timing_on(&mut ios_nodes, false);
+        assert!(ios_nodes[0].props.get(b"IOMFBMaxSrcPixels").is_none());
+
+        g_panel_width.store(saved_pw, Ordering::Release);
+        g_panel_height.store(saved_ph, Ordering::Release);
+        g_panel_ppi.store(saved_ppi, Ordering::Release);
+        hostlink::g_refresh_hz.store(saved_hz, Ordering::Release);
+    }
+
+    #[test]
+    fn get_display_area_returns_height_and_width_in_inches() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        // SAFETY: serialized under REGISTRY_TEST_LOCK and shm::TEST_LOCK.
+        let saved_conns = unsafe { g_conns.get().replace(ObjectList::new()) };
+        let saved_pw = g_panel_width.swap(2560, Ordering::AcqRel);
+        let saved_ph = g_panel_height.swap(1600, Ordering::AcqRel);
+        let saved_ppi = g_panel_ppi.swap(227, Ordering::AcqRel);
+
+        building_registry().g_nodes = vec![Node {
+            name: b"IOMobileFramebufferShim".to_vec(),
+            cls: b"IOMobileFramebufferShim".to_vec(),
+            chain: chain(&[b"IOMobileFramebufferShim", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id: 1,
+            planes: 1,
+            parent: -1,
+            ..Default::default()
+        }];
+
+        let open_req = Request { id: 2862, kobj_data: 0, data: [0u8; 4].as_ptr(), data_size: 4, ..Default::default() };
+        let mut open_out = ReplySpec::default();
+        assert!(serve(Kobj::kIoObject, &open_req, &mut open_out));
+        assert_eq!(open_out.ret, 0);
+        let mut slot = 0;
+        assert_eq!(ipc::kobject_of(open_out.ports[0], Some(&mut slot)), Kobj::kIoConnect);
+
+        let mut call_body = ReplySpec::default();
+        call_body.u32(29); // GetDisplayArea
+        call_body.u32(0); // scalar_in
+        call_body.inband(&[]);
+        call_body.u64(0);
+        call_body.u64(0);
+        call_body.u32(8); // inband_out
+        call_body.u32(0); // scalar_out
+        call_body.u64(0);
+        call_body.u64(0);
+        let call_req = Request {
+            id: 2865,
+            kobj_data: slot,
+            data: call_body.payload.as_ptr(),
+            data_size: call_body.payload.len() as u32,
+            ..Default::default()
+        };
+        let mut out = ReplySpec::default();
+        assert!(serve(Kobj::kIoConnect, &call_req, &mut out));
+        assert_eq!(out.ret, 0);
+        assert_eq!(u32::from_le_bytes(out.payload[0..4].try_into().unwrap()), 8);
+        let h_in = f32::from_le_bytes(out.payload[4..8].try_into().unwrap());
+        let w_in = f32::from_le_bytes(out.payload[8..12].try_into().unwrap());
+        assert!((h_in - (1600.0 / 227.0)).abs() < 1e-4, "expected height_in ~7.048, got {h_in}");
+        assert!((w_in - (2560.0 / 227.0)).abs() < 1e-4, "expected width_in ~11.277, got {w_in}");
+        assert_eq!(ipc::port_deallocate(open_out.ports[0]), 0);
+
+        g_panel_width.store(saved_pw, Ordering::Release);
+        g_panel_height.store(saved_ph, Ordering::Release);
+        g_panel_ppi.store(saved_ppi, Ordering::Release);
+        // SAFETY: fixture holds both locks.
+        unsafe { *g_conns.get() = saved_conns };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn macos_block_storage_driver_exposes_recorded_io_statistics() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        let saved_stats = g_io_stats.swap(shm::make::<IoStats>(1), Ordering::AcqRel);
+
+        let platform = Node {
+            name: b"AppleARMPE".to_vec(),
+            cls: b"AppleARMPE".to_vec(),
+            chain: chain(&[b"AppleARMPE", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id: 1,
+            planes: 1,
+            parent: -1,
+            ..Default::default()
+        };
+
+        // iOS does not publish IOBlockStorageDriver.
+        building_registry().g_nodes = vec![platform.clone()];
+        add_virtual_services_for(false);
+        assert!(!g_nodes().iter().any(|n| n.cls == b"IOBlockStorageDriver"));
+
+        // macOS publishes IOBlockStorageDriver and reports live counters via node_properties.
+        building_registry().g_nodes = vec![platform];
+        add_virtual_services_for(true);
+        let driver = g_nodes().iter().position(|n| n.cls == b"IOBlockStorageDriver").expect("IOBlockStorageDriver");
+        record_io(false, 4096);
+        record_io(false, 8192);
+        record_io(true, 16384);
+        let mut snap = Value::default();
+        let props = node_properties(driver as c_int, &mut snap);
+        let stats = props.get(b"Statistics").expect("Statistics dict");
+        assert_eq!(stats.get(b"Operations (Read)").map(|v| v.num), Some(2));
+        assert_eq!(stats.get(b"Operations (Write)").map(|v| v.num), Some(1));
+        assert_eq!(stats.get(b"Bytes (Read)").map(|v| v.num), Some(12288));
+        assert_eq!(stats.get(b"Bytes (Write)").map(|v| v.num), Some(16384));
+
+        g_io_stats.store(saved_stats, Ordering::Release);
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn inject_platform_identity_populates_platform_and_devicetree_properties() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        // SAFETY: serialized under REGISTRY_TEST_LOCK.
+        let saved_id = unsafe { (*g_platform_identity.get()).clone() };
+
+        let mut dt_root = Node { name: b"device-tree".to_vec(), id: 1, planes: 2, parent: -1, ..Default::default() };
+        set_prop(&mut dt_root.props, b"serial-number", vbytes(b"OLD\0"));
+        let mut chosen = Node { name: b"chosen".to_vec(), id: 2, planes: 2, parent: 0, ..Default::default() };
+        set_prop(&mut chosen.props, b"mlb-serial-number", vbytes(b"OLDMLB\0"));
+        let platform = Node {
+            name: b"AppleARMPE".to_vec(),
+            cls: b"AppleARMPE".to_vec(),
+            chain: chain(&[b"AppleARMPE", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id: 3,
+            planes: 1,
+            parent: -1,
+            ..Default::default()
+        };
+        building_registry().g_nodes = vec![dt_root, chosen, platform];
+        building_registry().g_dt_root = 0;
+
+        inject_platform_identity(
+            "C02MACSERIAL",
+            "11111111-2222-3333-4444-555555555555",
+            "C02MLB12345678901",
+            0x0123_4567_89ab_cdef,
+        );
+
+        let dt = &g_nodes()[0];
+        assert_eq!(dt.cls, b"IOPlatformExpertDevice");
+        assert_eq!(dt.planes & 3, 3);
+        assert_eq!(dt.props.get(b"IOPlatformSerialNumber").map(|v| v.s.as_slice()), Some(b"C02MACSERIAL".as_slice()));
+        assert_eq!(dt.props.get(b"serial-number").map(|v| v.s.as_slice()), Some(b"C02MACSERIAL\0".as_slice()));
+        assert_eq!(
+            dt.props.get(b"IOPlatformUUID").map(|v| v.s.as_slice()),
+            Some(b"11111111-2222-3333-4444-555555555555".as_slice())
+        );
+        assert_eq!(dt.props.get(b"mlb-serial-number").map(|v| v.s.as_slice()), Some(b"C02MLB12345678901\0".as_slice()));
+        let chosen = &g_nodes()[1];
+        assert_eq!(
+            chosen.props.get(b"mlb-serial-number").map(|v| v.s.as_slice()),
+            Some(b"C02MLB12345678901\0".as_slice())
+        );
+        assert_eq!(
+            chosen.props.get(b"unique-chip-id").map(|v| v.s.as_slice()),
+            Some(0x0123_4567_89ab_cdefu64.to_le_bytes().as_slice())
+        );
+        let pe = &g_nodes()[2];
+        assert_eq!(pe.props.get(b"IOPlatformSerialNumber").map(|v| v.s.as_slice()), Some(b"C02MACSERIAL".as_slice()));
+        assert_eq!(
+            pe.props.get(b"IOPlatformUUID").map(|v| v.s.as_slice()),
+            Some(b"11111111-2222-3333-4444-555555555555".as_slice())
+        );
+
+        // SAFETY: serialized under REGISTRY_TEST_LOCK.
+        unsafe { *g_platform_identity.get() = saved_id };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn macos_scroll_wheel_trackpad_pointer_and_keyboard_routing() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        let saved_rotate = g_touch_rotate.swap(0, Ordering::AcqRel);
+        let saved_pw = g_panel_width.swap(1000, Ordering::AcqRel);
+        let saved_ph = g_panel_height.swap(1000, Ordering::AcqRel);
+
+        building_registry().g_nodes = vec![
+            Node { name: b"Apple Internal Trackpad".to_vec(), id: 100, ..Default::default() },
+            Node { name: b"Apple Internal Keyboard".to_vec(), id: 101, ..Default::default() },
+            Node { name: b"ConsumerControl".to_vec(), id: 102, ..Default::default() },
+        ];
+
+        let mut tp_q = vec![0u32; (kHidQueueBytes / 4) as usize];
+        tp_q[0] = kHidQueueSize;
+        let mut kb_q = vec![0u32; (kHidQueueBytes / 4) as usize];
+        kb_q[0] = kHidQueueSize;
+        let mut cc_q = vec![0u32; (kHidQueueBytes / 4) as usize];
+        cc_q[0] = kHidQueueSize;
+        let notify = ipc::port_allocate(1);
+        assert_ne!(notify, 0);
+
+        let saved_hid_len = {
+            let mut st = hid_lock();
+            let n = st.hid.len();
+            st.trackpad = TrackpadState::default();
+            st.buttons = pointer::Buttons::new();
+            st.hid.push(HidService {
+                node: 0,
+                usage_page: kUsagePageGenericDesktop,
+                usage: kUsagePointer,
+                queue: tp_q.as_mut_ptr(),
+                notify_port: notify,
+                input_time: 0,
+                environment_sequence: 0,
+            });
+            st.hid.push(HidService {
+                node: 1,
+                usage_page: kUsagePageGenericDesktop,
+                usage: kUsageKeyboard,
+                queue: kb_q.as_mut_ptr(),
+                notify_port: notify,
+                input_time: 0,
+                environment_sequence: 0,
+            });
+            st.hid.push(HidService {
+                node: 2,
+                usage_page: kUsagePageConsumer,
+                usage: kUsageConsumerControl,
+                queue: cc_q.as_mut_ptr(),
+                notify_port: notify,
+                input_time: 0,
+                environment_sequence: 0,
+            });
+            n
+        };
+
+        let read_entry = |q: &[u32], offset: usize| -> (usize, &[u8]) {
+            let base = 12 + offset;
+            let raw: &[u8] = unsafe { core::slice::from_raw_parts(q.as_ptr().cast::<u8>(), q.len() * 4) };
+            let sz = u32::from_le_bytes(raw[base..base + 4].try_into().unwrap()) as usize;
+            (offset + 4 + sz, &raw[base + 4..base + 4 + sz])
+        };
+
+        // 1. IDCR with vertical + horizontal deltas routes to Apple Internal Trackpad (not ConsumerControl).
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kWheel,
+            x: -2.5,
+            y: 1.5,
+            time_ns: 5000,
+            ..Default::default()
+        });
+        assert_eq!(cc_q[2], 0, "macOS wheel must go to trackpad when present");
+        assert!(tp_q[2] > 0);
+        let (next_off, ev) = read_entry(&tp_q, 0);
+        assert_eq!(ev.len(), size_of::<HidEventHeader>() + size_of::<HidScrollEventData>());
+        let scroll =
+            unsafe { ev.as_ptr().add(size_of::<HidEventHeader>()).cast::<HidScrollEventData>().read_unaligned() };
+        assert_eq!((scroll.type_, scroll.x, scroll.y), (6, (-2.5f32 * 65536.0) as i32, (1.5f32 * 65536.0) as i32));
+
+        // 2. IDKY page=0x07 routes to Apple Internal Keyboard.
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kKey,
+            a: (kUsagePageKeyboard << 16) | 0x04, // HID 'a'
+            b: 1,
+            ..Default::default()
+        });
+        assert!(kb_q[2] > 0);
+        let (_, kev) = read_entry(&kb_q, 0);
+        assert_eq!(kev.len(), size_of::<HidKeyboardEvent>());
+        let ke = unsafe { kev.as_ptr().cast::<HidKeyboardEvent>().read_unaligned() };
+        assert_eq!(({ ke.e.usage_page }, { ke.e.usage }, { ke.e.down }), (0x07, 0x04, 1));
+
+        // 3. IDTP two-finger horizontal+vertical scroll respects --touch-rotate 0|90|180|270.
+        let mut cursor_off = next_off;
+        for (deg, exp_dx, exp_dy) in
+            [(0, 0.0f32, 12.0f32), (90, -12.0f32, 0.0f32), (180, 0.0f32, -12.0f32), (270, 12.0f32, 0.0f32)]
+        {
+            g_touch_rotate.store(deg, Ordering::Release);
+            for (a, b, x, y) in
+                [(0, 0, 0.5, 0.5), (1, 0, 0.6, 0.5), (0, 1, 0.5, 0.6), (0, 2, 0.5, 0.6), (1, 2, 0.6, 0.5)]
+            {
+                input_from_host(&hostlink::Input {
+                    kind: hostlink::input::kTrackpad,
+                    source: 7,
+                    a,
+                    b,
+                    x,
+                    y,
+                    time_ns: 6000 + deg as u64,
+                    ..Default::default()
+                });
+            }
+            let (after, tev) = read_entry(&tp_q, cursor_off);
+            cursor_off = after;
+            let tscroll =
+                unsafe { tev.as_ptr().add(size_of::<HidEventHeader>()).cast::<HidScrollEventData>().read_unaligned() };
+            assert_eq!(tscroll.type_, 6);
+            assert!((tscroll.x - (exp_dx * 65536.0) as i32).abs() <= 4, "deg={deg} scroll.x={}", tscroll.x);
+            assert!((tscroll.y - (exp_dy * 65536.0) as i32).abs() <= 4, "deg={deg} scroll.y={}", tscroll.y);
+        }
+
+        // 4. IDPT absolute pointer routes cleanly to Apple Internal Trackpad.
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kPointer,
+            source: 8,
+            a: 1,
+            b: 1,
+            x: 0.25,
+            y: 0.75,
+            time_ns: 7000,
+            ..Default::default()
+        });
+        let (_, pev) = read_entry(&tp_q, cursor_off);
+        let ptr_data =
+            unsafe { pev.as_ptr().add(size_of::<HidEventHeader>()).cast::<HidPointerEventData>().read_unaligned() };
+        assert_eq!(({ ptr_data.type_ }, { ptr_data.x }, { ptr_data.y }, { ptr_data.button_mask }), (17, 0.25, 0.75, 1));
+
+        {
+            let mut st = hid_lock();
+            st.hid.truncate(saved_hid_len);
+            st.trackpad = TrackpadState::default();
+            st.buttons = pointer::Buttons::new();
+        }
+        let _ = ipc::port_deallocate(notify);
+        g_touch_rotate.store(saved_rotate, Ordering::Release);
+        g_panel_width.store(saved_pw, Ordering::Release);
+        g_panel_height.store(saved_ph, Ordering::Release);
         *building_registry() = saved_reg;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }

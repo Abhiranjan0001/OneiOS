@@ -64,13 +64,15 @@ pub struct Image {
     pub entry: u64, // LC_UNIXTHREAD pc (dyld), slid
     pub dev: u64,
     pub ino: u64,
-    pub platform: u32,  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
-    pub uuid: [u8; 16], // LC_UUID of the selected Mach-O slice, zero if absent
+    pub platform: u32,    // LC_BUILD_VERSION platform (default PLATFORM_IOS)
+    pub uuid: [u8; 16],   // LC_UUID of the selected Mach-O slice, zero if absent
+    pub cdhash: [u8; 20], // LC_CODE_SIGNATURE SHA-256 cdhash (first 20 bytes)
+    pub has_cdhash: bool,
 }
 
 impl Default for Image {
     fn default() -> Self {
-        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2, uuid: [0; 16] }
+        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2, uuid: [0; 16], cdhash: [0; 20], has_cdhash: false }
     }
 }
 
@@ -1446,7 +1448,8 @@ fn macho_header(fd: c_int, guest_path: &CStr, filetype: u32, file_size: u64) -> 
 
 fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let mut host = [0u8; path::kMax];
-    let e = path::resolve(guest_path, true, &mut host, None, None);
+    let mut canonical = [0u8; path::kMax];
+    let e = path::resolve(guest_path, true, &mut host, Some(&mut canonical), None);
     if e != 0 {
         return e;
     }
@@ -1538,6 +1541,17 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         }
         let c = &cmds[off as usize..(off + size) as usize];
         image.read_metadata(cmd, c);
+        if filetype == 2 && cmd == 0x1d && size >= 16 {
+            // LC_CODE_SIGNATURE: populate executable_cdhash for KernelArgs apple[].
+            let dataoff = u64::from(rd_u32(&c[8..]));
+            let datasize = rd_u32(&c[12..]);
+            if datasize >= 12 && (limit == 0 || (dataoff <= limit && u64::from(datasize) <= limit - dataoff)) {
+                if let Some(cdhash) = crate::codesign::parse_cdhash_at(fd, base + dataoff, datasize) {
+                    image.cdhash = cdhash;
+                    image.has_cdhash = true;
+                }
+            }
+        }
         if cmd == 0x5 && size >= 16 + 34 * 8 && rd_u32(&c[8..]) == 6 {
             // LC_UNIXTHREAD: flavor, count, ARM_THREAD_STATE64
             entry = rd_u64(&c[16 + 32 * 8..]).wrapping_add(slide); // pc after x0..x28, fp, lr, sp
@@ -1690,7 +1704,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         g_platform.store(image.platform, Ordering::Relaxed);
     }
     let dev = trap::volume_dev(cbuf(&host)) as u32;
-    register_file(u64::from(dev), st.st_ino as u64, guest_path);
+    register_file(u64::from(dev), st.st_ino as u64, cbuf(&canonical));
     *out = Image { mh, entry, dev: u64::from(dev), ino: st.st_ino as u64, ..image };
     0
 }
@@ -1811,12 +1825,19 @@ pub fn build_stack(
     unsafe {
         let mut rnd = [0u64; 6];
         libc::syscall(libc::SYS_getrandom, rnd.as_mut_ptr(), core::mem::size_of_val(&rnd), 0u32);
+        let mut host = [0u8; path::kMax];
+        let mut canonical = [0u8; path::kMax];
+        let exe_path = if path::resolve(guest_path, true, &mut host, Some(&mut canonical), None) == 0 {
+            cbuf(&canonical)
+        } else {
+            guest_path
+        };
         let mut exec_apple = [0u8; path::kMax + 32];
         libc::snprintf(
             exec_apple.as_mut_ptr().cast(),
             exec_apple.len(),
             c"executable_path=%s".as_ptr(),
-            guest_path.as_ptr(),
+            exe_path.as_ptr(),
         );
         let cache = *g_cache.get();
         let mut apple = [[0u8; 160]; 12];
@@ -1849,11 +1870,20 @@ pub fn build_stack(
             cache.ino as c_ulonglong,
         );
         napple += 1;
+        let mut cdhash_hex = [b'0'; 41];
+        cdhash_hex[40] = 0;
+        if exe.has_cdhash {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for (k, &byte) in exe.cdhash.iter().enumerate() {
+                cdhash_hex[k * 2] = HEX[(byte >> 4) as usize];
+                cdhash_hex[k * 2 + 1] = HEX[(byte & 0xf) as usize];
+            }
+        }
         libc::snprintf(
             apple[napple].as_mut_ptr().cast(),
             160,
-            c"executable_cdhash=%040llx".as_ptr(),
-            0u64 as c_ulonglong,
+            c"executable_cdhash=%s".as_ptr(),
+            cdhash_hex.as_ptr().cast::<c_char>(),
         );
         napple += 1;
         libc::snprintf(

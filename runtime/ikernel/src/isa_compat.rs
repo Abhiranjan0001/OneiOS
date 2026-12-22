@@ -22,6 +22,7 @@ static g_rcpc: AtomicBool = AtomicBool::new(false);
 static g_dit: AtomicBool = AtomicBool::new(false);
 static g_sb: AtomicBool = AtomicBool::new(false);
 static g_frintts: AtomicBool = AtomicBool::new(false);
+static g_sha3: AtomicBool = AtomicBool::new(false);
 static g_generic_key: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 fn fp_context(m: &mut mcontext_t) -> *mut fpsimd_context {
@@ -336,6 +337,48 @@ fn ldapr(m: &mut mcontext_t, insn: u32) -> bool {
     true
 }
 
+/// FEAT_SHA3 (EOR3, BCAX, RAX1, XAR): Apple Silicon arm64e binaries (such as macOS
+/// Installer Progress and SecurityAgent) emit these without a runtime capability check.
+fn sha3(m: &mut mcontext_t, insn: u32) -> bool {
+    // SAFETY: fp_context returns a complete aligned fpsimd_context inside m, or null.
+    let Some(fp) = (unsafe { fp_context(m).as_mut() }) else { return false };
+    let rd = (insn & 31) as usize;
+    let rn = ((insn >> 5) & 31) as usize;
+    let rm = ((insn >> 16) & 31) as usize;
+    if (insn & 0xffe0_8000) == 0xce00_0000 {
+        // EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B
+        let ra = ((insn >> 10) & 31) as usize;
+        fp.vregs[rd] = fp.vregs[rn] ^ fp.vregs[rm] ^ fp.vregs[ra];
+    } else if (insn & 0xffe0_8000) == 0xce20_0000 {
+        // BCAX Vd.16B, Vn.16B, Vm.16B, Va.16B
+        let ra = ((insn >> 10) & 31) as usize;
+        fp.vregs[rd] = fp.vregs[rn] ^ (fp.vregs[rm] & !fp.vregs[ra]);
+    } else if (insn & 0xffe0_fc00) == 0xce60_8c00 {
+        // RAX1 Vd.2D, Vn.2D, Vm.2D
+        let n_lo = fp.vregs[rn] as u64;
+        let n_hi = (fp.vregs[rn] >> 64) as u64;
+        let m_lo = fp.vregs[rm] as u64;
+        let m_hi = (fp.vregs[rm] >> 64) as u64;
+        let d_lo = n_lo ^ m_lo.rotate_left(1);
+        let d_hi = n_hi ^ m_hi.rotate_left(1);
+        fp.vregs[rd] = u128::from(d_lo) | (u128::from(d_hi) << 64);
+    } else if (insn & 0xffe0_0000) == 0xce80_0000 {
+        // XAR Vd.2D, Vn.2D, Vm.2D, #imm6
+        let imm6 = (insn >> 10) & 63;
+        let n_lo = fp.vregs[rn] as u64;
+        let n_hi = (fp.vregs[rn] >> 64) as u64;
+        let m_lo = fp.vregs[rm] as u64;
+        let m_hi = (fp.vregs[rm] >> 64) as u64;
+        let d_lo = (n_lo ^ m_lo).rotate_right(imm6);
+        let d_hi = (n_hi ^ m_hi).rotate_right(imm6);
+        fp.vregs[rd] = u128::from(d_lo) | (u128::from(d_hi) << 64);
+    } else {
+        return false;
+    }
+    m.pc += 4;
+    true
+}
+
 pub fn init() {
     // SAFETY: getauxval has no precondition.
     let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) } as u64;
@@ -344,6 +387,8 @@ pub fn init() {
     g_generic_pac.store(hwcap & HWCAP_PACG == 0, Ordering::Relaxed);
     g_rcpc.store(hwcap & HWCAP_LRCPC == 0, Ordering::Relaxed);
     let rcpc2_ = rcpc2::init(hwcap);
+    let sha3_ = hwcap & HWCAP_SHA3 == 0;
+    g_sha3.store(sha3_, Ordering::Relaxed);
     // SAFETY: getauxval has no precondition.
     let hw2 = unsafe { libc::getauxval(libc::AT_HWCAP2) } as u64;
     let (dit, sb, frint) = (hwcap & HWCAP_DIT == 0, hwcap & HWCAP_SB == 0, hw2 & HWCAP2_FRINT == 0);
@@ -360,15 +405,16 @@ pub fn init() {
     }
     g_generic_key[0].store(key[0], Ordering::Relaxed);
     g_generic_key[1].store(key[1], Ordering::Relaxed);
-    if jscvt_ || address_pac_ || generic_pac_ || rcpc_ || rcpc2_ || dit || sb || frint {
+    if jscvt_ || address_pac_ || generic_pac_ || rcpc_ || rcpc2_ || sha3_ || dit || sb || frint {
         ilog!(
             kLoad,
-            "software ARM64 instructions:%s%s%s%s%s%s%s%s",
+            "software ARM64 instructions:%s%s%s%s%s%s%s%s%s",
             if jscvt_ { c" JSCVT" } else { c"" }.as_ptr(),
             if address_pac_ { c" address PAuth" } else { c"" }.as_ptr(),
             if generic_pac_ { c" PACGA" } else { c"" }.as_ptr(),
             if rcpc_ { c" RCpc" } else { c"" }.as_ptr(),
             if rcpc2_ { c" RCpc2" } else { c"" }.as_ptr(),
+            if sha3_ { c" SHA3" } else { c"" }.as_ptr(),
             if dit { c" DIT" } else { c"" }.as_ptr(),
             if sb { c" SB" } else { c"" }.as_ptr(),
             if frint { c" FRINTTS" } else { c"" }.as_ptr()
@@ -458,6 +504,9 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     let (jscvt_, address_pac_, generic_pac_, rcpc_) = flags();
     if jscvt_ && (insn & 0xfffffc00) == 0x1e7e0000 {
         return jscvt(m, insn);
+    }
+    if g_sha3.load(Ordering::Relaxed) && (insn & 0xff00_0000) == 0xce00_0000 {
+        return sha3(m, insn);
     }
     if generic_pac_ && pacga::is_pacga(insn) {
         generic_pac(m, (insn >> 16) & 31, (insn >> 5) & 31, insn & 31);
@@ -608,5 +657,58 @@ mod tests {
         let before = m.regs;
         generic_pac(&mut m, 1, 1, 31);
         assert_eq!((m.regs, m.pc), (before, 0x100c));
+    }
+
+    #[test]
+    fn sha3_emulates_eor3_bcax_rax1_and_xar() {
+        // SAFETY: m is plain integer fields with 16-byte aligned __reserved holding fpsimd_context.
+        let mut m: mcontext_t = unsafe { core::mem::zeroed() };
+        let fp = m.__reserved.as_mut_ptr().cast::<fpsimd_context>();
+        let vn: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let vm: u128 = 0xf0e1_d2c3_b4a5_9687_1122_3344_5566_7788;
+        let va: u128 = 0x0f0f_0f0f_f0f0_f0f0_aaaa_5555_cccc_3333;
+        unsafe {
+            (*fp).head = _aarch64_ctx { magic: FPSIMD_MAGIC, size: size_of::<fpsimd_context>() as u32 };
+            (*fp).vregs[1] = vn;
+            (*fp).vregs[2] = vm;
+            (*fp).vregs[3] = va;
+        }
+        // EOR3 v0.16b, v1.16b, v2.16b, v3.16b -> 0xce00_0000 | (rm=2 << 16) | (ra=3 << 10) | (rn=1 << 5) | rd=0
+        let eor3 = 0xce00_0000 | (2 << 16) | (3 << 10) | (1 << 5);
+        assert!(sha3(&mut m, eor3));
+        assert_eq!(m.pc, 4);
+        assert_eq!(unsafe { (*fp_context(&mut m)).vregs[0] }, vn ^ vm ^ va);
+
+        // BCAX v4.16b, v1.16b, v2.16b, v3.16b
+        let bcax = 0xce20_0000 | (2 << 16) | (3 << 10) | (1 << 5) | 4;
+        assert!(sha3(&mut m, bcax));
+        assert_eq!(m.pc, 8);
+        assert_eq!(unsafe { (*fp_context(&mut m)).vregs[4] }, vn ^ (vm & !va));
+
+        // RAX1 v5.2d, v1.2d, v2.2d
+        let rax1 = 0xce60_8c00 | (2 << 16) | (1 << 5) | 5;
+        assert!(sha3(&mut m, rax1));
+        assert_eq!(m.pc, 12);
+        let want_rax_lo = (vn as u64) ^ (vm as u64).rotate_left(1);
+        let want_rax_hi = ((vn >> 64) as u64) ^ ((vm >> 64) as u64).rotate_left(1);
+        assert_eq!(
+            unsafe { (*fp_context(&mut m)).vregs[5] },
+            u128::from(want_rax_lo) | (u128::from(want_rax_hi) << 64)
+        );
+
+        // XAR v6.2d, v1.2d, v2.2d, #13
+        let xar = 0xce80_0000 | (2 << 16) | (13 << 10) | (1 << 5) | 6;
+        assert!(sha3(&mut m, xar));
+        assert_eq!(m.pc, 16);
+        let want_xar_lo = ((vn as u64) ^ (vm as u64)).rotate_right(13);
+        let want_xar_hi = (((vn >> 64) as u64) ^ ((vm >> 64) as u64)).rotate_right(13);
+        assert_eq!(
+            unsafe { (*fp_context(&mut m)).vregs[6] },
+            u128::from(want_xar_lo) | (u128::from(want_xar_hi) << 64)
+        );
+
+        // Unallocated encoding under 0xce.. is rejected.
+        assert!(!sha3(&mut m, 0xce40_0000));
+        assert_eq!(m.pc, 16);
     }
 }

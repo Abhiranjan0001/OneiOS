@@ -919,11 +919,14 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
             Sys::ok(0)
         }
         B_gethostuuid => {
-            const UUID: [u8; 16] =
-                [0x6B, 0x0E, 0x3C, 0x9A, 0x1D, 0x27, 0x4F, 0x2A, 0x9C, 0x11, 0xD2, 0x7A, 0x00, 0x00, 0x00, 0x01];
-            // SAFETY: guest supplies a 16-byte uuid_t buffer.
-            unsafe { write_guest(a[0], UUID) };
-            Sys::ok(0)
+            if a[0] == 0 {
+                Sys::fail(d::EFAULT_)
+            } else {
+                let uuid = *crate::device_id::uuid_bytes(identity::mac());
+                // SAFETY: guest supplies a 16-byte uuid_t buffer.
+                unsafe { write_guest(a[0], uuid) };
+                Sys::ok(0)
+            }
         }
         B_getrusage => {
             // RUSAGE_SELF (0) and RUSAGE_CHILDREN (-1), as Linux numbers them. A guest process is a host process:

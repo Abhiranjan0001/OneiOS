@@ -13,7 +13,7 @@ use crate::gen::*;
 use crate::global::cbuf;
 use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_port, thread_terminate_port};
 use crate::trap::Ctx;
-use crate::{ipc, memobj, proc, qos, threads, trap, vm};
+use crate::{identity, ipc, memobj, proc, qos, threads, trap, vm};
 
 mod memory;
 mod processor;
@@ -1179,9 +1179,14 @@ pub fn serve(
                 return 0;
             }
             let (flavor, want, get_default): (u32, u32, u32) = (arg(rq, 0), arg(rq, 4), arg(rq, 8));
-            let role =
-                (kind == Kobj::kTask).then(|| proc::task_role(ipc::pid_of_task(rq.kobj_data as c_int), None)).flatten();
-            let answer = role.and_then(|role| task_policy(flavor, want, get_default != 0, role));
+            let pid = ipc::pid_of_task(rq.kobj_data as c_int);
+            let role = (kind == Kobj::kTask).then(|| proc::task_role(pid, None)).flatten();
+            let sup = if flavor == 3 && get_default == 0 {
+                proc::task_suppression_of_pid(pid)
+            } else {
+                Some(Default::default())
+            };
+            let answer = role.zip(sup).and_then(|(role, sup)| task_policy(flavor, want, get_default != 0, role, sup));
             *n = match answer {
                 None => r.simple(KERN_INVALID_ARGUMENT, &[]),
                 Some((cnt, info)) => {
@@ -1195,26 +1200,51 @@ pub fn serve(
             return 0;
         }
         MIG_task_policy_set => {
-            // (flavor, count, policy_info[count]): the role is kept
+            // (flavor, count, policy_info[count]): role and suppression policy are kept
             let cnt: u32 = if rq.data_size >= 8 { arg(rq, 4) } else { 0 };
             if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size < 8 || cnt > 16 || rq.data_size != 8 + 4 * cnt {
                 *n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/, &[]);
                 return 0;
             }
             let flavor: u32 = arg(rq, 0);
+            let pid = ipc::pid_of_task(rq.kobj_data as c_int);
             let mut kr = KERN_SUCCESS;
             if flavor == 1 && cnt >= 1 && kind == Kobj::kTask {
-                // TASK_CATEGORY_POLICY: no task sets its own outside macOS
+                // TASK_CATEGORY_POLICY: XNU rejects a task setting its own category outside macOS.
                 let role: i32 = arg(rq, 8);
-                let pid = ipc::pid_of_task(rq.kobj_data as c_int);
-                if pid == proc::self_pid() || !(1..=7).contains(&role) {
+                if (!identity::mac() && pid == proc::self_pid()) || !(1..=7).contains(&role) {
                     kr = KERN_INVALID_ARGUMENT;
                 } else if matches!(role, 1 | 2 | 7) {
                     // FOREGROUND, BACKGROUND, DEFAULT: the roles any task may be given
                     proc::task_role(pid, Some(role));
                 }
             } else if flavor == 3 {
-                kr = KERN_INVALID_ARGUMENT; // TASK_SUPPRESSION_POLICY: XNU takes it on macOS only
+                // TASK_SUPPRESSION_POLICY: XNU rejects outside macOS (embedded) or with a short count.
+                if !identity::mac() || kind != Kobj::kTask || cnt < 16 {
+                    kr = KERN_INVALID_ARGUMENT;
+                } else {
+                    let valid_latency_qos = |t: i32| t == 0 || (0x00FF_0001u32..=0x00FF_0006u32).contains(&(t as u32));
+                    let valid_throughput_qos =
+                        |t: i32| t == 0 || (0x00FE_0001u32..=0x00FE_0006u32).contains(&(t as u32));
+                    let timer_throttle: i32 = arg(rq, 8 + 2 * 4);
+                    let throughput_qos: i32 = arg(rq, 8 + 6 * 4);
+                    if !valid_latency_qos(timer_throttle) || !valid_throughput_qos(throughput_qos) {
+                        kr = KERN_INVALID_ARGUMENT;
+                    } else {
+                        let sup = proc::TaskSuppressionPolicy {
+                            active: i32::from(arg::<i32>(rq, 8) != 0),
+                            lowpri_cpu: i32::from(arg::<i32>(rq, 8 + 4) != 0),
+                            timer_throttle,
+                            disk_throttle: i32::from(arg::<i32>(rq, 8 + 3 * 4) != 0),
+                            throughput_qos,
+                            suppressed_cpu: i32::from(arg::<i32>(rq, 8 + 7 * 4) != 0),
+                            background_sockets: i32::from(arg::<i32>(rq, 8 + 8 * 4) != 0),
+                        };
+                        if !proc::set_task_suppression_of_pid(pid, sup) {
+                            kr = KERN_INVALID_ARGUMENT;
+                        }
+                    }
+                }
             }
             *n = r.simple(kr, &[]);
             return 0;
@@ -1602,10 +1632,15 @@ fn mach_vm_region(r: &mut Reply, kind: Kobj, rq: &Request) -> u32 {
     r.spec(&sp)
 }
 
-/// task_policy_get's answer for a task of `role`: the words and how many, None for a flavor that cannot be read or a
-/// caller with less room. Only the role is ever set here: the QoS tiers and the suppression policy (which iOS lets
-/// nobody set) read as unset.
-fn task_policy(flavor: u32, want: u32, get_default: bool, role: i32) -> Option<(usize, [u32; 16])> {
+/// task_policy_get's answer for a task of `role` and `sup`: the words and how many, None for a flavor that cannot be
+/// read or a caller with less room.
+fn task_policy(
+    flavor: u32,
+    want: u32,
+    get_default: bool,
+    role: i32,
+    sup: proc::TaskSuppressionPolicy,
+) -> Option<(usize, [u32; 16])> {
     let mut info = [0u32; 16];
     let cnt = match flavor {
         1 => {
@@ -1613,7 +1648,19 @@ fn task_policy(flavor: u32, want: u32, get_default: bool, role: i32) -> Option<(
             info[0] = if get_default { 0 } else { role as u32 };
             1
         }
-        3 => 16,    // TASK_SUPPRESSION_POLICY
+        3 => {
+            // TASK_SUPPRESSION_POLICY (XNU osfmk/mach/task_policy_private.h, 16 words)
+            if !get_default {
+                info[0] = u32::from(sup.active != 0);
+                info[1] = u32::from(sup.lowpri_cpu != 0);
+                info[2] = sup.timer_throttle as u32;
+                info[3] = u32::from(sup.disk_throttle != 0);
+                info[6] = sup.throughput_qos as u32;
+                info[7] = u32::from(sup.suppressed_cpu != 0);
+                info[8] = u32::from(sup.background_sockets != 0);
+            }
+            16
+        }
         8 | 9 => 2, // TASK_BASE_QOS_POLICY, TASK_OVERRIDE_QOS_POLICY
         _ => return None,
     };
@@ -1688,12 +1735,70 @@ mod tests {
 
     #[test]
     fn a_task_policy_reads_the_role_and_unset_tiers() {
-        assert_eq!(task_policy(1, 1, false, 7), Some((1, [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
-        assert_eq!(task_policy(1, 4, true, 7), Some((1, [0; 16])), "the default is no role");
-        assert_eq!(task_policy(3, 16, false, 1), Some((16, [0; 16])));
-        assert_eq!(task_policy(3, 15, false, 1), None);
-        assert_eq!(task_policy(8, 2, false, 1), Some((2, [0; 16])));
-        assert_eq!(task_policy(10, 16, false, 1), None, "setter only");
+        let zero = proc::TaskSuppressionPolicy::default();
+        assert_eq!(task_policy(1, 1, false, 7, zero), Some((1, [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+        assert_eq!(task_policy(1, 4, true, 7, zero), Some((1, [0; 16])), "the default is no role");
+        assert_eq!(task_policy(3, 16, false, 1, zero), Some((16, [0; 16])));
+        assert_eq!(task_policy(3, 15, false, 1, zero), None);
+        assert_eq!(task_policy(8, 2, false, 1, zero), Some((2, [0; 16])));
+        assert_eq!(task_policy(10, 16, false, 1, zero), None, "setter only");
+        let sup = proc::TaskSuppressionPolicy {
+            active: 1,
+            lowpri_cpu: 1,
+            timer_throttle: 0x00FF_0003,
+            disk_throttle: 1,
+            throughput_qos: 0x00FE_0002,
+            suppressed_cpu: 1,
+            background_sockets: 1,
+        };
+        let (cnt, info) = task_policy(3, 16, false, 1, sup).unwrap();
+        assert_eq!(cnt, 16);
+        assert_eq!(info[0], 1);
+        assert_eq!(info[1], 1);
+        assert_eq!(info[2], 0x00FF_0003);
+        assert_eq!(info[3], 1);
+        assert_eq!(info[6], 0x00FE_0002);
+        assert_eq!(info[7], 1);
+        assert_eq!(info[8], 1);
+        assert_eq!(task_policy(3, 16, true, 1, sup), Some((16, [0; 16])));
+    }
+
+    #[test]
+    fn task_policy_set_supports_macos_self_category_and_suppression_round_trip() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let task = ipc::current_task() as u64;
+        // On non-macOS default identity, self-category and suppression policy are rejected.
+        if !identity::mac() {
+            assert_eq!(wire_reply(MIG_task_policy_set, Kobj::kTask, task, &[1, 1, 2])[8], KERN_INVALID_ARGUMENT as u32);
+            let mut req = [0u32; 18];
+            req[0] = 3;
+            req[1] = 16;
+            assert_eq!(wire_reply(MIG_task_policy_set, Kobj::kTask, task, &req)[8], KERN_INVALID_ARGUMENT as u32);
+        }
+        // Proc suppression state stores and retrieves cleanly for pid 1.
+        let sup = proc::TaskSuppressionPolicy {
+            active: 1,
+            lowpri_cpu: 1,
+            timer_throttle: 0x00FF_0002,
+            disk_throttle: 0,
+            throughput_qos: 0x00FE_0004,
+            suppressed_cpu: 1,
+            background_sockets: 1,
+        };
+        assert!(proc::set_task_suppression_of_pid(1, sup));
+        assert_eq!(proc::task_suppression_of_pid(1), Some(sup));
+        let reply = wire_reply(MIG_task_policy_get, Kobj::kTask, task, &[3, 16, 0]);
+        assert_eq!(reply[8], KERN_SUCCESS as u32);
+        assert_eq!(reply[9], 16);
+        assert_eq!(reply[10], 1);
+        assert_eq!(reply[11], 1);
+        assert_eq!(reply[12], 0x00FF_0002);
+        assert_eq!(reply[16], 0x00FE_0004);
+        assert_eq!(reply[17], 1);
+        assert_eq!(reply[18], 1);
     }
 
     #[test]

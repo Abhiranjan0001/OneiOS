@@ -3004,9 +3004,10 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 19] = [
+    const LOOSE: [&str; 20] = [
         "host-device",
         "panel-fallback",
+        "ikernel-panel",
         "text-fixup",
         "camera-model",
         "clusters",
@@ -4213,6 +4214,40 @@ fn ikernel_engine_has_no_ram_block_and_no_caps() {
     // display=shm is refused: this mode shows iOS by DRM takeover.
     let shm = run(&["--image", &image, "--mode", "ikernel", "--display", "shm", "--set", "host-device=none"]);
     assert!(shm.is_err());
+
+    // macOS ikernel config options: ikernel-os, ikernel-panel, ikernel-input, and standalone ikernel-root without --image.
+    let mac = run(&[
+        "--runtime",
+        "/rt",
+        "--data",
+        "/d",
+        "--mode",
+        "ikernel",
+        "--set",
+        "host-device=none",
+        "--set",
+        "ikernel-root=/data/ikernel-macos-root",
+        "--set",
+        "ikernel-os=macos",
+        "--set",
+        "ikernel-panel=2560x1182",
+        "--set",
+        "ikernel-input=touch-mouse",
+        "--set",
+        "panel-rotate=off",
+    ])
+    .expect("standalone macOS ikernel root finishes without --image");
+    assert_eq!(mac.ikernel.root, "/data/ikernel-macos-root");
+    assert_eq!(mac.ikernel.os, GuestOsSetting::MacOs);
+    assert_eq!(mac.ikernel.panel, Some((2560, 1182)));
+    assert_eq!(mac.ikernel.input, InputModeSetting::TouchMouse);
+    assert_eq!(mac.panel_rotate, PanelRotate::R0);
+    assert_eq!(mac.switch_value("ikernel-os").as_deref(), Some("macos"));
+    assert_eq!(mac.switch_value("ikernel-panel").as_deref(), Some("2560x1182"));
+    assert_eq!(mac.switch_value("ikernel-input").as_deref(), Some("touch-mouse"));
+    assert!(Config::new().set("ikernel-os", "bad").is_err());
+    assert!(Config::new().set("ikernel-panel", "100x100").is_err());
+    assert!(Config::new().set("ikernel-input", "bad").is_err());
 }
 
 #[test]

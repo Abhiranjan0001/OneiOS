@@ -31,8 +31,9 @@
 //!     without their times iOS sees them bunched, and a finger's speed is taken from the
 //!     times. 0, and a client that never says: each happened when it arrived;
 //!   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
-//!   a wheel's turn: u32 'IDCR', f32 how far (a watch's Digital Crown: positive scrolls
-//!     down, in the units of a scroll event, about a point each), then zeros;
+//!   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device, in the units of
+//!     a scroll event, about a point each), f32 dx (horizontal scroll delta; 0 for 1-axis
+//!     callers), then zeros;
 //!   a sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //!     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //!     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
@@ -333,7 +334,7 @@ fn load_sink() -> Option<InputSink> {
 /// Reads the client's input until it closes the connection.
 extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
     // SAFETY: serve_client owns the connection until this thread has joined.
-    unsafe { read_panel(arg.cast::<PanelClient>(), crate::loader::is_macos()) }
+    unsafe { read_panel(arg.cast::<PanelClient>(), crate::identity::mac()) }
 }
 
 unsafe fn read_panel(client: *mut PanelClient, desktop: bool) -> *mut c_void {
@@ -423,6 +424,8 @@ unsafe fn read_panel(client: *mut PanelClient, desktop: bool) -> *mut c_void {
             } else if magic == kWheelMagic {
                 input.kind = input::kWheel;
                 input.y = f32::from_bits(w[0]);
+                input.x = f32::from_bits(w[1]);
+                input.time_ns = at;
             } else if magic == kNoPicturesMagic {
                 libc::pthread_mutex_lock(g_lock.get());
                 (*client).host_shown = w[0] == 0;
@@ -2143,6 +2146,48 @@ mod tests {
             ]
         );
         assert_eq!((got[0].a, got[0].x, got[4].time_ns), (1, 0.4, 71));
+    }
+
+    #[test]
+    fn wheel_decodes_vertical_and_horizontal_deltas_and_keyboard_packets() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        static EVENTS: std::sync::Mutex<Vec<Input>> = std::sync::Mutex::new(Vec::new());
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        EVENTS.lock().unwrap().clear();
+        let (mut panel, reader) = UnixStream::pair().unwrap();
+        let packets: [[u32; 5]; 4] = [
+            // Timestamp
+            [kTimeMagic, 1234, 0, 0, 0],
+            // 1-axis IDCR (legacy callers leave w[1] = 0)
+            [kWheelMagic, (-2.5f32).to_bits(), 0, 0, 0],
+            // 2-axis IDCR (vertical dy + horizontal dx)
+            [kWheelMagic, 1.25f32.to_bits(), (-3.5f32).to_bits(), 0, 0],
+            // USB HID keyboard key press (page 0x07, usage 0x04 = 'a', down = 1)
+            [kKeyMagic, 0x07, 0x04, 1, 0],
+        ];
+        for words in packets {
+            for word in words {
+                panel.write_all(&word.to_ne_bytes()).unwrap();
+            }
+        }
+        drop(panel);
+        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false };
+        let old = g_sink.swap((|e: &Input| EVENTS.lock().unwrap().push(*e)) as InputSink as *mut (), Ordering::SeqCst);
+        // SAFETY: the test owns the reader and panel state for the whole call.
+        unsafe {
+            read_panel(&mut client, true);
+        }
+        g_sink.store(old, Ordering::SeqCst);
+        let got = EVENTS.lock().unwrap();
+        assert_eq!(
+            got.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [input::kWheel, input::kWheel, input::kKey, input::kDisconnected]
+        );
+        assert_eq!((got[0].y, got[0].x, got[0].time_ns), (-2.5, 0.0, 1234));
+        assert_eq!((got[1].y, got[1].x, got[1].time_ns), (1.25, -3.5, 1234));
+        assert_eq!((got[2].a, got[2].b), ((0x07 << 16) | 0x04, 1));
     }
 
     #[test]

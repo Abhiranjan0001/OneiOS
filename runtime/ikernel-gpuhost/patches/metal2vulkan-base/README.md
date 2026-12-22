@@ -16,7 +16,7 @@ their respective older manifests.
 | OneiOS patch | Change at this pin |
 | --- | --- |
 | Runtime 0030, 0031, 0032, 0036 and Reims 0026 | Retired. Entries 88, 89 and 90 carry the scaled vertex fallback and test, PowerVR ordering and XR10 feedback. Reims 56 preserves the matching alpha plane. |
-| Runtime 0018, 0034 | Retire 0034. Upstream semantics have advanced past 2493. Keep 0018's render constant tables distinct at 2509 and artifact format 642. |
+| Runtime 0018, 0034 | Retire 0034. Upstream semantics have advanced past 2493. Keep 0018's render constant tables distinct at 2510 (iDroid b39c8ec7 takes 2509) and artifact format 642. |
 | Runtime 0000-1 through 0000-3, 0029 | Keep the Qualcomm, ARM, PanVK and Mali driver rows alongside the upstream PowerVR row. Cache the shader dump setting per device. |
 | Runtime 0004, 0015, 0033, 0035 | Preserve YCbCr alias ordering and two-plane fetch, input-capable targets and retry placement with the changed image usage rules. |
 | Runtime 0005, 0006, 0008, 0009 | Preserve post-submit scheduling, empty groups, device-loss checks, timestamp wrapping and queue priorities. |

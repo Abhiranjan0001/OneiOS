@@ -949,3 +949,84 @@ fi
 contains 'does not answer --host-info (a runtime from before the Android takeover)'
 cleanup
 echo 'takeover preflight test: pass (bad xnuhost.conf keys surface exact config error and boot-args-add hint; legacy runtimes still refused)'
+
+# Standalone macOS ikernel-root preflight:
+# (a) When engine=ikernel and ikernel-root points to an existing macOS root (SystemVersion.plist with <string>macOS</string>),
+#     stage_checks and --check succeed without hosted image/ or image.conf while still requiring bin/ikernel,
+#     bin/ikernel-gpuhost, and `ikernel --root ... --check-root`.
+# (b) Standard iOS S24 Ultra preflight still requires image/ and image.conf when no macOS root is configured.
+new_macos_stage_fixture() {
+    new_fixture 350 300
+    mkdir -p "$stage/runtime/bin" "$stage/config" "$stage/ikernel-macos-root/System/Library/CoreServices"
+    cp "$SWITCH" "$stage/oneios_switch.sh"
+    printf '#!/bin/sh\nexit 0\n' > "$stage/oneios_return.sh"
+    chmod 700 "$stage/oneios_switch.sh" "$stage/oneios_return.sh"
+    # Minimal 20-byte arm64 ELF header so stage_checks accepts bin/xnuhost without executing it.
+    printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\267\000' > "$stage/runtime/bin/xnuhost"
+    chmod 700 "$stage/runtime/bin/xnuhost"
+    cat > "$stage/runtime/bin/ikernel" <<'FAKE_IKERNEL'
+#!/bin/sh
+if [ "$1" = "--root" ] && [ "$3" = "--check-root" ]; then
+    [ ! -f "$ONEIOS_TEST_ROOT/macos-check-fail" ] || { echo "missing macOS dyld cache" >&2; exit 1; }
+    [ -f "$2/System/Library/CoreServices/SystemVersion.plist" ] || { echo "missing plist" >&2; exit 1; }
+    echo "check-root ok: $2"
+    exit 0
+fi
+exit 1
+FAKE_IKERNEL
+    printf '#!/bin/sh\nexit 0\n' > "$stage/runtime/bin/ikernel-gpuhost"
+    chmod 700 "$stage/runtime/bin/ikernel" "$stage/runtime/bin/ikernel-gpuhost"
+    cat > "$stage/runtime.conf" <<'RT_CONF'
+version=0.1.test
+session_abi=1
+xnuhost=bin/xnuhost
+image_formats=1
+RT_CONF
+    (cd "$stage/runtime" && sha256sum bin/xnuhost bin/ikernel bin/ikernel-gpuhost) > "$stage/runtime.sha256"
+    chmod 700 "$stage" "$stage/runtime" "$stage/runtime/bin" "$stage/runtime.conf" "$stage/runtime.sha256"
+    cat > "$stage/ikernel-macos-root/System/Library/CoreServices/SystemVersion.plist" <<'MAC_PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>ProductName</key><string>macOS</string>
+<key>ProductVersion</key><string>26.0</string>
+</dict></plist>
+MAC_PLIST
+    cat > "$FIXTURE/bin/xnuhost" <<'S24_INFO'
+#!/bin/sh
+echo 'host-info: device=galaxy-s24-ultra takeover=yes takeover-display=drm (matched)'
+S24_INFO
+    chmod 700 "$FIXTURE/bin/xnuhost"
+}
+
+new_macos_stage_fixture
+printf 'engine=ikernel\nikernel-root=/data/ikernel-macos-root\n' > "$stage/config/xnuhost.conf"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1) ||
+    fail 'standalone macOS ikernel-root preflight failed without hosted image/'
+contains 'iKernel macOS root ready'
+contains 'image macOS ikernel format ikernel-macos'
+contains 'TEST ROOT: stage checks passed'
+
+# Failing `ikernel --check-root` must refuse preflight cleanly.
+touch "$FIXTURE/macos-check-fail"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1); then
+    fail 'macOS ikernel-root passed despite failing ikernel --check-root'
+fi
+contains 'PREFLIGHT REFUSED: iKernel macOS root check failed: missing macOS dyld cache'
+rm -f "$FIXTURE/macos-check-fail"
+
+# Missing bin/ikernel-gpuhost must refuse standalone macOS preflight.
+rm -f "$stage/runtime/bin/ikernel-gpuhost"
+(cd "$stage/runtime" && sha256sum bin/xnuhost bin/ikernel) > "$stage/runtime.sha256"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1); then
+    fail 'macOS ikernel-root passed without bin/ikernel-gpuhost'
+fi
+contains 'lacks bin/ikernel-gpuhost'
+
+# Standard iOS S24 Ultra preflight (without macOS root) still requires hosted image/ and image.conf.
+printf 'engine=ikernel\n' > "$stage/config/xnuhost.conf"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1); then
+    fail 'iOS S24 Ultra preflight unexpectedly passed without hosted image/'
+fi
+contains 'PREFLIGHT REFUSED: no iOS image set is staged'
+cleanup
+echo 'macOS ikernel preflight test: pass (standalone macOS root skips hosted image/, validates gpuhost + --check-root; iOS preflight unchanged)'

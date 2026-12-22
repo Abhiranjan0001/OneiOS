@@ -903,10 +903,27 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
     let root = Path::new(&root);
     crate::data::clear_set_aside(root);
     // macOS has its own offline launchd pruning (prune_mac_launchd) and no iOS guest daemons,
-    // so `fwprep job` refreshes macOS launchd pruning and shared-cache patches for older roots.
+    // so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, our Mac guest
+    // jobs (after cache repairs, which may re-prune launchd from .orig), display override,
+    // Ethernet IPv4/DNS, login background/hint, setuid modes, and default wallpaper.
     if is_mac(root) {
         crate::macos::refresh_mac_launchd(root)?;
-        return crate::cache::refresh_mac_cache_patches(root);
+        crate::cache::refresh_mac_cache_patches(root)?;
+        crate::macos::ensure_mac_guest_jobs(root)?;
+        crate::macos::ensure_mac_display_override(root)?;
+        if let Err(err) = crate::macos::enable_mac_apps(root) {
+            eprintln!("fwprep: cannot enable macOS Apps: {err}");
+        }
+        if let Err(err) = crate::macnet::sync_mac_ethernet(root) {
+            eprintln!("fwprep: cannot set macOS's Ethernet address: {err}");
+        }
+        if let Err(err) = crate::macos::refresh_mac_click_to_show_desktop(root) {
+            eprintln!("fwprep: cannot turn off click to show the desktop: {err}");
+        }
+        crate::macos::prefer_mac_login_jpeg(root)?;
+        crate::macos::refresh_mac_login_hint(root)?;
+        crate::macos::refresh_mac_setuid_modes(root)?;
+        return crate::macos::refresh_mac_default_wallpaper(root);
     }
     let watch = is_watch(root);
     if !watch && !island_fill.is_empty() {
@@ -1982,6 +1999,17 @@ mod tests {
             write_xml_plist(root.join("System/Library/LaunchAgents").join(name), &agent_spec(label)).unwrap();
         }
 
+        // Simulate a legacy desktop-init.rb + backdrop agent left over from an older root so
+        // prepare_macos_data verifies their cleanup.
+        mkdir_all(root.join("Library/Application Support/iDroid"), 0o755).unwrap();
+        write_file(root.join("Library/Application Support/iDroid/desktop-init.rb"), b"#!/usr/bin/ruby\n", 0o755)
+            .unwrap();
+        write_xml_plist(
+            root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"),
+            &agent_spec("dev.idroid.macos.desktop"),
+        )
+        .unwrap();
+
         // Simulate Android Zygote's umask 0077.
         let _guard = UmaskGuard::set(0o077);
 
@@ -1995,14 +2023,19 @@ mod tests {
             ("private/var/db", 0o755),
             ("private/var/db/.AppleSetupDone", 0o644),
             ("Library/Preferences/com.apple.windowserver.plist", 0o644),
-            ("Library/Application Support/iDroid/desktop-init.rb", 0o755),
             ("private/var/db/dslocal/nodes/Default/users/darwin.plist", 0o600),
+            ("private/var/db/dslocal/nodes/Default/groups/admin.plist", 0o644),
         ] {
             let perm = fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o777;
             assert_eq!(perm, want, "{rel} mode = {perm:#o}, want {want:#o}");
         }
 
-        // Verify 8-bit framebuffer prefs.
+        // Legacy Ruby desktop backdrop script and agent must be removed (replaced by native WallpaperAgent).
+        assert!(!root.join("Library/Application Support/iDroid/desktop-init.rb").exists());
+        assert!(!root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
+        assert!(!root.join("Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
+
+        // Verify 8-bit framebuffer prefs (including S24 Ultra software cursor invariant).
         let ws_val =
             unmarshal(&fs::read(root.join("Library/Preferences/com.apple.windowserver.plist")).unwrap()).unwrap();
         let ws = ws_val.as_dictionary().unwrap();
@@ -2024,13 +2057,10 @@ mod tests {
         assert!(!other.contains_key("RunAtLoad"));
         assert!(!other.contains_key("KeepAlive"));
         assert!(!other.contains_key("LaunchEvents"));
-        let desktop = read_agent("dev.idroid.macos.desktop.plist");
-        assert!(desktop.contains_key("KeepAlive"));
-        assert!(!root.join("Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
 
         let cache_doc = unmarshal(&fs::read(root.join("System/Library/xpc/launchd.plist")).unwrap()).unwrap();
         let lds = cache_doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
-        assert!(lds.contains_key("/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"));
+        assert!(!lds.contains_key("/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"));
         assert!(!lds.contains_key("/System/Library/LaunchAgents/com.apple.Siri.plist"));
         let cached_finder =
             lds.get("/System/Library/LaunchAgents/com.apple.Finder.plist").and_then(Value::as_dictionary).unwrap();
@@ -2063,9 +2093,10 @@ mod tests {
     }
 
     // Verifies that `fwprep job` re-prunes an older macOS root from its .orig backup under
-    // Android's umask 0077, strips newly disabled daemons/agents (including daemon-side
-    // PowerUIAgent, airportd, replayd, and axassetsd), preserves the desktop backdrop agent,
-    // stamps .launchd.pruned, and skips subsequent runs once current.
+    // Android's umask 0077, strips newly disabled daemons/agents (PowerUIAgent, replayd, and
+    // axassetsd), keeps airportd enabled for the Android Wi-Fi bridge, removes the legacy
+    // Ruby desktop backdrop agent/script, stamps .launchd.pruned, and skips subsequent runs
+    // once current.
     #[test]
     fn test_refresh_mac_launchd_prunes_once() {
         use crate::macos::MAC_LAUNCHD_PRUNE_VERSION;
@@ -2153,7 +2184,6 @@ mod tests {
         let doc = unmarshal(&fs::read(&cache_path).unwrap()).unwrap();
         let lds = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
         for removed in [
-            "/System/Library/LaunchDaemons/com.apple.airportd.plist",
             "/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
             "/System/Library/LaunchAgents/com.apple.replayd.plist",
             "/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
@@ -2161,8 +2191,13 @@ mod tests {
             assert!(!lds.contains_key(removed), "expected {removed} pruned from launchd.plist");
         }
         assert!(lds.contains_key("/System/Library/LaunchDaemons/com.apple.WindowServer.plist"));
+        assert!(
+            lds.contains_key("/System/Library/LaunchDaemons/com.apple.airportd.plist"),
+            "airportd must remain enabled for macOS Wi-Fi"
+        );
         assert!(lds.contains_key("/System/Library/LaunchAgents/com.apple.Finder.plist"));
-        assert!(root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
+        assert!(!root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
+        assert!(!root.join("Library/Application Support/iDroid/desktop-init.rb").exists());
         assert!(!root.join("System/Library/LaunchAgents/com.apple.replayd.plist").exists());
 
         // Second run with matching stamp must be a no-op (overwrite launchd.plist with sentinel and ensure untouched).
