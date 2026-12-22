@@ -1,15 +1,15 @@
-From fa187a218d6c24569ef5fcb683a6d8cb63e30db7 Mon Sep 17 00:00:00 2001
+From 7b0b5040ff4abb4d22258d4563545e414a69c802 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Tue, 22 Dec 2026 16:36:10 +0530
 Subject: [PATCH] NativeAdrenoMetalV2: sample two-plane RGB IOSurfaces (formats
  540-542) through a GPU conversion
 
 ---
- .../NativeAdrenoMetalV2.mm                    | 147 ++++++++++++++++++
- 1 file changed, 147 insertions(+)
+ .../NativeAdrenoMetalV2.mm                    | 170 ++++++++++++++++++
+ 1 file changed, 170 insertions(+)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index b2d841d..1638c10 100644
+index b2d841d..9f170e0 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -38527,6 +38527,32 @@ static inline Class nm_v2_device_superclass(void) {
@@ -45,7 +45,7 @@ index b2d841d..1638c10 100644
  @implementation NMV2DeviceMethods
  
  - (BOOL)respondsToSelector:(SEL)selector {
-@@ -40670,6 +40696,124 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -40670,6 +40696,147 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      return props;
  }
  
@@ -53,9 +53,12 @@ index b2d841d..1638c10 100644
 +    static const char *const kMethod = "newTextureWithDescriptor:iosurface:plane:";
 +    const OSType fourcc = IOSurfaceGetPixelFormat(iosurface);
 +    const uint8_t rangeTag = (uint8_t)(fourcc & 0xFFu);
-+    // Only linear 8-bit bi-planar layouts ('420v', '422f', '444v', ...); Apple's compressed '&...' forms
-+    // cannot be read as plain planes.
-+    if ((fourcc >> 24) == '&' || (rangeTag != 'v' && rangeTag != 'f')) {
++    // CoreAnimation's own two-plane RGB surfaces carry '_RB0' / '_RB2' / '_RB4' (0x5F5242xx), read here as
++    // full range.
++    const BOOL caSurface = (fourcc & 0xFFFFFF00u) == 0x5F524200u;
++    // Otherwise only linear 8-bit bi-planar layouts ('420v', '422f', '444v', ...); Apple's compressed '&...'
++    // forms cannot be read as plain planes.
++    if (!caSurface && ((fourcc >> 24) == '&' || (rangeTag != 'v' && rangeTag != 'f'))) {
 +        nm_v2_log_nil_tex(kMethod, "two_plane_rgb_fourcc", desc, 0, (int32_t)fourcc);
 +        return nil;
 +    }
@@ -131,7 +134,7 @@ index b2d841d..1638c10 100644
 +    }
 +
 +    // BT.709, as Reims' conversion uses for these formats; video range unless the fourcc ends in 'f'.
-+    const BOOL full = (rangeTag == 'f');
++    const BOOL full = caSurface || (rangeTag == 'f');
 +    const float k[8] = {
 +        full ? 0.0f : 16.0f / 255.0f, full ? 1.0f : 255.0f / 219.0f,
 +        128.0f / 255.0f, full ? 1.0f : 255.0f / 224.0f,
@@ -160,9 +163,29 @@ index b2d841d..1638c10 100644
 +        return nil;
 +    }
 +    if (g_nm_v2_two_plane_rgb_logs.fetch_add(1u, std::memory_order_relaxed) < 4u) {
-+        nm_v2_oslog_err("two-plane RGB texture converted: mtlFmt=%lu fourcc=%#x %lux%lu chroma=%zux%zu",
++        // The range of the stored codes (every 7th byte of each plane) tells video from full range.
++        unsigned lo[2] = {255u, 255u};
++        unsigned hi[2] = {0u, 0u};
++        size_t rowBytes[2] = {0u, 0u};
++        if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
++            for (size_t p = 0; p < 2; ++p) {
++                const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(iosurface, p);
++                rowBytes[p] = IOSurfaceGetBytesPerRowOfPlane(iosurface, p);
++                const size_t rowUsed = IOSurfaceGetWidthOfPlane(iosurface, p) * (p ? 2u : 1u);
++                const size_t rows = IOSurfaceGetHeightOfPlane(iosurface, p);
++                for (size_t r = 0; base && rowBytes[p] >= rowUsed && r < rows; r += 7u) {
++                    for (size_t b = 0; b < rowUsed; b += 7u) {
++                        lo[p] = std::min<unsigned>(lo[p], base[r * rowBytes[p] + b]);
++                        hi[p] = std::max<unsigned>(hi[p], base[r * rowBytes[p] + b]);
++                    }
++                }
++            }
++            IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++        }
++        nm_v2_oslog_err("two-plane RGB texture converted: mtlFmt=%lu fourcc=%#x %lux%lu chroma=%zux%zu "
++                        "bpr=%zu/%zu luma=%u..%u chroma=%u..%u",
 +                        (unsigned long)desc.pixelFormat, (unsigned)fourcc, (unsigned long)desc.width,
-+                        (unsigned long)desc.height, w1, h1);
++                        (unsigned long)desc.height, w1, h1, rowBytes[0], rowBytes[1], lo[0], hi[0], lo[1], hi[1]);
 +    }
 +    return out;
 +}
@@ -170,7 +193,7 @@ index b2d841d..1638c10 100644
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                   iosurface:(IOSurfaceRef)iosurface
                                       plane:(NSUInteger)plane {
-@@ -40689,6 +40833,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -40689,6 +40856,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "plane_oob", desc, 0, (int32_t)plane);
          return nil;
      }

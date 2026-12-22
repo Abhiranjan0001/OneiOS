@@ -290,7 +290,13 @@ them (only `R8_G8B8_2PLANE_420` returning raw codes), so V2 views the luma plane
 and one compute dispatch writes an RGBA8Unorm texture, BT.709 like Reims, video or full range from the surface's
 fourcc. It runs once per import and waits for completion, since the texture can be sampled from another queue right
 away. Limit: a surface written after import is not converted again; the surfaces seen are read-only in backboardd
-(likely decoded images). Compressed `&...` fourccs are still refused (`two_plane_rgb_fourcc`). Not yet run.
+(likely decoded images). Compressed `&...` fourccs are still refused (`two_plane_rgb_fourcc`).
+
+First run (bundle `2d1c1ca9`): all 95 surfaces were refused as `two_plane_rgb_fourcc rc=1599226420`, fourcc
+`_RB4` (0x5F524234), not a CoreVideo `444v`/`444f`. It is CoreAnimation's own surface type for these formats, so the
+patch now reads `_RB0`/`_RB2`/`_RB4` as full-range planes and logs the range of the stored codes, to confirm the range
+on the next run. Bench of that run (still refusing): 32.4 busy fps, worst gap 19.3 s, SoC max 76.1 C; no dispatch
+refusals and no `MTLBinaryArchive` error other than the one at start.
 
 **Screenshots under V2.** The PNG iOS writes is not white but empty: every pixel 0 with alpha 0 (72 KB against
 4.4 MB under Reims), so nothing reached the surface the screenshot reads. iOS's log, read with its strings resolved
