@@ -228,3 +228,14 @@ returns why it refuses (`memobj::GpuRefusal`: range, unmapped, free pages, no ac
 executable or unreadable, other shared or file memory, no memory file), and iKernel logs the first refusal of each
 kind with the address and host protection: `NativeAdreno guest buffer refused: <why> at <addr>+<len> (host prot
 <prot>)`.
+
+**V2 against Reims, same morning, same bench (tap, fast unlock, Settings, Photos, pages; SoC 38-44 C at start).**
+V2 with 81a78460: 60.2 and 55.9 busy fps (worst gaps 3.8 s and 4.1 s, SoC max 60.7 C and 63.9 C; Settings opened);
+69.6 earlier with 690a7fc0. Reims: 50.0 and 51.8 busy fps (worst gaps 3.7 s, SoC max 73.0 C and 72.6 C). Runs that
+missed the unlock (V2 35.8 and 35.1, Reims 61.6 with a 20.9 s gap) are left out. V2 is 10 to 20 percent ahead and
+runs cooler; iOS's own screenshots are still white under V2, and V2's `op=11` emit failures remain.
+
+**With 4a9e7c70.** The refusal read `other shared or file memory at 0x5032f0000+0x3e8000 (host prot 1)`: a
+copy-on-write snapshot of a memory entry (`r--p` of its `.ikernel-shm` file; another task's bytes). The next change
+moves such a snapshot into the sealed memory file too, with the guest's own protection (`logical_prot`), ending
+its snapshot tracking as any overwrite does: one copy per buffer, after which the CPU and the GPU see the same pages.

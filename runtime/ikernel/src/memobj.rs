@@ -2471,7 +2471,8 @@ pub fn map_entry(
 /// UniXNU's driver). Whole 4 KiB host pages of one mapping that is not executable, either:
 /// - a writable Mach memory entry (its file in `/.ikernel-shm/`, which only ever grows), realized first if it is
 ///   still a pending remote map (`---p` until touched; another task's layer backing handed to backboardd), or
-/// - private anonymous memory, moved into a sealed memory file of its own in place (`vm::make_shareable_file`).
+/// - private anonymous memory or a copy-on-write snapshot of a memory entry (`r--p` of its file), moved into a
+///   sealed memory file of its own in place (`vm::make_shareable_file`).
 ///
 /// Otherwise the reason, with the host protection found at `addr` (-1 if none).
 pub fn gpu_backing(addr: u64, len: u64) -> Result<(std::os::fd::OwnedFd, u64), (GpuRefusal, c_int)> {
@@ -2512,10 +2513,22 @@ pub fn gpu_backing(addr: u64, len: u64) -> Result<(std::os::fd::OwnedFd, u64), (
         // SAFETY: fd was just opened and is owned by nothing else.
         return Ok((unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }, mi.offset + (addr - mi.lo)));
     }
+    let mut prot = mi.prot;
     if mi.path[0] != 0 && mi.path[0] != b'[' {
-        return refuse(GpuRefusal::Shared);
+        let path = &mi.path[..mi.path.iter().position(|&b| b == 0).unwrap_or(mi.path.len())];
+        if find(path, kMemTag).is_none() {
+            return refuse(GpuRefusal::Shared);
+        }
+        // A copy-on-write snapshot of a memory entry (another task's image or layer bytes): its pages become this
+        // task's own, in the memory file, with the protection the guest gave them; the snapshot's tracking ends,
+        // as at any overwrite of the range.
+        prot = logical_prot(addr, mi.prot);
+        if prot & PROT_EXEC != 0 {
+            return refuse(GpuRefusal::Protection);
+        }
+        on_unmap(addr, len);
     }
-    vm::make_shareable_file(addr, len, mi.prot).map(|file| (file, 0)).ok_or((GpuRefusal::File, mi.prot))
+    vm::make_shareable_file(addr, len, prot).map(|file| (file, 0)).ok_or((GpuRefusal::File, prot))
 }
 
 /// Why `gpu_backing` refused a range (its value names a bit of a log-once mask).
@@ -2533,7 +2546,7 @@ pub enum GpuRefusal {
     Spans = 4,
     /// Executable or unreadable.
     Protection = 5,
-    /// Shared memory that is no writable memory entry, or a file mapping.
+    /// Shared memory that is no writable memory entry, or a file mapping that is no memory entry.
     Shared = 6,
     /// The memory file could not be opened or made.
     File = 7,
