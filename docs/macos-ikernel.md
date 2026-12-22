@@ -123,6 +123,12 @@ downloads the four IPSW members with `remotezip`, needs 65 GB free on `/data`, a
   refused with "update the runtime".
 - `--local` passes the script's `@@STEP` lines straight to its output, so the app shows each step while the
   download and fwprep run.
+- macOS needs the runtime's `lib/guest-mac/` with `reims-graphics.bundle` (GPU), `iDroidAudio.driver` (sound) and
+  `idroid-dns` (name lookup). `idroid-mac-input` is optional. They build only on a macOS host, so a Linux-only
+  runtime has none. Before it downloads anything, `prepare-macos` refuses such a runtime and names the missing
+  parts. `--guest-mac DIR` from a computer needs the same three. The release job runs
+  `.github/scripts/check-mac-guest.sh` on the package: a missing part is a warning and a line in the job summary,
+  and with `ONEIOS_REQUIRE_MAC_GUEST=1` it fails the job.
 
 ## 5. Safety and Validation Notes
 
