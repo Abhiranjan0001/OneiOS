@@ -276,6 +276,15 @@ Patch `0007-v2-probe-threadgroup-corruption.patch` bisects: V2 checks the bundle
 a record built from a bad size; neither firing puts the write after the record is built. (One boot with it staged
 hung in launchd after corecrypto's self-test, before backboardd started; the next boot was fine.)
 
+**With bbe14723 and 0007** (iKernel `5ae81bd0`, bundle `9d70b070`): no `guest buffer refused` at all, and in the 67 s
+V2 logged before its 96-message cap no dispatch was refused and neither probe fired; the boot before showed the first
+refusal 13 s in. So the address in the threadgroup size most likely came through the buffer iKernel refused to share
+on its second import (not proven: the cap hides what came after). The cap was filled instead by 95
+`newTextureWithDescriptor:iosurface:plane: -> nil (iosurface_unsupported_fmt_or_dims ... mtlFmt=542 ...)`, read-only
+textures of 544 x 544, 544 x 256 and 256 x 256: Metal format 542 is Apple's two-plane `RGB8_444_2P` (540 is
+`RGB8_420_2P`; see [gpu.md](gpu.md) for Reims' handling), which V2 does not map. Bench: 28.1 busy fps, worst gap
+27.5 s, SoC max 67.8 C.
+
 **Screenshots under V2.** The PNG iOS writes is not white but empty: every pixel 0 with alpha 0 (72 KB against
 4.4 MB under Reims), so nothing reached the surface the screenshot reads. iOS's log, read with its strings resolved
 (`ioslog show ... --dyld-cache <root>/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e`),
