@@ -20,20 +20,20 @@ and two after it.
  3 files changed, 61 insertions(+), 2 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 02f447a..5587b2c 100644
+index 779c2131..ef4d3cb3 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2509;
-+pub const SEMANTICS_VERSION: u32 = 2510;
+-pub const SEMANTICS_VERSION: u32 = 2510;
++pub const SEMANTICS_VERSION: u32 = 2511;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/fragment/input.rs b/crates/metal2vulkan/src/lower/fragment/input.rs
-index 26b6bd0..185ddf5 100644
+index 26b6bd0e..185ddf51 100644
 --- a/crates/metal2vulkan/src/lower/fragment/input.rs
 +++ b/crates/metal2vulkan/src/lower/fragment/input.rs
 @@ -191,8 +191,13 @@ pub(crate) fn color_texel<'c>(
@@ -52,7 +52,7 @@ index 26b6bd0..185ddf5 100644
              fb.vector_shuffle(t, t, &[2, 1, 0, 3])?
          } else {
 diff --git a/crates/metal2vulkan/src/tests/engine_fragment.rs b/crates/metal2vulkan/src/tests/engine_fragment.rs
-index 7c0b2fe..e837e99 100644
+index 7c0b2fef..e837e994 100644
 --- a/crates/metal2vulkan/src/tests/engine_fragment.rs
 +++ b/crates/metal2vulkan/src/tests/engine_fragment.rs
 @@ -614,6 +614,60 @@ fn xr_srgb_blend_and_color_input_share_the_fetch_plan() {
