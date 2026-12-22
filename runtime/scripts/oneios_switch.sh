@@ -601,18 +601,12 @@ clocks_top_pick() {
     S26_SOC_POLICY=0
     ci=$HOST_INFO
     if [ "${ENGINE:-xnu}" = ikernel ]; then
-        # Keep the native default on other devices.
-        # S26 Ultra may opt into the existing One UI ceilings.
+        # S26 Ultra (SM-S948B) opts into the SoC thermal policy alongside One UI ceilings.
         case "$ci" in
             "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui "*)
                 if [ "$(getprop ro.product.model)" = SM-S948B ]; then
                     S26_SOC_POLICY=1
                 fi
-                ;;
-            *)
-                CLOCKS_TOP=hardware
-                echo "CPU clock ceiling: clocks-top=hardware (engine=ikernel: uncapped CPU and GPU clocks)"
-                return 0
                 ;;
         esac
     fi

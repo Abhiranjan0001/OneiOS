@@ -402,15 +402,27 @@ pick_clocks ikernel 'host-info: device=galaxy-s26-ultra takeover=yes clocks-top=
 contains 'CPU clock ceiling: clocks-top=oneui'
 contains 'S26_SOC_POLICY=0'
 pick_clocks ikernel 'host-info: device=galaxy-s25-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S938B)' SM-S938B ||
-    fail 'S25 iKernel host-info failed'
+    fail 'S25 Ultra iKernel clocks-top=oneui host-info failed'
+contains 'CPU clock ceiling: clocks-top=oneui'
+contains 'S26_SOC_POLICY=0'
+pick_clocks ikernel 'host-info: device=galaxy-s25 takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S931B)' SM-S931B ||
+    fail 'S25 iKernel clocks-top=oneui host-info failed'
+contains 'CPU clock ceiling: clocks-top=oneui'
+contains 'S26_SOC_POLICY=0'
+pick_clocks ikernel 'host-info: device=galaxy-s24-ultra takeover=yes takeover-display=drm (matched by ro.product.model=SM-S928B)' SM-S928B ||
+    fail 'S24 Ultra iKernel clocks-top=hardware host-info failed'
 contains 'CPU clock ceiling: clocks-top=hardware'
+contains 'S26_SOC_POLICY=0'
+pick_clocks ikernel 'host-info: device=galaxy-s24-ultra takeover=yes clocks-top=oneui takeover-display=drm (matched by ro.product.model=SM-S928B)' SM-S928B ||
+    fail 'S24 Ultra iKernel explicit clocks-top=oneui host-info failed'
+contains 'CPU clock ceiling: clocks-top=oneui'
 contains 'S26_SOC_POLICY=0'
 pick_clocks hosted 'host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S948B)' SM-S948B ||
     fail 'hosted S26 host-info failed'
 contains 'CPU clock ceiling: clocks-top=oneui'
 contains 'S26_SOC_POLICY=0'
 cleanup
-echo 'S26 thermal test: pass (clock policy is scoped to SM-S948B iKernel)'
+echo 'S26 thermal test: pass (clocks-top=oneui respected under iKernel; S26_SOC_POLICY scoped to SM-S948B iKernel)'
 
 add_gpu_nodes() {
     mkdir -p "$FIXTURE/sys/kernel/gpu" "$FIXTURE/sys/class/kgsl/kgsl-3d0"
