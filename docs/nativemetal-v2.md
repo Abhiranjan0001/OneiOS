@@ -199,4 +199,15 @@ the window server, before V2 loads. The V2 errors in iOS's log are the same kind
   8 to 22 per boot: V2's own PM4 encoder refuses command 11 of a full-screen pass. Not ours; not fixed yet.
 - About 3,800 `com.apple.coreanimation:Metal` errors per boot, as many in the working boots.
 
-Whether the passcode lock itself, not V2, keeps the sessions at the Lock Screen is checked next under Reims.
+The Lock Screen was not V2's: under Reims (boot E49F7BC0, same morning) the same injected swipe
+(`50 99.9 -> 50 30` in 500 ms) left iPadOS on the Lock Screen three times, while iOS logged each touch. A tap,
+then a fast, long swipe (`50 97 -> 50 10` in 250 ms) opened the Home Screen at once. The scripted unlock now uses
+that gesture; the sessions above are to be judged again with it.
+
+**With 690a7fc0's iKernel (V2 compositor, same gpu-host, 2026-12-22 06:07 UTC).** iKernel logged
+`NativeAdreno IOSurface guest memory moved into a file for the GPU`; no 4 KiB import was refused any more. The
+new unlock opened the Home Screen and the bench ran Settings (`--proc Preferences`: 64 lines): 2267 frames in
+47.3 s, 27 busy seconds at **69.6 fps**, worst gap 2.1 s (19.5 s in the run before the fix), 0 refused presents,
+SoC 55.0 C average, 67.4 C max. Still refused: 16 imports of 4,096,000 bytes and three of 16 KiB and 80 KiB
+(`guest backing rejected`), which `memobj::gpu_backing` turns down (a range already shared, or more than one
+mapping); and V2's own `op=11` emit failures (27 `CB complete error`). iOS's screenshots are still white under V2.
