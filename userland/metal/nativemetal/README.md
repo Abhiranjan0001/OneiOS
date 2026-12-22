@@ -62,6 +62,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    on both CP threads (KGSL `CP: AHB bus error`s at 0x8e04 and 0x8e07 on the Tab S9's Adreno 740).
 10. `0010-two-plane-rgb-refresh.patch`: a two-plane RGB texture converted at import (patch 0008) is converted again,
    at the next command buffer commit, whenever its IOSurface's seed has moved, instead of keeping its first contents.
+11. `0011-pm4-fb-fetch-raster-order.patch`: every draw that reads the framebuffer (`[[color(n)]]`) runs with
+   `GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP`, as Metal's raster-ordered framebuffer fetch needs; before,
+   only raster-order-feedback passes and UBWC targets had it.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

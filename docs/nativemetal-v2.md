@@ -463,3 +463,11 @@ sysmem from the attachment, a pass that cannot pack fails rather than drawing), 
 `GRAS_SC_CNTL.single_prim_mode` (A740 has `has_coherent_ubwc_flag_caches`, so Turnip too uses `FLUSH_PER_OVERLAP`
 in both modes). Next, on the tablet: `ikernel-native-metal-env=NATIVE_METAL_PREFER_SYSMEM_1X=1` and then
 `NATIVE_METAL_PREFER_GMEM_1X=1` with a Lock Screen screenshot each, to tell which of the two paths reads wrong.
+
+One gap found by reading, against Metal rather than Turnip: Metal's framebuffer fetch is raster-ordered with no
+barrier, between the primitives of one draw too. V2 puts a barrier between draws that may overlap (by scissor), but
+inside a draw the only guarantee is `GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP`, and V2's per-draw toggle
+gave it only to raster-order-feedback passes and to framebuffer reads of UBWC targets. A LINEAR target, or a GMEM
+pass (whose preamble keeps `NO_FLUSH`), read stale pixels where one draw's primitives overlap: the stray bars
+through the date, and plausibly the menu. Patch 0011 gives every framebuffer-reading draw the flush and leaves
+other draws at `NO_FLUSH`. `pm4_a740_test` passes (WSL); not yet booted.

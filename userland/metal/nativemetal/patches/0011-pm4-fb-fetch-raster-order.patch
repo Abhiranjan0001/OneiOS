@@ -1,0 +1,44 @@
+From 62dba810d90d99ec6a2de262c31fd13e55f9763d Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 03:21:27 +0530
+Subject: [PATCH] pm4-a740: single-primitive flush for every draw that reads
+ the framebuffer
+
+Metal's [[color(n)]] framebuffer fetch is raster-ordered without barriers, inside one draw too. The per-draw
+GRAS_SC_CNTL toggle gave FLUSH_PER_OVERLAP only to raster-order-feedback passes and to framebuffer reads of UBWC
+targets, so on LINEAR targets (and in GMEM, where the preamble keeps NO_FLUSH unless the pass is raster-order
+feedback) overlapping primitives of one draw read stale pixels: CoreAnimation's vibrant text and glass on the
+Tab S9. Draws that read the framebuffer now always flush per overlap (Turnip's mode for
+VK_EXT_rasterization_order_attachment_access); draws that do not keep NO_FLUSH.
+---
+ cpp/pm4-a740/src/emitter.cpp | 14 ++++++++------
+ 1 file changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 9543177..c7de036 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2474,12 +2474,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     }
+                 }
+                 if (!record_only && !pstate.binning_only) {
+-                    // SYSMEM passes emit explicit FB-fetch barriers before every FB-fetch draw.
+-                    // FLUSH_PER_OVERLAP_AND_OVERWRITE is only needed for explicit raster-order
+-                    // feedback or UBWC flag-cache coherence during FB-fetch draws (LINEAR targets
+-                    // have no UBWC flag buffer, and non-FB-fetch quads never self-read).
+-                    const bool want_flush =
+-                        pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
++                    // Metal's [[color(n)]] framebuffer fetch is raster-ordered with no barrier: a
++                    // fragment sees what every earlier primitive wrote to its pixel, inside one draw
++                    // too (CoreAnimation's vibrant text: overlapping glyph quads in one draw). The
++                    // barriers between draws cannot give that, so every draw that reads the
++                    // framebuffer runs with the single-primitive flush (Turnip's mode for
++                    // VK_EXT_rasterization_order_attachment_access); draws that do not read it keep
++                    // NO_FLUSH. Before, LINEAR targets read stale pixels where primitives overlapped.
++                    const bool want_flush = pstate.pass_raster_order_feedback || reads_fb;
+                     if (want_flush != pstate.single_prim_flush_active) {
+                         const auto fb_prim_mode =
+                             dst_writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+-- 
+2.56.1.windows.2
+
