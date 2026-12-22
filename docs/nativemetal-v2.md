@@ -381,3 +381,19 @@ The new GPU host alone (with the previous iKernel) ran the bench at 57.2 and 55.
 (`bench-hostonly-1`/`2`), so the hang was in iKernel. Those two hooks are gone (the swap already waits for V2's events,
 which V2 signals after its fence wait, which now completes the handoffs first), and handoffs run with no NativeAdreno
 lock held, one thread per client at a time.
+
+On the tablet (`c4d02ea1`, 2026-12-22, phone-booted): no hang; backboardd drew from boot and idled at about one
+frame a second. It is not faster. Busy fps over one-second windows (at least 30 frames), the bench with its unlock
+step (`prof-bench.sh`), two runs each, all four pairings booted the same evening:
+
+| iKernel + GPU host | Busy fps | SoC average |
+|---|---|---|
+| before (5ae81bd0 + fc2ce48b) | 59.7 / 64.9 | 46.5 / 56.1 C |
+| before + new host | 57.2 / 55.5 | 47.2 / 56.2 C |
+| new + before host | 61.1 / 61.1 | 51.9 / 51.7 C |
+| new + new (`c4d02ea1`) | 58.0 / 59.3 | 42.2 / 50.2 C |
+
+The spread is within the run-to-run noise: taking the fence waits off backboardd's render thread did not move it, so
+they were not what holds V2 near 60. The earlier V2 and Reims runs measured the same way give 72 to 76 and 81 to 84,
+but they ran in other sessions without the unlock step; a same-session Reims pair is needed before comparing.
+Logs: `bench-c4d0-*`, `bench-c4d0-oldhost-*`, `bench-pre-cd97-*`, `bench-hostonly-*`.
