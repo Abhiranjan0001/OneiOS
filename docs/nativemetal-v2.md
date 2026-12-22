@@ -400,3 +400,11 @@ but they ran in other sessions without the unlock step. Reims the same night (th
 at 90 or more, SoC 58.0 / 53.9 C). So V2 in backboardd is about 10 fps behind Reims, and rarely reaches 90 a second
 where Reims does. Logs: `bench-c4d0-*`, `bench-c4d0-oldhost-*`, `bench-pre-cd97-*`, `bench-hostonly-*`,
 `bench-reims-same-*`.
+
+The tablet logs of the `c4d02ea1` runs show what the deferred handoff broke: the GPU host refused buffer frees
+(`native-adreno refused: method 4 -> 0xe00002d5`, `Device or resource busy`) 25 and 7 times in two runs, and 8 times
+with the earlier host; the iKernel before it had none. `free_bo` (and closing a queue) needs every submission so far
+to have retired, and checked without waiting: with submits that no longer wait for the GPU, a buffer freed right
+after its last frame found the GPU busy. V2 then keeps the buffer's GPU address taken, or reuses it while the old
+buffer is still mapped there (stale or missing textures, a guess for the glass and dock artifacts). Now the free
+waits up to a second for that work to retire (`IDLE_WAIT_NS`, `native_adreno_kgsl.rs`).

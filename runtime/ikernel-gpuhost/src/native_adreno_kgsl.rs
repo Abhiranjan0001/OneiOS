@@ -437,7 +437,12 @@ impl RealKgslBackend {
     }
 }
 
+/// How long freeing a buffer or closing a queue waits for the GPU work already submitted to retire. Submits return
+/// before the GPU runs them, so the GPU is usually still busy when the guest frees a buffer it used in the last frame.
+const IDLE_WAIT_NS: u64 = 1_000_000_000;
+
 impl RealKgslBackend {
+    /// Waits (up to `IDLE_WAIT_NS` for each context) until every submission so far, or `only_ctx`'s, has retired.
     fn ensure_idle(&mut self, only_ctx: Option<u32>) -> io::Result<()> {
         if self.faulted_submit {
             return Err(io::Error::from_raw_os_error(libc::EIO));
@@ -450,7 +455,7 @@ impl RealKgslBackend {
             }
         }
         for fence in latest.into_values() {
-            if !self.wait_fence(fence, 0)? {
+            if !self.wait_fence(fence, IDLE_WAIT_NS)? {
                 return Err(io::Error::from_raw_os_error(libc::EBUSY));
             }
         }
