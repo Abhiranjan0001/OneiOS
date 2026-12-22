@@ -418,5 +418,9 @@ over a Home Screen left in portrait. The session's logs were clean (no refusal, 
 had 133 `kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e07` in ten minutes: a write to
 `RB_CCU_CNTL` (0x8e07, a register command streams may write: `CMD_REGS<A7XX>`) that the GPU's command processor
 could not complete. V2 writes it in each IB1's static init while both threads (`CP_SET_THREAD_BOTH`) are selected;
-the render-backend register belongs to BR. Patch 0009 writes it on BR alone. Whether the faulted writes caused the
-garbage is what the next tablet run shows (the error count, and the menu).
+the render-backend register belongs to BR. A first patch 0009 wrote it on BR alone (V2 run 51155468524): on the
+tablet the errors went on, 232 at 0x8e07 and now 108 at `RB_DBG_ECO_CNTL` (0x8e04) in one boot and bench, with 0
+refused and 0 failed submits. Turnip (Mesa's `tu6_init_static_regs`, read from the pinned `mesa-unixnu`) writes
+`RB_CCU_CNTL` on both threads after a WFI, as V2 did, but guards `RB_RBP_CNTL`, `RB_DBG_ECO_CNTL` and
+`RB_UNKNOWN_8E09` with `CP_COND_REG_EXEC(THREAD_MODE, BR)`, which V2 did not. Patch 0009 now does the same and leaves
+`RB_CCU_CNTL` where it was.

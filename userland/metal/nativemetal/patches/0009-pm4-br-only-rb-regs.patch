@@ -1,0 +1,49 @@
+From f31a9dfa8f07c8ad37c9a7396834ffbd1cf447e8 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 01:55:41 +0530
+Subject: [PATCH] pm4-a740: BR-only RB registers inside
+ CP_COND_REG_EXEC(THREAD_MODE, BR), as Turnip
+
+The IB1 static init writes RB_RBP_CNTL (0x8e01), RB_DBG_ECO_CNTL (0x8e04) and RB_UNKNOWN_8E09 with both CP
+threads selected. Turnip's tu6_init_static_regs guards them with CP_COND_REG_EXEC(THREAD_MODE, BR); on a Tab S9's
+Adreno 740 under KGSL the unguarded writes go with CP AHB bus errors (CP_RL_ERROR_DETAILS_0 0x10008e04/0x10008e07).
+---
+ cpp/pm4-a740/src/ib_writer.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 2fb8e6a..5bb1b40 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -2442,10 +2442,28 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+         RB_BIN_FOVEAT(A7XX, .dword = 0u),
+         RB_A2D_DEST_BUFFER_ARRAY_PITCH(A7XX, .dword = 0u),
+     };
++    // RB_RBP_CNTL, RB_DBG_ECO_CNTL and RB_UNKNOWN_8E09 belong to BR: on Adreno 740 under KGSL, written while both
++    // threads are selected, BV's half of the write is a CP AHB bus error (`CP_RL_ERROR_DETAILS_0 0x10008e04`).
++    // Turnip writes them inside CP_COND_REG_EXEC(THREAD_MODE, BR) (tu6_init_static_regs), and so does this.
++    const auto br_only = [](uint32_t reg) { return reg == 0x8e01u || reg == 0x8e04u || reg == 0x8e09u; };
+     for (const auto &r : static_pkt4) {
++        if (br_only(r.reg)) continue;
+         st = emit_reg32(r);
+         if (st != NM_EMIT_OK) return st;
+     }
++    {
++        const uint32_t cond_hdr[2] = {CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR, 0u};
++        st = emit_pkt7(CP_COND_REG_EXEC, cond_hdr, 2);
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t cond_dw_idx = word_count() - 1u;
++        const uint32_t cond_start_wc = word_count();
++        for (const auto &r : static_pkt4) {
++            if (!br_only(r.reg)) continue;
++            st = emit_reg32(r);
++            if (st != NM_EMIT_OK) return st;
++        }
++        patch_word(cond_dw_idx, word_count() - cond_start_wc);
++    }
+ 
+     const uint32_t uche_0e10_to_0e12[3] = {
+         0u,
+-- 
+2.56.1.windows.2
+
