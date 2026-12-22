@@ -51,6 +51,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 7. `0007-v2-probe-threadgroup-corruption.patch`: probes for where a dispatch's threadgroup size becomes an address:
    V2 checks its bundle right before the FFI (`dispatch bundle changed: ...`, dispatch dropped), and the plan marks a
    record built from an already bad size (bit 63 of `inline_args[4]`).
+8. `0008-v2-two-plane-rgb-iosurface-textures.patch`: IOSurface textures in Apple's two-plane RGB formats (540
+   `RGB8_420_2P`, 541 `RGB8_422_2P`, 542 `RGB8_444_2P`) are converted once, at import, by a small compute kernel
+   from their luma (R8) and chroma (RG8) planes into an RGBA8Unorm texture (BT.709, range from the fourcc), instead
+   of being refused. The first four conversions are logged (`two-plane RGB texture converted: ...`).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

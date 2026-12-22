@@ -285,6 +285,13 @@ textures of 544 x 544, 544 x 256 and 256 x 256: Metal format 542 is Apple's two-
 `RGB8_420_2P`; see [gpu.md](gpu.md) for Reims' handling), which V2 does not map. Bench: 28.1 busy fps, worst gap
 27.5 s, SoC max 67.8 C.
 
+Patch `0008-v2-two-plane-rgb-iosurface-textures.patch` takes these formats. A740's sampler has no conversion for
+them (only `R8_G8B8_2PLANE_420` returning raw codes), so V2 views the luma plane as R8 and the chroma plane as RG8,
+and one compute dispatch writes an RGBA8Unorm texture, BT.709 like Reims, video or full range from the surface's
+fourcc. It runs once per import and waits for completion, since the texture can be sampled from another queue right
+away. Limit: a surface written after import is not converted again; the surfaces seen are read-only in backboardd
+(likely decoded images). Compressed `&...` fourccs are still refused (`two_plane_rgb_fourcc`). Not yet run.
+
 **Screenshots under V2.** The PNG iOS writes is not white but empty: every pixel 0 with alpha 0 (72 KB against
 4.4 MB under Reims), so nothing reached the surface the screenshot reads. iOS's log, read with its strings resolved
 (`ioslog show ... --dyld-cache <root>/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e`),
