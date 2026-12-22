@@ -761,7 +761,7 @@ fn stage_source_tree(upstream: &Path, patches_dir: &Path, work: &Path, src: &Pat
         Command::new("git").arg("-C").arg(upstream).args(["rev-parse", "HEAD"]),
         "UniXNU-NativeMetal HEAD",
     )?;
-    let mut stamp_input = head.into_bytes();
+    let mut stamp_input = head.clone().into_bytes();
     for patch in &patches {
         stamp_input.extend_from_slice(&fs::read(patch)?);
     }
@@ -776,7 +776,9 @@ fn stage_source_tree(upstream: &Path, patches_dir: &Path, work: &Path, src: &Pat
         let _ = fs::remove_file(&stamp);
     } else if fs::read_to_string(&stamp).ok().as_deref().map(str::trim) != Some(wanted.as_str()) {
         checked(
-            Command::new("git").arg("-C").arg(src).args(["fetch", "-q", "--depth", "1", "origin"]),
+            // The pinned commit by name: the upstream checkout sits on a detached HEAD with no branch for a bare
+            // `fetch origin` to bring.
+            Command::new("git").arg("-C").arg(src).args(["fetch", "-q", "--depth", "1", "origin"]).arg(head.trim()),
             "refresh UniXNU-NativeMetal work tree",
         )?;
         checked(
