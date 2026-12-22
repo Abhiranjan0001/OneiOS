@@ -1,9 +1,11 @@
 # iKernel Thermal, CPU/GPU, and Memory Efficiency Pass
 
-**Validation status:** Host-tested only (not phone-booted yet). All measured speedups and memory
-reclaims below come from release-mode host benchmarks and unit tests comparing `main` (`3a000d4c5`)
-against this branch; on-device SoC, case, battery, and FPS numbers are projections to confirm on a
-phone boot.
+**Validation status:** Host-tested and phone-booted on Galaxy S24 Ultra (`SM-S928B`, `1440x3120@120 Hz`,
+`engine=ikernel`, `session-mode=takeover`, runtime `0.1.114-pr508`, V54 guest with `p1-2-v32`). All host
+benchmarks below come from release-mode Linux x86-64 runs (`main` `3a000d4c5` vs this branch); on-device
+S24 Ultra numbers come from a live 567.6 s session running `idle`, `lock-wake`, and 3-minute 120 Hz
+`stutter` benchmarks compared against the phone's immediately preceding `0.1.114` session (`287 s`).
+Other Snapdragon devices (S23/S25/S26) remain host-tested only.
 
 ## 1. Baseline Evidence (996 Tracker Sessions + Local Captures)
 
@@ -73,12 +75,45 @@ Measured on Linux x86-64 (`--release`), comparing unmodified `main` (`3a000d4c5`
 | `control_link` idle wakeups / duplicate thermal scans / flash writes per min | 30 / 30 / 60 | 4 / 0 / 0 | -87% wakeups, -100% idle flash writes |
 | `strips` eager idle threads at boot / leaked on drop | 6 eager / 6 leaked | 0 eager / 0 leaked | -6 idle threads, leak fixed |
 
-## 4. Projected On-Device Impact (Estimates; Not Phone-Booted Yet)
+## 4. Live Galaxy S24 Ultra Phone-Booted Benchmarks (`SM-S928B`)
 
-Based on the 996 tracker sessions and local `b11`/`b12` CPU profiles (to be confirmed on device):
+Staged stripped ARM64 release binaries (`ikernel`, `ikernel-gpuhost`, `xnuhost`, `oneios-tool`) plus
+`oneios_switch.sh` via `oneios-tool phone stage runtime-asis` (`0.1.114-pr508`) and booted iOS 27.2.1
+(`24B156`, `p1-2-v32`, `1440x3120@120 Hz`, `engine=ikernel`, `takeover`). First frame arrived in
+**+13.6 s** (vs +15.8 s on `0.1.114`).
 
-- **Galaxy S24 Ultra (SM8650):** Expected `soc_max` drop from 95.7 C -> ~68-78 C, `soc_avg` from 72.7 C -> ~48-58 C (35-42 C idle), `case_max` from 45.0 C -> ~36-40 C, discharge from 1265 mA -> ~700-900 mA, while sustaining 100-120 FPS interactive animations (full resolution and KGSL governor headroom preserved).
-- **Galaxy S25 Ultra / S26 / S23 / S23 Ultra:** Honoring `clocks-top=oneui` on profiles that set it, universal Turnip disk shader cache, SoC-aware KGSL floor relaxation, and the iKernel/bridge/fwprep reductions are expected to eliminate the 90-105 C boot wall and bring typical `case_max` into the 35-41 C range with 60-120 FPS sustained.
+| Session / Phase | SoC Avg | SoC Max | Case Max | Battery Max | FPS Med / Max (Dropped) | Host CPU Avg | `xnuhost` CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `0.1.114` post-boot (30-287 s) | 70.0 C | 92.6 C | 45.3 C | 39.7 C | 86.0 / 119.7 (0) | 285.9% | 8.1% (13% pk) |
+| **PR #508 post-boot (30-567 s)** | **47.5 C** | **71.2 C** | **37.1 C** | **31.3 C** | **113.3 / 120.0 (0)** | **261.4%** | **4.5% (6% pk)** |
+| PR #508 Boot (0-30 s) | 65.3 C | 95.3 C | 30.1 C | 24.2 C | 13.8 / 13.8 (0) | 525% | 3% |
+| PR #508 Settle (30-110 s) | 42.1 C | 48.6 C | 31.7 C | 26.0 C | 119.7 / 120.0 (0) | 268% | 5% |
+| PR #508 Idle bench (110-255 s) | **36.9 C** | **39.1 C** | **30.9 C** | 26.1 C | 119.6 / 120.0 (0) | 201% | 5.2% |
+| PR #508 Lock-wake bench (255-330 s) | 53.9 C | 63.3 C | 33.9 C | 28.2 C | 82.5 / 85.8 (0) | 281% | 4% |
+| PR #508 3-min 120 Hz Stutter (330-525 s) | 55.4 C | **71.2 C** | **37.1 C** | 30.9 C | **105.3 / 114.1 (0)** | 298% | **4%** |
+
+Live proof lines observed on device:
+- SoC-aware KGSL relaxation fired cleanly on the single +21.8 s boot spike (`Full -> Hot` at `soc=89.9 C`,
+  `Hot -> Critical` at `soc=95.3 C`, `bg backoff heavy` on 2,570 background threads), dropping SoC to
+  `48.6 C` by `+30 s` and returning KGSL to `Full` headroom at `+48.0 s` (`soc=44.4 C`), where it stayed
+  for the rest of the 9.5-minute run with zero `max_gpuclk` capping.
+- `xnuhost` CPU stayed flat at **4%** throughout 3 minutes of continuous 120 Hz touch swipes and app
+  open/close transitions (down from 8.1% avg / 13% peak on `0.1.114`).
+- Conditions caveat: the `0.1.114` baseline session started warmer (`38.6 C` case / `35.7 C` battery,
+  discharging on battery, interactive session), while the PR #508 run started cooler (`26.4 C` case /
+  `23.3 C` battery, USB plugged in at 100% Full, structured idle + lock-wake + 3-min stutter benchmarks).
+- Remaining optimization opportunities seen in the live log:
+  1. Static idle screen still composited at 120.0 FPS (`backboardd` ~57% + `ikernel-gpuhost` ~54%,
+     `201%` total host CPU) because `proc.rs` injects `CA_DISABLE_APT=1`; enabling idle CADisplayTimer /
+     APT downclocking would cut idle CPU further and pull idle SoC from ~37 C toward ~30-33 C.
+  2. One brief 5 s boot spike still hit `95.3 C` at `+21.8 s` (`cpu-2-1-1`) before the 5 s thermal poll
+     triggered `bg backoff` + KGSL `Critical`.
+
+### Projected On-Device Impact (Other Snapdragon Devices; Host-Tested Only)
+- **Galaxy S25 Ultra / S26 / S23 / S23 Ultra:** Honoring `clocks-top=oneui` on profiles that set it,
+  universal Turnip disk shader cache, SoC-aware KGSL floor relaxation, and the iKernel/bridge/fwprep
+  reductions are expected to eliminate the 90-105 C boot wall and bring typical `case_max` into the
+  35-41 C range with 60-120 FPS sustained.
 
 ## 5. Verification Commands
 
