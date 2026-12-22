@@ -1,0 +1,210 @@
+From c439c1fb714ed6666885827032f3f5fb5a7400b1 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 02:31:31 +0530
+Subject: [PATCH] NativeAdrenoMetalV2: convert two-plane RGB textures again
+ when their IOSurface's seed moves
+
+Patch 0008 converts CoreAnimation's '_RB4' two-plane surfaces into an RGBA8 copy once, at import. CoreAnimation
+keeps one texture per surface and reuses its surfaces for other layers' contents, so the copy went on showing what
+the surface held first: blocks of other layers in the blurred backdrop of glass (Calculator's mode menu, the dock).
+Each converted texture is now registered with its surface and seed; at each commit, a texture whose surface's seed
+has moved is converted again.
+---
+ .../NativeAdrenoMetalV2.mm                    | 147 +++++++++++++++++-
+ 1 file changed, 144 insertions(+), 3 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index fe4b5d7..32c07be 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -24187,6 +24187,8 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+     return lease;
+ }
+ 
++static void nm_v2_two_plane_refresh(void);
++
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+ - (id<MTLDevice>)device { return _device; }
+@@ -27437,6 +27439,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     [_waitCond unlock];
+ }
+ - (void)commit {
++    nm_v2_two_plane_refresh();
+     [self _waitForActiveEncodersBeforeCommit];
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+@@ -27591,6 +27594,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     [self commit];
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
++    nm_v2_two_plane_refresh();
+     [self _waitForActiveEncodersBeforeCommit];
+     static const BOOL sWsSyncCaw = []() -> BOOL {
+         const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
+@@ -38529,8 +38533,141 @@ static inline Class nm_v2_device_superclass(void) {
+ 
+ // Apple's private two-plane RGB formats (540 RGB8_420_2P, 541 RGB8_422_2P, 542 RGB8_444_2P) sample as RGB
+ // converted from luma and chroma planes; CoreAnimation hands backboardd such surfaces ('_RB4'). A740's sampler has
+-// no conversion for them, so they are converted once, at import, into an RGBA8Unorm texture.
++// no conversion for them, so they are converted at import into an RGBA8Unorm texture, and again whenever the
++// surface's seed has moved (its producer wrote it) when a command buffer is committed: CoreAnimation keeps one
++// texture per surface and reuses its surfaces, so a copy made once goes on showing what the surface held first.
+ static std::atomic<uint32_t> g_nm_v2_two_plane_rgb_logs{0};
++static std::atomic<uint32_t> g_nm_v2_two_plane_refresh_logs{0};
++
++@interface NMV2TwoPlaneSource : NSObject {
++@public
++    IOSurfaceRef _surface;
++    uint32_t _seed;
++    size_t _width;
++    size_t _height;
++}
++@end
++@implementation NMV2TwoPlaneSource
++- (void)dealloc {
++    if (_surface) CFRelease(_surface);
++}
++@end
++
++static std::mutex g_nm_v2_two_plane_mu;
++static NSMapTable<id<MTLTexture>, NMV2TwoPlaneSource *> *g_nm_v2_two_plane_sources;
++
++// Converts `iosurface`'s two planes into `dst` (width x height RGBA8), under a read-only lock. False when the planes
++// cannot be read as such; `seed` is the surface's seed under that lock.
++static BOOL nm_v2_two_plane_convert(IOSurfaceRef iosurface, size_t width, size_t height, uint32_t *dst,
++                                    uint32_t *seed) {
++    const OSType fourcc = IOSurfaceGetPixelFormat(iosurface);
++    const uint8_t rangeTag = (uint8_t)(fourcc & 0xFFu);
++    const BOOL caSurface = (fourcc & 0xFFFFFF00u) == 0x5F524200u;
++    const size_t w1 = IOSurfaceGetWidthOfPlane(iosurface, 1);
++    const size_t h1 = IOSurfaceGetHeightOfPlane(iosurface, 1);
++    if (w1 == 0 || h1 == 0) return NO;
++    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return NO;
++    *seed = IOSurfaceGetSeed(iosurface);
++    const uint8_t *luma = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(iosurface, 0);
++    const uint8_t *chroma = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(iosurface, 1);
++    const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(iosurface, 0);
++    const size_t chromaRow = IOSurfaceGetBytesPerRowOfPlane(iosurface, 1);
++    const size_t allocEnd = (size_t)IOSurfaceGetBaseAddress(iosurface) + IOSurfaceGetAllocSize(iosurface);
++    if (!luma || !chroma || lumaRow < width || chromaRow < w1 * 2u ||
++        (size_t)luma + lumaRow * (height - 1u) + width > allocEnd ||
++        (size_t)chroma + chromaRow * (h1 - 1u) + w1 * 2u > allocEnd) {
++        IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++        return NO;
++    }
++    const BOOL full = (rangeTag == 'f');
++    const float yOff = full ? 0.0f : 16.0f;
++    const float yScale = full ? 1.0f : 255.0f / 219.0f;
++    const float cScale = full ? 1.0f : 255.0f / 224.0f;
++    const size_t bands = std::min<size_t>(height, 16u);
++    dispatch_apply(bands, DISPATCH_APPLY_AUTO, ^(size_t band) {
++        const size_t y0 = height * band / bands;
++        const size_t y1 = height * (band + 1u) / bands;
++        for (size_t y = y0; y < y1; ++y) {
++            const uint8_t *lr = luma + y * lumaRow;
++            const uint8_t *cr = chroma + std::min(y * h1 / height, h1 - 1u) * chromaRow;
++            uint32_t *out_row = dst + y * width;
++            for (size_t x = 0; x < width; ++x) {
++                const uint8_t *c = cr + std::min(x * w1 / width, w1 - 1u) * 2u;
++                if (caSurface) {
++                    out_row[x] = 0xFF000000u | ((uint32_t)c[1] << 16) | ((uint32_t)lr[x] << 8) | (uint32_t)c[0];
++                    continue;
++                }
++                const float l = ((float)lr[x] - yOff) * yScale;
++                const float cb = ((float)c[0] - 128.0f) * cScale;
++                const float crv = ((float)c[1] - 128.0f) * cScale;
++                const float rgb[3] = {l + 1.5748f * crv, l - 0.187324f * cb - 0.468124f * crv, l + 1.8556f * cb};
++                uint32_t px = 0xFF000000u;
++                for (int i = 0; i < 3; ++i) {
++                    const float v = rgb[i] < 0.0f ? 0.0f : (rgb[i] > 255.0f ? 255.0f : rgb[i]);
++                    px |= (uint32_t)(v + 0.5f) << (8 * i);
++                }
++                out_row[x] = px;
++            }
++        }
++    });
++    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++    return YES;
++}
++
++static void nm_v2_two_plane_register(id<MTLTexture> tex, IOSurfaceRef iosurface, uint32_t seed, size_t width,
++                                     size_t height) {
++    NMV2TwoPlaneSource *src = [NMV2TwoPlaneSource new];
++    src->_surface = (IOSurfaceRef)CFRetain(iosurface);
++    src->_seed = seed;
++    src->_width = width;
++    src->_height = height;
++    std::lock_guard<std::mutex> lock(g_nm_v2_two_plane_mu);
++    if (!g_nm_v2_two_plane_sources) g_nm_v2_two_plane_sources = [NSMapTable weakToStrongObjectsMapTable];
++    [g_nm_v2_two_plane_sources setObject:src forKey:tex];
++}
++
++// At each commit: converts again every live converted texture whose surface's seed has moved since.
++static void nm_v2_two_plane_refresh(void) {
++    NSMutableArray<id<MTLTexture>> *texes = nil;
++    NSMutableArray<NMV2TwoPlaneSource *> *srcs = nil;
++    {
++        std::lock_guard<std::mutex> lock(g_nm_v2_two_plane_mu);
++        if (!g_nm_v2_two_plane_sources || g_nm_v2_two_plane_sources.count == 0) return;
++        // A strong snapshot of the keys: a texture freed meanwhile leaves the weak table, not this walk.
++        for (id<MTLTexture> tex in [[g_nm_v2_two_plane_sources keyEnumerator] allObjects]) {
++            NMV2TwoPlaneSource *src = [g_nm_v2_two_plane_sources objectForKey:tex];
++            if (!tex || !src || IOSurfaceGetSeed(src->_surface) == src->_seed) continue;
++            if (!texes) {
++                texes = [NSMutableArray array];
++                srcs = [NSMutableArray array];
++            }
++            [texes addObject:tex];
++            [srcs addObject:src];
++        }
++    }
++    for (NSUInteger i = 0; i < texes.count; ++i) {
++        id<MTLTexture> tex = texes[i];
++        NMV2TwoPlaneSource *src = srcs[i];
++        std::unique_ptr<uint32_t[]> pixels(new (std::nothrow) uint32_t[src->_width * src->_height]);
++        uint32_t seed = 0u;
++        if (!pixels || !nm_v2_two_plane_convert(src->_surface, src->_width, src->_height, pixels.get(), &seed)) {
++            continue;
++        }
++        [tex replaceRegion:MTLRegionMake2D(0, 0, src->_width, src->_height)
++               mipmapLevel:0
++                 withBytes:pixels.get()
++               bytesPerRow:src->_width * 4u];
++        const uint32_t was = src->_seed;
++        {
++            std::lock_guard<std::mutex> lock(g_nm_v2_two_plane_mu);
++            src->_seed = seed;
++        }
++        if (g_nm_v2_two_plane_refresh_logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
++            nm_v2_oslog_err("two-plane RGB texture converted again: %zux%zu usage=%#lx seed %u -> %u",
++                            src->_width, src->_height, (unsigned long)tex.usage, was, seed);
++        }
++    }
++}
+ 
+ @implementation NMV2DeviceMethods
+ 
+@@ -40793,13 +40930,17 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+             }
+         }
+     }
++    const uint32_t seed = IOSurfaceGetSeed(iosurface);
+     IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+     [out replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:dst bytesPerRow:width * 4u];
++    nm_v2_two_plane_register(out, iosurface, seed, width, height);
+     if (logIt) {
+         nm_v2_oslog_err("two-plane RGB texture converted: mtlFmt=%lu fourcc=%#x %zux%zu chroma=%zux%zu "
+-                        "bpr=%zu/%zu luma=%u..%u chroma=%u..%u samples=%zu grey_as_rgb=%zu grey_as_ycc=%zu",
++                        "bpr=%zu/%zu luma=%u..%u chroma=%u..%u samples=%zu grey_as_rgb=%zu grey_as_ycc=%zu "
++                        "usage=%#lx seed=%u",
+                         (unsigned long)desc.pixelFormat, (unsigned)fourcc, width, height, w1, h1, lumaRow,
+-                        chromaRow, lo[0], hi[0], lo[1], hi[1], samples, greyAsRgb, greyAsYcc);
++                        chromaRow, lo[0], hi[0], lo[1], hi[1], samples, greyAsRgb, greyAsYcc,
++                        (unsigned long)desc.usage, seed);
+     }
+     return out;
+ }
+-- 
+2.56.1.windows.2
+

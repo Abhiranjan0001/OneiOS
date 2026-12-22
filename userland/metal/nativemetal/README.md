@@ -60,6 +60,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 9. `0009-pm4-br-only-rb-regs.patch`: the IB1 static init writes `RB_RBP_CNTL`, `RB_DBG_ECO_CNTL` and
    `RB_UNKNOWN_8E09` inside `CP_COND_REG_EXEC(THREAD_MODE, BR)`, as Turnip's `tu6_init_static_regs` does, instead of
    on both CP threads (KGSL `CP: AHB bus error`s at 0x8e04 and 0x8e07 on the Tab S9's Adreno 740).
+10. `0010-two-plane-rgb-refresh.patch`: a two-plane RGB texture converted at import (patch 0008) is converted again,
+   at the next command buffer commit, whenever its IOSurface's seed has moved, instead of keeping its first contents.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

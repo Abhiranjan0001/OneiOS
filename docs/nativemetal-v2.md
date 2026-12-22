@@ -424,3 +424,14 @@ refused and 0 failed submits. Turnip (Mesa's `tu6_init_static_regs`, read from t
 `RB_CCU_CNTL` on both threads after a WFI, as V2 did, but guards `RB_RBP_CNTL`, `RB_DBG_ECO_CNTL` and
 `RB_UNKNOWN_8E09` with `CP_COND_REG_EXEC(THREAD_MODE, BR)`, which V2 did not. Patch 0009 now does the same and leaves
 `RB_CCU_CNTL` where it was.
+
+Booted on the tablet (V2 run 51161577478, commit 233e00cb): the 0x8e04 errors are gone; 255 at 0x8e07 remain, 50
+of them before backboardd's first V2 submit, so at least those come from Turnip (Reims, the apps' renderer), which
+writes the register the same way. The garbage in Calculator's menu did not change: the register is not its cause.
+
+iOS's log from that session (`oneios-tool phone pull-log --native`) shows backboardd importing CoreAnimation's
+two-plane RGB surfaces ('_RB4', Metal format 542) through patch 0008's conversion, which copies them into an RGBA8
+texture once, at import. CoreAnimation keeps one texture per surface and reuses its surfaces for other layers, so
+the copy goes on showing what the surface held first: blocks of other layers, which is what the glass shows.
+Patch 0010 records each converted texture with its surface and seed and converts it again at a commit when the
+seed has moved. Not yet booted when written.
