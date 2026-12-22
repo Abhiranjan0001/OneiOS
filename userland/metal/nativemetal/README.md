@@ -65,6 +65,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 11. `0011-pm4-fb-fetch-raster-order.patch`: every draw that reads the framebuffer (`[[color(n)]]`) runs with
    `GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP`, as Metal's raster-ordered framebuffer fetch needs; before,
    only raster-order-feedback passes and UBWC targets had it.
+12. `0012-pm4-clear-sync-uche-invalidate.patch`: after a SYSMEM A2D clear, wait for the CCU clean and invalidate
+   UCHE as well as CCU colour. A pass that clears its attachment and reads it back with framebuffer fetch read the
+   old contents through TPL1 (garbage rectangles under glass text). Found by booting with
+   `NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC=1`, which alone cleared it.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

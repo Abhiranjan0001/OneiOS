@@ -1,0 +1,103 @@
+From d31b2ba07d4799119bca6bcdbf70431cc165c72c Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 04:25:25 +0530
+Subject: [PATCH] pm4-a740: invalidate UCHE after a SYSMEM A2D clear
+
+The fast clear sync cleaned and invalidated CCU colour only and left UCHE for the next read barrier. A pass that clears its attachment and then reads it back with framebuffer fetch has no such barrier before its first reading draw, so TPL1 returned the attachment's previous contents: rectangles of old pixels under glass text (A740 lock-screen date, Calculator menus). The sync now waits for the clean (CP_WAIT_MEM_WRITES + WFI), then invalidates CCU colour and UCHE before its final WFI. Found on the Tab S9: NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC=1 alone cleared the fault.
+---
+ cpp/pm4-a740/src/ib_writer.cpp       | 14 ++++++++++----
+ cpp/pm4-a740/tests/pm4_a740_test.cpp | 16 +++++++++-------
+ 2 files changed, 19 insertions(+), 11 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 5bb1b40..a8afc9f 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1263,7 +1263,12 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
+         const char *e = getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+-    const bool split_clr_sync = sSplitAllBarriersClr || is_a750();
++    // The pass that follows may read this attachment back through TPL1/UCHE (framebuffer fetch: blend
++    // and backdrop shaders), and the first such draw of a pass has no barrier of its own. Wait for the
++    // clean to land and invalidate UCHE here, or those reads see the attachment's previous contents
++    // (garbage rectangles under glass text on the A740 lock screen and Calculator menus).
++    const bool split_clr_sync = true;
++    (void)sSplitAllBarriersClr;
+     if (split_clr_sync) {
+         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+         if (st != NM_EMIT_OK) return st;
+@@ -1278,6 +1283,8 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
+         st = emit_ev(CCU_INVALIDATE_COLOR);
+         if (st != NM_EMIT_OK) return st;
+     }
++    st = emit_ev(CACHE_INVALIDATE7);
++    if (st != NM_EMIT_OK) return st;
+     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+     if (st != NM_EMIT_OK) return st;
+     dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
+@@ -1292,9 +1299,8 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
+     if (barrier_color_ccu_invalidated_ && barrier_depth_ccu_invalidated_) {
+         barrier_ccu_invalidated_ = true;
+     }
+-    // Keep barrier_uche_invalidated_ = false so a subsequent TPL1 read of a clear-only pass
+-    // still invalidates stale UCHE lines on the next read barrier.
+-    barrier_uche_invalidated_ = false;
++    barrier_uche_invalidated_ = true;
++    barrier_cche_invalidated_ = true;
+     barrier_wfi_done_ = true;
+     return NM_EMIT_OK;
+ }
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index cc3eaa9..831f7ca 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -14053,7 +14053,8 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+         lim.emit_ib1_preamble = false;
+         lim.chip_id = NM_ADRENO740_CHIP_ID;
+ 
+-        // 1a. SYSMEM A2D color clear sync: CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + WFI, 0 UCHE clean/inv.
++        // 1a. SYSMEM A2D color clear sync: CCU_CLEAN_COLOR, wait, CCU_INVALIDATE_COLOR + CACHE_INVALIDATE7, WFI;
++        //     no UCHE clean. The UCHE invalidate is for the pass's own framebuffer-fetch reads (patch 0012).
+         {
+             nm::pm4::IbWriter w(lim);
+             assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+@@ -14064,8 +14065,9 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+             assert(count_events(b.words, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 1u);
+             assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
+             assert(count_events(b.words, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+-            assert(count_events(b.words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+-            assert(count_pkt7(b.words, CP_WAIT_FOR_IDLE) == 1u);
++            assert(count_events(b.words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
++            assert(count_pkt7(b.words, CP_WAIT_MEM_WRITES) == 1u);
++            assert(count_pkt7(b.words, CP_WAIT_FOR_IDLE) == 2u);
+         }
+ 
+         // 1b. Pre-DS clear sync: flushes & invalidates CCU depth when NM_DIRTY_CCU_DEPTH is set.
+@@ -14739,8 +14741,8 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+             assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+         }
+ 
+-        // 1q. Clear-only SYSMEM pass -> COLOR_OUTPUT -> FRAGMENT barrier still emits
+-        //     CACHE_INVALIDATE7 (barrier_uche_invalidated_ remains false after sysmem_clear_sync)
++        // 1q. Clear-only SYSMEM pass -> COLOR_OUTPUT -> FRAGMENT barrier: sysmem_clear_sync already
++        //     invalidated UCHE (patch 0012), so the barrier emits no second CACHE_INVALIDATE7,
+         //     and keeps 0 CACHE_FLUSH7 (Turnip-compliant per Mesa tu_cmd_buffer.cc:5641-5698).
+         {
+             nm::pm4::IbWriter w(lim);
+@@ -14755,10 +14757,10 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+             nm::pm4::SegmentedBatch b{};
+             assert(w.finish(b) == NM_EMIT_OK);
+             auto tail = slice_words(b.words, start_w);
+-            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
++            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+             assert(count_events(tail, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+             assert(count_events(tail, static_cast<uint32_t>(CCU_CLEAN_COLOR)) == 0u);
+-            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
++            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 0u);
+         }
+ 
+         // 1r. End-to-end 2-pass SYSMEM: Pass 1 draw (dirty CCU Color) -> COLOR->COLOR WFI ->
+-- 
+2.56.1.windows.2
+
