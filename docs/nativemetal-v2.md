@@ -470,4 +470,43 @@ inside a draw the only guarantee is `GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_O
 gave it only to raster-order-feedback passes and to framebuffer reads of UBWC targets. A LINEAR target, or a GMEM
 pass (whose preamble keeps `NO_FLUSH`), read stale pixels where one draw's primitives overlap: the stray bars
 through the date, and plausibly the menu. Patch 0011 gives every framebuffer-reading draw the flush and leaves
-other draws at `NO_FLUSH`. `pm4_a740_test` passes (WSL); not yet booted.
+other draws at `NO_FLUSH`. `pm4_a740_test` passes (WSL). Booted on the Tab S9 (2026-12-23): the date was unchanged,
+so 0011 is not the cure, though it stays (it is what Metal asks for).
+
+**Found by bisection, fixed by patch 0012 (2026-12-23, booted).** With the dyld cache copied from the tablet
+(`out/dsc-24C69`, git-ignored) iOS's log decodes in full, and it has no V2 error for the glass. So the cause was
+bisected on the tablet with `ikernel-native-metal-env`, using the Lock Screen date as the test (a script returns,
+sets the switch, boots, screenshots and crops the date; about 2.5 minutes a boot):
+
+| Switches | Date |
+| --- | --- |
+| `NATIVE_METAL_PREFER_SYSMEM_1X=1` | broken |
+| eight at once: no UBWC, force SYSMEM, no inline framebuffer load, split barriers, sync submit, no LRZ, safe shader delay, no fast sync | clean |
+| the first four of those | broken |
+| sync submit, no LRZ | broken |
+| safe shader delay | broken |
+| `NATIVE_METAL_DISABLE_FAST_SYNC=1` | clean |
+| no fast clear sync, no fast CCU barrier, no indirect clean-only, no A740 cache clean-only | clean |
+| `NATIVE_METAL_DISABLE_FAST_CCU_BARRIER=1` | broken (different garbage) |
+| `NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC=1` | clean |
+
+The fast clear sync follows a SYSMEM A2D clear with a CCU colour clean and invalidate only. A packet dump of both
+paths (the emitter, a clear followed by framebuffer-fetch barriers) shows the slow path, which cures it, is the full
+barrier: CCU colour and depth clean and invalidate, a UCHE clean and invalidate, the waits and `CP_WAIT_FOR_ME`. A
+first 0012 that only added a wait and a UCHE invalidate to the slim sync was booted and did not cure it. 0012 as it
+stands makes the A740 always take the full barrier after a SYSMEM clear (the A750 keeps the slim sync), and with it
+the date is clean with no switch set (add-on `d787dc4e`). Not yet checked: Calculator's menu, by hand.
+
+### Rotation: backboardd cannot read the orientation device (2026-12-23)
+
+Decoded, iOS's log says why the Home Screen stays portrait. backboardd's CoreMotion starts orientation updates,
+fails five times in `IOCreatePlugInInterfaceForService` on the "Device Orientation" HID service ("Unable to create
+plugin interface ... (iokit/common) unsupported function"), stops with "latest 0", and tells SpringBoard the device
+orientation is unknown. locationd's reading of the same service through its event queue works, which is why other
+paths see the rotation. The service iKernel publishes has no `IOCFPlugInTypes`. Giving it IOHIDLib's (the one type
+Device Motion has, and then all four IOHIDLib lists) moved the error to "io_service_t has no plugin": CoreMotion asks
+for a type IOHIDLib does not offer. On real hardware the AOP's services are served by `AppleSPU.kext`'s
+`AppleSPULib.plugin` (types `755EBE42-1F22-467D-8006-6C024B5F6256` and `3BC5CC87-845E-48AB-A9C2-9436001BA68A`,
+factory `44F6B535-C083-49EF-BFF0-138653A21786`), whose user client iKernel does not have; backboardd's "missing
+accel HID service plugin" is the same gap for the accelerometer. The fix is that user client, not a registry entry.
+The registry and FastPath attempt is kept in a stash, not on the branch.
