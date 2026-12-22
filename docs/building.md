@@ -790,7 +790,66 @@ wsl -e bash -lc 'cd "/mnt/c/<path>/OneiOS" && scripts/wsl-precheck.sh [--rust]'
 ```
 
 The first run took 2 min 37 s on a 2-core i3-1115G4 with 6 GB for WSL (clone included), and with `--rust` 2 min 25 s
-(468 iKernel tests); the bundle itself is still built by CI, which is faster than such a laptop.
+(468 iKernel tests).
+
+### Building the Tab S9 pieces in WSL (Windows)
+
+WSL's Ubuntu (26.04 tested) builds the GPU host, the NativeMetal V2 bundle and the GPU parts without a CI run, for
+staging on the tablet over adb. The build runs in a clone with LF line endings on WSL's own disk (the CRLF scripts of
+a Windows checkout do not run under bash, and builds under `/mnt/c` are slow). CI stays the route for releases and
+for anything that needs the guest image.
+
+```sh
+# once, as root in WSL: the packages metal-plugin.yml and tab-s9-ipados.yml install on their Linux runners
+apt-get install -y --no-install-recommends clang-19 llvm-19 libclang-19-dev llvm-22 libblocksruntime-dev libbsd-dev \
+  uuid-dev ninja-build jq cmake bison flex glslang-tools glslc meson python3-mako python3-yaml python3-packaging \
+  python3-venv patchelf unzip swiftlang
+# cctools finds libdispatch in Swift's toolchain, as on the runners
+d=$(dirname "$(realpath "$(command -v swift)")")/../lib/swift
+ln -sfn "$(realpath "$d")" /usr/lib/swift && realpath "$d/linux" > /etc/ld.so.conf.d/oneios-swift.conf && ldconfig
+
+# once, as the WSL user
+rustup target add aarch64-linux-android
+rustup toolchain install 1.98.0 --profile minimal && rustup +1.98.0 component add rust-src
+rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android
+curl -fLo ndk.zip https://dl.google.com/android/repository/android-ndk-r28c-linux.zip && unzip -q ndk.zip  # 28.2.13676358
+git clone --branch native-runtime/ikernel-rust "/mnt/c/<path>/OneiOS" ~/oneios
+# the pinned iOS 27.0 SDK headers and stubs, as metal-plugin.yml fetches them (kept outside git)
+git init -q ~/ios-sdks && cd ~/ios-sdks && git remote add origin https://github.com/xybp888/iOS-SDKs.git &&
+  git sparse-checkout set --cone iPhoneOS27.0.sdk &&
+  git fetch --depth=1 --filter=blob:none origin e006ed40fc54e646622695c057bf430cc4babd57 && git checkout --detach FETCH_HEAD
+```
+
+The environment: `ANDROID_NDK_ROOT` (the NDK), `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER` (an LF copy of
+`runtime/ndk-cc` when the checkout has CRLF), `IOS_SDK`, `IOS_MIN=27.0`, `IOS_TARGET=arm64e-apple-ios27.0`,
+`/usr/lib/llvm-19/bin` on `PATH`, `llvm-as` from LLVM 22 first on `PATH`, and `IOS_CLANG` set to a clang wrapper
+directory whose `clang++` adds `-Wno-error=unknown-attributes` (the SDK's `os_log` uses `stack_protector_ignore`;
+the same check and wrapper as metal-plugin.yml's "Check the SDK logging macros" step). Then, in `~/oneios` after a
+`git pull`:
+
+```sh
+scripts/setup/ios-toolchain.sh --ld     # once: ld64 with TAPI into out/ios-toolchain
+kernel/fetch.sh Droid-VM-UniXNU
+scripts/setup/get-references.sh NativeMetal NativeAdreno NativeMobileDisplay AdrenoPM4 metal2vulkan mesa-droidvm \
+  UniXNU-NativeMetal mesa-unixnu
+cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+T=tools/oneios-tool/target/release/oneios-tool
+# the GPU host
+(cd runtime/ikernel-gpuhost && cargo build --locked --release --target aarch64-linux-android)
+# NativeMetal V2: out/userland/NativeAdrenoMetal.bundle, .gpuaddon and .gpuaddon.cdhashes
+$T build guest metal-rt source && (cd out/m2v-rt/src && rustup component add rust-src)
+$T build guest metal --device iPad17,3 --build 24C69 --metal-runtime=nativemetal --out out/userland
+# the GPU parts: Reims library and compiler, Vulkan shim, hooks and Turnip, in out/ikernel/gpu
+ONEIOS_TAB_S9_GPU=1 $T build ikernel gpu --gpu-parts lib,driver
+```
+
+Measured on 2026-12-23 on a 2-core i3-1115G4 laptop: the GPU host 27 s; the V2 bundle 14 min 45 s on its first run,
+Mesa's IR3 libraries included (kept in `out/nativemetal` for later runs); the GPU parts 48 min on their first run;
+`ios-toolchain.sh --ld` about an hour once; `oneios-tool` 36 min, sharing the CPU with the linker build. The V2
+bundle passed metal-plugin.yml's output checks (target `iPad17,3 24C69`, arm64e, `ios macho-check passed`, runtime
+`nativemetal`, no Turnip, the add-on's CDHashes). Built only: none of these WSL builds had been staged on the tablet
+yet. `ios-toolchain.sh` reports the iOS 27.2.1 stubs missing; metal-plugin.yml accepts that and links against the
+SDK's stubs, as here.
 
 ### The host tests from a Mac
 
