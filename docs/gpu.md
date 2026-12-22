@@ -3677,6 +3677,23 @@ runs on present. Placement thresholds, normal scheduling and hint limits are unc
 Host-tested only. Compare frame hint session sizes, frame intervals, Maps delivery times and thermal
 lines during identical pans. The report alone does not establish a frame rate improvement.
 
+### Red and blue swapped on in-place XR reads (Galaxy S26 Ultra)
+
+Since v0.1.112 the Galaxy S26 Ultra showed red and blue swapped in some scenes. The
+Metal-to-Vulkan update in that release brought upstream
+[6ebf7be](https://github.com/steelbrain/metal2vulkan/commit/6ebf7be88fca9adfddb23dc0d1239b1c6bf84a6c).
+It exchanges red and blue on every in-place read of a single-plane XR colour, which is a read through
+an input attachment or a tile image. `BGRA10_XR` already takes that exchange from
+`InPlaceSwizzle::SwapRb`, so its in-place reads exchanged twice and returned red and blue swapped.
+A device reads a colour in place only on that path, so other phones may not show it.
+[Userland 0009](../userland/metal/ikernel-patches/metal2vulkan/0009-exchange-bgra10-xr-in-place-reads-once.patch)
+keeps the colour input exchange for `BGR10_XR` and its sRGB twin only, and raises
+`SEMANTICS_VERSION` so cached pipelines compile again. The translator test
+`an_in_place_xr_colour_exchanges_red_and_blue_once` counts three exchanges before the patch and two
+after it for a `BGRA10_XR` fetch blend. Host-tested only, not booted. On the S26 Ultra, compare the
+screens that showed swapped colours, then check XR content such as HDR photos, the Weather app and
+Lock Screen wallpapers on the S24 Ultra and the S25.
+
 ### GPU role and utilization
 
 iKernel answers the IOGPU device client's background-role query (trap 13).
