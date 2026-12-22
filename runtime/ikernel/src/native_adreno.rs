@@ -149,18 +149,19 @@ struct SurfaceImport {
 }
 
 /// What a host import maps: an IOSurface's pixels, which Reims may draw (a submission that uses them locks the
-/// surface), or the task's own memory moved into a memory file (`newBufferWithBytesNoCopy`: the guest's CPU and
-/// the GPU share its pages, so no lock and no wait).
+/// surface), or the task's own memory in a file at an offset (`newBufferWithBytesNoCopy`: a Mach memory entry's
+/// file, or private memory moved into a memory file; the guest's CPU and the GPU share its pages, so no lock and no
+/// wait).
 enum Backing {
     Surface(iosurface::NativePixels),
-    Memory(OwnedFd),
+    Memory(OwnedFd, u64),
 }
 
 impl Backing {
     fn surface(&self) -> Option<u32> {
         match self {
             Backing::Surface(pixels) => Some(pixels.id),
-            Backing::Memory(_) => None,
+            Backing::Memory(..) => None,
         }
     }
 
@@ -464,9 +465,9 @@ fn import_surface(id: u64, input: &[u8], out_max: u64) -> Result<Vec<u8>, i32> {
     let pixels = match iosurface::native_pixels(address, len) {
         Some(pixels) => Backing::Surface(pixels),
         None => match memobj::gpu_backing(address, len) {
-            Some(file) => {
-                report_surface_event(1 << 9, c"guest memory moved into a file for the GPU", 0);
-                Backing::Memory(file)
+            Some((file, offset)) => {
+                report_surface_event(1 << 9, c"guest memory handed to the GPU as a file", 0);
+                Backing::Memory(file, offset)
             }
             None => {
                 report_surface_event(1, c"guest backing rejected", BAD_ARGUMENT);
@@ -476,7 +477,7 @@ fn import_surface(id: u64, input: &[u8], out_max: u64) -> Result<Vec<u8>, i32> {
     };
     let (backing_fd, backing_offset) = match &pixels {
         Backing::Surface(surface) => (surface.fd.as_raw_fd(), surface.offset),
-        Backing::Memory(file) => (file.as_raw_fd(), 0),
+        Backing::Memory(file, offset) => (file.as_raw_fd(), *offset),
     };
     let mut state = clients();
     let Some(c) = state.clients.get_mut(&id) else {

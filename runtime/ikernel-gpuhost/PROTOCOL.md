@@ -283,5 +283,12 @@ Operation 16 imports a pinned, linear IOSurface range from the Reims
 arena. The body carries its byte offset and length as two little-endian
 `u64` values. The arena fd travels via SCM_RIGHTS, and the reply carries
 the BO handle. Method 3 maps it at the address chosen by Turnip.
+The same operation imports guest memory that is no IOSurface (Metal's
+`newBufferWithBytesNoCopy`): a sealed memory file iKernel moved private
+memory into, or a Mach memory entry's file in iKernel's `.ikernel-shm/`
+at the range's offset. The host takes a writable regular file covering
+the range that is sealed against shrinking, or, unsealed, only such an
+entry file (`/proc/self/fd` names `.ikernel-shm/mem-<id>`; iKernel only
+grows them, and KGSL pins the pages it maps).
 Operation 17 closes the session and acknowledges successful KGSL
 context teardown so the guest can release its surface references.

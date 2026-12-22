@@ -506,11 +506,13 @@ fn checked_surface_backing(fd: BorrowedFd<'_>, offset: u64, bytes: u64) -> io::R
         .checked_add(bytes)
         .filter(|_| bytes != 0 && (bytes | offset) & (PAGE_BYTES - 1) == 0)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unaligned or overflowing IOSurface range"))?;
-    // Check the shrink seal before reading size. File length cannot decrease after this check.
+    // Check the shrink seal before reading size. File length cannot decrease after this check. iKernel's Mach memory
+    // entry files cannot be sealed (they are files on disk) but are only ever grown, and KGSL pins the pages it maps.
     // SAFETY: The fd is borrowed and remains open throughout these calls.
     let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
     let mode = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if seals < 0 || seals & libc::F_SEAL_SHRINK == 0 || mode < 0 || mode & libc::O_ACCMODE != libc::O_RDWR {
+    let sealed = seals >= 0 && seals & libc::F_SEAL_SHRINK != 0;
+    if !(sealed || is_memory_entry_file(fd)) || mode < 0 || mode & libc::O_ACCMODE != libc::O_RDWR {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "IOSurface backing must be writable and shrink-sealed",
@@ -525,6 +527,21 @@ fn checked_surface_backing(fd: BorrowedFd<'_>, offset: u64, bytes: u64) -> io::R
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "IOSurface range exceeds backing file"));
     }
     fd.try_clone_to_owned()
+}
+
+/// A Mach memory entry's backing file from iKernel (`<scratch>/.ikernel-shm/mem-<id>`), which iKernel never
+/// shrinks.
+fn is_memory_entry_file(fd: BorrowedFd<'_>) -> bool {
+    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .is_ok_and(|target| is_memory_entry_path(target.as_os_str().as_encoded_bytes()))
+}
+
+fn is_memory_entry_path(path: &[u8]) -> bool {
+    const TAG: &[u8] = b"/.ikernel-shm/mem-";
+    path.windows(TAG.len()).rposition(|w| w == TAG).is_some_and(|at| {
+        let id = &path[at + TAG.len()..];
+        !id.is_empty() && id.iter().all(u8::is_ascii_digit)
+    })
 }
 
 fn import_cpu_backing(fd: &OwnedFd, va: u64, bytes: u64, read_only: bool) -> io::Result<u32> {
@@ -1184,6 +1201,26 @@ mod tests {
         let alias = selftest_view(retained.as_fd(), CPU_MAP_PAGE, CPU_MAP_PAGE).unwrap();
         // SAFETY: Both views refer to the same live file slice and this test runs on one thread.
         assert_eq!(unsafe { alias.0.read_volatile() }, 0x1357_2468);
+    }
+
+    #[test]
+    fn only_ikernel_memory_entry_files_may_be_unsealed() {
+        assert!(is_memory_entry_path(b"/data/data/ikernel-scratch/.ikernel-shm/mem-694"));
+        assert!(!is_memory_entry_path(b"/data/data/ikernel-scratch/.ikernel-shm/mem-"));
+        assert!(!is_memory_entry_path(b"/data/data/ikernel-scratch/.ikernel-shm/mem-6 (deleted)"));
+        assert!(!is_memory_entry_path(b"/data/local/tmp/mem-694"));
+        let dir = std::env::temp_dir().join(format!("gpuhost-entry-{}", std::process::id())).join(".ikernel-shm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str| {
+            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).open(dir.join(name)).unwrap();
+            file.set_len(2 * CPU_MAP_PAGE).unwrap();
+            file
+        };
+        let entry = open("mem-7");
+        assert!(checked_surface_backing(entry.as_fd(), CPU_MAP_PAGE, CPU_MAP_PAGE).is_ok());
+        assert!(checked_surface_backing(entry.as_fd(), CPU_MAP_PAGE, 2 * CPU_MAP_PAGE).is_err());
+        assert!(checked_surface_backing(open("other").as_fd(), 0, CPU_MAP_PAGE).is_err());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

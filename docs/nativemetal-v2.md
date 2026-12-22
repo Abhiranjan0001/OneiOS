@@ -211,3 +211,11 @@ new unlock opened the Home Screen and the bench ran Settings (`--proc Preference
 SoC 55.0 C average, 67.4 C max. Still refused: 16 imports of 4,096,000 bytes and three of 16 KiB and 80 KiB
 (`guest backing rejected`), which `memobj::gpu_backing` turns down (a range already shared, or more than one
 mapping); and V2's own `op=11` emit failures (27 `CB complete error`). iOS's screenshots are still white under V2.
+
+Those 19 were Mach memory entries: in backboardd's `/proc/<pid>/maps` the 4,096,000-byte range was a pending
+remote map (`---p` until first touched; another task's layer memory handed to backboardd), and others were
+`rw-s` maps of `.ikernel-shm/mem-<id>` files. The next change takes them too: `memobj::gpu_backing` realizes a
+pending remote map first (`on_remote_fault`, as a touch would), then for a writable entry mapping opens the entry's
+file and hands it with the range's offset; private memory still moves into a sealed memory file. The gpu-host
+accepts an unsealed backing only when it is such an entry file (iKernel only grows them; KGSL pins the pages). The
+log line is now `NativeAdreno IOSurface guest memory handed to the GPU as a file`.

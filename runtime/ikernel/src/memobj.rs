@@ -2466,31 +2466,55 @@ pub fn map_entry(
     0
 }
 
+/// For the GPU's host: the file and offset that hold this task's memory [addr, addr + len), at the same addresses
+/// from here on (Metal's `newBufferWithBytesNoCopy` on memory that is no IOSurface, as CoreAnimation makes under
+/// UniXNU's driver). Whole 4 KiB host pages of one mapping that is not executable, either:
+/// - a writable Mach memory entry (its file in `/.ikernel-shm/`, which only ever grows), realized first if it is
+///   still a pending remote map (`---p` until touched; another task's layer backing handed to backboardd), or
+/// - private anonymous memory, moved into a sealed memory file of its own in place (`vm::make_shareable_file`).
+///
+/// None otherwise, and for other shared memory.
+pub fn gpu_backing(addr: u64, len: u64) -> Option<(std::os::fd::OwnedFd, u64)> {
+    use std::os::fd::FromRawFd;
+    let end = addr.checked_add(len)?;
+    if len == 0 || (addr | len) & 4095 != 0 || !vm::range_in_guest(addr, len) {
+        return None;
+    }
+    let mut mi = MapInfo::new();
+    if !map_info(addr, &mut mi) {
+        return None;
+    }
+    if mi.prot == 0 && on_remote_fault(addr) && !map_info(addr, &mut mi) {
+        return None;
+    }
+    if mi.lo > addr || mi.hi < end || mi.prot & PROT_EXEC != 0 || mi.prot & PROT_READ == 0 {
+        return None;
+    }
+    if mi.shared {
+        let path = &mi.path[..mi.path.iter().position(|&b| b == 0).unwrap_or(mi.path.len())];
+        if mi.prot & PROT_WRITE == 0 || find(path, kMemTag).is_none() {
+            return None;
+        }
+        let mut p: PathBuf = [0; path::kMax + 64];
+        p[..path.len()].copy_from_slice(path);
+        // SAFETY: open of a NUL-terminated entry path; the descriptor is owned from here on.
+        let fd = unsafe { libc::open(cstr(&p), libc::O_RDWR | libc::O_CLOEXEC) };
+        let file = (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })?;
+        return Some((file, mi.offset + (addr - mi.lo)));
+    }
+    let anonymous = mi.path[0] == 0 || mi.path[0] == b'[';
+    if !anonymous {
+        return None;
+    }
+    vm::make_shareable_file(addr, len, mi.prot).map(|file| (file, 0))
+}
+
 // mach_vm_remap without copy: the pages at [start, start + len) at dst too, so that a
 // write at either address is read at the other (AttributeGraph grows its table so and keeps
 // using pointers into the old one: with a copy, every SwiftUI program stopped at
 // "attribute failed to set an initial value" once its table had grown). Shared memory is
 // mapped again; private anonymous memory first becomes shared memory of this process. False,
 // with dst to be filled another way, where part of the range is neither.
-/// For the GPU's host: a memory file holding this task's own memory [addr, addr + len), which keeps its bytes and
-/// lies at the same addresses from here on (Metal's `newBufferWithBytesNoCopy` on memory that is no IOSurface, as
-/// CoreAnimation makes under UniXNU's driver). Only whole 4 KiB host pages of one private anonymous mapping that
-/// is not executable; None otherwise, and for a range made shared before (its file is not kept).
-pub fn gpu_backing(addr: u64, len: u64) -> Option<std::os::fd::OwnedFd> {
-    if len == 0 || (addr | len) & 4095 != 0 || !vm::range_in_guest(addr, len) {
-        return None;
-    }
-    let mut mi = MapInfo::new();
-    if !map_info(addr, &mut mi) || mi.lo > addr || mi.hi < addr.checked_add(len)? {
-        return None;
-    }
-    let anonymous = mi.path[0] == 0 || mi.path[0] == b'[';
-    if mi.shared || !anonymous || mi.prot & PROT_EXEC != 0 || mi.prot & PROT_READ == 0 {
-        return None;
-    }
-    vm::make_shareable_file(addr, len, mi.prot)
-}
-
 fn share_range(start: u64, len: u64, dst: u64, first_mi: Option<&MapInfo>) -> bool {
     let mut p = start;
     while p < start + len {
