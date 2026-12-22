@@ -395,5 +395,8 @@ step (`prof-bench.sh`), two runs each, all four pairings booted the same evening
 
 The spread is within the run-to-run noise: taking the fence waits off backboardd's render thread did not move it, so
 they were not what holds V2 near 60. The earlier V2 and Reims runs measured the same way give 72 to 76 and 81 to 84,
-but they ran in other sessions without the unlock step; a same-session Reims pair is needed before comparing.
-Logs: `bench-c4d0-*`, `bench-c4d0-oldhost-*`, `bench-pre-cd97-*`, `bench-hostonly-*`.
+but they ran in other sessions without the unlock step. Reims the same night (the same runtime and bench, with
+`ikernel-native-adreno-compositor` removed from `xnuhost.conf`): 74.8 / 68.4 busy fps (8 and 4 one-second windows
+at 90 or more, SoC 58.0 / 53.9 C). So V2 in backboardd is about 10 fps behind Reims, and rarely reaches 90 a second
+where Reims does. Logs: `bench-c4d0-*`, `bench-c4d0-oldhost-*`, `bench-pre-cd97-*`, `bench-hostonly-*`,
+`bench-reims-same-*`.
