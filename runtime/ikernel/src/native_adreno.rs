@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::gpu::{self, connect_host, exchange_with_fd, gpulink};
-use crate::{iosurface, path, vm};
+use crate::{iosurface, memobj, path, vm};
 
 pub const OPEN_TYPE: u32 = 0x4147;
 const MAP_MEMORY: u32 = 15;
@@ -144,8 +144,31 @@ struct Client {
 }
 
 struct SurfaceImport {
-    pixels: iosurface::NativePixels,
+    pixels: Backing,
     permissions: u32,
+}
+
+/// What a host import maps: an IOSurface's pixels, which Reims may draw (a submission that uses them locks the
+/// surface), or the task's own memory moved into a memory file (`newBufferWithBytesNoCopy`: the guest's CPU and
+/// the GPU share its pages, so no lock and no wait).
+enum Backing {
+    Surface(iosurface::NativePixels),
+    Memory(OwnedFd),
+}
+
+impl Backing {
+    fn surface(&self) -> Option<u32> {
+        match self {
+            Backing::Surface(pixels) => Some(pixels.id),
+            Backing::Memory(_) => None,
+        }
+    }
+
+    fn release(self) {
+        if let Backing::Surface(pixels) = self {
+            pixels.release();
+        }
+    }
 }
 
 fn clients() -> MutexGuard<'static, Clients> {
@@ -356,7 +379,9 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
     // This initial integration serializes only submissions with IOSurfaces.
     let surfaces = if matches!(selector, 5 | 19 | 21) {
         c.imports.values().filter(|s| s.permissions != 0).fold(BTreeMap::new(), |mut ids, s| {
-            *ids.entry(s.pixels.id).or_insert(0) |= s.permissions;
+            if let Some(id) = s.pixels.surface() {
+                *ids.entry(id).or_insert(0) |= s.permissions;
+            }
             ids
         })
     } else {
@@ -436,18 +461,32 @@ fn import_surface(id: u64, input: &[u8], out_max: u64) -> Result<Vec<u8>, i32> {
     }
     // Resolve and pin under the local IOSurface lock before taking CLIENTS.
     // A fork takes those locks in the same order.
-    let pixels = iosurface::native_pixels(address, len)
-        .ok_or(BAD_ARGUMENT)
-        .inspect_err(|&status| report_surface_event(1, c"guest backing rejected", status))?;
+    let pixels = match iosurface::native_pixels(address, len) {
+        Some(pixels) => Backing::Surface(pixels),
+        None => match memobj::gpu_backing(address, len) {
+            Some(file) => {
+                report_surface_event(1 << 9, c"guest memory moved into a file for the GPU", 0);
+                Backing::Memory(file)
+            }
+            None => {
+                report_surface_event(1, c"guest backing rejected", BAD_ARGUMENT);
+                return Err(BAD_ARGUMENT);
+            }
+        },
+    };
+    let (backing_fd, backing_offset) = match &pixels {
+        Backing::Surface(surface) => (surface.fd.as_raw_fd(), surface.offset),
+        Backing::Memory(file) => (file.as_raw_fd(), 0),
+    };
     let mut state = clients();
     let Some(c) = state.clients.get_mut(&id) else {
         pixels.release();
         return Err(NOT_OPEN);
     };
     let mut body = [0u8; 16];
-    body[..8].copy_from_slice(&pixels.offset.to_le_bytes());
+    body[..8].copy_from_slice(&backing_offset.to_le_bytes());
     body[8..].copy_from_slice(&len.to_le_bytes());
-    let output = match c.call_with_fd(IMPORT_SURFACE, 0, &body, out_max, false, Some(pixels.fd.as_raw_fd())) {
+    let output = match c.call_with_fd(IMPORT_SURFACE, 0, &body, out_max, false, Some(backing_fd)) {
         Ok((_, output, _)) => output,
         Err(e) => {
             report_surface_event(1 << 1, c"host import failed", e);

@@ -2472,6 +2472,25 @@ pub fn map_entry(
 // "attribute failed to set an initial value" once its table had grown). Shared memory is
 // mapped again; private anonymous memory first becomes shared memory of this process. False,
 // with dst to be filled another way, where part of the range is neither.
+/// For the GPU's host: a memory file holding this task's own memory [addr, addr + len), which keeps its bytes and
+/// lies at the same addresses from here on (Metal's `newBufferWithBytesNoCopy` on memory that is no IOSurface, as
+/// CoreAnimation makes under UniXNU's driver). Only whole 4 KiB host pages of one private anonymous mapping that
+/// is not executable; None otherwise, and for a range made shared before (its file is not kept).
+pub fn gpu_backing(addr: u64, len: u64) -> Option<std::os::fd::OwnedFd> {
+    if len == 0 || (addr | len) & 4095 != 0 || !vm::range_in_guest(addr, len) {
+        return None;
+    }
+    let mut mi = MapInfo::new();
+    if !map_info(addr, &mut mi) || mi.lo > addr || mi.hi < addr.checked_add(len)? {
+        return None;
+    }
+    let anonymous = mi.path[0] == 0 || mi.path[0] == b'[';
+    if mi.shared || !anonymous || mi.prot & PROT_EXEC != 0 || mi.prot & PROT_READ == 0 {
+        return None;
+    }
+    vm::make_shareable_file(addr, len, mi.prot)
+}
+
 fn share_range(start: u64, len: u64, dst: u64, first_mi: Option<&MapInfo>) -> bool {
     let mut p = start;
     while p < start + len {

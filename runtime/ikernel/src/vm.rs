@@ -711,17 +711,32 @@ fn monotonic_ns() -> i64 {
 /// addresses with protection `prot`. Threads that write there meanwhile wait (their write
 /// faults are held: write_held), so no write is lost. False if the host refuses.
 pub fn make_shareable(addr: u64, len: u64, prot: c_int) -> bool {
+    shareable_file(addr, len, prot, false).is_some()
+}
+
+/// make_shareable, keeping the memory file for another process to map: sealed at its size, as the GPU's host takes
+/// a buffer the guest made of its own memory (Metal's `newBufferWithBytesNoCopy`).
+pub fn make_shareable_file(addr: u64, len: u64, prot: c_int) -> Option<std::os::fd::OwnedFd> {
+    shareable_file(addr, len, prot, true)
+}
+
+fn shareable_file(addr: u64, len: u64, prot: c_int, sealed: bool) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
     memobj::prepare_write(addr, len);
     note_ro_cache_write(addr, len);
-    // SAFETY: memfd/ftruncate/pwrite/mmap/mprotect/close on a fresh fd and the caller's guest range.
+    // SAFETY: memfd/ftruncate/fcntl/pwrite/mmap/mprotect on a fresh fd and the caller's guest range.
     unsafe {
-        let fd = libc::syscall(libc::SYS_memfd_create, c"ikernel-twice".as_ptr(), 1 /*MFD_CLOEXEC*/) as c_int;
+        let flags = libc::MFD_CLOEXEC | if sealed { libc::MFD_ALLOW_SEALING } else { 0 };
+        let fd = libc::syscall(libc::SYS_memfd_create, c"ikernel-twice".as_ptr(), flags) as c_int;
         if fd < 0 {
-            return false;
+            return None;
         }
-        if libc::ftruncate(fd, len as libc::off_t) != 0 {
-            libc::close(fd);
-            return false;
+        // The file closes on every return from here.
+        let file = std::os::fd::OwnedFd::from_raw_fd(fd);
+        if libc::ftruncate(fd, len as libc::off_t) != 0
+            || (sealed && libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW | libc::F_SEAL_SHRINK) != 0)
+        {
+            return None;
         }
         let at = addr as *mut c_void;
         let _hold = g_share_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -743,11 +758,10 @@ pub fn make_shareable(addr: u64, len: u64, prot: c_int) -> bool {
         if !ok {
             libc::mprotect(at, len as usize, prot);
         }
-        libc::close(fd);
         g_released_ns.store(monotonic_ns(), Ordering::SeqCst);
         g_holding.store(0, Ordering::SeqCst);
         shm::futex_wake_all(&g_holding);
-        ok
+        ok.then_some(file)
     }
 }
 

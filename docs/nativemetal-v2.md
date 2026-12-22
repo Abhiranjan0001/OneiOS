@@ -177,3 +177,26 @@ large as the difference, so a cool A/B pair is needed before calling it faster. 
 (about 1.7 ms each): iKernel waits for the GPU after every submission that touches an IOSurface
 (`runtime/ikernel/src/native_adreno.rs`), which blocks backboardd's render thread; that is the next thing to remove
 for V2 to pull ahead. With the 02f0e42f host, the owner's check of the dock glitches is pending.
+
+### The Lock Screen under V2 (2026-12-22, morning)
+
+In the 68056529 session iOS locked itself after about 35 minutes idle (`Device Has Passcode: YES`), and under V2 the
+swipe up no longer reached the passcode keypad or the Home Screen. Touches did arrive (backboardd's `TouchEvents`
+and `EventDelivery` lines, SpringBoard's `IdleTimer`), but nothing on screen followed them. Two later fresh sessions
+stopped at the Lock Screen too (Settings never ran: `ioslog show --proc Preferences` gave 0 lines, against 60 and
+72 in the two V2 boots of the night before), and one boot hung in backboardd's `start AttentionAwareness...` before
+the window server, before V2 loads. The V2 errors in iOS's log are the same kinds as in the night's working boots:
+
+- `newBufferNoCopy -> nil ... IoKitError { method: 16, status: kIOReturnBadArgument }`, 21 to 78 per boot:
+  CoreAnimation wraps its own memory in a Metal buffer, V2 imports it with `BO_IMPORT`, and iKernel only exported
+  IOSurface pixels (`NativeAdreno IOSurface guest backing rejected`). Fixed in this change: iKernel moves a
+  private anonymous, non-executable range of whole 4 KiB pages into a sealed memory file in place
+  (`memobj::gpu_backing`, `vm::make_shareable_file`, the `make_shareable` path that `mach_vm_remap` uses, writers
+  held meanwhile) and hands that file to the host. Such an import takes no Reims surface lock and adds no fence
+  wait to a submission. A range that is shared already is still refused. The first one logs
+  `NativeAdreno IOSurface guest memory moved into a file for the GPU`.
+- `submit ... nm_pm4_a740_emit_batch_inprocess status=-1 [... op=11 ... rp=1600x2560 ...]` and `CB complete error`,
+  8 to 22 per boot: V2's own PM4 encoder refuses command 11 of a full-screen pass. Not ours; not fixed yet.
+- About 3,800 `com.apple.coreanimation:Metal` errors per boot, as many in the working boots.
+
+Whether the passcode lock itself, not V2, keeps the sessions at the Lock Screen is checked next under Reims.
