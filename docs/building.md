@@ -1913,8 +1913,9 @@ $T phone inject swipe 50 99.5 50 60   # only during a session: home (swipe up fr
 $T phone inject swipe 75 50 10 50     # on the Cover Sheet: the camera page (a 200 ms flick; --ms 1500 is a drag the page takes back)
 $T phone inject tap 50 50             # one tap
 $T phone inject power                 # one power key press during a live takeover
-$T phone inject text --check          # check the awake native iKernel panel without typing
-$T phone inject text                  # hidden terminal prompt, sends no Return key
+$T phone inject text --check          # check the awake native iOS or macOS iKernel panel without typing
+$T phone inject text                  # hidden prompt; printable text only, no Return key
+$T phone inject text --enter          # hidden prompt; send Return after the text
 $T phone screenshot --out out/private/shot.png  # one new PNG in takeover, original stays in guest Photos
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here

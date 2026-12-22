@@ -578,12 +578,15 @@ pub enum SimCommand {
 
 #[derive(clap::Subcommand)]
 pub enum InjectCommand {
-    /// Type one hidden line into the focused native iOS field (US ASCII). Never sends Return.
+    /// Type one hidden line into the focused native iOS or macOS field (US ASCII).
     /// Check focus and try harmless text first. The tool cannot identify a password field.
     Text {
         /// Verify the live iKernel keyboard path without prompting or typing
         #[arg(long)]
         check: bool,
+        /// Send Return after the text (off by default)
+        #[arg(long)]
+        enter: bool,
         /// Internal receiver in the installed phone tool
         #[arg(long, hide = true)]
         local: bool,
@@ -878,7 +881,9 @@ pub fn main(cli: Cli) -> i32 {
                 Adb::connect(serial).and_then(|adb| procs::procs(Some(&adb), &o))
             }
         }
-        Command::Inject { command: InjectCommand::Text { check, local } } => typing::run(serial, check, local),
+        Command::Inject { command: InjectCommand::Text { check, enter, local } } => {
+            typing::run(serial, check, enter, local)
+        }
         Command::Inject { command: InjectCommand::Power } => {
             Adb::connect(serial).and_then(|adb| session::inject_power(&adb))
         }

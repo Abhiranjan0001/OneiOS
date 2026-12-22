@@ -3062,8 +3062,9 @@ oneios-tool phone pen status                  # /sys/class/sec/sec_epen/enabled 
 oneios-tool phone pen wake                    # 2,0 then 2,1 to that node, then reads it back
 oneios-tool phone backlight status            # the panel's level, max_brightness, One UI's own value (read only)
 oneios-tool phone inject power                # live takeover only, checks the native session banner against xnuhost.pid
-oneios-tool phone inject text --check         # verify the live native keyboard link without typing
-oneios-tool phone inject text                 # hidden terminal prompt, no text argument
+oneios-tool phone inject text --check         # verify the live iOS or macOS keyboard link without typing
+oneios-tool phone inject text                 # hidden terminal prompt, no text argument; no Return
+oneios-tool phone inject text --enter         # send Return after the hidden text prompt
 oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
 oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
 oneios-tool phone inject seq [--file PATH] [STEP...]                 # scripted touch/wait benchmark sequence (e.g. bench/*.seq)
@@ -3550,17 +3551,20 @@ No files are truncated, no space is preallocated and there is no hard quota.
 Install the matching phone tool and iKernel. See [native storage](../../docs/building.md#native-ios-storage).
 
 **`phone inject text`** requires a matching host and installed phone tool, the default native
-iKernel panel port (27042), an awake display and an interactive terminal. Use
-`phone inject text --check` to check the connection without sending keys. On a trusted
-computer, focus an empty field in iOS and try harmless text first. Type at the hidden prompt.
-Backspace edits locally. Ctrl-C or Ctrl-D cancels. Enter sends the text without a Return key.
-Check the result on the phone and submit there. Only 1–128 printable US ASCII characters are
-supported. The command cannot check focus, layout, Caps Lock, autocorrection or delivery to a
-specific app. If the field changes or delivery is interrupted, check it before trying again.
+iKernel panel port (27042), an awake display and an interactive terminal. It supports live iOS
+and macOS iKernel guests. Use `phone inject text --check` to check the connection without
+sending keys. On a trusted computer, focus an empty field in the guest and try harmless text
+first. Type at the hidden prompt. Backspace edits locally. Ctrl-C or Ctrl-D cancels. Enter at
+the prompt sends the text; `--enter` additionally sends the keyboard Return key. Check the
+result on the phone before submitting. Only 1–128 printable US ASCII characters are supported.
+The command cannot check focus, layout, Caps Lock, autocorrection or delivery to a specific
+app. If the field changes or delivery is interrupted, check it before trying again.
 
 There is no text argument, file or clipboard mode. The host sends one bounded frame through
 ADB standard input without a terminal on the phone. The receiver checks for the same running
-guest and a panel socket owned by its `backboardd` child before writing keyboard events.
+guest and a panel socket owned by its native display process (`backboardd` on iOS,
+`WindowServer` on macOS) before writing keyboard events. Text and optional Return use the same
+HID path on both guests.
 The command does not print the text. The host, ADB, phone and focused app still see input.
 Prefer direct entry on the phone for sensitive information.
 
