@@ -722,6 +722,7 @@ pub fn make_shareable_file(addr: u64, len: u64, prot: c_int) -> Option<std::os::
 
 fn shareable_file(addr: u64, len: u64, prot: c_int, sealed: bool) -> Option<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
+    memobj::forget_gpu_files(addr, len);
     memobj::prepare_write(addr, len);
     note_ro_cache_write(addr, len);
     // SAFETY: memfd/ftruncate/fcntl/pwrite/mmap/mprotect on a fresh fd and the caller's guest range.

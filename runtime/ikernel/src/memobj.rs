@@ -12,7 +12,7 @@
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::{c_char, c_int, c_ulonglong, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::global::{find, Global};
 use crate::ipc;
@@ -1711,6 +1711,7 @@ pub fn on_unmap(addr: u64, len: u64) {
     if len == 0 {
         return;
     }
+    forget_gpu_files(addr, len);
     let u0 = addr;
     let u1 = addr.wrapping_add(len);
     if !g_ptr().is_null() && u0 < kRemoteHi && u1 > kRemoteLo {
@@ -2472,7 +2473,9 @@ pub fn map_entry(
 /// - a writable Mach memory entry (its file in `/.ikernel-shm/`, which only ever grows), realized first if it is
 ///   still a pending remote map (`---p` until touched; another task's layer backing handed to backboardd), or
 /// - private anonymous memory or a copy-on-write snapshot of a memory entry (`r--p` of its file), moved into a
-///   sealed memory file of its own in place (`vm::make_shareable_file`).
+///   sealed memory file of its own in place (`vm::make_shareable_file`), or
+/// - memory an earlier call moved so (`/memfd:ikernel-twice`): the same file again, until the guest unmaps or
+///   replaces the range.
 ///
 /// Otherwise the reason, with the host protection found at `addr` (-1 if none).
 pub fn gpu_backing(addr: u64, len: u64) -> Result<(std::os::fd::OwnedFd, u64), (GpuRefusal, c_int)> {
@@ -2500,6 +2503,10 @@ pub fn gpu_backing(addr: u64, len: u64) -> Result<(std::os::fd::OwnedFd, u64), (
     }
     if mi.shared {
         let path = &mi.path[..mi.path.iter().position(|&b| b == 0).unwrap_or(mi.path.len())];
+        if mi.prot & PROT_WRITE != 0 && find(path, b"ikernel-twice").is_some() {
+            // Memory an earlier import already made a file of: the same file again.
+            return gpu_file_at(mi.lo, mi.hi, addr).ok_or((GpuRefusal::Shared, mi.prot));
+        }
         if mi.prot & PROT_WRITE == 0 || find(path, kMemTag).is_none() {
             return refuse(GpuRefusal::Shared);
         }
@@ -2528,7 +2535,43 @@ pub fn gpu_backing(addr: u64, len: u64) -> Result<(std::os::fd::OwnedFd, u64), (
         }
         on_unmap(addr, len);
     }
-    vm::make_shareable_file(addr, len, prot).map(|file| (file, 0)).ok_or((GpuRefusal::File, prot))
+    let file = vm::make_shareable_file(addr, len, prot).ok_or((GpuRefusal::File, prot))?;
+    remember_gpu_file(addr, end, &file);
+    Ok((file, 0))
+}
+
+/// The memory files `gpu_backing` made of guest memory, by the range they back, so that the next import of the same
+/// buffer is given the same file. A range's file is forgotten once the guest unmaps or replaces the range.
+static G_GPU_FILES: std::sync::Mutex<Vec<(u64, u64, std::os::fd::OwnedFd)>> = std::sync::Mutex::new(Vec::new());
+static G_GPU_FILE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn remember_gpu_file(lo: u64, hi: u64, file: &std::os::fd::OwnedFd) {
+    let Ok(copy) = file.try_clone() else { return };
+    let mut files = G_GPU_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.retain(|&(l, h, _)| h <= lo || l >= hi);
+    files.push((lo, hi, copy));
+    G_GPU_FILE_COUNT.store(files.len(), Ordering::Release);
+}
+
+/// The file of [addr, ...) inside the host mapping [lo, hi), and the offset of addr in it.
+fn gpu_file_at(lo: u64, hi: u64, addr: u64) -> Option<(std::os::fd::OwnedFd, u64)> {
+    if G_GPU_FILE_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let files = G_GPU_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let (l, _, file) = files.iter().find(|&&(l, h, _)| lo <= l && h <= hi && l <= addr && addr < h)?;
+    Some((file.try_clone().ok()?, addr - l))
+}
+
+/// Forgets the files of every range [addr, addr + len) touches.
+pub fn forget_gpu_files(addr: u64, len: u64) {
+    if G_GPU_FILE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let end = addr.saturating_add(len);
+    let mut files = G_GPU_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    files.retain(|&(l, h, _)| h <= addr || l >= end);
+    G_GPU_FILE_COUNT.store(files.len(), Ordering::Release);
 }
 
 /// Why `gpu_backing` refused a range (its value names a bit of a log-once mask).
@@ -3003,6 +3046,29 @@ mod tests {
         assert_eq!(refused(0x5_0000_0800, 0x1000), Some(GpuRefusal::Range));
         assert_eq!(refused(u64::MAX - 0xfff, 0x2000), Some(GpuRefusal::Range));
         assert_eq!(GpuRefusal::NoAccess.name(), c"no access");
+    }
+
+    #[test]
+    fn a_buffer_imported_again_gets_its_first_file() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let ino = |fd: &std::os::fd::OwnedFd| {
+            // SAFETY: fstat of an open descriptor into a local.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) }, 0);
+            st.st_ino
+        };
+        // SAFETY: a fresh memfd, owned from here on.
+        let file = unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(libc::syscall(libc::SYS_memfd_create, c"t".as_ptr(), 1) as c_int)
+        };
+        let (lo, hi) = (0x7_1230_0000u64, 0x7_1230_4000u64);
+        remember_gpu_file(lo, hi, &file);
+        let (again, off) = gpu_file_at(lo, hi, lo + 0x1000).expect("the first file");
+        assert_eq!((ino(&again), off), (ino(&file), 0x1000));
+        assert!(gpu_file_at(lo + 0x1000, hi, lo + 0x1000).is_none(), "a mapping that is not the whole range");
+        forget_gpu_files(hi - 0x1000, 0x1000);
+        assert!(gpu_file_at(lo, hi, lo).is_none(), "unmapped or replaced");
+        assert_eq!(G_GPU_FILE_COUNT.load(Ordering::Relaxed), 0);
     }
 
     #[test]

@@ -240,6 +240,11 @@ copy-on-write snapshot of a memory entry (`r--p` of its `.ikernel-shm` file; ano
 moves such a snapshot into the sealed memory file too, with the guest's own protection (`logical_prot`), ending
 its snapshot tracking as any overwrite does: one copy per buffer, after which the CPU and the GPU see the same pages.
 
+**With 76a44cbb.** One refusal a boot remains: `other shared or file memory at 0xa80b7c000+0x4000 (host prot 3)`.
+The task's map there is `rw-s /memfd:ikernel-twice`, the file an earlier import of the same buffer made. iKernel
+now keeps each such file by its range and hands it out again; a range's file is forgotten when the guest unmaps or
+replaces the range (`on_unmap`, and any later move into a new file), so a freed buffer's pages are not kept.
+
 **V2's own failed command buffers.** The 20 to 30 `CB complete error ... nm_v2_batch_commit failed` per boot all
 stop at `ci=30 op=11`: op 11 is `NM_CMD_DISPATCH_COMPUTE`. Its checks in `cpp/pm4-a740/src/emitter.cpp` refuse a
 dispatch with a zero threadgroup count, which Metal defines as no work (`dispatchThreads:` already skips one, but
