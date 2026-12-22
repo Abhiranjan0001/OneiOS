@@ -450,4 +450,16 @@ two-plane RGB surfaces ('_RB4', Metal format 542) through patch 0008's conversio
 texture once, at import. CoreAnimation keeps one texture per surface and reuses its surfaces for other layers, so
 the copy goes on showing what the surface held first: blocks of other layers, which is what the glass shows.
 Patch 0010 records each converted texture with its surface and seed and converts it again at a commit when the
-seed has moved. Not yet booted when written.
+seed has moved. Booted on the tablet (V2 run 51168925145, add-on `8f5b40f2`): the owner saw the dock fixed and
+Calculator's menu glass unchanged, so 0010 fixed one fault and the menu is another.
+
+The Lock Screen shows the menu's fault in small: under the date, `Tue Dec 22` sits on two flat rectangles, each the
+bounds of a text run, with stray bars through the glyphs. Vibrant text draws one quad over its bounds and blends
+the backdrop by the glyph mask, so a texel outside the glyphs should come out as the pixel already there; here it
+does not. The pixel already there comes from framebuffer fetch (`[[color(0)]]`), and V2's own counters show
+CoreAnimation uses it heavily (`nmv2-pass-emit ... fb_gmem=3232 fb_sysmem=10682` in one session). Read against
+Turnip at the pinned Mesa and not the cause: the descriptors (`pack_fb_fetch_descriptors`: GMEM `TILE6_2` + `WZYX`,
+sysmem from the attachment, a pass that cannot pack fails rather than drawing), the per-bin window offsets, and
+`GRAS_SC_CNTL.single_prim_mode` (A740 has `has_coherent_ubwc_flag_caches`, so Turnip too uses `FLUSH_PER_OVERLAP`
+in both modes). Next, on the tablet: `ikernel-native-metal-env=NATIVE_METAL_PREFER_SYSMEM_1X=1` and then
+`NATIVE_METAL_PREFER_GMEM_1X=1` with a Lock Screen screenshot each, to tell which of the two paths reads wrong.
