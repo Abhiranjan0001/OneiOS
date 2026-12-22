@@ -74,11 +74,11 @@ const CASE_CRIT_DECI_C: i32 = 490;
 const BATT_WARM_DECI_C: i32 = 460;
 const BATT_HOT_DECI_C: i32 = 490;
 const BATT_CRIT_DECI_C: i32 = 520;
-const SOC_WARM_DECI_C: i32 = 780;
-const SOC_HOT_DECI_C: i32 = 850;
-const SOC_CRIT_DECI_C: i32 = 900;
+const SOC_WARM_DECI_C: i32 = 660;
+const SOC_HOT_DECI_C: i32 = 740;
+const SOC_CRIT_DECI_C: i32 = 800;
 const THERMAL_HYSTERESIS_DECI_C: i32 = 20;
-const SOC_HYSTERESIS_DECI_C: i32 = 50;
+const SOC_HYSTERESIS_DECI_C: i32 = 40;
 
 /// Hardware-derived high interactive KGSL clock from descending `gpu_available_frequencies` (`0` = fastest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,6 +351,8 @@ struct State {
     power: PowerMode,
     stop: bool,
     hold_until_ns: u64,
+    /// True once iOS has presented at least one scanout frame (suppresses pre-first-frame boot PanelWake boosts).
+    seen_first_frame: bool,
     last_frame_ns: u64,
     /// Beginning of a sustained fast stream. A compositor can flip at 120 Hz even at rest.
     fast_since_ns: u64,
@@ -513,7 +515,11 @@ impl Inner {
                 st.needs_restore = target_idx != self.floors.orig_idx;
                 st.applied_idx = st.needs_restore.then_some(target_idx);
             }
-            !st.gpu_only && new_tier != ThermalTier::Critical
+            if st.gpu_only {
+                UiBoostLevel::Off
+            } else {
+                UiBoostLevel::for_tier(new_tier)
+            }
         } else {
             let (was_active, had_applied, needs_restore) = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -547,12 +553,12 @@ impl Inner {
             if restored_ok || force_restore {
                 st.needs_restore = false;
             }
-            false
+            UiBoostLevel::Off
         };
         // The /proc walk and hundreds of scheduler updates can take several frame periods.
         // Apply the thermally checked floor (or restore it) first, even if the CPU scan is slow.
         if let Some(ui) = &self.ui {
-            ui.set(boost_ui, xh_core::time::monotonic_ns());
+            ui.set_level(boost_ui, xh_core::time::monotonic_ns());
         }
     }
 
@@ -630,6 +636,7 @@ impl Inner {
                 return;
             }
             let prev = st.last_frame_ns;
+            st.seen_first_frame = true;
             st.last_frame_ns = now_ns;
             let gap = if prev != 0 { now_ns.saturating_sub(prev) } else { u64::MAX };
             // A single 1 Hz AOD tick or minute update is not an animation. Preserve the existing lock
@@ -731,7 +738,8 @@ impl Inner {
             } else {
                 // AOD keeps scanout live and any existing lock animation hold intact.
                 // A guest-accepted tap may wake without a KEY_WAKEUP or side key.
-                (mode == PowerMode::On && previous != PowerMode::On, false)
+                // Suppress pre-first-frame boot IDPW(On) toggles: there is nothing on screen to animate yet.
+                (mode == PowerMode::On && previous != PowerMode::On && st.seen_first_frame, false)
             }
         };
         if drop_sync {
@@ -932,6 +940,7 @@ impl KgslBoost {
                 power: PowerMode::On,
                 stop: false,
                 hold_until_ns: 0,
+                seen_first_frame: false,
                 last_frame_ns: 0,
                 fast_since_ns: 0,
                 last_fast_ns: 0,
@@ -1026,12 +1035,19 @@ impl KgslBoost {
     }
 
     /// Pushes cached SoC/case/battery readings (tenths of a degree C) from `ThermalAlsLink` so `KgslBoost`
-    /// evaluates thermal step-downs with zero redundant PMIC sysfs reads.
+    /// evaluates thermal step-downs with zero redundant PMIC sysfs reads, waking `xh-ik-kgsl` immediately if an
+    /// active boost needs to step down.
     pub fn update_thermal(&self, soc_deci_c: Option<i32>, case_deci_c: Option<i32>, batt_deci_c: Option<i32>) {
         self.inner.pushed_soc_deci_c.store(soc_deci_c.unwrap_or(THERMAL_UNKNOWN_DECI_C), Ordering::Relaxed);
         self.inner.pushed_case_deci_c.store(case_deci_c.unwrap_or(THERMAL_UNKNOWN_DECI_C), Ordering::Relaxed);
         self.inner.pushed_batt_deci_c.store(batt_deci_c.unwrap_or(THERMAL_UNKNOWN_DECI_C), Ordering::Relaxed);
         self.inner.pushed_enclosure.store(true, Ordering::Release);
+        let sample = ThermalSample { kgsl_thermal_pwrlevel: None, soc_deci_c, case_deci_c, batt_deci_c };
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active && st.thermal_tier.step(sample) != st.thermal_tier {
+            st.refresh_pending = true;
+            self.inner.wake.notify_one();
+        }
     }
 
     /// Pushes only the SoC junction reading (tenths of a degree C) without overriding enclosure sysfs reads.
@@ -1101,14 +1117,29 @@ const PROC_CACHE_NS: u64 = 2_000_000_000;
 const UI_LOG_NS: u64 = 60_000_000_000;
 
 /// A thread's scheduling as `sched_getattr` reads it, plus its process and thread `comm` (15-byte Linux task name).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ThreadSched {
     tid: i32,
     policy: u32,
     nice: i32,
     util_min: u32,
+    util_max: u32,
     proc_comm: String,
     thread_comm: String,
+}
+
+impl Default for ThreadSched {
+    fn default() -> Self {
+        Self {
+            tid: 0,
+            policy: 0,
+            nice: 0,
+            util_min: 0,
+            util_max: 1024,
+            proc_comm: String::new(),
+            thread_comm: String::new(),
+        }
+    }
 }
 
 /// The uclamp.min a thread gets during a burst from its nice alone: SCHED_OTHER only, so a thread of iOS's realtime
@@ -1405,12 +1436,12 @@ impl KernelSched {
         descendants(self.root, children)
     }
 
-    fn read_sched_attr(&self, tid: i32) -> Option<(u32, i32, u32)> {
+    fn read_sched_attr(&self, tid: i32) -> Option<(u32, i32, u32, u32)> {
         let mut a = SchedAttr::default();
         let size = std::mem::size_of::<SchedAttr>() as u32;
         // SAFETY: sched_getattr fills at most `size` bytes of `a`.
         let r = unsafe { libc::syscall(libc::SYS_sched_getattr, tid, &mut a as *mut SchedAttr, size, 0u32) };
-        (r == 0).then_some((a.policy, a.nice, a.util_min))
+        (r == 0).then_some((a.policy, a.nice, a.util_min, a.util_max))
     }
 }
 
@@ -1427,8 +1458,8 @@ impl SchedOps for KernelSched {
                 let mut t = ThreadSched { proc_comm: proc_comm.to_owned(), ..Default::default() };
                 for task in tasks.flatten() {
                     let Some(tid) = task.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-                    let Some((policy, nice, util_min)) = self.read_sched_attr(tid) else { continue };
-                    (t.tid, t.policy, t.nice, t.util_min) = (tid, policy, nice, util_min);
+                    let Some((policy, nice, util_min, util_max)) = self.read_sched_attr(tid) else { continue };
+                    (t.tid, t.policy, t.nice, t.util_min, t.util_max) = (tid, policy, nice, util_min, util_max);
                     t.thread_comm.clear();
                     if needs_thread_comm(policy, nice, proc_comm) {
                         if let Ok(name) = xh_core::fs::read_bytes(format!("/proc/{pid}/task/{tid}/comm"), 64) {
@@ -1443,8 +1474,16 @@ impl SchedOps for KernelSched {
     }
 
     fn read(&self, tid: i32) -> Option<ThreadSched> {
-        let (policy, nice, util_min) = self.read_sched_attr(tid)?;
-        Some(ThreadSched { tid, policy, nice, util_min, proc_comm: String::new(), thread_comm: String::new() })
+        let (policy, nice, util_min, util_max) = self.read_sched_attr(tid)?;
+        Some(ThreadSched {
+            tid,
+            policy,
+            nice,
+            util_min,
+            util_max,
+            proc_comm: String::new(),
+            thread_comm: String::new(),
+        })
     }
 
     fn set_uclamp_min(&self, tid: i32, util_min: u32) -> Result<(), i32> {
@@ -1460,9 +1499,61 @@ impl SchedOps for KernelSched {
     }
 }
 
+/// Smooth thermal scaling for [`UiClamp`] `uclamp.min` ceilings (`Full -> Warm -> Hot -> Off`).
+/// Keeps `backboardd`/`SpringBoard` prioritized on Big cores while eliminating unnecessary 3.15–3.40 GHz OPP
+/// boosts as SoC warms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UiBoostLevel {
+    #[default]
+    Off,
+    Hot,
+    Warm,
+    Full,
+}
+
+impl UiBoostLevel {
+    fn for_tier(tier: ThermalTier) -> Self {
+        match tier {
+            ThermalTier::Full => Self::Full,
+            ThermalTier::Warm => Self::Warm,
+            ThermalTier::Hot => Self::Hot,
+            ThermalTier::Critical => Self::Off,
+        }
+    }
+
+    fn scale(self, base: u32) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Full => base,
+            Self::Warm => {
+                if base >= UI_UCLAMP {
+                    512
+                } else {
+                    320
+                }
+            }
+            Self::Hot => {
+                if base >= UI_UCLAMP {
+                    320
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn ui_cap(self) -> u32 {
+        self.scale(UI_UCLAMP)
+    }
+
+    fn app_cap(self) -> u32 {
+        self.scale(APP_UCLAMP)
+    }
+}
+
 #[derive(Default)]
 struct UiState {
-    on: bool,
+    level: UiBoostLevel,
     /// tid -> (Android's original minimum, our last write). Only restore clamps we still own.
     applied: HashMap<i32, (u32, u32)>,
     last_scan_ns: u64,
@@ -1510,7 +1601,7 @@ impl UiClamp {
     }
 
     fn restore(&self, st: &mut UiState) {
-        st.on = false;
+        st.level = UiBoostLevel::Off;
         for (tid, (original, written)) in st.applied.drain() {
             if self.ops.read(tid).is_some_and(|t| t.policy == SCHED_OTHER && t.util_min == written) {
                 let _ = self.ops.set_uclamp_min(tid, original);
@@ -1518,21 +1609,28 @@ impl UiClamp {
         }
     }
 
-    /// `on`: the burst's start (or a refresh while on, when due). Off restores previous minima.
+    #[cfg(test)]
     fn set(&self, on: bool, now_ns: u64) -> Option<UiScan> {
+        self.set_level(if on { UiBoostLevel::Full } else { UiBoostLevel::Off }, now_ns)
+    }
+
+    /// Applies `level` (`Full`/`Warm`/`Hot`), rescanning immediately on a level transition or every `UI_REFRESH_NS`.
+    /// `UiBoostLevel::Off` restores previous minima.
+    fn set_level(&self, level: UiBoostLevel, now_ns: u64) -> Option<UiScan> {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if st.disabled {
             return None;
         }
-        if !on {
+        if level == UiBoostLevel::Off {
             self.restore(&mut st);
             return None;
         }
-        if st.on && now_ns.saturating_sub(st.last_scan_ns) < UI_REFRESH_NS {
+        let level_changed = st.level != level;
+        if !level_changed && now_ns.saturating_sub(st.last_scan_ns) < UI_REFRESH_NS {
             return None;
         }
-        let first = !st.on;
-        st.on = true;
+        let first = st.level == UiBoostLevel::Off;
+        st.level = level;
         st.last_scan_ns = now_ns;
         self.last_scan_ns.store(now_ns, Ordering::Relaxed);
         if first {
@@ -1541,6 +1639,8 @@ impl UiClamp {
         let report = first && (st.last_log_ns == 0 || now_ns.saturating_sub(st.last_log_ns) >= UI_LOG_NS);
         let mut first_display_us = None;
         let mut scan = UiScan::default();
+        let ui_target = level.ui_cap();
+        let app_target = level.app_cap();
         let result = self.ops.visit_threads(now_ns, &mut |t| {
             if t.policy != SCHED_OTHER {
                 return ControlFlow::Continue(());
@@ -1552,8 +1652,9 @@ impl UiClamp {
             };
             // QoS may decrease within a single long interaction. Reconcile both directions on the same
             // event-driven refresh rather than leaving a demoted thread boosted until display-off.
-            let hint = ui_uclamp_for_thread(t.policy, t.nice, &t.proc_comm, &t.thread_comm);
-            let want = original.max(hint.unwrap_or(0));
+            // Never request uclamp.min > uclamp.max (Linux returns EINVAL when boot pace or bg backoff caps uclamp.max).
+            let hint = ui_uclamp_for_thread(t.policy, t.nice, &t.proc_comm, &t.thread_comm).map(|b| level.scale(b));
+            let want = original.max(hint.unwrap_or(0)).min(t.util_max);
             if t.util_min == want {
                 return ControlFlow::Continue(());
             }
@@ -1564,7 +1665,7 @@ impl UiClamp {
                         return ControlFlow::Continue(());
                     }
                     st.applied.insert(t.tid, (original, want));
-                    if want == UI_UCLAMP {
+                    if ui_target > 0 && hint == Some(ui_target) {
                         scan.ui += 1;
                     } else {
                         scan.app += 1;
@@ -1572,12 +1673,16 @@ impl UiClamp {
                     // Readback only on logged bursts to avoid redundant sched_getattr syscalls on every burst/refresh.
                     if report && self.ops.read(t.tid).is_some_and(|r| r.util_min == want && r.policy == t.policy) {
                         scan.readback_ok += 1;
-                        if first_display_us.is_none() && want == UI_UCLAMP && display_process(&t.proc_comm) {
+                        if first_display_us.is_none()
+                            && ui_target > 0
+                            && hint == Some(ui_target)
+                            && display_process(&t.proc_comm)
+                        {
                             first_display_us = Some(xh_core::time::monotonic_ns().saturating_sub(now_ns) / 1000);
                         }
                     }
                 }
-                Err(e @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP | libc::EINVAL)) => {
+                Err(e @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP)) => {
                     st.disabled = true;
                     self.last_scan_ns.store(u64::MAX, Ordering::Relaxed);
                     logi!(
@@ -1586,7 +1691,7 @@ impl UiClamp {
                     );
                     return ControlFlow::Break(());
                 }
-                Err(_) => scan.failed += 1, // ESRCH: the thread ended between the list and here
+                Err(_) => scan.failed += 1, // ESRCH or EINVAL race with concurrent uclamp.max tightening
             }
             ControlFlow::Continue(())
         });
@@ -1601,9 +1706,9 @@ impl UiClamp {
             logi!(
                 "ikernel: ui uclamp: burst {}: uclamp.min {} on {} thread(s), {} on {} (readback {}/{}, {} gone; SCHED_OTHER only, from xnuhost; restore at idle) first-display-us={} scan-us={}",
                 st.bursts,
-                UI_UCLAMP,
+                ui_target,
                 scan.ui,
-                APP_UCLAMP,
+                app_target,
                 scan.app,
                 scan.readback_ok,
                 scan.ui + scan.app,
@@ -2062,7 +2167,15 @@ mod tests {
     }
 
     fn t(tid: i32, policy: u32, nice: i32, util_min: u32) -> ThreadSched {
-        ThreadSched { tid, policy, nice, util_min, proc_comm: String::new(), thread_comm: String::new() }
+        ThreadSched {
+            tid,
+            policy,
+            nice,
+            util_min,
+            util_max: 1024,
+            proc_comm: String::new(),
+            thread_comm: String::new(),
+        }
     }
 
     fn tn(tid: i32, policy: u32, nice: i32, util_min: u32, proc_comm: &str, thread_comm: &str) -> ThreadSched {
@@ -2071,6 +2184,7 @@ mod tests {
             policy,
             nice,
             util_min,
+            util_max: 1024,
             proc_comm: proc_comm.to_owned(),
             thread_comm: thread_comm.to_owned(),
         }
@@ -2238,12 +2352,23 @@ mod tests {
 
     #[test]
     fn ui_clamp_turns_itself_off_on_eperm_and_unsupported_uclamp_errnos() {
-        for err in [libc::EPERM, libc::E2BIG, libc::EOPNOTSUPP, libc::EINVAL] {
+        for err in [libc::EPERM, libc::E2BIG, libc::EOPNOTSUPP] {
             let (ui, threads, _) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], Some(err));
             ui.set(true, 1);
             assert!(ui.set(true, 5_000_000_000).is_none(), "disabled for the session on errno {err}");
             assert_eq!(threads.lock().unwrap()[0].util_min, 0);
         }
+        // EINVAL (e.g. concurrent uclamp.max tightening) must NOT disable UiClamp permanently.
+        let (ui, _, _) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], Some(libc::EINVAL));
+        assert_eq!(ui.set(true, 1).unwrap().failed, 1);
+        assert!(ui.set(true, 6_000_000_000).is_some(), "EINVAL race must not disable UiClamp");
+
+        // Threads with util_max < want clamp cleanly to util_max without requesting util_min > util_max.
+        let mut capped = tn(101, SCHED_OTHER, -8, 0, "backboardd", "backboardd");
+        capped.util_max = 480;
+        let (ui, _, sets) = mock_ui(vec![capped], None);
+        ui.set(true, 10_000_000_000);
+        assert_eq!(*sets.lock().unwrap(), vec![(101, 480)]);
     }
 
     #[test]
@@ -2849,7 +2974,7 @@ mod tests {
         boost.stop();
         assert_eq!(*writes.lock().unwrap(), vec![0, 3, 7, 13, 0, 13]);
 
-        // SoC-aware step-down (78 / 85 / 90 C) with 5.0 C recovery hysteresis while enclosure stays cool.
+        // SoC-aware step-down (66 / 74 / 80 C) with 4.0 C recovery hysteresis while enclosure stays cool.
         let soc_sample = |soc: i32| ThermalSample {
             soc_deci_c: Some(soc),
             case_deci_c: Some(350),
@@ -2857,26 +2982,78 @@ mod tests {
             kgsl_thermal_pwrlevel: Some(0),
         };
         let mut tier = ThermalTier::Full;
-        tier = tier.step(soc_sample(779));
+        tier = tier.step(soc_sample(659));
         assert_eq!(tier, ThermalTier::Full);
-        tier = tier.step(soc_sample(780));
+        tier = tier.step(soc_sample(660));
         assert_eq!(tier, ThermalTier::Warm);
-        tier = tier.step(soc_sample(740)); // only 4.0 C below 78 C: holds Warm
+        tier = tier.step(soc_sample(630)); // only 3.0 C below 66 C: holds Warm
         assert_eq!(tier, ThermalTier::Warm);
-        tier = tier.step(soc_sample(729)); // > 5.0 C below 78 C: recovers to Full
+        tier = tier.step(soc_sample(619)); // > 4.0 C below 66 C: recovers to Full
         assert_eq!(tier, ThermalTier::Full);
-        tier = tier.step(soc_sample(850));
+        tier = tier.step(soc_sample(740));
         assert_eq!(tier, ThermalTier::Hot);
-        tier = tier.step(soc_sample(810)); // holds Hot
+        tier = tier.step(soc_sample(710)); // holds Hot
         assert_eq!(tier, ThermalTier::Hot);
-        tier = tier.step(soc_sample(900));
+        tier = tier.step(soc_sample(800));
         assert_eq!(tier, ThermalTier::Critical);
-        tier = tier.step(soc_sample(860)); // holds Critical
+        tier = tier.step(soc_sample(770)); // holds Critical
         assert_eq!(tier, ThermalTier::Critical);
-        tier = tier.step(soc_sample(845)); // > 5.0 C below 90 C, >= 80 C: steps to Hot
+        tier = tier.step(soc_sample(755)); // > 4.0 C below 80 C, >= 70 C: steps to Hot
         assert_eq!(tier, ThermalTier::Hot);
-        tier = tier.step(soc_sample(720)); // below 73 C: back to Full
+        tier = tier.step(soc_sample(610)); // below 62 C: back to Full
         assert_eq!(tier, ThermalTier::Full);
+    }
+
+    #[test]
+    fn boot_display_power_before_first_frame_does_not_boost_and_ui_clamp_scales_by_soc_tier() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let wakes = Arc::new(AtomicU64::new(0));
+        let (ui, _, sets) = mock_ui(
+            vec![
+                tn(100, SCHED_OTHER, -8, 0, "backboardd", "backboardd"),
+                tn(101, SCHED_OTHER, -4, 0, "Safari", "main"),
+            ],
+            None,
+        );
+        let boost = KgslBoost::with_sysfs(
+            13,
+            0,
+            1200,
+            Box::new(MockSysfs { writes: writes.clone(), wakes: wakes.clone() }),
+            false,
+            Some(ui),
+        );
+        let k = &boost.inner;
+
+        // Pre-first-frame boot IDPW(AOD -> On) must NOT trigger a KGSL 1000 MHz + UiClamp boot boost.
+        k.display_power_at(7_390_000_000, PowerMode::Aod);
+        k.display_power_at(7_391_000_000, PowerMode::On);
+        assert!(writes.lock().unwrap().is_empty());
+        assert!(sets.lock().unwrap().is_empty());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+        // Once the first frame arrives and a burst starts, UiClamp scales down smoothly with SoC tier.
+        k.on_frame_at(13_600_000_000);
+        k.touch_at(13_700_000_000, false);
+        assert_eq!(*sets.lock().unwrap(), vec![(100, 768), (101, 512)]);
+        sets.lock().unwrap().clear();
+
+        // Warm SoC (68 C): UiClamp steps down to 512 / 320.
+        boost.update_thermal(Some(680), Some(300), Some(250));
+        k.apply_floor_now(true, false, 14_000_000_000);
+        assert_eq!(*sets.lock().unwrap(), vec![(100, 512), (101, 320)]);
+        sets.lock().unwrap().clear();
+
+        // Hot SoC (75 C): UiClamp steps down to 320 / 0 (releases app clamp, keeps compositor priority).
+        boost.update_thermal(Some(750), Some(300), Some(250));
+        k.apply_floor_now(true, false, 14_500_000_000);
+        assert_eq!(*sets.lock().unwrap(), vec![(100, 320), (101, 0)]);
+        sets.lock().unwrap().clear();
+
+        // Critical SoC (81 C): releases remaining compositor clamp cleanly.
+        boost.update_thermal(Some(810), Some(300), Some(250));
+        k.apply_floor_now(true, false, 15_000_000_000);
+        assert_eq!(*sets.lock().unwrap(), vec![(100, 0)]);
     }
 
     #[test]

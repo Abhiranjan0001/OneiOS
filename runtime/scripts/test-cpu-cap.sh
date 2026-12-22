@@ -1042,3 +1042,28 @@ fi
 contains 'PREFLIGHT REFUSED: no iOS image set is staged'
 cleanup
 echo 'macOS ikernel preflight test: pass (standalone macOS root skips hosted image/, validates gpuhost + --check-root; iOS preflight unchanged)'
+
+# 27. iKernel boot CPU pace caps policies to 62% during the initial boot window, then lifts back to 100%,
+#     and battery safeguard (60% at 55 C + return) still overrides it immediately.
+new_fixture 300 280
+printf '1\n' > "$stage/control/base/ikernel-boot-pace"
+printf '300 280\n300 280\n300 280\n' > "$FIXTURE/thermal-next"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_BOOT_CPU_CAP_SECS=4 "$TEST_SH" "$SWITCH" --cpu-cap 2>&1) ||
+    fail 'ikernel boot CPU pace run failed'
+contains 'boot pace: capping CPU policies to 62 % of top for first 4 s'
+contains 'policy0=1860000'
+contains 'boot pace: lifted after 4 s (restoring CPU policies to 100 % of top)'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+equals_file "$stage/control/cpu-cap.level" 0
+cleanup
+
+new_fixture 300 550
+printf '1\n' > "$stage/control/base/ikernel-boot-pace"
+printf '300 550\n' > "$FIXTURE/thermal-next"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_BOOT_CPU_CAP_SECS=10 "$TEST_SH" "$SWITCH" --cpu-cap 2>&1) ||
+    fail 'battery safeguard under ikernel boot pace failed'
+contains 'battery level 3: a return to One UI is asked'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
+[ -s "$stage/session/return.request" ] || fail 'battery safeguard did not request return under boot pace'
+cleanup
+echo 'ikernel boot CPU pace test: pass (62% during boot, lifts to 100% after boot, battery 55 C safeguard overrides)'

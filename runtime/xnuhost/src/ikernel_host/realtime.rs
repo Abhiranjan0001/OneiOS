@@ -77,6 +77,29 @@ pub const UCLAMP_MAX_UNBOUNDED: u32 = 1024;
 pub const BG_BACKOFF_MODERATE_UCLAMP_MAX: u32 = 512;
 pub const BG_BACKOFF_HEAVY_UCLAMP_MAX: u32 = 320;
 pub const BG_BACKOFF_TRAPPING_UCLAMP_MAX: u32 = 192;
+/// Inherited `uclamp.max` ceiling applied to `ikernel` (`launchd`) and `ikernel-gpuhost` at spawn during the initial
+/// boot storm (first ~28 s), keeping all 8 cores active at efficient mid-voltage OPPs (~1.8-2.2 GHz on SM8650)
+/// instead of slamming the 3.15-3.40 GHz turbo cliff to 95 C before `BgThermalBackoff` lifts it to 1024.
+/// `ONEIOS_BOOT_UCLAMP_MAX=0` (or `ONEIOS_THERMAL_BG_CAP=0`) disables it.
+pub const BOOT_INIT_UCLAMP_MAX: u32 = 480;
+
+/// Effective inherited boot-window `uclamp.max` ceiling (`None` when disabled via `ONEIOS_THERMAL_BG_CAP=0` or
+/// `ONEIOS_BOOT_UCLAMP_MAX=0`).
+pub fn boot_init_uclamp_max() -> Option<u32> {
+    if std::env::var_os("ONEIOS_THERMAL_BG_CAP").is_some_and(|v| v == "0") {
+        return None;
+    }
+    if let Ok(raw) = std::env::var("ONEIOS_BOOT_UCLAMP_MAX") {
+        let trimmed = raw.trim();
+        if trimmed == "0" {
+            return None;
+        }
+        if let Ok(v) = trimmed.parse::<u32>() {
+            return (v < UCLAMP_MAX_UNBOUNDED).then_some(v.max(BG_BACKOFF_TRAPPING_UCLAMP_MAX));
+        }
+    }
+    Some(BOOT_INIT_UCLAMP_MAX)
+}
 
 /// Process `comm` names (15-byte Linux task names) that always remain uncapped under background thermal backoff
 /// (foreground UI, compositor, GPU, audio, media, and core system daemons; non-foreground `PosterBoard` /
@@ -121,11 +144,44 @@ pub fn thermal_bg_uclamp_max(level: u32) -> u32 {
     }
 }
 
+/// Whether a descendant `ikernel-gpuhost` thread is a background shader-compile or housekeeping worker that may be
+/// paced under thermal/boot background backoff (never hot per-frame render/submit/scanout threads).
+pub fn is_thermal_bg_gpuhost_thread(thread_comm: &str) -> bool {
+    thread_comm.starts_with("rvg-compile-")
+        || thread_comm.starts_with("reims-vgpu.grap")
+        || thread_comm.starts_with("rvg-pool-")
+        || thread_comm.starts_with("disk_cache")
+        || thread_comm.starts_with("rgfx-q-bg")
+        || thread_comm.starts_with("rgfx-lane-bg")
+        || thread_comm.starts_with("rvg-views-age")
+        || thread_comm.starts_with("rvg-views-let-g")
+        || thread_comm.starts_with("reims-vgpu.prec")
+        || thread_comm.starts_with("reims-vgpu.heap")
+}
+
 /// Whether a descendant thread may receive a background-only `uclamp.max` thermal ceiling.
 /// Strictly limited to unboosted `SCHED_OTHER` background daemon threads (`nice >= 0`, `util_min == 0`) outside the
 /// protected foreground/UI/compositor/GPU/audio/system process set.
 pub fn is_thermal_bg_backoff_eligible(policy: u32, nice: i32, util_min: u32, proc_comm: &str) -> bool {
     policy == SCHED_OTHER && nice >= 0 && util_min == 0 && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
+}
+
+/// Thread-aware version of [`is_thermal_bg_backoff_eligible`]: keeps all protected processes uncapped except
+/// `ikernel-gpuhost`'s background shader-compile/housekeeping workers (`rvg-compile-*`, `disk_cache*`, etc.).
+pub fn is_thermal_bg_backoff_eligible_thread(
+    policy: u32,
+    nice: i32,
+    util_min: u32,
+    proc_comm: &str,
+    thread_comm: &str,
+) -> bool {
+    if policy != SCHED_OTHER || nice < 0 || util_min != 0 {
+        return false;
+    }
+    if proc_comm == "ikernel-gpuhost" {
+        return is_thermal_bg_gpuhost_thread(thread_comm);
+    }
+    !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
 }
 
 // Android libc does not expose this resource ID. Match the NDK's asm-generic/resource.h.

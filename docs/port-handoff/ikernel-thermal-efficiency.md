@@ -46,7 +46,9 @@ and local `ikernel` session captures (`out/session-logs/b11*`, `b12*`) showed:
 
 ### C. `xnuhost` & Host Bridges (`runtime/xnuhost/src/ikernel_host/`, `runtime/bridges/sensors/`)
 - **Stopped 20 Hz PMIC thermal sysfs storm & shader-compile boosts (`kgsl_boost.rs`, `thermal_link.rs`, `realtime.rs`):**
-  Stopped `Inner::arm_for` from waking `xh-ik-kgsl` at 20 Hz on continuous touch drags to re-read PMIC `battery/temp`/`lrp`; fed cached thermal readings atomically from `ThermalAlsLink` (with a 1 s sysfs cache); added SoC-aware smooth KGSL floor relaxation at 78 / 85 / 90 C (5 C hysteresis, never capping `max_gpuclk`); raised idle `BUSY_KEEP_PCT` from 10% to 25%; allowlisted active `ikernel-gpuhost` render threads so `rvg-compile-*` and housekeeping threads no longer receive `uclamp.min = 512`; permanently disabled `UiClamp` and `BgThermalBackoff` on `E2BIG`/`EOPNOTSUPP`/`EINVAL`; skipped redundant `sched_getattr` readback when not logging; and allowed unboosted background (`nice >= 0`, `util_min == 0`) poster/widget threads to back off under thermal pressure.
+  Stopped `Inner::arm_for` from waking `xh-ik-kgsl` at 20 Hz on continuous touch drags to re-read PMIC `battery/temp`/`lrp`; fed cached thermal readings atomically from `ThermalAlsLink` (with a 1 s sysfs cache); added SoC-aware smooth KGSL floor relaxation at 66 / 74 / 80 C (4 C hysteresis, never capping `max_gpuclk`); raised idle `BUSY_KEEP_PCT` from 10% to 25%; allowlisted active `ikernel-gpuhost` render threads so `rvg-compile-*` and housekeeping threads no longer receive `uclamp.min = 512`; permanently disabled `UiClamp` on `EPERM`/`E2BIG`/`EOPNOTSUPP` (never on `EINVAL` races) and `BgThermalBackoff` on `EPERM`/`E2BIG`/`EOPNOTSUPP`/`EINVAL`; skipped redundant `sched_getattr` readback when not logging; and allowed unboosted background (`nice >= 0`, `util_min == 0`) poster/widget and `rvg-compile-*` threads to back off under thermal pressure.
+- **Eliminated initial cold-boot SoC turbo spike (`kgsl_boost.rs`, `thermal_link.rs`, `realtime.rs`, `supervisor.rs`, `oneios_switch.sh`):**
+  Suppressed pre-first-frame boot `IDPW(On)` `PanelWake` boosts (`seen_first_frame`); woke `xh-ik-kgsl` immediately from `update_thermal()`; scaled `UiClamp` smoothly across `Full/Warm/Hot/Critical` (`768/512 -> 512/320 -> 320/0 -> 0/0`) while clamping `want <= util_max`; enabled 1 s SoC sampling (`sample-ms` log cadence unchanged at 5 s) and proactive boot/steady SoC background `uclamp.max` pacing; applied inherited boot-window `uclamp.max = 480` in `supervisor::spawn` (lifted cleanly to `1024` after 28 s); and added a temporary `62%` CPU `scaling_max_freq` boot pace in `oneios_switch.sh --cpu-cap` (lifted straight back to `100%` hardware top after 40 s; GPU uncapped; 55 C battery safeguard overrides immediately; opt-out via `ONEIOS_BOOT_CPU_CAP=0` / `ONEIOS_BOOT_UCLAMP_MAX=0`).
 - **Universal Turnip disk shader cache (`run.rs`):** Enabled `MESA_SHADER_CACHE_DISABLE=false` and `MESA_SHADER_CACHE_DIR` for all `gpu_driver.is_some()` devices instead of only S24 Ultra.
 - **On-demand SSC sensors (`sensors.rs`, `runtime/bridges/sensors/`):** Demand-gated hardware IMU streams in `PowerMode::On` (starting OFF until `IDSR`), mapped Orientation-only (`interval_us = 1`) to 20 Hz accel-only instead of 100 Hz Accel + 100 Hz Gyro + 50 Hz Mag (250 Hz datagrams), and activated cadence coalescing when physical ODR exceeds requested Hz.
 - **Reduced idle `control_link.rs` polling & flash writes:** Raised idle `REFRESH_MS` from 2 s to 15 s, reused `ControlReporter` thermal state instead of polling a duplicate `ThermalSensors`, kept `LogTail`'s fd open, and skipped rewriting `telemetry.json` / `recent.log` when unchanged.
@@ -102,12 +104,32 @@ Live proof lines observed on device:
 - Conditions caveat: the `0.1.114` baseline session started warmer (`38.6 C` case / `35.7 C` battery,
   discharging on battery, interactive session), while the PR #508 run started cooler (`26.4 C` case /
   `23.3 C` battery, USB plugged in at 100% Full, structured idle + lock-wake + 3-min stutter benchmarks).
-- Remaining optimization opportunities seen in the live log:
+### Cold-Boot Spike Elimination (`0.1.114-pr508d`, S24 Ultra `SM-S928B`)
+
+Adding the inherited `uclamp.max = 480` spawn pace + 1 s proactive SoC background pacing + temporary `62%`
+`scaling_max_freq` boot ramp in `oneios_switch.sh --cpu-cap` eliminated the initial 95 C boot spike while
+keeping first frame faster than `0.1.114` (**+14.4 s** vs +15.8 s) and lifting all 4 CPU policies straight back
+to `100%` hardware top (`2265 / 3148 / 2956 / 3398 MHz`, verified on live sysfs) after boot:
+
+| Cold-Boot Metric (0-35 s) | `0.1.114` Baseline | `PR #508` (pre-boot-pace) | `PR #508d` (boot-paced) |
+|---|---:|---:|---:|
+| 5 s `sample-ms` SoC Peak (0-35 s) | 95.0 C | 95.3 C | **58.3 C (-37.0 C)** |
+| `thermal: heavy` (95 C) boot trips | 2 | 1 | **0** |
+| First Frame Ready | +15.8 s | +13.6 s | **+14.4 s** |
+| `policy2` (3.15 GHz) at top (0-30 s) | 67% | 67% | **6%** |
+| `policy5` (2.96 GHz) at top (0-30 s) | 58% | 58% | **5%** |
+| `policy7` (3.40 GHz X4) at top (0-30 s) | 50% | 50% | **0%** |
+| Post-boot (35-110 s) SoC / Case / FPS | 69.7 C med / 42.1 C / 86 med | 42.1 C avg / 31.7 C / 119.7 med | **40.5 C avg / 32.8 C / 120.0 med (0 dropped)** |
+
+Note: in the `pr508d` capture (`BOOT_PACE_SECS=32`), `--cpu-cap` lifted `scaling_max_freq` 7 s after switch start
+(`+26 s` of `xnuhost` time), leaving one 1-second 81.1 C blip at `+27.0 s` before dropping to `54.4 C` at `+28.0 s`;
+the default `BOOT_PACE_SECS` was aligned to `40 s` (~`+33 s` of `xnuhost` time) in `oneios_switch.sh` so the lift
+happens cleanly after `xnuhost`'s `+30 s` boot settle.
+
+- Remaining optimization opportunity seen in the live log:
   1. Static idle screen still composited at 120.0 FPS (`backboardd` ~57% + `ikernel-gpuhost` ~54%,
-     `201%` total host CPU) because `proc.rs` injects `CA_DISABLE_APT=1`; enabling idle CADisplayTimer /
-     APT downclocking would cut idle CPU further and pull idle SoC from ~37 C toward ~30-33 C.
-  2. One brief 5 s boot spike still hit `95.3 C` at `+21.8 s` (`cpu-2-1-1`) before the 5 s thermal poll
-     triggered `bg backoff` + KGSL `Critical`.
+     `201-214%` total host CPU) because `proc.rs` injects `CA_DISABLE_APT=1`; enabling idle CADisplayTimer /
+     APT downclocking would cut idle CPU further and pull idle SoC from ~37-39 C toward ~30-33 C.
 
 ### Projected On-Device Impact (Other Snapdragon Devices; Host-Tested Only)
 - **Galaxy S25 Ultra / S26 / S23 / S23 Ultra:** Honoring `clocks-top=oneui` on profiles that set it,
