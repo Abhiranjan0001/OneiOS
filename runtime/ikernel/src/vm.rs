@@ -16,9 +16,19 @@ use crate::sys::{errno, set_errno};
 pub const kPage: u64 = 0x4000;
 pub const VM_FLAGS_PURGABLE: u32 = 0x2;
 pub const kGuestLo: u64 = 0x100000000; // 4 GiB: end of __PAGEZERO
-                                       // WebKit needs a contiguous 32 GiB mmap for Gigacage. The fixed 34–50 GiB
+                                       // WebKit needs a contiguous 32 GiB mmap for Gigacage on iOS, and a 128 GiB mmap
+                                       // (trimmed to a 64 GiB-aligned 64 GiB region) on macOS. The fixed 34–50 GiB
                                        // reservation splits the address space below the commpages.
-pub const kGuestHi: u64 = 0x1800000000; // 96 GiB
+pub const kGuestHiDefault: u64 = 0x1800000000; // 96 GiB (iOS/watchOS/iPadOS)
+pub const kGuestHiMac: u64 = 0x3000000000; // 192 GiB (macOS: 128 GiB above commpages)
+pub const kGuestHiMax: u64 = kGuestHiMac;
+pub const kGuestHi: u64 = kGuestHiDefault;
+static G_GUEST_HI: AtomicU64 = AtomicU64::new(kGuestHiDefault);
+
+#[inline]
+pub fn guest_hi() -> u64 {
+    G_GUEST_HI.load(Ordering::Relaxed)
+}
 pub const kSharedRegionBase: u64 = 0x180000000;
 pub const kCommpage: u64 = 0xFFFFFC000;
 pub const kCommpageRo: u64 = 0xFFFFF4000;
@@ -67,11 +77,13 @@ pub fn host_page() -> u64 {
 
 #[inline]
 pub fn in_guest(a: u64) -> bool {
-    (kGuestLo..kGuestHi).contains(&a)
+    let hi = guest_hi();
+    (kGuestLo..hi).contains(&a)
 }
 #[inline]
 pub fn range_in_guest(a: u64, len: u64) -> bool {
-    a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a
+    let hi = guest_hi();
+    a >= kGuestLo && a <= hi && len <= hi - a
 }
 
 /// BSD mprotect(addr, size) bounds at the guest's 16 KiB page size (iDroid #2999). XNU refuses an unaligned start
@@ -97,7 +109,7 @@ const MAP_FIXED_NOREPLACE: c_int = 0x100000;
 const MREMAP_MAYMOVE: c_int = 1;
 const MREMAP_FIXED: c_int = 2;
 
-const kPages: u64 = (kGuestHi - kGuestLo) / kPage;
+const kPages: u64 = (kGuestHiMax - kGuestLo) / kPage;
 const kWords: usize = (kPages / 64) as usize;
 static g_bits: Global<[u64; kWords]> = Global::new([0; kWords]); // 1 = used
 
@@ -333,6 +345,10 @@ pub fn move_mapping(from: *mut c_void, len: u64, to: u64) -> bool {
 
 /// Reserves the whole range PROT_NONE. Called once, before anything else maps.
 pub fn reserve_all() {
+    if crate::identity::mac() {
+        G_GUEST_HI.store(kGuestHiMac, Ordering::Relaxed);
+    }
+    let hi = guest_hi();
     if let Some(bytes) = std::env::var("ONEIOS_RETURN_RESERVE_BYTES").ok().and_then(|s| s.parse().ok()) {
         RETURN_RESERVE.store(bytes, Ordering::Relaxed);
     }
@@ -340,7 +356,7 @@ pub fn reserve_all() {
     let r = unsafe {
         libc::mmap(
             kGuestLo as *mut c_void,
-            (kGuestHi - kGuestLo) as usize,
+            (hi - kGuestLo) as usize,
             libc::PROT_NONE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | MAP_FIXED_NOREPLACE,
             -1,
@@ -351,7 +367,7 @@ pub fn reserve_all() {
         fatal!(
             "cannot reserve the guest range %#llx..%#llx: %s",
             kGuestLo as c_ulonglong,
-            kGuestHi as c_ulonglong,
+            hi as c_ulonglong,
             // SAFETY: strerror returns a static string.
             unsafe { libc::strerror(errno()) }
         );
@@ -362,16 +378,18 @@ pub fn reserve_all() {
 
 /// Drops every guest mapping and starts over (exec).
 pub fn reset() {
+    let hi = guest_hi();
     memobj::reset_local();
-    map_none_fixed(kGuestLo, kGuestHi - kGuestLo);
+    map_none_fixed(kGuestLo, hi - kGuestLo);
     // (Not memset: untouched pages of the map stay shared with the parent.)
-    clear_outside_nesting(kGuestLo, kGuestHi);
+    clear_outside_nesting(kGuestLo, hi);
     reset_bitmap(&[]);
 }
 
 /// Drops every guest mapping except the sorted, non-overlapping `kept` ranges (inherited
 /// read-only shared cache segments) and starts over.
 pub fn reset_keeping(kept: &[Range]) {
+    let hi = guest_hi();
     memobj::reset_local();
     let mut cur = kGuestLo;
     for k in kept {
@@ -385,11 +403,11 @@ pub fn reset_keeping(kept: &[Range]) {
             cur = k.hi;
         }
     }
-    if cur < kGuestHi {
-        if any_used(cur, kGuestHi) {
-            map_none_fixed(cur, kGuestHi - cur);
+    if cur < hi {
+        if any_used(cur, hi) {
+            map_none_fixed(cur, hi - cur);
         }
-        clear_outside_nesting(cur, kGuestHi);
+        clear_outside_nesting(cur, hi);
     }
     reset_bitmap(kept);
 }
@@ -477,7 +495,8 @@ pub fn fault_is_protection(si_code: c_int, addr: u64) -> bool {
 /// allocator's lock, so no other thread's allocation can land there in between. False if any of it is used or
 /// outside the guest's range.
 pub fn claim_if_free(addr: u64, len: u64) -> bool {
-    if addr & (kPage - 1) != 0 || len > kGuestHi || !range_in_guest(addr, round_up(len)) {
+    let hi = guest_hi();
+    if addr & (kPage - 1) != 0 || len > hi || !range_in_guest(addr, round_up(len)) {
         return false;
     }
     let _g = Guard::new();
@@ -496,12 +515,12 @@ pub fn claim_if_free(addr: u64, len: u64) -> bool {
 /// kAllocHint, align kPage.) The heap range is given last, once no other free range will do,
 /// whatever the hint: it is the heap-tagged allocations', which allocate_heap serves.
 pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
-    allocate_in(len, hint, align, kGuestLo, kGuestHi, true)
+    allocate_in(len, hint, align, kGuestLo, guest_hi(), true)
 }
 
 /// As allocate, for a heap-tagged request (malloc's, CoreServices', IOSurface's): the heap range first.
 pub fn allocate_heap(len: u64) -> u64 {
-    allocate_in(len, kHeapRangeLo, kPage, kGuestLo, kGuestHi, false)
+    allocate_in(len, kHeapRangeLo, kPage, kGuestLo, guest_hi(), false)
 }
 
 fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64, avoid_heap: bool) -> u64 {
@@ -650,6 +669,29 @@ pub fn map_prepared(
     map_region(addr_io, size, mask, flags, prot, Some(prepare))
 }
 
+fn allocate_macos_non_heap(len: u64, addr: u64, align: u64, hi: u64) -> u64 {
+    let default_span = kDefaultRangeEnd - kGuestLo;
+    let prefer_above_heap = (addr >= kHeapRangeHi && addr < hi) || len > default_span || align > default_span;
+    if prefer_above_heap {
+        let h1 = if addr >= kHeapRangeHi && addr < hi { addr } else { kHeapRangeHi };
+        let r = allocate_in(len, h1, align, kHeapRangeHi, hi, false);
+        if r != 0 {
+            return r;
+        }
+        if len <= default_span && align <= default_span {
+            return allocate_in(len, kAllocHint, align, kGuestLo, kDefaultRangeEnd, true);
+        }
+        0
+    } else {
+        let h1 = if addr >= kGuestLo && addr < kDefaultRangeEnd { addr } else { kAllocHint };
+        let r = allocate_in(len, h1, align, kGuestLo, kDefaultRangeEnd, true);
+        if r != 0 {
+            return r;
+        }
+        allocate_in(len, kHeapRangeHi, align, kHeapRangeHi, hi, false)
+    }
+}
+
 fn map_region(
     addr_io: &mut u64,
     size: u64,
@@ -663,28 +705,32 @@ fn map_region(
     } // KERN_INVALID_ARGUMENT
     let len = round_up(size);
     let mut addr = *addr_io;
+    let hi = guest_hi();
     // Bits above the guest address space are already zero. A sparse mask
     // requires alignment beyond its highest in-range bit.
-    let effective = mask & (kGuestHi.next_power_of_two() - 1);
+    let effective = mask & (hi.next_power_of_two() - 1);
     let align = (effective + 1).next_power_of_two().max(kPage);
-    if align >= kGuestHi {
+    if align >= hi {
         return 3;
     }
     if (flags & 1) != 0 {
         // VM_FLAGS_ANYWHERE
         let heap = is_heap_tag(flags >> 24);
-        let lo = if heap { kHeapRangeLo } else { kGuestLo };
-        let hi = if heap { kHeapRangeHi } else { kDefaultRangeEnd };
-        let hint = if addr >= lo && addr < hi {
-            addr
-        } else if heap {
-            kHeapRangeLo
+        if heap {
+            let hint = if addr >= kHeapRangeLo && addr < kHeapRangeHi { addr } else { kHeapRangeLo };
+            addr = allocate_in(len, hint, align, kHeapRangeLo, kHeapRangeHi, false);
+        } else if !crate::identity::mac() {
+            let hint = if addr >= kGuestLo && addr < kDefaultRangeEnd { addr } else { kAllocHint };
+            // Search below the hint before reporting a full range. A global
+            // allocation can spill above hi despite a suitable aligned hole below.
+            addr = allocate_in(len, hint, align, kGuestLo, kDefaultRangeEnd, true);
         } else {
-            kAllocHint
-        };
-        // Search below the hint before reporting a full range. A global
-        // allocation can spill above hi despite a suitable aligned hole below.
-        addr = allocate_in(len, hint, align, lo, hi, !heap);
+            // On macOS (192 GiB VA), large non-heap reservations (e.g. PartitionAlloc / V8 cages)
+            // overflow [kGuestLo, kDefaultRangeEnd). Let non-heap allocations use [kHeapRangeHi,
+            // guest_hi()) while keeping [kDefaultRangeEnd, kHeapRangeHi) reserved for remote slots
+            // and heap-tagged allocations.
+            addr = allocate_macos_non_heap(len, addr, align, hi);
+        }
         if addr == 0 {
             return 3; // KERN_NO_SPACE
         }
@@ -716,8 +762,11 @@ fn map_region(
         Some(p) => mremap_fixed(p, len as usize, len as usize, MREMAP_MAYMOVE | MREMAP_FIXED, at),
         // SAFETY: maps anonymous memory over guest range pages the allocator gave or the caller named.
         None => unsafe {
-            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
-            libc::mmap(at, len as usize, prot, flags, -1, 0)
+            let mut lflags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
+            if len >= (256u64 << 20) {
+                lflags |= libc::MAP_NORESERVE;
+            }
+            libc::mmap(at, len as usize, prot, lflags, -1, 0)
         },
     };
     if m == libc::MAP_FAILED {
@@ -1261,5 +1310,23 @@ mod tests {
         assert_eq!(mprotect_range(base + 0x1000, kPage), None);
         assert_eq!(mprotect_range(base, u64::MAX), None);
         assert_eq!(mprotect_range(base, kGuestHi), None);
+    }
+
+    #[test]
+    fn macos_large_non_heap_allocation_spills_into_192gib_upper_range() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let prev = G_GUEST_HI.swap(kGuestHiMac, Ordering::Relaxed);
+        mark(kNestingStart, kNestingEnd - kNestingStart, true);
+        // 64 GiB allocation cannot fit below kDefaultRangeEnd (12 GiB) or below kNestingStart,
+        // so on macOS it spills above kNestingEnd into [kHeapRangeHi, kGuestHiMac).
+        let huge = allocate_macos_non_heap(64 << 30, 0, 64 << 30, kGuestHiMac);
+        assert!(huge >= kHeapRangeHi && huge + (64 << 30) <= kGuestHiMac, "huge={huge:#x}");
+        assert_eq!(huge % (64 << 30), 0);
+        assert!(range_in_guest(huge, 64 << 30));
+        mark(huge, 64 << 30, false);
+        G_GUEST_HI.store(prev, Ordering::Relaxed);
+        assert!(!range_in_guest(kGuestHiDefault, kPage));
     }
 }

@@ -64,7 +64,13 @@ oneios-tool build ikernel guest --guest-parts netbench
   `oneios-tool build ikernel fwprep guest --guest-parts dns --fwprep-ref --out out/ikernel-ref`.
   The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
 - **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench`
-or omit `--guest-parts` for the full set. `camera-zoom` is a signed Camera.app-only zoom-stop shim; V54 preparation installs it only after reading a matching `SM-S948*` Android model on 24B156, and skips it on other models or builds. The [camera provider](../../docs/port-handoff/boot39-camera.md)
+  or omit `--guest-parts` for the eleven iOS parts. On a macOS host with the macOS SDK, opt-in
+  `--gpu-parts bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` and
+  `--guest-parts audio-mac,dns-mac,mac-input` builds the macOS audio HAL driver, DNS daemon and
+  input helper under `out/ikernel/guest-mac/` (optionally staged into `lib/guest-mac/` in the
+  runtime package). Use `oneios-tool phone ikernel prepare-macos [--ipsw PATH_OR_URL] [--root /data/ikernel-macos-root] [--scratch /data/ikernel-macos-scratch] [--guest-mac DIR] [--force]`
+  to install `MacBookAir10,1` (`26B131`) into an isolated root without touching `ikernel-root` or `image/`.
+  `camera-zoom` is a signed Camera.app-only zoom-stop shim; V54 preparation installs it only after reading a matching `SM-S948*` Android model on 24B156, and skips it on other models or builds. The [camera provider](../../docs/port-handoff/boot39-camera.md)
   supplies the per-stream rear configuration. Build the [Island dylib and companion](../../docs/port-handoff/island-boot39.md)
   together when updating layout controls.
 - **TCP comparison.** `netbench` compiles the [same source](../../runtime/ikernel/tests/netbench.c)
@@ -5135,7 +5141,7 @@ Supply the tree if the retained copy cannot restore a corrupt registry.
 slide and DeviceTree checks.
 
 `oneios-tool build ikernel ref`, `fwprep --fwprep-ref` and the upstream guest helpers
-use [iDroid 40914818](https://github.com/tiann/iDroid/commit/409148180bd899feae6a7394d98bbe96addc552f).
+use [iDroid b39c8ec7](https://github.com/tiann/iDroid/commit/b39c8ec716758af8b3411661f9b7532823b4cc27).
 From this workspace, `cargo test --locked -p oneios-tool metal_ikernel_patches_carry_cc_widget_and_clock_fixes`
 checks all eight userland Metal2Vulkan patches in order, including feedback layout,
 XR10 alpha and submission tracking across device reuse.

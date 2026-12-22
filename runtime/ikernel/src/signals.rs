@@ -1796,8 +1796,25 @@ struct Probes {
     n: usize,
 }
 static g_probes: Global<Probes> = Global::new(Probes { p: [kNoProbe; 64], n: 0 });
+static g_decoder_registration: AtomicBool = AtomicBool::new(false);
+static g_probe_busy: AtomicBool = AtomicBool::new(false);
 const kProbeBrk: u32 = 0xD420FA00; // brk #0x7d0
 const kRearmBrk: u32 = 0xD420FA20; // brk #0x7d1
+
+extern "C" {
+    fn idroid_avc_requested() -> u32;
+    fn idroid_avc_reset();
+    fn idroid_avc_setup_mac(uuid: *const u8, exe: *const u8, exe_len: usize, panel_w: u32, panel_h: u32) -> u64;
+    fn idroid_avc_active_create_session() -> u64;
+    fn idroid_avc_mac_create_session_addr() -> u64;
+}
+
+struct ReleaseProbe;
+impl Drop for ReleaseProbe {
+    fn drop(&mut self) {
+        g_probe_busy.store(false, Ordering::Release);
+    }
+}
 
 fn poke(addr: u64, insn: u32) -> bool {
     vm::write_code(addr, (&raw const insn).cast(), 4)
@@ -1812,25 +1829,64 @@ fn is_branch(i: u32) -> bool {
 }
 
 fn probe_hit(uc: *mut ucontext_t) -> bool {
-    // SAFETY: uc is the live signal frame; the probe table is the C++ global, set before the probes are armed.
-    let (m, probes) = unsafe { (&(*uc).uc_mcontext, &mut *g_probes.get()) };
-    for k in 0..probes.n {
+    // SAFETY: uc is the live signal frame; the probe table is set before the probes are armed.
+    let (m, probes) = unsafe { (&mut (*uc).uc_mcontext, &mut *g_probes.get()) };
+    // The configured addresses are immutable while guest threads run. Don't turn an unrelated
+    // breakpoint into a retry if the probe happens to be busy.
+    let mut i = 0usize;
+    while i < probes.n && m.pc != probes.p[i].addr && m.pc != probes.p[i].addr + 4 {
+        i += 1;
+    }
+    if i == probes.n {
+        return false;
+    }
+
+    // First VTDecompressionSessionCreateWithOptions entry on macOS (signals.cpp:1361-1390).
+    // Two threads can trap before either restores the instruction; update each saved context
+    // before retrying even if the other thread owns the patching step.
+    let mut redirect_mac_create = false;
+    if g_decoder_registration.load(Ordering::Acquire) && crate::identity::mac() {
+        // SAFETY: reads active target set once before probes were armed.
+        let create_session = unsafe { idroid_avc_active_create_session() };
+        if create_session != 0 && m.pc == create_session {
+            redirect_mac_create = true;
+        }
+    }
+    let apply_redirect = |m: &mut mcontext_t| {
+        if redirect_mac_create {
+            // SAFETY: returns static guest-context entry point address.
+            m.pc = unsafe { idroid_avc_mac_create_session_addr() };
+        }
+    };
+    if g_probe_busy.swap(true, Ordering::Acquire) {
+        apply_redirect(m);
+        return true;
+    }
+    let _release = ReleaseProbe;
+    for k in i..probes.n {
         let p = &mut probes.p[k];
         if m.pc == p.addr && p.armed {
-            logf!(
-                "probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
-                p.addr,
-                gettid_(),
-                m.regs[0],
-                m.regs[1],
-                m.regs[2],
-                m.regs[3],
-                m.regs[8],
-                m.regs[9],
-                m.regs[19],
-                m.regs[20],
-                m.regs[30]
-            );
+            if g_decoder_registration.load(Ordering::Acquire) {
+                if redirect_mac_create {
+                    p.hits_left = 1;
+                    logf!("ikernel: registering Android video decoder in %s", exe_path());
+                }
+            } else {
+                logf!(
+                    "probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
+                    p.addr,
+                    gettid_(),
+                    m.regs[0],
+                    m.regs[1],
+                    m.regs[2],
+                    m.regs[3],
+                    m.regs[8],
+                    m.regs[9],
+                    m.regs[19],
+                    m.regs[20],
+                    m.regs[30]
+                );
+            }
             if p.reg >= 0 {
                 let a = m.regs[p.reg as usize].wrapping_add(p.off as u64);
                 let mut v: u64 = 0;
@@ -1852,7 +1908,9 @@ fn probe_hit(uc: *mut ucontext_t) -> bool {
                     v2
                 );
             }
-            poke(p.addr, p.orig);
+            if !poke(p.addr, p.orig) {
+                return false;
+            }
             p.armed = false;
             p.hits_left -= 1;
             if p.hits_left > 0 && !is_branch(p.orig) {
@@ -1860,10 +1918,13 @@ fn probe_hit(uc: *mut ucontext_t) -> bool {
                 p.next_orig = unsafe { core::ptr::read_unaligned((p.addr + 4) as *const u32) };
                 p.rearm_armed = poke(p.addr + 4, kRearmBrk);
             }
+            apply_redirect(m);
             return true;
         }
         if m.pc == p.addr + 4 && p.rearm_armed {
-            poke(p.addr + 4, p.next_orig);
+            if !poke(p.addr + 4, p.next_orig) {
+                return false;
+            }
             p.rearm_armed = false;
             p.armed = poke(p.addr, kProbeBrk);
             return true;
@@ -2048,9 +2109,36 @@ static g_probe_traps: AtomicU32 = AtomicU32::new(0);
 /// --probe-after N: arm at the program's Nth trap.
 pub static g_probe_after: AtomicU32 = AtomicU32::new(2000);
 
+fn probes_configured() -> bool {
+    // SAFETY: called during exec setup before guest threads run.
+    unsafe { (*g_probes.get()).n > 0 || (*g_pokes.get()).n > 0 }
+}
+
 pub fn probes_enable(on: bool) {
+    if g_decoder_registration.swap(false, Ordering::AcqRel) {
+        // SAFETY: single-threaded exec reset before new guest image starts.
+        unsafe {
+            idroid_avc_reset();
+            (*g_probes.get()).n = 0;
+        }
+    }
     g_probes_on.store(on, Ordering::Relaxed);
     g_probe_traps.store(0, Ordering::SeqCst); // counted from this program's start
+                                              // macOS VideoToolbox hardware decoder registration (signals.cpp:1948-1954).
+                                              // Strictly gated on identity::mac() so iOS behavior is completely unchanged.
+    if crate::identity::mac() && !probes_configured() && unsafe { idroid_avc_requested() } != 0 {
+        // SAFETY: g_cache and g_exe_path are populated by exec_image before probes_enable().
+        let (uuid, exe) = unsafe { ((*loader::g_cache.get()).uuid, cbuf(&*crate::g_exe_path.get()).to_bytes()) };
+        let pw = crate::iokit::g_panel_width.load(Ordering::Relaxed);
+        let ph = crate::iokit::g_panel_height.load(Ordering::Relaxed);
+        let create_session = unsafe { idroid_avc_setup_mac(uuid.as_ptr(), exe.as_ptr(), exe.len(), pw, ph) };
+        if create_session != 0 {
+            g_decoder_registration.store(true, Ordering::Release);
+            g_probes_on.store(false, Ordering::Relaxed);
+            probe_add(create_session, 1, -1, 0, i64::MIN);
+            probes_arm();
+        }
+    }
 }
 
 /// Every trap: arms the probes at the program's 2000th.
@@ -2088,6 +2176,10 @@ pub fn poke_add(addr: u64, insn: u32) {
 }
 
 pub fn probes_arm() {
+    while g_probe_busy.swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let _release = ReleaseProbe;
     // SAFETY: the tables are set before guest code runs; probes_arm runs once per program.
     let (pokes, probes) = unsafe { (&*g_pokes.get(), &mut *g_probes.get()) };
     for k in 0..pokes.n {

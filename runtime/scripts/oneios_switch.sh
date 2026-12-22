@@ -498,6 +498,14 @@ stage_checks() {
         I_FORMAT=gunyah I_VERSION=27.0.1 I_BUILD=24A446
         return 0
     fi
+    if macos_ikernel_root_detect; then
+        [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ] && root_only "$STAGE/runtime/bin/ikernel" ||
+            refuse "engine=ikernel (macOS root): the staged runtime ${R_VERSION:-?} lacks bin/ikernel"
+        [ -f "$STAGE/runtime/bin/ikernel-gpuhost" ] && [ -x "$STAGE/runtime/bin/ikernel-gpuhost" ] && root_only "$STAGE/runtime/bin/ikernel-gpuhost" ||
+            refuse "engine=ikernel (macOS root): the staged runtime ${R_VERSION:-?} lacks bin/ikernel-gpuhost"
+        I_FORMAT=ikernel-macos I_VERSION=macOS I_BUILD=ikernel
+        return 0
+    fi
 
     # The image set: its format must be one this runtime boots.
     checking "Checking staged iOS image…"
@@ -879,8 +887,53 @@ native_root_failure() { # <exit status> <step>
 # An image set that passes the hosted checks is not an extracted iKernel
 # filesystem. Check the same guest links/cache the loader will use. Keep the
 # app's status and switch --check paths read-only, including on first install.
+# Standalone macOS iKernel root detection: when engine=ikernel and ikernel-root in xnuhost.conf points to an existing
+# macOS root (System/Library/CoreServices/SystemVersion.plist containing <string>macOS</string>), preflight validates
+# the staged runtime (including bin/ikernel and bin/ikernel-gpuhost) and `ikernel --root ... --check-root` without
+# requiring a hosted iOS image/ directory.
+MACOS_IKERNEL_ROOT=""
+macos_ikernel_root_detect() {
+    MACOS_IKERNEL_ROOT=""
+    [ "$ENGINE" = ikernel ] || return 1
+    _mr=$(takeover_conf ikernel-root)
+    [ -n "$_mr" ] || return 1
+    case "$_mr" in
+        "$STAGE"/*) _mhost="$_mr" ;;
+        /data/local/tmp/oneios/*) _mhost="$STAGE/${_mr#/data/local/tmp/oneios/}" ;;
+        /data/*) _mhost="$STAGE/${_mr#/data/}" ;;
+        /*)
+            if [ -n "$T" ]; then
+                case "$_mr" in "$T"/*) _mhost="$_mr" ;; *) _mhost="$T$_mr" ;; esac
+            else
+                _mhost="$_mr"
+            fi ;;
+        *) return 1 ;;
+    esac
+    _mp="$_mhost/System/Library/CoreServices/SystemVersion.plist"
+    [ -d "$_mhost" ] && [ ! -L "$_mhost" ] && [ -f "$_mp" ] && grep -Fq '<string>macOS</string>' "$_mp" 2>/dev/null || return 1
+    MACOS_IKERNEL_ROOT="$_mhost"
+    return 0
+}
 native_root_check() {
     [ "$ENGINE" = ikernel ] || return 0
+    if macos_ikernel_root_detect; then
+        checking "Checking the iKernel macOS guest filesystem…"
+        _ik="$STAGE/runtime/bin/ikernel"
+        _gh="$STAGE/runtime/bin/ikernel-gpuhost"
+        [ -f "$_ik" ] && [ -x "$_ik" ] && root_only "$_ik" ||
+            refuse "iKernel macOS root needs staged runtime bin/ikernel"
+        [ -f "$_gh" ] && [ -x "$_gh" ] && root_only "$_gh" ||
+            refuse "iKernel macOS root needs staged runtime bin/ikernel-gpuhost"
+        native_result=$("$_ik" --root "$MACOS_IKERNEL_ROOT" --check-root </dev/null 2>&1) || {
+            _merr=$(printf '%s\n' "$native_result" | awk '
+                /^WARNING: linker: / { next }
+                { gsub(/[[:cntrl:]]/, " ") }
+                NF { print; exit }')
+            refuse "iKernel macOS root check failed: ${_merr:-ikernel --check-root exited non-zero}"
+        }
+        echo "iKernel macOS root ready ($MACOS_IKERNEL_ROOT)"
+        return 0
+    fi
     checking "Checking the iKernel guest filesystem…"
     native_tool="$STAGE/runtime/bin/oneios-tool"
     [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||

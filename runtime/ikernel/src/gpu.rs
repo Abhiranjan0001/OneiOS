@@ -633,7 +633,24 @@ fn published_queue(selector: u32, input: &[u64], output: &[u64]) -> bool {
 // All guest processes use the same listener. After it disappears, even releasing a single
 // client's resources can otherwise cause hundreds of socket/connect/close calls during return.
 static g_retry_at_ms: AtomicPtr<AtomicU64> = AtomicPtr::new(core::ptr::null_mut());
+// All clients write to the same log, including those started after the host died (#4309).
+static g_refusals: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
 const kRefusedRetryMs: u64 = 100;
+
+/// Repeated ECONNREFUSED logs can displace the crash from the previous boot's 64 KiB tail.
+/// Keep the first refusal and each doubling (1, 2, 4, 8, ...), returning `Some(count)` when
+/// this refusal should be logged (#4309).
+fn record_refusal(refusals: &AtomicU32) -> Option<u32> {
+    let count = refusals.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    count.is_power_of_two().then_some(count)
+}
+
+fn reset_refusals() {
+    // SAFETY: null, or use_host's shared arena word which lives for the session.
+    if let Some(refusals) = unsafe { g_refusals.load(Ordering::Acquire).as_ref() } {
+        refusals.store(0, Ordering::Relaxed);
+    }
+}
 
 /// None means another caller already saw the refusal. Only a new socket goes through here.
 /// Healthy callers dial in parallel without reading the clock. The retry reservation expires
@@ -672,15 +689,36 @@ fn dial(report_local_error: bool) -> c_int {
 }
 
 fn dial_with(report_local_error: bool, connect: impl FnOnce() -> Result<c_int, c_int>) -> c_int {
-    // SAFETY: use_host installs this zeroed arena word before forking. It lives for the session.
+    // SAFETY: use_host installs these zeroed arena words before forking. They live for the session.
     let Some(retry_at) = (unsafe { g_retry_at_ms.load(Ordering::Acquire).as_ref() }) else { return -1 };
+    let refusals = unsafe { g_refusals.load(Ordering::Acquire).as_ref() };
     let now_ms = || {
         let t = monotonic();
         t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
     };
     match dial_if_ready(retry_at, now_ms, connect) {
-        Some(Ok(fd)) => fd,
-        Some(Err(error)) if report_local_error || error == libc::ECONNREFUSED => {
+        Some(Ok(fd)) => {
+            if let Some(refusals) = refusals {
+                refusals.store(0, Ordering::Relaxed);
+            }
+            fd
+        }
+        Some(Err(libc::ECONNREFUSED)) => {
+            if let Some(refusals) = refusals {
+                if let Some(count) = record_refusal(refusals) {
+                    logf!(
+                        "ikernel: the GPU's host at %s is gone (errno %d), refusals so far: %u",
+                        host_cstr().as_ptr(),
+                        libc::ECONNREFUSED,
+                        count
+                    );
+                }
+            } else {
+                logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), libc::ECONNREFUSED);
+            }
+            -1
+        }
+        Some(Err(error)) if report_local_error => {
             logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), error);
             -1
         }
@@ -931,6 +969,7 @@ fn take_connection(prefer_wait: bool, generation: &mut u32, owner: &mut u64) -> 
                 close_fd(fd);
                 return -1;
             }
+            reset_refusals();
             *g!(g_client) = rp.client;
             *owner = rp.client;
             *g!(g_key) = rp.key;
@@ -966,6 +1005,7 @@ fn take_connection(prefer_wait: bool, generation: &mut u32, owner: &mut u64) -> 
     if region >= 0 {
         close_fd(region);
     }
+    reset_refusals();
     let _hold = g_conn_lock.hold();
     if *g!(g_generation) != gen || *g!(g_client) != client {
         close_fd(fd);
@@ -1365,6 +1405,7 @@ pub fn use_host(socket_path: &CStr) -> bool {
     if ok {
         copy_cstr(&mut g!(g_host)[..], path);
         g_retry_at_ms.store(shm::make::<AtomicU64>(1), Ordering::Release);
+        g_refusals.store(shm::make::<AtomicU32>(1), Ordering::Release);
         *g!(g_gone) = shm::make::<GonePorts>(1);
     } else {
         logf!("ikernel: --gpu %s: the host gave no device", socket_path.as_ptr());
@@ -2443,6 +2484,54 @@ mod tests {
         retry_at.store(100, Ordering::Relaxed);
         assert_eq!(dial_if_ready(&retry_at, || 100, local_error), Some(Err(libc::EMFILE)));
         assert_eq!(retry_at.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn refused_gpu_logging_preserves_crash_context_across_processes() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        let refusals_ptr = shm::make::<AtomicU32>(1);
+        // SAFETY: freshly allocated zeroed arena word valid for the lifetime of this test.
+        let refusals = unsafe { &*refusals_ptr };
+
+        // 1024 refusals emit logs only at powers of two (1, 2, 4, ..., 1024) -> 11 lines.
+        let mut logged = Vec::new();
+        for _ in 0..1024 {
+            if let Some(count) = record_refusal(refusals) {
+                logged.push(count);
+            }
+        }
+        assert_eq!(logged, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]);
+
+        // A child process shares the same outage counter across fork().
+        // SAFETY: child only increments the shared atomic and exits via _exit.
+        unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                let mut child_logs = 0u32;
+                for _ in 0..1023 {
+                    if record_refusal(&*refusals_ptr).is_some() {
+                        child_logs += 1;
+                    }
+                }
+                libc::_exit(if child_logs == 0 { 0 } else { 1 });
+            }
+            assert!(pid > 0);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+        // Parent sees refusal 2048 including the child's 1023 refusals.
+        assert_eq!(record_refusal(refusals), Some(2048));
+
+        // Recovery clears the refusal counter so a second outage reports refusal 1 immediately.
+        let old_refusals = g_refusals.swap(refusals_ptr, Ordering::AcqRel);
+        let old_retry = g_retry_at_ms.swap(shm::make::<AtomicU64>(1), Ordering::AcqRel);
+        assert_eq!(dial_with(false, || Ok(99)), 99);
+        assert_eq!(refusals.load(Ordering::Relaxed), 0);
+        assert_eq!(record_refusal(refusals), Some(1));
+        g_refusals.store(old_refusals, Ordering::Release);
+        g_retry_at_ms.store(old_retry, Ordering::Release);
     }
 
     #[test]

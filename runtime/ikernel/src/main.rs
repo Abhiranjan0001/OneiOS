@@ -34,6 +34,8 @@ mod codec;
 mod codesign;
 mod commpage;
 mod darwin;
+mod device_id;
+mod diskimage;
 mod exec_target;
 mod features;
 mod fsevents;
@@ -74,6 +76,56 @@ mod wifi;
 
 /// namespace idroid { char g_exe_path[1024]; }
 pub static g_exe_path: global::Global<[u8; 1024]> = global::Global::new([0; 1024]);
+
+/// Boot-time HID device descriptor parsed from `--keyboard`, `--mouse`, or `--gamepad`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BootHidDevice {
+    pub present: bool,
+    pub vendor: i32,
+    pub product: i32,
+    pub flags: i32,
+    pub uuid: String,
+    pub name: String,
+}
+
+pub const K_BOOT_KEYBOARDS: usize = 8;
+pub const K_BOOT_MICE: usize = 8;
+pub const K_BOOT_GAMEPADS: usize = 4;
+
+#[derive(Default)]
+pub struct BootCliOptions {
+    pub keyboards: [BootHidDevice; K_BOOT_KEYBOARDS],
+    pub mice: [BootHidDevice; K_BOOT_MICE],
+    pub gamepads: [BootHidDevice; K_BOOT_GAMEPADS],
+    pub panel_socket: Option<String>,
+    pub audio_socket: Option<String>,
+    pub gpu_only: Vec<String>,
+}
+
+static BOOT_CLI: std::sync::Mutex<Option<BootCliOptions>> = std::sync::Mutex::new(None);
+
+pub fn with_boot_cli<R>(f: impl FnOnce(&BootCliOptions) -> R) -> R {
+    let mut guard = BOOT_CLI.lock().unwrap_or_else(|e| e.into_inner());
+    let opts = guard.get_or_insert_with(BootCliOptions::default);
+    f(opts)
+}
+
+fn with_boot_cli_mut<R>(f: impl FnOnce(&mut BootCliOptions) -> R) -> R {
+    let mut guard = BOOT_CLI.lock().unwrap_or_else(|e| e.into_inner());
+    let opts = guard.get_or_insert_with(BootCliOptions::default);
+    f(opts)
+}
+
+fn truncate_utf8(bytes: &[u8], max_len: usize) -> String {
+    let mut len = bytes.len().min(max_len);
+    while len > 0 && (bytes[len - 1] & 0xc0) == 0x80 && core::str::from_utf8(&bytes[..len]).is_err() {
+        len -= 1;
+    }
+    while len > 0 && core::str::from_utf8(&bytes[..len]).is_err() {
+        len -= 1;
+    }
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
+}
 
 /// Records the active panel shape (`"{width}x{height}@{scale}\n"`) in `<parent-of-root>/display-mode`
 /// and drops MobileGestalt's screen-geometry caches whenever the shape changes (iDroid #3501).
@@ -149,12 +201,25 @@ mod main_cpp {
     use crate::log::{g_log_mask, g_log_only, log_init, Log};
     use crate::signals::{install_seccomp, install_signal_handlers, poke_add, probe_add};
     use crate::{
-        battery, darwin, gpu, hostlink, identity, iokit, iosurface, ipc, memobj, path, proc, shm, signals, torch, vm,
+        battery, bsd, bsd_fs, darwin, device_id, diskimage, gpu, hostlink, identity, iokit, iosurface, ipc, memobj,
+        path, proc, shm, signals, torch, vm,
     };
 
+    const K_AVC: u32 = 1;
+    const K_HEVC: u32 = 2;
+    const K_VP9: u32 = 8;
+    const K_AV1: u32 = 16;
+
+    extern "C" {
+        fn idroid_avc_set_requested(mask: u32);
+    }
+
     fn usage() -> ! {
-        let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... \
-[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... \
+        let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
+[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] \
+[--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... \
+[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] \
+[--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... [--gamepad SLOT VID PID FLAGS UUID NAME]... \
 [--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--casefold-volume PATH] [--direct-lookup] \
 [--p-cores PROGRAMS] [--e-cores PROGRAMS] \
 /guest/program [args...]\n       ikernel --root DIR --check-root\n";
@@ -260,6 +325,7 @@ mod main_cpp {
             let mut torch_socket: *const c_char = null();
             let mut carplay_socket: *const c_char = null();
             let mut avc_socket: *const c_char = null();
+            let mut avc_requested: u32 = 0;
             let mut first_pid: c_int = -1;
             let mut core_programs = crate::home_cores::Programs::default();
             let mut envs: [*const c_char; 64] = [null(); 64];
@@ -284,10 +350,23 @@ mod main_cpp {
                     i += 1;
                     envs[nenv] = arg(i);
                     nenv += 1;
-                } else if eq(a, c"--guest-env") && has && proc::g_nguest_env.load(Ordering::Relaxed) < 16 {
+                } else if (eq(a, c"--guest-env") || eq(a, c"--system-env"))
+                    && has
+                    && proc::g_nguest_env.load(Ordering::Relaxed) < 16
+                {
+                    let all = eq(a, c"--system-env");
                     i += 1;
                     let n = proc::g_nguest_env.fetch_add(1, Ordering::Relaxed);
+                    (*proc::g_guest_env_all.get())[n as usize] = all;
                     (*proc::g_guest_env.get())[n as usize] = arg(i);
+                } else if eq(a, c"--avc-decoder") {
+                    avc_requested |= K_AVC;
+                } else if eq(a, c"--hevc-decoder") {
+                    avc_requested |= K_HEVC;
+                } else if eq(a, c"--vp9-decoder") {
+                    avc_requested |= K_VP9;
+                } else if eq(a, c"--av1-decoder") {
+                    avc_requested |= K_AV1;
                 } else if eq(a, c"--probe-after") && has {
                     i += 1;
                     signals::g_probe_after.store(atoi(arg(i)) as u32, Ordering::Relaxed);
@@ -328,6 +407,47 @@ mod main_cpp {
                 } else if eq(a, c"--panel-port") && has {
                     i += 1;
                     hostlink::g_port.store(atoi(arg(i)), Ordering::Relaxed);
+                } else if eq(a, c"--panel-socket") && has {
+                    i += 1;
+                    let s = cstr(arg(i)).to_string_lossy().into_owned();
+                    crate::with_boot_cli_mut(|cli| cli.panel_socket = (!s.is_empty()).then_some(s));
+                } else if eq(a, c"--audio-socket") && has {
+                    i += 1;
+                    let s = cstr(arg(i)).to_string_lossy().into_owned();
+                    crate::with_boot_cli_mut(|cli| cli.audio_socket = (!s.is_empty()).then_some(s));
+                } else if (eq(a, c"--keyboard") || eq(a, c"--mouse") || eq(a, c"--gamepad")) && i + 6 < argc {
+                    let is_mouse = eq(a, c"--mouse");
+                    let is_pad = eq(a, c"--gamepad");
+                    let slot_raw = atoi(arg(i + 1));
+                    let max_slots = if is_pad {
+                        crate::K_BOOT_GAMEPADS
+                    } else if is_mouse {
+                        crate::K_BOOT_MICE
+                    } else {
+                        crate::K_BOOT_KEYBOARDS
+                    };
+                    if slot_raw < 0 || (slot_raw as usize) >= max_slots {
+                        usage();
+                    }
+                    let dev = crate::BootHidDevice {
+                        present: true,
+                        vendor: atoi(arg(i + 2)),
+                        product: atoi(arg(i + 3)),
+                        flags: atoi(arg(i + 4)),
+                        uuid: crate::truncate_utf8(cstr(arg(i + 5)).to_bytes(), 63),
+                        name: crate::truncate_utf8(cstr(arg(i + 6)).to_bytes(), 127),
+                    };
+                    let slot = slot_raw as usize;
+                    crate::with_boot_cli_mut(|cli| {
+                        if is_pad {
+                            cli.gamepads[slot] = dev;
+                        } else if is_mouse {
+                            cli.mice[slot] = dev;
+                        } else {
+                            cli.keyboards[slot] = dev;
+                        }
+                    });
+                    i += 6;
                 } else if eq(a, c"--panel") && has {
                     i += 1;
                     let (mut pw, mut ph, mut ppi): (c_uint, c_uint, c_uint) = (0, 0, 0);
@@ -400,6 +520,10 @@ mod main_cpp {
                 } else if eq(a, c"--gpu") && has {
                     i += 1;
                     gpu_host = arg(i);
+                } else if eq(a, c"--gpu-only") && has {
+                    i += 1;
+                    let prog = cstr(arg(i)).to_string_lossy().into_owned();
+                    crate::with_boot_cli_mut(|cli| cli.gpu_only.push(prog));
                 } else if eq(a, c"--gpu-not") && has {
                     i += 1;
                     gpu::keep_from(cstr(arg(i)));
@@ -484,12 +608,29 @@ mod main_cpp {
                     );
                 }
             }
+            if avc_requested != 0 {
+                idroid_avc_set_requested(avc_requested);
+            }
             // Determine System-volume seal policy once from the host-selected guest root and preserve it across all
             // guest fork/exec calls (never derived from guest Mach-O metadata).
             darwin::g_macos_ssv.store(identity::mac(), Ordering::Relaxed);
             if !fold_volume.is_null() && !crate::bsd_fs::casefold::configure(cstr(fold_volume)) {
                 logf!("ikernel: --casefold-volume requires a casefold directory under /Users/darwin/");
                 usage();
+            }
+            device_id::init();
+            if scratch.is_null() {
+                device_id::sync_mobilegestalt_cache(cstr(root));
+            }
+            {
+                let is_mac = identity::mac();
+                let is_pad = identity::get().machine().to_bytes().starts_with(b"iPad");
+                iokit::inject_platform_identity(
+                    device_id::serial(is_mac, is_pad).to_str().unwrap_or(""),
+                    device_id::uuid_str(is_mac).to_str().unwrap_or(""),
+                    device_id::mlb().to_str().unwrap_or(""),
+                    device_id::ecid(),
+                );
             }
             {
                 // The volume link's socket, beside the root (the app's files directory): a filesystem socket there
@@ -531,6 +672,11 @@ mod main_cpp {
             crate::commpage::init_session();
             crate::features::init();
             shm::init();
+            bsd::sandbox::init();
+            bsd_fs::init_volumes();
+            if identity::mac() && scratch.is_null() && eq(program, c"/sbin/launchd") {
+                diskimage::boot();
+            }
             crate::home_cores::init(core_programs);
             battery::init(); // before the first fork: every guest process reads the same report
             crate::baseband::init();
@@ -564,7 +710,7 @@ mod main_cpp {
             } {
                 libc::exit(2);
             }
-            if !gpu_host.is_null() && identity::phone() && eq(program, c"/sbin/launchd") {
+            if !gpu_host.is_null() && first_pid == 1 {
                 gpu::seed_corevideo_alignment(path::root());
             }
             vm::reserve_all();

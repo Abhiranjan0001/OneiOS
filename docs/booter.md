@@ -2840,6 +2840,9 @@ given; `display=shm` is refused).
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
 | `ikernel-log` | empty | ikernel's own `--log` mask |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
+| `ikernel-os` | `auto` | `auto\|ios\|macos`: guest OS selection for `ikernel-root` (`auto` checks `SystemVersion.plist` for `macOS` or `Caches/idroid/identity` for `machine=Mac`; see [macos-ikernel.md](macos-ikernel.md), host-tested only) |
+| `ikernel-panel` | `auto` | optional guest desktop resolution override `WxH` (`320..=7680` x `240..=4320`, or `auto`); on macOS over portrait S24 Ultra `1440x3120`, `auto` rotates 270 degrees to `2560x1182@416` |
+| `ikernel-input` | `auto` | `auto\|trackpad\|touch-mouse`: touchscreen mode (`auto` uses `IDTP` relative trackpad on macOS and `IDTC` multitouch on iOS; `touch-mouse` sends rotated `IDPT` absolute pointer events on macOS) |
 
 The native codec socket forwards [AVConference screen timing](port-handoff/airplay-codec.md#screen-rate-and-keyframes)
 in the existing 36-byte OCDC encoder open. A GOP word of `4294967294`

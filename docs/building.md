@@ -582,7 +582,8 @@ oneios-tool build ikernel all --skip gpu                         # standard targ
 oneios-tool build ikernel fwprep                                 # Rust oneios-fwprep -> bin/fwprep (Android) + host/fwprep
 oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
-oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle]
+oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac]
+oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS SDK host) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
 ```
 
@@ -591,8 +592,8 @@ oneios-tool build ikernel ref [--src DIR]                        # C++ reference
 | `rust` | Rust `runtime/ikernel` (`aarch64-linux-android`, static) | `bin/ikernel` |
 | `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
 | `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
-| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench` with `--guest-parts`. Omitting the option selects all eleven. Linux uses the xtool SDK and embeds source for six Metal tests. | Signed guest files under `guest/` in root layout, benchmark pair under `bench/` |
-| `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid’s `gpu/sources.lock` and ordered `gpu/patches/*/series` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
+| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench` with `--guest-parts`, plus macOS-host-only `audio-mac,dns-mac,mac-input`. Omitting the option selects the eleven iOS parts. Linux uses the xtool SDK and embeds source for six Metal tests. | Signed guest files under `guest/` (iOS) and `guest-mac/` (macOS) in root layout, benchmark pair under `bench/` |
+| `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on a macOS host) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, optional `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
 On Linux, `metaltri`, `metalsurf`, `metalfetch`, `metalblur`, `metalroute` and `metalxr` carry the pinned
@@ -617,7 +618,7 @@ An unfiltered guest build without an NDK skips the Android peer with a notice.
 in the build output for `phone ikernel netbench` and is excluded from the runtime package.
 
 The [iDroid submodule and source pins](references.md#native-runtime-reference-pin) select
-`409148180bd899feae6a7394d98bbe96addc552f` for `ref`, `fwprep --fwprep-ref`, upstream guest
+`b39c8ec716758af8b3411661f9b7532823b4cc27` for `ref`, `fwprep --fwprep-ref`, upstream guest
 sources and the native GPU stack. A combined build extracts the exact revision once
 with `git archive`, ignoring working edits. The builder tries `IDROID_REF`,
 `external/ikernel-oneios`, `out/ref/idroid` and finally `out/ikernel-cache/idroid.git`, fetching missing
@@ -640,7 +641,10 @@ An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebui
 ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
 The native runtime also carries the signed V54 DNS, audio, camera, GPS, Ultra layout
 helper and [OneiOS companion](../userland/OneiOSApp/README.md) in
-`lib/guest/ikernel/24B156/`. If a prebuilt has no guest kit, packaging builds the
+`lib/guest/ikernel/24B156/`. If `out/ikernel/guest-mac/` is present with validated macOS
+guest bundles (`reims-graphics.bundle`, `iDroidAudio.driver`, `idroid-dns`, optional
+`idroid-mac-input`), runtime staging copies them into `lib/guest-mac/` without touching
+`lib/guest/`; Linux-only builds omit `lib/guest-mac/` without error. If a prebuilt has no guest kit, packaging builds the
 kit from source. Older kits may omit the layout helper or the companion. Release
 checks require both. A partial app bundle or an invalid identity stops packaging.
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
@@ -666,6 +670,33 @@ For a **standalone, headless** run beside One UI, use `phone ikernel stage` and 
 These use `/data/local/tmp/oneios/ikernel/root` and the `oneios_ikernel` cgroup. The standalone default
 IPSW targets iPhone14,7. For an installed iPhone18,2 takeover root, use [section 6](#6-on-the-phone).
 Every `phone ikernel` command requires an explicit adb serial even with a single device attached.
+
+For a separate **macOS 27.2.1 (`MacBookAir10,1`, `26B131`)** root alongside iOS 27 (without touching
+`/data/local/tmp/oneios/ikernel-root` or `image/`), build the macOS guest bundles on a macOS host and
+prepare the root on the phone:
+
+```sh
+# On a macOS host with Xcode / macOS SDK:
+oneios-tool build ikernel gpu --gpu-parts bundle-mac
+oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input
+
+# On a host connected to the phone (requires staged bin/fwprep and bin/ikernel):
+export ANDROID_SERIAL=SERIAL
+oneios-tool phone ikernel prepare-macos \
+  [--ipsw PATH_OR_URL] \
+  [--root /data/ikernel-macos-root] \
+  [--scratch /data/ikernel-macos-scratch] \
+  [--guest-mac out/ikernel/guest-mac] \
+  [--force]
+
+# Switch the next takeover session to macOS (and back to iOS 27):
+oneios-tool phone conf set ikernel-root=/data/ikernel-macos-root
+oneios-tool phone conf set ikernel-scratch=/data/ikernel-macos-scratch
+oneios-tool phone switch
+# Back to iOS 27:
+oneios-tool phone conf unset ikernel-root
+oneios-tool phone conf unset ikernel-scratch
+```
 
 ```sh
 export ANDROID_SERIAL=SERIAL

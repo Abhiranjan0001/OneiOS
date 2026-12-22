@@ -10,6 +10,7 @@
 //! difference goes out as a frame of its own, so a lift lost in the drop does not leave a finger down in iOS.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use onebridges::brightness::{self, DisplayPower};
@@ -24,6 +25,63 @@ use super::pen_link::{
 use super::wire::{self, Phase};
 
 pub const SLOTS: usize = 16;
+
+/// How touchscreen contacts are encoded onto `ikernel`'s panel link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TouchWireMode {
+    /// Standard iOS multitouch (`IDTC`).
+    #[default]
+    Touch,
+    /// macOS relative trackpad (`IDTP`: 1-finger move/tap=left-click, 2-finger tap=right-click, 2-finger slide=scroll).
+    Trackpad,
+    /// macOS direct touch-as-absolute-mouse (`IDPT` absolute pointer rotated by `rotate_deg`).
+    TouchMouse { rotate_deg: u32 },
+}
+
+const WIRE_MODE_TOUCH: u8 = 0;
+const WIRE_MODE_TRACKPAD: u8 = 1;
+const WIRE_MODE_MOUSE_0: u8 = 2;
+const WIRE_MODE_MOUSE_90: u8 = 3;
+const WIRE_MODE_MOUSE_180: u8 = 4;
+const WIRE_MODE_MOUSE_270: u8 = 5;
+
+static ACTIVE_WIRE_MODE: AtomicU8 = AtomicU8::new(WIRE_MODE_TOUCH);
+
+/// Sets the active touchscreen wire encoding for newly opened `ikernel` input readers.
+pub fn set_wire_mode(mode: TouchWireMode) {
+    let encoded = match mode {
+        TouchWireMode::Touch => WIRE_MODE_TOUCH,
+        TouchWireMode::Trackpad => WIRE_MODE_TRACKPAD,
+        TouchWireMode::TouchMouse { rotate_deg: 90 } => WIRE_MODE_MOUSE_90,
+        TouchWireMode::TouchMouse { rotate_deg: 180 } => WIRE_MODE_MOUSE_180,
+        TouchWireMode::TouchMouse { rotate_deg: 270 } => WIRE_MODE_MOUSE_270,
+        TouchWireMode::TouchMouse { .. } => WIRE_MODE_MOUSE_0,
+    };
+    ACTIVE_WIRE_MODE.store(encoded, Ordering::Release);
+}
+
+pub fn active_wire_mode() -> TouchWireMode {
+    match ACTIVE_WIRE_MODE.load(Ordering::Acquire) {
+        WIRE_MODE_TRACKPAD => TouchWireMode::Trackpad,
+        WIRE_MODE_MOUSE_0 => TouchWireMode::TouchMouse { rotate_deg: 0 },
+        WIRE_MODE_MOUSE_90 => TouchWireMode::TouchMouse { rotate_deg: 90 },
+        WIRE_MODE_MOUSE_180 => TouchWireMode::TouchMouse { rotate_deg: 180 },
+        WIRE_MODE_MOUSE_270 => TouchWireMode::TouchMouse { rotate_deg: 270 },
+        _ => TouchWireMode::Touch,
+    }
+}
+
+/// Rotates normalized `(x, y)` in `0..=1` by `rotate_deg` (matching `ikernel/src/iokit.rs`'s `--touch-rotate`).
+pub fn rotate_unit_xy(x: f32, y: f32, rotate_deg: u32) -> (f32, f32) {
+    let x = x.clamp(0.0, 1.0);
+    let y = y.clamp(0.0, 1.0);
+    match rotate_deg {
+        90 => (1.0 - y, x),
+        180 => (1.0 - x, 1.0 - y),
+        270 => (y, 1.0 - x),
+        _ => (x, y),
+    }
+}
 /// Linux `KEY_WAKEUP` (143): emitted by Samsung `sec_touchscreen` firmware on hardware double-tap to wake (DT2W)
 /// while the display is off (LPM with `aot_enable,1`), matching hosted `runtime/xnuhost/src/input.rs`.
 pub const KEY_WAKEUP: u16 = 143;
@@ -150,6 +208,7 @@ pub struct Touch {
     pub ax: Axis,
     pub ay: Axis,
     rim: Option<Rim>,
+    mode: TouchWireMode,
     slots: [Slot; SLOTS],
     cur: usize,
     dropping: bool,
@@ -162,10 +221,15 @@ impl Touch {
     }
 
     pub fn with_rim(ax: Axis, ay: Axis, rim: Option<Rim>) -> Touch {
+        Self::with_mode(ax, ay, rim, TouchWireMode::Touch)
+    }
+
+    pub fn with_mode(ax: Axis, ay: Axis, rim: Option<Rim>, mode: TouchWireMode) -> Touch {
         Touch {
             ax,
             ay,
-            rim,
+            rim: if mode == TouchWireMode::Touch { rim } else { None },
+            mode,
             slots: [Slot::default(); SLOTS],
             cur: 0,
             dropping: false,
@@ -203,6 +267,24 @@ impl Touch {
         &[]
     }
 
+    fn encode_contact(mode: TouchWireMode, finger: u32, phase: Phase, x: f32, y: f32) -> Option<[u8; 20]> {
+        match mode {
+            TouchWireMode::Touch => Some(wire::touch(finger, phase, x, y)),
+            TouchWireMode::Trackpad => Some(wire::trackpad(finger, phase, x, y)),
+            TouchWireMode::TouchMouse { rotate_deg } => {
+                if finger != 0 {
+                    return None;
+                }
+                let (rx, ry) = rotate_unit_xy(x, y, rotate_deg);
+                let buttons = match phase {
+                    Phase::Down | Phase::Move => 1,
+                    Phase::Up | Phase::Cancel => 0,
+                };
+                Some(wire::pointer(buttons, true, rx, ry))
+            }
+        }
+    }
+
     fn frame(&mut self, ns: u64) -> &[u8] {
         let out = &mut self.records;
         out.clear();
@@ -210,11 +292,14 @@ impl Touch {
             let phase = if s.sent_id >= 0 && s.id < 0 {
                 Phase::Up
             } else if s.sent_id >= 0 && s.id != s.sent_id {
-                if out.is_empty() {
-                    out.extend_from_slice(&wire::time(ns));
+                if let Some(up) = Self::encode_contact(self.mode, i as u32, Phase::Up, self.ax.unit(s.sent.0), s.sent_y)
+                {
+                    if out.is_empty() {
+                        out.extend_from_slice(&wire::time(ns));
+                    }
+                    // a new contact in the same slot within one frame: the old one lifts first
+                    out.extend_from_slice(&up);
                 }
-                // a new contact in the same slot within one frame: the old one lifts first
-                out.extend_from_slice(&wire::touch(i as u32, Phase::Up, self.ax.unit(s.sent.0), s.sent_y));
                 Phase::Down
             } else if s.sent_id < 0 && s.id >= 0 {
                 Phase::Down
@@ -223,9 +308,6 @@ impl Touch {
             } else {
                 continue;
             };
-            if out.is_empty() {
-                out.extend_from_slice(&wire::time(ns));
-            }
             let (x, y) = if phase == Phase::Up { s.sent } else { (s.x, s.y) };
             let mut y = if phase == Phase::Up { s.sent_y } else { self.ay.unit(y) };
             if phase == Phase::Down {
@@ -233,7 +315,12 @@ impl Touch {
                     y = rim.snap_y(y);
                 }
             }
-            out.extend_from_slice(&wire::touch(i as u32, phase, self.ax.unit(x), y));
+            if let Some(rec) = Self::encode_contact(self.mode, i as u32, phase, self.ax.unit(x), y) {
+                if out.is_empty() {
+                    out.extend_from_slice(&wire::time(ns));
+                }
+                out.extend_from_slice(&rec);
+            }
             s.sent_id = s.id;
             s.sent = (s.x, s.y);
             s.sent_y = y;
@@ -549,7 +636,11 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
             if let Some(rim) = rim {
                 logi!("ikernel: input: rim snap band {:.2}% of panel height at top and bottom", rim.band_y * 100.0);
             }
-            Some(Touch::with_rim(ax, ay, rim))
+            let wire_mode = active_wire_mode();
+            if wire_mode != TouchWireMode::Touch {
+                logi!("ikernel: input: touch wire mode {:?}", wire_mode);
+            }
+            Some(Touch::with_mode(ax, ay, rim, wire_mode))
         } else {
             logi!("ikernel: input {} \"{}\" keys, not grabbed", path, name);
             None
@@ -1484,5 +1575,32 @@ mod tests {
         assert!(!accept_touch_device("sec_e-pen", false, false, true));
         assert!(!accept_touch_device("sec_e-pen", false, false, false));
         assert!(!native_wake_source(true, false, "sec_e-pen", &keys));
+    }
+
+    #[test]
+    fn macos_trackpad_and_touch_mouse_modes_encode_idtp_and_rotated_idpt() {
+        let mut none = || None;
+        let axis = Axis { min: 0, max: 1000 };
+
+        // Trackpad mode emits IDTP for fingers 0 and 1.
+        let mut tp = Touch::with_mode(axis, axis, None, TouchWireMode::Trackpad);
+        tp.event(&ev(EV_ABS, ABS_MT_SLOT, 0), &mut none);
+        tp.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 1), &mut none);
+        tp.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), &mut none);
+        tp.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut none);
+        let r = records(tp.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(r[1], wire::ClientMsg::Trackpad { finger: 0, phase: Phase::Down as u32, x: 0.25, y: 0.5 });
+
+        // TouchMouse mode at 270 deg rotates (x=0.25, y=0.5) -> (0.5, 0.75) and emits IDPT absolute pointer.
+        let mut tm = Touch::with_mode(axis, axis, None, TouchWireMode::TouchMouse { rotate_deg: 270 });
+        tm.event(&ev(EV_ABS, ABS_MT_SLOT, 0), &mut none);
+        tm.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 2), &mut none);
+        tm.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), &mut none);
+        tm.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut none);
+        let down = records(tm.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(down[1], wire::ClientMsg::Pointer { buttons: 1, absolute: true, x: 0.5, y: 0.75 });
+        tm.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
+        let up = records(tm.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(up[1], wire::ClientMsg::Pointer { buttons: 0, absolute: true, x: 0.5, y: 0.75 });
     }
 }

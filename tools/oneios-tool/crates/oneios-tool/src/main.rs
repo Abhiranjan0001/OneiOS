@@ -118,6 +118,13 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// The Rust fwprep (install, job, registry, ...) inside this binary, for a phone whose runtime has no bin/fwprep
+    /// (`phone ikernel prepare-macos --local` falls back to it)
+    #[command(hide = true)]
+    Fwprep {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Serve the files of one folder on 127.0.0.1 with byte ranges (scripts/serve/serve-image.sh)
     Rangeserve {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -396,6 +403,7 @@ fn main() {
             Tool::App(cli) => oneios_phone::app_main(cli),
             Tool::Cycle(args) => oneios_phone::cycle::main(args),
             Tool::Remotezip { args } => oneios_image::remotezip::main(&args),
+            Tool::Fwprep { args } => oneios_phone::fwprep_main(&args),
             Tool::Rangeserve { args } => oneios_image::rangeserve::main(&args),
             Tool::Package { command } => oneios_package::main(command),
             Tool::Serve(cli) => oneios_serve::main(cli),

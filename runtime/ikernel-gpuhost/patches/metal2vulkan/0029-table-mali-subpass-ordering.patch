@@ -9,10 +9,10 @@ Keep its range, rasterization-order capability gate and every other
 driver unchanged. Check the rows at the existing version boundaries.
 ---
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 40c136e8f9f8224e456c984150c083a91610c7fb..e66ac4cd57feb340402babc58c5cf80d0563699d 100644
+index 97c8221efe208f7d5d84f803390547e9c9f52b8f..cce84fcb05d8ecf06660b6c132d999c171f137c3 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1299,7 +1299,6 @@ impl Device {
+@@ -1304,7 +1304,6 @@ impl Device {
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
              max_vertex_stride: limits.max_vertex_input_binding_stride,
          };
@@ -20,8 +20,8 @@ index 40c136e8f9f8224e456c984150c083a91610c7fb..e66ac4cd57feb340402babc58c5cf80d
          let qualcomm = capabilities
              .driver_bugs
              .contains(&crate::floor::DriverBug::StaleAttachmentReads);
-@@ -1401,7 +1400,10 @@ impl Device {
-                 .contains(&floor::DriverBug::MultisampleTileRead),
+@@ -1404,7 +1403,10 @@ impl Device {
+             avoid_multisample_tile_read,
              unified_layouts: capabilities.unified_layouts,
              raster_order: capabilities.raster_order,
 -            raster_order_all: capabilities.raster_order && arm_proprietary,

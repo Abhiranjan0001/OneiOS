@@ -437,14 +437,68 @@ fn validation_category(path: &CStr) -> u32 {
     non_system_category(path.to_bytes(), sig_of(path))
 }
 
+/// Reads the SHA-256 CDHash (first 20 bytes) from a Mach-O `LC_CODE_SIGNATURE` superblob
+/// at `(offset, size)` in `fd`, matching XNU's `executable_cdhash`.
+pub fn parse_cdhash_at(fd: c_int, offset: u64, size: u32) -> Option<[u8; 20]> {
+    let datasize = size as usize;
+    if datasize < 12 || datasize > (32 << 20) {
+        return None;
+    }
+    let mut blob = vec![0u8; datasize];
+    if !pread_full(fd, &mut blob, offset) || be32(&blob) != 0xfade0cc0 {
+        return None;
+    }
+    let count = be32(&blob[8..]) as usize;
+    if count > 64 {
+        return None;
+    }
+    let mut cdhash = [0u8; 20];
+    let mut has_cdhash = false;
+    let mut best_sha256 = false;
+    for k in 0..count {
+        let typ = be32_at(&blob, 12 + k * 8);
+        let boff = be32_at(&blob, 16 + k * 8) as usize;
+        if boff + 8 > datasize {
+            continue;
+        }
+        let magic = be32(&blob[boff..]);
+        let blen = be32(&blob[boff + 4..]) as usize;
+        if blen < 8 || boff.checked_add(blen).is_none_or(|end| end > datasize) {
+            continue;
+        }
+        if magic == 0xfade0c02 && (typ == 0 || (0x1000..0x1005).contains(&typ)) {
+            let b = &blob[boff..boff + blen];
+            let htype = if blen > 37 { b[37] } else { 0 };
+            if htype == 2 && (!has_cdhash || !best_sha256) {
+                let mut digest = [0u8; 32];
+                sha256(b, &mut digest);
+                cdhash.copy_from_slice(&digest[..20]);
+                has_cdhash = true;
+                best_sha256 = true;
+            }
+        }
+    }
+    has_cdhash.then_some(cdhash)
+}
+
 /// csops(pid, ops, useraddr, usersize) / csops_audittoken(..., token) (declared in bsd.cpp).
-pub fn csops(_c: &mut Ctx, a: &[u64]) -> Sys {
+pub fn csops(_c: &mut Ctx, a: &[u64], with_audit_token: bool) -> Sys {
     let pid = a[0] as i32;
     let ops = a[1] as u32;
     let uaddr = a[2];
     let usize_ = a[3];
+    let target_pid = if pid != 0 { pid } else { proc::self_pid() };
+    if with_audit_token && a[4] != 0 {
+        let mut tok = [0i32; 8];
+        if !crate::trap::copy_in(tok.as_mut_ptr().cast(), a[4], core::mem::size_of_val(&tok)) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if tok[5] != target_pid || tok[7] != 1 {
+            return Sys::fail(d::ESRCH_);
+        }
+    }
     let mut gpath_buf = [0u8; 512];
-    if !proc::path_of(if pid != 0 { pid } else { proc::self_pid() }, &mut gpath_buf) {
+    if !proc::path_of(target_pid, &mut gpath_buf) {
         return Sys::fail(d::ESRCH_);
     }
     let gpath = cbuf(&gpath_buf);
@@ -616,5 +670,28 @@ mod tests {
         sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", &mut out);
         assert_eq!(out[..4], [0x24, 0x8d, 0x6a, 0x61]);
         assert_eq!(out[28..], [0x19, 0xdb, 0x06, 0xc1]);
+    }
+
+    #[test]
+    fn csops_audittoken_validates_pid_and_version() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        proc::init_first(42);
+        let page = crate::vm::test_guest_page();
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        // Invalid pointer fails with EFAULT.
+        assert_eq!(csops(&mut ctx, &[42, 0, page, 4, 1], true), Sys::fail(d::EFAULT_));
+        // Wrong pid in tok[5] fails with ESRCH.
+        let bad_pid: [i32; 8] = [-1, 0, 0, 0, 0, 99, 100000, 1];
+        assert!(crate::trap::copy_out(page + 64, bad_pid.as_ptr().cast(), 32));
+        assert_eq!(csops(&mut ctx, &[42, 0, page, 4, page + 64], true), Sys::fail(d::ESRCH_));
+        // Wrong pidversion in tok[7] fails with ESRCH.
+        let bad_ver: [i32; 8] = [-1, 0, 0, 0, 0, 42, 100000, 2];
+        assert!(crate::trap::copy_out(page + 64, bad_ver.as_ptr().cast(), 32));
+        assert_eq!(csops(&mut ctx, &[42, 0, page, 4, page + 64], true), Sys::fail(d::ESRCH_));
+        // Matching tok[5] == 42 and tok[7] == 1 succeeds.
+        let good: [i32; 8] = [-1, 0, 0, 0, 0, 42, 100000, 1];
+        assert!(crate::trap::copy_out(page + 64, good.as_ptr().cast(), 32));
+        assert_eq!(csops(&mut ctx, &[42, 0, page, 4, page + 64], true), Sys::ok(0));
     }
 }

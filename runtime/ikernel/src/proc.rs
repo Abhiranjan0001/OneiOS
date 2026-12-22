@@ -6,7 +6,7 @@
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use core::ptr::{self, addr_of, addr_of_mut, null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::darwin as d;
 use crate::exec_target::{self, Target};
@@ -32,6 +32,7 @@ const kMaxProcs: usize = 512;
 /// --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
 /// (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
 pub static g_guest_env: Global<[*const c_char; 16]> = Global::new([null(); 16]);
+pub static g_guest_env_all: Global<[bool; 16]> = Global::new([false; 16]);
 pub static g_nguest_env: AtomicI32 = AtomicI32::new(0);
 /// --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 /// added to the environment of every program.
@@ -261,6 +262,54 @@ fn start_time_us() -> u64 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct TaskSuppressionPolicy {
+    pub active: i32,
+    pub lowpri_cpu: i32,
+    pub timer_throttle: i32,
+    pub disk_throttle: i32,
+    pub throughput_qos: i32,
+    pub suppressed_cpu: i32,
+    pub background_sockets: i32,
+}
+
+/// Shared disk and network I/O counters across guest processes (macOS Activity Monitor / IOKit).
+#[repr(C)]
+pub struct Transfers {
+    pub reads: AtomicU64,
+    pub writes: AtomicU64,
+    pub read_bytes: AtomicU64,
+    pub written_bytes: AtomicU64,
+    pub en0_rx_bytes: AtomicU64,
+    pub en0_tx_bytes: AtomicU64,
+    pub en0_rx_packets: AtomicU64,
+    pub en0_tx_packets: AtomicU64,
+    pub lo0_rx_bytes: AtomicU64,
+    pub lo0_tx_bytes: AtomicU64,
+    pub lo0_rx_packets: AtomicU64,
+    pub lo0_tx_packets: AtomicU64,
+}
+
+impl Transfers {
+    const fn new() -> Self {
+        Self {
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            read_bytes: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(0),
+            en0_rx_bytes: AtomicU64::new(0),
+            en0_tx_bytes: AtomicU64::new(0),
+            en0_rx_packets: AtomicU64::new(0),
+            en0_tx_packets: AtomicU64::new(0),
+            lo0_rx_bytes: AtomicU64::new(0),
+            lo0_tx_bytes: AtomicU64::new(0),
+            lo0_rx_packets: AtomicU64::new(0),
+            lo0_tx_packets: AtomicU64::new(0),
+        }
+    }
+}
+
+#[repr(C)]
 struct Proc {
     used: bool,
     exited: bool,
@@ -286,16 +335,27 @@ struct Proc {
     path: [u8; 512],
     args: ExecArgs,
     uuid: [u8; 16],
-    comm: [u8; 17],          // the executable's name (p_comm, MAXCOMLEN), from its full path
-    cred: Cred,              // inherited by spawned children
-    persona: u32,            // kNoPersona, or the persona it was spawned into (inherited)
-    asid: i32,               // audit session id (default 100000, inherited)
-    task_gone: bool,         // its task (port space) has been destroyed
-    sandboxed: AtomicBool,   // sandbox profile applied (inherited, also read by directory clients)
+    comm: [u8; 17],        // the executable's name (p_comm, MAXCOMLEN), from its full path
+    cred: Cred,            // inherited by spawned children
+    persona: u32,          // kNoPersona, or the persona it was spawned into (inherited)
+    asid: i32,             // audit session id (default 100000, inherited)
+    task_gone: bool,       // its task (port space) has been destroyed
+    sandboxed: AtomicBool, // sandbox profile applied (inherited, also read by directory clients)
+    sandbox_bypass: AtomicBool,
     child_exited: AtomicU32, // nonzero when a child exited (for lock-free SIGCHLD autoreap)
     container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX],
     pending_container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX], // targeted, never inherited
-    task_role: i32, // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
+    coalition_id: [u64; 2],                                    // resource (0) and jetsam (1) coalition ids (inherited)
+    task_role: i32,                          // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
+    task_suppression: TaskSuppressionPolicy, // TASK_SUPPRESSION_POLICY (macOS); reset on exec
+    tcp_rx_bytes: AtomicU64,
+    tcp_tx_bytes: AtomicU64,
+    tcp_rx_packets: AtomicU64,
+    tcp_tx_packets: AtomicU64,
+    udp_rx_bytes: AtomicU64,
+    udp_tx_bytes: AtomicU64,
+    udp_rx_packets: AtomicU64,
+    udp_tx_packets: AtomicU64,
     jetsam_band: i16,
     jetsam_assigned: bool,
     memorystatus_entitled: bool,
@@ -337,14 +397,73 @@ struct Table {
     // so forks and other processes read pid 1's live value)
     sched_setattr_logged: AtomicU32, // 1 once sched_setattr failure errno has been logged
     sched_readback_logged: AtomicU32, // 1 once UI sched nice/uclamp readback has been logged
+    transfers: Transfers,            // shared disk/network I/O counters
     procs: [Proc; kMaxProcs],        // a slot stays taken until the process is reaped
 }
 
 static g: AtomicPtr<Table> = AtomicPtr::new(null_mut());
 static g_self: AtomicI32 = AtomicI32::new(0); // slot (== task) of this process
 static g_fallback_events: AtomicU32 = AtomicU32::new(0);
+static g_fallback_transfers: Transfers = Transfers::new();
 static g_fallback_sched_setattr_logged: AtomicU32 = AtomicU32::new(0);
 static g_fallback_sched_readback_logged: AtomicU32 = AtomicU32::new(0);
+
+/// Shared atomic disk/network I/O counters across guest processes.
+pub fn transfers() -> &'static Transfers {
+    let t = table_ptr();
+    if t.is_null() {
+        &g_fallback_transfers
+    } else {
+        // SAFETY: table lives in shm for the session's lifetime.
+        unsafe { &(*t).transfers }
+    }
+}
+
+/// Records an IPv4/IPv6 socket transfer for Activity Monitor and IOKit network statistics.
+pub fn record_net(is_tcp: bool, write: bool, is_lo: bool, bytes: u64, packets: u64) {
+    let tr = transfers();
+    match (is_lo, write) {
+        (true, true) => {
+            tr.lo0_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            tr.lo0_tx_packets.fetch_add(packets, Ordering::Relaxed);
+        }
+        (true, false) => {
+            tr.lo0_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            tr.lo0_rx_packets.fetch_add(packets, Ordering::Relaxed);
+        }
+        (false, true) => {
+            tr.en0_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            tr.en0_tx_packets.fetch_add(packets, Ordering::Relaxed);
+        }
+        (false, false) => {
+            tr.en0_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            tr.en0_rx_packets.fetch_add(packets, Ordering::Relaxed);
+        }
+    }
+    let t = table_ptr();
+    if !t.is_null() {
+        // SAFETY: self_ptr() is this process's live Proc slot.
+        let s = unsafe { &*self_ptr() };
+        match (is_tcp, write) {
+            (true, true) => {
+                s.tcp_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                s.tcp_tx_packets.fetch_add(packets, Ordering::Relaxed);
+            }
+            (true, false) => {
+                s.tcp_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                s.tcp_rx_packets.fetch_add(packets, Ordering::Relaxed);
+            }
+            (false, true) => {
+                s.udp_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                s.udp_tx_packets.fetch_add(packets, Ordering::Relaxed);
+            }
+            (false, false) => {
+                s.udp_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                s.udp_rx_packets.fetch_add(packets, Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 #[inline]
 fn table_ptr() -> *mut Table {
@@ -509,6 +628,8 @@ fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
             if !replacing {
                 return;
             }
+            // XNU resets requested suppression policy on exec while keeping task_role inherited.
+            (*s).task_suppression = TaskSuppressionPolicy::default();
             (*s).execs = (*s).execs.wrapping_add(1);
             Wakes::of(s, null())
         };
@@ -597,27 +718,29 @@ fn env_has_key(entries: &[*const c_char], key_eq: &[u8]) -> bool {
 /// and 24B156 QuartzCore's fixed-rate APT disable for compositor/UI processes.
 fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
     let mut n = 0usize;
-    if only_matches(gpath) {
-        let ng = g_nguest_env.load(Ordering::Relaxed).clamp(0, 16) as usize;
-        // SAFETY: g_guest_env[0..ng] are valid NUL-terminated strings set once at start-up.
-        unsafe {
-            let env = &*g_guest_env.get();
-            for i in 0..ng {
-                // A later --guest-env of the same name replaces this one (ikernel.args, which follows
-                // the app's options, overrides them): a guest's getenv finds the first of a name.
-                let ei = env[i];
-                let eq = libc::strchr(ei, b'=' as c_int);
-                let len = if !eq.is_null() { eq.offset_from(ei) as usize + 1 } else { libc::strlen(ei) + 1 };
-                let mut replaced = false;
-                let mut j = i + 1;
-                while j < ng && !replaced {
-                    replaced = libc::strncmp(ei, env[j], len) == 0;
-                    j += 1;
-                }
-                if !replaced {
-                    out[n] = ei;
-                    n += 1;
-                }
+    let traced = only_matches(gpath);
+    let ng = g_nguest_env.load(Ordering::Relaxed).clamp(0, 16) as usize;
+    // SAFETY: g_guest_env[0..ng] and g_guest_env_all[0..ng] are set once at start-up.
+    unsafe {
+        let env = &*g_guest_env.get();
+        let all = &*g_guest_env_all.get();
+        for i in 0..ng {
+            if !all[i] && !traced {
+                continue;
+            }
+            // A later --guest-env/--system-env of the same name replaces this one.
+            let ei = env[i];
+            let eq = libc::strchr(ei, b'=' as c_int);
+            let len = if !eq.is_null() { eq.offset_from(ei) as usize + 1 } else { libc::strlen(ei) + 1 };
+            let mut replaced = false;
+            let mut j = i + 1;
+            while j < ng && !replaced {
+                replaced = (all[j] || traced) && libc::strncmp(ei, env[j], len) == 0;
+                j += 1;
+            }
+            if !replaced {
+                out[n] = ei;
+                n += 1;
             }
         }
     }
@@ -999,6 +1122,7 @@ pub fn init_first(pid: i32) {
         (*p).task = 0;
         (*p).persona = kNoPersona;
         (*p).asid = 100000;
+        (*p).coalition_id = [1, 2];
     }
     g_self.store(0, Ordering::Relaxed);
 }
@@ -1589,13 +1713,32 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
     enter_image(path_in, argv_in, envp_in, false)
 }
 
+/// Replaces the current guest process image in place (used by `diskimage::opening` for DiskImageMounter).
+pub fn exec_replace(path_in: &CStr, argv_in: *const *const c_char) -> ! {
+    let mut path_copy = [0u8; 1024];
+    copy_cstr(&mut path_copy, path_in.to_bytes());
+    let envp: [*const c_char; 4] =
+        [c"PATH=/usr/bin:/bin:/usr/sbin:/sbin".as_ptr(), c"HOME=/var/root".as_ptr(), c"TMPDIR=/tmp/".as_ptr(), null()];
+    stay_if_ending();
+    threads::kill_others();
+    crate::bsd_aio::exec();
+    kevent::reset_after_exec();
+    iokit::on_process_exit();
+    gpu::reset_after_fork();
+    iosurface::reset_after_fork();
+    iokit::reset_after_fork();
+    trap::reset_sync_after_fork();
+    crate::bsd::exec_pipes::close_marked();
+    trap::necp_reset(trap::NecpReset::Exec);
+    enter_image(cbuf(&path_copy), argv_in, envp.as_ptr(), true);
+}
+
 fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *const c_char, replacing: bool) -> ! {
     // Copy everything that may live in the old image first.
     let mut path_buf = [0u8; 1024];
     copy_cstr(&mut path_buf, path_in.to_bytes());
-    let path_cstr = cbuf(&path_buf);
 
-    let (argc, argv, envp) = unsafe {
+    let (mut argc, mut argv, envp) = unsafe {
         let mut argc: c_int = 0;
         let mut nenv: c_int = 0;
         if !argv_in.is_null() {
@@ -1618,6 +1761,31 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         }
         (argc, argv, envp)
     };
+
+    let hdiutil = {
+        let slice = unsafe { core::slice::from_raw_parts(argv.cast::<*const c_char>(), (argc + 1) as usize) };
+        crate::diskimage::plan_exec(cbuf(&path_buf), slice)
+    };
+    if hdiutil.is_some() {
+        copy_cstr(&mut path_buf, b"/bin/sh");
+    }
+    let path_cstr = cbuf(&path_buf);
+
+    if crate::diskimage::root_exec(path_cstr, argv.cast()) {
+        // Disk image mount/unmount notifyutil notification runs as root (as if setuid-root).
+        let t = table_ptr();
+        if !t.is_null() {
+            unsafe {
+                let _h = shm::Hold::new(&(*t).lock);
+                let s = self_ptr();
+                if (*s).cred.euid != 0 {
+                    (*s).cred.euid = 0;
+                    (*s).cred.svuid = 0;
+                    (*s).cred.sugid = true;
+                }
+            }
+        }
+    }
 
     // SAFETY: single-threaded exec image replacement. The shared slot is
     // updated separately once the loader has selected and mapped the image.
@@ -1697,7 +1865,8 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     threads::reset_own_state();
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;
-    let sp = loader::build_stack(&exe, path_cstr, argc, argv.cast(), envp.cast(), &mut lo, &mut hi, thread_port.name);
+    let mut sp =
+        loader::build_stack(&exe, path_cstr, argc, argv.cast(), envp.cast(), &mut lo, &mut hi, thread_port.name);
     let mut dyld = loader::Image::default();
     let de = loader::map_dylinker(c"/usr/lib/dyld", &mut dyld);
     if de != 0 {
@@ -1717,6 +1886,21 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         }
         // SAFETY: suspend_seq lives in shared memory for the lifetime of the arena.
         unsafe { shm::wait(&(*self_ptr()).suspend_seq, seq, -1, None) };
+    }
+
+    if let Some(ref req) = hdiutil {
+        // hdiutil's output supplies the shell arguments after START_SUSPENDED resumes.
+        let reply = crate::diskimage::run_exec(req);
+        unsafe {
+            free_strings(argv);
+            argv = reply;
+            argc = 0;
+            while !(*argv.add(argc as usize)).is_null() {
+                argc += 1;
+            }
+            vm::mark(lo - vm::kPage, hi - lo + vm::kPage, false);
+        }
+        sp = loader::build_stack(&exe, path_cstr, argc, argv.cast(), envp.cast(), &mut lo, &mut hi, thread_port.name);
     }
 
     loader::airplay::prepare(path_cstr);
@@ -2440,6 +2624,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let mut spawn_pgroup: i32 = 0;
     let mut persona: [u32; 4] = [0; 4];
     let mut have_persona = false;
+    let mut spawn_coal: [u64; 2] = [0; 2];
     let mut spawn_sandbox = false;
     let mut spawn_container = [0u8; crate::bsd_fs::K_DARWIN_PATH_MAX];
     if a[2] != 0 {
@@ -2449,8 +2634,17 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             let attr = *desc.add(1);
             fa = *desc.add(3);
             pa = *desc.add(5);
-            if *desc.add(6) >= 8 && *desc.add(7) != 0 {
+            if *desc.add(8) >= 48 && *desc.add(9) != 0 && vm::range_in_guest(*desc.add(9), 48) {
+                // _posix_spawn_coalition_info: two 24-byte entries (resource, jetsam), psci_id at +0.
+                let ci = *desc.add(9) as *const u8;
+                spawn_coal[0] = ptr::read_unaligned(ci.cast::<u64>());
+                spawn_coal[1] = ptr::read_unaligned(ci.add(24).cast::<u64>());
+            }
+            if *desc.add(6) >= 8 && *desc.add(7) != 0 && !identity::mac() {
                 // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
+                // On macOS, Seatbelt profiles live as .sb files compiled in user space (secinitd /
+                // libsandbox); skipping sandbox_spawnattrs_t lets secinitd + user containermanagerd
+                // assign the user's container and apply App Sandbox after exec.
                 // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
                 // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
                 let mx = *desc.add(7) as *const u8;
@@ -2629,6 +2823,12 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                 let _h = shm::Hold::new(&(*t).lock);
                 adopt_persona(s, &persona);
             }
+            if spawn_coal[0] != 0 {
+                (*s).coalition_id[0] = spawn_coal[0];
+            }
+            if spawn_coal[1] != 0 {
+                (*s).coalition_id[1] = spawn_coal[1];
+            }
             if spawn_sandbox {
                 (*s).sandboxed.store(true, Ordering::Release);
             }
@@ -2679,6 +2879,20 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             (*p).cred = (*s).cred;
             (*p).persona = (*s).persona;
             (*p).asid = if (*s).asid != 0 { (*s).asid } else { 100000 };
+            (*p).coalition_id[0] = if spawn_coal[0] != 0 {
+                spawn_coal[0]
+            } else if (*s).coalition_id[0] != 0 {
+                (*s).coalition_id[0]
+            } else {
+                1
+            };
+            (*p).coalition_id[1] = if spawn_coal[1] != 0 {
+                spawn_coal[1]
+            } else if (*s).coalition_id[1] != 0 {
+                (*s).coalition_id[1]
+            } else {
+                2
+            };
             (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire) || spawn_sandbox, Ordering::Release);
             if spawn_container[0] != 0 {
                 copy_cstr(&mut (*p).container, cbuf(&spawn_container).to_bytes());
@@ -2993,7 +3207,11 @@ pub fn fork() -> Sys {
         (*p).cred = (*s).cred;
         (*p).persona = (*s).persona;
         (*p).asid = if (*s).asid != 0 { (*s).asid } else { 100000 };
+        (*p).coalition_id = (*s).coalition_id;
+        (*p).task_role = (*s).task_role;
+        (*p).task_suppression = (*s).task_suppression;
         (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire), Ordering::Release);
+        (*p).sandbox_bypass.store((*s).sandbox_bypass.load(Ordering::Acquire), Ordering::Release);
         (*p).container = (*s).container;
         (*p).task = slot;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
@@ -3217,9 +3435,9 @@ pub fn sandboxed(pid: i32) -> bool {
 }
 
 /// The sandbox data container path of a process (empty if uncontainerized).
-pub fn set_container(pid: i32, path_in: &CStr) {
+pub fn set_container(pid: i32, path_in: &CStr) -> bool {
     if path_in.to_bytes().len() >= crate::bsd_fs::K_DARWIN_PATH_MAX {
-        return;
+        return false;
     }
     let t = table_ptr();
     // SAFETY: lock guards procs.
@@ -3228,13 +3446,54 @@ pub fn set_container(pid: i32, path_in: &CStr) {
         let target = if pid != 0 { pid } else { (*self_ptr()).pid };
         let p = by_pid(t, target);
         if p.is_null() {
-            return;
+            return false;
         }
         let b = path_in.to_bytes();
         if !b.is_empty() {
             copy_cstr(&mut (*p).container, b);
         } else {
             (*p).container[0] = 0;
+        }
+        true
+    }
+}
+
+pub fn set_sandbox_bypass(bypass: bool) {
+    let t = table_ptr();
+    if !t.is_null() {
+        // SAFETY: self_ptr() is this process's live Proc slot.
+        unsafe { (*self_ptr()).sandbox_bypass.store(bypass, Ordering::Release) };
+    }
+}
+
+pub fn sandbox_bypass_of_pid(pid: i32) -> bool {
+    let t = table_ptr();
+    if t.is_null() {
+        return false;
+    }
+    // SAFETY: lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let target = if pid != 0 { pid } else { (*self_ptr()).pid };
+        let p = by_pid(t, target);
+        !p.is_null() && (*p).sandbox_bypass.load(Ordering::Acquire)
+    }
+}
+
+pub fn coalition_ids_of_pid(pid: i32) -> Option<[u64; 2]> {
+    let t = table_ptr();
+    if t.is_null() {
+        return None;
+    }
+    // SAFETY: lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let target = if pid != 0 { pid } else { (*self_ptr()).pid };
+        let p = by_pid(t, target);
+        if p.is_null() || (*p).exited {
+            None
+        } else {
+            Some((*p).coalition_id)
         }
     }
 }
@@ -4413,6 +4672,40 @@ pub fn task_role(pid: i32, set: Option<i32>) -> Option<i32> {
             (*p).task_role = role;
         }
         Some((*p).task_role)
+    }
+}
+
+pub fn task_suppression_of_pid(pid: i32) -> Option<TaskSuppressionPolicy> {
+    let t = table_ptr();
+    if t.is_null() {
+        return None;
+    }
+    // SAFETY: the lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if pid <= 0 || p.is_null() || (*p).exited {
+            None
+        } else {
+            Some((*p).task_suppression)
+        }
+    }
+}
+
+pub fn set_task_suppression_of_pid(pid: i32, sup: TaskSuppressionPolicy) -> bool {
+    let t = table_ptr();
+    if t.is_null() {
+        return false;
+    }
+    // SAFETY: the lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if pid <= 0 || p.is_null() || (*p).exited {
+            return false;
+        }
+        (*p).task_suppression = sup;
+        true
     }
 }
 

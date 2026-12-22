@@ -3601,7 +3601,7 @@ separate from the Mali ordering change in sibling patch 0029. Reims 0027 and 002
 diagnostic and copied host views.
 
 The December 21 rebase supersedes Metal 0034 (shader cache semantics 2493).
-OneiOS 0018 uses 2509 on top of iDroid's 2508, invalidating stale pipeline refusals.
+OneiOS 0018 uses 2510 on top of iDroid b39c8ec7's 2509, invalidating stale pipeline refusals.
 Entry 88 includes the scaled-attribute regression previously carried as 0036.
 
 0035 preserves input support if the driver rejects the requested pitch after its format query succeeds.

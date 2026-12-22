@@ -21,7 +21,7 @@ use xh_core::{loge, logi};
 use super::bridge::{Bridge, Paths, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
-use super::options::{self, Panel, RefreshSource, Resources, Settings};
+use super::options::{self, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
 use crate::config::Config;
@@ -114,6 +114,72 @@ fn guest_panel(mode: Panel, rotate: crate::config::PanelRotate) -> (Panel, u32) 
     match rotate.turn(mode.width, mode.height) {
         0 => (mode, 0),
         turn => (Panel { width: mode.height, height: mode.width, hz: mode.hz }, turn),
+    }
+}
+
+/// Resolved guest display geometry, PPI, scanout turn, and touch rotation for an `ikernel` session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestDisplayPlan {
+    pub panel: Panel,
+    pub ppi: u32,
+    pub scanout_turn: u32,
+    pub touch_rotate: u32,
+}
+
+/// Resolves guest display size, PPI, GPU scanout turn, and touch rotation from the host KMS mode.
+///
+/// - [`GuestOs::Ios`]: identical to [`guest_panel`] (preserves Fold5 / S24 Ultra iOS behavior unchanged).
+/// - [`GuestOs::MacOs`]: on a portrait phone (`kms_w < kms_h`, e.g. S24 Ultra `1440x3120`), defaults to `turn = 270`
+///   (honoring explicit `panel-rotate=90|270`, or `0` for `panel-rotate=0|off`), caps default desktop width to
+///   `<= 2560` preserving physical aspect ratio aligned to 2 pixels (`3120x1440` -> `2560x1182`), and uses default PPI
+///   `416` for a 2x HiDPI `1280x591` logical desktop unless `ikernel-ppi` or `ikernel-panel` is explicitly set.
+pub fn guest_display_plan(
+    kms_w: u32,
+    kms_h: u32,
+    hz: u32,
+    panel_rotate: crate::config::PanelRotate,
+    guest_os: GuestOs,
+    ikernel_panel: Option<(u32, u32)>,
+    ikernel_ppi: Option<u32>,
+) -> GuestDisplayPlan {
+    match guest_os {
+        GuestOs::Ios => {
+            let (panel, turn) = guest_panel(Panel { width: kms_w, height: kms_h, hz }, panel_rotate);
+            GuestDisplayPlan {
+                panel,
+                ppi: ikernel_ppi.unwrap_or(options::DEFAULT_PPI),
+                scanout_turn: turn,
+                touch_rotate: 0,
+            }
+        }
+        GuestOs::MacOs => {
+            use crate::config::PanelRotate;
+            let turn = if kms_w < kms_h {
+                match panel_rotate {
+                    PanelRotate::Auto | PanelRotate::R270 => 270,
+                    PanelRotate::R90 => 90,
+                    PanelRotate::R0 => 0,
+                }
+            } else {
+                0
+            };
+            let (phys_w, phys_h) = if turn == 90 || turn == 270 { (kms_h, kms_w) } else { (kms_w, kms_h) };
+            let (width, height) = if let Some((w, h)) = ikernel_panel {
+                (w, h)
+            } else if phys_w > options::DEFAULT_MACOS_MAX_WIDTH {
+                let w = options::DEFAULT_MACOS_MAX_WIDTH;
+                let h = (((u64::from(phys_h) * u64::from(w) + u64::from(phys_w)) / (2 * u64::from(phys_w))) * 2) as u32;
+                (w, h.max(240))
+            } else {
+                ((phys_w & !1).max(320), (phys_h & !1).max(240))
+            };
+            GuestDisplayPlan {
+                panel: Panel { width, height, hz },
+                ppi: ikernel_ppi.unwrap_or(options::DEFAULT_MACOS_PPI),
+                scanout_turn: turn,
+                touch_rotate: turn,
+            }
+        }
     }
 }
 
@@ -387,19 +453,31 @@ pub fn main(config: &Config) -> i32 {
         loge!("ikernel: no ikernel at {} (ikernel-bin=)", s.bin);
         return EXIT_SETUP;
     }
-    let sapd = super::sapd::start(config);
+    let guest_os = options::detect_guest_os(Path::new(&s.root), s.os);
+    let is_macos = guest_os == GuestOs::MacOs;
+    let sapd = if is_macos { None } else { super::sapd::start(config) };
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
     configure_hw_backends(&config.hw);
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
-    let (panel, turn) = guest_panel(Panel { width, height, hz }, config.panel_rotate);
-    if turn != 0 {
+    let explicit_ppi = s.was_set("ikernel-ppi").then_some(s.ppi);
+    let plan = guest_display_plan(width, height, hz, config.panel_rotate, guest_os, s.panel, explicit_ppi);
+    let panel = plan.panel;
+    if is_macos {
+        logi!(
+            "ikernel: guest OS macOS, desktop {}x{}@{}, scanout-turn {}",
+            panel.width,
+            panel.height,
+            plan.ppi,
+            plan.scanout_turn
+        );
+    } else if plan.scanout_turn != 0 {
         logi!(
             "ikernel: panel-rotate: iOS draws {}x{}, turned {} degrees clockwise onto the panel's {}x{}",
             panel.width,
             panel.height,
-            turn,
+            plan.scanout_turn,
             width,
             height
         );
@@ -449,11 +527,13 @@ pub fn main(config: &Config) -> i32 {
     } else {
         String::new()
     };
-    let baseband_enabled = baseband_enabled(config, std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1"));
+    let baseband_enabled =
+        !is_macos && baseband_enabled(config, std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1"));
     let baseband_sim = std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1");
     // Recheck the physical phone. A forced profile, saved property dump or
     // inherited environment variable cannot enable cellular changes on the S24.
-    let s25_pdn = cfg!(target_os = "android")
+    let s25_pdn = !is_macos
+        && cfg!(target_os = "android")
         && baseband_enabled
         && !baseband_sim
         && config.wifi != crate::config::Wifi::Cell
@@ -463,8 +543,11 @@ pub fn main(config: &Config) -> i32 {
                 .is_ok_and(|physical| s25_pdn_allowed(host.0.name, &physical, baseband_enabled, baseband_sim))
         });
     // iOS's microphone (mic_link.rs): on by default; ONEIOS_IKERNEL_MIC=0 is the rollback (iOS then has no input).
-    let mic_dir =
-        if std::env::var("ONEIOS_IKERNEL_MIC").is_ok_and(|v| v == "0") { String::new() } else { root_parent.clone() };
+    let mic_dir = if is_macos || std::env::var("ONEIOS_IKERNEL_MIC").is_ok_and(|v| v == "0") {
+        String::new()
+    } else {
+        root_parent.clone()
+    };
     let mic_headroom_db = std::env::var("ONEIOS_IKERNEL_MIC_HEADROOM_DB")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
@@ -475,7 +558,7 @@ pub fn main(config: &Config) -> i32 {
         scratch: s.scratch.clone(),
         root_parent,
         battery_socket: s.battery_socket(),
-        torch_socket: s.torch_socket(),
+        torch_socket: if is_macos { String::new() } else { s.torch_socket() },
         torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
         s25_ultra,
@@ -483,49 +566,63 @@ pub fn main(config: &Config) -> i32 {
             config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),
             &model,
         ),
-        haptic_socket: s.haptic_socket(),
+        haptic_socket: if is_macos { String::new() } else { s.haptic_socket() },
         mic_dir,
         mic_headroom_db,
-        camera_socket: s.camera_socket(),
+        camera_socket: if is_macos { String::new() } else { s.camera_socket() },
         bt_socket: s.bt_socket(),
         brightness_socket: s.brightness_socket(),
-        gnss_socket: s.gnss_socket(),
-        baseband_socket: s.baseband_socket(),
+        gnss_socket: if is_macos { String::new() } else { s.gnss_socket() },
+        baseband_socket: if is_macos { String::new() } else { s.baseband_socket() },
         baseband_enabled,
         baseband_sim,
         s25_pdn,
         codec_socket: s.codec_socket(),
-        carplay_enabled: s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1"),
-        carplay_socket: s.carplay_socket(),
-        avc_socket: s.avc_socket(),
+        carplay_enabled: !is_macos && (s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1")),
+        carplay_socket: if is_macos { String::new() } else { s.carplay_socket() },
+        avc_socket: if is_macos { String::new() } else { s.avc_socket() },
         carplay_encoder_sim: config.encoder == crate::config::Encoder::Sim,
         bt_sim: config.bluetooth == crate::config::Bluetooth::Sim,
         bt_disabled: config.bluetooth == crate::config::Bluetooth::Virtual,
-        pen_enabled: config.pen == crate::config::Pen::Auto,
+        pen_enabled: !is_macos && config.pen == crate::config::Pen::Auto,
         pen_rotate: config.pen_rotate.degrees(),
         pen_mirror: config.pen_mirror,
         panel_width: panel.width,
         panel_height: panel.height,
-        touch_panel_height_mm: super::touch::physical_panel_height_mm(&model),
-        touch_rim_mm: config.touch_rim_mm,
+        touch_panel_height_mm: if is_macos { 0 } else { super::touch::physical_panel_height_mm(&model) },
+        touch_rim_mm: if is_macos { 0 } else { config.touch_rim_mm },
         thermal_level_file: s.thermal_level_file(),
         guest_thermal_level_file,
         thermal_cap_dwell_ms: config.thermal_cap_dwell_ms,
-        sensor_hub: sensor_hub_options(config),
+        sensor_hub: if is_macos { None } else { sensor_hub_options(config) },
         require_ssc_light: config.sensors == crate::config::Sensors::Ssc,
-        cell_iradio: config.session_mode == crate::config::SessionMode::Takeover
+        cell_iradio: !is_macos
+            && config.session_mode == crate::config::SessionMode::Takeover
             && config.cell_iradio.unwrap_or_else(|| std::env::var("ONEIOS_CELL_IRADIO").is_ok_and(|v| v == "1")),
         scanout_socket: SCANOUT_SOCKET.to_owned(),
         panel_hz: panel.hz,
         gpu_level: config.gpu_level,
         gpu_anim_hold_ms: config.gpu_anim_hold_ms,
     };
+    let touch_wire_mode = match (guest_os, s.input) {
+        (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch,
+        (GuestOs::MacOs, InputModeSetting::Auto | InputModeSetting::Trackpad) => super::touch::TouchWireMode::Trackpad,
+        (GuestOs::MacOs, InputModeSetting::TouchMouse) => {
+            super::touch::TouchWireMode::TouchMouse { rotate_deg: plan.touch_rotate }
+        }
+    };
+    super::touch::set_wire_mode(touch_wire_mode);
     let bridge = Bridge::new_with_control(cpus.len(), paths, control.as_ref().map(ControlLink::reporter));
     bridge.start_devices();
-    let usb_mux = super::usb_mux::start(config);
-    let code = run_children(config, &policy, &signals, panel, turn, &bridge, sapd.is_some());
+    let mut hid = is_macos.then(|| super::hid::spawn(bridge.panel.clone())).flatten();
+    let usb_mux = if is_macos { None } else { super::usb_mux::start(config) };
+    let code = run_children(config, &policy, &signals, guest_os, plan, &bridge, sapd.is_some());
     drop(usb_mux);
+    if let Some(h) = hid.as_mut() {
+        h.stop();
+    }
     bridge.stop();
+    super::touch::set_wire_mode(super::touch::TouchWireMode::Touch);
     if let Some(link) = control.as_mut() {
         link.stop();
     }
@@ -610,11 +707,13 @@ fn run_children(
     config: &Config,
     policy: &Policy,
     signals: &std::os::fd::OwnedFd,
-    panel: Panel,
-    turn: u32,
+    guest_os: GuestOs,
+    plan: GuestDisplayPlan,
     bridge: &Arc<Bridge>,
     sapd: bool,
 ) -> i32 {
+    let panel = plan.panel;
+    let turn = plan.scanout_turn;
     let b = Arc::clone(bridge);
     let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
     let s = &config.ikernel;
@@ -677,7 +776,7 @@ fn run_children(
             }
         }
     }
-    let argv = options::argv(s, panel);
+    let argv = options::argv_for_guest(s, plan.panel, plan.ppi, guest_os, plan.touch_rotate);
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     swap_pacing_env(&mut ik_env, s);
@@ -855,6 +954,81 @@ mod tests {
         let (panel, turn) = guest_panel(fold, PanelRotate::R270);
         let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true).join(" ");
         assert!(argv.contains("--mode 1812x2176 --scanout-turn 270 "), "{argv}");
+    }
+
+    #[test]
+    fn guest_display_plan_rotates_s24_ultra_for_macos_and_keeps_ios_unchanged() {
+        use crate::config::PanelRotate;
+
+        // S24 Ultra portrait 1440x3120 on macOS: landscape 270 deg -> 2560x1182@416, touch-rotate=270.
+        let s24_mac = guest_display_plan(1440, 3120, 120, PanelRotate::Auto, GuestOs::MacOs, None, None);
+        assert_eq!(
+            s24_mac,
+            GuestDisplayPlan {
+                panel: Panel { width: 2560, height: 1182, hz: 120 },
+                ppi: options::DEFAULT_MACOS_PPI,
+                scanout_turn: 270,
+                touch_rotate: 270,
+            }
+        );
+        let gpu_argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", s24_mac.panel, s24_mac.scanout_turn, None, true);
+        assert!(gpu_argv.join(" ").contains("--mode 2560x1182 --scanout-turn 270 "));
+
+        // Explicit panel-rotate=90 and panel-rotate=0 on macOS portrait panel.
+        let rot90 = guest_display_plan(1440, 3120, 120, PanelRotate::R90, GuestOs::MacOs, None, None);
+        assert_eq!(
+            (rot90.panel.width, rot90.panel.height, rot90.scanout_turn, rot90.touch_rotate),
+            (2560, 1182, 90, 90)
+        );
+        let rot0 = guest_display_plan(1440, 3120, 120, PanelRotate::R0, GuestOs::MacOs, None, None);
+        assert_eq!((rot0.panel.width, rot0.panel.height, rot0.scanout_turn, rot0.touch_rotate), (1440, 3120, 0, 0));
+
+        // Explicit ikernel-panel and ikernel-ppi overrides are honored verbatim.
+        let custom =
+            guest_display_plan(1440, 3120, 120, PanelRotate::Auto, GuestOs::MacOs, Some((1920, 1080)), Some(320));
+        assert_eq!(
+            custom,
+            GuestDisplayPlan {
+                panel: Panel { width: 1920, height: 1080, hz: 120 },
+                ppi: 320,
+                scanout_turn: 270,
+                touch_rotate: 270,
+            }
+        );
+
+        // Native landscape KMS panel does not rotate on macOS.
+        let landscape = guest_display_plan(2560, 1600, 60, PanelRotate::Auto, GuestOs::MacOs, None, None);
+        assert_eq!(
+            landscape,
+            GuestDisplayPlan {
+                panel: Panel { width: 2560, height: 1600, hz: 60 },
+                ppi: options::DEFAULT_MACOS_PPI,
+                scanout_turn: 0,
+                touch_rotate: 0,
+            }
+        );
+
+        // S24 Ultra iOS and Fold5 iOS stay completely unchanged.
+        let s24_ios = guest_display_plan(1440, 3120, 120, PanelRotate::Auto, GuestOs::Ios, None, None);
+        assert_eq!(
+            s24_ios,
+            GuestDisplayPlan {
+                panel: Panel { width: 1440, height: 3120, hz: 120 },
+                ppi: options::DEFAULT_PPI,
+                scanout_turn: 0,
+                touch_rotate: 0,
+            }
+        );
+        let fold_ios = guest_display_plan(2176, 1812, 120, PanelRotate::R270, GuestOs::Ios, None, None);
+        assert_eq!(
+            fold_ios,
+            GuestDisplayPlan {
+                panel: Panel { width: 1812, height: 2176, hz: 120 },
+                ppi: options::DEFAULT_PPI,
+                scanout_turn: 270,
+                touch_rotate: 0,
+            }
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use memmap2::MmapMut;
+use sha2::{Digest, Sha256};
 
 use crate::flags::FlagSet;
 use crate::util::{
@@ -27,6 +28,7 @@ const MOV_FROM_X18: u32 = 0xaa12_03e0;
 pub(crate) struct CodePatch {
     pub(crate) addr: u64,
     pub(crate) expect: &'static [u32],
+    pub(crate) sum: &'static str,
     pub(crate) words: &'static [u32],
 }
 
@@ -38,16 +40,26 @@ const fn branch(from: u64, to: u64) -> u32 {
 // list replaces are kept beside the cache (RESTORE_FILE), and ikernel puts them back at load
 // where the GPU's host runs.
 const WATCH_CODE_PATCHES: &[CodePatch] = &[
-    CodePatch { addr: 0x183aca964, expect: &[0xd503_237f], words: &[branch(0x183aca964, 0x183db7730)] },
-    CodePatch { addr: 0x183e08b14, expect: &[], words: &[0xd280_0000, 0xd65f_03c0] },
+    CodePatch { addr: 0x183aca964, expect: &[0xd503_237f], sum: "", words: &[branch(0x183aca964, 0x183db7730)] },
+    CodePatch { addr: 0x183e08b14, expect: &[], sum: "", words: &[0xd280_0000, 0xd65f_03c0] },
     // NanoTimeKit: empty face gallery when no Metal device exists.
-    CodePatch { addr: 0x1c3c03cfc, expect: &[0xd503_237f], words: &[0xd65f_03c0] },
+    CodePatch { addr: 0x1c3c03cfc, expect: &[0xd503_237f], sum: "", words: &[0xd65f_03c0] },
 ];
 
-// macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc xzone KERN_NO_SPACE fallback.
-// Required with and without a GPU and never restored.
-pub(crate) const MAC_CODE_PATCHES: &[CodePatch] =
-    &[CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], words: &[0x5280_0008] }];
+// macOS 27.2.1 (26B131, MacBookAir10,1):
+// 1. libsystem_malloc xzone KERN_NO_SPACE fallback (required with and without a GPU, never restored).
+// 2. CoreUI metric-centred symbol glyphs: use the native-size rasterizer for small glyphs too
+//    (mov w26, #0) so IconServices does not cache transparent downsampled glyphs on the guest Metal path.
+pub(crate) const MAC_NATIVE_GLYPH_ADDR: u64 = 0x18f2_f57ec;
+pub(crate) const MAC_CODE_PATCHES: &[CodePatch] = &[
+    CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], sum: "", words: &[0x5280_0008] },
+    CodePatch {
+        addr: MAC_NATIVE_GLYPH_ADDR,
+        expect: &[],
+        sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0",
+        words: &[0x5280_001a],
+    },
+];
 
 // iOS 27.2.1 (24B156, iPhone18,2 / V54AP): shares QuartzCore's AccelServer::renderer and
 // CAMetalContextCreate addresses with iPhone14,7 and iPad14,1 (24B156) — restored in memory by ikernel's
@@ -57,12 +69,12 @@ pub(crate) const MAC_CODE_PATCHES: &[CodePatch] =
 pub const IPHONE18_2_24B156_CACHE_UUID: &str = "78b55cff20f43a3981afb6530b7e9789";
 pub(crate) const IPHONE18_2_24B156_CODE_PATCHES: &[CodePatch] = &[
     // QuartzCore CPU fallback when --gpu is absent (undone in memory by restore_metal_compositor()).
-    CodePatch { addr: 0x184301bb4, expect: &[0xd503_237f], words: &[branch(0x184301bb4, 0x1846713d8)] },
-    CodePatch { addr: 0x1846ba540, expect: &[0xd503_237f, 0xa9be_4ff4], words: &[0xd280_0000, 0xd65f_03c0] },
+    CodePatch { addr: 0x184301bb4, expect: &[0xd503_237f], sum: "", words: &[branch(0x184301bb4, 0x1846713d8)] },
+    CodePatch { addr: 0x1846ba540, expect: &[0xd503_237f, 0xa9be_4ff4], sum: "", words: &[0xd280_0000, 0xd65f_03c0] },
     // -[CADisplayMode preferredScale] @3x fixup: mov w9, #2 -> mov w9, #3
-    CodePatch { addr: 0x1_8439_d744, expect: &[0x5280_0049], words: &[0x5280_0069] },
+    CodePatch { addr: 0x1_8439_d744, expect: &[0x5280_0049], sum: "", words: &[0x5280_0069] },
     // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
-    CodePatch { addr: 0x1_8439_d758, expect: &[0x5280_0028, 0x9a88_9508], words: &[0x5280_0068, INSN_NOP] },
+    CodePatch { addr: 0x1_8439_d758, expect: &[0x5280_0028, 0x9a88_9508], sum: "", words: &[0x5280_0068, INSN_NOP] },
 ];
 
 const WATCH_CACHE_UUID: &str = "5d2c3c24243038ad87c8de1e45cab89c";
@@ -511,6 +523,12 @@ impl PatchContext {
                             return Err(errorf!("patch at {:#x}: found {have:#x}, not {w:#x}", p.addr));
                         }
                     }
+                    if !p.sum.is_empty() {
+                        let have = hex(&Sha256::digest(&b[off..off + p.words.len() * 4]));
+                        if have != p.sum {
+                            return Err(errorf!("patch at {:#x}: not the code it was made for", p.addr));
+                        }
+                    }
                     todo.push((p, off));
                 }
                 done += 1;
@@ -923,8 +941,59 @@ pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
     write_file_atomic(stamp, WATCH_CACHE_PATCH_VERSION.as_bytes())
 }
 
-// mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
-const MAC_CACHE_PATCH_VERSION: &str = "mac-2\n";
+// mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
+// mac-3: display/cursor prefs; mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
+pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-5\n";
+
+/// Drops only the generated IconServices `store.index` files under `private/var/folders/??/*/C/com.apple.iconservices/`
+/// after upgrading CoreUI's native-size glyph fix. Leaves symlinks and unrelated icon caches untouched.
+pub fn clear_mac_icon_indexes(root: &Path) -> Result<()> {
+    let Some(folders) = crate::identity::real_dir(root, "private/var/folders") else {
+        return Ok(());
+    };
+    let mut first_err: Option<Error> = None;
+    let Ok(buckets) = fs::read_dir(&folders) else {
+        return Ok(());
+    };
+    for bucket in buckets.flatten() {
+        let bname = bucket.file_name();
+        let Some(bstr) = bname.to_str() else { continue };
+        if bstr.chars().count() != 2 {
+            continue;
+        }
+        let bpath = bucket.path();
+        if !bpath.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(subs) = fs::read_dir(&bpath) else { continue };
+        for sub in subs.flatten() {
+            let spath = sub.path();
+            if !spath.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let cdir = spath.join("C");
+            if !cdir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let icondir = cdir.join("com.apple.iconservices");
+            if !icondir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let index = icondir.join("store.index");
+            if index.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                if let Err(err) = remove(&index) {
+                    if !err.is_not_exist() && first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
 
 pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
     if !crate::launchd::is_mac(root) {
@@ -942,13 +1011,23 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
         return Ok(());
     };
     let stamp = root.join("System/Library/Caches/idroid/cache-patches.version");
-    if let Ok(b) = read_file(&stamp) {
-        if b == MAC_CACHE_PATCH_VERSION.as_bytes() {
-            return Ok(());
+    let previous = read_file(&stamp).unwrap_or_default();
+    if previous == MAC_CACHE_PATCH_VERSION.as_bytes() {
+        return Ok(());
+    }
+    let ctx = PatchContext::select_code_patches(&dir);
+    let has_glyph_fix = ctx.patches.iter().any(|p| p.addr == MAC_NATIVE_GLYPH_ADDR);
+    patch_cache_with(&dir, ctx)?;
+    // mac-4 already has the data repairs. The icon-only upgrade need not
+    // rewrite preferences or rebuild the launchd directories a second time.
+    if previous != b"mac-4\n" {
+        crate::macos::repair_macos_data(root)?;
+    }
+    if matches!(previous.as_slice(), b"" | b"mac-1\n" | b"mac-2\n" | b"mac-3\n" | b"mac-4\n") && has_glyph_fix {
+        if let Err(err) = clear_mac_icon_indexes(root) {
+            eprintln!("fwprep: cannot refresh macOS icon indexes: {err}");
         }
     }
-    patch_cache(&dir)?;
-    crate::macos::repair_macos_data(root)?;
     if let Some(parent) = stamp.parent() {
         mkdir_all(parent, 0o755)?;
     }
@@ -1371,8 +1450,13 @@ mod tests {
     #[test]
     fn test_apply_code_patches() {
         static TEST_PATCHES: &[CodePatch] = &[
-            CodePatch { addr: 0x10040, expect: &[0x1111_1111], words: &[0xaaaa_aaaa] },
-            CodePatch { addr: 0x20040, expect: &[0x2222_2222, 0x3333_3333], words: &[0xbbbb_bbbb, 0xcccc_cccc] },
+            CodePatch { addr: 0x10040, expect: &[0x1111_1111], sum: "", words: &[0xaaaa_aaaa] },
+            CodePatch {
+                addr: 0x20040,
+                expect: &[0x2222_2222, 0x3333_3333],
+                sum: "",
+                words: &[0xbbbb_bbbb, 0xcccc_cccc],
+            },
         ];
         let ctx_with = |uuid: &str| PatchContext {
             patches: TEST_PATCHES,
@@ -1661,5 +1745,79 @@ mod tests {
         assert_eq!(u32_le(&patched, 0x1758), 0x5280_0068);
         assert_eq!(u32_le(&patched, 0x175c), INSN_NOP);
         assert!(!dir.join(RESTORE_FILE).exists(), "preferredScale @3x patch must not be undone for GPU");
+    }
+
+    #[test]
+    fn test_mac5_coreui_glyph_patch_and_clear_icon_indexes() {
+        let _umask_lock = crate::util::testutil::lock_umask();
+        let tmp = TempDir::new();
+        let root = tmp.path();
+
+        // SystemVersion.plist identifying macOS
+        let cs = root.join("System/Library/CoreServices");
+        mkdir_all(&cs, 0o755).unwrap();
+        write_file(
+            cs.join("SystemVersion.plist"),
+            &crate::plistx::marshal_xml(&crate::plistx::dict([("ProductName", crate::plistx::s("macOS"))])).unwrap(),
+            0o644,
+        )
+        .unwrap();
+
+        // Create a macOS cache with MAC_CACHE_UUID and a mapping containing MAC_NATIVE_GLYPH_ADDR
+        // already patched (so sum verification passes without needing Apple's original bytes).
+        let dyld_dir = root.join("System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld");
+        mkdir_all(&dyld_dir, 0o755).unwrap();
+        let uuid_bytes = decode_hex(MAC_CACHE_UUID);
+        let mut b = vec![0u8; 0x3000];
+        b[..15].copy_from_slice(b"dyld_v1  arm64e");
+        b[0x58..0x58 + uuid_bytes.len()].copy_from_slice(&uuid_bytes);
+        const TBL: usize = 0x100;
+        put_u32_le(&mut b, 0x10, TBL as u32);
+        put_u32_le(&mut b, 0x14, 2);
+        // Mapping 0: libmalloc patch
+        put_u64_le(&mut b, TBL, 0x181e8c000);
+        put_u64_le(&mut b, TBL + 8, 0x1000);
+        put_u64_le(&mut b, TBL + 16, 0x1000);
+        put_u32_le(&mut b, 0x100c, 0x3955_6108);
+        // Mapping 1: CoreUI glyph patch (already at patched word 0x5280_001a)
+        put_u64_le(&mut b, TBL + 32, MAC_NATIVE_GLYPH_ADDR & !0xfff);
+        put_u64_le(&mut b, TBL + 40, 0x1000);
+        put_u64_le(&mut b, TBL + 48, 0x2000);
+        let glyph_off = 0x2000 + (MAC_NATIVE_GLYPH_ADDR & 0xfff) as usize;
+        put_u32_le(&mut b, glyph_off, 0x5280_001a);
+        write_file(dyld_dir.join("dyld_shared_cache_arm64e"), &b, 0o555).unwrap();
+        chmod(dyld_dir.join("dyld_shared_cache_arm64e"), 0o555).unwrap();
+
+        // Wrong word at MAC_NATIVE_GLYPH_ADDR must be rejected by the SHA-256 sum check.
+        let mut bad = b.clone();
+        put_u32_le(&mut bad, glyph_off, 0xdead_beef);
+        let ctx = PatchContext::select_code_patches(&dyld_dir);
+        assert!(ctx.apply_code_patches(&mut bad).is_err());
+
+        // Seed IconServices store.index + unrelated file + symlink to verify clear_mac_icon_indexes.
+        let icon_dir = root.join("private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.iconservices");
+        mkdir_all(&icon_dir, 0o755).unwrap();
+        let store_index = icon_dir.join("store.index");
+        let other_file = icon_dir.join("store.data");
+        write_file(&store_index, b"old-index", 0o644).unwrap();
+        write_file(&other_file, b"keep-data", 0o644).unwrap();
+        // Stamp at mac-4 so mac-5 upgrade skips repair_macos_data and clears store.index.
+        let stamp_path = root.join("System/Library/Caches/idroid/cache-patches.version");
+        mkdir_all(stamp_path.parent().unwrap(), 0o755).unwrap();
+        write_file(&stamp_path, b"mac-4\n", 0o644).unwrap();
+
+        refresh_mac_cache_patches(root).unwrap();
+
+        assert_eq!(read_file(&stamp_path).unwrap(), MAC_CACHE_PATCH_VERSION.as_bytes());
+        assert!(!store_index.exists(), "store.index must be cleared on mac-5 upgrade");
+        assert!(other_file.exists(), "unrelated icon store files must be preserved");
+        let after = read_file(dyld_dir.join("dyld_shared_cache_arm64e")).unwrap();
+        assert_eq!(u32_le(&after, 0x100c), 0x5280_0008);
+        assert_eq!(u32_le(&after, glyph_off), 0x5280_001a);
+
+        // Recreating store.index and re-running refresh is a no-op once stamped mac-5.
+        write_file(&store_index, b"rebuilt", 0o644).unwrap();
+        refresh_mac_cache_patches(root).unwrap();
+        assert_eq!(read_file(&store_index).unwrap(), b"rebuilt");
     }
 }

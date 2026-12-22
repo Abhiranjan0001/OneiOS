@@ -57,7 +57,8 @@ capture and check for successful output and no pipeline or dispatch refusals for
 Mali subpass ordering check into the driver table. It preserves all driver
 versions and the rasterization-order capability gate. The driver table tests
 cover the selection. The source check `tests::one_path` now passes without
-an exception. Host-tested only.
+an exception. Host-tested only. On iDroid b39c8ec7 the patch keeps the same change
+beside the new `avoid_multisample_tile_read` binding.
 
 ## Maps rendering, XR10 alpha, and buffer-backed framebuffer fetch
 
@@ -67,8 +68,9 @@ Maps routes and multisample tile reads on PowerVR DXT build 6967606 (0030 and
 0031), including the scaled attribute test previously in 0036.
 Entry 90 pairs with Reims entry 56 for XR10 alpha across IOSurface
 views and feedback reads (0032 and Reims 0026). The translator already passed
-the old 0034 cache epoch. Local 0018 now uses semantics 2509 and artifact
-format 642 for its render constant tables. See the [patch mapping](../metal2vulkan-base/README.md).
+the old 0034 cache epoch. Local 0018 now uses semantics 2510 and artifact
+format 642 for its render constant tables. iDroid b39c8ec7 takes semantics 2509
+for its BGR10_XR_sRGB linear-light patch. See the [patch mapping](../metal2vulkan-base/README.md).
 
 [0033](0033-preserve-buffer-target-inputs.patch) and
 [0035](0035-keep-fetch-on-linear-retry.patch) keep input-attachment capability

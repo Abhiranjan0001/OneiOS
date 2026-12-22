@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! oneios-fwprep: a one-to-one port of iDroid's `tools/fwprep` (Go, tiann/iDroid 2340844, GPL-3.0-or-later).
+//! oneios-fwprep: a one-to-one port of iDroid's `tools/fwprep` (Go, tiann/iDroid b39c8ec7, GPL-3.0-or-later).
 //! Prepares the iOS/watchOS/iPadOS/macOS firmware root that ikernel boots from IPSW members.
 //! See `docs/port-handoff/fwprep.md` for the Go file -> Rust module map and status.
 
@@ -21,6 +21,7 @@ pub mod launchd;
 pub mod locale;
 pub mod localfd;
 pub mod localipsw;
+pub mod macnet;
 pub mod macos;
 pub mod registry;
 pub mod registry_migrate;

@@ -1015,6 +1015,12 @@ pub enum AppCommand {
     },
 }
 
+/// Run the Rust fwprep with `args` (`oneios-tool fwprep ...`); the exit status. On the phone, `prepare-macos --local`
+/// uses it when the runtime has no `bin/fwprep`.
+pub fn fwprep_main(args: &[String]) -> i32 {
+    oneios_fwprep::run(args)
+}
+
 /// Run a parsed `app` command; the exit status.
 pub fn app_main(cli: AppCli) -> i32 {
     let (oneos, serial) = (cli.oneos.as_deref(), cli.serial.as_deref());

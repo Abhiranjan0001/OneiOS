@@ -60,6 +60,7 @@ pub enum GpuPart {
     Record,
     Driver,
     Bundle,
+    BundleMac,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -75,6 +76,9 @@ pub enum GuestPart {
     Installer,
     Tests,
     Netbench,
+    AudioMac,
+    DnsMac,
+    MacInput,
 }
 
 const V54_PARTS: [GuestPart; 7] = [
@@ -100,10 +104,10 @@ pub struct Args {
     /// Leave a target out (repeatable)
     #[arg(long, value_enum)]
     skip: Vec<Target>,
-    /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle; default: all)
+    /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench; default: all)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
@@ -192,7 +196,7 @@ fn jobs() -> Result<usize> {
 }
 
 /// Match the external/ikernel-oneios gitlink. The GPU manifests come from this same revision.
-pub(crate) const IDROID_COMMIT: &str = "409148180bd899feae6a7394d98bbe96addc552f";
+pub(crate) const IDROID_COMMIT: &str = "b39c8ec716758af8b3411661f9b7532823b4cc27";
 pub(crate) const IDROID_URL: &str = "https://github.com/tiann/iDroid";
 
 /// Prefer an explicit mirror, then the submodule, shared reference clone and the build cache.
@@ -889,6 +893,31 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+fn stage_mac_guest(dir: &Path, out: &Path) -> Result<()> {
+    let raw_src = dir.join("guest-mac");
+    let staged_src = dir.join(pack::MAC_GUEST);
+    let source = if raw_src.is_dir() {
+        raw_src
+    } else if staged_src.is_dir() {
+        staged_src
+    } else {
+        return Ok(());
+    };
+    let files = pack::mac_guest_files_in(&source);
+    if files.is_empty() {
+        return Ok(());
+    }
+    pack::check_mac_guest(&source).map_err(|e| match e {
+        pack::Stop::Failed(s) | pack::Stop::Refused(s) => s,
+    })?;
+    let dest = out.join(pack::MAC_GUEST);
+    for (name, mode) in files {
+        copy_into_place(&source.join(name), &dest.join(name), mode)?;
+        println!("build ikernel: {}", dest.join(name).display());
+    }
+    Ok(())
+}
+
 pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path) -> Result<()> {
     for bin in ["ikernel", "ikernel-gpuhost"] {
         let src = ikernel_dir.join("bin").join(bin);
@@ -903,7 +932,8 @@ pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path
         println!("build ikernel: {}", dest.display());
     }
     stage_gpu_stack_from_dir(root, ikernel_dir, out)?;
-    stage_native_guest(root, ikernel_dir, out)
+    stage_native_guest(root, ikernel_dir, out)?;
+    stage_mac_guest(ikernel_dir, out)
 }
 
 pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
@@ -1665,6 +1695,40 @@ mod tests {
         assert!(is_ws2);
         assert_eq!(ws_manifest, dir.join("tools/oneios-tool/Cargo.toml"));
         assert_eq!(ws_dir, dir.join("tools/oneios-tool"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_gpu_and_guest_parts_parse_and_stage_mac_guest_is_optional() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct T {
+            #[command(flatten)]
+            a: Args,
+        }
+        let parsed = T::try_parse_from([
+            "x",
+            "gpu",
+            "guest",
+            "--gpu-parts",
+            "bundle-mac",
+            "--guest-parts",
+            "audio-mac,dns-mac,mac-input",
+        ])
+        .unwrap();
+        assert_eq!(parsed.a.gpu_parts, [GpuPart::BundleMac]);
+        assert_eq!(parsed.a.guest_parts, [GuestPart::AudioMac, GuestPart::DnsMac, GuestPart::MacInput]);
+
+        // Absent guest-mac/ succeeds cleanly on Linux-only builds and never touches lib/guest/.
+        let dir = std::env::temp_dir().join(format!("oneios-stage-mac-guest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let out = dir.join("out");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        stage_mac_guest(&src, &out).unwrap();
+        assert!(!out.join(pack::MAC_GUEST).exists());
+        assert!(!out.join("lib/guest").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

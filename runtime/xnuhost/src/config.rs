@@ -15,6 +15,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+pub use crate::ikernel_host::options::{detect_guest_os, GuestOs, GuestOsSetting, InputModeSetting};
 /// xh_parse_size, xh_meminfo_value, xh_proc_values: xh-core's (the same rules; a size that overflows is refused).
 pub use xh_core::fs::{meminfo_value, proc_values};
 use xh_core::log::Level;
@@ -1220,6 +1221,9 @@ fn bad_setting_message(prefix: &str, key: &str) -> String {
         "gunyah-vcpus" => format!("{prefix} (expected a whole number in 0..={MAX_CPUS})"),
         "gunyah-crosvm" => format!("{prefix} (expected a path shorter than 512 bytes)"),
         "gunyah-force" => format!("{prefix} (expected 0, 1, no, yes, false, or true)"),
+        "ikernel-os" => format!("{prefix} (expected one of: auto, ios, macos)"),
+        "ikernel-panel" => format!("{prefix} (expected auto or WxH in 320..=7680 x 240..=4320)"),
+        "ikernel-input" => format!("{prefix} (expected one of: auto, trackpad, touch-mouse)"),
         _ => prefix.to_owned(),
     }
 }
@@ -1768,7 +1772,9 @@ impl Config {
             "touch-sleep" => self.touch_sleep = flag(value)?,
             "pen" => self.pen = named(Pen::parse(value))?,
             "pen-rotate" => self.pen_rotate = named(PenRotate::parse(value))?,
-            "panel-rotate" => self.panel_rotate = named(PanelRotate::parse(value))?,
+            "panel-rotate" => {
+                self.panel_rotate = if value == "off" { PanelRotate::R0 } else { named(PanelRotate::parse(value))? };
+            }
             "pen-mirror" => self.pen_mirror = flag(value)?,
             "sensors" => self.sensors = named(Sensors::parse(value))?,
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
@@ -2097,18 +2103,21 @@ impl Config {
         // <stage>/config/xnuhost.conf < ONEIOS_CONFIG / CLI (--config, --set, flags). Not read for a selftest.
         let mut image = Config::new();
         if !self.selftest {
-            if self.image.is_empty() {
+            let standalone_ikernel = self.engine == Engine::Ikernel && !self.ikernel.root.is_empty();
+            if self.image.is_empty() && !standalone_ikernel {
                 return Err(ConfigError::new("--image DIR is required"));
             }
-            image.file_lenient(&format!("{}/xnuhost.conf", self.image))?;
-            // The userland hook's defaults of this image (legacy fallback and image-specific defaults such as scale= or 20F66 fixups).
-            image.file_lenient(&format!("{}/overlay/userland/xnuhost.conf", self.image))?;
-            // Separate mutable user/session config outside `image/` (on the phone: `/data/config/xnuhost.conf`,
-            // host `/data/local/tmp/oneios/config/xnuhost.conf`), overriding image-bundled defaults.
-            if let Some(user_conf) = separate_config_path(&self.image, &self.data) {
-                image.file_lenient(&user_conf)?;
+            if !self.image.is_empty() {
+                image.file_lenient(&format!("{}/xnuhost.conf", self.image))?;
+                // The userland hook's defaults of this image (legacy fallback and image-specific defaults such as scale= or 20F66 fixups).
+                image.file_lenient(&format!("{}/overlay/userland/xnuhost.conf", self.image))?;
+                // Separate mutable user/session config outside `image/` (on the phone: `/data/config/xnuhost.conf`,
+                // host `/data/local/tmp/oneios/config/xnuhost.conf`), overriding image-bundled defaults.
+                if let Some(user_conf) = separate_config_path(&self.image, &self.data) {
+                    image.file_lenient(&user_conf)?;
+                }
+                self.conf_warnings.append(&mut image.conf_warnings);
             }
-            self.conf_warnings.append(&mut image.conf_warnings);
         }
         // The host bridges change the phone's state (a tap, routing rules, the motor): on in a session. bridges=,
         // wifi=, bluetooth= and haptics= of the image set apply when the command line has none (until 2026-11-21 they
@@ -4130,6 +4139,9 @@ impl Config {
             "ikernel-features" => self.ikernel.features.clone(),
             "ikernel-realtime" => on(self.ikernel.realtime),
             "ikernel-hdr" => on(self.ikernel.hdr),
+            "ikernel-os" => self.ikernel.os.as_str().to_string(),
+            "ikernel-panel" => self.ikernel.panel.map_or_else(|| "auto".to_string(), |(w, h)| format!("{w}x{h}")),
+            "ikernel-input" => self.ikernel.input.as_str().to_string(),
             "identity-production-fuses" => self.identity_production_fuses.as_str().to_string(),
             _ => return None,
         })
