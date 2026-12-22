@@ -54,8 +54,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 8. `0008-v2-two-plane-rgb-iosurface-textures.patch`: IOSurface textures in Apple's two-plane RGB formats (540
    `RGB8_420_2P`, 541 `RGB8_422_2P`, 542 `RGB8_444_2P`) are converted once, at import, on the CPU in parallel
    row bands from their luma and chroma planes into an RGBA8Unorm texture (BT.709; CoreAnimation's `_RB0`/`_RB2`/`_RB4`
-   surfaces as full range, others by fourcc), instead of being refused. The first four conversions are logged with
-   the range of the stored codes (`two-plane RGB texture converted: ... luma=LO..HI chroma=LO..HI`).
+   surfaces as full range, others by fourcc), instead of being refused. The first eight conversions are logged with
+   the range of the stored codes and how many sampled pixels are grey read either as G + R/B planes or as Y'CbCr
+   (`two-plane RGB texture converted: ... grey_as_rgb=N grey_as_ycc=N`).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

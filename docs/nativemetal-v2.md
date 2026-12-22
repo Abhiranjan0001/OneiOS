@@ -301,6 +301,14 @@ it. With it (bundle `b744f9d9`) backboardd stopped at its first import, 13 s int
 reached the panel in two bench runs, and V2 logged neither a conversion nor an error, so the source compile or the
 wait never returned. The conversion is now done on the CPU as above, with no compiler and no GPU wait.
 
+**CPU form** (bundle `293721c1`): backboardd ran the whole boot, and V2 logged only the `MTLBinaryArchive` error and
+four conversions, `_RB4` at 256 x 256, 544 x 544 and 544 x 256, chroma plane at full size (4:4:4, rows 768 / 1280
+bytes): no 542 refusal and no refused dispatch over the whole boot, well under the cap. So the op=11 failures are gone
+with iKernel `bbe14723`. Both planes use codes 0 to 255. A chroma plane that reaches 0 and 255 is unusual for
+Y'CbCr, so `_RB4` may hold G and R/B rather than luma and chroma; the log now also counts sampled pixels that are
+grey under either reading, to settle it. Bench: 20.6 busy fps, worst gap 46.2 s, SoC max 65.9 C. (iOS's logd did not
+write this bundle's uuidtext; it was rebuilt from the binary's `__cstring` and `__oslogstring` to read the log.)
+
 Bench of the `_RB4`-refusing run (still refusing): 32.4 busy fps, worst gap 19.3 s, SoC max 76.1 C; no dispatch
 refusals and no `MTLBinaryArchive` error other than the one at start.
 

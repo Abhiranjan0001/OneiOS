@@ -1,15 +1,15 @@
-From 3469a1a29c3245d31758d9995a3adb7b8ae8bb66 Mon Sep 17 00:00:00 2001
+From d9c093765632538490a0a366c18137a7778738bd Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Tue, 22 Dec 2026 16:36:10 +0530
 Subject: [PATCH] NativeAdrenoMetalV2: sample two-plane RGB IOSurfaces (formats
  540-542) through a conversion at import
 
 ---
- .../NativeAdrenoMetalV2.mm                    | 121 ++++++++++++++++++
- 1 file changed, 121 insertions(+)
+ .../NativeAdrenoMetalV2.mm                    | 132 ++++++++++++++++++
+ 1 file changed, 132 insertions(+)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index b2d841d..ecac6af 100644
+index b2d841d..7728fb0 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -38527,6 +38527,11 @@ static inline Class nm_v2_device_superclass(void) {
@@ -24,7 +24,7 @@ index b2d841d..ecac6af 100644
  @implementation NMV2DeviceMethods
  
  - (BOOL)respondsToSelector:(SEL)selector {
-@@ -40670,6 +40675,119 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -40670,6 +40675,130 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      return props;
  }
  
@@ -114,13 +114,24 @@ index b2d841d..ecac6af 100644
 +    });
 +    unsigned lo[2] = {255u, 255u};
 +    unsigned hi[2] = {0u, 0u};
-+    const BOOL logIt = g_nm_v2_two_plane_rgb_logs.fetch_add(1u, std::memory_order_relaxed) < 4u;
++    size_t samples = 0u;
++    size_t greyAsRgb = 0u;
++    size_t greyAsYcc = 0u;
++    const BOOL logIt = g_nm_v2_two_plane_rgb_logs.fetch_add(1u, std::memory_order_relaxed) < 8u;
 +    if (logIt) {
-+        // The range of the stored codes tells video from full range.
++        // The range of the stored codes tells video from full range. Pixels whose two other codes equal the
++        // first (grey if the planes are G and R/B) against pixels whose chroma is 128 (grey if Y'CbCr) tell
++        // which the planes hold.
 +        for (size_t y = 0; y < height; y += 7u) {
++            const uint8_t *cr = chroma + std::min(y * h1 / height, h1 - 1u) * chromaRow;
 +            for (size_t x = 0; x < width; x += 7u) {
-+                lo[0] = std::min<unsigned>(lo[0], luma[y * lumaRow + x]);
-+                hi[0] = std::max<unsigned>(hi[0], luma[y * lumaRow + x]);
++                const int l = luma[y * lumaRow + x];
++                const uint8_t *c = cr + std::min(x * w1 / width, w1 - 1u) * 2u;
++                lo[0] = std::min<unsigned>(lo[0], (unsigned)l);
++                hi[0] = std::max<unsigned>(hi[0], (unsigned)l);
++                ++samples;
++                greyAsRgb += (std::abs(c[0] - l) <= 3 && std::abs(c[1] - l) <= 3) ? 1u : 0u;
++                greyAsYcc += (std::abs(c[0] - 128) <= 3 && std::abs(c[1] - 128) <= 3) ? 1u : 0u;
 +            }
 +        }
 +        for (size_t y = 0; y < h1; y += 7u) {
@@ -134,9 +145,9 @@ index b2d841d..ecac6af 100644
 +    [out replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:dst bytesPerRow:width * 4u];
 +    if (logIt) {
 +        nm_v2_oslog_err("two-plane RGB texture converted: mtlFmt=%lu fourcc=%#x %zux%zu chroma=%zux%zu "
-+                        "bpr=%zu/%zu luma=%u..%u chroma=%u..%u",
++                        "bpr=%zu/%zu luma=%u..%u chroma=%u..%u samples=%zu grey_as_rgb=%zu grey_as_ycc=%zu",
 +                        (unsigned long)desc.pixelFormat, (unsigned)fourcc, width, height, w1, h1, lumaRow,
-+                        chromaRow, lo[0], hi[0], lo[1], hi[1]);
++                        chromaRow, lo[0], hi[0], lo[1], hi[1], samples, greyAsRgb, greyAsYcc);
 +    }
 +    return out;
 +}
@@ -144,7 +155,7 @@ index b2d841d..ecac6af 100644
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                   iosurface:(IOSurfaceRef)iosurface
                                       plane:(NSUInteger)plane {
-@@ -40689,6 +40807,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -40689,6 +40818,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "plane_oob", desc, 0, (int32_t)plane);
          return nil;
      }
