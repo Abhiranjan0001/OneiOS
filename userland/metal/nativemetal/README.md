@@ -48,6 +48,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    eight (`dispatch dropped: threadgroup (...) fn=... grid=...`).
 6. `0006-pm4-dump-refused-dispatch.patch`: a refused dispatch's tag carries its whole command record and the
    previous opcode; the emitter's detail buffer grows to 640 bytes.
+7. `0007-v2-probe-threadgroup-corruption.patch`: probes for where a dispatch's threadgroup size becomes an address:
+   V2 checks its bundle right before the FFI (`dispatch bundle changed: ...`, dispatch dropped), and the plan marks a
+   record built from an already bad size (bit 63 of `inline_args[4]`).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

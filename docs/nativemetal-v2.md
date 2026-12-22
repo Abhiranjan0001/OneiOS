@@ -268,6 +268,14 @@ where V2 takes it and the FFI and the plan copy it unchanged (one builder of the
 dispatch's args found), so the bytes change between serialization and the emitter. Patch
 `0006-pm4-dump-refused-dispatch.patch` puts the whole record and the previous opcode in the tag.
 
+Its dump (bundle `26a35a10`): `a=300000006,20002000000001,2323b7fabc,100000001,0 prev_op=47`. Grid 6 x 3 x 1 and
+last threadgroup 32 x 32 x 1 are right (the last size is computed from the threadgroup size, so that was 32 x 32 x 1
+then: 192 x 96 threads); only `inline_args[2]`, the threadgroup's width and height, holds one 64-bit address. The
+command before is always `SET_GRAPHICS_CONSTANTS` (47), whose indirect form keeps a GPU address in that same slot.
+Patch `0007-v2-probe-threadgroup-corruption.patch` bisects: V2 checks the bundle just before the FFI, the plan marks
+a record built from a bad size; neither firing puts the write after the record is built. (One boot with it staged
+hung in launchd after corecrypto's self-test, before backboardd started; the next boot was fine.)
+
 **Screenshots under V2.** The PNG iOS writes is not white but empty: every pixel 0 with alpha 0 (72 KB against
 4.4 MB under Reims), so nothing reached the surface the screenshot reads. iOS's log, read with its strings resolved
 (`ioslog show ... --dyld-cache <root>/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e`),

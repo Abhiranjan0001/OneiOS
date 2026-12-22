@@ -1,0 +1,60 @@
+From c1506e4312364daf3b21c6b9605cef62a894ee46 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 15:01:01 +0530
+Subject: [PATCH] NativeMetal V2: probe where a dispatch's threadgroup size
+ turns into an address
+
+Patch 0006's dump on the Tab S9: grid 6x3x1, last threadgroup 32x32x1 (computed from a valid size), and inline_args[2] = 0x2323b7fabc after SET_GRAPHICS_CONSTANTS. V2 now checks the bundle right before the FFI (logs and drops), and the plan marks a record whose planned size is already bad (bit 63 of inline_args[4], which the emitter's dump shows). Which fires says which layer writes the address.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 14 ++++++++++++++
+ rust/metal-plan/src/batch_builder.rs            |  9 +++++++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0bc91e4..b2d841d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -34387,6 +34387,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         bundle.push_const_bytes = dispatchPushConstBytes;
+         bundle.push_consts = dispatchPushConsts;
+ 
++        // Probe: the size checked on entry must still be in the bundle handed on (the emitter has seen an address
++        // there). Name it and drop the dispatch if it is not.
++        if (bundle.lx == 0u || bundle.ly == 0u || bundle.lz == 0u || bundle.lx > 1024u || bundle.ly > 1024u ||
++            bundle.lz > 64u) {
++            static std::atomic<uint32_t> sBadBundleLogged{0u};
++            if (sBadBundleLogged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
++                nm_v2_oslog_err("dispatch bundle changed: bundle=(%u,%u,%u) last=(%u,%u,%u) threadgroup now=(%lu,%lu,%lu) "
++                                "grid=(%u,%u,%u)",
++                                bundle.lx, bundle.ly, bundle.lz, bundle.last_lx, bundle.last_ly, bundle.last_lz,
++                                (unsigned long)threadsPerThreadgroup.width, (unsigned long)threadsPerThreadgroup.height,
++                                (unsigned long)threadsPerThreadgroup.depth, bundle.gx, bundle.gy, bundle.gz);
++            }
++            return;
++        }
+         const int32_t drc = nm_v2_batch_commit_compute_bundle(_cmdBuf->_batch, &bundle);
+         if (drc != NM_V2_OK) {
+             NMV2_LOCK(_cmdBuf) {
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index d5a796c..e63e02d 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -7736,6 +7736,15 @@ impl CommandPlan {
+                         payload.push(0);
+                     }
+ 
++                    // Probe: a planned size already out of range marks the record (the emitter refuses such a
++                    // dispatch before it reads the bindless address, and dumps the record).
++                    let bad_size = local_size[0] == 0
++                        || local_size[1] == 0
++                        || local_size[2] == 0
++                        || local_size[0] > 1024
++                        || local_size[1] > 1024
++                        || local_size[2] > 64;
++                    let bindless_va = if bad_size { bindless_va | (1u64 << 63) } else { bindless_va };
+                     let cmd_idx = commands.len() as u32;
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::DispatchCompute as u16,
+-- 
+2.56.1.windows.2
+
