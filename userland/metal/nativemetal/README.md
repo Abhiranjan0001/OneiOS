@@ -36,6 +36,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    (`MTLBarrierScopeRenderTargets`, `MTLResourceStorageModeManaged`, `textureBarrier`), supports flat iOS
    bundle paths (`.../NativeAdrenoMetal.bundle/NativeAdrenoMetal`) in `nm_check_publish_marker()`, and
    honors OneiOS hosted 0039's sibling `NativeAdrenoMetal.clients` allowlist.
+3. `0003-pm4-empty-dispatch-noop.patch`: in `cpp/pm4-a740`'s emitter, a compute dispatch of no threadgroups
+   does nothing, as Metal defines it, instead of failing the whole command buffer with
+   `NM_EMIT_ERR_INVALID_ARGUMENT`; each remaining dispatch refusal names its check in the error detail's `tag=`
+   (`dispatch:no-compute-pipeline`, `dispatch:threadgroup-size`, ...). Emitter test in `pm4_a740_test.cpp`.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

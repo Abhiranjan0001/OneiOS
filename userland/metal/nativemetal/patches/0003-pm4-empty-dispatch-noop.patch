@@ -1,0 +1,99 @@
+From 8934b578eed32300e9a8274c43e525e27d0ca714 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 13:41:15 +0530
+Subject: [PATCH] pm4-a740: a dispatch of no threadgroups does nothing; name
+ each dispatch refusal
+
+Metal defines a dispatch with a zero threadgroup count as no work. The emitter refused it with NM_EMIT_ERR_INVALID_ARGUMENT, which failed the whole command buffer (CoreAnimation under backboardd on the Tab S9: 20 to 30 'CB complete error ... nm_v2_batch_commit failed' per boot, ci=30 op=11). Each remaining NM_CMD_DISPATCH_COMPUTE refusal now sets the error detail's tag= to its check.
+---
+ cpp/pm4-a740/src/emitter.cpp         | 16 ++++++++++++++--
+ cpp/pm4-a740/tests/pm4_a740_test.cpp | 14 ++++++++++++++
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 508cc25..7835b82 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -7941,7 +7941,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             }
+ 
+             case NM_CMD_DISPATCH_COMPUTE: {
++                // Each refusal names its check in the error detail's tag= (the batch's caller logs it).
+                 if (!writer.compute_state().valid) {
++                    g_pm4_last_tag = "dispatch:no-compute-pipeline";
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 const uint32_t gx = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
+@@ -7954,32 +7956,42 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t lz = static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu);
+                 const uint32_t raw_llz = static_cast<uint32_t>((cmd.inline_args[3] >> 32) & 0xFFFFu);
+                 if ((cmd.inline_args[3] >> 48) != 0ULL) {
++                    g_pm4_last_tag = "dispatch:reserved-bits";
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 const uint64_t bindless_va = cmd.inline_args[4];
+ 
+-                if (gx == 0 || gy == 0 || gz == 0 || lx == 0 || ly == 0 || lz == 0 ||
+-                    lx > 1024 || ly > 1024 || lz > 64) {
++                // Metal: a dispatch of no threadgroups does nothing. It is not an error that fails the whole
++                // command buffer (CoreAnimation encodes such dispatches for empty regions).
++                if (gx == 0 || gy == 0 || gz == 0) {
++                    break;
++                }
++                if (lx == 0 || ly == 0 || lz == 0 || lx > 1024 || ly > 1024 || lz > 64) {
++                    g_pm4_last_tag = "dispatch:threadgroup-size";
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 const uint64_t local_invocations =
+                     static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz);
+                 if (local_invocations > 1024u) {
++                    g_pm4_last_tag = "dispatch:threadgroup-over-1024";
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 const uint32_t llx = raw_llx ? raw_llx : lx;
+                 const uint32_t lly = raw_lly ? raw_lly : ly;
+                 const uint32_t llz = raw_llz ? raw_llz : lz;
+                 if (llx > lx || lly > ly || llz > lz) {
++                    g_pm4_last_tag = "dispatch:last-threadgroup";
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 const uint64_t gsx = static_cast<uint64_t>(gx - 1u) * static_cast<uint64_t>(lx) + static_cast<uint64_t>(llx);
+                 const uint64_t gsy = static_cast<uint64_t>(gy - 1u) * static_cast<uint64_t>(ly) + static_cast<uint64_t>(lly);
+                 const uint64_t gsz = static_cast<uint64_t>(gz - 1u) * static_cast<uint64_t>(lz) + static_cast<uint64_t>(llz);
+                 if (gsx > UINT32_MAX || gsy > UINT32_MAX || gsz > UINT32_MAX) {
++                    g_pm4_last_tag = "dispatch:grid-over-32-bit";
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 if (bindless_va != 0 && (bindless_va & 0x3Fu) != 0) {
++                    g_pm4_last_tag = "dispatch:bindless-alignment";
+                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                 }
+ 
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 1ea6563..6ef90d8 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -627,6 +627,20 @@ void test_164_hardware_and_split_regressions() {
+         auto b2 = build_batch(as_gen, {bind, disp_ovf}, ress, {}, {}, {});
+         assert(nm_pm4_a740_emit_batch(b2.data(), b2.size(), as_gen, nullptr, &res) ==
+                NM_EMIT_ERR_INVALID_ARGUMENT);
++
++        // Metal: no threadgroups in any dimension is a dispatch that does nothing, not a failed batch.
++        for (int axis = 0; axis < 3; ++axis) {
++            NmCommandRecord disp_empty{};
++            disp_empty.opcode = NM_CMD_DISPATCH_COMPUTE;
++            const uint64_t g[3] = {axis == 0 ? 0ULL : 4ULL, axis == 1 ? 0ULL : 4ULL, axis == 2 ? 0ULL : 1ULL};
++            disp_empty.inline_args[0] = g[0] | (g[1] << 32);
++            disp_empty.inline_args[1] = g[2];
++            disp_empty.inline_args[2] = 8ULL | (8ULL << 32);
++            disp_empty.inline_args[3] = 1ULL;
++            auto b3 = build_batch(as_gen, {bind, disp_empty}, ress, {}, {}, {});
++            NmPm4SegmentedResult empty_res{};
++            assert(nm_pm4_a740_emit_batch(b3.data(), b3.size(), as_gen, nullptr, &empty_res) == NM_EMIT_OK);
++        }
+     }
+ 
+     // 4. IbWriter::emit_pkt4 rejects reg > 0xFFFFu (#164.3)
+-- 
+2.56.1.windows.2
+

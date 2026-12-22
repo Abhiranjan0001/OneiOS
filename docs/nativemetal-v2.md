@@ -239,3 +239,10 @@ runs cooler; iOS's own screenshots are still white under V2, and V2's `op=11` em
 copy-on-write snapshot of a memory entry (`r--p` of its `.ikernel-shm` file; another task's bytes). The next change
 moves such a snapshot into the sealed memory file too, with the guest's own protection (`logical_prot`), ending
 its snapshot tracking as any overwrite does: one copy per buffer, after which the CPU and the GPU see the same pages.
+
+**V2's own failed command buffers.** The 20 to 30 `CB complete error ... nm_v2_batch_commit failed` per boot all
+stop at `ci=30 op=11`: op 11 is `NM_CMD_DISPATCH_COMPUTE`. Its checks in `cpp/pm4-a740/src/emitter.cpp` refuse a
+dispatch with a zero threadgroup count, which Metal defines as no work (`dispatchThreads:` already skips one, but
+`dispatchThreadgroups:` passes it through), and the refusal fails the whole command buffer: every draw in it is
+lost. Patch `0003-pm4-empty-dispatch-noop.patch` makes it a no-op and names each other refusal in the detail's
+`tag=` (`dispatch:threadgroup-size`, ...), so a failure that is not the empty grid says which check it was.
