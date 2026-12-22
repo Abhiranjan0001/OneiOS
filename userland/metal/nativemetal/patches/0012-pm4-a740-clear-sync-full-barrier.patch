@@ -1,0 +1,86 @@
+From af7d41576aaa246da5394f34b894634d7ddff4fc Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 04:43:19 +0530
+Subject: [PATCH] pm4-a740: full barrier after a SYSMEM A2D clear on A740
+
+The slim clear sync (CCU colour clean and invalidate only) left glass text over garbage rectangles on the Tab S9 (A740): a SYSMEM pass that clears its attachment and reads it back saw old contents. Booting with NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC=1 alone cured it; adding a wait and a UCHE invalidate to the slim sync did not. A740 now always takes the full barrier there (CCU colour and depth, UCHE clean and invalidate, CP_WAIT_FOR_ME); A750 keeps the slim sync.
+---
+ cpp/pm4-a740/src/ib_writer.cpp       |  7 ++++++-
+ cpp/pm4-a740/tests/pm4_a740_test.cpp | 20 +++++++++++---------
+ 2 files changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 5bb1b40..f8f8891 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1228,7 +1228,12 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
+         const char *e = getenv("NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+-    if (sDisableFastClearSync || fast_sync_disabled()) {
++    // A740: the full barrier. The slim CCU-colour-only sync below left glass text over garbage
++    // rectangles on the Tab S9 (lock-screen date, Calculator menus): a SYSMEM pass that clears its
++    // attachment and reads it back saw old contents. Adding the wait and a UCHE invalidate to the slim
++    // sync did not cure it; the full barrier (CCU colour and depth clean and invalidate, UCHE clean and
++    // invalidate, CP_WAIT_FOR_ME) does, as NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC=1 showed.
++    if (sDisableFastClearSync || fast_sync_disabled() || !is_a750()) {
+         if (ds_cleared) {
+             const auto ev_z = CP_EVENT_WRITE7_0(
+                 .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index cc3eaa9..6099eb0 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -14053,7 +14053,9 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+         lim.emit_ib1_preamble = false;
+         lim.chip_id = NM_ADRENO740_CHIP_ID;
+ 
+-        // 1a. SYSMEM A2D color clear sync: CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + WFI, 0 UCHE clean/inv.
++        // 1a. SYSMEM A2D color clear sync on A740: the full barrier (patch 0012; the slim CCU-colour-only
++        //     sync left stale pixels under glass text on the Tab S9): CCU colour and depth clean and
++        //     invalidate, UCHE clean and invalidate, ending with WFI.
+         {
+             nm::pm4::IbWriter w(lim);
+             assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+@@ -14062,10 +14064,10 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+             assert(w.finish(b) == NM_EMIT_OK);
+             assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_COLOR)) == 1u);
+             assert(count_events(b.words, static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) == 1u);
+-            assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 0u);
+-            assert(count_events(b.words, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+-            assert(count_events(b.words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+-            assert(count_pkt7(b.words, CP_WAIT_FOR_IDLE) == 1u);
++            assert(count_events(b.words, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) == 1u);
++            assert(count_events(b.words, static_cast<uint32_t>(CCU_INVALIDATE_DEPTH)) == 1u);
++            assert(count_events(b.words, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
++            assert(count_pkt7(b.words, CP_WAIT_FOR_IDLE) >= 1u);
+         }
+ 
+         // 1b. Pre-DS clear sync: flushes & invalidates CCU depth when NM_DIRTY_CCU_DEPTH is set.
+@@ -14739,8 +14741,8 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+             assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
+         }
+ 
+-        // 1q. Clear-only SYSMEM pass -> COLOR_OUTPUT -> FRAGMENT barrier still emits
+-        //     CACHE_INVALIDATE7 (barrier_uche_invalidated_ remains false after sysmem_clear_sync)
++        // 1q. Clear-only SYSMEM pass -> COLOR_OUTPUT -> FRAGMENT barrier: sysmem_clear_sync already
++        //     invalidated UCHE (patch 0012: the full barrier on A740), so the barrier emits no second CACHE_INVALIDATE7,
+         //     and keeps 0 CACHE_FLUSH7 (Turnip-compliant per Mesa tu_cmd_buffer.cc:5641-5698).
+         {
+             nm::pm4::IbWriter w(lim);
+@@ -14755,10 +14757,10 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+             nm::pm4::SegmentedBatch b{};
+             assert(w.finish(b) == NM_EMIT_OK);
+             auto tail = slice_words(b.words, start_w);
+-            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 1u);
++            assert(count_events(tail, static_cast<uint32_t>(CACHE_INVALIDATE7)) == 0u);
+             assert(count_events(tail, static_cast<uint32_t>(CACHE_FLUSH7)) == 0u);
+             assert(count_events(tail, static_cast<uint32_t>(CCU_CLEAN_COLOR)) == 0u);
+-            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 1u);
++            assert(count_pkt7(tail, CP_WAIT_FOR_IDLE) == 0u);
+         }
+ 
+         // 1r. End-to-end 2-pass SYSMEM: Pass 1 draw (dirty CCU Color) -> COLOR->COLOR WFI ->
+-- 
+2.56.1.windows.2
+
