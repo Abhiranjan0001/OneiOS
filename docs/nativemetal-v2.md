@@ -65,6 +65,22 @@ Logs: `out/session-logs/2026-12-21-x710-nativemetal-v2-kgsl/`. Not yet done: UBW
 is not queried yet), external imports (IOSurfaces), and the V2 Metal bundle itself for iPadOS 27 in place of
 `NativeAdrenoMetal.bundle`.
 
+## Trying a V2 switch by config
+
+V2 reads its own switches from the environment (`NATIVE_METAL_PREFER_SYSMEM_1X`, `NATIVE_METAL_PREFER_GMEM_1X`,
+`NM_V2_DISABLE_INLINE_COMMIT`, ...). `ikernel-native-metal-env=NAME=VALUE,...` in `xnuhost.conf` gives up to 8 of
+them to iOS's programs (xnuhost passes each as ikernel's `--guest-env`), so a mode is tried without a rebuild and
+without touching Apple's launchd plists:
+
+```sh
+oneios-tool phone conf set ikernel-native-metal-env NATIVE_METAL_PREFER_SYSMEM_1X=1
+oneios-tool phone conf unset ikernel-native-metal-env
+```
+
+Only `NM_*` and `NATIVE_METAL_*` names and plain values (`[A-Za-z0-9._-]`, 1 to 32) are taken; anything else is
+refused at config load (`valid_native_metal_env`). Host-tested (`native_metal_env_is_checked_and_given_as_guest_env`,
+`the_catalog`); not yet booted.
+
 ## Inside iOS: V2's `backend-xnu-adreno` against our NativeAdreno host
 
 Compared 2026-12-21 (code reading, not booted). V2's in-guest backend speaks UniXNU/Adreno740's `NativeAdrenoABI.h`

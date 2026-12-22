@@ -22,6 +22,32 @@ pub const DEFAULT_NATIVE_ADRENO_APPS: &str = "Calculator";
 /// The most apps one NativeAdreno trial names (the listener serves 16 clients at once).
 pub const MAX_NATIVE_ADRENO_APPS: usize = 8;
 
+/// The most `NAME=VALUE` entries `ikernel-native-metal-env` takes (ikernel keeps 16 `--guest-env` strings).
+pub const MAX_NATIVE_METAL_ENV: usize = 8;
+
+/// `ikernel-native-metal-env`: empty (none), or a comma-separated list of 1 to [`MAX_NATIVE_METAL_ENV`] distinct
+/// `NAME=VALUE` entries for the NativeMetal V2 plug-in's own switches: NAME is `NM_` or `NATIVE_METAL_` and then
+/// upper-case letters, digits and `_` (64 at most), VALUE 1 to 32 ASCII letters, digits, `.`, `-` or `_`. Nothing
+/// else (no `DYLD_*`, no spaces or `=` in a value) can reach iOS's environment this way.
+pub fn valid_native_metal_env(value: &str) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    let entries: Vec<&str> = value.split(',').collect();
+    let mut names = BTreeSet::new();
+    entries.len() <= MAX_NATIVE_METAL_ENV
+        && entries.iter().all(|entry| {
+            let Some((name, val)) = entry.split_once('=') else { return false };
+            let rest = name.strip_prefix("NM_").or_else(|| name.strip_prefix("NATIVE_METAL_"));
+            rest.is_some_and(|r| {
+                !r.is_empty() && r.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            }) && name.len() <= 64
+                && (1..=32).contains(&val.len())
+                && val.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+                && names.insert(name)
+        })
+}
+
 /// A comma-separated list of 1 to [`MAX_NATIVE_ADRENO_APPS`] distinct app names (`/Applications/NAME.app/NAME`),
 /// each 1 to 64 ASCII letters, digits, `-` or `_`. Never `backboardd`: the compositor stays on Reims.
 pub fn valid_native_adreno_apps(value: &str) -> bool {
@@ -99,6 +125,9 @@ pub struct Settings {
     /// ikernel-native-adreno-compositor=1 (0) also gives NativeAdreno to backboardd, the compositor, with the
     /// compositor Metal plug-in (a separate add-on: kernel/BUILD/compositor/gpuaddon). Needs ikernel-native-adreno=1.
     pub native_adreno_compositor: bool,
+    /// ikernel-native-metal-env=NAME=VALUE,... (none): the NativeMetal V2 plug-in's switches (`NM_*`,
+    /// `NATIVE_METAL_*`), given to iOS's programs as `--guest-env` strings, so a V2 mode is tried by config.
+    pub native_metal_env: String,
     /// ikernel-scanout-ubwc=1|0 (1): UBWC scanout in `ikernel-gpuhost` (`0` sets `IKERNEL_SCANOUT_UBWC=0`)
     pub scanout_ubwc: bool,
     /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
@@ -134,6 +163,7 @@ const KEYS: &[&str] = &[
     "ikernel-native-adreno",
     "ikernel-native-adreno-apps",
     "ikernel-native-adreno-compositor",
+    "ikernel-native-metal-env",
     "ikernel-scanout-ubwc",
     "ikernel-hdr",
     "ikernel-jailbreak",
@@ -166,6 +196,7 @@ impl Default for Settings {
             native_adreno: false,
             native_adreno_apps: DEFAULT_NATIVE_ADRENO_APPS.to_owned(),
             native_adreno_compositor: false,
+            native_metal_env: String::new(),
             scanout_ubwc: true,
             hdr: false,
             jailbreak: false,
@@ -256,6 +287,12 @@ impl Settings {
                 }
                 self.native_adreno_apps = value.to_owned();
             }
+            "ikernel-native-metal-env" => {
+                if !valid_native_metal_env(value) {
+                    return Err(KeyError::Bad);
+                }
+                self.native_metal_env = value.to_owned();
+            }
             "ikernel-hdr" => self.hdr = parse_bool(value)?,
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
@@ -305,6 +342,7 @@ impl Settings {
                 "ikernel-native-adreno" => self.native_adreno = lower.native_adreno,
                 "ikernel-native-adreno-apps" => self.native_adreno_apps.clone_from(&lower.native_adreno_apps),
                 "ikernel-native-adreno-compositor" => self.native_adreno_compositor = lower.native_adreno_compositor,
+                "ikernel-native-metal-env" => self.native_metal_env.clone_from(&lower.native_metal_env),
                 "ikernel-hdr" => self.hdr = lower.hdr,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
@@ -494,6 +532,12 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
         a.push("--log".into());
         a.push(s.log.clone());
     }
+    if !s.native_metal_env.is_empty() {
+        for entry in s.native_metal_env.split(',') {
+            a.push("--guest-env".into());
+            a.push(entry.to_owned());
+        }
+    }
     a.push(s.program.clone());
     a
 }
@@ -565,6 +609,41 @@ mod tests {
         lower.set("ikernel-native-adreno-compositor", "1").unwrap();
         s.merge_under(&lower);
         assert!(s.native_adreno_compositor);
+    }
+
+    #[test]
+    fn native_metal_env_is_checked_and_given_as_guest_env() {
+        let mut s = Settings::default();
+        for bad in [
+            "DYLD_INSERT_LIBRARIES=/x",
+            "NM_=1",
+            "nm_x=1",
+            "NM_X",
+            "NM_X=",
+            "NM_X=a b",
+            "NM_X=a=b",
+            "NM_X=1,NM_X=0",
+            "NM_X=1,",
+            "NM_A=1,NM_B=1,NM_C=1,NM_D=1,NM_E=1,NM_F=1,NM_G=1,NM_H=1,NM_I=1",
+        ] {
+            assert_eq!(s.set("ikernel-native-metal-env", bad), Err(KeyError::Bad), "{bad:?}");
+        }
+        assert_eq!(s, Settings::default(), "a refused value changes nothing");
+        s.set("ikernel-native-metal-env", "NATIVE_METAL_PREFER_SYSMEM_1X=1,NM_V2_GL_ASYNC_COMMIT=0").unwrap();
+        s.program = DEFAULT_PROGRAM.to_owned();
+        let panel = Panel { width: 1600, height: 2560, hz: 120 };
+        let a = argv(&s, panel);
+        let at = a.iter().position(|x| x == "--guest-env").expect("the entries are given");
+        assert_eq!(
+            &a[at..at + 4],
+            ["--guest-env", "NATIVE_METAL_PREFER_SYSMEM_1X=1", "--guest-env", "NM_V2_GL_ASYNC_COMMIT=0"]
+        );
+        assert_eq!(a.last().map(String::as_str), Some(DEFAULT_PROGRAM), "the program stays last");
+        let mut upper = Settings::default();
+        upper.merge_under(&s);
+        assert_eq!(upper.native_metal_env, s.native_metal_env);
+        s.set("ikernel-native-metal-env", "").unwrap();
+        assert!(!argv(&s, panel).iter().any(|x| x == "--guest-env"), "empty gives none");
     }
 
     #[test]

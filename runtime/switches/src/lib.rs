@@ -1016,6 +1016,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-native-adreno"),
     key("ikernel-native-adreno-apps", Kind::List { items: &NATIVE_ADRENO_APPS, unique: true, trim: false }),
     flag("ikernel-native-adreno-compositor"),
+    key("ikernel-native-metal-env", Kind::Text { max_len: 512 }),
     flag("ikernel-scanout-ubwc"),
     flag("ikernel-hdr"),
     flag("ikernel-jailbreak"),
