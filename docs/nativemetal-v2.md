@@ -314,6 +314,17 @@ Y'CbCr by over 1000 to 1. So `_RB4` is RGB, the first plane G and the second R a
 fourcc's name and is not checked against a picture. The patch now copies the channels for `_RB` surfaces and keeps the
 BT.709 conversion for CoreVideo Y'CbCr fourccs. Bench of that run: 23.4 busy fps, worst gap 38.6 s, SoC max 64.7 C.
 
+With the channel copy (bundle `04995455`): backboardd ran the whole boot, V2 logged only `MTLBinaryArchive` and the
+eight conversions, no refusal of any kind. Bench: 26.7 busy fps, worst gap 32.8 s, SoC max 71.0 C. The worst gaps of
+these runs are the idle Lock Screen before the bench's first swipe (the scanout's first interval holds them), not
+stalls; busy fps is the measure, and V2 stays about half of Reims' 50 to 52.
+
+**Where V2 loses time (lead, not yet changed).** The pass counters near the end of a boot read `gmem=2446
+sysmem=21383 fb_gmem=2244 fb_sysmem=6103`: most passes, and most of CoreAnimation's framebuffer-fetch passes, run
+in system memory. In the A740 emitter, hardware binning (VSC) for framebuffer-fetch passes is allowed only on A750
+(`vsc_fb_allowed`), so a multi-tile fetch pass would replay every draw in every tile, and the cost guard
+(`fb_fetch_pre_vsc_demote`) sends it to system memory instead.
+
 Bench of the first CPU run: 20.6 busy fps, worst gap 46.2 s, SoC max 65.9 C. (iOS's logd did not
 write this bundle's uuidtext; it was rebuilt from the binary's `__cstring` and `__oslogstring` to read the log.)
 
