@@ -43,6 +43,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 4. `0004-pm4-threadgroup-size.patch`: likewise a threadgroup with no threads in a dimension does nothing; a
    local size over A740's limit (1024 x 1024 x 64) is still refused, its tag carrying the size
    (`dispatch:threadgroup-size:LXxLYxLZ`). Emitter test extended.
+5. `0005-v2-drop-bad-threadgroup-dispatch.patch`: V2 drops a dispatch whose threadgroup is empty or over A740's
+   local size (1024 x 1024 x 64, 1024 threads) instead of failing its whole command buffer, and logs the first
+   eight (`dispatch dropped: threadgroup (...) fn=... grid=...`).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

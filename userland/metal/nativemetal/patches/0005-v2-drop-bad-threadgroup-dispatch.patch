@@ -1,0 +1,49 @@
+From ad36391bf3d2896d18a2e7f130229475489abac4 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 14:19:37 +0530
+Subject: [PATCH] NativeAdrenoMetalV2: drop a dispatch with an out-of-range
+ threadgroup, name it
+
+On the Tab S9 every failed command buffer under backboardd came from one dispatch whose threadgroup was 599341964 x 35 x 1. The emitter refuses it and the whole command buffer fails, losing every draw beside it. Drop that dispatch alone and log the first eight with the function name, grid and size.
+---
+ .../NativeAdrenoMetalV2.mm                    | 24 +++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index bc051e3..0bc91e4 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -33163,6 +33163,30 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         }
+         return;
+     }
++    // A threadgroup with no threads in a dimension runs nothing; one over A740's local size (1024 x 1024 x 64,
++    // 1024 threads) is undefined in Metal. Either way drop this dispatch alone: handing it on fails the whole
++    // command buffer in the emitter, and with it every draw encoded beside it. Name the first few.
++    if (threadsPerThreadgroup.width == 0 || threadsPerThreadgroup.height == 0 || threadsPerThreadgroup.depth == 0 ||
++        threadsPerThreadgroup.width > 1024u || threadsPerThreadgroup.height > 1024u ||
++        threadsPerThreadgroup.depth > 64u ||
++        threadsPerThreadgroup.width * threadsPerThreadgroup.height * threadsPerThreadgroup.depth > 1024u) {
++        static std::atomic<uint32_t> sBadTpgLogged{0u};
++        if (sBadTpgLogged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
++            const char *fn = (_pipeline->_function && _pipeline->_function->_name)
++                ? _pipeline->_function->_name.UTF8String : "<unnamed>";
++            nm_v2_oslog_err("dispatch dropped: threadgroup (%lu,%lu,%lu) fn=%s grid=(%lu,%lu,%lu) threads=(%lu,%lu,%lu) "
++                            "ind=%d maxTotal=%lu width=%lu",
++                            (unsigned long)threadsPerThreadgroup.width, (unsigned long)threadsPerThreadgroup.height,
++                            (unsigned long)threadsPerThreadgroup.depth, fn,
++                            (unsigned long)threadgroupsPerGrid.width, (unsigned long)threadgroupsPerGrid.height,
++                            (unsigned long)threadgroupsPerGrid.depth,
++                            (unsigned long)nonUniformThreads.width, (unsigned long)nonUniformThreads.height,
++                            (unsigned long)nonUniformThreads.depth, indirectBuf ? 1 : 0,
++                            (unsigned long)[_pipeline maxTotalThreadsPerThreadgroup],
++                            (unsigned long)[_pipeline threadExecutionWidth]);
++        }
++        return;
++    }
+     static const uint32_t sCsMaxPerCb = []() -> uint32_t {
+         const char *e = getenv("NATIVE_METAL_CS_MAX_PER_CB");
+         return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 0u;
+-- 
+2.56.1.windows.2
+

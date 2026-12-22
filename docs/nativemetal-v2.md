@@ -251,6 +251,11 @@ On the tablet (bundle `f78b17c5`, 4a9e7c70's iKernel) the failures stayed: all 3
 `dispatch:threadgroup-size`, so the grid was not empty; a threadgroup dimension was 0 or over A740's 1024 x 1024 x 64.
 Patch `0004-pm4-threadgroup-size.patch` makes a zero dimension a no-op too (no thread) and puts the size in the tag
 of the over-limit case that remains.
+With 0004 (bundle `59c91ab1`, iKernel 76a44cbb) all 47 refusals read `dispatch:threadgroup-size:599341964x35x1`: the
+width is not a size at all. V2 passes the size through untouched (the Objective-C and Rust `NmV2ComputeBundle`
+layouts match field for field, and the record packing matches the emitter's unpacking), so the caller hands it in.
+Patch `0005-v2-drop-bad-threadgroup-dispatch.patch` drops that dispatch alone, keeping the draws encoded beside
+it, and logs the shader function, grid and size of the first eight, to find the caller.
 
 **Screenshots under V2.** The PNG iOS writes is not white but empty: every pixel 0 with alpha 0 (72 KB against
 4.4 MB under Reims), so nothing reached the surface the screenshot reads. iOS's log, read with its strings resolved
