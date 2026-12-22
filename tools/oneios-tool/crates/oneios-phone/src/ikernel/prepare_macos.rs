@@ -117,10 +117,22 @@ pub fn collect_local_guest_mac(dir: &Path) -> Result<Vec<MacOverlayFile>> {
         pack::Stop::Refused(msg) | pack::Stop::Failed(msg) => anyhow!("--guest-mac {}: {msg}", dir.display()),
     })?;
     let entries = pack::mac_guest_files_in(dir);
-    if entries.is_empty() {
+    // macOS needs all three: Reims graphics (the GPU), iDroidAudio (sound) and idroid-dns (name lookup).
+    // idroid-mac-input stays optional.
+    let missing: Vec<&str> = [
+        (pack::MAC_GPU_BIN, "reims-graphics.bundle"),
+        (pack::MAC_AUDIO_BIN, "iDroidAudio.driver"),
+        (pack::MAC_DNS_BIN, "idroid-dns"),
+    ]
+    .into_iter()
+    .filter(|(rel, _)| !entries.iter().any(|(have, _)| have == rel))
+    .map(|(_, name)| name)
+    .collect();
+    if !missing.is_empty() {
         bail!(
-            "--guest-mac {} contains no macOS guest bundles (expected reims-graphics.bundle, iDroidAudio.driver, or idroid-dns)",
-            dir.display()
+            "--guest-mac {} has no {} (macOS needs reims-graphics.bundle, iDroidAudio.driver and idroid-dns)",
+            dir.display(),
+            missing.join(", ")
         );
     }
     let mut out = Vec::with_capacity(entries.len());
@@ -186,6 +198,19 @@ pub fn prepare_macos_script_for_stage(
             if [ -x \"$cand\" ]; then IK=\"$cand\"; break; fi\n\
           done\n\
           [ -n \"$IK\" ] || { echo '@@REFUSED no staged bin/ikernel found (stage runtime or ikernel first)'; exit 3; }\n";
+    if pushed_guest_dir.is_none() {
+        // Before the download: macOS without Reims graphics, audio and DNS starts with no GPU, sound or name lookup.
+        // A runtime without them is refused here, not after the download from Apple and the install.
+        s += "GMAC=\n\
+              for cand in \"$S/runtime/lib/guest-mac\" \"$I/guest-mac\"; do\n\
+                if [ -d \"$cand\" ]; then GMAC=\"$cand\"; break; fi\n\
+              done\n\
+              missing=\n\
+              [ -n \"$GMAC\" ] && [ -f \"$GMAC/System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics\" ] || missing=\"$missing reims-graphics.bundle\"\n\
+              [ -n \"$GMAC\" ] && [ -f \"$GMAC/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio\" ] || missing=\"$missing iDroidAudio.driver\"\n\
+              [ -n \"$GMAC\" ] && [ -f \"$GMAC/usr/libexec/idroid-dns\" ] || missing=\"$missing idroid-dns\"\n\
+              if [ -n \"$missing\" ]; then echo \"@@REFUSED this runtime has no macOS guest files (lib/guest-mac:$missing): stage a runtime built with them, or pass --guest-mac from a computer\"; exit 3; fi\n";
+    }
     s += "mkdir -p \"$SCRATCH\"\n";
     if force {
         s += "NEED_INSTALL=1\n";
@@ -249,32 +274,23 @@ pub fn prepare_macos_script_for_stage(
         }
         s += "rm -rf \"$P\"\n";
     } else {
-        s += "GMAC=\n\
-              for cand in \"$S/runtime/lib/guest-mac\" \"$I/guest-mac\"; do\n\
-                if [ -d \"$cand\" ]; then GMAC=\"$cand\"; break; fi\n\
+        // $GMAC was found, and its three required parts checked, before the download.
+        s += "echo \"@@STEP overlay macOS guest bundles from $GMAC\"\n\
+              for bundle in System/Library/Extensions/reims-graphics.bundle Library/Audio/Plug-Ins/HAL/iDroidAudio.driver; do\n\
+                mkdir -p \"$(dirname \"$ROOT/$bundle\")\"\n\
+                rm -rf \"$ROOT/$bundle\"\n\
+                cp -R \"$GMAC/$bundle\" \"$ROOT/$bundle\"\n\
+                echo \"@@OVERLAY $bundle\"\n\
               done\n\
-              if [ -n \"$GMAC\" ]; then\n\
-                echo \"@@STEP overlay macOS guest bundles from $GMAC\"\n\
-                for bundle in System/Library/Extensions/reims-graphics.bundle Library/Audio/Plug-Ins/HAL/iDroidAudio.driver; do\n\
-                  if [ -d \"$GMAC/$bundle\" ]; then\n\
-                    mkdir -p \"$(dirname \"$ROOT/$bundle\")\"\n\
-                    rm -rf \"$ROOT/$bundle\"\n\
-                    cp -R \"$GMAC/$bundle\" \"$ROOT/$bundle\"\n\
-                    echo \"@@OVERLAY $bundle\"\n\
-                  fi\n\
-                done\n\
-                for bin in usr/libexec/idroid-dns usr/libexec/idroid-mac-input; do\n\
-                  if [ -f \"$GMAC/$bin\" ]; then\n\
-                    mkdir -p \"$(dirname \"$ROOT/$bin\")\"\n\
-                    cp \"$GMAC/$bin\" \"$ROOT/$bin.part\"\n\
-                    chmod 0755 \"$ROOT/$bin.part\"\n\
-                    mv -f \"$ROOT/$bin.part\" \"$ROOT/$bin\"\n\
-                    echo \"@@OVERLAY $bin\"\n\
-                  fi\n\
-                done\n\
-              else\n\
-                echo '@@NOTE no staged runtime/lib/guest-mac found; skipping macOS guest bundle overlay'\n\
-              fi\n";
+              for bin in usr/libexec/idroid-dns usr/libexec/idroid-mac-input; do\n\
+                if [ -f \"$GMAC/$bin\" ]; then\n\
+                  mkdir -p \"$(dirname \"$ROOT/$bin\")\"\n\
+                  cp \"$GMAC/$bin\" \"$ROOT/$bin.part\"\n\
+                  chmod 0755 \"$ROOT/$bin.part\"\n\
+                  mv -f \"$ROOT/$bin.part\" \"$ROOT/$bin\"\n\
+                  echo \"@@OVERLAY $bin\"\n\
+                fi\n\
+              done\n";
     }
 
     s += "echo '@@STEP fwprep job'\n\
@@ -539,6 +555,7 @@ mod tests {
             fs::write(&path, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n", calls.display())).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        stage_guest_mac(&stage.join("runtime/lib/guest-mac"), true);
         let root_s = root.to_str().unwrap();
         let script = prepare_macos_script_for_stage(
             stage.to_str().unwrap(),
@@ -557,6 +574,78 @@ mod tests {
         assert!(calls.contains(&format!("oneios-tool fwprep job -root {root_s}")), "{calls}");
         assert!(calls.contains(&format!("oneios-tool fwprep registry -root {root_s}")), "{calls}");
         assert!(calls.contains(&format!("ikernel --root {root_s} --check-root")), "{calls}");
+        assert!(stdout.contains("@@OVERLAY System/Library/Extensions/reims-graphics.bundle"), "{stdout}");
+        assert!(stdout.contains("@@OVERLAY usr/libexec/idroid-dns"), "{stdout}");
+        assert!(root.join("Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Writes the files of a `lib/guest-mac/` tree; [dns] false leaves out idroid-dns.
+    #[cfg(unix)]
+    fn stage_guest_mac(dir: &Path, dns: bool) {
+        for rel in
+            [pack::MAC_GPU_BIN, pack::MAC_GPU_PLIST, pack::MAC_GPU_WIRE, pack::MAC_AUDIO_BIN, pack::MAC_AUDIO_PLIST]
+                .into_iter()
+                .chain(dns.then_some(pack::MAC_DNS_BIN))
+        {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"x").unwrap();
+        }
+    }
+
+    /// A runtime without the macOS guest files (a Linux-only build) is refused before anything is downloaded, with
+    /// the missing parts named, and nothing is installed without them.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_macos_script_refuses_a_runtime_without_guest_mac_before_the_download() {
+        use std::os::unix::fs::PermissionsExt;
+        for partial in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("oneios-prepare-macos-noguest-{}-{partial}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let stage = dir.join("stage");
+            let bin = stage.join("runtime/bin");
+            fs::create_dir_all(&bin).unwrap();
+            let calls = dir.join("calls");
+            for name in ["oneios-tool", "ikernel"] {
+                let path = bin.join(name);
+                fs::write(&path, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n", calls.display())).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            if partial {
+                stage_guest_mac(&stage.join("runtime/lib/guest-mac"), false);
+            }
+            let script = prepare_macos_script_for_stage(
+                stage.to_str().unwrap(),
+                &MacIpsw::Url(MAC_IPSW_URL.into()),
+                dir.join("mac-root").to_str().unwrap(),
+                dir.join("mac-scratch").to_str().unwrap(),
+                None,
+                &[],
+                false,
+            );
+            let out = std::process::Command::new("sh").args(["-eu", "-c", &script]).output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(3), "{stdout}");
+            assert!(stdout.contains("@@REFUSED this runtime has no macOS guest files"), "{stdout}");
+            assert!(stdout.contains("idroid-dns"), "{stdout}");
+            assert_eq!(stdout.contains("reims-graphics.bundle"), !partial, "{stdout}");
+            let calls = fs::read_to_string(&calls).unwrap_or_default();
+            assert!(!calls.contains("remotezip"), "downloaded before refusing: {calls}");
+            assert!(!calls.contains("fwprep install"), "installed before refusing: {calls}");
+            assert!(!dir.join("mac-scratch").exists(), "made scratch before refusing");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn guest_mac_from_a_computer_needs_reims_audio_and_dns() {
+        let dir = std::env::temp_dir().join(format!("oneios-guest-mac-partial-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let error = collect_local_guest_mac(&dir).unwrap_err().to_string();
+        assert!(error.contains("has no reims-graphics.bundle, iDroidAudio.driver, idroid-dns"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 
