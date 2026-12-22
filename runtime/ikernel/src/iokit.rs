@@ -3284,8 +3284,6 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
         return SwapResult::default();
     }
     let mut result = SwapResult { gpu_attempted: by_host, ..Default::default() };
-    // A frame Adreno drew through NativeAdreno is shown once its submission retired and Reims was told of it.
-    crate::native_adreno::settle_surface(surface.id);
     if by_host {
         // A framebuffer Adreno draws through NativeAdreno has no texture of the host's GPU over it: the host's display
         // makes one over its pages, once, so its present is a copy on the GPU, not this process's scan of its pixels.

@@ -165,6 +165,9 @@ struct Client {
     waits: Option<Arc<Mutex<OwnedFd>>>,
     /// Submissions that wrote IOSurfaces, oldest first: Reims is told once each one's fence has retired.
     handoffs: VecDeque<Handoff>,
+    /// One thread at a time completes handoffs, so a thread that finds its fence's handoffs taken waits until they
+    /// are done. Taken before CLIENTS, never while it is held.
+    handing: Arc<Mutex<()>>,
 }
 
 /// The surfaces a submission wrote, handed to Reims once its fence retires.
@@ -264,6 +267,7 @@ pub fn open() -> Result<u64, i32> {
         imports: BTreeMap::new(),
         waits: None,
         handoffs: VecDeque::new(),
+        handing: Arc::new(Mutex::new(())),
     };
     let (reply, _, _) = c.call(gpulink::kOpen, 0, &[], 0, false)?;
     if reply.client == 0 {
@@ -329,51 +333,91 @@ fn wait_on_channel(channel: &Mutex<OwnedFd>, client: u64, key: u64, input: &[u8]
     Ok(())
 }
 
+/// A client's wait channel, its client ID and its key.
+type Channel = (Arc<Mutex<OwnedFd>>, u64, u64);
+
+impl Client {
+    fn channel(&self) -> Option<Channel> {
+        self.waits.clone().map(|waits| (waits, self.client, self.key))
+    }
+
+    /// The pending handoffs up to `fence`, oldest first, taken off the queue.
+    fn take_handoffs_through(&mut self, fence: u64) -> Vec<Handoff> {
+        let n = self.handoffs.iter().take_while(|h| h.fence <= fence).count();
+        self.handoffs.drain(..n).collect()
+    }
+}
+
+/// Method 6 on client `id`'s main socket (CLIENTS held for the call only), where it has no wait channel or the
+/// channel broke; a broken channel is dropped.
+fn wait_on_main(id: u64, input: &[u8], channel_broke: bool) -> Result<(), i32> {
+    let mut state = clients();
+    let c = state.clients.get_mut(&id).ok_or(NOT_OPEN)?;
+    if channel_broke && c.waits.take().is_some() {
+        report_surface_event(1 << 10, c"wait channel closed", IPC_ERROR);
+    }
+    c.call(gpulink::kMethod, WAIT_FENCE, input, 0, false).map(|_| ())
+}
+
+/// Method 6 for client `id`: on its wait channel, with no lock of this process held, so its other threads go on.
+fn wait_any(id: u64, channel: Option<&Channel>, input: &[u8]) -> Result<(), i32> {
+    match channel.map(|(waits, client, key)| wait_on_channel(waits, *client, *key, input)) {
+        Some(Err(IPC_ERROR)) => wait_on_main(id, input, true),
+        Some(result) => result,
+        None => wait_on_main(id, input, false),
+    }
+}
+
+/// Has Reims read again the surfaces these submissions wrote, each once its fence retired. Runs with no
+/// NativeAdreno lock held: the fence waits and Reims' surface locks never wait behind, or hold up, the client's
+/// other calls. A failed wait (a GPU fault, a timeout) drops that handoff and is returned after the rest.
+fn complete_handoffs(id: u64, channel: Option<Channel>, handoffs: Vec<Handoff>) -> Result<(), i32> {
+    let mut result = Ok(());
+    for handoff in handoffs {
+        let mut wait = [0u8; 16];
+        wait[..8].copy_from_slice(&handoff.fence.to_le_bytes());
+        wait[8..].copy_from_slice(&HANDOFF_WAIT_NS.to_le_bytes());
+        if let Err(status) = wait_any(id, channel.as_ref(), &wait) {
+            report_surface_event(1 << 7, c"fence wait failed", status);
+            result = Err(status);
+            continue;
+        }
+        let status = gpu::surface_lock_batch(handoff.writers, false);
+        if status != 0 {
+            report_surface_event(1 << 8, c"compositor handoff failed", status);
+            result = Err(status);
+        } else if !FIRST_SURFACE_WRITE.swap(true, Ordering::Relaxed) {
+            logf!("ikernel: NativeAdreno retired a submission with a writable IOSurface mapping");
+        }
+    }
+    result
+}
+
 /// The guest's Method 6. On the wait channel the GPU wait holds no lock of this process, so the client's submits
-/// from other threads go on; then the surfaces of submissions up to the fence are handed to Reims.
+/// from other threads go on. Then the surfaces of submissions up to the fence are handed to Reims, before the guest
+/// learns the fence retired: CoreAnimation's swap waits for the events V2 signals after this, so a frame is handed
+/// over before it can be presented.
 fn wait_fence(id: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
     let fence = u64::from_le_bytes(input.get(..8).ok_or(BAD_ARGUMENT)?.try_into().unwrap());
     if input.len() != 16 {
         return Err(BAD_ARGUMENT);
     }
-    let channel = {
-        let state = clients();
-        let c = state.clients.get(&id).ok_or(NOT_OPEN)?;
-        c.waits.clone().map(|waits| (waits, c.client, c.key))
-    };
-    let waited = channel.as_ref().map(|(waits, client, key)| wait_on_channel(waits, *client, *key, input));
-    let mut state = clients();
-    let c = state.clients.get_mut(&id).ok_or(NOT_OPEN)?;
-    match waited {
-        Some(Err(IPC_ERROR)) | None => {
-            if waited.is_some() {
-                // The channel broke: this client waits on its main socket from now on.
-                c.waits = None;
-                report_surface_event(1 << 10, c"wait channel closed", IPC_ERROR);
-            }
-            c.call(gpulink::kMethod, WAIT_FENCE, input, 0, false)?;
-        }
-        Some(result) => result?,
-    }
-    c.hand_off_through(fence)?;
+    let channel = clients().clients.get(&id).ok_or(NOT_OPEN)?.channel();
+    wait_any(id, channel.as_ref(), input)?;
+    hand_off_through(id, fence)?;
     Ok(Vec::new())
 }
 
-/// Before IOSurface `id` goes to the display or to a CPU lock: the GPU's writes to it are in and handed to Reims.
-/// Each pending submission that wrote it is waited for (an earlier one is already, in order, or it would be).
-pub fn settle_surface(id: u32) {
-    if !ACTIVE_IMAGE.load(Ordering::Acquire) {
-        return;
-    }
-    let mut state = clients();
-    for c in state.clients.values_mut() {
-        if let Some(last) = c.handoffs.iter().rposition(|h| h.writers.contains(&id)) {
-            let fence = c.handoffs[last].fence;
-            if c.hand_off_through(fence).is_err() {
-                report_surface_event(1 << 7, c"fence wait failed", IPC_ERROR);
-            }
-        }
-    }
+/// Completes client `id`'s handoffs up to `fence` in its handoff turn, without CLIENTS held while it waits.
+fn hand_off_through(id: u64, fence: u64) -> Result<(), i32> {
+    let handing = clients().clients.get(&id).ok_or(NOT_OPEN)?.handing.clone();
+    let _turn = handing.lock().unwrap_or_else(PoisonError::into_inner);
+    let (channel, handoffs) = {
+        let mut state = clients();
+        let c = state.clients.get_mut(&id).ok_or(NOT_OPEN)?;
+        (c.channel(), c.take_handoffs_through(fence))
+    };
+    complete_handoffs(id, channel, handoffs)
 }
 
 pub fn close(id: u64) {
@@ -402,16 +446,9 @@ impl Client {
         Some(Arc::new(Mutex::new(ours)))
     }
 
-    /// Hands to Reims the surfaces of every pending submission up to `fence`, each once its fence retired.
-    fn hand_off_through(&mut self, fence: u64) -> Result<(), i32> {
-        while self.handoffs.front().is_some_and(|h| h.fence <= fence) {
-            self.hand_off_oldest()?;
-        }
-        Ok(())
-    }
-
-    /// Waits for the oldest pending submission's fence, then has Reims read its written surfaces again. A failed
-    /// wait (a GPU fault, a timeout) drops the handoff: it is not tried again on every later call.
+    /// Under CLIENTS, where the client is going (its close, a freed import): waits for the oldest pending
+    /// submission's fence on the main socket, then has Reims read its written surfaces again. A failed wait drops
+    /// the handoff.
     fn hand_off_oldest(&mut self) -> Result<(), i32> {
         let Some(handoff) = self.handoffs.pop_front() else { return Ok(()) };
         let mut wait = [0u8; 16];
@@ -542,9 +579,9 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
     // The guest Metal bridge can sample any mapped backing during a legacy
     // submit. Drain the Reims producers before entering KGSL. Reims learns that
     // KGSL wrote its imported pixels once the submission's fence retires: when
-    // the guest waits for it, before the surface is presented or CPU-locked,
-    // or when more than MAX_HANDOFFS submissions are pending. The submit itself
-    // returns at once, so the guest encodes the next frame while this one runs.
+    // the guest waits for it (before the guest learns it retired), or when more
+    // than MAX_HANDOFFS submissions are pending. The submit itself returns at
+    // once, so the guest encodes the next frame while this one runs.
     let surfaces = if matches!(selector, 5 | 19 | 21) {
         c.imports.values().filter(|s| s.permissions != 0).fold(BTreeMap::new(), |mut ids, s| {
             if let Some(id) = s.pixels.surface() {
@@ -569,17 +606,22 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
     })?;
     let writers: Vec<u32> =
         surfaces.into_iter().filter_map(|(surface, permissions)| (permissions & 2 != 0).then_some(surface)).collect();
+    let mut overflow = None;
     if !writers.is_empty() {
         let fence = u64::from_le_bytes(output.get(..8).ok_or(IPC_ERROR)?.try_into().unwrap());
         c.handoffs.push_back(Handoff { fence, writers });
-        while c.handoffs.len() > MAX_HANDOFFS {
-            c.hand_off_oldest()?;
-        }
+        let excess = c.handoffs.len().saturating_sub(MAX_HANDOFFS);
+        overflow = excess.checked_sub(1).map(|last| c.handoffs[last].fence);
     }
     if matches!(selector, BO_FREE | BO_MAP) {
         let handle = u64::from_le_bytes(input.get(..8).ok_or(BAD_ARGUMENT)?.try_into().unwrap());
         if selector == BO_FREE {
             if let Some(import) = c.imports.remove(&handle) {
+                // A freed surface's pending writes reach Reims before its reference goes.
+                let id = import.pixels.surface();
+                while id.is_some_and(|id| c.handoffs.iter().any(|h| h.writers.contains(&id))) {
+                    let _ = c.hand_off_oldest();
+                }
                 import.pixels.release();
             }
         } else if let Some(import) = c.imports.get_mut(&handle) {
@@ -602,6 +644,10 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
     } else if selector == CPU_UNMAP {
         let token = u32::from_le_bytes(input[8..12].try_into().unwrap());
         c.leases.remove(&token);
+    }
+    if let Some(fence) = overflow {
+        drop(state);
+        hand_off_through(id, fence)?;
     }
     Ok(output)
 }
@@ -733,6 +779,28 @@ mod tests {
         let served = served_programs(b"Calculator", true).unwrap();
         assert_eq!(&*served[1], b"/usr/libexec/backboardd");
         assert!(served_programs(b"", true).is_none());
+    }
+
+    #[test]
+    fn handoffs_are_taken_in_order_up_to_the_fence() {
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let mut c = Client {
+            fd,
+            healthy: true,
+            client: 1,
+            key: 2,
+            leases: BTreeMap::new(),
+            mappings: BTreeMap::new(),
+            imports: BTreeMap::new(),
+            waits: None,
+            handoffs: [3, 5, 9].map(|fence| Handoff { fence, writers: vec![fence as u32] }).into(),
+            handing: Arc::new(Mutex::new(())),
+        };
+        assert!(c.take_handoffs_through(2).is_empty());
+        let taken: Vec<u64> = c.take_handoffs_through(5).iter().map(|h| h.fence).collect();
+        assert_eq!(taken, [3, 5]);
+        assert_eq!(c.handoffs.iter().map(|h| h.fence).collect::<Vec<_>>(), [9]);
+        assert!(c.channel().is_none(), "no wait channel: waits go on the main socket");
     }
 
     #[test]

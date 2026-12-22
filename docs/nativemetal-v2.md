@@ -368,9 +368,16 @@ Reading the code behind those fence waits showed two places where backboardd's V
   under one process-wide lock. A completion wait (up to the GPU's frame time) held up every submit behind it, although
   V2 is built to wait and submit at once.
 
-Now a submit returns once KGSL has it; Reims is told of the written surfaces when the fence is waited for, before the
-surface is presented or CPU-locked, or past eight pending submissions. Guest fence waits use a second socket per
-client that the GPU host serves from its own thread, with the KGSL wait outside the session lock (gpulink operation
-18, `runtime/ikernel-gpuhost/PROTOCOL.md`). Host tests: `ikernel-gpuhost` (`native_adreno` tests, including
-`wait_fence_shared` on a shared session) and `ikernel`. The tablet bench against Reims (about 60 against 66 busy fps)
-is still to be run: the tablet was not attached.
+Now a submit returns once KGSL has it; Reims is told of the written surfaces when the fence is waited for (before
+the wait returns, so before V2 signals the events CoreAnimation's swap waits for) or past eight pending submissions.
+Guest fence waits use a second socket per client that the GPU host serves from its own thread, with the KGSL wait
+outside the session lock (gpulink operation 18, `runtime/ikernel-gpuhost/PROTOCOL.md`). Host tests: `ikernel-gpuhost`
+(`native_adreno` tests, including `wait_fence_shared` on a shared session) and `ikernel`.
+
+On the tablet (`cd97ef77`) the first form hung backboardd after its first three frames: all its threads parked in
+futexes, the GPU host idle. That form also completed pending handoffs before each present (on the display's swap
+thread) and each `IOSurfaceLock`, with iKernel's NativeAdreno lock held across the fence wait and Reims' surface lock.
+The new GPU host alone (with the previous iKernel) ran the bench at 57.2 and 55.5 busy fps with no hang
+(`bench-hostonly-1`/`2`), so the hang was in iKernel. Those two hooks are gone (the swap already waits for V2's events,
+which V2 signals after its fence wait, which now completes the handoffs first), and handoffs run with no NativeAdreno
+lock held, one thread per client at a time.

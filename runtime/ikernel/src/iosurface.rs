@@ -1568,10 +1568,6 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             if index == 3 && !read_only {
                 core::sync::atomic::fence(Ordering::SeqCst);
             }
-            if index == 2 {
-                // Adreno's writes through NativeAdreno that Reims has not been told of yet.
-                crate::native_adreno::settle_surface(id);
-            }
             if (index == 2 || !read_only) && word(&l, kStOnGpu).load(Ordering::SeqCst) != 0 {
                 let status = gpu::surface_lock(id, read_only);
                 if status != 0 {
