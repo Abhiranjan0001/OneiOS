@@ -79,8 +79,9 @@ pub const BG_BACKOFF_HEAVY_UCLAMP_MAX: u32 = 320;
 pub const BG_BACKOFF_TRAPPING_UCLAMP_MAX: u32 = 192;
 
 /// Process `comm` names (15-byte Linux task names) that always remain uncapped under background thermal backoff
-/// (including every process `kgsl_boost.rs`'s `UiClamp` may boost so `uclamp.max` never conflicts with `uclamp.min`).
-pub const THERMAL_BG_PROTECTED_COMMS: [&str; 24] = [
+/// (foreground UI, compositor, GPU, audio, media, and core system daemons; non-foreground `PosterBoard` /
+/// `*PosterEx*` / `WidgetRenderer_` background threads at `nice >= 0 && util_min == 0` are eligible for backoff).
+pub const THERMAL_BG_PROTECTED_COMMS: [&str; 22] = [
     "backboardd",
     "SpringBoard",
     "WindowServer",
@@ -90,7 +91,6 @@ pub const THERMAL_BG_PROTECTED_COMMS: [&str; 24] = [
     // Now Playing, Live Activities and media producers also run unboosted helper threads.
     "MediaRemoteUI",
     "mediaremoted",
-    "WidgetRenderer_",
     "chronod",
     "MobileSafari",
     "com.apple.WebKi",
@@ -103,7 +103,6 @@ pub const THERMAL_BG_PROTECTED_COMMS: [&str; 24] = [
     "UIKitSystem",
     "runningboardd",
     "CommCenter",
-    "PosterBoard",
     "OneiOS",
     "ikernel",
 ];
@@ -126,11 +125,7 @@ pub fn thermal_bg_uclamp_max(level: u32) -> u32 {
 /// Strictly limited to unboosted `SCHED_OTHER` background daemon threads (`nice >= 0`, `util_min == 0`) outside the
 /// protected foreground/UI/compositor/GPU/audio/system process set.
 pub fn is_thermal_bg_backoff_eligible(policy: u32, nice: i32, util_min: u32, proc_comm: &str) -> bool {
-    policy == SCHED_OTHER
-        && nice >= 0
-        && util_min == 0
-        && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
-        && !proc_comm.contains("PosterEx")
+    policy == SCHED_OTHER && nice >= 0 && util_min == 0 && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
 }
 
 // Android libc does not expose this resource ID. Match the NDK's asm-generic/resource.h.
@@ -491,6 +486,12 @@ mod tests {
                 "{protected} must never be background-throttled"
             );
         }
-        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "MercuryPosterEx"));
+        // Unboosted background threads of PosterBoard / PosterEx / WidgetRenderer_ are eligible, while
+        // boosted (util_min > 0) or foreground (nice < 0) threads stay protected.
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "MercuryPosterEx"));
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 0, 0, "PosterBoard"));
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "WidgetRenderer_"));
+        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 512, "MercuryPosterEx"));
+        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, -4, 0, "PosterBoard"));
     }
 }

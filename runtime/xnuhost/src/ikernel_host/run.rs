@@ -389,7 +389,7 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
     (config.sensors != crate::config::Sensors::Off).then(|| onebridges::sensors::Options {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
-        coalesce_motion: config.coalesce_motion(),
+        coalesce_motion: true,
         mag_cal: true,
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
@@ -736,7 +736,7 @@ fn run_children(
         if config.require_metal {
             set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
         }
-        if bridge.is_s24_ultra() && gpu_driver.is_some() {
+        if gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
         }
         queue_display_env(&mut gpu_env, s);

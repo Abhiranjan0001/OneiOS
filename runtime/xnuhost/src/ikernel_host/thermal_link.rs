@@ -35,6 +35,7 @@ use xh_core::{loge, logi};
 
 use super::color_transform;
 use super::control_link::ControlReporter;
+use super::kgsl_boost::KgslBoost;
 use super::panel::Panel;
 use super::realtime::{
     is_thermal_bg_backoff_eligible, thermal_bg_uclamp_max, BG_BACKOFF_TRAPPING_UCLAMP_MAX, UCLAMP_MAX_UNBOUNDED,
@@ -577,8 +578,8 @@ impl BgThermalBackoff {
             if t.util_max != target {
                 match self.ops.set_uclamp_max(t.tid, target) {
                     Ok(()) => {}
-                    Err(libc::EPERM) => {
-                        loge!("ikernel: thermal: bg backoff disabled (sched_setattr uclamp.max EPERM)");
+                    Err(e @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP | libc::EINVAL)) => {
+                        loge!("ikernel: thermal: bg backoff disabled (sched_setattr uclamp.max errno {})", e);
                         st.applied = next_applied;
                         for (tid, cap) in prev_applied {
                             st.applied.entry(tid).or_insert(cap);
@@ -731,6 +732,8 @@ pub struct ThermalConfig {
     pub bg_backoff: bool,
     /// Optional control-link telemetry reporter for `OneiOS.app` (`telemetry.json` + `recent.log`).
     pub control: Option<ControlReporter>,
+    /// Optional KGSL floor boost handle fed atomically from each thermal reading (zero extra PMIC reads).
+    pub kgsl: Option<Arc<KgslBoost>>,
 }
 
 impl Default for ThermalConfig {
@@ -745,6 +748,7 @@ impl Default for ThermalConfig {
             cap_dwell_ms: 0,
             bg_backoff: true,
             control: None,
+            kgsl: None,
         }
     }
 }
@@ -762,6 +766,11 @@ impl ThermalConfig {
     }
 }
 
+fn push_kgsl_thermal(kgsl: &KgslBoost, state: &ThermalState) {
+    let temp = |value: i32| (value != UNKNOWN).then_some(value);
+    kgsl.update_thermal(temp(state.raw.soc), temp(state.raw.skin), temp(state.raw.battery));
+}
+
 fn publish_control(control: &ControlReporter, state: &ThermalState, pressure: u32) {
     use super::control_link::Thermal as ControlThermal;
     let temp = |value| (value != UNKNOWN).then(|| f64::from(value) / 10.0);
@@ -772,7 +781,21 @@ fn publish_control(control: &ControlReporter, state: &ThermalState, pressure: u3
             soc_c: temp(state.raw.soc),
             case_c: temp(state.raw.skin),
             battery_c: temp(state.raw.battery),
-            ..ControlThermal::default()
+            ..report.thermal
+        };
+    });
+}
+
+fn update_control_thermal_quiet(control: &ControlReporter, state: &ThermalState, pressure: u32) {
+    use super::control_link::Thermal as ControlThermal;
+    let temp = |value| (value != UNKNOWN).then(|| f64::from(value) / 10.0);
+    control.update_quiet(|report| {
+        report.thermal = ControlThermal {
+            state: Some(level_name(pressure)),
+            soc_c: temp(state.raw.soc),
+            case_c: temp(state.raw.skin),
+            battery_c: temp(state.raw.battery),
+            ..report.thermal
         };
     });
 }
@@ -861,20 +884,40 @@ impl ThermalAlsLink {
                 write_guest_pressure_file(gp, init_lvl);
             }
             let mut bg_cb = None;
+            let mut fast_bg_cb = None;
             if let Some(bg) = cfg.bg_backoff.then(BgThermalBackoff::new_live).flatten() {
                 let fast = cfg.fast_soc();
                 let (sample, task) = bg_worker(bg, fast);
                 bg_backoff = Some(task);
                 sample(&init);
                 if fast {
-                    t.on_sample(Some(sample));
+                    fast_bg_cb = Some(sample);
                 } else {
                     bg_cb = Some(sample);
                 }
             }
             logi!("ikernel: {}", format_snapshot(&init));
+            if let Some(kgsl) = &cfg.kgsl {
+                push_kgsl_thermal(kgsl, &init);
+            }
             if let Some(control) = &cfg.control {
                 publish_control(control, &init, init_lvl);
+            }
+
+            if fast_bg_cb.is_some() || cfg.kgsl.is_some() || cfg.control.is_some() {
+                let kgsl_sample = cfg.kgsl.clone();
+                let control_sample = cfg.control.clone();
+                t.on_sample(Some(Arc::new(move |st: &ThermalState| {
+                    if let Some(bg) = &fast_bg_cb {
+                        bg(st);
+                    }
+                    if let Some(kgsl) = &kgsl_sample {
+                        push_kgsl_thermal(kgsl, st);
+                    }
+                    if let Some(control) = &control_sample {
+                        update_control_thermal_quiet(control, st, pressure_level(st, case_first));
+                    }
+                })));
             }
 
             let level_cb = level.clone();
@@ -1112,6 +1155,7 @@ mod tests {
                 cap_dwell_ms: 0,
                 bg_backoff: false,
                 control: None,
+                kgsl: None,
             },
         );
 
@@ -1256,12 +1300,16 @@ mod tests {
     struct FakeBgOps {
         threads: Mutex<Vec<BgThreadSched>>,
         set_calls: Mutex<Vec<(i32, u32)>>,
-        fail_eperm: bool,
+        fail_errno: Option<i32>,
     }
 
     impl FakeBgOps {
         fn new(threads: Vec<BgThreadSched>, fail_eperm: bool) -> Arc<Self> {
-            Arc::new(Self { threads: Mutex::new(threads), set_calls: Mutex::new(Vec::new()), fail_eperm })
+            Self::with_err(threads, fail_eperm.then_some(libc::EPERM))
+        }
+
+        fn with_err(threads: Vec<BgThreadSched>, fail_errno: Option<i32>) -> Arc<Self> {
+            Arc::new(Self { threads: Mutex::new(threads), set_calls: Mutex::new(Vec::new()), fail_errno })
         }
 
         fn util_max_of(&self, tid: i32) -> u32 {
@@ -1281,8 +1329,8 @@ mod tests {
         }
 
         fn set_uclamp_max(&self, tid: i32, util_max: u32) -> Result<(), i32> {
-            if self.0.fail_eperm {
-                return Err(libc::EPERM);
+            if let Some(err) = self.0.fail_errno {
+                return Err(err);
             }
             self.0.set_calls.lock().unwrap().push((tid, util_max));
             let mut guard = self.0.threads.lock().unwrap();
@@ -1374,7 +1422,6 @@ mod tests {
         for (i, comm) in [
             "MediaRemoteUI",
             "mediaremoted",
-            "WidgetRenderer_Default",
             "chronod",
             "MobileSafari",
             "com.apple.WebKit.GPU",
@@ -1412,7 +1459,7 @@ mod tests {
         backoff.update(40, 5_000_000_000);
         assert_eq!(ops.util_max_of(107), 192);
         assert_eq!(ops.util_max_of(108), 192);
-        for tid in 109..119 {
+        for tid in 109..118 {
             assert_eq!(ops.util_max_of(tid), 1024);
         }
 
@@ -1623,21 +1670,23 @@ mod tests {
     }
 
     #[test]
-    fn bg_thermal_backoff_disables_gracefully_on_eperm() {
-        let ops = FakeBgOps::new(
-            vec![BgThreadSched {
-                tid: 201,
-                policy: 0,
-                nice: 0,
-                util_min: 0,
-                util_max: 1024,
-                proc_comm: "searchd".into(),
-            }],
-            true,
-        );
-        let backoff = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
-        backoff.update(30, 1_000_000_000);
-        assert!(backoff.st.lock().unwrap().disabled);
-        assert_eq!(ops.util_max_of(201), 1024);
+    fn bg_thermal_backoff_disables_gracefully_on_eperm_and_unsupported_errnos() {
+        for err in [libc::EPERM, libc::E2BIG, libc::EOPNOTSUPP, libc::EINVAL] {
+            let ops = FakeBgOps::with_err(
+                vec![BgThreadSched {
+                    tid: 201,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "searchd".into(),
+                }],
+                Some(err),
+            );
+            let backoff = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+            backoff.update(30, 1_000_000_000);
+            assert!(backoff.st.lock().unwrap().disabled, "must disable on errno {err}");
+            assert_eq!(ops.util_max_of(201), 1024);
+        }
     }
 }
