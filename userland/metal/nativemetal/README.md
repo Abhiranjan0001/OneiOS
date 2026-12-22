@@ -40,6 +40,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    does nothing, as Metal defines it, instead of failing the whole command buffer with
    `NM_EMIT_ERR_INVALID_ARGUMENT`; each remaining dispatch refusal names its check in the error detail's `tag=`
    (`dispatch:no-compute-pipeline`, `dispatch:threadgroup-size`, ...). Emitter test in `pm4_a740_test.cpp`.
+4. `0004-pm4-threadgroup-size.patch`: likewise a threadgroup with no threads in a dimension does nothing; a
+   local size over A740's limit (1024 x 1024 x 64) is still refused, its tag carrying the size
+   (`dispatch:threadgroup-size:LXxLYxLZ`). Emitter test extended.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

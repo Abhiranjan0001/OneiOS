@@ -246,3 +246,15 @@ dispatch with a zero threadgroup count, which Metal defines as no work (`dispatc
 `dispatchThreadgroups:` passes it through), and the refusal fails the whole command buffer: every draw in it is
 lost. Patch `0003-pm4-empty-dispatch-noop.patch` makes it a no-op and names each other refusal in the detail's
 `tag=` (`dispatch:threadgroup-size`, ...), so a failure that is not the empty grid says which check it was.
+CI runs the emitter's own test over the patched pin now (`nativemetal-v2` job `pm4-emitter-test`); it passed.
+On the tablet (bundle `f78b17c5`, 4a9e7c70's iKernel) the failures stayed: all 36 tagged
+`dispatch:threadgroup-size`, so the grid was not empty; a threadgroup dimension was 0 or over A740's 1024 x 1024 x 64.
+Patch `0004-pm4-threadgroup-size.patch` makes a zero dimension a no-op too (no thread) and puts the size in the tag
+of the over-limit case that remains.
+
+**Screenshots under V2.** The PNG iOS writes is not white but empty: every pixel 0 with alpha 0 (72 KB against
+4.4 MB under Reims), so nothing reached the surface the screenshot reads. iOS's log, read with its strings resolved
+(`ioslog show ... --dyld-cache <root>/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e`),
+shows SpringBoard's `CaptureScreen` taking 12 ms and one snapshot, and no error from backboardd, CoreAnimation or V2
+(`org.unixnu.nativemetal`) in that window. V2's IOSurface counters (`ios_rej=7/0/0/0`) count surfaces it does not
+cache, not failed imports. Not fixed yet.

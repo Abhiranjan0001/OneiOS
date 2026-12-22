@@ -1,0 +1,69 @@
+From 2484bf12253a9c9b21d824f4e9f55dcbd1585b7d Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 13:58:48 +0530
+Subject: [PATCH] pm4-a740: a threadgroup of no threads does nothing; name a
+ refused threadgroup size
+
+With patch 0003, every failed V2 command buffer under backboardd on the Tab S9 stops at dispatch:threadgroup-size (36 per boot). A zero local size in any dimension is no thread, as a zero grid is no threadgroup: the dispatch does nothing. A local size over A740's limit (1024 x 1024 x 64) is still refused, its tag now carrying the size (dispatch:threadgroup-size:LXxLYxLZ). Emitter test extended.
+---
+ cpp/pm4-a740/src/emitter.cpp         | 11 +++++++++--
+ cpp/pm4-a740/tests/pm4_a740_test.cpp | 14 ++++++++++++++
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 7835b82..f839d51 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -24,6 +24,7 @@ thread_local char g_pm4_err_detail[256] = "";
+ thread_local uint32_t g_pm4_last_ci = 0u;
+ thread_local uint32_t g_pm4_last_op = 0u;
+ thread_local const char *g_pm4_last_tag = "none";
++thread_local char g_pm4_tag_buf[64] = "";
+ thread_local NmRenderPassBeginPayload g_pm4_last_rp{};
+ thread_local bool g_pm4_has_rp = false;
+ } // namespace
+@@ -7966,8 +7967,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (gx == 0 || gy == 0 || gz == 0) {
+                     break;
+                 }
+-                if (lx == 0 || ly == 0 || lz == 0 || lx > 1024 || ly > 1024 || lz > 64) {
+-                    g_pm4_last_tag = "dispatch:threadgroup-size";
++                // Likewise a threadgroup with no threads in one dimension: no thread runs.
++                if (lx == 0 || ly == 0 || lz == 0) {
++                    break;
++                }
++                // Over A740's local size (Vulkan's maxComputeWorkGroupSize on Adreno: 1024 x 1024 x 64).
++                if (lx > 1024 || ly > 1024 || lz > 64) {
++                    std::snprintf(g_pm4_tag_buf, sizeof(g_pm4_tag_buf), "dispatch:threadgroup-size:%ux%ux%u", lx, ly, lz);
++                    g_pm4_last_tag = g_pm4_tag_buf;
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 const uint64_t local_invocations =
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 6ef90d8..cc3eaa9 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -641,6 +641,20 @@ void test_164_hardware_and_split_regressions() {
+             NmPm4SegmentedResult empty_res{};
+             assert(nm_pm4_a740_emit_batch(b3.data(), b3.size(), as_gen, nullptr, &empty_res) == NM_EMIT_OK);
+         }
++        // So is a threadgroup with no threads in one dimension; over the local size limit stays refused.
++        for (int axis = 0; axis < 4; ++axis) {
++            NmCommandRecord disp_local{};
++            disp_local.opcode = NM_CMD_DISPATCH_COMPUTE;
++            disp_local.inline_args[0] = 4ULL | (4ULL << 32);
++            disp_local.inline_args[1] = 1ULL;
++            const uint64_t l[3] = {axis == 0 ? 0ULL : 8ULL, axis == 1 ? 0ULL : 8ULL, axis == 2 ? 0ULL : (axis == 3 ? 65ULL : 1ULL)};
++            disp_local.inline_args[2] = l[0] | (l[1] << 32);
++            disp_local.inline_args[3] = l[2];
++            auto b4 = build_batch(as_gen, {bind, disp_local}, ress, {}, {}, {});
++            NmPm4SegmentedResult local_res{};
++            assert(nm_pm4_a740_emit_batch(b4.data(), b4.size(), as_gen, nullptr, &local_res) ==
++                   (axis == 3 ? NM_EMIT_ERR_INVALID_ARGUMENT : NM_EMIT_OK));
++        }
+     }
+ 
+     // 4. IbWriter::emit_pkt4 rejects reg > 0xFFFFu (#164.3)
+-- 
+2.56.1.windows.2
+
