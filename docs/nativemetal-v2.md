@@ -317,13 +317,21 @@ BT.709 conversion for CoreVideo Y'CbCr fourccs. Bench of that run: 23.4 busy fps
 With the channel copy (bundle `04995455`): backboardd ran the whole boot, V2 logged only `MTLBinaryArchive` and the
 eight conversions, no refusal of any kind. Bench: 26.7 busy fps, worst gap 32.8 s, SoC max 71.0 C. The worst gaps of
 these runs are the idle Lock Screen before the bench's first swipe (the scanout's first interval holds them), not
-stalls; busy fps is the measure, and V2 stays about half of Reims' 50 to 52.
+stalls; busy fps is the measure.
 
 **Where V2 loses time (lead, not yet changed).** The pass counters near the end of a boot read `gmem=2446
 sysmem=21383 fb_gmem=2244 fb_sysmem=6103`: most passes, and most of CoreAnimation's framebuffer-fetch passes, run
 in system memory. In the A740 emitter, hardware binning (VSC) for framebuffer-fetch passes is allowed only on A750
 (`vsc_fb_allowed`), so a multi-tile fetch pass would replay every draw in every tile, and the cost guard
 (`fb_fetch_pre_vsc_demote`) sends it to system memory instead.
+
+**Measured: the GPU is not the limit, and warm V2 matches Reims.** In the same session (bundle `04995455`), once it
+had run for a few minutes, the bench gave 50.9, 55.2 and 56.0 busy fps (worst gaps 3.3 to 3.5 s, 355 to 372 gaps over
+20 ms), against Reims' 50.0 and 51.8 taken the same way (and 61.6 to 65.9 in other runs). During the 50.9 run the
+GPU's `gpu_busy_percentage` averaged 22 % (max 57 %) at up to 719 MHz. The slow V2 numbers above (20.6 to 32.4) were
+all taken about a minute after boot, while backboardd was still compiling shaders: `nmv2-air-cache q=` climbs from 1
+to 192 over the first two minutes. So hardware binning for fetch passes is not where the time goes; the cost is V2's
+cold start, its shader compiles. Not changed yet.
 
 Bench of the first CPU run: 20.6 busy fps, worst gap 46.2 s, SoC max 65.9 C. (iOS's logd did not
 write this bundle's uuidtext; it was rebuilt from the binary's `__cstring` and `__oslogstring` to read the log.)
