@@ -46,6 +46,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 5. `0005-v2-drop-bad-threadgroup-dispatch.patch`: V2 drops a dispatch whose threadgroup is empty or over A740's
    local size (1024 x 1024 x 64, 1024 threads) instead of failing its whole command buffer, and logs the first
    eight (`dispatch dropped: threadgroup (...) fn=... grid=...`).
+6. `0006-pm4-dump-refused-dispatch.patch`: a refused dispatch's tag carries its whole command record and the
+   previous opcode; the emitter's detail buffer grows to 640 bytes.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

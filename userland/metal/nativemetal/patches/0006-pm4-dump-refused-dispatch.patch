@@ -1,0 +1,48 @@
+From e6e5d9d4132a5f27d645ec6525c02073d13b1196 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 14:37:15 +0530
+Subject: [PATCH] pm4-a740: a refused dispatch's tag carries its whole record
+
+On the Tab S9 the refused threadgroup reads 599358220 x 35 x 1, i.e. inline_args[2] = 0x2323b97b0c, while V2's Objective-C, FFI and plan all hand on a valid size. Dump the record (flags, pass, resources, payload, all five args) and the previous opcode to see which field is overwritten. The detail buffer grows to 640 bytes to hold it.
+---
+ cpp/pm4-a740/src/emitter.cpp | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index f839d51..9543177 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -20,11 +20,11 @@
+ #include <vector>
+ 
+ namespace {
+-thread_local char g_pm4_err_detail[256] = "";
++thread_local char g_pm4_err_detail[640] = "";
+ thread_local uint32_t g_pm4_last_ci = 0u;
+ thread_local uint32_t g_pm4_last_op = 0u;
+ thread_local const char *g_pm4_last_tag = "none";
+-thread_local char g_pm4_tag_buf[64] = "";
++thread_local char g_pm4_tag_buf[320] = "";
+ thread_local NmRenderPassBeginPayload g_pm4_last_rp{};
+ thread_local bool g_pm4_has_rp = false;
+ } // namespace
+@@ -7973,7 +7973,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 // Over A740's local size (Vulkan's maxComputeWorkGroupSize on Adreno: 1024 x 1024 x 64).
+                 if (lx > 1024 || ly > 1024 || lz > 64) {
+-                    std::snprintf(g_pm4_tag_buf, sizeof(g_pm4_tag_buf), "dispatch:threadgroup-size:%ux%ux%u", lx, ly, lz);
++                    // The whole record, and the command before it: which field holds what.
++                    std::snprintf(g_pm4_tag_buf, sizeof(g_pm4_tag_buf),
++                                  "dispatch:threadgroup-size:%ux%ux%u{f=%#x pass=%u res=%u+%u pay=%u+%u "
++                                  "a=%llx,%llx,%llx,%llx,%llx prev_op=%u}",
++                                  lx, ly, lz, cmd.flags, cmd.pass_id, cmd.resource_start, cmd.resource_count,
++                                  cmd.payload_offset, cmd.payload_bytes, (unsigned long long)cmd.inline_args[0],
++                                  (unsigned long long)cmd.inline_args[1], (unsigned long long)cmd.inline_args[2],
++                                  (unsigned long long)cmd.inline_args[3], (unsigned long long)cmd.inline_args[4],
++                                  ci > 0 ? (unsigned)commands[ci - 1u].opcode : 0u);
+                     g_pm4_last_tag = g_pm4_tag_buf;
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+-- 
+2.56.1.windows.2
+

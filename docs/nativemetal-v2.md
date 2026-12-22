@@ -262,6 +262,12 @@ layouts match field for field, and the record packing matches the emitter's unpa
 Patch `0005-v2-drop-bad-threadgroup-dispatch.patch` drops that dispatch alone, keeping the draws encoded beside
 it, and logs the shader function, grid and size of the first eight, to find the caller.
 
+With 0005 (bundle `37f6811b`) no dispatch was dropped, yet the emitter refused 47 with
+`599358220x35x1`: read as one word, `inline_args[2]` is `0x2323b97b0c`, an address, not two sizes. The size is valid
+where V2 takes it and the FFI and the plan copy it unchanged (one builder of the record, no later writer of a
+dispatch's args found), so the bytes change between serialization and the emitter. Patch
+`0006-pm4-dump-refused-dispatch.patch` puts the whole record and the previous opcode in the tag.
+
 **Screenshots under V2.** The PNG iOS writes is not white but empty: every pixel 0 with alpha 0 (72 KB against
 4.4 MB under Reims), so nothing reached the surface the screenshot reads. iOS's log, read with its strings resolved
 (`ioslog show ... --dyld-cache <root>/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e`),
