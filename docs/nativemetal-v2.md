@@ -325,13 +325,24 @@ in system memory. In the A740 emitter, hardware binning (VSC) for framebuffer-fe
 (`vsc_fb_allowed`), so a multi-tile fetch pass would replay every draw in every tile, and the cost guard
 (`fb_fetch_pre_vsc_demote`) sends it to system memory instead.
 
-**Measured: the GPU is not the limit, and warm V2 matches Reims.** In the same session (bundle `04995455`), once it
-had run for a few minutes, the bench gave 50.9, 55.2 and 56.0 busy fps (worst gaps 3.3 to 3.5 s, 355 to 372 gaps over
-20 ms), against Reims' 50.0 and 51.8 taken the same way (and 61.6 to 65.9 in other runs). During the 50.9 run the
-GPU's `gpu_busy_percentage` averaged 22 % (max 57 %) at up to 719 MHz. The slow V2 numbers above (20.6 to 32.4) were
-all taken about a minute after boot, while backboardd was still compiling shaders: `nmv2-air-cache q=` climbs from 1
-to 192 over the first two minutes. So hardware binning for fetch passes is not where the time goes; the cost is V2's
-cold start, its shader compiles. Not changed yet.
+**Correction: there is no cold start, the bench's busy fps was wrong.** It counted every scanout report with
+at least 30 frames as busy, including the first one, which spans the idle Lock Screen before the first swipe (for
+example 48 frames in 24.4 s). That one report pulled the average down by half in most runs. The bench now counts only
+reports of at most 1.5 s. Recomputed from the saved logs:
+
+| Run | Old busy fps | Busy fps, reports up to 1.5 s |
+| --- | ---: | ---: |
+| V2 p6 / p7 | 38.5 / 28.1 | 71.7 / 63.6 |
+| V2 0008 runs (`2d1c1ca9` to `04995455`) | 20.6 to 32.4 | 60.8 to 62.1 |
+| V2 `04995455`, a minute after boot | 30.0 | 60.2 |
+| V2 `04995455`, minutes after boot | 50.9, 55.2, 56.0 | 54.6, 60.1, 60.9 |
+| Reims (`bench-reims-a`/`b`/`c`) | 61.6, 50.0, 51.8 | 67.4, 65.3, 66.2 |
+
+So V2 runs about 60 fps whether measured a minute or several minutes after boot, against about 66 for Reims on the
+same bench. The AIR cache already persists: a boot logs `nmv2-air-cache q=192 writable=192 cold=0`, every shader
+from disk. The GPU is not the limit either: `gpu_busy_percentage` averaged 8 % right after boot and 22 % later
+(maxima 69 % and 57 %), and no thread is near a full core. backboardd's V2 client waits on fences for 1.1 to 2.7 s
+in every 10 s of the bench, cold or warm, and Reims' remaining lead is more likely there than in binning.
 
 Bench of the first CPU run: 20.6 busy fps, worst gap 46.2 s, SoC max 65.9 C. (iOS's logd did not
 write this bundle's uuidtext; it was rebuilt from the binary's `__cstring` and `__oslogstring` to read the log.)
