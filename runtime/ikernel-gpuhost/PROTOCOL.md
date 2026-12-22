@@ -292,3 +292,13 @@ entry file (`/proc/self/fd` names `.ikernel-shm/mem-<id>`; iKernel only
 grows them, and KGSL pins the pages it maps).
 Operation 17 closes the session and acknowledges successful KGSL
 context teardown so the guest can release its surface references.
+
+Operation 18 (`WAIT_CHANNEL`, 2026-12-22) carries, with SCM_RIGHTS, the far
+end of a second socket pair the guest made after OPEN. The worker serves only
+Method 6 on it, from its own thread, with the same client ID and key; any
+other request ends the channel. Both channels wait through
+`NativeAdrenoSession::wait_fence_shared`: the KGSL timestamp wait runs without
+the session's lock, so one guest thread waits for the GPU while another
+submits, allocates or maps. Only one channel per session; operation 17 or the
+main socket's end stops it. A host without it answers `kIOReturnUnsupported`
+and the guest keeps waiting on the main socket.

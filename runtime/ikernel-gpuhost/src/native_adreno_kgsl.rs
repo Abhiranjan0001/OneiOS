@@ -16,7 +16,7 @@ use crate::native_adreno::{
     ENTRY_BYTES, FLEX_HEADER_BYTES, MANIFEST_FLAG_COMPLETE, MANIFEST_FLAG_HAS_MANIFEST, PAGE_BYTES, PARAMS_HOST_IMPORT,
     PARAMS_OWNED_COHERENT, PARAMS_SUBMIT_MANIFEST_FLEX,
 };
-use crate::native_adreno_backend::{BackendStatus, KgslBackend, NativeAdrenoSession};
+use crate::native_adreno_backend::{BackendStatus, FenceWaiter, KgslBackend, NativeAdrenoSession};
 
 const KGSL_DEVICE_NODE: &std::ffi::CStr = c"/dev/kgsl-3d0";
 const DMA_HEAP_SYSTEM_NODE: &std::ffi::CStr = c"/dev/dma_heap/system";
@@ -246,7 +246,35 @@ fn pack_command_objects(ibs: &[Ib]) -> Vec<KgslCommandObject> {
         .collect()
 }
 
+/// Waits until KGSL context `context_id` on device `fd` retires `timestamp`, for at most `timeout_ns` (0 reads the
+/// retired timestamp once, without waiting): the retired timestamp seen, `None` when it is not there yet. It needs
+/// no backend, so a session's other channel can wait while its lock is free; `fd` must stay open meanwhile.
+pub fn wait_timestamp(fd: RawFd, context_id: u32, timestamp: u32, timeout_ns: u64) -> io::Result<Option<u32>> {
+    // SAFETY: The caller keeps `fd` open for the call (the session that owns it outlives the wait).
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    let result = if timeout_ns == 0 {
+        let mut read = KgslReadTimestamp { context_id, kind: KGSL_TIMESTAMP_RETIRED, timestamp: 0 };
+        raw_kgsl_ioctl(fd, IOCTL_KGSL_READTIMESTAMP, &mut read).map(|()| read.timestamp)
+    } else {
+        let mut wait = KgslDeviceWaittimestampCtxtid {
+            context_id,
+            timestamp,
+            timeout: timeout_ns_to_ms(timeout_ns.min(MAX_FENCE_WAIT_NS)),
+        };
+        raw_kgsl_ioctl(fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &mut wait).map(|()| timestamp)
+    };
+    match result {
+        Ok(observed) => Ok(timestamp_reached(observed, timestamp).then_some(observed)),
+        Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn kgsl_ioctl<T>(fd: &OwnedFd, req: u32, arg: &mut T) -> io::Result<()> {
+    raw_kgsl_ioctl(fd.as_fd(), req, arg)
+}
+
+fn raw_kgsl_ioctl<T>(fd: BorrowedFd<'_>, req: u32, arg: &mut T) -> io::Result<()> {
     // SAFETY: Caller passes a matching KGSL UAPI struct pointer for `req`.
     let rc = unsafe { libc::ioctl(fd.as_raw_fd(), req as _, arg as *mut T) };
     if rc < 0 {
@@ -891,6 +919,10 @@ pub fn recv_fd_msg(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<Own
     Ok((n as usize, received))
 }
 
+// SAFETY: The raw pointers are this backend's own mappings of its BOs; the session that owns it (one lock across the
+// client's channels) is the only way to them, so moving it to the thread that serves the channel is sound.
+unsafe impl Send for RealKgslBackend {}
+
 impl KgslBackend for RealKgslBackend {
     fn device_info(&self) -> AbiDeviceInfo {
         self.info
@@ -1094,29 +1126,31 @@ impl KgslBackend for RealKgslBackend {
     }
 
     fn wait_fence(&mut self, fence: u64, timeout_ns: u64) -> io::Result<bool> {
+        match self.fence_waiter(fence)? {
+            FenceWaiter::Kgsl { fd, context_id, timestamp } => {
+                let observed = wait_timestamp(fd, context_id, timestamp, timeout_ns);
+                self.finish_unlocked_wait(context_id, observed)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    fn fence_waiter(&self, fence: u64) -> io::Result<FenceWaiter> {
         if fence != 0 && (fence <= self.retired_prefix || self.retired.contains(&fence)) {
-            return Ok(true);
+            return Ok(FenceWaiter::Retired);
         }
         let &(context_id, timestamp) =
             self.fences.get(&fence).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown fence"))?;
-        let result = if timeout_ns == 0 {
-            let mut read = KgslReadTimestamp { context_id, kind: KGSL_TIMESTAMP_RETIRED, timestamp: 0 };
-            kgsl_ioctl(&self.fd, IOCTL_KGSL_READTIMESTAMP, &mut read).map(|()| read.timestamp)
-        } else {
-            let mut wait = KgslDeviceWaittimestampCtxtid {
-                context_id,
-                timestamp,
-                timeout: timeout_ns_to_ms(timeout_ns.min(MAX_FENCE_WAIT_NS)),
-            };
-            kgsl_ioctl(&self.fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &mut wait).map(|()| timestamp)
-        };
-        match result {
-            Ok(observed) if timestamp_reached(observed, timestamp) => {
+        Ok(FenceWaiter::Kgsl { fd: self.fd.as_raw_fd(), context_id, timestamp })
+    }
+
+    fn finish_unlocked_wait(&mut self, context_id: u32, observed: io::Result<Option<u32>>) -> io::Result<bool> {
+        match observed {
+            Ok(Some(observed)) => {
                 self.record_retirement(context_id, observed);
                 Ok(true)
             }
-            Ok(_) => Ok(false),
-            Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => Ok(false),
+            Ok(None) => Ok(false),
             Err(e) => {
                 self.poll_reset_stat();
                 Err(e)

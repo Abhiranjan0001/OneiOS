@@ -32,6 +32,18 @@ and a texture over its pages in the display context, and every present of it
 bumps the block's generation so Reims refills its GPU copy before its pass
 draws it ([tab-s9.md](tab-s9.md#nativeadreno-metal-trial)).
 
+A NativeAdreno submission returns as soon as KGSL has it (2026-12-22). iKernel
+still waits for the Reims producers of the surfaces it reads before the
+submit, but tells Reims of the surfaces it wrote only once its fence retires:
+when the guest waits for that fence, before the surface is presented
+(`iokit::present`) or CPU-locked (`IOSurfaceLock`), or when more than eight
+such submissions are pending. Before, every submit with an IOSurface waited
+for the GPU, so the compositor could not encode a frame while the last one
+ran. Guest fence waits go over a second socket per client (gpulink operation
+18, [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md)) that the GPU host
+serves without its session lock, so a waiting thread no longer holds up the
+client's submits.
+
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
 attachments before Reims processes them. This keeps the packed XR layout

@@ -2,13 +2,13 @@
 
 //! NativeAdreno's IOKit user client and shared CPU mappings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::gpu::{self, connect_host, exchange_with_fd, gpulink};
 use crate::{iosurface, memobj, path, vm};
@@ -17,6 +17,8 @@ pub const OPEN_TYPE: u32 = 0x4147;
 const MAP_MEMORY: u32 = 15;
 const IMPORT_SURFACE: u32 = 16;
 const DRAIN: u32 = 17;
+/// The client's second socket, for Method 6 waits only (the GPU host's operation 18).
+const WAIT_CHANNEL: u32 = 18;
 const BO_MAP: u32 = 3;
 const BO_FREE: u32 = 4;
 const WAIT_FENCE: u32 = 6;
@@ -30,6 +32,10 @@ const BAD_ARGUMENT: i32 = 0xe000_02c2_u32 as i32;
 const NO_MEMORY: i32 = 0xe000_02bd_u32 as i32;
 const IPC_ERROR: i32 = 0xe000_02bf_u32 as i32;
 const NOT_OPEN: i32 = 0xe000_02cd_u32 as i32;
+/// How long a handoff of the GPU's writes to Reims may wait for its fence.
+const HANDOFF_WAIT_NS: u64 = 2_000_000_000;
+/// The most submissions whose written surfaces are not yet handed to Reims; past it the oldest waits.
+const MAX_HANDOFFS: usize = 8;
 
 struct Config {
     programs: Vec<Box<[u8]>>,
@@ -155,6 +161,16 @@ struct Client {
     leases: BTreeMap<u32, u64>,
     mappings: BTreeMap<u32, (u64, u64)>,
     imports: BTreeMap<u64, SurfaceImport>,
+    /// The wait channel: Method 6 runs on it without CLIENTS held, so the client's other threads go on.
+    waits: Option<Arc<Mutex<OwnedFd>>>,
+    /// Submissions that wrote IOSurfaces, oldest first: Reims is told once each one's fence has retired.
+    handoffs: VecDeque<Handoff>,
+}
+
+/// The surfaces a submission wrote, handed to Reims once its fence retires.
+struct Handoff {
+    fence: u64,
+    writers: Vec<u32>,
 }
 
 struct SurfaceImport {
@@ -236,6 +252,35 @@ pub fn open() -> Result<u64, i32> {
     }
     // SAFETY: socket returned a fresh descriptor.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    set_timeouts(&fd)?;
+    connect_host(fd.as_raw_fd(), &config.socket).map_err(|_| IPC_ERROR)?;
+    let mut c = Client {
+        fd,
+        healthy: true,
+        client: 0,
+        key: 0,
+        leases: BTreeMap::new(),
+        mappings: BTreeMap::new(),
+        imports: BTreeMap::new(),
+        waits: None,
+        handoffs: VecDeque::new(),
+    };
+    let (reply, _, _) = c.call(gpulink::kOpen, 0, &[], 0, false)?;
+    if reply.client == 0 {
+        return Err(IPC_ERROR);
+    }
+    c.client = reply.client;
+    c.key = reply.key;
+    c.waits = c.open_wait_channel();
+    let id = state.next;
+    state.next = id.checked_add(1).ok_or(IPC_ERROR)?;
+    state.clients.insert(id, c);
+    logf!("ikernel: NativeAdreno IOKit connection opened");
+    Ok(id)
+}
+
+/// A 3 s limit on each send and receive: the host caps a KGSL wait at 2 s.
+fn set_timeouts(fd: &OwnedFd) -> Result<(), i32> {
     let timeout = libc::timeval { tv_sec: 3, tv_usec: 0 };
     for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
         // SAFETY: setsockopt reads this stack value during the call.
@@ -252,27 +297,83 @@ pub fn open() -> Result<u64, i32> {
             return Err(IPC_ERROR);
         }
     }
-    connect_host(fd.as_raw_fd(), &config.socket).map_err(|_| IPC_ERROR)?;
-    let mut c = Client {
-        fd,
-        healthy: true,
-        client: 0,
-        key: 0,
-        leases: BTreeMap::new(),
-        mappings: BTreeMap::new(),
-        imports: BTreeMap::new(),
+    Ok(())
+}
+
+/// Method 6 on a client's wait channel, with CLIENTS free: `IPC_ERROR` when the channel broke (it is shut down
+/// then, so a late reply cannot be read as the next one's).
+fn wait_on_channel(channel: &Mutex<OwnedFd>, client: u64, key: u64, input: &[u8]) -> Result<(), i32> {
+    let fd = channel.lock().unwrap_or_else(PoisonError::into_inner);
+    let req = gpulink::Request {
+        magic: gpulink::kMagic,
+        op: gpulink::kMethod,
+        client,
+        key,
+        selector: WAIT_FENCE,
+        struct_in_size: input.len() as u32,
+        ..Default::default()
     };
-    let (reply, _, _) = c.call(gpulink::kOpen, 0, &[], 0, false)?;
-    if reply.client == 0 {
+    let mut reply = gpulink::Reply::default();
+    let mut output = Vec::new();
+    if !exchange_with_fd(fd.as_raw_fd(), &req, input.as_ptr().cast(), &mut reply, &mut output, None, None)
+        || !output.is_empty()
+        || reply.scalars_out != 0
+    {
+        // SAFETY: The channel's fd is open while its lock is held.
+        unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
         return Err(IPC_ERROR);
     }
-    c.client = reply.client;
-    c.key = reply.key;
-    let id = state.next;
-    state.next = id.checked_add(1).ok_or(IPC_ERROR)?;
-    state.clients.insert(id, c);
-    logf!("ikernel: NativeAdreno IOKit connection opened");
-    Ok(id)
+    if reply.result != 0 {
+        return Err(reply.result);
+    }
+    Ok(())
+}
+
+/// The guest's Method 6. On the wait channel the GPU wait holds no lock of this process, so the client's submits
+/// from other threads go on; then the surfaces of submissions up to the fence are handed to Reims.
+fn wait_fence(id: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
+    let fence = u64::from_le_bytes(input.get(..8).ok_or(BAD_ARGUMENT)?.try_into().unwrap());
+    if input.len() != 16 {
+        return Err(BAD_ARGUMENT);
+    }
+    let channel = {
+        let state = clients();
+        let c = state.clients.get(&id).ok_or(NOT_OPEN)?;
+        c.waits.clone().map(|waits| (waits, c.client, c.key))
+    };
+    let waited = channel.as_ref().map(|(waits, client, key)| wait_on_channel(waits, *client, *key, input));
+    let mut state = clients();
+    let c = state.clients.get_mut(&id).ok_or(NOT_OPEN)?;
+    match waited {
+        Some(Err(IPC_ERROR)) | None => {
+            if waited.is_some() {
+                // The channel broke: this client waits on its main socket from now on.
+                c.waits = None;
+                report_surface_event(1 << 10, c"wait channel closed", IPC_ERROR);
+            }
+            c.call(gpulink::kMethod, WAIT_FENCE, input, 0, false)?;
+        }
+        Some(result) => result?,
+    }
+    c.hand_off_through(fence)?;
+    Ok(Vec::new())
+}
+
+/// Before IOSurface `id` goes to the display or to a CPU lock: the GPU's writes to it are in and handed to Reims.
+/// Each pending submission that wrote it is waited for (an earlier one is already, in order, or it would be).
+pub fn settle_surface(id: u32) {
+    if !ACTIVE_IMAGE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut state = clients();
+    for c in state.clients.values_mut() {
+        if let Some(last) = c.handoffs.iter().rposition(|h| h.writers.contains(&id)) {
+            let fence = c.handoffs[last].fence;
+            if c.hand_off_through(fence).is_err() {
+                report_surface_event(1 << 7, c"fence wait failed", IPC_ERROR);
+            }
+        }
+    }
 }
 
 pub fn close(id: u64) {
@@ -285,7 +386,54 @@ pub fn close(id: u64) {
 }
 
 impl Client {
+    /// The wait channel (a socket pair whose far end the host serves), where the host has operation 18.
+    fn open_wait_channel(&mut self) -> Option<Arc<Mutex<OwnedFd>>> {
+        let mut pair = [-1; 2];
+        // SAFETY: socketpair fills the two-slot array.
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) }
+            != 0
+        {
+            return None;
+        }
+        // SAFETY: Both are fresh, owned descriptors.
+        let [ours, theirs] = pair.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        set_timeouts(&ours).ok()?;
+        self.call_with_fd(WAIT_CHANNEL, 0, &[], 0, false, Some(theirs.as_raw_fd())).ok()?;
+        Some(Arc::new(Mutex::new(ours)))
+    }
+
+    /// Hands to Reims the surfaces of every pending submission up to `fence`, each once its fence retired.
+    fn hand_off_through(&mut self, fence: u64) -> Result<(), i32> {
+        while self.handoffs.front().is_some_and(|h| h.fence <= fence) {
+            self.hand_off_oldest()?;
+        }
+        Ok(())
+    }
+
+    /// Waits for the oldest pending submission's fence, then has Reims read its written surfaces again. A failed
+    /// wait (a GPU fault, a timeout) drops the handoff: it is not tried again on every later call.
+    fn hand_off_oldest(&mut self) -> Result<(), i32> {
+        let Some(handoff) = self.handoffs.pop_front() else { return Ok(()) };
+        let mut wait = [0u8; 16];
+        wait[..8].copy_from_slice(&handoff.fence.to_le_bytes());
+        wait[8..].copy_from_slice(&HANDOFF_WAIT_NS.to_le_bytes());
+        self.call(gpulink::kMethod, WAIT_FENCE, &wait, 0, false)
+            .inspect_err(|&status| report_surface_event(1 << 7, c"fence wait failed", status))?;
+        let status = gpu::surface_lock_batch(handoff.writers, false);
+        if status != 0 {
+            report_surface_event(1 << 8, c"compositor handoff failed", status);
+            return Err(status);
+        }
+        if !FIRST_SURFACE_WRITE.swap(true, Ordering::Relaxed) {
+            logf!("ikernel: NativeAdreno retired a submission with a writable IOSurface mapping");
+        }
+        Ok(())
+    }
+
     fn drain(mut self) -> Self {
+        while !self.handoffs.is_empty() {
+            let _ = self.hand_off_oldest();
+        }
         if !self.imports.is_empty() && self.call(DRAIN, 0, &[], 0, false).is_ok() {
             for (_, import) in core::mem::take(&mut self.imports) {
                 import.pixels.release();
@@ -374,6 +522,9 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
     if selector == BO_IMPORT {
         return import_surface(id, input, out_max);
     }
+    if selector == WAIT_FENCE {
+        return wait_fence(id, input);
+    }
     let mut state = clients();
     let c = state.clients.get_mut(&id).ok_or(NOT_OPEN)?;
     if selector == u32::MAX {
@@ -389,9 +540,11 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
         }
     }
     // The guest Metal bridge can sample any mapped backing during a legacy
-    // submit. Drain the Reims producers before entering KGSL, then fence the
-    // KGSL writes before notifying Reims that its imported pixels changed.
-    // This initial integration serializes only submissions with IOSurfaces.
+    // submit. Drain the Reims producers before entering KGSL. Reims learns that
+    // KGSL wrote its imported pixels once the submission's fence retires: when
+    // the guest waits for it, before the surface is presented or CPU-locked,
+    // or when more than MAX_HANDOFFS submissions are pending. The submit itself
+    // returns at once, so the guest encodes the next frame while this one runs.
     let surfaces = if matches!(selector, 5 | 19 | 21) {
         c.imports.values().filter(|s| s.permissions != 0).fold(BTreeMap::new(), |mut ids, s| {
             if let Some(id) = s.pixels.surface() {
@@ -414,25 +567,13 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
             report_surface_event(1 << 6, c"no mapped surface on rejected submission", status);
         }
     })?;
-    if !surfaces.is_empty() {
-        let mut wait = [0u8; 16];
-        wait[..8].copy_from_slice(output.get(..8).ok_or(IPC_ERROR)?);
-        wait[8..].copy_from_slice(&2_000_000_000u64.to_le_bytes());
-        c.call(gpulink::kMethod, WAIT_FENCE, &wait, 0, false)
-            .inspect_err(|&status| report_surface_event(1 << 7, c"fence wait failed", status))?;
-        let mut writers = surfaces
-            .into_iter()
-            .filter_map(|(surface, permissions)| (permissions & 2 != 0).then_some(surface))
-            .peekable();
-        if writers.peek().is_some() {
-            let status = gpu::surface_lock_batch(writers, false);
-            if status != 0 {
-                report_surface_event(1 << 8, c"compositor handoff failed", status);
-                return Err(status);
-            }
-            if !FIRST_SURFACE_WRITE.swap(true, Ordering::Relaxed) {
-                logf!("ikernel: NativeAdreno retired a submission with a writable IOSurface mapping");
-            }
+    let writers: Vec<u32> =
+        surfaces.into_iter().filter_map(|(surface, permissions)| (permissions & 2 != 0).then_some(surface)).collect();
+    if !writers.is_empty() {
+        let fence = u64::from_le_bytes(output.get(..8).ok_or(IPC_ERROR)?.try_into().unwrap());
+        c.handoffs.push_back(Handoff { fence, writers });
+        while c.handoffs.len() > MAX_HANDOFFS {
+            c.hand_off_oldest()?;
         }
     }
     if matches!(selector, BO_FREE | BO_MAP) {

@@ -356,3 +356,21 @@ refusals and no `MTLBinaryArchive` error other than the one at start.
 shows SpringBoard's `CaptureScreen` taking 12 ms and one snapshot, and no error from backboardd, CoreAnimation or V2
 (`org.unixnu.nativemetal`) in that window. V2's IOSurface counters (`ios_rej=7/0/0/0`) count surfaces it does not
 cache, not failed imports. Not fixed yet.
+
+### Submits no longer wait for the GPU (2026-12-22, built and host-tested, not yet on the tablet)
+
+Reading the code behind those fence waits showed two places where backboardd's V2 client was serialised:
+
+- iKernel waited, inside every submit that used an IOSurface, for that submission's fence before returning, to tell
+  Reims of the surfaces it wrote. backboardd's render thread therefore could not encode frame N+1 while the GPU ran
+  frame N.
+- V2's completion thread and its submitting threads share one IOKit connection, which iKernel carried over one socket
+  under one process-wide lock. A completion wait (up to the GPU's frame time) held up every submit behind it, although
+  V2 is built to wait and submit at once.
+
+Now a submit returns once KGSL has it; Reims is told of the written surfaces when the fence is waited for, before the
+surface is presented or CPU-locked, or past eight pending submissions. Guest fence waits use a second socket per
+client that the GPU host serves from its own thread, with the KGSL wait outside the session lock (gpulink operation
+18, `runtime/ikernel-gpuhost/PROTOCOL.md`). Host tests: `ikernel-gpuhost` (`native_adreno` tests, including
+`wait_fence_shared` on a shared session) and `ikernel`. The tablet bench against Reims (about 60 against 66 busy fps)
+is still to be run: the tablet was not attached.

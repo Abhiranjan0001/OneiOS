@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::gpulink;
@@ -34,6 +36,9 @@ const K_IO_RETURN_BUSY: i32 = 0xe000_02d5_u32 as i32;
 const MAP_MEMORY: u32 = 15;
 const IMPORT_SURFACE: u32 = 16;
 const CLOSE_SESSION: u32 = 17;
+/// The client's second socket, sent with SCM_RIGHTS: on it the host serves only Method 6 fence waits, without the
+/// session's lock, so one guest thread can wait for the GPU while another submits.
+const WAIT_CHANNEL: u32 = 18;
 /// `NativeAdrenoAbiNote`: kind, count, then up to 30 words.
 const NOTE_WORDS: usize = 30;
 const NOTE_BYTES: usize = 8 + NOTE_WORDS * 4;
@@ -451,13 +456,81 @@ fn report_stats<B: KgslBackend>(session: &mut NativeAdrenoSession<B>, client_id:
     }
 }
 
+fn is_wait(rq: &gpulink::Request, client_id: u64, client_key: u64) -> bool {
+    rq.op == gpulink::METHOD
+        && rq.selector == METHOD_WAIT_FENCE
+        && rq.client == client_id
+        && rq.key == client_key
+        && rq.scalars_in == 0
+}
+
+/// Method 6 on a shared session: the KGSL wait runs without its lock.
+fn wait_method<B: KgslBackend>(session: &Mutex<NativeAdrenoSession<B>>, struct_in: &[u8]) -> i32 {
+    if struct_in.len() != 16 {
+        return K_IO_RETURN_BAD_ARGUMENT;
+    }
+    let req = AbiWaitFence { fence: le_u64(struct_in, 0), timeout_ns: le_u64(struct_in, 8) };
+    let result = match NativeAdrenoSession::wait_fence_shared(session, req) {
+        Ok(true) => K_IO_RETURN_SUCCESS,
+        Ok(false) => K_IO_RETURN_TIMEOUT,
+        Err(e) => io_err_to_ioret(&e),
+    };
+    if result != K_IO_RETURN_SUCCESS {
+        note_refusal(format_args!("method {METHOD_WAIT_FENCE} -> {:#x}", result as u32));
+    }
+    result
+}
+
+/// The wait channel (operation 18): Method 6 requests only, until EOF or anything else.
+fn serve_waits<B: KgslBackend>(fd: &OwnedFd, session: &Mutex<NativeAdrenoSession<B>>, client_id: u64, client_key: u64) {
+    let mut packet = [0u8; gpulink::REQUEST_SIZE + 16];
+    loop {
+        let n = match recv_fd_msg(fd.as_raw_fd(), &mut packet) {
+            Ok((0, _)) | Ok((_, Some(_))) => break,
+            Ok((n, None)) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let Some(rq) = gpulink::Request::decode(&packet[..n]) else { break };
+        if rq.magic != gpulink::MAGIC
+            || !is_wait(&rq, client_id, client_key)
+            || gpulink::REQUEST_SIZE + rq.struct_in_size as usize != n
+        {
+            break;
+        }
+        let reply =
+            gpulink::Reply { result: wait_method(session, &packet[gpulink::REQUEST_SIZE..n]), ..Default::default() };
+        if !send_reply(fd.as_raw_fd(), &reply, &[], None) {
+            break;
+        }
+    }
+}
+
+/// A wait channel's socket and the thread serving it.
+struct WaitChannel {
+    fd: Arc<OwnedFd>,
+    thread: JoinHandle<()>,
+}
+
+impl WaitChannel {
+    /// Ends the channel and waits for its thread (a KGSL wait in progress ends within its 2 s cap).
+    fn stop(self) {
+        // SAFETY: `fd` is open while this Arc holds it; shutdown only ends the thread's receive.
+        unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) };
+        let _ = self.thread.join();
+    }
+}
+
 /// Serve one `SOCK_SEQPACKET` connection until EOF or malformed framing.
-pub fn serve_connection<B: KgslBackend>(
+pub fn serve_connection<B: KgslBackend + Send + 'static>(
     fd: RawFd,
-    mut session: NativeAdrenoSession<B>,
+    session: NativeAdrenoSession<B>,
     client_id: u64,
     client_key: u64,
 ) {
+    let session = Arc::new(Mutex::new(session));
+    let lock = || session.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut waits: Option<WaitChannel> = None;
     let mut connection = Connection::default();
     let mut packet = vec![0u8; gpulink::REQUEST_SIZE + gpulink::STRUCT_MAX];
     let mut struct_out = Vec::new();
@@ -488,8 +561,11 @@ pub fn serve_connection<B: KgslBackend>(
         {
             // KGSL owns imported pages until its contexts have been destroyed. Only then can the guest
             // release its IOSurface references and let its allocator reuse the ranges.
-            let result = session.drain().err().as_ref().map_or(0, io_err_to_ioret);
-            report_stats(&mut session, client_id, true);
+            let result = lock().drain().err().as_ref().map_or(0, io_err_to_ioret);
+            if let Some(waits) = waits.take() {
+                waits.stop();
+            }
+            report_stats(&mut lock(), client_id, true);
             drop(session);
             let reply = gpulink::Reply { result, ..Default::default() };
             let _ = send_reply(fd, &reply, &[], None);
@@ -507,7 +583,7 @@ pub fn serve_connection<B: KgslBackend>(
             {
                 reply.result = K_IO_RETURN_BAD_ARGUMENT;
             } else {
-                match session.cpu_backing(u64::from(rq.selector)) {
+                match lock().cpu_backing(u64::from(rq.selector)) {
                     Ok((fd, bytes)) => {
                         reply.map_size = bytes;
                         backing = Some(fd);
@@ -520,8 +596,45 @@ pub fn serve_connection<B: KgslBackend>(
             }
             continue;
         }
+        if rq.op == WAIT_CHANNEL {
+            let mut reply = gpulink::Reply::default();
+            match dmabuf_fd {
+                Some(channel)
+                    if connection.opened
+                        && rq.client == client_id
+                        && rq.key == client_key
+                        && rq.selector == 0
+                        && rq.scalars_in == 0
+                        && struct_in.is_empty()
+                        && waits.is_none() =>
+                {
+                    let channel = Arc::new(channel);
+                    let (thread_fd, thread_session) = (Arc::clone(&channel), Arc::clone(&session));
+                    let spawned = std::thread::Builder::new()
+                        .name("native-adreno-waits".into())
+                        .spawn(move || serve_waits(&thread_fd, &thread_session, client_id, client_key));
+                    match spawned {
+                        Ok(thread) => waits = Some(WaitChannel { fd: channel, thread }),
+                        Err(_) => reply.result = K_IO_RETURN_ERROR,
+                    }
+                }
+                _ => reply.result = K_IO_RETURN_BAD_ARGUMENT,
+            }
+            if !send_reply(fd, &reply, &[], None) {
+                break;
+            }
+            continue;
+        }
+        if connection.opened && is_wait(&rq, client_id, client_key) && dmabuf_fd.is_none() {
+            let reply = gpulink::Reply { result: wait_method(&session, struct_in), ..Default::default() };
+            if !send_reply(fd, &reply, &[], None) {
+                break;
+            }
+            report_stats(&mut lock(), client_id, false);
+            continue;
+        }
         let rp = dispatch_request(
-            &mut session,
+            &mut lock(),
             &mut connection,
             client_id,
             client_key,
@@ -533,9 +646,12 @@ pub fn serve_connection<B: KgslBackend>(
         if !send_reply(fd, &rp, &struct_out, None) {
             break;
         }
-        report_stats(&mut session, client_id, false);
+        report_stats(&mut lock(), client_id, false);
     }
-    report_stats(&mut session, client_id, true);
+    if let Some(waits) = waits.take() {
+        waits.stop();
+    }
+    report_stats(&mut lock(), client_id, true);
 }
 
 #[cfg(test)]

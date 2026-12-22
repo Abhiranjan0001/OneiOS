@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::native_adreno::{
@@ -24,6 +25,17 @@ pub struct BackendStatus {
     pub fault_epoch: u32,
     pub recovery_epoch: u32,
     pub flags: u32,
+}
+
+/// How a fence's wait can run without the session's lock ([`NativeAdrenoSession::wait_fence_shared`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceWaiter {
+    /// The fence has retired.
+    Retired,
+    /// Only [`KgslBackend::wait_fence`], under the lock.
+    Locked,
+    /// KGSL context `context_id` reaching `timestamp` on the device `fd`, which lives as long as the backend.
+    Kgsl { fd: RawFd, context_id: u32, timestamp: u32 },
 }
 
 /// Host KGSL operations backing a [`NativeAdrenoSession`].
@@ -49,6 +61,15 @@ pub trait KgslBackend {
     fn close_queue(&mut self, backend_queue: u64) -> io::Result<()>;
     fn submit_ibs(&mut self, backend_queue: u64, ibs: &[Ib], wait_fence: u64) -> io::Result<u64>;
     fn wait_fence(&mut self, fence: u64, timeout_ns: u64) -> io::Result<bool>;
+    /// How to wait for `fence` without `&mut self`; `Locked` where only [`Self::wait_fence`] can.
+    fn fence_waiter(&self, _fence: u64) -> io::Result<FenceWaiter> {
+        Ok(FenceWaiter::Locked)
+    }
+    /// The end of a [`FenceWaiter::Kgsl`] wait made without the lock: the retired timestamp it saw (`None`: timed
+    /// out) or its error. True once the fence retired.
+    fn finish_unlocked_wait(&mut self, _context_id: u32, observed: io::Result<Option<u32>>) -> io::Result<bool> {
+        observed.map(|seen| seen.is_some())
+    }
     /// Detach all GPU contexts before the caller releases shared surface references.
     fn drain(&mut self) -> io::Result<()> {
         Ok(())
@@ -393,6 +414,40 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         Ok(done)
     }
 
+    /// [`Self::wait_fence`] for a session its client's channels share: the KGSL wait itself runs without the lock,
+    /// so the client's submits and allocations go on while one of its threads waits for the GPU.
+    pub fn wait_fence_shared(session: &Mutex<Self>, req: AbiWaitFence) -> io::Result<bool> {
+        let start = Instant::now();
+        let lock = || session.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiter = {
+            let mut s = lock();
+            if req.fence == 0 || req.fence > s.last_fence {
+                return Err(invalid("unknown or future fence"));
+            }
+            match s.backend.fence_waiter(req.fence)? {
+                FenceWaiter::Locked => return s.wait_fence(req),
+                waiter => waiter,
+            }
+        };
+        let observed = match waiter {
+            FenceWaiter::Kgsl { fd, context_id, timestamp } => {
+                Some((context_id, crate::native_adreno_kgsl::wait_timestamp(fd, context_id, timestamp, req.timeout_ns)))
+            }
+            _ => None,
+        };
+        let mut s = lock();
+        let done = match observed {
+            Some((context_id, observed)) => s.backend.finish_unlocked_wait(context_id, observed)?,
+            None => true,
+        };
+        if done {
+            s.retired_fence = s.backend.retired_prefix().unwrap_or(s.retired_fence.max(req.fence));
+            s.refresh_status();
+        }
+        s.stats.fence.record(elapsed_ns(start), done);
+        Ok(done)
+    }
+
     fn wait_fence_uncounted(&mut self, req: AbiWaitFence) -> io::Result<bool> {
         if req.fence == 0 || req.fence > self.last_fence {
             return Err(invalid("unknown or future fence"));
@@ -602,6 +657,10 @@ mod tests {
             Ok(true)
         }
 
+        fn fence_waiter(&self, fence: u64) -> io::Result<FenceWaiter> {
+            Ok(if fence < self.next_fence { FenceWaiter::Retired } else { FenceWaiter::Locked })
+        }
+
         fn timestamp(&self) -> io::Result<u64> {
             Ok(123_456)
         }
@@ -693,6 +752,15 @@ mod tests {
         assert!(line.contains("fence waits 1 (0 timed out)"), "{line}");
         assert_eq!(*s.stats(), SessionStats::default());
         assert_eq!(s.take_report(now + STATS_REPORT_INTERVAL, false), None, "an idle window writes nothing");
+
+        // The client's two channels share the session: a retired fence's wait needs no KGSL call, and an unissued
+        // fence is refused before any.
+        let shared = Mutex::new(s);
+        assert!(NativeAdrenoSession::wait_fence_shared(&shared, AbiWaitFence { fence: f2, timeout_ns: 1 }).unwrap());
+        assert!(NativeAdrenoSession::wait_fence_shared(&shared, AbiWaitFence { fence: f2 + 1, timeout_ns: 0 }).is_err());
+        let mut s = shared.into_inner().unwrap();
+        assert_eq!((s.stats().fence.count, s.stats().fence.timeouts), (1, 0));
+        assert_eq!(s.shared_status().global_retired, 2);
 
         s.bo_free(tex_bo).unwrap();
         s.bo_free(ib_bo).unwrap();
