@@ -582,6 +582,8 @@ pub fn argv_for_guest(s: &Settings, panel: Panel, ppi: u32, guest_os: GuestOs, t
     match guest_os {
         GuestOs::Ios => {
             a.extend([
+                "--phone-display".into(),
+                "1179x2556@3".into(),
                 "--torch-socket".into(),
                 s.torch_socket(),
                 "--bt-socket".into(),

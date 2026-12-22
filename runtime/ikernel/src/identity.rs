@@ -173,6 +173,16 @@ pub unsafe fn configure_display(spec: &CStr) -> bool {
     if !phone() {
         return false;
     }
+    // Match the hosted OneiOS S24 Ultra layout: 393x852 points at @3, independent of physical scanout pixels.
+    if spec == c"1179x2556@3" {
+        // SAFETY: caller provides exclusive startup access.
+        let id = unsafe { &mut *IDENTITY.get() };
+        id.panel_width = 1179;
+        id.panel_height = 2556;
+        id.panel_ppi = (460 * 1179 + 585) / 1170;
+        SCALE.store(3, Ordering::Relaxed);
+        return true;
+    }
     for points in [320u32, 346, 390, 460, 520] {
         for scale in [2u32, 3] {
             let w = points * scale;

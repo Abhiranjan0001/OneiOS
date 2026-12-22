@@ -44,6 +44,9 @@ use oneios_display::xhd::{
 };
 use xh_core::{loge, logi, pixels};
 
+/// A DRM-native boot splash is shown until the first guest DMA-BUF takes the panel.
+static BOOT_SPLASH_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 use crate::config::{self, Config, DisplayBackend, Mode, PanelMode};
 use crate::gpu3d::Entry;
 use crate::input::Failed;
@@ -1731,10 +1734,24 @@ mod kms {
     pub struct AtomicTarget {
         pub plane: u32,
         pub fb_prop: u32,
+        /// Source rectangle properties, updated when imported guest buffers use a different size from the initial
+        /// dumb framebuffer. The CRTC destination rectangle remains the panel-sized modeset rectangle.
+        pub source: Option<SourceProps>,
         /// Optional right-half physical SSPP `(plane_id, fb_id_prop)` sharing the same dumb buffer `FB_ID` on each
         /// atomic flip so left (`0..w/2`) and right (`w/2..w`) scan out in parallel across both Layer Mixers.
         pub split_plane: Option<(u32, u32)>,
+        /// Right-half source rectangle properties for a dual-SSPP split.
+        pub split_source: Option<SourceProps>,
         pub fence: AtomicFenceKind,
+    }
+
+    /// Plane source rectangle properties needed to describe a newly imported framebuffer during an atomic flip.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SourceProps {
+        pub x: u32,
+        pub y: u32,
+        pub w: u32,
+        pub h: u32,
     }
 
     impl AtomicTarget {
@@ -1858,6 +1875,9 @@ mod kms {
             copy.target.plane = primary.plane;
             copy.target.fb_prop = primary.fb_id;
             copy.target.split_plane = None;
+            copy.target.source =
+                Some(SourceProps { x: primary.src_x, y: primary.src_y, w: primary.src_w, h: primary.src_h });
+            copy.target.split_source = None;
             copy
         }
     }
@@ -2814,7 +2834,14 @@ mod kms {
             conn_frame_trigger,
             crtc_active,
             crtc_mode_id,
-            target: AtomicTarget { plane: primary_id, fb_prop: primary_fb_prop, split_plane: None, fence },
+            target: AtomicTarget {
+                plane: primary_id,
+                fb_prop: primary_fb_prop,
+                source: Some(SourceProps { x: primary.src_x, y: primary.src_y, w: primary.src_w, h: primary.src_h }),
+                split_plane: None,
+                split_source: None,
+                fence,
+            },
             left: primary,
             right: None,
             split_zpos: None,
@@ -2859,6 +2886,18 @@ mod kms {
                             cand.target.plane = left_p.plane;
                             cand.target.fb_prop = left_p.fb_id;
                             cand.target.split_plane = Some((right_p.plane, right_p.fb_id));
+                            cand.target.source = Some(SourceProps {
+                                x: left_p.src_x,
+                                y: left_p.src_y,
+                                w: left_p.src_w,
+                                h: left_p.src_h,
+                            });
+                            cand.target.split_source = Some(SourceProps {
+                                x: right_p.src_x,
+                                y: right_p.src_y,
+                                w: right_p.src_w,
+                                h: right_p.src_h,
+                            });
                             let mut arrays =
                                 build_modeset_arrays(connector, crtc, &cand, blob.blob_id, initial_fb, w, h, src);
                             let valid = if planes_only {
@@ -3008,6 +3047,8 @@ mod kms {
     pub struct ImportedFb {
         pub fb_id: u32,
         pub handle: u32,
+        pub width: u32,
+        pub height: u32,
         pub fourcc: u32,
         pub modifier: u64,
     }
@@ -3075,7 +3116,7 @@ mod kms {
             }
         });
         match fb_res {
-            Ok(fb_id) => Ok(ImportedFb { fb_id, handle, fourcc: actual_fourcc, modifier }),
+            Ok(fb_id) => Ok(ImportedFb { fb_id, handle, width, height, fourcc: actual_fourcc, modifier }),
             Err(e) => {
                 let mut close = GemClose { handle, pad: 0 };
                 let _ = call(raw, GEM_CLOSE, &mut close);
@@ -3120,8 +3161,8 @@ mod kms {
         pub count_objs: usize,
         pub objs: [u32; 4],
         pub count_props: [u32; 4],
-        pub props: [u32; 8],
-        pub values: [u64; 8],
+        pub props: [u32; 16],
+        pub values: [u64; 16],
     }
 
     /// Builds atomic flip arrays with optional plane `IN_FENCE_FD` (only attached when `in_fence_fd >= 0` and the
@@ -3129,14 +3170,29 @@ mod kms {
     pub fn build_in_fence_flip_arrays(
         target: AtomicTarget,
         fb: u32,
+        width: u32,
+        height: u32,
         in_fence_fd: Option<RawFd>,
         in_fence_props: (Option<u32>, Option<u32>),
         fence_ptr: u64,
     ) -> InFenceFlipArrays {
         let mut out =
-            InFenceFlipArrays { count_objs: 0, objs: [0; 4], count_props: [0; 4], props: [0; 8], values: [0; 8] };
+            InFenceFlipArrays { count_objs: 0, objs: [0; 4], count_props: [0; 4], props: [0; 16], values: [0; 16] };
         let mut p_idx = 0usize;
         let valid_in = in_fence_fd.filter(|&fd| fd >= 0);
+
+        let push_source = |out: &mut InFenceFlipArrays, p_idx: &mut usize, source: SourceProps, x: u32, w: u32| {
+            for (prop, value) in [
+                (source.x, u64::from(x) << 16),
+                (source.y, 0),
+                (source.w, u64::from(w) << 16),
+                (source.h, u64::from(height) << 16),
+            ] {
+                out.props[*p_idx] = prop;
+                out.values[*p_idx] = value;
+                *p_idx += 1;
+            }
+        };
 
         // Primary (or left-half) plane
         out.objs[out.count_objs] = target.plane;
@@ -3144,6 +3200,12 @@ mod kms {
         out.values[p_idx] = fb as u64;
         p_idx += 1;
         let mut c0 = 1u32;
+        if let Some(source) = target.source.filter(|_| width > 0 && height > 0) {
+            let split = target.split_plane.is_some();
+            let source_w = if split { width / 2 } else { width };
+            push_source(&mut out, &mut p_idx, source, 0, source_w);
+            c0 += 4;
+        }
         if let (Some(fd), Some(prop)) = (valid_in, in_fence_props.0) {
             out.props[p_idx] = prop;
             out.values[p_idx] = fd as i64 as u64;
@@ -3160,6 +3222,11 @@ mod kms {
             out.values[p_idx] = fb as u64;
             p_idx += 1;
             let mut c1 = 1u32;
+            if let Some(source) = target.split_source.filter(|_| width > 0 && height > 0) {
+                let left_w = width / 2;
+                push_source(&mut out, &mut p_idx, source, left_w, width - left_w);
+                c1 += 4;
+            }
             if let (Some(fd), Some(r_prop)) = (valid_in, in_fence_props.1) {
                 out.props[p_idx] = r_prop;
                 out.values[p_idx] = fd as i64 as u64;
@@ -3191,6 +3258,8 @@ mod kms {
         raw: RawFd,
         target: AtomicTarget,
         fb: u32,
+        width: u32,
+        height: u32,
         in_fence_fd: Option<RawFd>,
         in_fence_props: (Option<u32>, Option<u32>),
         output: &mut Option<hdr::Output>,
@@ -3199,7 +3268,7 @@ mod kms {
         let mut fence_slot: i64 = -1;
         let wants_fence = target.uses_fence();
         let fence_ptr = if wants_fence { (&mut fence_slot as *mut i64) as u64 } else { 0 };
-        let mut arrays = build_in_fence_flip_arrays(target, fb, in_fence_fd, in_fence_props, fence_ptr);
+        let mut arrays = build_in_fence_flip_arrays(target, fb, width, height, in_fence_fd, in_fence_props, fence_ptr);
         let flags = match target.fence {
             AtomicFenceKind::CrtcSdeOutputFence { .. } | AtomicFenceKind::ConnRetireFence { .. } => {
                 ATOMIC_ALLOW_MODESET | ATOMIC_NONBLOCK
@@ -3259,7 +3328,7 @@ mod kms {
         let crtc_active = find_prop(&crtc_props, &format!("CRTC {crtc}"), "ACTIVE")?;
         let fence = pick_atomic_fence(connector, &conn_props, crtc, &crtc_props, crtc_active);
         let (plane, fb_prop, _) = discover_primary_plane(raw, crtc, crtc_idx, initial_fb)?;
-        let target = AtomicTarget { plane, fb_prop, split_plane: None, fence };
+        let target = AtomicTarget { plane, fb_prop, source: None, split_plane: None, split_source: None, fence };
         test_atomic_flip(raw, target, initial_fb)?;
         Ok(target)
     }
@@ -5484,7 +5553,7 @@ pub fn destroy_dma_buf(fb: ImportedFb) {
 
 /// Flips an imported DMA-BUF framebuffer onto the active DRM atomic plane(s) with an optional acquire `IN_FENCE_FD`,
 /// returning the commit's out-fence `sync_file` when provided by KMS. Never touches pixel memory on the CPU.
-pub fn flip_dma_buf(fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
+pub fn flip_dma_buf(fb: ImportedFb, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
     let d = DISPLAY.get().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotConnected, "display not init"))?;
     let m =
         d.drm.as_ref().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Unsupported, "DRM backend inactive"))?;
@@ -5500,9 +5569,180 @@ pub fn flip_dma_buf(fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> st
     };
     let raw = drm.fd.as_raw_fd();
     let in_fence_props = resolve_in_fence_props(raw, target);
-    let out = kms::atomic_flip_in_fence(raw, target, fb_id, in_fence_fd, in_fence_props, &mut drm.hdr, transfer)?;
+    let out = kms::atomic_flip_in_fence(
+        raw,
+        target,
+        fb.fb_id,
+        fb.width,
+        fb.height,
+        in_fence_fd,
+        in_fence_props,
+        &mut drm.hdr,
+        transfer,
+    )?;
+    BOOT_SPLASH_ACTIVE.store(false, Ordering::Release);
     crate::input::frame_shown();
     Ok(out)
+}
+
+/// Start the DRM-native OneiOS progress splash. It uses an existing spare dumb buffer and never allocates a second
+/// framebuffer or touches the guest's DMA-BUFs. The first successful guest flip retires it atomically.
+pub fn boot_splash_begin(step: u32, steps: u32, fraction_milli: u32, status: &str) -> bool {
+    BOOT_SPLASH_ACTIVE.store(true, Ordering::Release);
+    boot_splash_update(step, steps, fraction_milli, status)
+}
+
+pub fn boot_splash_update(step: u32, steps: u32, fraction_milli: u32, status: &str) -> bool {
+    if !BOOT_SPLASH_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(d) = DISPLAY.get() else { return false };
+    let Some(m) = d.drm.as_ref() else { return false };
+    let mut drm = lock_drm(m);
+    // A guest flip can win the DRM lock after the initial atomic check above. Do not then put a stale splash back
+    // over the guest's first frame.
+    if !BOOT_SPLASH_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    if drm.closed || drm.present != Present::Atomic || drm.bufs.is_empty() || drm.w == 0 || drm.h == 0 {
+        return false;
+    }
+    let idx = if drm.bufs.len() > 1 { (drm.chain.front + 1) % drm.bufs.len() } else { 0 };
+    let buf = &drm.bufs[idx];
+    clear_dumb_buf_parallel(buf);
+    let width = drm.w as usize;
+    let height = drm.h as usize;
+    let stride = drm.stride as usize;
+    let scale = (width.min(height) / 180).clamp(2, 10);
+    let track_w = width * 2 / 3;
+    let track_h = 8 * scale;
+    let left = (width - track_w) / 2;
+    let top = height / 2 + 28 * scale;
+    let done = if steps == 0 { 0 } else { (fraction_milli.min(1000) as usize * track_w / 1000).min(track_w) };
+    fill_rgb(buf, stride, width, height, left, top, track_w, track_h, [54, 54, 62]);
+    fill_rgb(buf, stride, width, height, left, top, done, track_h, [242, 242, 247]);
+    draw_small_text(buf, stride, width, height, "ONEIOS", width / 2, height / 2 - 76 * scale, scale, [242, 242, 247]);
+    let label = format!("{} / {}", step.min(steps), steps);
+    draw_small_text(buf, stride, width, height, &label, width / 2, top + track_h + 18 * scale, scale, [224, 224, 232]);
+    let percent = format!("{}%", fraction_milli.min(1000) / 10);
+    draw_small_text(buf, stride, width, height, &percent, width / 2, top - 28 * scale, scale, [242, 242, 247]);
+    let status: String = status.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(36).collect();
+    draw_small_text(buf, stride, width, height, &status, width / 2, top + track_h + 42 * scale, scale, [174, 174, 184]);
+    let Some(target) = drm.atomic else { return false };
+    match kms::atomic_flip_in_fence(drm.fd.as_raw_fd(), target, buf.fb, 0, 0, None, (None, None), &mut drm.hdr, 0) {
+        Ok(_) => {
+            drm.chain.front = idx;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether the DRM splash still owns the screen (until a guest frame succeeds).
+pub fn boot_splash_active() -> bool {
+    BOOT_SPLASH_ACTIVE.load(Ordering::Acquire)
+}
+
+fn fill_rgb(
+    buf: &DrmBuf,
+    stride: usize,
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    rgb: [u8; 3],
+) {
+    if buf.map.is_null() || w == 0 || h == 0 || x >= width || y >= height {
+        return;
+    }
+    let end_x = x.saturating_add(w).min(width);
+    let end_y = y.saturating_add(h).min(height);
+    for row in y..end_y {
+        // SAFETY: the dumb-buffer mapping covers `buf.len` bytes, and the checked row/column bounds stay inside it.
+        let line = unsafe { std::slice::from_raw_parts_mut(buf.map.add(row * stride + x * 4), (end_x - x) * 4) };
+        for px in line.chunks_exact_mut(4) {
+            px.copy_from_slice(&[rgb[2], rgb[1], rgb[0], 0xff]);
+        }
+    }
+}
+
+fn draw_small_text(
+    buf: &DrmBuf,
+    stride: usize,
+    width: usize,
+    height: usize,
+    text: &str,
+    center: usize,
+    y: usize,
+    scale: usize,
+    rgb: [u8; 3],
+) {
+    let chars: Vec<_> = text.chars().map(|c| c.to_ascii_uppercase()).collect();
+    let char_w = 4 * scale;
+    let start = center.saturating_sub(chars.len() * char_w / 2);
+    for (i, ch) in chars.iter().enumerate() {
+        let rows = match ch {
+            'A' => [2, 5, 7, 5, 5],
+            'B' => [6, 5, 6, 5, 6],
+            'C' => [3, 4, 4, 4, 3],
+            'D' => [6, 5, 5, 5, 6],
+            'E' => [7, 4, 6, 4, 7],
+            'F' => [7, 4, 6, 4, 4],
+            'G' => [3, 4, 5, 5, 3],
+            'H' => [5, 5, 7, 5, 5],
+            'I' => [7, 2, 2, 2, 7],
+            'J' => [1, 1, 1, 5, 2],
+            'K' => [5, 5, 6, 5, 5],
+            'L' => [4, 4, 4, 4, 7],
+            'M' => [5, 7, 7, 5, 5],
+            'N' => [5, 7, 7, 7, 5],
+            'O' => [2, 5, 5, 5, 2],
+            'P' => [6, 5, 6, 4, 4],
+            'Q' => [2, 5, 5, 3, 1],
+            'R' => [6, 5, 6, 5, 5],
+            'S' => [3, 4, 2, 1, 6],
+            'T' => [7, 2, 2, 2, 2],
+            'U' => [5, 5, 5, 5, 7],
+            'V' => [5, 5, 5, 5, 2],
+            'W' => [5, 5, 7, 7, 5],
+            'X' => [5, 5, 2, 5, 5],
+            'Y' => [5, 5, 2, 2, 2],
+            'Z' => [7, 1, 2, 4, 7],
+            ' ' => [0; 5],
+            '0' => [7, 5, 5, 5, 7],
+            '1' => [2, 6, 2, 2, 7],
+            '2' => [7, 1, 7, 4, 7],
+            '3' => [7, 1, 7, 1, 7],
+            '4' => [5, 5, 7, 1, 1],
+            '5' => [7, 4, 7, 1, 7],
+            '6' => [7, 4, 7, 5, 7],
+            '7' => [7, 1, 1, 1, 1],
+            '8' => [7, 5, 7, 5, 7],
+            '9' => [7, 5, 7, 1, 7],
+            '%' => [5, 1, 2, 4, 5],
+            '/' => [1, 1, 2, 4, 4],
+            _ => [0; 5],
+        };
+        for (row, bits) in rows.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (1 << (2 - col)) != 0 {
+                    fill_rgb(
+                        buf,
+                        stride,
+                        width,
+                        height,
+                        start + i * char_w + col * scale,
+                        y + row * scale,
+                        scale,
+                        scale,
+                        rgb,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Zeroes a KMS dumb buffer to solid black (`0x00`, BGRX/XRGB) in parallel strips across worker threads so lock/blank
@@ -5556,7 +5796,7 @@ pub fn blank_dumb_fb(wait_fence: Option<RawFd>) -> Option<OwnedFd> {
         drm.damage_epoch = drm.damage_epoch.wrapping_add(1);
         let fb = drm.bufs[idx].fb;
         let raw = drm.fd.as_raw_fd();
-        match kms::atomic_flip_in_fence(raw, target, fb, None, (None, None), &mut drm.hdr, 0) {
+        match kms::atomic_flip_in_fence(raw, target, fb, 0, 0, None, (None, None), &mut drm.hdr, 0) {
             Ok(out) => return out,
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => (raw, target, fb),
             Err(_) => return None,
@@ -5574,7 +5814,7 @@ pub fn blank_dumb_fb(wait_fence: Option<RawFd>) -> Option<OwnedFd> {
     if drm.closed || drm.present != Present::Atomic {
         return None;
     }
-    kms::atomic_flip_in_fence(raw, target, fb, None, (None, None), &mut drm.hdr, 0).ok().flatten()
+    kms::atomic_flip_in_fence(raw, target, fb, 0, 0, None, (None, None), &mut drm.hdr, 0).ok().flatten()
 }
 
 /// Restores the DRM plane(s) back to a clean solid-black dumb framebuffer so imported DMA-BUF framebuffers can be
@@ -6568,9 +6808,17 @@ pub fn close() {
                 if let (Some(target), Some(buf)) = (drm.atomic, drm.bufs.first()) {
                     let fb = buf.fb;
                     clear_dumb_buf_parallel(buf);
-                    if let Err(e) =
-                        kms::atomic_flip_in_fence(drm.fd.as_raw_fd(), target, fb, None, (None, None), &mut drm.hdr, 0)
-                    {
+                    if let Err(e) = kms::atomic_flip_in_fence(
+                        drm.fd.as_raw_fd(),
+                        target,
+                        fb,
+                        0,
+                        0,
+                        None,
+                        (None, None),
+                        &mut drm.hdr,
+                        0,
+                    ) {
                         loge!("display: KMS HDR restore failed before DROP_MASTER: {e}");
                     }
                 }
@@ -6601,11 +6849,13 @@ mod scanout_kms_tests {
         let single = AtomicTarget {
             plane: 31,
             fb_prop: 10,
+            source: None,
             split_plane: None,
+            split_source: None,
             fence: AtomicFenceKind::CrtcOutFence { crtc: 41, prop: 99 },
         };
         // Without acquire fence: only FB_ID and OUT_FENCE_PTR.
-        let a0 = kms::build_in_fence_flip_arrays(single, 77, None, (Some(55), None), 0x1234);
+        let a0 = kms::build_in_fence_flip_arrays(single, 77, 0, 0, None, (Some(55), None), 0x1234);
         assert_eq!(a0.count_objs, 2);
         assert_eq!(&a0.objs[..2], &[31, 41]);
         assert_eq!(&a0.count_props[..2], &[1, 1]);
@@ -6613,7 +6863,7 @@ mod scanout_kms_tests {
         assert_eq!(&a0.values[..2], &[77, 0x1234]);
 
         // With acquire fence fd=12: FB_ID + IN_FENCE_FD on plane 31, OUT_FENCE_PTR on CRTC 41.
-        let a1 = kms::build_in_fence_flip_arrays(single, 77, Some(12), (Some(55), None), 0x1234);
+        let a1 = kms::build_in_fence_flip_arrays(single, 77, 0, 0, Some(12), (Some(55), None), 0x1234);
         assert_eq!(a1.count_objs, 2);
         assert_eq!(&a1.objs[..2], &[31, 41]);
         assert_eq!(&a1.count_props[..2], &[2, 1]);
@@ -6624,10 +6874,12 @@ mod scanout_kms_tests {
         let split = AtomicTarget {
             plane: 31,
             fb_prop: 10,
+            source: None,
             split_plane: Some((32, 20)),
+            split_source: None,
             fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 41, prop: 88 },
         };
-        let a2 = kms::build_in_fence_flip_arrays(split, 91, Some(15), (Some(55), Some(66)), 0x5678);
+        let a2 = kms::build_in_fence_flip_arrays(split, 91, 0, 0, Some(15), (Some(55), Some(66)), 0x5678);
         assert_eq!(a2.count_objs, 3);
         assert_eq!(&a2.objs[..3], &[31, 32, 41]);
         assert_eq!(&a2.count_props[..3], &[2, 2, 1]);
@@ -6670,7 +6922,9 @@ mod scanout_kms_tests {
         let single = AtomicTarget {
             plane: 31,
             fb_prop: 10,
+            source: None,
             split_plane: None,
+            split_source: None,
             fence: AtomicFenceKind::CrtcOutFence { crtc: 41, prop: 99 },
         };
         let (count, objs, counts, props, vals) = kms::build_test_only_flip_arrays(single, 77);
@@ -6683,7 +6937,9 @@ mod scanout_kms_tests {
         let split = AtomicTarget {
             plane: 31,
             fb_prop: 10,
+            source: None,
             split_plane: Some((32, 20)),
+            split_source: None,
             fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 41, prop: 88 },
         };
         let (count, objs, counts, props, vals) = kms::build_test_only_flip_arrays(split, 91);
@@ -6703,7 +6959,9 @@ mod scanout_kms_tests {
         let split = AtomicTarget {
             plane: 31,
             fb_prop: 10,
+            source: None,
             split_plane: Some((32, 20)),
+            split_source: None,
             fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 41, prop: 88 },
         };
         let single = AtomicTarget { split_plane: None, ..split };

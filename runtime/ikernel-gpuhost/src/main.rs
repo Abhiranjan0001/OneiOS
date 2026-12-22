@@ -352,6 +352,8 @@ struct CliArgs {
     mode_height: u32,
     /// Degrees clockwise the guest's picture is turned on the panel (0, 90, 270).
     scanout_turn: u32,
+    /// Optional physical scanout-buffer mode, independent of the guest's logical display mode.
+    scanout_mode: Option<(u32, u32)>,
     scanout_images: usize,
     scanout_modifier: Option<u64>,
     surface_ram_mib: u64,
@@ -400,6 +402,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
     let mut mode_width = 1170u32;
     let mut mode_height = 2532u32;
     let mut scanout_turn = 0u32;
+    let mut scanout_mode = None;
     let mut surface_ram_mib = 1024u64;
     let mut driver: Option<String> = None;
     let mut envs = Vec::new();
@@ -446,6 +449,13 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
                     "270" => 270,
                     _ => return Err(ParseError::Message("--scanout-turn takes 0, 90 or 270".into())),
                 };
+            }
+            "--scanout-mode" if i + 1 < args.len() => {
+                i += 1;
+                let Some(mode) = parse_mode(&args[i]) else {
+                    return Err(ParseError::Message("--scanout-mode takes WxH with nonzero dimensions".into()));
+                };
+                scanout_mode = Some(mode);
             }
             "--mode" if i + 1 < args.len() => {
                 let Some((w, h)) = parse_mode(&args[i + 1]) else {
@@ -511,6 +521,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
         mode_width,
         mode_height,
         scanout_turn,
+        scanout_mode,
         scanout_images,
         scanout_modifier,
         surface_ram_mib,
@@ -523,7 +534,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
 fn print_usage() {
     eprint!(
         "usage: gpu-host [-v] [--trace|--trace-draws] [--scanout SOCKET [--scanout-images N] [--scanout-modifier HEX] | --display RELAY]\n\
-         \x20               [--mode WxH] [--surface-ram MiB] [--no-batch] [--no-frame-hint] [--driver DIR] SOCKET\n\
+         \x20               [--mode WxH] [--scanout-mode WxH] [--surface-ram MiB] [--no-batch] [--no-frame-hint] [--driver DIR] SOCKET\n\
          \x20 SOCKET                 \"@name\" is a socket in the abstract namespace\n\
          \x20 --surface-ram N        the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n\
          \x20                        every surface is copied)\n\
@@ -645,8 +656,9 @@ fn main() {
     threads::install();
 
     // The scanout's buffers are the panel's mode. Its sides are the guest's exchanged where the picture is turned.
-    let (panel_width, panel_height) =
-        if cli.scanout_turn == 0 { (cli.mode_width, cli.mode_height) } else { (cli.mode_height, cli.mode_width) };
+    let (panel_width, panel_height) = cli.scanout_mode.unwrap_or_else(|| {
+        if cli.scanout_turn == 0 { (cli.mode_width, cli.mode_height) } else { (cli.mode_height, cli.mode_width) }
+    });
     let scanout = matches!(cli.display, DisplayMode::Scanout(_));
     let display: Option<Arc<DisplayOut>> = match cli.display {
         DisplayMode::None => None,
@@ -669,7 +681,10 @@ fn main() {
         std::process::exit(1);
     }
     let diagnostic_display = display.as_ref().map(Arc::downgrade);
-    let host = Host::new(HostConfig { scanout_turn: cli.scanout_turn, ..cli.host }, say);
+    let host = Host::new(
+        HostConfig { mode_width: cli.mode_width, mode_height: cli.mode_height, scanout_turn: cli.scanout_turn, ..cli.host },
+        say,
+    );
     let _ = LIVE_HOST.set(Arc::downgrade(&host));
     if HINTS_CLOSED.load(Ordering::Acquire) {
         host.close_frame_hint();
@@ -820,6 +835,8 @@ mod tests {
             "--scanout",
             "@oneios-scanout",
             "--mode",
+            "2560x1182",
+            "--scanout-mode",
             "1440x3120",
             "--scanout-images",
             "6",
@@ -829,7 +846,8 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(cli.display, DisplayMode::Scanout(scanout::Address::Abstract("oneios-scanout".into())));
-        assert_eq!((cli.mode_width, cli.mode_height), (1440, 3120));
+        assert_eq!((cli.mode_width, cli.mode_height), (2560, 1182));
+        assert_eq!(cli.scanout_mode, Some((1440, 3120)));
         assert_eq!(cli.scanout_images, 6);
         assert_eq!(cli.scanout_modifier, Some(0x0500_0000_0000_0001));
         assert_eq!(cli.surface_ram_mib, 1024);

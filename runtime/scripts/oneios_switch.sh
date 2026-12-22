@@ -204,6 +204,21 @@ screen() { # <title|status> <text>
 # Starts the screen (the session only). The renderer gets 3 s for its first
 # frame; with or without one the switch goes on.
 bootui_begin() {
+    # iKernel's DRM takeover has a native KMS boot splash in xnuhost. SurfaceControl cannot survive its composer stop.
+    if [ "$ENGINE" = ikernel ] && [ "$DISPLAY_BACK" = drm ]; then
+        mkdir -p "$BOOTUI" || { echo "Boot screen: cannot create native status directory"; return 0; }
+        boot_gen="$(date +%s)-$$"
+        printf '%s\n' "$boot_gen" > "$BOOTUI/generation"
+        rm -f "$BOOTUI/stop" "$BOOTUI/ready" "$BOOTUI/progress" "$BOOTUI/next"
+        printf '1\n' > "$BOOTUI/verbose"
+        printf 'iOS 27 / macOS\n' > "$BOOTUI/system_name"
+        printf 'Starting OneiOS\n' > "$BOOTUI/title"
+        printf 'Starting iKernel\n' > "$BOOTUI/status"
+        printf '1 %s 0.000\n' "$BOOT_STEPS" > "$BOOTUI/progress"
+        printf '%s\n' "$(stage_name 2)" > "$BOOTUI/next"
+        echo "Boot screen: native DRM status ready"
+        return 0
+    fi
     [ "$SMODE" = takeover ] && [ "$DISPLAY_BACK" = drm ] && { echo "Boot screen: off (display=drm in takeover)"; return 0; }
     [ "${ONEIOS_BOOTUI:-1}" != 0 ] || { echo "Boot screen: off (ONEIOS_BOOTUI=0)"; return 0; }
     for f in boot_status.sh OneOSBootStatus.dex oneos_boot_icon.png; do
@@ -900,7 +915,11 @@ macos_ikernel_root_detect() {
     case "$_mr" in
         "$STAGE"/*) _mhost="$_mr" ;;
         /data/local/tmp/oneios/*) _mhost="$STAGE/${_mr#/data/local/tmp/oneios/}" ;;
-        /data/*) _mhost="$STAGE/${_mr#/data/}" ;;
+        /data/*)
+            _stage_path="$STAGE/${_mr#/data/}"
+            if [ -d "$_stage_path" ]; then _mhost="$_stage_path"
+            elif [ -n "$T" ]; then _mhost="$T$_mr"
+            else _mhost="$_mr"; fi ;;
         /*)
             if [ -n "$T" ]; then
                 case "$_mr" in "$T"/*) _mhost="$_mr" ;; *) _mhost="$T$_mr" ;; esac
@@ -2145,7 +2164,10 @@ case "$MODE" in
         if [ "$ENG" = ikernel ]; then
             export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=ikernel ONEIOS_ENGINE=ikernel ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
                    ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
+            # The DRM-native boot splash reads only root-owned, bounded status files from the switch feeder.
+            export ONEIOS_BOOT_STATUS_DIR=/data/control/bootui
         else
+            unset ONEIOS_BOOT_STATUS_DIR
             export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=takeover ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
                    ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
         fi

@@ -70,6 +70,12 @@ oneios-tool build ikernel guest --guest-parts netbench
   input helper under `out/ikernel/guest-mac/` (optionally staged into `lib/guest-mac/` in the
   runtime package). Use `oneios-tool phone ikernel prepare-macos [--ipsw PATH_OR_URL] [--root /data/ikernel-macos-root] [--scratch /data/ikernel-macos-scratch] [--guest-mac DIR] [--force]`
   to install `MacBookAir10,1` (`26B131`) into an isolated root without touching `ikernel-root` or `image/`.
+  On macOS build hosts, the Android GPU library build uses the NDK's `llvm-ar` and `llvm-ranlib` for Cargo and
+  jemalloc's Autoconf build; Apple's host archiver cannot create a usable archive from Android ELF members. Its
+  NDK-archive cache is separate from older output containing an empty jemalloc archive, and jemalloc's Autoconf
+  `ranlib` cache is set to the NDK tool.
+  The macOS `bundle-mac` output ad-hoc signs the complete bundle; its wire-version marker lives in
+  `Contents/Resources` so codesign seals it.
   `camera-zoom` is a signed Camera.app-only zoom-stop shim; V54 preparation installs it only after reading a matching `SM-S948*` Android model on 24B156, and skips it on other models or builds. The [camera provider](../../docs/port-handoff/boot39-camera.md)
   supplies the per-stream rear configuration. Build the [Island dylib and companion](../../docs/port-handoff/island-boot39.md)
   together when updating layout controls.
@@ -814,7 +820,7 @@ exists or where ours is measured to be faster; each such part says why in its mo
 | `clap` 4 (derive) | every tool's command line. Each crate defines its arguments (`Cli` or `Command`); `crates/oneios-tool/src/main.rs` puts them under one command, so `oneios-tool --help` and `oneios-tool TOOL --help` list everything |
 | `csv`, `serde_json`, `chrono`, `uuid`, `regex` | `ioslog`'s CSV and JSON lines (the same crates `unifiedlog_iterator` writes them with), times, `--grep` |
 | `tracing-subscriber` | `ioslog -v`: the decoder's warnings on stderr |
-| `simple_asn1`, `lzfse_rust` | `image im4p`: the IM4P container (DER) and its LZFSE payload; the LZFSE and LZVN kinds of compressed APFS files |
+| `simple_asn1`, `lzfse_rust`, `lzvn-core` 0.1.3 (Apache-2.0) | `image im4p`: the IM4P container (DER) and its LZFSE payload; the LZFSE and LZVN kinds of compressed APFS files. `lzvn-core` stops at the raw LZVN end opcode and accepts APFS's trailing block padding |
 | `aes` 0.8, `ctr` 0.9, `hkdf` 0.12, `hmac` 0.12 (RustCrypto, on `sha2` 0.10 with its `asm`) | `image aea-decrypt`: the AEA archive's key schedule (HKDF-SHA256), its MACs (HMAC-SHA256) and AES-256-CTR |
 | `hpke` 0.12 (rozbb/rust-hpke, features `alloc`, `p256`), `p256` 0.13 (`pkcs8`, `pem`) | `image aea-decrypt`: the archive key out of Apple's key service's answer (RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256), AES-256-GCM), the service's PKCS#8 PEM key. 0.12, not 0.15: the same RustCrypto generation as the crates above (one AES, SHA-2 and HMAC in the binary, not two) |
 | `plist` | `image tweaks`: every property list the root tweaks read and write, binary and XML (`oneios-tweaks/src/plist.rs`: the crate's reader and writers, since 2026-11-21); `prelink roots` and `emit`: reading the kernelcache's `__PRELINK_INFO` (written back by hand: below) |
@@ -1709,10 +1715,11 @@ set is not where the script looks; `apfs-info` and `apfs-owners` of its three im
 binary from before instead, six outputs the same to the byte); macOS (no Mac on the box).
 
 **Compressed files (decmpfs)** are read since the third Linux round (`apfs/decmpfs.rs`): the inline kinds and the
-resource-fork kinds of zlib (3, 4; `flate2`), LZVN (7, 8), stored (9, 10), LZFSE (11, 12; `lzfse_rust`) and
-**LZBITMAP (13, 14; the `zbitmap` crate)**, which is what iOS 27 uses for most files (869 of the AppOS image's 930
-compressed files). No decoder is ours: a decmpfs LZVN stream is a bare LZVN payload, which `lzfse_rust` decodes
-once it is given the 12-byte header of an LZFSE stream's `bvxn` block and the end mark. A resource fork is an
+resource-fork kinds of zlib (3, 4; `flate2`), LZVN (7, 8; `lzvn-core`), stored (9, 10), LZFSE (11, 12;
+`lzfse_rust`) and **LZBITMAP (13, 14; the `zbitmap` crate)**, which is what iOS 27 uses for most files (869 of the
+AppOS image's 930 compressed files). `lzvn-core` stops at the LZVN end opcode and accepts trailing bytes in real
+APFS chunks; wrapping them in `lzfse_rust`'s strict `bvxn` stream decoder rejected those macOS chunks.
+A resource fork is an
 attribute kept in a data stream of its own, which the reader now follows; a compressed file's size is its plain
 size (from the attribute's header), as apfs-fuse shows it.
 

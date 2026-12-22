@@ -596,6 +596,12 @@ oneios-tool build ikernel ref [--src DIR]                        # C++ reference
 | `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on a macOS host) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, optional `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
+On macOS hosts, Android GPU builds use the NDK's `llvm-ar` and `llvm-ranlib` for Cargo and jemalloc's Autoconf
+build. Apple's host archiver cannot create a usable archive from Android ELF members. The dedicated
+`gpu/cargo-reims-ndk-archive-v3` cache prevents Cargo from reusing an older empty jemalloc archive; jemalloc's
+Autoconf `ranlib` cache is explicitly pointed at the NDK tool. The macOS `bundle-mac` step ad-hoc signs the complete
+`reims-graphics.bundle`; the macOS marker lives in `Contents/Resources` so the bundle signature seals it.
+
 On Linux, `metaltri`, `metalsurf`, `metalfetch`, `metalblur`, `metalroute` and `metalxr` carry the pinned
 `metaltri.metal` source in `__DATA,__oneios_msl`. The guest compiles it with Metal when
 the test runs. Xcode is unnecessary for this build. Set `IOS_METALLIB=FILE` to use
@@ -684,8 +690,8 @@ oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input
 export ANDROID_SERIAL=SERIAL
 oneios-tool phone ikernel prepare-macos \
   [--ipsw PATH_OR_URL] \
-  [--root /data/ikernel-macos-root] \
-  [--scratch /data/ikernel-macos-scratch] \
+  [--root /data/local/tmp/oneios/ikernel-macos-root] \
+  [--scratch /data/local/tmp/oneios/ikernel-macos-scratch] \
   [--guest-mac out/ikernel/guest-mac] \
   [--force]
 

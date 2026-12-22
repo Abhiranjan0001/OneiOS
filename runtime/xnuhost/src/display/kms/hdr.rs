@@ -136,7 +136,7 @@ pub(crate) fn check(raw: RawFd, target: AtomicTarget, fb: u32, output: Output) -
         if output.caps & transfer == 0 {
             continue;
         }
-        let mut a = build_in_fence_flip_arrays(target, fb, None, (None, None), 0);
+        let mut a = build_in_fence_flip_arrays(target, fb, 0, 0, None, (None, None), 0);
         // No completion fence for a check. Only the planes and connector participate.
         a.count_objs -= 1;
         a.count_props[a.count_objs] = 0;
