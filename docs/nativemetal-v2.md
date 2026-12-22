@@ -306,7 +306,15 @@ four conversions, `_RB4` at 256 x 256, 544 x 544 and 544 x 256, chroma plane at 
 bytes): no 542 refusal and no refused dispatch over the whole boot, well under the cap. So the op=11 failures are gone
 with iKernel `bbe14723`. Both planes use codes 0 to 255. A chroma plane that reaches 0 and 255 is unusual for
 Y'CbCr, so `_RB4` may hold G and R/B rather than luma and chroma; the log now also counts sampled pixels that are
-grey under either reading, to settle it. Bench: 20.6 busy fps, worst gap 46.2 s, SoC max 65.9 C. (iOS's logd did not
+grey under either reading, to settle it.
+
+It is settled (bundle `97041435`, eight surfaces): for the 544 x 256 surface 2842 of 2886 sampled pixels have equal
+codes in both planes and none a chroma of 128; across all eight, grey under the RGB reading outnumbers grey under
+Y'CbCr by over 1000 to 1. So `_RB4` is RGB, the first plane G and the second R and B; the order R then B follows the
+fourcc's name and is not checked against a picture. The patch now copies the channels for `_RB` surfaces and keeps the
+BT.709 conversion for CoreVideo Y'CbCr fourccs. Bench of that run: 23.4 busy fps, worst gap 38.6 s, SoC max 64.7 C.
+
+Bench of the first CPU run: 20.6 busy fps, worst gap 46.2 s, SoC max 65.9 C. (iOS's logd did not
 write this bundle's uuidtext; it was rebuilt from the binary's `__cstring` and `__oslogstring` to read the log.)
 
 Bench of the `_RB4`-refusing run (still refusing): 32.4 busy fps, worst gap 19.3 s, SoC max 76.1 C; no dispatch
