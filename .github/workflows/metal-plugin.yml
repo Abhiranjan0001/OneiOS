@@ -79,8 +79,11 @@ jobs:
         run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
       - name: Install Linux iOS cross-build dependencies
         if: runner.os == 'Linux'
+        timeout-minutes: 15
         run: |
           set -euo pipefail
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' |
+            sudo tee /etc/apt/apt.conf.d/80-oneios-retries > /dev/null
           sudo apt-get update -qq
           sudo apt-get install -y clang-19 llvm-19 libclang-19-dev libblocksruntime-dev libbsd-dev uuid-dev ninja-build jq
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
@@ -369,10 +372,13 @@ jobs:
           echo "Using target $ONEIOS_METAL_TARGET with $hooks"
       - name: Install Linux Metal cross-build dependencies
         if: runner.os == 'Linux'
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/metal-llvm.gpg
           echo 'deb [signed-by=/usr/share/keyrings/metal-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/metal-llvm.list
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' |
+            sudo tee /etc/apt/apt.conf.d/80-oneios-retries > /dev/null
           sudo apt-get update -qq
           sudo apt-get install -y llvm-22 clang-19 llvm-19 libclang-19-dev libblocksruntime-dev libbsd-dev uuid-dev patchelf \
             ninja-build glslang-tools glslc spirv-tools bison flex python3-venv

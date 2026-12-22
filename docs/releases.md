@@ -696,6 +696,11 @@ and `out/nativemetal/mesa-ios27`; `build_nativemetal.rs` reuses the Mesa librari
 cross file match its `.oneios-mesa-built` stamp. The V2 builder runs every step to its end and reports all failures
 together (Mesa, the Rust FFI, every C++/Objective-C++ unit). The artifact is `NativeAdrenoMetal-24C69-nativemetal`; it
 is not in the runtime package.
+`tab-s9-ipados.yml` ignores pushes that touch only Markdown, `docs/`, NativeMetal V2's files
+(`userland/metal/nativemetal/**`, `userland/nativemetal-v2/**`, their two workflows) or `scripts/wsl-precheck.sh`:
+none of its jobs uses them, and a V2 change is built by `nativemetal-v2.yml`. Run it by hand when a runtime package is
+wanted anyway. `metal-plugin.yml`'s apt steps retry a download five times with a 30 s timeout and stop after 15 min,
+since a stalled `apt.llvm.org` once held a V2 build for 33 minutes.
 `.github/scripts/reims-guest-cache.sh` hashes the guest producer and its source and signing inputs, including the
 shared Rust CLI and the pinned iKernel source. Unrelated Android host runtime edits do not change the key.
 Only a fresh build whose Xcode, iPhoneOS SDK and Rust build IDs match the script's pin can seed the cache. If the

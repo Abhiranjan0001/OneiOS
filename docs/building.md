@@ -772,6 +772,26 @@ times the Mac's container) and the task layer has no seccomp filter under qemu-u
 `hz / 24 MHz` ticks on a counter faster than 24 MHz (qemu's is 1 GHz): before, every p50/p90/p99 under qemu read
 4095 ns, the table's last tick.
 
+### Pre-push checks in WSL (Windows)
+
+`scripts/wsl-precheck.sh` runs, in WSL's Ubuntu, the checks a push would otherwise fail in CI: the repo checks
+(`check-tracked-files.sh`, `check-invariants.sh`, `bash -n` on every script) and NativeMetal V2's pm4 emitter test
+over the UniXNU-NativeMetal pin with `userland/metal/nativemetal/patches` applied in order, as the `pm4-emitter-test`
+job does. `--rust` adds `cargo fmt --check` on `runtime` and `tools/oneios-tool` and the iKernel unit tests. It checks
+the committed HEAD, checked out with LF line endings under `~/oneios-check` (CRLF scripts of a Windows checkout do not
+run under bash); clones and build outputs stay there too.
+
+```sh
+# once, as root in WSL, then rustup for the WSL user
+apt-get install -y build-essential pkg-config git ca-certificates
+curl https://sh.rustup.rs | sh -s -- -y --profile minimal && ~/.cargo/bin/rustup component add rustfmt
+# before a push
+wsl -e bash -lc 'cd "/mnt/c/<path>/OneiOS" && scripts/wsl-precheck.sh [--rust]'
+```
+
+The first run took 2 min 37 s on a 2-core i3-1115G4 with 6 GB for WSL (clone included), and with `--rust` 2 min 25 s
+(468 iKernel tests); the bundle itself is still built by CI, which is faster than such a laptop.
+
 ### The host tests from a Mac
 
 The host tests are Linux tests (binderfs, udmabuf, user namespaces, glibc): `runtime/tests/host.sh` refuses to start

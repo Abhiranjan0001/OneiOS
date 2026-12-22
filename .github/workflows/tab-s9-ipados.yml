@@ -8,6 +8,16 @@ on:
   push:
     branches:
       - native-runtime/ikernel-rust
+    # Pushes that touch only docs or NativeMetal V2 (built and tested by nativemetal-v2.yml; nothing here uses it) skip
+    # this pipeline; run it by hand (workflow_dispatch) when a runtime package is wanted anyway.
+    paths-ignore:
+      - '**/*.md'
+      - docs/**
+      - userland/metal/nativemetal/**
+      - userland/nativemetal-v2/**
+      - .github/workflows/nativemetal-v2.yml
+      - .github/workflows/nativemetal-kgsl.yml
+      - scripts/wsl-precheck.sh
   workflow_dispatch:
     inputs:
       mac_image:
