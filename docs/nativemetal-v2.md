@@ -357,7 +357,7 @@ shows SpringBoard's `CaptureScreen` taking 12 ms and one snapshot, and no error 
 (`org.unixnu.nativemetal`) in that window. V2's IOSurface counters (`ios_rej=7/0/0/0`) count surfaces it does not
 cache, not failed imports. Not fixed yet.
 
-### Submits no longer wait for the GPU (2026-12-22, built and host-tested, not yet on the tablet)
+### Submits no longer wait for the GPU (2026-12-22, booted on the tablet)
 
 Reading the code behind those fence waits showed two places where backboardd's V2 client was serialised:
 
@@ -407,4 +407,16 @@ with the earlier host; the iKernel before it had none. `free_bo` (and closing a 
 to have retired, and checked without waiting: with submits that no longer wait for the GPU, a buffer freed right
 after its last frame found the GPU busy. V2 then keeps the buffer's GPU address taken, or reuses it while the old
 buffer is still mapped there (stale or missing textures, a guess for the glass and dock artifacts). Now the free
-waits up to a second for that work to retire (`IDLE_WAIT_NS`, `native_adreno_kgsl.rs`).
+waits up to a second for that work to retire (`IDLE_WAIT_NS`, `native_adreno_kgsl.rs`). On the tablet (GPU host
+`7f7d6976`): 0 refusals in 1264 submits, and iOS's own screenshot of the Home Screen is drawn (it was white before).
+
+### Garbage in the glass and `RB_CCU_CNTL` (2026-12-23)
+
+The owner photographed Calculator's mode menu under V2 with its blurred background full of blocks of other
+pictures (the menu's text drawn right), and the rotation half done: Spotlight and the keyboard turned to landscape
+over a Home Screen left in portrait. The session's logs were clean (no refusal, no failed submit), but the kernel's
+had 133 `kgsl kgsl-3d0: CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x10008e07` in ten minutes: a write to
+`RB_CCU_CNTL` (0x8e07, a register command streams may write: `CMD_REGS<A7XX>`) that the GPU's command processor
+could not complete. V2 writes it in each IB1's static init while both threads (`CP_SET_THREAD_BOTH`) are selected;
+the render-backend register belongs to BR. Patch 0009 writes it on BR alone. Whether the faulted writes caused the
+garbage is what the next tablet run shows (the error count, and the menu).

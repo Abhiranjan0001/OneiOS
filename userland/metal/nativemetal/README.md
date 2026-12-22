@@ -57,6 +57,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    CoreVideo Y'CbCr fourccs with BT.709 and the fourcc's range, instead of being refused. The first eight conversions are logged with
    the range of the stored codes and how many sampled pixels are grey read either as G + R/B planes or as Y'CbCr
    (`two-plane RGB texture converted: ... grey_as_rgb=N grey_as_ycc=N`).
+9. `0009-pm4-ccu-cntl-on-br.patch`: the IB1 static init writes `RB_CCU_CNTL` (0x8e07) on the BR thread alone,
+   after its switch from `CP_SET_THREAD_BOTH`, behind its own `CP_WAIT_FOR_IDLE`. Written on both threads it was a
+   KGSL `CP: AHB bus error` (`CP_RL_ERROR_DETAILS_0 0x10008e07`) on the Tab S9's Adreno 740.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
