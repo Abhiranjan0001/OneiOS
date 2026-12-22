@@ -643,6 +643,16 @@ networks on 24A446, so its join details are the ones used) and iOSPlus10's 20H39
 - The regulatory country (51 COUNTRY_CODE) is the Country element of the strongest network of the last scan that
   has one (the host's station finds it and sends it in `OW_STATE`); "XX" until a scan.
 
+### Measuring the speed: `oneios-tool phone wifi speed` (2026-12-12, key map not calibrated)
+
+`oneios-tool phone wifi speed OUT [--seconds 45]` opens fast.com in iOS's Safari by taps (Home, the Safari icon at
+`--safari X Y`, default 38 92 percent, the address bar, the keyboard's letters, Go), then reads wlan0's
+`statistics/rx_bytes` and `tx_bytes` on the phone once a second. `OUT/speed.tsv` has each second's Mbit/s each way,
+`summary.txt` the peak and the mean over the busy seconds (above a tenth of the peak), `wifi.log` xnuhost's `wifi:` lines
+written during the run (drops, ring waits) and `fast.png` the screen at the end. `--no-open` only measures (fast.com
+already open). The keyboard's tap positions in `crates/oneios-phone/src/speed.rs` are estimates not yet checked on the
+phone: check `fast.png` and the typed address before trusting a run. Not run on the phone yet.
+
 ### The host bridge (`runtime/bridges/wifi`)
 
 | File | What |
