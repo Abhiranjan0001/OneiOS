@@ -30,3 +30,26 @@ jobs:
     secrets:
       xtool_sdk_url: ${{ secrets.TAB_S9_XTOOL_URL }}
       xtool_sdk_key: ${{ secrets.TAB_S9_XIP_KEY }}
+  # pm4-a740's own emitter test over the pin with OneiOS's patches applied in order (upstream's compile flags, from
+  # rust/harness-host/build.rs), so a patch to the emitter is tested before the bundle reaches the tablet.
+  pm4-emitter-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pinned UniXNU/NativeMetal with OneiOS's patches
+        run: |
+          set -euo pipefail
+          scripts/setup/get-references.sh UniXNU-NativeMetal
+          git -C external/UniXNU-NativeMetal -c user.name=ci -c user.email=ci@localhost am -q \
+            "$PWD"/userland/metal/nativemetal/patches/*.patch
+      - name: Build and run pm4_a740_test
+        working-directory: external/UniXNU-NativeMetal
+        run: |
+          set -euo pipefail
+          P=cpp/pm4-a740
+          c++ -std=c++20 -O1 -g -Wno-missing-field-initializers \
+            -Ischema/include -I$P/include -I$P/third_party/mesa-registers/generated \
+            $P/src/ib_writer.cpp $P/src/emitter.cpp $P/src/sysmem_3d.cpp $P/src/gmem_a740.cpp \
+            $P/src/ubwc_a740.cpp $P/src/descriptors_a740.cpp $P/tests/pm4_a740_test.cpp -o pm4_a740_test
+          ./pm4_a740_test
