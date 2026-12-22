@@ -286,16 +286,22 @@ textures of 544 x 544, 544 x 256 and 256 x 256: Metal format 542 is Apple's two-
 27.5 s, SoC max 67.8 C.
 
 Patch `0008-v2-two-plane-rgb-iosurface-textures.patch` takes these formats. A740's sampler has no conversion for
-them (only `R8_G8B8_2PLANE_420` returning raw codes), so V2 views the luma plane as R8 and the chroma plane as RG8,
-and one compute dispatch writes an RGBA8Unorm texture, BT.709 like Reims, video or full range from the surface's
-fourcc. It runs once per import and waits for completion, since the texture can be sampled from another queue right
-away. Limit: a surface written after import is not converted again; the surfaces seen are read-only in backboardd
+them (only `R8_G8B8_2PLANE_420` returning raw codes), so V2 converts the luma and chroma planes into an RGBA8Unorm
+texture at import, BT.709 like Reims, video or full range from the surface's fourcc, in parallel row bands
+(`dispatch_apply`). Limit: a surface written after import is not converted again; the surfaces seen are read-only in backboardd
 (likely decoded images). Compressed `&...` fourccs are still refused (`two_plane_rgb_fourcc`).
 
 First run (bundle `2d1c1ca9`): all 95 surfaces were refused as `two_plane_rgb_fourcc rc=1599226420`, fourcc
 `_RB4` (0x5F524234), not a CoreVideo `444v`/`444f`. It is CoreAnimation's own surface type for these formats, so the
 patch now reads `_RB0`/`_RB2`/`_RB4` as full-range planes and logs the range of the stored codes, to confirm the range
-on the next run. Bench of that run (still refusing): 32.4 busy fps, worst gap 19.3 s, SoC max 76.1 C; no dispatch
+on the next run.
+
+The first form of the patch converted with a compute kernel compiled from source at the first import and waited for
+it. With it (bundle `b744f9d9`) backboardd stopped at its first import, 13 s into boot: its log ends there, no frame
+reached the panel in two bench runs, and V2 logged neither a conversion nor an error, so the source compile or the
+wait never returned. The conversion is now done on the CPU as above, with no compiler and no GPU wait.
+
+Bench of the `_RB4`-refusing run (still refusing): 32.4 busy fps, worst gap 19.3 s, SoC max 76.1 C; no dispatch
 refusals and no `MTLBinaryArchive` error other than the one at start.
 
 **Screenshots under V2.** The PNG iOS writes is not white but empty: every pixel 0 with alpha 0 (72 KB against

@@ -1,51 +1,30 @@
-From 7b0b5040ff4abb4d22258d4563545e414a69c802 Mon Sep 17 00:00:00 2001
+From 3469a1a29c3245d31758d9995a3adb7b8ae8bb66 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Tue, 22 Dec 2026 16:36:10 +0530
 Subject: [PATCH] NativeAdrenoMetalV2: sample two-plane RGB IOSurfaces (formats
- 540-542) through a GPU conversion
+ 540-542) through a conversion at import
 
 ---
- .../NativeAdrenoMetalV2.mm                    | 170 ++++++++++++++++++
- 1 file changed, 170 insertions(+)
+ .../NativeAdrenoMetalV2.mm                    | 121 ++++++++++++++++++
+ 1 file changed, 121 insertions(+)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index b2d841d..9f170e0 100644
+index b2d841d..ecac6af 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -38527,6 +38527,32 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -38527,6 +38527,11 @@ static inline Class nm_v2_device_superclass(void) {
      return devCls ? class_getSuperclass(devCls) : Nil;
  }
  
 +// Apple's private two-plane RGB formats (540 RGB8_420_2P, 541 RGB8_422_2P, 542 RGB8_444_2P) sample as RGB
-+// converted from a Y'CbCr IOSurface, typically an ImageIO HEIF decode that CoreAnimation draws. A740 has no
-+// sampler conversion for them, so the planes are converted once on the GPU into an RGBA8Unorm texture.
-+static NSString *const kNmV2TwoPlaneRgbSource =
-+    @"#include <metal_stdlib>\n"
-+     "using namespace metal;\n"
-+     "kernel void nm_v2_two_plane_rgb(texture2d<float, access::read> y [[texture(0)]],\n"
-+     "                                texture2d<float, access::read> c [[texture(1)]],\n"
-+     "                                texture2d<float, access::write> o [[texture(2)]],\n"
-+     "                                constant float4 *k [[buffer(0)]],\n"
-+     "                                uint2 gid [[thread_position_in_grid]]) {\n"
-+     "    const uint2 od = uint2(o.get_width(), o.get_height());\n"
-+     "    if (gid.x >= od.x || gid.y >= od.y) return;\n"
-+     "    const uint2 cd = uint2(c.get_width(), c.get_height());\n"
-+     "    const uint2 cg = min(gid * cd / od, cd - 1u);\n"
-+     "    const float l = (y.read(gid).r - k[0].x) * k[0].y;\n"
-+     "    const float2 ch = (c.read(cg).rg - k[0].z) * k[0].w;\n"
-+     "    const float3 rgb = float3(l + k[1].x * ch.y, l + k[1].y * ch.x + k[1].z * ch.y, l + k[1].w * ch.x);\n"
-+     "    o.write(float4(saturate(rgb), 1.0), gid);\n"
-+     "}\n";
-+
-+static char kNmV2TwoPlaneRgbKey;
-+
-+static std::mutex g_nm_v2_two_plane_rgb_lock;
++// converted from luma and chroma planes; CoreAnimation hands backboardd such surfaces ('_RB4'). A740's sampler has
++// no conversion for them, so they are converted once, at import, into an RGBA8Unorm texture.
 +static std::atomic<uint32_t> g_nm_v2_two_plane_rgb_logs{0};
 +
  @implementation NMV2DeviceMethods
  
  - (BOOL)respondsToSelector:(SEL)selector {
-@@ -40670,6 +40696,147 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -40670,6 +40675,119 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      return props;
  }
  
@@ -62,130 +41,102 @@ index b2d841d..9f170e0 100644
 +        nm_v2_log_nil_tex(kMethod, "two_plane_rgb_fourcc", desc, 0, (int32_t)fourcc);
 +        return nil;
 +    }
-+    const size_t w0 = IOSurfaceGetWidthOfPlane(iosurface, 0);
-+    const size_t h0 = IOSurfaceGetHeightOfPlane(iosurface, 0);
++    const size_t width = desc.width;
++    const size_t height = desc.height;
 +    const size_t w1 = IOSurfaceGetWidthOfPlane(iosurface, 1);
 +    const size_t h1 = IOSurfaceGetHeightOfPlane(iosurface, 1);
-+    if (w0 < desc.width || h0 < desc.height || w1 == 0 || h1 == 0 || desc.textureType != MTLTextureType2D ||
-+        desc.mipmapLevelCount > 1 || desc.arrayLength > 1 || desc.depth > 1) {
++    if (IOSurfaceGetWidthOfPlane(iosurface, 0) < width || IOSurfaceGetHeightOfPlane(iosurface, 0) < height ||
++        w1 == 0 || h1 == 0 || desc.textureType != MTLTextureType2D || desc.mipmapLevelCount > 1 ||
++        desc.arrayLength > 1 || desc.depth > 1 || width > 16384u || height > 16384u) {
 +        nm_v2_log_nil_tex(kMethod, "two_plane_rgb_geom", desc, 0, (int32_t)fourcc);
 +        return nil;
 +    }
 +
-+    MTLTextureDescriptor *lumaDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-+                                                                                       width:w0
-+                                                                                      height:h0
-+                                                                                   mipmapped:NO];
-+    lumaDesc.usage = MTLTextureUsageShaderRead;
-+    lumaDesc.storageMode = desc.storageMode;
-+    MTLTextureDescriptor *chromaDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
-+                                                                                         width:w1
-+                                                                                        height:h1
-+                                                                                     mipmapped:NO];
-+    chromaDesc.usage = MTLTextureUsageShaderRead;
-+    chromaDesc.storageMode = desc.storageMode;
-+    id<MTLTexture> luma = [self newTextureWithDescriptor:lumaDesc iosurface:iosurface plane:0];
-+    id<MTLTexture> chroma = luma ? [self newTextureWithDescriptor:chromaDesc iosurface:iosurface plane:1] : nil;
-+    if (!luma || !chroma) {
-+        nm_v2_log_nil_tex(kMethod, "two_plane_rgb_plane_view", desc, 0, (int32_t)fourcc);
-+        return nil;
-+    }
-+
 +    MTLTextureDescriptor *outDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-+                                                                                      width:desc.width
-+                                                                                     height:desc.height
++                                                                                      width:width
++                                                                                     height:height
 +                                                                                  mipmapped:NO];
-+    outDesc.usage = desc.usage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-+    outDesc.storageMode = MTLStorageModePrivate;
++    outDesc.usage = desc.usage | MTLTextureUsageShaderRead;
++    outDesc.storageMode = MTLStorageModeShared;
 +    id<MTLTexture> out = [self newTextureWithDescriptor:outDesc];
-+    if (!out) {
++    std::unique_ptr<uint32_t[]> pixels(new (std::nothrow) uint32_t[width * height]);
++    if (!out || !pixels) {
 +        nm_v2_log_nil_tex(kMethod, "two_plane_rgb_out", outDesc, 0, (int32_t)fourcc);
 +        return nil;
 +    }
 +
-+    id<MTLComputePipelineState> pso = nil;
-+    id<MTLCommandQueue> queue = nil;
-+    {
-+        std::lock_guard<std::mutex> guard(g_nm_v2_two_plane_rgb_lock);
-+        NSArray *pair = objc_getAssociatedObject(self, &kNmV2TwoPlaneRgbKey);
-+        if (!pair) {
-+            NSError *err = nil;
-+            id<MTLLibrary> lib = [self newLibraryWithSource:kNmV2TwoPlaneRgbSource options:nil error:&err];
-+            id<MTLFunction> fn = [lib newFunctionWithName:@"nm_v2_two_plane_rgb"];
-+            id<MTLComputePipelineState> made = fn ? [self newComputePipelineStateWithFunction:fn error:&err] : nil;
-+            id<MTLCommandQueue> madeQueue = made ? [self newCommandQueue] : nil;
-+            if (made && madeQueue) {
-+                pair = @[ made, madeQueue ];
-+            } else {
-+                nm_v2_oslog_err("two-plane RGB converter unavailable: %.200s",
-+                                err ? err.localizedDescription.UTF8String : "no pipeline or queue");
-+                pair = @[];
-+            }
-+            objc_setAssociatedObject(self, &kNmV2TwoPlaneRgbKey, pair, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-+        }
-+        if (pair.count == 2) {
-+            pso = pair[0];
-+            queue = pair[1];
-+        }
++    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
++        nm_v2_log_nil_tex(kMethod, "two_plane_rgb_lock", desc, 0, (int32_t)fourcc);
++        return nil;
 +    }
-+    if (!pso || !queue) {
-+        nm_v2_log_nil_tex(kMethod, "two_plane_rgb_pipeline", desc, 0, (int32_t)fourcc);
++    const uint8_t *luma = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(iosurface, 0);
++    const uint8_t *chroma = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(iosurface, 1);
++    const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(iosurface, 0);
++    const size_t chromaRow = IOSurfaceGetBytesPerRowOfPlane(iosurface, 1);
++    const size_t allocEnd = (size_t)IOSurfaceGetBaseAddress(iosurface) + IOSurfaceGetAllocSize(iosurface);
++    if (!luma || !chroma || lumaRow < width || chromaRow < w1 * 2u ||
++        (size_t)luma + lumaRow * (height - 1u) + width > allocEnd ||
++        (size_t)chroma + chromaRow * (h1 - 1u) + w1 * 2u > allocEnd) {
++        IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++        nm_v2_log_nil_tex(kMethod, "two_plane_rgb_planes", desc, 0, (int32_t)fourcc);
 +        return nil;
 +    }
 +
-+    // BT.709, as Reims' conversion uses for these formats; video range unless the fourcc ends in 'f'.
++    // BT.709 as Reims converts these formats; video range unless full ('f' fourcc or CoreAnimation's own).
 +    const BOOL full = caSurface || (rangeTag == 'f');
-+    const float k[8] = {
-+        full ? 0.0f : 16.0f / 255.0f, full ? 1.0f : 255.0f / 219.0f,
-+        128.0f / 255.0f, full ? 1.0f : 255.0f / 224.0f,
-+        1.5748f, -0.187324f, -0.468124f, 1.8556f,
-+    };
-+    id<MTLCommandBuffer> cb = [queue commandBuffer];
-+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-+    if (!cb || !enc) {
-+        nm_v2_log_nil_tex(kMethod, "two_plane_rgb_encode", desc, 0, (int32_t)fourcc);
-+        return nil;
-+    }
-+    [enc setComputePipelineState:pso];
-+    [enc setTexture:luma atIndex:0];
-+    [enc setTexture:chroma atIndex:1];
-+    [enc setTexture:out atIndex:2];
-+    [enc setBytes:k length:sizeof(k) atIndex:0];
-+    [enc dispatchThreadgroups:MTLSizeMake((desc.width + 7u) / 8u, (desc.height + 7u) / 8u, 1)
-+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-+    [enc endEncoding];
-+    [cb commit];
-+    // The texture is handed out right away and may be sampled from another queue, so the
-+    // conversion finishes first. It runs once per import, not per frame.
-+    [cb waitUntilCompleted];
-+    if (cb.status != MTLCommandBufferStatusCompleted) {
-+        nm_v2_log_nil_tex(kMethod, "two_plane_rgb_convert", desc, 0, (int32_t)cb.status);
-+        return nil;
-+    }
-+    if (g_nm_v2_two_plane_rgb_logs.fetch_add(1u, std::memory_order_relaxed) < 4u) {
-+        // The range of the stored codes (every 7th byte of each plane) tells video from full range.
-+        unsigned lo[2] = {255u, 255u};
-+        unsigned hi[2] = {0u, 0u};
-+        size_t rowBytes[2] = {0u, 0u};
-+        if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
-+            for (size_t p = 0; p < 2; ++p) {
-+                const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(iosurface, p);
-+                rowBytes[p] = IOSurfaceGetBytesPerRowOfPlane(iosurface, p);
-+                const size_t rowUsed = IOSurfaceGetWidthOfPlane(iosurface, p) * (p ? 2u : 1u);
-+                const size_t rows = IOSurfaceGetHeightOfPlane(iosurface, p);
-+                for (size_t r = 0; base && rowBytes[p] >= rowUsed && r < rows; r += 7u) {
-+                    for (size_t b = 0; b < rowUsed; b += 7u) {
-+                        lo[p] = std::min<unsigned>(lo[p], base[r * rowBytes[p] + b]);
-+                        hi[p] = std::max<unsigned>(hi[p], base[r * rowBytes[p] + b]);
-+                    }
++    const float yOff = full ? 0.0f : 16.0f;
++    const float yScale = full ? 1.0f : 255.0f / 219.0f;
++    const float cScale = full ? 1.0f : 255.0f / 224.0f;
++    uint32_t *const dst = pixels.get();
++    // Rows are split into bands converted in parallel; a surface is converted once, when it is imported.
++    const size_t bands = std::min<size_t>(height, 16u);
++    dispatch_apply(bands, DISPATCH_APPLY_AUTO, ^(size_t band) {
++        const size_t y0 = height * band / bands;
++        const size_t y1 = height * (band + 1u) / bands;
++        for (size_t y = y0; y < y1; ++y) {
++            const uint8_t *lr = luma + y * lumaRow;
++            const uint8_t *cr = chroma + std::min(y * h1 / height, h1 - 1u) * chromaRow;
++            uint32_t *out_row = dst + y * width;
++            for (size_t x = 0; x < width; ++x) {
++                const uint8_t *c = cr + std::min(x * w1 / width, w1 - 1u) * 2u;
++                const float l = ((float)lr[x] - yOff) * yScale;
++                const float cb = ((float)c[0] - 128.0f) * cScale;
++                const float crv = ((float)c[1] - 128.0f) * cScale;
++                const float rgb[3] = {l + 1.5748f * crv, l - 0.187324f * cb - 0.468124f * crv, l + 1.8556f * cb};
++                uint32_t px = 0xFF000000u;
++                for (int i = 0; i < 3; ++i) {
++                    const float v = rgb[i] < 0.0f ? 0.0f : (rgb[i] > 255.0f ? 255.0f : rgb[i]);
++                    px |= (uint32_t)(v + 0.5f) << (8 * i);
 +                }
++                out_row[x] = px;
 +            }
-+            IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
 +        }
-+        nm_v2_oslog_err("two-plane RGB texture converted: mtlFmt=%lu fourcc=%#x %lux%lu chroma=%zux%zu "
++    });
++    unsigned lo[2] = {255u, 255u};
++    unsigned hi[2] = {0u, 0u};
++    const BOOL logIt = g_nm_v2_two_plane_rgb_logs.fetch_add(1u, std::memory_order_relaxed) < 4u;
++    if (logIt) {
++        // The range of the stored codes tells video from full range.
++        for (size_t y = 0; y < height; y += 7u) {
++            for (size_t x = 0; x < width; x += 7u) {
++                lo[0] = std::min<unsigned>(lo[0], luma[y * lumaRow + x]);
++                hi[0] = std::max<unsigned>(hi[0], luma[y * lumaRow + x]);
++            }
++        }
++        for (size_t y = 0; y < h1; y += 7u) {
++            for (size_t b = 0; b < w1 * 2u; b += 7u) {
++                lo[1] = std::min<unsigned>(lo[1], chroma[y * chromaRow + b]);
++                hi[1] = std::max<unsigned>(hi[1], chroma[y * chromaRow + b]);
++            }
++        }
++    }
++    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++    [out replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:dst bytesPerRow:width * 4u];
++    if (logIt) {
++        nm_v2_oslog_err("two-plane RGB texture converted: mtlFmt=%lu fourcc=%#x %zux%zu chroma=%zux%zu "
 +                        "bpr=%zu/%zu luma=%u..%u chroma=%u..%u",
-+                        (unsigned long)desc.pixelFormat, (unsigned)fourcc, (unsigned long)desc.width,
-+                        (unsigned long)desc.height, w1, h1, rowBytes[0], rowBytes[1], lo[0], hi[0], lo[1], hi[1]);
++                        (unsigned long)desc.pixelFormat, (unsigned)fourcc, width, height, w1, h1, lumaRow,
++                        chromaRow, lo[0], hi[0], lo[1], hi[1]);
 +    }
 +    return out;
 +}
@@ -193,7 +144,7 @@ index b2d841d..9f170e0 100644
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                   iosurface:(IOSurfaceRef)iosurface
                                       plane:(NSUInteger)plane {
-@@ -40689,6 +40856,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -40689,6 +40807,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "plane_oob", desc, 0, (int32_t)plane);
          return nil;
      }
