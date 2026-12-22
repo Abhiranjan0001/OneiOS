@@ -2473,40 +2473,85 @@ pub fn map_entry(
 ///   still a pending remote map (`---p` until touched; another task's layer backing handed to backboardd), or
 /// - private anonymous memory, moved into a sealed memory file of its own in place (`vm::make_shareable_file`).
 ///
-/// None otherwise, and for other shared memory.
-pub fn gpu_backing(addr: u64, len: u64) -> Option<(std::os::fd::OwnedFd, u64)> {
+/// Otherwise the reason, with the host protection found at `addr` (-1 if none).
+pub fn gpu_backing(addr: u64, len: u64) -> Result<(std::os::fd::OwnedFd, u64), (GpuRefusal, c_int)> {
     use std::os::fd::FromRawFd;
-    let end = addr.checked_add(len)?;
+    let end = addr.checked_add(len).ok_or((GpuRefusal::Range, -1))?;
     if len == 0 || (addr | len) & 4095 != 0 || !vm::range_in_guest(addr, len) {
-        return None;
+        return Err((GpuRefusal::Range, -1));
     }
     let mut mi = MapInfo::new();
     if !map_info(addr, &mut mi) {
-        return None;
+        return Err((GpuRefusal::Unmapped, -1));
     }
-    if mi.prot == 0 && on_remote_fault(addr) && !map_info(addr, &mut mi) {
-        return None;
+    if mi.prot == PROT_NONE && on_remote_fault(addr) && !map_info(addr, &mut mi) {
+        return Err((GpuRefusal::Unmapped, -1));
     }
-    if mi.lo > addr || mi.hi < end || mi.prot & PROT_EXEC != 0 || mi.prot & PROT_READ == 0 {
-        return None;
+    let refuse = |why| Err((why, mi.prot));
+    if mi.prot == PROT_NONE {
+        return refuse(if vm::is_free(addr, len) { GpuRefusal::Free } else { GpuRefusal::NoAccess });
+    }
+    if mi.lo > addr || mi.hi < end {
+        return refuse(GpuRefusal::Spans);
+    }
+    if mi.prot & PROT_EXEC != 0 || mi.prot & PROT_READ == 0 {
+        return refuse(GpuRefusal::Protection);
     }
     if mi.shared {
         let path = &mi.path[..mi.path.iter().position(|&b| b == 0).unwrap_or(mi.path.len())];
         if mi.prot & PROT_WRITE == 0 || find(path, kMemTag).is_none() {
-            return None;
+            return refuse(GpuRefusal::Shared);
         }
         let mut p: PathBuf = [0; path::kMax + 64];
         p[..path.len()].copy_from_slice(path);
         // SAFETY: open of a NUL-terminated entry path; the descriptor is owned from here on.
         let fd = unsafe { libc::open(cstr(&p), libc::O_RDWR | libc::O_CLOEXEC) };
-        let file = (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })?;
-        return Some((file, mi.offset + (addr - mi.lo)));
+        if fd < 0 {
+            return refuse(GpuRefusal::File);
+        }
+        // SAFETY: fd was just opened and is owned by nothing else.
+        return Ok((unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }, mi.offset + (addr - mi.lo)));
     }
-    let anonymous = mi.path[0] == 0 || mi.path[0] == b'[';
-    if !anonymous {
-        return None;
+    if mi.path[0] != 0 && mi.path[0] != b'[' {
+        return refuse(GpuRefusal::Shared);
     }
-    vm::make_shareable_file(addr, len, mi.prot).map(|file| (file, 0))
+    vm::make_shareable_file(addr, len, mi.prot).map(|file| (file, 0)).ok_or((GpuRefusal::File, mi.prot))
+}
+
+/// Why `gpu_backing` refused a range (its value names a bit of a log-once mask).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuRefusal {
+    /// Empty, unaligned to 4 KiB or outside the guest.
+    Range = 0,
+    /// No host mapping at the address.
+    Unmapped = 1,
+    /// Free guest pages (the reservation).
+    Free = 2,
+    /// Allocated but with no access.
+    NoAccess = 3,
+    /// The range is more than one host mapping.
+    Spans = 4,
+    /// Executable or unreadable.
+    Protection = 5,
+    /// Shared memory that is no writable memory entry, or a file mapping.
+    Shared = 6,
+    /// The memory file could not be opened or made.
+    File = 7,
+}
+
+impl GpuRefusal {
+    pub fn name(self) -> &'static core::ffi::CStr {
+        match self {
+            GpuRefusal::Range => c"range",
+            GpuRefusal::Unmapped => c"unmapped",
+            GpuRefusal::Free => c"free pages",
+            GpuRefusal::NoAccess => c"no access",
+            GpuRefusal::Spans => c"more than one mapping",
+            GpuRefusal::Protection => c"executable or unreadable",
+            GpuRefusal::Shared => c"other shared or file memory",
+            GpuRefusal::File => c"no memory file",
+        }
+    }
 }
 
 // mach_vm_remap without copy: the pages at [start, start + len) at dst too, so that a
@@ -2936,6 +2981,16 @@ mod tests {
 
     // Tests share the process-global LocalMap and CompletedRemote tables; serialize them under default `cargo test`.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn gpu_backing_names_why_it_refuses_a_bad_range() {
+        let refused = |addr, len| gpu_backing(addr, len).err().map(|(why, _)| why);
+        assert_eq!(refused(0, 0), Some(GpuRefusal::Range));
+        assert_eq!(refused(0x5_0000_1000, 0x800), Some(GpuRefusal::Range));
+        assert_eq!(refused(0x5_0000_0800, 0x1000), Some(GpuRefusal::Range));
+        assert_eq!(refused(u64::MAX - 0xfff, 0x2000), Some(GpuRefusal::Range));
+        assert_eq!(GpuRefusal::NoAccess.name(), c"no access");
+    }
 
     #[test]
     fn staging_handles_overlap_faults_and_concurrent_copies() {

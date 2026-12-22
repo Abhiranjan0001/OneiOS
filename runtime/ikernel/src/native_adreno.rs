@@ -126,6 +126,20 @@ fn report_surface_event(bit: u32, phase: &CStr, status: i32) {
     }
 }
 
+/// Logs the first refusal of each kind, where and with which host protection, for the session.
+fn report_refusal(why: memobj::GpuRefusal, address: u64, len: u64, prot: libc::c_int) {
+    let bit = 1 << (16 + why as u32);
+    if SURFACE_EVENTS.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        logf!(
+            "ikernel: NativeAdreno guest buffer refused: %s at %#llx+%#llx (host prot %d)",
+            why.name().as_ptr(),
+            address as libc::c_ulonglong,
+            len as libc::c_ulonglong,
+            prot,
+        );
+    }
+}
+
 #[derive(Default)]
 struct Clients {
     next: u64,
@@ -465,12 +479,13 @@ fn import_surface(id: u64, input: &[u8], out_max: u64) -> Result<Vec<u8>, i32> {
     let pixels = match iosurface::native_pixels(address, len) {
         Some(pixels) => Backing::Surface(pixels),
         None => match memobj::gpu_backing(address, len) {
-            Some((file, offset)) => {
+            Ok((file, offset)) => {
                 report_surface_event(1 << 9, c"guest memory handed to the GPU as a file", 0);
                 Backing::Memory(file, offset)
             }
-            None => {
+            Err((why, prot)) => {
                 report_surface_event(1, c"guest backing rejected", BAD_ARGUMENT);
+                report_refusal(why, address, len, prot);
                 return Err(BAD_ARGUMENT);
             }
         },

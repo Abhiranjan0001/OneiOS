@@ -219,3 +219,12 @@ pending remote map first (`on_remote_fault`, as a touch would), then for a writa
 file and hands it with the range's offset; private memory still moves into a sealed memory file. The gpu-host
 accepts an unsealed backing only when it is such an entry file (iKernel only grows them; KGSL pins the pages). The
 log line is now `NativeAdreno IOSurface guest memory handed to the GPU as a file`.
+
+**With 81a78460 (same morning).** The 16 KiB and 80 KiB imports went through; the one 4,096,000-byte buffer
+CoreAnimation retried 23 times at `0x5032b4000` still did not, and afterwards backboardd's map there read `---p`
+(no access: free pages or an allocation with no access, not a pending remote map). The run also missed the unlock
+(Settings did not open; 35.8 busy fps, a 20.9 s gap). To name the cause instead of guessing, `gpu_backing` now
+returns why it refuses (`memobj::GpuRefusal`: range, unmapped, free pages, no access, more than one mapping,
+executable or unreadable, other shared or file memory, no memory file), and iKernel logs the first refusal of each
+kind with the address and host protection: `NativeAdreno guest buffer refused: <why> at <addr>+<len> (host prot
+<prot>)`.
