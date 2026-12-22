@@ -3007,6 +3007,7 @@ oneios-tool phone stage image DIR             # files of an image set at their p
                                               #   each file (manifest.json's size and SHA-256), finish image; each pushed
                                               #   copy removed once received (from YumikoHayamato/OneiOS 1fadd759)
 oneios-tool phone status --watch [SECONDS]    # the same again every 5 s until Ctrl-C
+oneios-tool phone log --file cpu-cap           # takeover thermal limits and changes to CPU frequency ceilings
 oneios-tool phone log [--file NAME] [--tail N] [--follow] [--save PATH | --save-auto] [filters] [--since S] [--analyze]
                                               #   resolves both OneOS (`session/xnuhost.log`, `session/ioslog.log`, `control/display.log`) and Treble (`logs/xnuhost.log`, `logs/ioslog.log`, `logs/treble-init.log`, `logs/display.log`)
 oneios-tool phone ioslog [--tail N] [--follow] [--grep REGEX] [--save PATH | --save-auto] [--since S]
@@ -3071,6 +3072,9 @@ oneios-tool phone wifi p2p [--station IFACE] [--save FILE]   # the staged wifict
                                               #   the AirDrop verdicts, Wonder's files; then a summary of those lines
 oneios-tool phone wifi wonder [--seconds 30] [--freq 2437|5220|5745] [--country CC] [--save FILE]
                                               # wifictl wonder (docs/hardware.md 4a), its lines as they come (adb exec-out)
+oneios-tool phone wifi speed OUT [--seconds 45] [--safari X Y] [--no-open] [--no-screenshot]
+                                              # fast.com in iOS's Safari by taps; wlan0's rx/tx each second: OUT/speed.tsv, summary.txt,
+                                              #   wifi.log (xnuhost's wifi: lines of the run), fast.png (key map not calibrated yet)
 oneios-tool phone sim [status [--detail] [--save FILE] | esim | probe [--slot 1|2] [--binary FILE] [--live] [--timeout-ms N] [--save FILE]]
                                               # read only (docs/cellular.md): SIM1/SIM2 state, One UI eSIM counts,
                                               #   default IPv4 uplink, hosted `wifi=cell` verdict, and AIDL IRadio* v2 HAL probe

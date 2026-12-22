@@ -179,6 +179,15 @@ bzip2 stream with a direct mid-payload seek (one ranged request) where read-and-
 skipped byte through the reader. Their hardware-ID override patch is **not** taken: OneiOS's compiled-in
 `SAP_HARDWARE_ID` marker is the identity the working auth chain is bound to.
 
+## Memory during warm-up
+
+The engine requests a 64 MiB translation cache before initialization (Unicorn 2.1's `UC_CTL_TCG_BUFFER_SIZE`).
+This reduces the virtual range that changes between writable and executable on iOS from the arm64 default of
+1 GiB. Only touched pages count towards resident memory. The loader also compacts a verified universal binary in
+its own allocation before mapping the x86-64 slice, so it does not hold the fat CoreFP image and a full copy of its
+slice at the same time. The run deadline is the `Watchdog` thread in `src/unicorn.rs`. To roll back, restore the
+previous signed service add-on with `oneios-tool phone addon` before the next boot.
+
 ## The build
 
 `oneios-tool build guest compat` builds the in-tree Apple ID, activation, and location shims plus the
@@ -349,7 +358,7 @@ and its completion handler `@?`, `-[SSVFairPlaySAPSession signData:completionBlo
 and `+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]` carries three arguments (class,
 selector, task). Fixed on 2026-12-10; the hooks are still not phone-proven on 24B156. Every hook of an activator
 is tried whatever the others did (`oneios_try_hook`): a selector whose ABI a build does not have no longer keeps
-the remaining hooks of the same activator from being installed, and the activator reports the first refusal.
+the remaining hooks of the same activator from being installed, and the activator reports the first refusal. A refused hook is remembered for the life of the process (`oneios_refused_hooks`): the activator runs again on every dyld image add, and before 2026-12-12 it re-checked and re-logged the same refusal each time (4117 `Unexpected` lines in one 24A446 boot, 1578 of them from `AppStore`, for `reversePushSamplingPercentageForTask:`, whose 24A446 encoding `@24@0:8@16` returns an object where the table expects `d`).
 
 - `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
   `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as
@@ -399,6 +408,18 @@ committed — it is built from hakios's pinned sources, credited in docs/referen
 pinned commit is the guest builder's `HAKIOS_INJECT_COMMIT` / `--hakios-inject-commit` setting.
 
 ## Host tests
+
+For an offline startup benchmark with the verified assets already in `out/sapd`, run from
+`tools/sapd` in a fresh process:
+
+```sh
+cargo test --release --lib bench_offline_initialize -- --ignored --nocapture
+```
+
+The benchmark includes cache verification, machine setup, initialization and teardown. It reports
+process CPU, peak RSS and voluntary switches on Linux. Seven paired runs on 2026-12-12 (PR #274) gave median
+peak RSS of 60,400 KiB before and 56,684 KiB after. On the phone, check `oneios-top` and `sapd: signer ready`
+with a completed signature.
 
 `scripts/sapd/host-test.sh` runs on the build host:
 1. `cargo test` in `tools/sapd` — config/protocol validation, the cpio + XAR readers, the Mach-O loader

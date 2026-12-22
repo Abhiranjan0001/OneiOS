@@ -12,7 +12,7 @@ oneios-tool phone benchmark report xnuhost.log
 oneios-tool phone benchmark report xnuhost.log scroll 120.0 180.0 apps 190.0 250.0
 ```
 
-`--boot` starts a verified staged guest for idle or lock/wake, only at 38°C case or cooler, and requests and verifies One UI restoration on exit. Runs stop above 40°C. Other phases require a running guest and a known portrait initial screen: Safari and apps start on Home, and Safari must have the test page preloaded. Audio starts on the prepared Safari page. Coordinates are screen percentages. Use the actual built command; no shell wrappers.
+`--boot` starts a verified staged guest for idle or lock/wake, only at 38°C case or cooler, and requests and verifies One UI restoration on exit. Runs stop above 55°C case (40°C before 2026-12-12, raised by the owner; the runtime thermal steps and CPU cap still apply). Other phases require a running guest and a known portrait initial screen: Safari and apps start on Home, and Safari must have the test page preloaded. Audio starts on the prepared Safari page. Coordinates are screen percentages. Use the actual built command; no shell wrappers.
 
 The `apps` phase waits four seconds after each tap before sending Home, instead of interrupting a slow launch at 1.5 seconds. Use `--app-dwell-ms` (1500–10000) to choose a longer dwell for slower apps or match an existing run. Keep it identical across A/B runs; the selected dwell is saved in `apps-workload.txt`. This workload does not detect when an app is ready or measure tap-to-content latency.
 
@@ -47,7 +47,7 @@ Keep the app, preloaded page, scroll sequence and coordinates, brightness, netwo
 ambient temperature, and thermal configuration identical. Start each run at comparable case, SoC, and battery
 temperatures, and allow the phone to cool back to those temperatures between runs. Do not disable or change thermal
 protections. The existing benchmark guard starts `--boot` runs only at 38°C case temperature or cooler and stops runs
-above 40°C.
+above 55°C (40°C before 2026-12-12).
 
 The session config keys `width`, `height`, `hz`, and `display` are accepted by `phone conf set`. For this comparison,
 the intended values are `display=drm width=1080 height=2340 hz=120`; apply the same values for baseline and candidate.

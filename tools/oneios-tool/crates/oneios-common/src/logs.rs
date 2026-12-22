@@ -5,7 +5,7 @@
 use anyhow::{bail, Result};
 
 /// The stage's named log files: the id (`phone log --file`), its path below the stage, and what it is.
-pub const FILES: [(&str, &str, &str); 10] = [
+pub const FILES: [(&str, &str, &str); 11] = [
     (
         "xnuhost",
         "session/xnuhost.log",
@@ -30,6 +30,7 @@ pub const FILES: [(&str, &str, &str); 10] = [
         "control/bootui/renderer.log",
         "the OneOS SurfaceControl boot-screen renderer (diagnostic for display=drm takeover)",
     ),
+    ("cpu-cap", "control/cpu-cap.log", "takeover CPU thermal limits and transitions"),
     ("watchdog", "control/watchdog_feeder.log", "the watchdog feeder"),
     ("usb", "control/usb.log", "the session's USB watcher: the gadget and adbd, its repairs"),
 ];
@@ -112,6 +113,7 @@ mod tests {
         assert_eq!(rel_path_of("xnuhost").unwrap(), "session/xnuhost.log");
         assert!(rel_path_of("session").is_err());
         assert_eq!(rel_path_of("switch").unwrap(), "switch.log");
+        assert_eq!(rel_path_of("cpu-cap").unwrap(), "control/cpu-cap.log");
         assert_eq!(rel_path_of("feeder").unwrap(), "control/watchdog_feeder.log");
         assert_eq!(rel_path_of("logs/xnuhost-1794000000.log").unwrap(), "logs/xnuhost-1794000000.log");
         assert!(rel_path_of("logs/xnuhost-day.log").is_err());
