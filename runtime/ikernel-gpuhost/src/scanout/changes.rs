@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Short, opt-in scanout comparison. No pixel data leaves the mapped buffers, except the owner's opt-in panel
-//! capture: when [`CAPTURE_DIR`] exists at the SIGUSR1 that starts a comparison, the first sampled frame is written
-//! there as a binary PPM. iOS's own screenshot re-renders the layer tree, so it can look right while the panel does
+//! capture: when one of [`CAPTURE_DIRS`] exists at the SIGUSR1 that starts a comparison, the first sampled frame is
+//! written there as a binary PPM. iOS's own screenshot re-renders the layer tree, so it can look right while the panel does
 //! not (the Tab S9's landscape glass); this is what the panel scanned out. Off unless that directory is made.
 use super::*;
 use std::os::fd::BorrowedFd;
@@ -134,8 +134,11 @@ fn count(a: &[u32], b: &[u32], stride: usize, width: usize) -> Result<usize, Str
     })
 }
 
-/// The opt-in capture directory (absent: no capture). Its pictures never leave the device unless pulled.
-pub(crate) const CAPTURE_DIR: &str = "/data/local/tmp/oneios/session/scanout-capture";
+/// The opt-in capture directory (absent: no capture), first as the gpu-host sees it inside the iKernel session (where
+/// `/data` is the OneiOS store), then from Android's root: both are One UI's
+/// `/data/local/tmp/oneios/session/scanout-capture`. Its pictures never leave the device unless pulled.
+pub(crate) const CAPTURE_DIRS: [&str; 2] =
+    ["/data/session/scanout-capture", "/data/local/tmp/oneios/session/scanout-capture"];
 
 /// One frame of linear AB24 / XB24 (bytes R, G, B, A/X in memory) as a binary PPM: the visible width only, in four
 /// parallel strips (never a single-threaded pass over a frame).
@@ -199,8 +202,8 @@ impl Scanout {
         let (tx, rx) = sync_channel::<Frame>(0);
         let link = Arc::downgrade(self);
         let say = self.say;
-        let dir = std::path::Path::new(CAPTURE_DIR);
-        let mut capture_to = dir.is_dir().then(|| dir.to_path_buf());
+        let mut capture_to =
+            CAPTURE_DIRS.iter().map(std::path::Path::new).find(|d| d.is_dir()).map(std::path::Path::to_path_buf);
         let task = thread::Builder::new().name("scanout-diff".into()).spawn(move || {
             let start = Instant::now();
             let mut counts = Vec::with_capacity(24);
