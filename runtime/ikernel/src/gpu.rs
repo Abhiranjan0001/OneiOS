@@ -231,6 +231,36 @@ const kIOGPUConfigSize: u32 = 0x40;
 const kIOGPUDeviceInfoSize: u32 = 0x218;
 const kIOGPUConfigSharedMemory: usize = 0x20; // u64: the shared memory's size
 
+// IOGPUDeviceSetAppGPURole (pid, role; no output) and IOGPUDeviceGetAppGPURole (pid in, role out):
+// runningboardd sets each app's role as it moves between foreground and background (85 refusals a
+// boot logged "setGPURole failed" before 2026-12-23). The roles are kept, per pid, for the getter.
+const kIOGPUSelSetAppRole: u32 = 33;
+const kIOGPUSelGetAppRole: u32 = 34;
+static g_app_roles: std::sync::Mutex<BTreeMap<u64, u64>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn app_gpu_role(selector: u32, in_: &[u64], out: &mut [u64]) -> Option<i32> {
+    let mut roles = g_app_roles.lock().unwrap_or_else(|e| e.into_inner());
+    match (selector, in_, out) {
+        (kIOGPUSelSetAppRole, &[pid, role], []) => {
+            // A process that is gone leaves its entry: a later set or the pid's reuse replaces it.
+            if roles.len() >= 1024 {
+                roles.retain(|&p, _| {
+                    // SAFETY: kill with signal 0 only checks the pid.
+                    unsafe { libc::kill(p as libc::pid_t, 0) == 0 }
+                });
+            }
+            roles.insert(pid, role);
+            Some(0)
+        }
+        (kIOGPUSelGetAppRole, &[pid], [role]) => {
+            *role = roles.get(&pid).copied().unwrap_or(0);
+            Some(0)
+        }
+        (kIOGPUSelSetAppRole | kIOGPUSelGetAppRole, _, _) => Some(kIOReturnBadArgument),
+        _ => None,
+    }
+}
+
 // reims-vgpu's own client (its guest/kext/src/RgfxUserClientABI.hpp, selector map 1, and the
 // wire's version 3 in crates/reims-vgpu-graphics/include/reims_graphics_wire.h).
 const kRgfxClient: u32 = 0x52474658; // 'RGFX'
@@ -1551,6 +1581,9 @@ pub fn method(
 
     if type_ != kRgfxClient {
         // The IOGPU base's device client.
+        if let Some(r) = app_gpu_role(selector, in_, out) {
+            return r;
+        }
         if !in_.is_empty() || !out.is_empty() || !struct_in.is_empty() {
             return kIOReturnUnsupported;
         }

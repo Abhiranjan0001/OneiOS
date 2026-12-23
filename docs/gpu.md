@@ -2728,6 +2728,15 @@ limit, such as Mali. Metal's own limit still applies. These backports need phone
 See [padded texture transfers](https://github.com/tiann/iDroid/pull/1194) and
 [threadgroup sizing](https://github.com/tiann/iDroid/pull/1132).
 
+### Native iKernel app GPU roles (2026-12-23)
+
+runningboardd sets each app's GPU role (`IOGPUDeviceSetAppGPURole`: IOGPU device client selector 33, scalars pid
+and role) as the app moves between foreground and background, and can read it back (selector 34, pid in, role out).
+iKernel's IOGPU device client (`runtime/ikernel/src/gpu.rs`, `app_gpu_role`) refused both, and runningboardd logged
+`setGPURole failed with result = FFFFFFFFE00002C7` 85 times in a boot. It now keeps the roles per pid (the getter
+answers 0 for a pid it was never given). The roles do not reach KGSL's context priorities yet.
+Booted on the Tab S9 (SM-X710, NativeMetal V2 compositor): 0 such lines (loop-gpurole, against 85 in loop-base).
+
 ### Native screen recording shared events
 
 BackBoard registers an IOSurface shared-event listener when screen recording starts. Reims now
