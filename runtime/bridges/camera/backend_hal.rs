@@ -2061,13 +2061,21 @@ impl StartBackoff {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod aidl_sensor;
 pub(crate) mod hidl_sensor;
 
 #[cfg(target_os = "android")]
-pub use ffi::{restore_cameraserver, HalBackend};
+pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
 
 #[cfg(not(target_os = "android"))]
 pub fn restore_cameraserver() {}
+
+/// `oneios-camera --sensor-stand-in`: Android only.
+#[cfg(not(target_os = "android"))]
+pub fn sensor_stand_in_main(_watch: i32) -> i32 {
+    2
+}
 
 #[cfg(target_os = "android")]
 mod ffi;
@@ -3614,5 +3622,74 @@ pub(crate) mod tests {
         assert_eq!(still_fps_range(&[(30, 30), (15, 24)]), Some((15, 24)));
         assert_eq!(still_fps_range(&[]), None);
         assert_eq!(still_fps_range(&[(0, 30), (60, 30), (-1, 30)]), None);
+    }
+
+    #[test]
+    fn the_sensor_stand_in_lists_the_gyroscope_it_hands_out() {
+        use super::aidl_sensor::*;
+        let mut one = Fake::default();
+        put_gyroscope(&mut one);
+        let mut list = Fake::default();
+        put_sensor_list(&mut list);
+        // libsensorndkbridge matches getDefaultSensor's answer against the list's entries field by field
+        assert_eq!(&list.data[4..], &one.data[..]);
+        list.rewind();
+        assert_eq!(list.read_i32(), Some(1));
+        let end = get_begin(&mut list).unwrap();
+        assert_eq!(list.read_i32(), Some(GYRO_HANDLE));
+        assert_eq!(list.read_string().as_deref(), Some(GYRO_NAME));
+        assert_eq!(list.read_string().as_deref(), Some(GYRO_VENDOR));
+        assert_eq!(list.read_i32(), Some(1));
+        assert_eq!(list.read_i32(), Some(SENSOR_TYPE_GYROSCOPE));
+        assert_eq!(list.read_string().as_deref(), Some(GYRO_TYPE_STRING));
+        let f = |p: &mut Fake| p.read_i32().map(|v| f32::from_bits(v as u32));
+        assert_eq!(f(&mut list), Some(GYRO_MAX_RANGE));
+        assert_eq!(f(&mut list), Some(GYRO_RESOLUTION));
+        assert_eq!(f(&mut list), Some(GYRO_POWER_MA));
+        assert_eq!(list.read_i32(), Some(GYRO_MIN_DELAY_US));
+        assert_eq!((list.read_i32(), list.read_i32()), (Some(0), Some(0)));
+        assert_eq!(list.read_string().as_deref(), Some(""));
+        assert_eq!(list.read_i32(), Some(GYRO_MAX_DELAY_US));
+        assert_eq!(list.read_i32(), Some(GYRO_FLAGS));
+        assert_eq!(list.position(), end); // fifteen fields, nothing after them
+    }
+
+    #[test]
+    fn the_sensor_stand_in_sends_a_gyroscope_at_rest() {
+        use super::aidl_sensor::*;
+        let mut p = Fake::default();
+        put_gyro_event(&mut p, 123_456_789);
+        p.rewind();
+        let end = get_begin(&mut p).unwrap();
+        assert_eq!(p.read_i64(), Some(123_456_789));
+        assert_eq!(p.read_i32(), Some(GYRO_HANDLE));
+        assert_eq!(p.read_i32(), Some(SENSOR_TYPE_GYROSCOPE));
+        assert_eq!((p.read_i32(), p.read_i32()), (Some(1), Some(PAYLOAD_VEC3)));
+        let vec3_end = get_begin(&mut p).unwrap();
+        for _ in 0..3 {
+            assert_eq!(p.read_i32(), Some(0));
+        }
+        assert_eq!(p.read_i32(), Some(SENSOR_STATUS_ACCURACY_HIGH));
+        assert_eq!(p.position(), vec3_end);
+        assert_eq!(p.position(), end);
+        // 1 and size; timestamp, handle, type; the union (1, tag); Vec3 (1, size, x, y, z, status)
+        assert_eq!(end, 4 + 4 + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 3 * 4 + 4);
+    }
+
+    #[test]
+    fn the_sensor_stand_in_reads_enable_and_bounds_its_rate() {
+        use super::aidl_sensor::*;
+        use std::time::Duration;
+        let mut p = Fake::default();
+        p.write_i32(GYRO_HANDLE);
+        p.write_i32(2_500);
+        p.write_i64(0);
+        p.rewind();
+        assert_eq!(read_enable(&mut p), Some((GYRO_HANDLE, 2_500, 0)));
+        assert_eq!(read_enable(&mut p), None);
+        assert_eq!(event_period(0), Duration::from_millis(5));
+        assert_eq!(event_period(2_500), Duration::from_millis(5));
+        assert_eq!(event_period(20_000), Duration::from_millis(20));
+        assert_eq!(event_period(10_000_000), Duration::from_millis(200));
     }
 }

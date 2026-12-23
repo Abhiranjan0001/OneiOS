@@ -96,3 +96,14 @@ SoC 63.4 C, battery 42 C.
 through `libexynos_sensor_interface.so` -> `ASensorManager` -> `libsensorndkbridge` -> the AIDL
 `android.frameworks.sensorservice.ISensorManager`, whose takeover stand-in has no sensors. A stand-in that offers a
 gyroscope is the next step; the provider's reconnect after `DEAD_OBJECT` then lists 0 cameras until it restarts.
+
+The stand-in now offers one (`runtime/bridges/camera/backend_hal/aidl_sensor.rs`), only where the vendor ships
+`/vendor/lib64/libIRTA.so`; elsewhere it still has no sensors. `getSensorList` and `getDefaultSensor(GYROSCOPE)` give
+the same `SensorInfo` (`libsensorndkbridge` matches the two field by field), `createEventQueue` gives a VINTF
+`IEventQueue` whose `enableSensor` / `disableSensor` answer OK, and readings at rest (0, 0, 0 rad/s) go to the queue's
+callback at the asked rate, 200 Hz at most. The stand-in runs in a process of its own,
+`oneios-camera --sensor-stand-in XNUHOST_PID`, started by the first helper and ended with xnuhost: when it lived in a
+helper that xnuhost recycled, `libsensorndkbridge` dropped its event queues with the dead service and `libIRTA`'s
+`DestroyGyro` aborted the provider on a freed queue (`FORTIFY: pthread_mutex_lock called on a destroyed mutex`).
+[F] 2026-12-21 and 2026-12-22 (runtime 0.1.111-0.1.114 with this change): `CreateGyro` and `Enable() Done` in the
+provider's log, the gyroscope on at 100 Hz, no provider crash in a session, front and rear opened and configured.
