@@ -584,3 +584,18 @@ service's grandparent, the AOP's `AppleSPUHIDDevice`, with type `7ACF5332-1A35-4
 service hung off Root. With that chain in the registry and iKernel's `'ashd'` user client (open, close, and the
 LastOrientation command), backboardd booted with `Got cached orientation 6` and sent SpringBoard faceDown instead
 of unknown. Details are in docs/hardware.md, "Native iKernel: CoreMotion's AOP driver interface".
+
+## Two-plane RGB over camera surfaces and as render targets (2026-12-23)
+
+Reims' measured model (metal2vulkan `bind/ycbcr_convert.rs`, an Apple M4) reads `RGB8_420_2P`, `RGB8_422_2P` and
+`RGB8_444_2P` (540-542) as the planes' codes over any surface, CoreVideo `420v` and `422f` included: red Cr, green Y,
+blue Cb, no YCbCr matrix, the chroma layout taken from the format and filtered (4:2:0 weights 9/3/3/1, 4:2:2 3/1,
+`(S + 8) >> 4`). V2 converted CoreVideo surfaces through BT.709 and took the nearest chroma texel. Patch 0017 reads
+them Metal's way.
+
+With every program on V2 (loop-all-star4), cameracaptured's pipelines into such targets were refused
+(`newRenderPSO -> nil (unsupported color[0] mtlFmt=540 vs=colorCubeVertex fs=colorCubeFragment2D)`). Patch 0018
+gives them the RGBA8 storage their texture already has, and the write-back after the pass now writes 4:2:0 and 4:2:2
+surfaces too. Still refused: `mtlFmt=543` (`RGB10_420_2P`, not imported yet), the imageblock shaders
+(`warpFrameWithBlendingWeight`, `DownScaleFiltered2x`) and Apple's precompiled pipeline libraries.
+Not built yet. Not booted.

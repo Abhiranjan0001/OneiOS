@@ -86,6 +86,15 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    pair's second code), green Y, blue Cb (its first), as Reims models them (`bind/ycbcr_convert.rs`); 0008 read red
    from the first code, so a surface another driver wrote (the widget renderer on Reims, with the compositor alone on
    V2) showed red and blue swapped. The write-back (0015) uses the same order.
+17. `0017-v2-two-plane-rgb-codes-everywhere.patch`: two-plane RGB formats (540-542) read as codes over every surface,
+   CoreVideo `420v` / `422f` as well as CoreAnimation `_RB`, with no YCbCr matrix, and with Metal's chroma filter
+   (4:2:0 weighs the four nearest chroma texels 9/3/3/1, 4:2:2 its row's two 3/1), as Reims measured it; 0008 put
+   CoreVideo surfaces through BT.709 and took the nearest chroma texel. One parallel-band routine serves the import and
+   the re-conversion.
+18. `0018-v2-two-plane-rgb-render-targets.patch`: pipelines with a 540-542 colour attachment take RGBA8 (the copy they
+   draw into) instead of being refused (cameracaptured, `unsupported color[0] mtlFmt=540`), and the write-back after a
+   pass covers 4:2:0 and 4:2:2 surfaces of every kind (each chroma texel the rounded average of the texels it covers).
+   The 10-bit formats (543-545) are not imported yet.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

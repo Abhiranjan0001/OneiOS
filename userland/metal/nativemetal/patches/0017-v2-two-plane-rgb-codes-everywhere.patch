@@ -1,0 +1,240 @@
+From 77d754eaac2792c492890ee2c3cb6783563a5fea Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 20:59:23 +0530
+Subject: [PATCH] NativeAdrenoMetalV2: read two-plane RGB formats as codes over
+ every surface, with Metal's chroma filter
+
+Metal reads RGB8_420_2P / RGB8_422_2P / RGB8_444_2P texels as the planes' codes (red Cr,
+green Y, blue Cb) with no YCbCr matrix over any surface, CoreVideo '420v' and '422f' as
+well as CoreAnimation's '_RB' ones, and takes the chroma layout from the format: 4:2:0
+weighs the four nearest chroma texels 9/3/3/1, 4:2:2 its row's two 3/1 (Reims'
+bind/ycbcr_convert.rs, measured on an Apple M4). The import (0008) converted CoreVideo
+surfaces through BT.709 and took the nearest chroma texel by the surface's own plane
+size. One parallel-band routine now serves the import and the re-conversion (0010), and
+each texture keeps its format for the latter.
+---
+ .../NativeAdrenoMetalV2.mm                    | 155 +++++++++---------
+ 1 file changed, 77 insertions(+), 78 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index dc4010b..484f76c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -38560,6 +38560,7 @@ static std::atomic<uint32_t> g_nm_v2_two_plane_refresh_logs{0};
+     uint32_t _seed;
+     size_t _width;
+     size_t _height;
++    uint64_t _format;
+ }
+ @end
+ @implementation NMV2TwoPlaneSource
+@@ -38571,13 +38572,71 @@ static std::atomic<uint32_t> g_nm_v2_two_plane_refresh_logs{0};
+ static std::mutex g_nm_v2_two_plane_mu;
+ static NSMapTable<id<MTLTexture>, NMV2TwoPlaneSource *> *g_nm_v2_two_plane_sources;
+ 
+-// Converts `iosurface`'s two planes into `dst` (width x height RGBA8), under a read-only lock. False when the planes
+-// cannot be read as such; `seed` is the surface's seed under that lock.
+-static BOOL nm_v2_two_plane_convert(IOSurfaceRef iosurface, size_t width, size_t height, uint32_t *dst,
+-                                    uint32_t *seed) {
+-    const OSType fourcc = IOSurfaceGetPixelFormat(iosurface);
+-    const uint8_t rangeTag = (uint8_t)(fourcc & 0xFFu);
+-    const BOOL caSurface = (fourcc & 0xFFFFFF00u) == 0x5F524200u;
++// The two chroma texels texel coordinate `v` reads along one axis, and their weights (summing to 4): along a halved
++// axis its own (`v / 2`) weighted 3 and its neighbour weighted 1 (the next one for an odd `v`, the one before for an
++// even `v`), each clamped to the `n` texels; along a full axis its own alone.
++static inline void nm_v2_chroma_taps(size_t v, bool halved, size_t n, size_t tap[2], unsigned weight[2]) {
++    if (!halved) {
++        tap[0] = tap[1] = std::min(v, n - 1u);
++        weight[0] = 4u;
++        weight[1] = 0u;
++        return;
++    }
++    const size_t own = std::min(v >> 1, n - 1u);
++    const size_t other = (v & 1u) ? own + 1u : (own == 0u ? 0u : own - 1u);
++    tap[0] = own;
++    tap[1] = std::min(other, n - 1u);
++    weight[0] = 3u;
++    weight[1] = 1u;
++}
++
++// The RGBA8 texels of RGB8_420_2P / RGB8_422_2P / RGB8_444_2P (MTLPixelFormat 540-542) over two 8-bit planes, as Metal
++// reads them over any surface (CoreAnimation's '_RB0' / '_RB2' / '_RB4' and CoreVideo's '420v', '422f', '444v'
++// alike): the codes themselves with no YCbCr matrix, red Cr (the chroma pair's second code), green Y, blue Cb (its
++// first). The format, not the surface, sets the chroma layout; 4:2:0 weighs the four nearest chroma texels 9 / 3 / 3 /
++// 1, 4:2:2 its row's two 3 / 1, and each sum S rounds as (S + 8) >> 4 (Reims, metal2vulkan bind/ycbcr_convert.rs,
++// measured on an Apple M4). Rows go in parallel bands.
++static void nm_v2_two_plane_codes(const uint8_t *luma, size_t lumaRow, const uint8_t *chroma, size_t chromaRow,
++                                  size_t w1, size_t h1, size_t width, size_t height, uint64_t format, uint32_t *dst) {
++    const bool halfX = format != 542u;
++    const bool halfY = format == 540u;
++    const size_t cw = std::min(w1, halfX ? (width + 1u) / 2u : width);
++    const size_t ch = std::min(h1, halfY ? (height + 1u) / 2u : height);
++    const size_t bands = std::min<size_t>(height, 16u);
++    dispatch_apply(bands, DISPATCH_APPLY_AUTO, ^(size_t band) {
++        const size_t y0 = height * band / bands;
++        const size_t y1 = height * (band + 1u) / bands;
++        for (size_t y = y0; y < y1; ++y) {
++            size_t ty[2];
++            unsigned wy[2];
++            nm_v2_chroma_taps(y, halfY, ch, ty, wy);
++            const uint8_t *rows[2] = {chroma + ty[0] * chromaRow, chroma + ty[1] * chromaRow};
++            const uint8_t *lr = luma + y * lumaRow;
++            uint32_t *out_row = dst + y * width;
++            for (size_t x = 0; x < width; ++x) {
++                size_t tx[2];
++                unsigned wx[2];
++                nm_v2_chroma_taps(x, halfX, cw, tx, wx);
++                unsigned cb = 8u;
++                unsigned cr = 8u;
++                for (int j = 0; j < 2; ++j) {
++                    for (int i = 0; i < 2; ++i) {
++                        const unsigned w = wy[j] * wx[i];
++                        const uint8_t *c = rows[j] + tx[i] * 2u;
++                        cb += w * c[0];
++                        cr += w * c[1];
++                    }
++                }
++                out_row[x] = 0xFF000000u | ((cb >> 4) << 16) | ((uint32_t)lr[x] << 8) | (cr >> 4);
++            }
++        }
++    });
++}
++
++// Converts `iosurface`'s two planes into `dst` (width x height RGBA8) as `format` (540-542) reads them, under a
++// read-only lock. False when the planes cannot be read as such; `seed` is the surface's seed under that lock.
++static BOOL nm_v2_two_plane_convert(IOSurfaceRef iosurface, size_t width, size_t height, uint64_t format,
++                                    uint32_t *dst, uint32_t *seed) {
+     const size_t w1 = IOSurfaceGetWidthOfPlane(iosurface, 1);
+     const size_t h1 = IOSurfaceGetHeightOfPlane(iosurface, 1);
+     if (w1 == 0 || h1 == 0) return NO;
+@@ -38594,49 +38653,19 @@ static BOOL nm_v2_two_plane_convert(IOSurfaceRef iosurface, size_t width, size_t
+         IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+         return NO;
+     }
+-    const BOOL full = (rangeTag == 'f');
+-    const float yOff = full ? 0.0f : 16.0f;
+-    const float yScale = full ? 1.0f : 255.0f / 219.0f;
+-    const float cScale = full ? 1.0f : 255.0f / 224.0f;
+-    const size_t bands = std::min<size_t>(height, 16u);
+-    dispatch_apply(bands, DISPATCH_APPLY_AUTO, ^(size_t band) {
+-        const size_t y0 = height * band / bands;
+-        const size_t y1 = height * (band + 1u) / bands;
+-        for (size_t y = y0; y < y1; ++y) {
+-            const uint8_t *lr = luma + y * lumaRow;
+-            const uint8_t *cr = chroma + std::min(y * h1 / height, h1 - 1u) * chromaRow;
+-            uint32_t *out_row = dst + y * width;
+-            for (size_t x = 0; x < width; ++x) {
+-                const uint8_t *c = cr + std::min(x * w1 / width, w1 - 1u) * 2u;
+-                if (caSurface) {
+-                    // Metal reads red Cr (the pair's second code), green Y, blue Cb (its first).
+-                    out_row[x] = 0xFF000000u | ((uint32_t)c[0] << 16) | ((uint32_t)lr[x] << 8) | (uint32_t)c[1];
+-                    continue;
+-                }
+-                const float l = ((float)lr[x] - yOff) * yScale;
+-                const float cb = ((float)c[0] - 128.0f) * cScale;
+-                const float crv = ((float)c[1] - 128.0f) * cScale;
+-                const float rgb[3] = {l + 1.5748f * crv, l - 0.187324f * cb - 0.468124f * crv, l + 1.8556f * cb};
+-                uint32_t px = 0xFF000000u;
+-                for (int i = 0; i < 3; ++i) {
+-                    const float v = rgb[i] < 0.0f ? 0.0f : (rgb[i] > 255.0f ? 255.0f : rgb[i]);
+-                    px |= (uint32_t)(v + 0.5f) << (8 * i);
+-                }
+-                out_row[x] = px;
+-            }
+-        }
+-    });
++    nm_v2_two_plane_codes(luma, lumaRow, chroma, chromaRow, w1, h1, width, height, format, dst);
+     IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+     return YES;
+ }
+ 
+ static void nm_v2_two_plane_register(id<MTLTexture> tex, IOSurfaceRef iosurface, uint32_t seed, size_t width,
+-                                     size_t height) {
++                                     size_t height, uint64_t format) {
+     NMV2TwoPlaneSource *src = [NMV2TwoPlaneSource new];
+     src->_surface = (IOSurfaceRef)CFRetain(iosurface);
+     src->_seed = seed;
+     src->_width = width;
+     src->_height = height;
++    src->_format = format;
+     std::lock_guard<std::mutex> lock(g_nm_v2_two_plane_mu);
+     if (!g_nm_v2_two_plane_sources) g_nm_v2_two_plane_sources = [NSMapTable weakToStrongObjectsMapTable];
+     [g_nm_v2_two_plane_sources setObject:src forKey:tex];
+@@ -38666,7 +38695,8 @@ static void nm_v2_two_plane_refresh(void) {
+         NMV2TwoPlaneSource *src = srcs[i];
+         std::unique_ptr<uint32_t[]> pixels(new (std::nothrow) uint32_t[src->_width * src->_height]);
+         uint32_t seed = 0u;
+-        if (!pixels || !nm_v2_two_plane_convert(src->_surface, src->_width, src->_height, pixels.get(), &seed)) {
++        if (!pixels || !nm_v2_two_plane_convert(src->_surface, src->_width, src->_height, src->_format, pixels.get(),
++                                                 &seed)) {
+             continue;
+         }
+         [tex replaceRegion:MTLRegionMake2D(0, 0, src->_width, src->_height)
+@@ -40914,9 +40944,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     static const char *const kMethod = "newTextureWithDescriptor:iosurface:plane:";
+     const OSType fourcc = IOSurfaceGetPixelFormat(iosurface);
+     const uint8_t rangeTag = (uint8_t)(fourcc & 0xFFu);
+-    // CoreAnimation's own two-plane RGB surfaces carry '_RB0' / '_RB2' / '_RB4' (0x5F5242xx) and hold RGB, not
+-    // Y'CbCr: G in the first plane, B then R in the second, read as Metal reads them: red Cr, blue Cb (on the tablet nearly all grey-looking samples have
+-    // equal codes in both planes, almost none a chroma of 128).
++    // CoreAnimation's own two-plane RGB surfaces carry '_RB0' / '_RB2' / '_RB4' (0x5F5242xx): G in the first plane, B then R
++    // in the second. Every surface is read as Metal reads these formats, its codes (nm_v2_two_plane_codes).
+     const BOOL caSurface = (fourcc & 0xFFFFFF00u) == 0x5F524200u;
+     // Otherwise only linear 8-bit bi-planar layouts ('420v', '422f', '444v', ...); Apple's compressed '&...'
+     // forms cannot be read as plain planes.
+@@ -40965,40 +40994,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         return nil;
+     }
+ 
+-    // CoreVideo Y'CbCr surfaces: BT.709 as Reims converts these formats, video range unless the fourcc ends in 'f'.
+-    const BOOL full = (rangeTag == 'f');
+-    const float yOff = full ? 0.0f : 16.0f;
+-    const float yScale = full ? 1.0f : 255.0f / 219.0f;
+-    const float cScale = full ? 1.0f : 255.0f / 224.0f;
++    // Every surface as Metal reads these formats: the codes, no YCbCr matrix (CoreVideo's '420v' too), converted in
++    // parallel bands.
+     uint32_t *const dst = pixels.get();
+-    // Rows are split into bands converted in parallel; a surface is converted once, when it is imported.
+-    const size_t bands = std::min<size_t>(height, 16u);
+-    dispatch_apply(bands, DISPATCH_APPLY_AUTO, ^(size_t band) {
+-        const size_t y0 = height * band / bands;
+-        const size_t y1 = height * (band + 1u) / bands;
+-        for (size_t y = y0; y < y1; ++y) {
+-            const uint8_t *lr = luma + y * lumaRow;
+-            const uint8_t *cr = chroma + std::min(y * h1 / height, h1 - 1u) * chromaRow;
+-            uint32_t *out_row = dst + y * width;
+-            for (size_t x = 0; x < width; ++x) {
+-                const uint8_t *c = cr + std::min(x * w1 / width, w1 - 1u) * 2u;
+-                if (caSurface) {
+-                    out_row[x] = 0xFF000000u | ((uint32_t)c[0] << 16) | ((uint32_t)lr[x] << 8) | (uint32_t)c[1];
+-                    continue;
+-                }
+-                const float l = ((float)lr[x] - yOff) * yScale;
+-                const float cb = ((float)c[0] - 128.0f) * cScale;
+-                const float crv = ((float)c[1] - 128.0f) * cScale;
+-                const float rgb[3] = {l + 1.5748f * crv, l - 0.187324f * cb - 0.468124f * crv, l + 1.8556f * cb};
+-                uint32_t px = 0xFF000000u;
+-                for (int i = 0; i < 3; ++i) {
+-                    const float v = rgb[i] < 0.0f ? 0.0f : (rgb[i] > 255.0f ? 255.0f : rgb[i]);
+-                    px |= (uint32_t)(v + 0.5f) << (8 * i);
+-                }
+-                out_row[x] = px;
+-            }
+-        }
+-    });
++    nm_v2_two_plane_codes(luma, lumaRow, chroma, chromaRow, w1, h1, width, height, (uint64_t)desc.pixelFormat, dst);
+     unsigned lo[2] = {255u, 255u};
+     unsigned hi[2] = {0u, 0u};
+     size_t samples = 0u;
+@@ -41031,7 +41030,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     const uint32_t seed = IOSurfaceGetSeed(iosurface);
+     IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+     [out replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:dst bytesPerRow:width * 4u];
+-    nm_v2_two_plane_register(out, iosurface, seed, width, height);
++    nm_v2_two_plane_register(out, iosurface, seed, width, height, (uint64_t)desc.pixelFormat);
+     if (logIt) {
+         nm_v2_oslog_err("two-plane RGB texture converted: mtlFmt=%lu fourcc=%#x %zux%zu chroma=%zux%zu "
+                         "bpr=%zu/%zu luma=%u..%u chroma=%u..%u samples=%zu grey_as_rgb=%zu grey_as_ycc=%zu "
+-- 
+2.56.1.windows.2
+
