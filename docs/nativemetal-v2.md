@@ -495,7 +495,7 @@ paths (the emitter, a clear followed by framebuffer-fetch barriers) shows the sl
 barrier: CCU colour and depth clean and invalidate, a UCHE clean and invalidate, the waits and `CP_WAIT_FOR_ME`. A
 first 0012 that only added a wait and a UCHE invalidate to the slim sync was booted and did not cure it. 0012 as it
 stands makes the A740 always take the full barrier after a SYSMEM clear (the A750 keeps the slim sync), and with it
-the date is clean with no switch set (add-on `d787dc4e`). Not yet checked: Calculator's menu, by hand.
+the date is clean with no switch set (add-on `d787dc4e`). Calculator's mode menu, checked on the panel screenshot of a later scripted round (loop-tabletrt, 2026-12-23, 0012 in the add-on): its glass is clean, no blocks of other layers behind Basic, Scientific, Math Notes and Convert, and the Lock Screen date is clean in the same round. The owner's photo of the menu predates 0012.
 
 ### Rotation: backboardd cannot read the orientation device (2026-12-23)
 
