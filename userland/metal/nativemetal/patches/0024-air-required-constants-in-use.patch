@@ -1,0 +1,68 @@
+From 439e2eae63a3ad2574e4f4c12216285f2e9bbb92 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 21:57:15 +0530
+Subject: [PATCH] air-to-nir: require only the function constants a function
+ uses
+
+A library function's module declares every function constant of its source, and the
+compile refused any required one left unsupplied, used or not. Metal asks only for the
+constants the function uses: cameracaptured's
+H13FastPostDemosaicProc::postDemosaicProcStage_chromaSuppression_CCUV was refused for
+chromaSmoothingSpacing, which it does not give. A constant now counts as used when its
+global, or a static-init copy of it, is an operand of an instruction outside the
+static-init constructors or of any constant expression; an unused one reads as 0 like
+any other unsupplied constant.
+---
+ cpp/air-to-nir/src/air_to_nir.cpp | 29 ++++++++++++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 79a6cd3..eea7bef 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -541,6 +541,33 @@ public:
+             }
+         }
+ 
++        // Metal requires a value only for the function constants the function uses: a library's module declares every
++        // constant of its source, and its other functions' constants need not be given (cameracaptured's
++        // chromaSuppression_CCUV was refused for chromaSmoothingSpacing). A constant counts as used when its global,
++        // or a static-init copy of it (global_to_fc_index), is an operand of an instruction outside the static-init
++        // constructors, or of any constant expression. An unused one reads as 0 like any unsupplied constant.
++        std::unordered_set<uint32_t> fc_used;
++        {
++            auto note = [&](uint32_t id) {
++                auto it = cur_mod_->global_to_fc_index.find(id);
++                if (it != cur_mod_->global_to_fc_index.end()) fc_used.insert(it->second);
++            };
++            for (const auto &fn : cur_mod_->functions) {
++                if (fn.section == "air.static_init" || fn.name.rfind("_GLOBAL__sub_I_", 0) == 0) continue;
++                for (const auto &bb : fn.blocks) {
++                    for (const auto &in : bb.insts) {
++                        for (uint32_t id : in.operands) note(id);
++                        for (const auto &p : in.phi) note(p.val_id);
++                    }
++                }
++                for (const auto &c : fn.local_constants) {
++                    for (uint32_t id : c.elems) note(id);
++                }
++            }
++            for (const auto &c : cur_mod_->constants) {
++                for (uint32_t id : c.elems) note(id);
++            }
++        }
+         // Record function constant metadata & enforce required function constants (Contract 7).
+         for (const auto &fc : cur_mod_->func_constants) {
+             NmAirFuncConstInfo info{};
+@@ -551,7 +578,7 @@ public:
+             info.specialized = supplied ? 1u : 0u;
+             std::snprintf(info.name, sizeof(info.name), "%s", fc.user_name.c_str());
+             meta_.func_constants.push_back(info);
+-            if (fc.required && !supplied) {
++            if (fc.required && !supplied && fc_used.count(fc.index)) {
+                 fail(NM_AIR_ERR_MISSING_REQUIRED_FC,
+                      "required Metal function constant missing: index=" +
+                          std::to_string(fc.index) + " (" + fc.user_name + ")");
+-- 
+2.56.1.windows.2
+

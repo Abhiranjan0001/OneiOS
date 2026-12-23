@@ -628,3 +628,6 @@ cubic filter the A740's hardware cubic filter (`A6XX_TEX_CUBIC`; Mesa marks A7xx
 iconservicesagent's sampler had as nearest (`cubic filtering approximated by nearest`). Booted in loop-all-0023:
 icons and widgets draw, the cubic note is gone, `directionalLowpass_YCbCr` compiles and the camera pipeline reaches its
 next stage (`chromaSuppression_CCUV`: `required Metal function constant missing: index=1`).
+Patch 0024 asks only for the function constants a function uses (Metal's rule): a library function's module declares
+every constant of its source, and V2 refused `chromaSuppression_CCUV` for `chromaSmoothingSpacing`, which it does not
+use. Not built yet. Not booted.

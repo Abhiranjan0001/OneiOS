@@ -110,6 +110,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    (cameracaptured's `directionalLowpass_YCbCr`, `air.min3.u.i16`).
 23. `0023-v2-hardware-cubic-filter.patch`: samplers with Apple's cubic filter use the A740's hardware cubic filter
    (`A6XX_TEX_CUBIC`, as Turnip does for `VK_EXT_filter_cubic`) instead of nearest (iconservicesagent).
+24. `0024-air-required-constants-in-use.patch`: a required function constant must be supplied only when the function
+   uses it (its global or a static-init copy is an operand outside the constructors, or in a constant expression),
+   as Metal does; a library module declares all its source's constants (cameracaptured's `chromaSuppression_CCUV`).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
