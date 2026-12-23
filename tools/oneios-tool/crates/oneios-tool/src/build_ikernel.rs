@@ -73,6 +73,7 @@ pub enum GuestPart {
     UltraIsland,
     CameraZoom,
     OneiosApp,
+    Oneinstaller,
     Installer,
     Tests,
     Netbench,
@@ -107,7 +108,7 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
@@ -1157,7 +1158,37 @@ fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 
 fn build_jailbreak(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     job::step("assemble opt-in rootless jailbreak bootstrap (Procursus + Sileo)");
-    let opts = crate::jailbreak::BuildOptions::default();
+    let store_dir = ctx.root.join("out/userland/store");
+    fs::create_dir_all(&store_dir).map_err(|e| format!("mkdir {}: {e}", store_dir.display()))?;
+    let ipa_tool = store_dir.join("oneios-ipa");
+    let store = ctx.root.join("userland/store");
+    let clang = ctx.root.join("scripts/ios/ios-clang");
+    let mut compile = Command::new(&clang);
+    compile
+        .current_dir(&ctx.root)
+        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-Iuserland/store"])
+        .arg(store.join("oneios_codesign_core.c"))
+        .arg(store.join("oneios_adhocsign.m"))
+        .arg(store.join("oneios_ipainstall.m"))
+        .arg(store.join("oneios_ipa.m"))
+        .args(["-framework", "Foundation", "-lz", "-o"])
+        .arg(&ipa_tool);
+    let status = compile.status().map_err(|e| format!("run {}: {e}", clang.display()))?;
+    if !status.success() {
+        return Err(format!("oneios-ipa compile failed: {status}"));
+    }
+    let entitlements = store.join("oneios-ipa.entitlements");
+    let status = Command::new("ldid")
+        .arg(format!("-S{}", entitlements.display()))
+        .arg("-Icom.oneios.ipa")
+        .arg(&ipa_tool)
+        .status()
+        .map_err(|e| format!("run ldid: {e}"))?;
+    if !status.success() {
+        return Err(format!("ldid failed to sign oneios-ipa: {status}"));
+    }
+    let mut opts = crate::jailbreak::BuildOptions::default();
+    opts.oneios_ipa = Some(ipa_tool);
     let manifest = crate::jailbreak::build_jailbreak_bundle(&ctx.root, &opts)?;
     let dir = ctx.root.join(crate::jailbreak::CACHE_REL_DIR);
     Ok(vec![dir.join(&manifest.archive_name), dir.join("manifest.json"), dir.join("manifest.txt")])
