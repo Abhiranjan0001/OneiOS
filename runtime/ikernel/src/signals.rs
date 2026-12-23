@@ -1213,8 +1213,14 @@ pub fn log_guest_frames(mut fp: u64) {
     // Frame-pointer walk through guest frames.
     let mut i: c_int = 0;
     while i < 32 && vm::in_guest(fp) && (fp & 7) == 0 {
-        // SAFETY: fp is an aligned guest address (guest memory is this process's).
-        let (next, ret) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
+        // Read through read_guest: a thread in exec may have a frame pointer into a stack that is already unmapped
+        // (the SIGPWR dump of an xpcproxy stuck in posix_spawn faulted so and killed it, Tab S9 2026-12-23).
+        let mut record = [0u64; 2];
+        if !read_guest(fp, record.as_mut_ptr().cast(), 16) {
+            logf!("  frame %2d: frame record at %#llx is not mapped", i, fp);
+            break;
+        }
+        let (next, ret) = (record[0], record[1]);
         logf!("  frame %2d %#llx", i, ret & 0x0000007FFFFFFFFF);
         if next <= fp {
             break;

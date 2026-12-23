@@ -861,6 +861,12 @@ commpage uses it. Host test `cpu_lists_are_counted`; booted on the Tab S9 (loop-
 reached `FBSServiceMilestoneDataMigrationCompleted`). The hang was found with the guest stack dump (SIGPWR) of each
 waiting process, out/session-logs/2026-12-22-x710-nativemetal-v2-compositor/loop-restore.
 
+That dump (`kill -30` on a guest process) read each guest frame record directly, and on the xpcproxy stuck in exec its
+frame pointer led into the old, already unmapped stack: iKernel faulted in its own handler and the process died.
+`signals::log_guest_frames` now reads the records with `read_guest` (`process_vm_readv`) and stops at an unmapped
+one (`frame N: frame record at ADDR is not mapped`). Booted on the Tab S9: backboardd's dump printed 172 frames and it
+kept running (loop-stackfix).
+
 ### Region lookups and Mach message storage (2026-12-15)
 
 Memory objects and mach_vm_region now share a single reader for
