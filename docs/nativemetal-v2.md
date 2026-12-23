@@ -70,7 +70,9 @@ is not queried yet), external imports (IOSurfaces), and the V2 Metal bundle itse
 V2 reads its own switches from the environment (`NATIVE_METAL_PREFER_SYSMEM_1X`, `NATIVE_METAL_PREFER_GMEM_1X`,
 `NM_V2_DISABLE_INLINE_COMMIT`, ...). `ikernel-native-metal-env=NAME=VALUE,...` in `xnuhost.conf` gives up to 8 of
 them to iOS's programs (xnuhost passes each as ikernel's `--guest-env`), so a mode is tried without a rebuild and
-without touching Apple's launchd plists:
+without touching Apple's launchd plists. CoreAnimation's own `CA_*` switches pass too (iDroid runs its compositor with
+`CA_DISABLE_BACKDROP_COMPUTE=1`, `CA_DISABLE_COMPUTE_BLUR=1`, `CA_DISABLE_COMPUTE_COPY_BASE_MIP=1`,
+`CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1` and `CA_VIBRANT_CLAMP_LIMIT=1`; the dock's and widgets' glass glitched on V2):
 
 ```sh
 oneios-tool phone conf set ikernel-native-metal-env NATIVE_METAL_PREFER_SYSMEM_1X=1

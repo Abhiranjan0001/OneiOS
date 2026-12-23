@@ -32,7 +32,8 @@ pub const MAX_NATIVE_ADRENO_APPS: usize = 8;
 pub const MAX_NATIVE_METAL_ENV: usize = 8;
 
 /// `ikernel-native-metal-env`: empty (none), or a comma-separated list of 1 to [`MAX_NATIVE_METAL_ENV`] distinct
-/// `NAME=VALUE` entries for the NativeMetal V2 plug-in's own switches: NAME is `NM_` or `NATIVE_METAL_` and then
+/// `NAME=VALUE` entries for the NativeMetal V2 plug-in's own switches or CoreAnimation's (iDroid's compositor flags,
+/// such as `CA_DISABLE_BACKDROP_COMPUTE=1` or `CA_VIBRANT_CLAMP_LIMIT=1`): NAME is `NM_`, `NATIVE_METAL_` or `CA_` and then
 /// upper-case letters, digits and `_` (64 at most), VALUE 1 to 32 ASCII letters, digits, `.`, `-` or `_`. Nothing
 /// else (no `DYLD_*`, no spaces or `=` in a value) can reach iOS's environment this way.
 pub fn valid_native_metal_env(value: &str) -> bool {
@@ -44,7 +45,10 @@ pub fn valid_native_metal_env(value: &str) -> bool {
     entries.len() <= MAX_NATIVE_METAL_ENV
         && entries.iter().all(|entry| {
             let Some((name, val)) = entry.split_once('=') else { return false };
-            let rest = name.strip_prefix("NM_").or_else(|| name.strip_prefix("NATIVE_METAL_"));
+            let rest = name
+                .strip_prefix("NM_")
+                .or_else(|| name.strip_prefix("NATIVE_METAL_"))
+                .or_else(|| name.strip_prefix("CA_"));
             rest.is_some_and(|r| {
                 !r.is_empty() && r.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
             }) && name.len() <= 64
@@ -821,6 +825,8 @@ mod tests {
         for bad in [
             "DYLD_INSERT_LIBRARIES=/x",
             "NM_=1",
+            "CA_=1",
+            "RB_DISABLE_GPU=1",
             "nm_x=1",
             "NM_X",
             "NM_X=",
@@ -846,6 +852,11 @@ mod tests {
         let mut upper = Settings::default();
         upper.merge_under(&s);
         assert_eq!(upper.native_metal_env, s.native_metal_env);
+        s.set("ikernel-native-metal-env", "CA_DISABLE_BACKDROP_COMPUTE=1,CA_VIBRANT_CLAMP_LIMIT=1").unwrap();
+        assert!(
+            argv(&s, panel).windows(2).any(|w| w == ["--guest-env", "CA_VIBRANT_CLAMP_LIMIT=1"]),
+            "CoreAnimation switches pass"
+        );
         s.set("ikernel-native-metal-env", "").unwrap();
         assert!(!argv(&s, panel).iter().any(|x| x == "--guest-env"), "empty gives none");
     }
