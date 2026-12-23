@@ -201,6 +201,8 @@ It also restores `com.apple.contextstored`, the context store (`com.apple.coredu
 
 The SAPD kit on the tablet (`/data/local/tmp/oneios/sapd-kit`, 2026-12-16) predates e5ba43d5, so its `liboneios-appleid.dylib` logged 4984 "unexpected ABI" lines for `+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]` in one boot (appstored, amsaccountsd, itunesstored). The runtime package does not carry the kit. `oneios-tool build guest compat --out DIR` rebuilds the shim from this branch; with it in the kit's `lib/` the next boot logged none (loop-appleid, 2026-12-23).
 
+It also restores `com.apple.nfcd` on demand, without its launch events, and clears its disabled flag (2026-12-23). A Wi-Fi iPad has no NFC controller, but its nfcd tells passd so. With nfcd disabled, passd reconnected to `com.apple.nfcd.hwmanager` in a loop (5109 log lines in the first minute of loop-appleid). Booted (loop-nfcd): nfcd ran as one process and answered "Unresponsive hardware"; passd logged 1178 lines instead of 5495 and failed nfcd lookups went from 105 to 0. Host test `nfcd_returns_as_a_listener_without_its_launch_events`; the sync prints `nfcd job present`.
+
 Import the new runtime in OneOS. Keep the current image, root and disks. Check again validates the guest files without writing. The next real switch installs the signed CoreAudio driver and DNS service into the offline iPad17,3 24A446 root before Android stops. To do that step manually with the session stopped, use Termux under One UI.
 
     su

@@ -108,6 +108,10 @@ const COMMCENTER_JOB: &str = "com.apple.CommCenter-noncellular.plist";
 // SpringBoard, backboardd, chronod, duetexpertd and others could not look it up. On demand, without its launch
 // events, it starts only when a client asks.
 const CONTEXTSTORED: &str = "com.apple.contextstored";
+// A Wi-Fi iPad has no NFC controller, but its nfcd answers passd that there is none. fwprep disables nfcd for every
+// guest; without it passd reconnected to com.apple.nfcd.hwmanager in a loop, 5109 log lines in the first minute of
+// one Tab S9 boot (24C69, loop-appleid). On demand, without its launch events, it starts only when asked.
+const NFCD: &str = "com.apple.nfcd";
 
 // fwprep disables the JetEngine asset service in the data volume and can also
 // prune its system job. Only lift the override if a stock listener is available.
@@ -450,12 +454,15 @@ fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
     let updated = commcenter.or(updated);
     let (context, context_store) = on_demand_job(root, updated.as_deref().unwrap_or(&raw), CONTEXTSTORED, "")?;
     let updated = context.or(updated);
+    let (nfc, nfc_service) = on_demand_job(root, updated.as_deref().unwrap_or(&raw), NFCD, "")?;
+    let updated = nfc.or(updated);
     let disabled = checked_file(root, DISABLED)?;
     let mut overrides = None;
-    let lift: Vec<&str> = [(ASSET, available), (COMMCENTER, telephony), (CONTEXTSTORED, context_store)]
-        .into_iter()
-        .filter_map(|(label, listener)| listener.then_some(label))
-        .collect();
+    let lift: Vec<&str> =
+        [(ASSET, available), (COMMCENTER, telephony), (CONTEXTSTORED, context_store), (NFCD, nfc_service)]
+            .into_iter()
+            .filter_map(|(label, listener)| listener.then_some(label))
+            .collect();
     if !lift.is_empty() && disabled.is_file() {
         let mut doc = unmarshal(&read_file(&disabled)?)?;
         let flags = doc.as_dictionary_mut().ok_or_else(|| errorf!("expected disabled.plist dictionary"))?;
@@ -472,10 +479,11 @@ fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
         }
     }
     println!(
-        "Tab S9: JetEngine asset job {}, CommCenter job {}, context store job {}, disabled override change={}",
+        "Tab S9: JetEngine asset job {}, CommCenter job {}, context store job {}, nfcd job {}, disabled override change={}",
         if available { "present" } else { "missing" },
         if telephony { "present" } else { "missing" },
         if context_store { "present" } else { "missing" },
+        if nfc_service { "present" } else { "missing" },
         overrides.is_some()
     );
     let driver = checked_file(root, &format!("{DRIVER}/iDroidAudio"))?;
@@ -790,6 +798,28 @@ mod tests {
         let ino = fs::metadata(root.join(CACHE)).unwrap().ino();
         sync(root.path(), guest.path(), false).unwrap();
         assert_eq!(fs::metadata(root.join(CACHE)).unwrap().ino(), ino);
+    }
+
+    #[test]
+    fn nfcd_returns_as_a_listener_without_its_launch_events() {
+        let (root, guest) = setup();
+        let disabled = root.join(DISABLED);
+        fs::create_dir_all(disabled.parent().unwrap()).unwrap();
+        fs::write(&disabled, marshal_binary(&dict([(NFCD, b(true))])).unwrap()).unwrap();
+        let key = "/System/Library/LaunchDaemons/com.apple.nfcd.plist";
+        let job = dict([
+            ("Label", s(NFCD)),
+            ("Program", s("/usr/libexec/nfcd")),
+            ("MachServices", dict([("com.apple.nfcd.hwmanager", b(true))])),
+            ("LaunchEvents", dict([("com.apple.xpc.event", dict([("boot", dict([]))]))])),
+        ]);
+        let stock = dict([("LaunchDaemons", dict([(key, job)]))]);
+        fs::write(root.join("System/Library/xpc/launchd.plist.orig"), marshal_binary(&stock).unwrap()).unwrap();
+        sync(root.path(), guest.path(), false).unwrap();
+        let doc = unmarshal(&fs::read(root.join(CACHE)).unwrap()).unwrap();
+        let spec = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap()[key].as_dictionary().unwrap();
+        assert!(spec.contains_key("MachServices") && !spec.contains_key("LaunchEvents"));
+        assert_eq!(unmarshal(&fs::read(&disabled).unwrap()).unwrap(), dict([]));
     }
 
     #[test]
