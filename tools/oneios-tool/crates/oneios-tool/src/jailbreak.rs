@@ -103,13 +103,173 @@ case \"${1:-}\" in
 esac
 ";
 
-const UICACHE_SHIM: &str = "\
-#!/var/jb/bin/sh
-if [ -p /private/var/mobile/Media/iDroidInbox/.wake ]; then
-  printf '1' > /private/var/mobile/Media/iDroidInbox/.wake 2>/dev/null || true
+const UICACHE_SHIM: &str = r#"#!/var/jb/bin/sh
+IPA=/var/jb/usr/bin/oneios-ipa
+# Drop-in replacement for Procursus uikittools-ng's uicache (v2.1.7 option
+# surface): -a -f -p -s -u -r -l -i -v -h, same order of operations, same
+# help. Registration goes through oneios-ipa, which forces a LaunchServices
+# rescan and verifies each bundle (iOS 27's lsd rejects the retired
+# registerApplicationDictionary: path the original uses).
+IPA=/var/jb/usr/bin/oneios-ipa
+
+usage() {
+  cat <<'EOF'
+Usage: uicache [-afhlr] [-i id] [-p path] [-u path]
+OneiOS drop-in for Procursus uikittools-ng uicache.
+
+Update iOS registered applications and optionally restart SpringBoard
+
+  -a, --all                Update all system and internal applications
+  -f, --force              Force -a to reregister all Applications
+  -p, --path <path>        Update application bundle at the specified path
+  -s, --force-system       When registering an app inside /var/containers, register it as system
+  -u, --unregister <path>  Unregister application bundle at the specified path
+  -r, --respring           Restart SpringBoard and backboardd after updating applications
+  -l, --list               List the bundle ids of installed apps
+  -i, --info <bundleid>    Give information about given bundle id
+  -h, --help               Give this help list.
+
+Contact the OneiOS team for support.
+EOF
+}
+
+all=0
+force=0
+respring=0
+list=0
+verbose=0
+reg_paths=
+unreg_paths=
+info_ids=
+
+if [ $# -eq 0 ]; then
+  usage
+  exit 0
 fi
+
+while [ $# -gt 0 ]; do
+  arg="$1"
+  shift
+  case "$arg" in
+    --)
+      while [ $# -gt 0 ]; do reg_paths="$reg_paths $1"; shift; done
+      break
+      ;;
+    --all) all=1 ;;
+    --force) force=1 ;;
+    --respring) respring=1 ;;
+    --force-system) : ;;
+    --verbose) verbose=1 ;;
+    --help) usage; exit 0 ;;
+    --list)
+      list=1
+      if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then info_ids="$info_ids $1"; shift; fi
+      ;;
+    --path=*) reg_paths="$reg_paths ${arg#--path=}" ;;
+    --path)
+      [ $# -gt 0 ] || { echo 'uicache: --path requires an argument' >&2; exit 2; }
+      reg_paths="$reg_paths $1"; shift
+      ;;
+    --unregister=*) unreg_paths="${unreg_paths}${unreg_paths:+ }${arg#--unregister=}" ;;
+    --unregister)
+      [ $# -gt 0 ] || { echo 'uicache: --unregister requires an argument' >&2; exit 2; }
+      unreg_paths="${unreg_paths}${unreg_paths:+ }$1"; shift
+      ;;
+    --info=*) info_ids="$info_ids ${arg#--info=}" ;;
+    --info)
+      [ $# -gt 0 ] || { echo 'uicache: --info requires an argument' >&2; exit 2; }
+      info_ids="$info_ids $1"; shift
+      ;;
+    -?*)
+      rest="${arg#-}"
+      while [ -n "$rest" ]; do
+        c="${rest%"${rest#?}"}"
+        rest="${rest#?}"
+        case "$c" in
+          a) all=1 ;;
+          f) force=1 ;;
+          r) respring=1 ;;
+          s) : ;;
+          v) verbose=1 ;;
+          h) usage; exit 0 ;;
+          l)
+            if [ -n "$rest" ]; then
+              info_ids="$info_ids $rest"; rest=
+            elif [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
+              info_ids="$info_ids $1"; shift
+            else
+              list=1
+            fi
+            ;;
+          p|u|i)
+            if [ -n "$rest" ]; then
+              val="$rest"; rest=
+            elif [ $# -gt 0 ]; then
+              val="$1"; shift
+            else
+              echo "uicache: -$c requires an argument" >&2; exit 2
+            fi
+            case "$c" in
+              p) reg_paths="$reg_paths $val" ;;
+              u) unreg_paths="${unreg_paths}${unreg_paths:+ }$val" ;;
+              i) info_ids="$info_ids $val" ;;
+            esac
+            ;;
+          *) echo "uicache: unknown option -$c" >&2; exit 2 ;;
+        esac
+      done
+      ;;
+    *) echo "uicache: unexpected argument $arg" >&2; exit 2 ;;
+  esac
+done
+
+[ "$list" -eq 1 ] && "$IPA" list-text
+
+for id in $info_ids; do
+  "$IPA" info "$id"
+done
+
+if [ -n "$reg_paths" ]; then
+  set --
+  for p in $reg_paths; do
+    case "$p" in
+      /var/jb/Applications/*.app|/private/var/jb/Applications/*.app)
+        "$IPA" mount-package-app "${p##*/}" || true
+        ;;
+    esac
+    set -- "$@" "$p"
+  done
+  [ "$verbose" -eq 1 ] && for p in "$@"; do echo "registering $p"; done
+  "$IPA" register "$@" || true
+fi
+
+for p in $unreg_paths; do
+  [ "$verbose" -eq 1 ] && echo "unregistering $p"
+  "$IPA" unregister "$p" || true
+done
+
+if [ "$all" -eq 1 ]; then
+  set --
+  for d in /Applications /var/jb/Applications; do
+    [ -d "$d" ] || continue
+    for app in "$d"/*.app; do
+      [ -f "$app/Info.plist" ] || continue
+      case "$d" in
+        /var/jb/Applications) "$IPA" mount-package-app "${app##*/}" || true ;;
+      esac
+      set -- "$@" "$app"
+    done
+  done
+  if [ "$#" -gt 0 ]; then
+    [ "$verbose" -eq 1 ] && for p in "$@"; do echo "registering $p"; done
+    "$IPA" register "$@" || true
+  fi
+fi
+
+[ "$respring" -eq 1 ] && "$IPA" respring
+
 exit 0
-";
+"#;
 
 /// Options for `oneios-tool build ikernel jailbreak`.
 #[derive(Clone, Debug)]
@@ -123,6 +283,8 @@ pub struct BuildOptions {
     pub ios_version: String,
     pub out_dir: Option<PathBuf>,
     pub force_download: bool,
+    /// Optional signed OneiOS LaunchServices registration helper included in the bootstrap.
+    pub oneios_ipa: Option<PathBuf>,
 }
 
 impl Default for BuildOptions {
@@ -137,6 +299,7 @@ impl Default for BuildOptions {
             ios_version: DEFAULT_IOS_VERSION.to_owned(),
             out_dir: None,
             force_download: false,
+            oneios_ipa: None,
         }
     }
 }
@@ -876,7 +1039,7 @@ fn skip_exact<R: Read>(r: &mut R, mut n: u64) -> io::Result<()> {
 }
 
 /// Ensures Sileo/APT/dpkg runtime directories, default APT sources (only when absent), virtual
-/// dpkg packages, held iOS 27 `launchctl` shim, and `uicache` wake shim are in place under `jb_dir`.
+/// dpkg packages, held iOS 27 `launchctl` shim, and LaunchServices-backed `uicache` shim are in place under `jb_dir`.
 pub fn ensure_sileo_runtime_layout(jb_dir: &Path, ios_version: &str) -> Result<(), String> {
     // Check every path that post-extraction setup may touch, including leaf links.
     // Guest links are stored, not followed for host-side mkdir/chmod/write.
@@ -926,10 +1089,7 @@ pub fn ensure_sileo_runtime_layout(jb_dir: &Path, ios_version: &str) -> Result<(
     let usr_bin = jb_dir.join("usr/bin");
     fs::create_dir_all(&usr_bin).map_err(|e| format!("mkdir {}: {e}", usr_bin.display()))?;
     write_script_if_changed(&usr_bin.join("launchctl"), LAUNCHCTL_SHIM.as_bytes())?;
-    let uicache = usr_bin.join("uicache");
-    if !uicache.exists() {
-        write_script_if_changed(&uicache, UICACHE_SHIM.as_bytes())?;
-    }
+    write_script_if_changed(&usr_bin.join("uicache"), UICACHE_SHIM.as_bytes())?;
 
     let status_file = jb_dir.join("Library/dpkg/status");
     if status_file.is_file() {
@@ -1101,9 +1261,15 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     ensure_no_symlink_ancestors(&ctrl_dir, "control", true).map_err(|e| e.to_string())?;
     ensure_no_symlink_ancestors(&jb, "Library/dpkg/status", true).map_err(|e| e.to_string())?;
     if ctrl_file.is_file() && status_file.is_file() {
-        register_sileo_control(&status_file, &ctrl_file)?;
+        register_control(&status_file, &ctrl_file)?;
     }
     ensure_sileo_runtime_layout(&jb, &opts.ios_version)?;
+    if let Some(binary) = &opts.oneios_ipa {
+        let dest = jb.join("usr/bin/oneios-ipa");
+        fs::copy(binary, &dest).map_err(|e| format!("copy {} to {}: {e}", binary.display(), dest.display()))?;
+        set_safe_mode(&dest, 0o755, false);
+    }
+    let _ = fs::remove_dir_all(&deb_tmp);
     drop(deb_workspace);
 
     // 4. Pack var/jb into jb.tar.gz using POSIX ustar tar + deterministic gzip (-n).
@@ -1137,56 +1303,6 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     fs::write(cache_dir.join("manifest.txt"), manifest.to_kv_text()).map_err(|e| format!("write manifest.txt: {e}"))?;
     fs::write(cache_dir.join("manifest.json"), manifest.to_json()).map_err(|e| format!("write manifest.json: {e}"))?;
     Ok(manifest)
-}
-
-/// Plans the guest-root marker and config operations for `oneios-tool phone ikernel jailbreak`.
-pub fn phone_action_commands(ikernel_root: &str, action: &PhoneAction) -> Result<Vec<String>, String> {
-    if ikernel_root.is_empty() || ikernel_root.contains('\n') || ikernel_root.contains('\'') {
-        return Err(format!("unsafe ikernel_root path: {ikernel_root:?}"));
-    }
-    let jb = format!("{ikernel_root}/private/var/jb");
-    let idroid = format!("{ikernel_root}/private/var/idroid");
-    let cmds = match action {
-        PhoneAction::Status => vec![format!(
-            "printf 'jb_dir=%s\\njb_enabled=%s\\ntweaks_enabled=%s\\nsafe_mode=%s\\n' \
-             \"$([ -d '{jb}' ] && echo 1 || echo 0)\" \
-             \"$([ -f '{jb}/.oneios_jb_enabled' ] && echo 1 || echo 0)\" \
-             \"$([ -f '{jb}/.oneios_tweaks_enabled' ] && echo 1 || echo 0)\" \
-             \"$([ -f '{jb}/.oneios_safe_mode' ] || [ -f '{idroid}/safe-mode.txt' ] && echo 1 || echo 0)\""
-        )],
-        PhoneAction::Enable => vec![format!("mkdir -p '{jb}' && printf '1\\n' > '{jb}/.oneios_jb_enabled'")],
-        PhoneAction::Disable => vec![format!(
-            "rm -f '{jb}/.oneios_jb_enabled' '{jb}/.oneios_tweaks_enabled' '{idroid}/tweaks-enabled'"
-        )],
-        PhoneAction::EnableTweaks => vec![format!(
-            "mkdir -p '{jb}' && printf '1\\n' > '{jb}/.oneios_jb_enabled' && printf '1\\n' > '{jb}/.oneios_tweaks_enabled'"
-        )],
-        PhoneAction::DisableTweaks => {
-            vec![format!("rm -f '{jb}/.oneios_tweaks_enabled' '{idroid}/tweaks-enabled'")]
-        }
-        PhoneAction::SafeModeReset => vec![format!(
-            "rm -f '{jb}/.oneios_safe_mode' '{idroid}/safe-mode.txt' \
-             '{ikernel_root}/private/var/mobile/.eksafemode' '{jb}/var/mobile/.eksafemode' \
-             '{jb}/usr/lib/ellekit/.safemode'"
-        )],
-        PhoneAction::Unpack { .. } => {
-            return Err("Unpack runs locally via unpack_local_archive, not as a remote shell command".to_owned());
-        }
-    };
-    Ok(cmds)
-}
-
-/// Unpacks a user-supplied `.tar`, `.tar.gz`/`.tgz`, or `.tar.zst` archive safely into `dest`,
-/// preserving existing user `Library/dpkg` and APT sources when `preserve_user_state` is `true`.
-pub fn unpack_local_archive(
-    archive: &Path,
-    dest: &Path,
-    preserve_user_state: bool,
-    ios_version: &str,
-) -> Result<ExtractReport, String> {
-    let report = extract_auto_tar(archive, dest, preserve_user_state, None)?;
-    ensure_sileo_runtime_layout(dest, ios_version)?;
-    Ok(report)
 }
 
 fn download_file(url: &str, dst: &Path) -> Result<(), String> {
@@ -1277,10 +1393,14 @@ fn extract_compressed_tar(
     preserve_user_dpkg: bool,
     progress: Option<&job::Progress>,
 ) -> Result<ExtractReport, String> {
+    // Decompress to a temp file first (avoids broken-pipe on the decompressor's stdout
+    // when the tar reader returns early); then extract from the file.
+    let tmp = tmp_sibling(archive);
+    let out = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
     let mut child = Command::new(decompressor)
         .args(args)
         .arg(archive)
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(out))
         .spawn()
         .map_err(|e| format!("failed to spawn {decompressor}: {e}"))?;
     let mut stdout = child.stdout.take().ok_or_else(|| format!("{decompressor} missing stdout"))?;
@@ -1298,19 +1418,28 @@ fn extract_compressed_tar(
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| format!("wait {decompressor}: {e}"))?;
-    let report = result?;
+    result?;
     if !status.success() {
+        let _ = fs::remove_file(&tmp);
         return Err(format!("{decompressor} failed on {} with {status}", archive.display()));
     }
+    let f = File::open(&tmp).map_err(|e| format!("open {}: {e}", tmp.display()))?;
+    let mut br = BufReader::new(f);
+    let report = extract_tar_reader(&mut br, dest, preserve_user_dpkg, progress).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&tmp);
     Ok(report)
 }
 
-fn register_sileo_control(status_file: &Path, control_file: &Path) -> Result<(), String> {
+fn register_control(status_file: &Path, control_file: &Path) -> Result<(), String> {
     let status = fs::read_to_string(status_file).map_err(|e| format!("read {}: {e}", status_file.display()))?;
-    if status.lines().any(|l| l == "Package: org.coolstar.sileo") {
+    let ctrl = fs::read_to_string(control_file).map_err(|e| format!("read {}: {e}", control_file.display()))?;
+    let package = ctrl
+        .lines()
+        .find_map(|line| line.strip_prefix("Package: "))
+        .ok_or_else(|| format!("missing Package field in {}", control_file.display()))?;
+    if status.lines().any(|l| l == format!("Package: {package}")) {
         return Ok(());
     }
-    let ctrl = fs::read_to_string(control_file).map_err(|e| format!("read {}: {e}", control_file.display()))?;
     let mut stanza = String::new();
     for line in ctrl.lines() {
         stanza.push_str(line);

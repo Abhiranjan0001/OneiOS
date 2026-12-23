@@ -323,6 +323,62 @@ fn open_haptic(flags: c_int) -> Sys {
     }
 }
 
+/// Only guest root (the dpkg maintainer script) can request a package mount from xnuhost.
+/// The socket lives beside the guest root so it cannot be opened through a guest filesystem alias.
+fn open_package_appmount(flags: c_int) -> Sys {
+    if crate::identity::mac()
+        || proc::cred_copy().euid != 0
+        || flags & O_ACCMODE != O_RDWR
+        || flags & (O_CREAT | O_TRUNC | O_APPEND | O_NONBLOCK) != 0
+    {
+        return Sys::fail(d::EACCES_);
+    }
+    // SAFETY: socket addresses and peer credentials all use their native libc layouts.
+    unsafe {
+        let mut address: sockaddr_un = zeroed();
+        address.sun_family = AF_UNIX as sa_family_t;
+        if snprintf(
+            address.sun_path.as_mut_ptr(),
+            address.sun_path.len(),
+            c"%s/../package-appmount.sock".as_ptr(),
+            path::root().as_ptr(),
+        ) >= address.sun_path.len() as c_int
+        {
+            return Sys::fail(d::ENAMETOOLONG_);
+        }
+        let fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return host(fd);
+        }
+        let timeout = timeval { tv_sec: 5, tv_usec: 0 };
+        for option in [SO_SNDTIMEO, SO_RCVTIMEO] {
+            if setsockopt(fd, SOL_SOCKET, option, ptr::from_ref(&timeout).cast(), size_of::<timeval>() as socklen_t)
+                != 0
+            {
+                let err = errno();
+                close(fd);
+                return Sys::fail(d::err(err));
+            }
+        }
+        let mut peer: ucred = zeroed();
+        let mut len = size_of::<ucred>() as socklen_t;
+        let err = if connect(fd, ptr::from_ref(&address).cast(), size_of::<sockaddr_un>() as socklen_t) != 0 {
+            errno()
+        } else if getsockopt(fd, SOL_SOCKET, SO_PEERCRED, ptr::from_mut(&mut peer).cast(), &mut len) != 0
+            || peer.uid != getuid()
+        {
+            EACCES
+        } else {
+            0
+        };
+        if err != 0 {
+            close(fd);
+            return Sys::fail(d::err(err));
+        }
+        host(fd)
+    }
+}
+
 /// The microphone FIFOs beside the root (kernel/bsd.cpp open_microphone): `mic-pcm.fifo` carries 48 kHz stereo S16LE
 /// from xnuhost's mic link (ikernel_host/mic_link.rs) and `mic-demand.fifo` the driver's one-byte requests, one per
 /// input cycle. xnuhost makes both (0600, its own uid) before ikernel starts; iDroidAudio.driver opens them once, at
@@ -452,6 +508,7 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/idroid-camera-stream" => return open_camera(lflags, 5),
             b"/dev/idroid-camera-front-stream" => return open_camera(lflags, 7),
             b"/dev/idroid-haptic" => return open_haptic(lflags),
+            b"/dev/oneios-appmount" => return open_package_appmount(lflags),
             b"/dev/idroid-mic-pcm" => return open_microphone(lflags, false),
             b"/dev/idroid-mic-demand" => return open_microphone(lflags, true),
             b"/dev/btwake" if crate::bt::is_available() => return crate::bt::open_wake(lflags),

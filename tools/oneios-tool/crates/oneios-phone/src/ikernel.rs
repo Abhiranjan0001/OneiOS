@@ -33,7 +33,7 @@
 
 use crate::adb::{last_lines, Adb};
 use crate::log;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use oneios_fwprep::data::{airplay_clock_default, replaykit_codec_default, AIRPLAY_PREFS, REPLAYKIT_PREFS};
 pub use oneios_fwprep::launchd::DNS_UDP_MARKER;
 use sha2::{Digest, Sha256};
@@ -244,6 +244,18 @@ pub enum Command {
         /// The build's output folder
         #[arg(default_value = "out/ikernel")]
         dir: PathBuf,
+    },
+    /// Install a verified rootless Procursus/Sileo archive and its included apps into the staged iKernel root.
+    InstallJailbreak {
+        /// Built `jb.tar.gz` from `oneios-tool build ikernel jailbreak`
+        #[arg(long)]
+        archive: PathBuf,
+    },
+    /// Copy a built guest app bundle into the staged root's /var/jb/Applications (no image rebuild; the
+    /// boot-time uicache job registers it on the next guest start).
+    InstallGuestApp {
+        /// Local .app bundle, e.g. out/ikernel/guest/Applications/OneInstaller.app
+        app: PathBuf,
     },
     /// Prepare the native takeover root from an installed iPhone18,2 24B156 image, without switching
     PrepareV54 {
@@ -660,6 +672,85 @@ pub fn stage_script(files: &[StageFile]) -> String {
     s += "} > \"$I/stage.sha256\"\n";
     s += &format!("rm -rf \"$P\"; echo \"@@STAGED {}\"\n", files.len());
     s
+}
+
+fn install_guest_app(adb: &Adb, app: &Path) -> Result<()> {
+    adb.refuse_in_session()?;
+    refuse_running(adb)?;
+    // An IPA is unpacked to its Payload app.
+    let app = if app.extension().is_some_and(|e| e.eq_ignore_ascii_case("ipa")) {
+        let tmp = std::env::temp_dir().join(format!("oneios-guest-ipa-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp)?;
+        let status = std::process::Command::new("/usr/bin/unzip")
+            .arg("-qq")
+            .arg(app)
+            .arg("-d")
+            .arg(&tmp)
+            .status()
+            .context("run unzip")?;
+        ensure!(status.success(), "unzip of {} failed", app.display());
+        let payload = tmp.join("Payload");
+        fs::read_dir(&payload)
+            .with_context(|| format!("{} has no Payload directory", app.display()))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.is_dir() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("app")))
+            .context("the IPA contains no .app in Payload")?
+    } else {
+        fs::canonicalize(app).with_context(|| format!("app {}", app.display()))?
+    };
+    ensure!(app.is_dir() && app.join("Info.plist").is_file(), "{} is not an .app bundle", app.display());
+    let name = app.file_name().and_then(|n| n.to_str()).context("app name is not UTF-8")?.to_owned();
+    let parent = app.parent().context("app has no parent")?;
+    let tarball = std::env::temp_dir().join("oneios-guest-app.tgz");
+    let _ = fs::remove_file(&tarball);
+    let status = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(parent)
+        .arg(&name)
+        .status()
+        .context("run tar")?;
+    ensure!(status.success(), "tar failed");
+    let remote = "/data/local/tmp/oneios-guest-app.tgz";
+    adb.push(tarball.to_str().context("tarball path is not UTF-8")?, remote)?;
+    let script = format!(
+        "set -eu\nR=/data/local/tmp/oneios/ikernel-root/private/var/jb/Applications\ncd \"$R\"\n[ -d \"$R\" ] || {{ echo 'ikernel root has no /var/jb/Applications'; exit 1; }}\nrm -rf '{name}'\n[ '{name}' = 'OneInstaller.app' ] && rm -rf TrollStoreLite.app\ntar -xzf '{remote}'\n[ -f '{name}/Info.plist' ] || {{ echo 'extraction incomplete'; exit 1; }}\necho 'installed {name} into /var/jb/Applications (registered by the uicache job on the next boot)'\n",
+    );
+    print!("{}", adb.root_ok(&script, "installing guest app")?);
+    Ok(())
+}
+
+fn install_jailbreak(adb: &Adb, archive: &Path) -> Result<()> {
+    adb.refuse_in_session()?;
+    refuse_running(adb)?;
+    let archive = fs::canonicalize(archive).with_context(|| format!("archive {}", archive.display()))?;
+    ensure!(archive.is_file(), "{} is not a regular file", archive.display());
+    let digest = oneios_common::sha256_file(&archive)?.1;
+    let remote = "/data/local/tmp/oneios-jailbreak-install.tar.gz".to_owned();
+    adb.push(archive.to_str().context("archive path is not UTF-8")?, &remote)?;
+    let root = format!("{}/ikernel-root", crate::adb::STAGE);
+    let jb = format!("{root}/private/var/jb");
+    let temp = format!("{root}/private/var/.jb-bootstrap-new");
+    let script = format!(
+        "set -eu\narchive='{remote}'\nroot='{root}'\njb='{jb}'\ntmp='{temp}'\nbusybox='{busybox}'\n\
+         [ -d \"$root/private/var\" ] || {{ echo 'iKernel root is not prepared'; exit 1; }}\n\
+         [ ! -e \"$jb\" ] || [ -f \"$jb/.oneios_jb_enabled\" ] || {{ echo 'refusing to overwrite an existing /var/jb without its OneiOS marker'; exit 1; }}\n\
+         got=\"$($busybox sha256sum \"$archive\" | cut -d' ' -f1)\"\n\
+         [ \"$got\" = '{digest}' ] || {{ echo 'bootstrap archive SHA-256 mismatch'; exit 1; }}\n\
+         rm -rf \"$tmp\"; mkdir -p \"$tmp\"\n\
+         $busybox tar -xzf \"$archive\" -C \"$tmp\"\n\
+         [ -d \"$tmp/Applications/Sileo.app\" ] || {{ echo 'bootstrap app payload incomplete'; exit 1; }}\n\
+         [ -x \"$tmp/usr/bin/oneios-ipa\" ] && [ -x \"$tmp/usr/bin/uicache\" ] || {{ echo 'bootstrap registration tools missing'; exit 1; }}\n\
+         mkdir -p \"$jb/Applications\" \"$jb/usr/bin\"; for app in Sileo; do rm -rf \"$jb/Applications/$app.app\"; $busybox cp -a \"$tmp/Applications/$app.app\" \"$jb/Applications/$app.app\"; done; for tool in oneios-ipa uicache; do cp -f \"$tmp/usr/bin/$tool\" \"$jb/usr/bin/$tool\"; chmod 0755 \"$jb/usr/bin/$tool\"; done; printf '1\\n' > \"$jb/.oneios_jb_enabled\"\n\
+         rm -rf \"$tmp\" \"$archive\"\n\
+         echo 'installed Sileo under /var/jb/Applications (OneInstaller goes in with phone ikernel install-guest-app)'\n",
+        busybox = crate::adb::BUSYBOX,
+    );
+    print!("{}", adb.root_ok(&script, "installing rootless bootstrap and apps")?);
+    Ok(())
 }
 
 pub fn stage(adb: &Adb, dir: &Path) -> Result<()> {
@@ -2278,6 +2369,8 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
         Command::OldV54 { .. } => unreachable!("on-device cleanup handled before connecting to adb"),
         Command::Stage { dir } => stage(&adb, &dir).map(|_| 0),
+        Command::InstallJailbreak { archive } => install_jailbreak(&adb, &archive).map(|_| 0),
+        Command::InstallGuestApp { app } => install_guest_app(&adb, &app).map(|_| 0),
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
         Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
         Command::Ipccheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Ipc).map(|_| 0),
@@ -3507,7 +3600,8 @@ if [ "$W1" = "69008052" ] && [ "$W2" = "680080521f2003d5" ]; then
     echo "@@CACHE_OK already-patched"
     exit 0
 fi
-if [ "$W1" != "49008052" ] || [ "$W2" != "280080520895889a" ]; then
+if { [ "$W1" != "49008052" ] || [ "$W2" != "280080520895889a" ]; } && \
+   { [ "$W1" != "49008052" ] || [ "$W2" != "280080521f2003d5" ]; }; then
     echo "@@CACHE_MISMATCH w1=$W1 w2=$W2"
     exit 1
 fi

@@ -2777,6 +2777,13 @@ One UI. A hosted image is unnecessary for this engine. See [Gunyah setup](gunyah
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+With the rootless bootstrap enabled, xnuhost maintains the package app mounts for the current takeover.
+A guest root process can send a single bundle basename through `/dev/oneios-appmount`. xnuhost opens
+the bundle under the pinned package directory and mounts it read-only at the corresponding
+`/Applications` path. It rejects occupied paths that belong to other apps and removes its mount
+views when the session ends. Runtime attachments use Linux `open_tree`, `mount_setattr`, and
+`move_mount` so the view is read-only before it becomes visible. See [Jailbreak support](jailbreak.md).
+
 On the Galaxy S26 Ultra, the native control link accepts an optional string `request_id` in
 `privacy_display.request` and echoes it in `privacy_display.response.json` on success or error
 for a decoded request. The [companion app](../userland/OneiOSApp/README.md) uses that ID to

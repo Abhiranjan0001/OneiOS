@@ -20,6 +20,20 @@ int oneios_ipainstall_app(const char *app_bundle_path,
                           char *err_buf,
                           size_t err_cap);
 
+// Rescans apps already visible to LaunchServices and checks each requested bundle.
+int oneios_iparegister_apps(size_t count, char *const paths[], char *err_buf, size_t err_cap);
+
+// Unregisters the app bundle at path (or the app with that bundle identifier when
+// path is not a bundle on disk), as uicache -u does.
+int oneios_ipaunregister_app_path(const char *path_or_bundle_id, char *err_buf, size_t err_cap);
+
+// Lists every installed application as "bundleid : path" lines (uicache -l),
+// newly allocated; caller must free(). Returns NULL on error.
+char *oneios_ipalist_apps_text(char *err_buf, size_t err_cap);
+
+// The uicache -i info block for a bundle identifier, newly allocated; caller must free().
+char *oneios_ipainfo_app(const char *bundle_id, char *err_buf, size_t err_cap);
+
 // Uninstalls the application with the given bundle_id via LSApplicationWorkspace.
 // Returns 0 on success, -1 on error.
 int oneios_ipauninstall_app(const char *bundle_id, char *err_buf, size_t err_cap);

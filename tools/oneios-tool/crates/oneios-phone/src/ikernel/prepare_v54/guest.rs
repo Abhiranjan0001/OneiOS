@@ -20,6 +20,8 @@ use std::process::Command;
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 pub(super) const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
 const LAUNCHD: &str = "System/Library/xpc/launchd.plist";
+const UICACHE: &str = "/var/jb/usr/bin/uicache";
+const UICACHE_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.uicache.plist";
 const STOCK: &str = "System/Library/xpc/launchd.plist.orig";
 const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
 const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
@@ -57,6 +59,50 @@ pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
     stamp: String,
     camera_zoom: bool,
+    jailbreak: bool,
+}
+
+fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
+    use oneios_fwprep::plistx::{b, dict, marshal_binary, s, strs, unmarshal};
+    let mut doc = unmarshal(&fs::read(cache)?).map_err(|e| anyhow::anyhow!("reading launchd.plist: {e}"))?;
+    let jobs = doc
+        .as_dictionary_mut()
+        .and_then(|d| d.get_mut("LaunchDaemons"))
+        .and_then(|v| v.as_dictionary_mut())
+        .context("missing LaunchDaemons")?;
+    let job = dict([
+        ("Label", s("com.oneios.uicache")),
+        ("ProgramArguments", strs(&[UICACHE, "-a"])),
+        ("UserName", s("mobile")),
+        ("RunAtLoad", b(true)),
+        ("ProcessType", s("Background")),
+        ("StandardErrorPath", s("/private/var/tmp/oneios-uicache.log")),
+        ("StandardOutPath", s("/private/var/tmp/oneios-uicache.log")),
+    ]);
+    if enabled {
+        if jobs.get(UICACHE_JOB) == Some(&job) {
+            return Ok(());
+        }
+        ensure!(
+            !jobs.contains_key(UICACHE_JOB)
+                || jobs
+                    .get(UICACHE_JOB)
+                    .and_then(|v| v.as_dictionary())
+                    .and_then(|d| d.get("Label"))
+                    .and_then(|v| v.as_string())
+                    == Some("com.oneios.uicache"),
+            "conflicting com.oneios.uicache launchd job"
+        );
+        jobs.insert(UICACHE_JOB.into(), job);
+    } else if jobs.get(UICACHE_JOB).is_some_and(|v| {
+        v.as_dictionary().and_then(|d| d.get("Label")).and_then(|v| v.as_string()) == Some("com.oneios.uicache")
+    }) {
+        jobs.remove(UICACHE_JOB);
+    } else {
+        return Ok(());
+    }
+    fs::write(cache, marshal_binary(&doc).map_err(|e| anyhow::anyhow!("writing launchd.plist: {e}"))?)?;
+    Ok(())
 }
 
 fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
@@ -107,7 +153,9 @@ impl Payload {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
-        Ok(Self { files, stamp, camera_zoom })
+        let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
+        let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
+        Ok(Self { files, stamp, camera_zoom, jailbreak })
     }
 
     fn runtime_sums(&self, stage: &Path) -> Result<String> {
@@ -264,6 +312,12 @@ impl Payload {
         ensure!(tmp.join(LAUNCHD).is_file(), "missing native launchd cache");
         launchd::restore_pruned_jobs(&tmp, sync_native_cellular(config)?).map_err(|e| anyhow::anyhow!("{e}"))?;
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let uicache = root.join(format!("private{UICACHE}"));
+        let uicache_enabled = self.jailbreak
+            && optional(&uicache)?.is_some_and(|m| {
+                m.is_file() && m.mode() & 0o111 != 0 && uicache.canonicalize().is_ok_and(|p| p == uicache)
+            });
+        configure_uicache(&tmp.join(LAUNCHD), uicache_enabled)?;
         let grid = tmp.join(pack::IKERNEL_ISLAND);
         let model = if grid.is_file() && super::super::session_flag(config, "ikernel-home-grid", true)? {
             Some(android_model()?)
@@ -871,7 +925,8 @@ mod tests {
         parent_dirs(&tmp, STAMP).unwrap();
         fs::write(tmp.join(AIRPLAY_PREFS), b"merged").unwrap();
         fs::write(tmp.join(STAMP), b"installed").unwrap();
-        let mut payload = Payload { files: Vec::new(), stamp: "installed".into(), camera_zoom: false };
+        let mut payload =
+            Payload { files: Vec::new(), stamp: "installed".into(), camera_zoom: false, jailbreak: false };
         assert!(!payload.current(&root).unwrap());
         publish(work, &root, &[(AIRPLAY_PREFS, 0o600), (STAMP, 0o600)]).unwrap();
         assert_eq!(fs::read(root.join(AIRPLAY_PREFS)).unwrap(), b"merged");

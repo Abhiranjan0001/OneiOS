@@ -53,8 +53,13 @@ uses the host CLI for sync and needs no separate fwprep installation.
 ```sh
 oneios-tool build ikernel fwprep
 oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,camera-zoom,oneios-app
+oneios-tool build ikernel jailbreak
+oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbreak/jb.tar.gz # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench
 ```
+
+The jailbreak bundle's `uicache -p` shim uses the native iKernel runtime to mount package apps during a
+session before requesting a LaunchServices rescan. See [Jailbreak support](../../docs/jailbreak.md).
 
 - **Root preparation.** Rust `host/fwprep` and Android `bin/fwprep` apply the v31 launchd policy
   and reject [out-of-range IPSW and APFS reads](../../docs/port-handoff/fwprep.md#image-read-boundaries).

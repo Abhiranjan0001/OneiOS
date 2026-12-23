@@ -456,6 +456,7 @@ pub fn main(config: &Config) -> i32 {
     }
     let guest_os = options::detect_guest_os(Path::new(&s.root), s.os);
     let is_macos = guest_os == GuestOs::MacOs;
+    let _package_apps = if is_macos { None } else { super::package_apps::start(config) };
     let sapd = if is_macos { None } else { super::sapd::start(config) };
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).

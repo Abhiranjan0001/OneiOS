@@ -475,10 +475,19 @@ fn image_replace_script(dir: &str) -> Result<String> {
     if !fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false) {
         bail!("no folder {dir}");
     }
+    let adds_seed = fs::read_to_string(format!("{dir}/manifest.json"))
+        .ok()
+        .and_then(|text| json::parse(&text).ok())
+        .and_then(|manifest| manifest_entries(&manifest).ok())
+        .is_some_and(|files| files.iter().any(|(path, _, _)| path == "data.seed"));
     let mut script = format!("set -e; cd {STAGE}\n");
     for p in local_files(dir)? {
         plain(&p, "the file name")?;
-        if SIDECARS.contains(&p.as_str()) || is_session_config(&p) || is_overlay_maybe_new(&p) {
+        if SIDECARS.contains(&p.as_str())
+            || is_session_config(&p)
+            || is_overlay_maybe_new(&p)
+            || (p == "data.seed" && adds_seed)
+        {
             // a sidecar, session config, or a new overlay file may be new: make its folder, and add its lines to
             // the lists when missing (the fairplay/sapd patches add overlay/userland/corefp and friends that no
             // earlier staging has; xnuhost verifies only what it reads, so an unlisted overlay file is not a boot
