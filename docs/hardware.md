@@ -6278,6 +6278,19 @@ read face down (light 0 lux, the tablet lying on its screen). Live turns use the
 They were not exercised: nobody turned the tablet. backboardd's "missing accel HID service plugin" (its raw
 accelerometer clients) remains.
 
+The owner's own session (2026-12-23, owner-test-2312, V2 compositor) did turn it: the host read landscape-left,
+backboardd sent `landscapeLeft (3)` to SpringBoard, and SpringBoard logged `Active interface orientation changing
+from portrait (1) to landscapeRight (3)` and laid out its windows, widgets and dock for landscape. iOS rotated; the
+panel did not show it. The remaining fault is between iOS's frame and the panel, not in the sensor path.
+
+A test tool, so rotation is checked over adb with nobody holding the tablet: xnuhost's control link takes
+`orientation.request` in the guest's `private/var/oneios/run` (on the tablet
+`/data/local/tmp/oneios/ikernel-root/private/var/oneios/run/orientation.request`). Its text is a number: 1 to 6
+holds that `UIDeviceOrientation` (3 landscape-left) in place of the sensor's, 0 returns to the sensor. The file is
+taken and removed; `ikernel: sensors: orientation override N` and the next `sensors: orientation -> N` say what
+was sent. The held value is read once per motion frame, so it needs iOS subscribed to orientation (it always is
+once backboardd is up). Host-tested (`cargo test -p xnuhost --lib sensors control_link`); not yet booted.
+
 ### Native iKernel Boot 23 motion processing
 
 On the S24 Ultra, the 306041.181 s report counted 14,225 samples each from the accelerometer and gyroscope

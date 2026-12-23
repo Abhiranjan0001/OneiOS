@@ -36,6 +36,8 @@ const PRIVACY_DISPLAY_REPLY: &str = "privacy_display.response.json";
 const PRIVACY_DISPLAY_NODE: &str = "sys/class/lcd/panel/screen_mode";
 const PEN_BUTTON: &str = "pen_button.request";
 const PEN_BUTTON_REPLY: &str = "pen_button.response.json";
+/// `orientation.request`: a number, 1..=6 holds that `UIDeviceOrientation`, 0 returns to the sensor (a test tool).
+const ORIENTATION: &str = "orientation.request";
 const RECENT_LINES: usize = 128;
 const LINE_BYTES: usize = 512;
 const REFRESH_MS: i32 = 2000;
@@ -603,6 +605,7 @@ fn open_and_watch_control_dir(guest_root: &Path, clean_stale: bool) -> io::Resul
             PRIVACY_DISPLAY_REPLY,
             PEN_BUTTON,
             PEN_BUTTON_REPLY,
+            ORIENTATION,
         ] {
             remove_if_present(&path.join(name))?;
         }
@@ -716,6 +719,7 @@ struct Requests {
     wifi: bool,
     privacy_display: bool,
     pen_button: bool,
+    orientation: bool,
     watch_lost: bool,
 }
 
@@ -855,6 +859,17 @@ fn pen_button_request(dir: &Path) -> io::Result<()> {
         reply["request_id"] = json!(id);
     }
     atomic_write(dir, PEN_BUTTON_REPLY, reply.to_string().as_bytes())
+}
+
+/// `orientation.request` holds a `UIDeviceOrientation` (1..=6) in place of the sensor's, 0 releases it. No reply:
+/// `ikernel: sensors: orientation override` and the next `sensors: orientation ->` line say what was taken.
+fn orientation_request(dir: &Path) -> io::Result<()> {
+    let Some(bytes) = read_request(&dir.join(ORIENTATION))? else { return Ok(()) };
+    let text = String::from_utf8_lossy(&bytes);
+    match text.trim().parse::<u8>() {
+        Ok(o) if super::sensors::set_orientation_override(o) => Ok(()),
+        _ => Err(io::Error::other(format!("not an orientation 0..=6: {:?}", text.trim()))),
+    }
 }
 
 fn privacy_display_request(dir: &Path, host_root: &Path, device: &str) -> io::Result<()> {
@@ -1073,6 +1088,7 @@ fn request_events(events: &OwnedFd) -> io::Result<Requests> {
         requested.wifi |= overflow || name == WIFI.as_bytes();
         requested.privacy_display |= overflow || name == PRIVACY_DISPLAY.as_bytes();
         requested.pen_button |= overflow || name == PEN_BUTTON.as_bytes();
+        requested.orientation |= overflow || name == ORIENTATION.as_bytes();
         records = &records[end..];
     }
     Ok(requested)
@@ -1264,6 +1280,11 @@ fn monitor(
                         notify(&shared.wake);
                     }
                     Err(err) => loge!("ikernel: control: pen_button request: {}", err),
+                }
+            }
+            if requests.orientation {
+                if let Err(err) = orientation_request(&path) {
+                    loge!("ikernel: control: orientation request: {}", err);
                 }
             }
             if requests.returning {

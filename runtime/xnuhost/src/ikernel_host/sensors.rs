@@ -15,7 +15,7 @@
 //! north, a heading and the field; it needs the hub's calibration of the magnetometer (onebridges::sensors::compass)
 //! and sends nothing without one. The phone's frame is the panel's: both are portrait, y up the panel.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onebridges::brightness::Bright;
@@ -32,6 +32,22 @@ const STANDARD_GRAVITY: f32 = 9.80665;
 /// 1 portrait (0°), 2 upside down (180°), 3 landscape left (-90°, top to left), 4 landscape right (+90°, top to right).
 const ORIENTATION_ANGLES: [f64; 5] = [0.0, 0.0, 180.0, -90.0, 90.0];
 const MAX_FRAME_BYTES: usize = 20 + 20 * 4 + 48 + 80; // IDTM + Accel + Gyro + Mag + Orientation + DeviceMotion + CompassMotion
+
+/// A held `UIDeviceOrientation` (1..=6) that replaces the gravity reading, 0 for the sensor's own. Set by the
+/// control link's `orientation.request` (a lasting test tool: rotation is checked over adb with nobody turning the
+/// tablet). Read once per motion frame, a relaxed atomic load.
+static ORIENTATION_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Holds orientation `o` (1..=6) in place of the sensor's, or returns to the sensor with 0. Returns false for any
+/// other value.
+pub fn set_orientation_override(o: u8) -> bool {
+    if o > 6 {
+        return false;
+    }
+    ORIENTATION_OVERRIDE.store(o, Ordering::Relaxed);
+    logi!("ikernel: sensors: orientation override {} ({})", o, if o == 0 { "sensor" } else { orientation_name(o) });
+    true
+}
 
 /// Converts Android accelerometer m/s^2 (reaction to gravity) to iOS gravity vector in g.
 fn accel_to_ios_g(accel: [f32; 3]) -> [f32; 3] {
@@ -330,8 +346,11 @@ impl MotionProcessor {
             }
         }
 
+        let forced = ORIENTATION_OVERRIDE.load(Ordering::Relaxed);
         let pending_orient = if !want_orient {
             None
+        } else if forced != 0 {
+            (forced != self.orientation.held).then_some(forced)
         } else if self.tablet_orientation {
             let next = self.orientation.tablet_pending(accel_ios, now_ns);
             // A flat cold boot has no in-plane heading. Seed the native sensor
@@ -708,6 +727,14 @@ mod tests {
         assert_eq!(t.tablet_pending(flat, 2_450_000_000), Some(5));
         t.commit(5);
         assert_eq!(t.tablet_pending([-1., 0., 0.], 2_460_000_000), Some(3));
+    }
+
+    #[test]
+    fn orientation_override_refuses_values_outside_uideviceorientation() {
+        // Only the refusal is tested: a stored override would reach the other tests' motion frames.
+        assert!(!set_orientation_override(7));
+        assert!(!set_orientation_override(255));
+        assert_eq!(ORIENTATION_OVERRIDE.load(Ordering::Relaxed), 0);
     }
 
     #[test]
