@@ -1184,10 +1184,16 @@ impl TimerSchedule {
         }
         let mut route_due = false;
         if necp {
-            let due = self.network.get_or_insert_with(|| now.saturating_add(3 * SEC));
+            // The period is 3 s until the network has been steady for 30 s with its watch up, then 30 s
+            // (bsd_net::necp_route_period). A change seen since the last poll brings the next one forward.
+            let period = bsd_net::necp_route_period(now);
+            let due = self.network.get_or_insert_with(|| now.saturating_add(period));
+            if bsd_net::necp_route_changed_at() >= due.saturating_sub(period) {
+                *due = (*due).min(now.saturating_add(period));
+            }
             if now >= *due {
                 route_due = true;
-                *due = now.saturating_add(3 * SEC);
+                *due = now.saturating_add(period);
             }
             next = next.min(*due);
         } else {

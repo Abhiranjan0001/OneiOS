@@ -616,6 +616,42 @@ pub enum NecpReset {
     Exec,
 }
 
+/// Whether the inotify watch on xnuhost's network files is up (`G_ROUTE_SOURCE` >= 0), for the timer thread, which
+/// cannot take `G_NECP_LOCK` under its own.
+static ROUTE_WATCHED: AtomicBool = AtomicBool::new(false);
+/// When the routes last changed (a watched file or a poll that saw a difference), in guest ticks; 0: never.
+static ROUTE_CHANGED_AT: AtomicU64 = AtomicU64::new(0);
+/// The poll's period while there is no watch, or in the settling time after a change (an IPv6 link-local address
+/// or AWDL comes a little after a Wi-Fi join), and once the network has been steady that long.
+const ROUTE_POLL_FAST_S: u64 = 3;
+const ROUTE_POLL_STEADY_S: u64 = 30;
+const ROUTE_SETTLE_S: u64 = 30;
+
+fn note_route_change() {
+    ROUTE_CHANGED_AT.store(crate::commpage::absolute_time().max(1), Ordering::Release);
+}
+
+/// The NECP route poll's period at `now` (guest ticks). Every process with an NECP client polled every 3 s: an
+/// interface dump (getifaddrs), a route probe, sysfs and DNS reads, in dozens of processes all session. With the
+/// watch up, changes to the primary route and DNS arrive as events, so a steady network is checked every 30 s.
+pub(crate) fn necp_route_period(now: u64) -> u64 {
+    route_period(ROUTE_WATCHED.load(Ordering::Acquire), ROUTE_CHANGED_AT.load(Ordering::Acquire), now)
+}
+
+fn route_period(watched: bool, changed: u64, now: u64) -> u64 {
+    let sec = crate::commpage::kFrequency;
+    if !watched || changed == 0 || now.saturating_sub(changed) < ROUTE_SETTLE_S * sec {
+        ROUTE_POLL_FAST_S * sec
+    } else {
+        ROUTE_POLL_STEADY_S * sec
+    }
+}
+
+/// When a change was last seen, for the timer thread to bring the next poll forward (0: never).
+pub(crate) fn necp_route_changed_at() -> u64 {
+    ROUTE_CHANGED_AT.load(Ordering::Acquire)
+}
+
 // A network-v4 file can outlive its publisher, e.g. a standalone guest
 // running against the app root. Check even when inotify is available.
 pub fn necp_route_tick() {
@@ -905,6 +941,7 @@ pub fn necp_route_event() {
                 && pos + hdr + elen <= n as usize
                 && matches!(before_nul(&buf.0[pos + hdr..pos + hdr + elen]), b"network-v4" | b"network-dns");
             if (e.mask & IN_Q_OVERFLOW) != 0 || name_matches {
+                note_route_change();
                 bsd_if::invalidate_socket_interfaces();
                 refresh_route();
                 break;
@@ -927,6 +964,7 @@ pub fn net_fd_closed(fd: c_int) {
         buffer_alias(fd, None);
         if fd == *G_ROUTE_SOURCE.get() {
             *G_ROUTE_SOURCE.get() = -1;
+            ROUTE_WATCHED.store(false, Ordering::Release);
             start_route_watch();
             return;
         }
@@ -1077,6 +1115,7 @@ pub fn necp_reset(how: NecpReset) {
             close(*G_ROUTE_SOURCE.get());
         }
         *G_ROUTE_SOURCE.get() = -1;
+        ROUTE_WATCHED.store(false, Ordering::Release);
         // Keep these numbers occupied until any surviving clients have their new
         // watch and epoll. Otherwise a just-closed fd still looks open to the child.
         let mut closing = Vec::new();
@@ -5333,6 +5372,8 @@ unsafe fn start_route_watch() {
         }
         if kevent::watch_network(fd) {
             *G_ROUTE_SOURCE.get() = fd;
+            ROUTE_WATCHED.store(fd >= 0, Ordering::Release);
+            note_route_change();
         } else {
             if fd >= 0 {
                 close(fd);
@@ -5353,6 +5394,7 @@ unsafe fn stop_unused_route_watch() {
         }
         close(*G_ROUTE_SOURCE.get());
         *G_ROUTE_SOURCE.get() = -1;
+        ROUTE_WATCHED.store(false, Ordering::Release);
     }
 }
 
@@ -5371,6 +5413,8 @@ unsafe fn refresh_route() {
             if old == routes && old_dns == dns_hash {
                 continue;
             }
+            // A poll saw what no event said (a late address): poll fast again while it settles.
+            note_route_change();
             state.routes = routes;
             state.dns_hash = dns_hash;
             for c in state.clients_mut() {
@@ -5860,6 +5904,20 @@ mod tests {
 
     fn necp_scope(parameters: &[u8]) -> NecpScope {
         necp_policy(parameters).0
+    }
+
+    #[test]
+    fn a_watched_steady_network_is_polled_every_30_s_and_a_change_polls_fast_again() {
+        let s = crate::commpage::kFrequency;
+        // No watch (no xnuhost network files): the 3 s poll is all there is.
+        assert_eq!(route_period(false, 0, 100 * s), 3 * s);
+        assert_eq!(route_period(false, s, 100 * s), 3 * s);
+        // Watched but nothing seen yet, or within 30 s of a change: still 3 s.
+        assert_eq!(route_period(true, 0, 100 * s), 3 * s);
+        assert_eq!(route_period(true, 90 * s, 100 * s), 3 * s);
+        // Steady for 30 s with the watch up: 30 s.
+        assert_eq!(route_period(true, 70 * s, 100 * s), 30 * s);
+        assert_eq!(route_period(true, s, 100 * s), 30 * s);
     }
 
     #[test]

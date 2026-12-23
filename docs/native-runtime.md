@@ -981,6 +981,18 @@ one (`frame N: frame record at ADDR is not mapped`). Booted on the Tab S9: backb
 kept running (loop-stackfix).
 
 
+### NECP route poll: 30 s on a steady, watched network (2026-12-23)
+
+Every guest process that opened an NECP descriptor (most network clients) re-read the routes every 3 s on its kevent
+timer thread, all session: an interface dump (`getifaddrs`), a route probe, sysfs reads and the host DNS list, under
+its NECP and shared-memory locks. Dozens of processes did so at the idle Home Screen. Changes to xnuhost's
+`network-v4` and `network-dns` files already arrive as inotify events (`necp_route_event`), so the poll is only the
+backstop for what no event says (a late IPv6 link-local or AWDL address, a file that outlived its publisher).
+`bsd_net::necp_route_period` now keeps 3 s while there is no watch, and for 30 s after a change (an event, the watch
+starting, or a poll that found a difference), then polls every 30 s; a change brings the next poll forward
+(`TimerSchedule::scan`). Host test `a_watched_steady_network_is_polled_every_30_s_and_a_change_polls_fast_again`.
+Host-tested only (714 iKernel tests); not booted.
+
 ### Upstream merge 3a000d4c on the Tab S9 branch (2026-12-23)
 
 Upstream main (akshaynexus/OneiOS 3a000d4c, 301 commits) is merged into `native-runtime/ikernel-rust`. Where both
