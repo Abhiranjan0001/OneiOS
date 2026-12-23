@@ -843,7 +843,6 @@ jobs:
           ./kernel/fetch.sh
           ./kernel/linux/setup-toolchain.sh
           ./kernel/linux/unixnu-layout.sh
-          sudo install -m755 out/toolchain/unixnu/usrbin/* /usr/bin/
           if ! ./tools/oneios-tool/target/release/oneios-tool build kernel --profile "$OS_PROF" --out tab-s9; then
             for f in out/kernel-hosted-tab-s9-ipados-*/unixnu/oneios/*/oneios_hosted/logs/archive*.log \
                      out/kernel-hosted-tab-s9-ipados-*/unixnu/oneios/*/oneios_hosted/logs/kernel*.log; do
