@@ -424,7 +424,8 @@ converting it into an RGBA8 copy (patches 0008 and 0010), and its log says each 
 (`two-plane RGB texture converted: mtlFmt=542 fourcc=0x5f524234 544x544 ... luma=0..0 chroma=0..0`). A render pass
 into such a texture writes the copy; nothing writes the two planes back, so the surface backboardd shows stays zero:
 black. Under Reims (the default, compositor-only V2) these surfaces draw. Not fixed yet: V2 needs a GPU pass that
-encodes a rendered copy back into the surface's two planes.
+encodes a rendered copy back into the surface's two planes. Patch 0015 does this on the CPU, in parallel bands, when the
+render pass's command buffer completes (README item 15). Not booted yet.
 
 ### Submits no longer wait for the GPU (2026-12-22, booted on the tablet)
 

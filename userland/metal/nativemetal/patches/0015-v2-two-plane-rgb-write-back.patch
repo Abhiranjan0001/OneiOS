@@ -1,0 +1,134 @@
+From d625fa979d82e784fa520467e5ec06260e888837 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 20:29:55 +0530
+Subject: [PATCH] NativeAdrenoMetalV2: write rendered two-plane RGB 4:4:4
+ textures back to their IOSurface
+
+The widget renderer draws each widget into a CoreAnimation two-plane RGB 4:4:4 IOSurface
+('_RB4', format 542), imported with usage ShaderRead|RenderTarget; backboardd imports the
+same surface to show it. V2 takes such a surface as an RGBA8 copy converted at import
+(0008, again when the seed moves: 0010), so a render pass into it wrote only the copy:
+every conversion logged 'luma=0..0 chroma=0..0', and four of five Home Screen widgets
+were black on the Galaxy Tab S9 with every program on V2.
+
+A render pass whose colour attachment is such a copy now writes it back into the two
+planes when its command buffer completes (G to the first, R and B to the second, the
+import's inverse), rows in parallel bands, under a write lock. The writer records the
+new seed so it does not convert its own write again; backboardd sees the seed move and
+converts it again. 4:2:0 and 4:2:2 '_RB' surfaces are not written back.
+---
+ .../NativeAdrenoMetalV2.mm                    | 84 +++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d8eeacd..381f2b7 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -24201,6 +24201,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+ }
+ 
+ static void nm_v2_two_plane_refresh(void);
++static void nm_v2_two_plane_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *desc);
+ 
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+@@ -28287,6 +28288,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+         return nil;
+     }
+ 
++    nm_v2_two_plane_note_render((id<MTLCommandBuffer>)self, desc);
+     NmV2RenderPassDesc rp{};
+     // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
+     // Rust metal-plan safely auto-downgrades individual passes to SYSMEM ONLY when genuinely
+@@ -38682,6 +38684,88 @@ static void nm_v2_two_plane_refresh(void) {
+     }
+ }
+ 
++static std::atomic<uint32_t> g_nm_v2_two_plane_write_logs{0};
++
++// Writes `tex` (the RGBA8 copy of a CoreAnimation 4:4:4 two-plane RGB surface, '_RB4') back into the surface's two
++// planes: G into the first, R and B into the second, the inverse of nm_v2_two_plane_convert. Rows go in bands in
++// parallel. The seed the write leaves is the source's, so this process's next commit does not convert it again,
++// while a reader in another process (backboardd) sees the seed move and converts it again (0010).
++static void nm_v2_two_plane_write_back(id<MTLTexture> tex, NMV2TwoPlaneSource *src) {
++    IOSurfaceRef surface = src->_surface;
++    const size_t width = src->_width;
++    const size_t height = src->_height;
++    std::unique_ptr<uint32_t[]> pixels(new (std::nothrow) uint32_t[width * height]);
++    if (!pixels) return;
++    [tex getBytes:pixels.get() bytesPerRow:width * 4u fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
++    if (IOSurfaceLock(surface, 0, nullptr) != kIOReturnSuccess) return;
++    uint8_t *luma = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, 0);
++    uint8_t *chroma = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, 1);
++    const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
++    const size_t chromaRow = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
++    const size_t allocEnd = (size_t)IOSurfaceGetBaseAddress(surface) + IOSurfaceGetAllocSize(surface);
++    const BOOL fits = luma && chroma && lumaRow >= width && chromaRow >= width * 2u &&
++        (size_t)luma + lumaRow * (height - 1u) + width <= allocEnd &&
++        (size_t)chroma + chromaRow * (height - 1u) + width * 2u <= allocEnd;
++    if (fits) {
++        const uint32_t *const px = pixels.get();
++        const size_t bands = std::min<size_t>(height, 16u);
++        dispatch_apply(bands, DISPATCH_APPLY_AUTO, ^(size_t band) {
++            for (size_t y = height * band / bands; y < height * (band + 1u) / bands; ++y) {
++                const uint32_t *row = px + y * width;
++                uint8_t *lr = luma + y * lumaRow;
++                uint8_t *cr = chroma + y * chromaRow;
++                for (size_t x = 0; x < width; ++x) {
++                    const uint32_t p = row[x]; // RGBA8 in memory: R, G, B, A
++                    lr[x] = (uint8_t)(p >> 8);        // G
++                    cr[2u * x] = (uint8_t)p;          // R, the import's c[0]
++                    cr[2u * x + 1u] = (uint8_t)(p >> 16); // B, the import's c[1]
++                }
++            }
++        });
++    }
++    IOSurfaceUnlock(surface, 0, nullptr);
++    const uint32_t seed = IOSurfaceGetSeed(surface);
++    {
++        std::lock_guard<std::mutex> lock(g_nm_v2_two_plane_mu);
++        src->_seed = seed;
++    }
++    if (g_nm_v2_two_plane_write_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
++        nm_v2_oslog_err("two-plane RGB texture written back: %zux%zu fourcc=%#x seed %u%s", width, height,
++                        (unsigned)IOSurfaceGetPixelFormat(surface), seed, fits ? "" : " (planes do not fit: skipped)");
++    }
++}
++
++// A render pass of `cb` into a converted CoreAnimation 4:4:4 two-plane RGB texture: written back to its surface when
++// `cb` completes. Before, RenderBox's drawing (the widget renderer's widgets) stayed in the copy and the surface that
++// backboardd shows stayed empty: black widgets.
++static void nm_v2_two_plane_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *desc) {
++    NSMutableArray<id<MTLTexture>> *texes = nil;
++    NSMutableArray<NMV2TwoPlaneSource *> *srcs = nil;
++    {
++        std::lock_guard<std::mutex> lock(g_nm_v2_two_plane_mu);
++        if (!g_nm_v2_two_plane_sources || g_nm_v2_two_plane_sources.count == 0) return;
++        for (NSUInteger i = 0; i < 8; ++i) {
++            id<MTLTexture> tex = desc.colorAttachments[i].texture;
++            NMV2TwoPlaneSource *src = tex ? [g_nm_v2_two_plane_sources objectForKey:tex] : nil;
++            if (!src || (IOSurfaceGetPixelFormat(src->_surface) & 0xFFFFFF00u) != 0x5F524200u ||
++                IOSurfaceGetWidthOfPlane(src->_surface, 1) != src->_width ||
++                IOSurfaceGetHeightOfPlane(src->_surface, 1) != src->_height) {
++                continue;
++            }
++            if (!texes) {
++                texes = [NSMutableArray array];
++                srcs = [NSMutableArray array];
++            }
++            [texes addObject:tex];
++            [srcs addObject:src];
++        }
++    }
++    if (!texes) return;
++    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
++        for (NSUInteger i = 0; i < texes.count; ++i) nm_v2_two_plane_write_back(texes[i], srcs[i]);
++    }];
++}
++
+ @implementation NMV2DeviceMethods
+ 
+ - (BOOL)respondsToSelector:(SEL)selector {
+-- 
+2.56.1.windows.2
+
