@@ -3022,7 +3022,7 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   with no line. xnuhost watches the folder with inotify from before ikernel starts; when a socket appears it takes a
   shared `flock` on `PATH.lock` (the listener holds it exclusive from its bind to its `listen()`), then connects: no
   retry, no timer. Battery: onebridges::battery (nodes or health HAL; it wakes on change) as `IDBT`, the first report
-  at once (ikernel waits up to 2 s for it before launchd). On SM-S928, SM-S931, SM-F946 and SM-S948, `IDTR` prefers the camera
+  at once (ikernel waits up to 2 s for it before launchd). On SM-S918, SM-S928, SM-S931, SM-F946 and SM-S948, `IDTR` prefers the camera
   server's shared `bin/oneios-camera` helper and `IDTS` reports the rear flash strength steps. Other models try
   direct sysfs first. The flashlight choice is independent of the S24 Ultra's network and thermal policies.
   Disconnect releases the flashlight. See [backend selection and verification](../runtime/bridges/camera/README.md).

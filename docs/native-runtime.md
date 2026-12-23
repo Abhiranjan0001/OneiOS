@@ -653,6 +653,21 @@ alongside the Chrono wake, then verify the same call services process survives
 first scanout. A timeout or interruption logs `callservicesd startup: bounded fallback`.
 A launch after worker startup skips the wait and logs neither line.
 
+### Phone app that opens blank or ignores taps
+
+On an SM-S918B (24C69, 2026-12-22) with `native-cellular=1` and no usable SIM, the Phone app opened blank. Its main
+thread waited for `callservicesd`, which waited for `identityservicesd`. That waited for `ctkd`, which aborted about
+every ten seconds with `Unexpected aks_key_type 0`. CommCenter waited for `identityservicesd` too.
+
+AppleKeyStore selector 43 carries every operation on a SEP reference key. iKernel answered it with success and an
+empty reply, so CryptoTokenKit got a key of type 0. There is no SEP here, so on the phone profiles iKernel now
+answers `kIOReturnUnsupported`. This supplies no hardware key and does not establish Apple Account sign-in.
+
+The contributor reported on the SM-S918B with the v0.1.114-based branch: no `aks_key_type` abort in the first two
+minutes, and the Phone app drew its keypad. This backport has not been booted on a phone. The
+`serve_version_and_user_clients` unit test covers the unsupported reply and checks the existing keybag operations.
+Calls, SMS and mobile data were not tested.
+
 ### Always-On Display on existing V54 and V68 registries
 
 On runtime updates, iKernel fills missing OLED, burn-in mitigation and always-on-time
