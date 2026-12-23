@@ -597,5 +597,11 @@ With every program on V2 (loop-all-star4), cameracaptured's pipelines into such 
 (`newRenderPSO -> nil (unsupported color[0] mtlFmt=540 vs=colorCubeVertex fs=colorCubeFragment2D)`). Patch 0018
 gives them the RGBA8 storage their texture already has, and the write-back after the pass now writes 4:2:0 and 4:2:2
 surfaces too. Still refused: `mtlFmt=543` (`RGB10_420_2P`, not imported yet), the imageblock shaders
-(`warpFrameWithBlendingWeight`, `DownScaleFiltered2x`) and Apple's precompiled pipeline libraries.
-Not built yet. Not booted.
+(`warpFrameWithBlendingWeight`, `DownScaleFiltered2x`, `LTM`, `postDemosaicProcStage_dotFix`) and Apple's precompiled
+pipeline libraries.
+
+Booted in loop-all-0018 (runtime b7b7b0cb, V2 with 0013 to 0018, every program on V2, Camera opened): the
+`mtlFmt=540` pipeline refusals are gone (the one `mtlFmt=540` line left is an import of a `420f` surface), 543 is
+refused twice. All five widgets still draw in their colours, written back as before. Camera opens and its controls
+draw; the viewfinder is black because no capture device exists (`FigCaptureGetCaptureDeviceCreateFunction: Failed to
+load CaptureDeviceCreate function`: the Tab S9 camera trial is not installed), not because of the GPU.
