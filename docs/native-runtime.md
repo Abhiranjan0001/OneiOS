@@ -81,6 +81,18 @@ timers in 256 occupied slots went from 174.8 to 10.3 ns per scan.
 With all 256 timers armed it went from 339.8 to 194.1 ns. This excludes
 registration, thread wakeups and delivery. The workload is synthetic.
 
+A follow-up thermal and CPU/GPU efficiency pass ([ikernel-thermal-efficiency.md](port-handoff/ikernel-thermal-efficiency.md),
+host-tested only) sharded `shm` into 16 per-size-class locks with `MADV_REMOVE` tail
+reclaim for `>= 64 KiB` blocks, replaced raw spinlocks and `sched_yield()` loops with
+futex locks, eliminated redundant `lstat()` and `/proc/self/maps` walks, ported O(1)
+`kevent`/`ipc`/`sysctl` hot paths and upstream QoS/jetsam/GPU-host (`rvg-compile-*`
+`nice +4`, ADPF `#4390`, `DisplayPace` `#4240`, O(1) display events `#3107`) updates,
+demand-gated `PowerMode::On` SSC sensors, fixed `kgsl_boost` 20 Hz PMIC reads and
+`scanout_link`/`strips` leaks, enabled Turnip disk shader cache across all devices,
+honored `clocks-top=oneui` in `ikernel` mode where configured, pruned 15 crash-loop
+and Apple Intelligence daemons (`p1-2-v32`), and time-weighted `soc_avg_c` in
+`oneios-log`.
+
 ## Code ownership after cutover
 
 | Component | Owner |

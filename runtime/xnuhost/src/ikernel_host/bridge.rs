@@ -416,7 +416,7 @@ impl Bridge {
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
             Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
         if self.paths.pen_enabled {
-            let kg_pen = boost;
+            let kg_pen = boost.clone();
             let on_pen_touch = Box::new(move || {
                 if let Some(k) = &kg_pen {
                     k.on_touch();
@@ -495,6 +495,7 @@ impl Bridge {
             cap_dwell_ms: self.paths.thermal_cap_dwell_ms,
             bg_backoff: true,
             control: self.control.clone(),
+            kgsl: boost,
         };
         *self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(ThermalAlsLink::start_with_als_cb(self.environment.clone(), bright_arc.clone(), false, tcfg, on_als));
@@ -1335,7 +1336,7 @@ mod tests {
             let mut response = [0u8; 40];
             server.read_exact(&mut response).unwrap();
             assert!(matches!(wire::ClientMsg::decode(&response[20..]), Ok(Some((wire::ClientMsg::Sensor { .. }, 20)))));
-            assert_eq!(bridge.rates.aod_motion(), expected);
+            assert_eq!(bridge.rates.active_motion(), expected);
         };
         let accel = ssc::MotionDemand { accel: true, ..Default::default() };
         // S24 Ultra: DeviceMotion stops just before lock. Orientation stays subscribed.
@@ -1357,7 +1358,7 @@ mod tests {
         deliver(&[power(0), rate(Sensor::DeviceMotion, 50_000)], None);
         assert!(!bridge.panel.is_on());
         deliver(&[power(1)], Some(ssc::MotionDemand { gyro: true, ..accel }));
-        deliver(&[power(120), rate(Sensor::DeviceMotion, 0)], None);
+        deliver(&[power(120), rate(Sensor::DeviceMotion, 0)], Some(ssc::MotionDemand::default()));
         assert!(bridge.panel.is_on() && !bridge.panel.is_aod());
         bridge.panel.close();
     }
