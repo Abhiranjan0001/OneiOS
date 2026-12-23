@@ -152,4 +152,17 @@ mod tests {
         }
         assert_eq!(l.s_.load(Ordering::Relaxed), 0);
     }
+
+    #[test]
+    fn reset_unlocks_a_lock_whose_holder_is_gone() {
+        let l = Lock::new();
+        let h = Hold::new(&l);
+        // The holder never unlocks, as a parent thread that held it at fork.
+        core::mem::forget(h);
+        assert_eq!(l.s_.load(Ordering::Relaxed), 1);
+        l.reset();
+        assert_eq!(l.s_.load(Ordering::Relaxed), 0);
+        let _h = Hold::new(&l);
+        assert_eq!(l.s_.load(Ordering::Relaxed), 1);
+    }
 }
