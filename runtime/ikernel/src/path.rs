@@ -1455,6 +1455,30 @@ mod tests {
     }
 
     #[test]
+    fn fclonefileat_clones_an_unlinked_temporary_file_from_its_descriptor() {
+        use crate::gen::B_fclonefileat;
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::AsRawFd;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        let temp = root.join("private/var/mobile/biome-temp");
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&temp).unwrap();
+        file.write_all(b"frame store").unwrap();
+        std::fs::remove_file(&temp).unwrap();
+        let copy = c"/private/var/mobile/biome-copy".as_ptr() as u64;
+        let cwd = darwin::AT_FDCWD_ as u64;
+        let fd = file.as_raw_fd() as u64;
+        assert_eq!(syscall(B_fclonefileat, &[fd, cwd, copy, 0]), Sys::ok(0));
+        assert_eq!(std::fs::read(root.join("private/var/mobile/biome-copy")).unwrap(), b"frame store");
+        // The caller's offset is its own; a second clone onto the same name is refused.
+        assert_eq!(file.stream_position().unwrap(), 11);
+        assert_eq!(syscall(B_fclonefileat, &[fd, cwd, copy, 0]), Sys::fail(darwin::EEXIST_));
+        file.seek(SeekFrom::Start(0)).unwrap();
+    }
+
+    #[test]
     fn document_identity_follows_tracked_saves_but_not_clones() {
         use crate::gen::{B_chflags, B_clonefileat, B_getattrlist, B_rename, B_renameatx_np};
         let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

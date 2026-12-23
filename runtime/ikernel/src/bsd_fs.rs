@@ -1499,7 +1499,14 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             // dst, flags). Flags: CLONE_NOFOLLOW 1, CLONE_NOOWNERCOPY 2, CLONE_ACL 4.
             let byfd = n == B_fclonefileat;
             let fl = a[if byfd { 3 } else { 4 }] as u32;
-            let e = if byfd {
+            // An unlinked source has no path to clone from: clone_fd copies from the descriptor.
+            let unlinked = byfd && {
+                let mut st = zeroed::<libc::stat>();
+                libc::fstat(a[0] as c_int, &mut st) == 0 && st.st_nlink == 0
+            };
+            let e = if unlinked {
+                0
+            } else if byfd {
                 let mut g = [0; path::kMax];
                 let e = fd_guest_path(a[0] as c_int, &mut g);
                 if e != 0 {
@@ -1526,7 +1533,11 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 } else {
                     // Only root keeps the source's owners; anyone else owns the copy.
                     let own = (fl & 2) != 0 || (*proc::cred()).euid != 0;
-                    let e = clone_tree(cbuf(&hp), cbuf(&hp2), own, 0);
+                    let e = if unlinked {
+                        clone_fd(a[0] as c_int, cbuf(&hp2), own)
+                    } else {
+                        clone_tree(cbuf(&hp), cbuf(&hp2), own, 0)
+                    };
                     ilog!(kLoad, "clonefile %s -> %s flags %#x: %d", hp.as_ptr(), hp2.as_ptr(), fl, e);
                     if e != 0 {
                         Sys::fail(e)
@@ -3280,6 +3291,123 @@ pub(crate) fn copy_in_path(p: u64, out: &mut [u8]) -> c_int {
 
 static G_FICLONE_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
+/// The data of a regular file into a new one: a reflink where the host has them, else copy_file_range, else by hand.
+/// Both descriptors are the caller's; in_fd is read from its own offset 0. Returns a Darwin errno.
+unsafe fn copy_data(in_fd: c_int, out_fd: c_int, size: libc::off_t) -> c_int {
+    if !G_FICLONE_UNSUPPORTED.load(Relaxed) {
+        if libc::ioctl(out_fd, 0x40049409u32 as _, in_fd) == 0 {
+            return 0;
+        }
+        if matches!(errno(), libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL | libc::ENOSYS) {
+            G_FICLONE_UNSUPPORTED.store(true, Relaxed);
+        }
+    }
+    let mut left = size;
+    while left > 0 {
+        let k = libc::syscall(
+            libc::SYS_copy_file_range,
+            in_fd,
+            null_mut::<libc::off_t>(),
+            out_fd,
+            null_mut::<libc::off_t>(),
+            left as usize,
+            0usize,
+        );
+        if k > 0 {
+            left -= k as libc::off_t;
+            continue;
+        }
+        if k == 0 {
+            break;
+        }
+        if errno() == libc::EINTR {
+            continue;
+        }
+        // (not across these file systems, or not this kernel): by hand
+        let mut buf = [0u8; 1 << 16];
+        loop {
+            let r = libc::read(in_fd, buf.as_mut_ptr().cast(), buf.len());
+            if r < 0 {
+                return d::err(errno());
+            }
+            if r == 0 {
+                return 0;
+            }
+            if libc::write(out_fd, buf.as_ptr().cast(), r as usize) != r {
+                return d::err(errno());
+            }
+        }
+    }
+    0
+}
+
+/// fclonefileat from a descriptor whose file has no name left. biomed hands over an unlinked temporary file
+/// (replaceFileAtPath:withFileHandle:) and clones it into place; turning the descriptor back into a path gave ENOENT
+/// (118 failed Biome saves in one Tab S9 boot). The copy comes from the open file itself: its data from offset 0,
+/// the firmware's attributes, the guest's mode and flags, and owners as clone_tree gives them. Darwin errno.
+unsafe fn clone_fd(src_fd: c_int, dst: &CStr, own: bool) -> c_int {
+    let mut st = zeroed::<libc::stat>();
+    if libc::fstat(src_fd, &mut st) != 0 {
+        return d::err(errno());
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return d::ENOTSUP_;
+    }
+    let mut guest = st;
+    d::apply_guest_mode(&mut guest, None, src_fd, false, true, true);
+    // A fresh description of the same file, so the caller's offset stays where it was.
+    let mut own_path = [0u8; 32];
+    libc::snprintf(own_path.as_mut_ptr().cast(), own_path.len(), c"/proc/self/fd/%d".as_ptr(), src_fd);
+    let in_fd = libc::open(own_path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+    if in_fd < 0 {
+        return d::err(errno());
+    }
+    let mode = ((st.st_mode & 0o7777) | 0o600) as libc::c_uint;
+    let out_fd = libc::open(dst.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, mode);
+    if out_fd < 0 {
+        let e = d::err(errno());
+        libc::close(in_fd);
+        return e;
+    }
+    let e = copy_data(in_fd, out_fd, st.st_size);
+    libc::close(out_fd);
+    if e != 0 {
+        libc::close(in_fd);
+        libc::unlink(dst.as_ptr());
+        return e;
+    }
+    let mut names = [0u8; 4096];
+    let mut value = [0u8; 8192];
+    let n = libc::flistxattr(in_fd, names.as_mut_ptr().cast(), names.len());
+    let mut i = 0isize;
+    while i < n {
+        let name = CStr::from_ptr(names.as_ptr().add(i as usize).cast());
+        let nb = name.to_bytes();
+        i += nb.len() as isize + 1;
+        if !nb.starts_with(b"user.") || nb.starts_with(b"user.idroid.") {
+            continue;
+        }
+        let v = libc::fgetxattr(in_fd, name.as_ptr(), value.as_mut_ptr().cast(), value.len());
+        if v >= 0 {
+            libc::lsetxattr(dst.as_ptr(), name.as_ptr(), value.as_ptr().cast(), v as usize, 0);
+        }
+    }
+    libc::close(in_fd);
+    d::set_guest_mode(Some(dst), -1, guest.st_mode & 0o7777, false);
+    let fl = d::get_guest_flags(None, src_fd, false);
+    if fl != 0 {
+        d::set_guest_flags(Some(dst), -1, fl, false);
+    }
+    let (uid, gid) = if own {
+        let cr = *proc::cred();
+        (cr.euid, cr.egid)
+    } else {
+        (guest.st_uid, guest.st_gid)
+    };
+    d::set_owner(Some(dst), -1, uid, gid, false, true);
+    0
+}
+
 /// clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
 /// with the guest's modes, extended attributes and (unless the caller is to own the copy)
 /// owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
@@ -3363,56 +3491,7 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, depth: c_int) -> c_int {
             libc::close(in_fd);
             return e;
         }
-        let mut e = 0;
-        let mut cloned = false;
-        if !G_FICLONE_UNSUPPORTED.load(Relaxed) {
-            if libc::ioctl(out_fd, 0x40049409u32 as _, in_fd) == 0 {
-                cloned = true;
-            } else if matches!(errno(), libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL | libc::ENOSYS) {
-                G_FICLONE_UNSUPPORTED.store(true, Relaxed);
-            }
-        }
-        if !cloned {
-            let mut left = st.st_size;
-            while left > 0 && e == 0 {
-                let k = libc::syscall(
-                    libc::SYS_copy_file_range,
-                    in_fd,
-                    null_mut::<libc::off_t>(),
-                    out_fd,
-                    null_mut::<libc::off_t>(),
-                    left as usize,
-                    0usize,
-                );
-                if k > 0 {
-                    left -= k as libc::off_t;
-                    continue;
-                }
-                if k == 0 {
-                    break;
-                }
-                if errno() == libc::EINTR {
-                    continue;
-                }
-                // (not across these file systems, or not this kernel): by hand
-                let mut buf = [0u8; 1 << 16];
-                let mut r;
-                loop {
-                    r = libc::read(in_fd, buf.as_mut_ptr().cast(), buf.len());
-                    if r <= 0 {
-                        break;
-                    }
-                    if libc::write(out_fd, buf.as_ptr().cast(), r as usize) != r {
-                        e = d::err(errno());
-                        break;
-                    }
-                }
-                if r < 0 {
-                    e = d::err(errno());
-                }
-                break;
-            }
-        }
+        let e = copy_data(in_fd, out_fd, st.st_size);
         libc::close(in_fd);
         libc::close(out_fd);
         if e != 0 {
