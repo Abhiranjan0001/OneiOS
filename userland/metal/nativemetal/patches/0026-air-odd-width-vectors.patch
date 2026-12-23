@@ -1,0 +1,179 @@
+From ed8fd522d27789066d843286035e0b01ccfb682c Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 23:22:13 +0530
+Subject: [PATCH] air-to-nir: hold odd-width vectors (5..7, 9..15 lanes) as the
+ next NIR width
+
+NIR has vectors of 1..4, 8 and 16 lanes; get_vec_info refused any other LLVM vector, so CMImaging's
+CMIStyleEngineCreateISPSTENCoefficients::Create (nine <10 x float> PHIs, insertelement and extractelement only)
+failed with "unsupported aggregate/value type in PHI node". Such a vector is now held as 8 or 16 lanes in registers
+(constants and shuffles pad with zero or undef). Loads, stores, local word arrays, function constants and
+lane-changing casts (ptrtoint, inttoptr, bitcast) of it are refused, so the padding never reaches memory.
+---
+ cpp/air-to-nir/src/air_to_nir.cpp | 67 +++++++++++++++++++++++++++----
+ 1 file changed, 60 insertions(+), 7 deletions(-)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index eea7bef..9b3b96b 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2752,6 +2752,31 @@ private:
+         return type_uses_bfloat_rec(tid, vis, 0);
+     }
+ 
++    // An LLVM vector NIR has no width for (5..7 or 9..15 lanes, such as CMImaging's <10 x float> coefficient row) is
++    // held as the next NIR width (8 or 16) in registers. The padding lanes are never read or written through memory:
++    // loads, stores, word arrays, function constants and lane-changing casts of such a type are refused.
++    static uint32_t padded_vec_width(uint64_t n) {
++        if (n == 1 || n == 2 || n == 3 || n == 4 || n == 8 || n == 16) return static_cast<uint32_t>(n);
++        if (n >= 5 && n <= 7) return 8u;
++        if (n >= 9 && n <= 15) return 16u;
++        return 0u;
++    }
++
++    bool type_has_padded_vec_rec(uint32_t tid, int depth) const {
++        if (!cur_mod_ || tid >= cur_mod_->types.size() || depth > 12) return false;
++        const AirType &t = cur_mod_->types[tid];
++        if (t.kind == TypeKind::Vector) return padded_vec_width(t.count) != t.count;
++        if (t.kind == TypeKind::Array) return type_has_padded_vec_rec(t.elem_type, depth + 1);
++        if (t.kind == TypeKind::Struct) {
++            for (uint32_t f : t.fields) {
++                if (type_has_padded_vec_rec(f, depth + 1)) return true;
++            }
++        }
++        return false;
++    }
++
++    bool type_has_padded_vec(uint32_t tid) const { return type_has_padded_vec_rec(tid, 0); }
++
+     static bool bf16_lowering_enabled() {
+         const char *e = std::getenv("NM_AIR_ENABLE_BF16");
+         return !e || !e[0] || e[0] != '0';
+@@ -2896,16 +2921,15 @@ private:
+         }
+         const AirType &t = cur_mod_->types[tid];
+         if (t.kind == TypeKind::Vector) {
+-            const bool valid_w = (t.count == 1 || t.count == 2 || t.count == 3 ||
+-                                  t.count == 4 || t.count == 8 || t.count == 16);
+-            if (t.elem_type >= cur_mod_->types.size() || !valid_w) return false;
++            const uint32_t width = padded_vec_width(t.count);
++            if (t.elem_type >= cur_mod_->types.size() || width == 0u) return false;
+             const AirType &et = cur_mod_->types[t.elem_type];
+             if (et.kind != TypeKind::Half && et.kind != TypeKind::Float &&
+                 et.kind != TypeKind::Double && et.kind != TypeKind::Integer &&
+                 !(bf16_lowering_enabled() && et.kind == TypeKind::BFloat16)) {
+                 return false;
+             }
+-            ncomp = static_cast<uint32_t>(t.count);
++            ncomp = width;
+             bit_size = nir_bit_size_for_scalar(et);
+             is_fp = is_fp_type(t.elem_type);
+             return true;
+@@ -4405,7 +4429,9 @@ private:
+                                              : nir_imm_intN_t(&b_, dv, bs);
+                     }
+                 }
+-                av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
++                const uint32_t width = padded_vec_width(t.count);
++                for (size_t i = t.count; i < width; ++i) lanes[i] = nir_imm_zero(&b_, 1, lanes[0]->bit_size);
++                av.ssa = nir_vec(&b_, lanes, width);
+                 return av;
+             }
+             if (t.kind == TypeKind::Array) {
+@@ -4429,7 +4455,9 @@ private:
+                     lanes[i] = ev.ssa ? nir_channel(&b_, ev.ssa, 0)
+                                       : nir_imm_zero(&b_, 1, nir_bit_size_for_scalar(cur_mod_->types[t.elem_type]));
+                 }
+-                av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
++                const uint32_t width = padded_vec_width(t.count);
++                for (size_t i = t.count; i < width; ++i) lanes[i] = nir_imm_zero(&b_, 1, lanes[0]->bit_size);
++                av.ssa = nir_vec(&b_, lanes, width);
+                 return av;
+             }
+             av.is_agg = true;
+@@ -4676,6 +4704,10 @@ private:
+     }
+ 
+     nir_def *load_func_constant(uint32_t fc_index, uint32_t dst_tid, nir_def *byte_offset) {
++        if (type_has_padded_vec(dst_tid)) {
++            fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "function constant of an odd-width vector type");
++            return nir_imm_zero(&b_, 1, 32);
++        }
+         auto it = cur_func_constants_->find(fc_index);
+         uint32_t nc = 1, bs = 32;
+         bool fp = false;
+@@ -4805,6 +4837,10 @@ private:
+     }
+ 
+     nir_def *load_from_word_array(nir_variable *var, nir_def *byte_off, uint32_t dst_tid) {
++        if (type_has_padded_vec(dst_tid)) {
++            fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "load of an odd-width vector from a local array");
++            return nir_imm_zero(&b_, 1, 32);
++        }
+         uint32_t nc = 1, bs = 32;
+         bool fp = false;
+         get_vec_info(dst_tid, nc, bs, fp);
+@@ -4840,6 +4876,10 @@ private:
+     }
+ 
+     void store_to_word_array(nir_variable *var, nir_def *byte_off, nir_def *val, uint32_t val_tid) {
++        if (type_has_padded_vec(val_tid)) {
++            fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "store of an odd-width vector to a local array");
++            return;
++        }
+         uint32_t nc = 1, bs = 32;
+         bool fp = false;
+         get_vec_info(val_tid, nc, bs, fp);
+@@ -4964,6 +5004,7 @@ private:
+     }
+ 
+     nir_def *try_fold_const_global_load(nir_variable *var, nir_def *byte_off, uint32_t res_tid) {
++        if (type_has_padded_vec(res_tid)) return nullptr;
+         auto it = const_global_shadow_.find(var);
+         if (it == const_global_shadow_.end()) return nullptr;
+         uint64_t bo = 0;
+@@ -5003,6 +5044,9 @@ private:
+     }
+ 
+     bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out, uint32_t load_val_id = 0u) {
++        if (type_has_padded_vec(res_tid)) {
++            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "load of an odd-width vector (5..7 or 9..15 lanes)");
++        }
+         if (!bf16_lowering_enabled() && type_uses_bfloat(res_tid)) {
+             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+         }
+@@ -5855,6 +5899,9 @@ private:
+     }
+ 
+     bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
++        if (type_has_padded_vec(val.type_id)) {
++            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "store of an odd-width vector (5..7 or 9..15 lanes)");
++        }
+         if (!bf16_lowering_enabled() && type_uses_bfloat(val.type_id)) {
+             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+         }
+@@ -6214,6 +6261,10 @@ private:
+     }
+ 
+     bool lower_cast_val(const AirVal &src, uint32_t dst_tid, uint32_t opcode, AirVal &out) {
++        // ptrtoint, inttoptr and bitcast may change the lane count; the other casts are per lane.
++        if (opcode >= 9u && opcode <= 11u && (type_has_padded_vec(src.type_id) || type_has_padded_vec(dst_tid))) {
++            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "lane-changing cast of an odd-width vector");
++        }
+         out.type_id = dst_tid;
+         if (opcode == 0xFFFFu) { // Freeze / identity
+             out = src;
+@@ -10198,7 +10249,9 @@ private:
+                         lanes[i] = nir_undef(&b_, 1, bs);
+                     }
+                 }
+-                res.ssa = (out_n == 1) ? lanes[0] : nir_vec(&b_, lanes, out_n);
++                const uint32_t out_w = padded_vec_width(out_n) ? padded_vec_width(out_n) : out_n;
++                for (uint32_t i = out_n; i < out_w && i < 16; ++i) lanes[i] = nir_undef(&b_, 1, bs);
++                res.ssa = (out_w == 1) ? lanes[0] : nir_vec(&b_, lanes, out_w);
+                 vals[inst.value_id] = std::move(res);
+                 return true;
+             }
+-- 
+2.56.1.windows.2
+

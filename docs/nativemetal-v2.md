@@ -640,3 +640,9 @@ session), so the panel kept the last portrait frame and looked frozen. V2 now re
 notes each render pass into it, and at commit adds one A2D copy into the surface turned by the engine's ROTATE field
 (a GPU blit, no CPU work). Test: `orientation.request` 3, `nmv2-err` count 0, owner checks which way the panel turns;
 `NM_V2_ROTATE_FLIP=1` (`ikernel-native-metal-env`) swaps 90 and 270 if it is upside down.
+
+Patch 0026 compiles the camera's `CMIStyleEngineCreateISPSTENCoefficients::Create`, which failed with `unsupported
+aggregate/value type in PHI node`. A host scan of CMImaging's metallib (pulled from the tablet into the git-ignored
+`out/air-probe`) found the cause: nine `<10 x float>` PHIs, a vector NIR has no width for, used only by insertelement
+and extractelement; it is the only function of the library's 215 with such a vector. Such vectors are now held as 8
+or 16 lanes in registers, never through memory. Not built yet. Not booted.

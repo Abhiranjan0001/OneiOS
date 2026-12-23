@@ -115,7 +115,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 . `0025-v2-rotated-iosurface-textures.patch`: Metal's texture rotation over a display surface. When the screen turns,
    backboardd makes its render target from a descriptor the surface's size swapped with the private `rotation` set;
    V2 hands it a landscape shadow texture and ends each command buffer that draws into it with one A2D copy into the
-   surface, turned by the A2D engine (`NM_CMD_FLAG_COPY_ROTATE`). `NM_V2_ROTATE_FLIP=1` swaps 90 and 270.
+. `0026-air-odd-width-vectors.patch`: an LLVM vector of 5..7 or 9..15 lanes, which NIR has no width for, is held
+   as 8 or 16 lanes in registers; loads, stores and lane-changing casts of one are refused (CMImaging's
+   `CMIStyleEngineCreateISPSTENCoefficients::Create`, nine `<10 x float>` PHIs).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
