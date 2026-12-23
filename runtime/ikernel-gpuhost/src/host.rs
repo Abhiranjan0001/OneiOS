@@ -5237,26 +5237,15 @@ impl Host {
         all
     }
 
-    /// SIGUSR1: where every client's rings stand. The lines are gathered under the locks and written after them:
-    /// a slow reader of the log (a full stderr pipe) must not hold the locks the clients' calls take past the
-    /// guest's 3 s call timeout, which closes that NativeAdreno client for the session (every panel capture of a
-    /// V2 round was followed by one).
+    /// SIGUSR1: where every client's rings stand, for a guest that waits and is not answered.
     pub fn dump(&self) {
-        let mut out = Vec::new();
-        self.dump_lines(&mut out);
-        for line in out {
-            self.say(&line);
-        }
-    }
-
-    fn dump_lines(&self, out: &mut Vec<String>) {
         let Some(s) = self.started.get() else {
-            out.push("not started".into());
+            self.say("not started");
             return;
         };
         {
             let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            out.push(format!(
+            self.say(&format!(
                 "display: context {}, queue {:#x}, {} event ports",
                 st.display_context,
                 st.display_queue,
@@ -5264,7 +5253,7 @@ impl Host {
             ));
             for (&name, e) in &st.events {
                 if e.exported || e.display_obj != 0 {
-                    out.push(format!(
+                    self.say(&format!(
                         "  event port {name}:{} display event {:#x} value {}",
                         if e.exported { "" } else { " not exported," },
                         e.display_obj,
@@ -5276,12 +5265,12 @@ impl Host {
         {
             let p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
             for (&seqno, &(surface, _)) in &p.presents {
-                out.push(format!("  the present of surface {surface} (control message {seqno}) is not answered"));
+                self.say(&format!("  the present of surface {surface} (control message {seqno}) is not answered"));
             }
         }
         {
             let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-            out.push(format!(
+            self.say(&format!(
                 "surfaces: {} blocks in place; {} made, {} locks, {} downloads",
                 surf.surfaces.len(),
                 surf.serials,
@@ -5289,7 +5278,7 @@ impl Host {
                 surf.downloads
             ));
             for (&id, b) in &surf.surfaces {
-                out.push(format!(
+                self.say(&format!(
                     "  surface {id}: block {:#x}, {} KiB at {:#x}, {} holders, generation {}{}{}{}{}, {} writes pending",
                     b.offset,
                     b.length >> 10,
@@ -5307,7 +5296,7 @@ impl Host {
         let raised = self.irq_lock.lock().unwrap_or_else(|e| e.into_inner()).raised;
         let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            out.push(format!(
+            self.say(&format!(
                 "control ring: posted {} taken by the host {} (idle {}); answers {} taken {} (armed {}); raised \
                  {raised}",
                 load64(s.ring0_submit().add(K_PRODUCER)),
@@ -5319,13 +5308,13 @@ impl Host {
             ));
         }
         for (&seqno, w) in &st.waiters {
-            out.push(format!(
+            self.say(&format!(
                 "  control message {seqno} (type {}) waits for its answer (type {})",
                 w.sent_type, w.type_
             ));
         }
         for (&id, c) in &st.clients {
-            out.push(format!(
+            self.say(&format!(
                 "client {id} ({}): context {}, {} queues, {} calls in flight, wakes {}{}",
                 c.shared.name,
                 c.context,
@@ -5338,7 +5327,7 @@ impl Host {
                 let submit = unsafe { s.region().add(q.create.submit_offset as usize) };
                 let complete = unsafe { s.region().add(q.create.complete_offset as usize) };
                 unsafe {
-                    out.push(format!(
+                    self.say(&format!(
                         "  queue {:#x}: posted {} taken by the host {} (idle {}); answers {} taken {} (armed {}), \
                          last look {}",
                         q.create.obj_id,
@@ -5359,7 +5348,7 @@ impl Host {
                     let mut at = 0;
                     while at < all.len() {
                         let end = (at + 700).min(all.len());
-                        out.push(format!("    {which}: {}", &all[at..end]));
+                        self.say(&format!("    {which}: {}", &all[at..end]));
                         at = end;
                     }
                 }
