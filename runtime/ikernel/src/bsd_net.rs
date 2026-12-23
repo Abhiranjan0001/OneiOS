@@ -4372,8 +4372,11 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                     }
                     nosigpipe = true;
                 }
-                // Advisory Darwin network-policy options used by Network.framework / CFNetwork / lockdownd.
-                0x1081 | 0x1086 | 0x1102 | 0x1104 | 0x1106 | 0x1108 | 0x1109 | 0x1110 | 0x1115 | 0x1116 => {
+                // Advisory Darwin network-policy options used by Network.framework / CFNetwork / lockdownd. mDNSResponder
+                // sets SO_RANDOMPORT (0x1082; Linux already picks ephemeral ports at random), SO_DELEGATED (0x1107) and
+                // SO_NOWAKEFROMSLEEP (0x10000) on its resolver sockets and logged each refusal, 144 times in one Tab S9 boot.
+                0x1081 | 0x1082 | 0x1086 | 0x1102 | 0x1104 | 0x1106 | 0x1107 | 0x1108 | 0x1109 | 0x1110 | 0x1115
+                | 0x1116 | 0x10000 => {
                     if !get {
                         return Sys::ok(0);
                     }
@@ -6282,6 +6285,36 @@ mod tests {
             assert_eq!((len.read(), value.read()), (0, -1));
             close(fd);
             close(closed);
+        });
+    }
+
+    #[test]
+    fn resolver_socket_hints_are_accepted_and_read_back_as_zero() {
+        use std::net::UdpSocket;
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: the value and socklen_t occupy separate words of this mapped guest page.
+        with_guest_page(|page| unsafe {
+            let value = page.cast::<c_int>();
+            let len = page.add(8).cast::<socklen_t>();
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let fd = socket.as_raw_fd() as u64;
+            let call = |syscall, opt, buf, size| {
+                let mut result = Sys::default();
+                assert!(net_call(syscall, &[fd, 0xffff, opt, buf, size], &mut result));
+                result
+            };
+            // SO_RANDOMPORT, SO_DELEGATED, SO_NOWAKEFROMSLEEP as mDNSResponder sets them.
+            for opt in [0x1082, 0x1107, 0x10000] {
+                value.write(1);
+                assert_eq!(call(B_setsockopt, opt, page as u64, 4), Sys::ok(0), "set {opt:#x}");
+                value.write(-1);
+                len.write(4);
+                assert_eq!(call(B_getsockopt, opt, page as u64, len as u64), Sys::ok(0), "get {opt:#x}");
+                assert_eq!(value.read(), 0);
+            }
+            // An option Darwin does not have is still refused.
+            assert_eq!(call(B_setsockopt, 0x1234, page as u64, 4), Sys::fail(d::ENOPROTOOPT_));
         });
     }
 
