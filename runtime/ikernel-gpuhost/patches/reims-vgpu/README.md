@@ -56,7 +56,11 @@ picture 90 or 270 degrees clockwise in the direct window's existing
 full-viewport pass with turned texture coordinates, adding no pass, copy or CPU
 work. The host sets the turn with `rvg_android_set_panel_turn` before it
 creates the device, and the window's layout and the mode offered the guest
-exchange their sides. Without a turn every path is as before.
+exchange their sides. Without a turn every path is as before. On this branch
+it applies after the Tab S9 patch [0016](0016-x710-portrait-scanout.patch), whose
+`ONEIOS_X710_PORTRAIT` sampling it keeps: its strip-coordinate hunk changes only
+the other branch (2026-12-23, after the upstream merge; the X710 coordinates are
+`strip_coordinates(270)`).
 
 Patch 0003 of the [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu) keeps one
 OneiOS choice on top of [iDroid #3422](https://github.com/tiann/iDroid/pull/3422). Upstream shows a
