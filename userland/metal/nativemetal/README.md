@@ -125,6 +125,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 29. `0029-v2-rotated-shadow-iosurface.patch`: the landscape shadow of patch 0025 is a linear texture over a landscape
    IOSurface, the same kind as the portrait target, not a private texture V2 may compress (the dock's glass glitched
    in landscape: its backdrop is a partial copy out of the target, which V2 refuses for UBWC).
+30. `0030-air-fc-used-by-reachable.patch`: a required function constant must be supplied only if a function the entry
+   point reaches reads it (the camera's `chromaSuppression_CCUV` was refused for a constant only its sibling shaders read).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

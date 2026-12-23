@@ -1,0 +1,76 @@
+From bb5c36f25408fe8b4c109e6ec5fd3dbea0b95786 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 00:30:08 +0530
+Subject: [PATCH] air-to-nir: a function constant is required only if the entry
+ point's call graph reads it
+
+439e2ea counted a constant as used when any function of the module read it, so cameracaptured's
+H13FastPostDemosaicProc::postDemosaicProcStage_chromaSuppression_CCUV was still refused for chromaSmoothingSpacing,
+which only its sibling shaders read (booted, pulls-r0029). Only the functions the entry point reaches (calls, and
+functions named as operands) count now, through the constant expressions their operands name (depth 8).
+---
+ cpp/air-to-nir/src/air_to_nir.cpp | 41 ++++++++++++++++++++-----------
+ 1 file changed, 27 insertions(+), 14 deletions(-)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 632d3aa..6061400 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -545,27 +545,40 @@ public:
+         // constant of its source, and its other functions' constants need not be given (cameracaptured's
+         // chromaSuppression_CCUV was refused for chromaSmoothingSpacing). A constant counts as used when its global,
+         // or a static-init copy of it (global_to_fc_index), is an operand of an instruction outside the static-init
+-        // constructors, or of any constant expression. An unused one reads as 0 like any unsupplied constant.
++        // constructors. Only the functions this entry point reaches count (its calls, and functions named as
++        // operands), through the constant expressions their operands name: a library module holds many shaders, and
++        // the camera's chromaSuppression_CCUV was still refused for a constant only its sibling shaders read. An
++        // unused one reads as 0 like any unsupplied constant.
+         std::unordered_set<uint32_t> fc_used;
+         {
+-            auto note = [&](uint32_t id) {
++            std::vector<const AirFunction *> reach{entry_fn};
++            std::unordered_set<const AirFunction *> reach_seen{entry_fn};
++            auto add_fn = [&](const AirFunction *f) {
++                if (f && !f->is_declaration && reach_seen.insert(f).second) reach.push_back(f);
++            };
++            std::function<void(const AirFunction *, uint32_t, int)> note = [&](const AirFunction *fn, uint32_t id,
++                                                                               int depth) {
+                 auto it = cur_mod_->global_to_fc_index.find(id);
+-                if (it != cur_mod_->global_to_fc_index.end()) fc_used.insert(it->second);
++                if (it != cur_mod_->global_to_fc_index.end()) {
++                    fc_used.insert(it->second);
++                    return;
++                }
++                add_fn(cur_mod_->lookup_function(id));
++                if (depth >= 8) return;
++                if (const AirConstant *c = cur_mod_->lookup_constant(fn, id)) {
++                    for (uint32_t e : c->elems) note(fn, e, depth + 1);
++                }
+             };
+-            for (const auto &fn : cur_mod_->functions) {
+-                if (fn.section == "air.static_init" || fn.name.rfind("_GLOBAL__sub_I_", 0) == 0) continue;
+-                for (const auto &bb : fn.blocks) {
++            for (size_t fi = 0; fi < reach.size(); ++fi) {
++                const AirFunction *fn = reach[fi];
++                if (fn->section == "air.static_init" || fn->name.rfind("_GLOBAL__sub_I_", 0) == 0) continue;
++                for (const auto &bb : fn->blocks) {
+                     for (const auto &in : bb.insts) {
+-                        for (uint32_t id : in.operands) note(id);
+-                        for (const auto &p : in.phi) note(p.val_id);
++                        if (in.kind == InstKind::Call) add_fn(cur_mod_->lookup_function(in.callee_val_id));
++                        for (uint32_t id : in.operands) note(fn, id, 0);
++                        for (const auto &p : in.phi) note(fn, p.val_id, 0);
+                     }
+                 }
+-                for (const auto &c : fn.local_constants) {
+-                    for (uint32_t id : c.elems) note(id);
+-                }
+-            }
+-            for (const auto &c : cur_mod_->constants) {
+-                for (uint32_t id : c.elems) note(id);
+             }
+         }
+         // Record function constant metadata & enforce required function constants (Contract 7).
+-- 
+2.56.1.windows.2
+

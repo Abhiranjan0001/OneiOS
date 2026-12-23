@@ -663,3 +663,10 @@ Patch 0028 compiles NRF's `red_face_fix` (and `maskedCubeApply`, `kernelRawDF*`)
 `air.read_texture_2d`'s (texture, read sampler, coordinate, offset, lod, clamp mode), then a destination array, an
 unused pointer and a constant block size (2x1 in every call). Each texel of the block is now one such read, stored
 into the array. Not built yet. Not booted.
+
+Booted 2026-12-24 (pulls-r0029, patches 0013 to 0029, `cameracaptured` and Camera on V2): the camera daemon's
+shaders that 0026 to 0028 cover were not refused any more. Two camera failures were left. `chromaSuppression_CCUV`
+was refused for the function constant `chromaSmoothingSpacing`, which only its sibling shaders in the same module
+read; patch 0030 counts only the functions the entry point reaches (not booted yet). `H13FastBayerProc::huemap`
+exceeds IR3's spill-matrix budget (3940 blocks after unrolling); the budget stays, as it keeps the compile's time and
+memory bounded in the camera daemon.
