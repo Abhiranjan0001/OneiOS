@@ -102,7 +102,19 @@ fn served(apps: &[u8], compositor: bool) -> Option<(Vec<Box<[u8]>>, bool)> {
 impl Config {
     fn serves(&self, exe: &[u8]) -> bool {
         self.programs.iter().any(|program| exe == &**program)
+            || self.serves_by_name(exe)
             || (self.all && exe != COMPOSITOR && !NEVER_SERVED.contains(&exe))
+    }
+
+    /// A listed name also serves any other program of that file name: an app extension or a daemon (the wallpaper,
+    /// `MercuryPosterExtension`, lives in an `.appex`, not under /Applications). Never backboardd, launchd or xpcproxy.
+    fn serves_by_name(&self, exe: &[u8]) -> bool {
+        let Some(file) = exe.rsplit(|&b| b == b'/').next() else { return false };
+        exe != COMPOSITOR
+            && !NEVER_SERVED.contains(&exe)
+            && self.programs.iter().any(|program| {
+                program.starts_with(b"/Applications/") && program.rsplit(|&b| b == b'/').next() == Some(file)
+            })
     }
 }
 
@@ -852,6 +864,12 @@ mod tests {
         let listed = config(b"Calculator", false);
         assert!(listed.serves(b"/Applications/Calculator.app/Calculator"));
         assert!(!listed.serves(b"/Applications/MobileNotes.app/MobileNotes"));
+        // A name also serves any program of that file name (an app extension), never backboardd or launchd.
+        let wallpaper = config(b"MercuryPosterExtension,launchd,backboardd", false);
+        assert!(wallpaper.serves(b"/System/Library/ExtensionKit/Extensions/MercuryPoster.appex/MercuryPosterExtension"));
+        assert!(!wallpaper.serves(b"/System/Library/ExtensionKit/Extensions/Other.appex/OtherExtension"));
+        assert!(!wallpaper.serves(b"/sbin/launchd"));
+        assert!(!wallpaper.serves(COMPOSITOR));
         // `*` is alone or not at all.
         for bad in [&b"*,Calculator"[..], b"Calculator,*", b"**"] {
             assert!(served(bad, false).is_none(), "{bad:?}");

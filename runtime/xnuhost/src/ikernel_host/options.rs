@@ -222,7 +222,8 @@ pub struct Settings {
     pub gpu_trace_draws: bool,
     /// ikernel-native-adreno=1 enables the NativeAdreno trial on SM-X710 for `native_adreno_apps`.
     pub native_adreno: bool,
-    /// ikernel-native-adreno-apps=A,B (Calculator): the apps (`/Applications/A.app/A`) the trial gives NativeAdreno.
+    /// ikernel-native-adreno-apps=A,B (Calculator): the apps (`/Applications/A.app/A`, and any other program
+    /// named A, such as the wallpaper's `MercuryPosterExtension`) the trial gives NativeAdreno.
     pub native_adreno_apps: String,
     /// ikernel-native-adreno-compositor=1 (0) also gives NativeAdreno to backboardd, the compositor, with the
     /// compositor Metal plug-in (a separate add-on: kernel/BUILD/compositor/gpuaddon). Needs ikernel-native-adreno=1.

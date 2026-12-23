@@ -145,8 +145,18 @@ pub const TAKEOVER_STOPPABLE: [&str; 8] =
 /// Stock iPadOS apps (`/Applications/NAME.app/NAME`) the Tab S9 NativeAdreno trial may serve. xnuhost takes any
 /// valid name (options.rs `valid_native_adreno_apps`, at most 8); the catalog offers these, and `*` alone for every
 /// program (the whole session on NativeMetal V2).
-pub const NATIVE_ADRENO_APPS: [&str; 9] =
-    ["*", "Calculator", "MobileNotes", "MobileSafari", "Preferences", "Weather", "Maps", "Measure", "Magnifier"];
+pub const NATIVE_ADRENO_APPS: [&str; 10] = [
+    "*",
+    "Calculator",
+    "MobileNotes",
+    "MobileSafari",
+    "Preferences",
+    "Weather",
+    "Maps",
+    "Measure",
+    "Magnifier",
+    "MercuryPosterExtension",
+];
 /// Valid tokens for `ikernel-features=LIST` (`name` enables, `-name` disables; last word wins).
 pub const IKERNEL_FEATURES: &[&str] = &[
     "port-limit",

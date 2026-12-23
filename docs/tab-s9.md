@@ -292,6 +292,12 @@ oneios-tool phone conf set ikernel-native-adreno-apps '*'
 oneios-tool phone conf set ikernel-native-adreno-compositor 1
 ```
 
+A listed name also serves any other program of that file name (2026-12-23), so an app extension or daemon can be
+named alone: `ikernel-native-adreno-apps=MercuryPosterExtension` puts only the Lock Screen and Notification Center
+wallpaper on V2. On Reims it costs about 70 ms of GPU a frame and held the panel near 14 fps whenever it showed (the
+notification panel lag). launchd, xpcproxy and backboardd are never served by name. Host-tested
+(`a_star_serves_every_program_and_backboardd_only_as_the_compositor`).
+
 Proof lines: `ikernel: NativeAdreno is available to * and backboardd (compositor)`, `native-adreno client N:` lines
 from SpringBoard and the apps, and no `native-adreno refused a client`. Set the apps back to `Calculator` to return
 to the trial.
