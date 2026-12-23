@@ -245,12 +245,12 @@ fn exit_on_sigterm() {
             if sig == libc::SIGTERM {
                 close_live_frame_hints();
                 if !STARTED.load(Ordering::Acquire) {
-                    eprintln!("gpu-host: SIGTERM before the host started: exiting");
+                    say("SIGTERM before the host started: exiting");
                     libc::_exit(0);
                 }
-                eprintln!("gpu-host: SIGTERM: quiescing, then exiting");
+                say("SIGTERM: quiescing, then exiting");
                 let clean = rvg::loaded().and_then(|r| r.quiesce_for_exit).is_some_and(|f| f(2500));
-                eprintln!("gpu-host: quiesced ({})", if clean { "clean" } else { "not clean" });
+                say(&format!("quiesced ({})", if clean { "clean" } else { "not clean" }));
                 libc::_exit(0);
             }
         });
@@ -329,11 +329,11 @@ fn use_driver(dir: &str) -> bool {
             } else {
                 CStr::from_ptr(err).to_string_lossy().into_owned()
             };
-            eprintln!("gpu-host: --driver: {msg}");
+            say(&format!("--driver: {msg}"));
             return false;
         }
     }
-    eprintln!("gpu-host: Vulkan through the driver in {driver}");
+    say(&format!("Vulkan through the driver in {driver}"));
     true
 }
 
@@ -777,12 +777,12 @@ fn main() {
         let model = std::fs::read_to_string(KGSL_GPU_MODEL).ok();
         let kgsl = std::path::Path::new(KGSL_DEVICE).exists();
         if let Some(why) = turnip_unsupported(kgsl, model.as_deref()) {
-            eprintln!("gpu-host: --driver {driver} not used: {why}; Vulkan through the device's own driver");
+            say(&format!("--driver {driver} not used: {why}; Vulkan through the device's own driver"));
         } else if !use_driver(driver) {
             // A shim that does not load used to end the GPU host (and so the session's display); the device's own
             // Vulkan driver still draws.
             clear_driver_env();
-            eprintln!("gpu-host: --driver {driver} failed to load; Vulkan through the device's own driver");
+            say(&format!("--driver {driver} failed to load; Vulkan through the device's own driver"));
         }
     }
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
@@ -890,7 +890,7 @@ fn main() {
             Err(err) => {
                 // No formatted heap allocation here: the failure can happen under severe memory pressure.
                 if !spawn_failed {
-                    eprintln!("gpu-host: rejected new connection: cannot start worker ({err})");
+                    say(&format!("rejected new connection: cannot start worker ({err})"));
                     spawn_failed = true;
                 }
             }

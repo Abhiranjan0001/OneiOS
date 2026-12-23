@@ -281,9 +281,21 @@ impl Default for HostConfig {
     }
 }
 
-/// Writes a line of the host's log (`gpu-host: ...`).
+/// Writes a line of the host's log (`gpu-host: ...`) in one write: the Reims library writes to the same stderr
+/// from its own threads, and `eprintln!` writes the prefix, the message and the newline separately, so a Reims line
+/// could land inside ours (2026-12-24: `gpu-host: ` went to a Reims line, xnuhost never saw `gpu-host: listening`
+/// and ended the session after 15 s). One pipe write of at most `PIPE_BUF` bytes is never split.
 pub fn say(msg: &str) {
-    eprintln!("gpu-host: {msg}");
+    use std::io::Write;
+    let _ = std::io::stderr().lock().write_all(log_line(msg).as_bytes());
+}
+
+fn log_line(msg: &str) -> String {
+    let mut line = String::with_capacity(msg.len() + 11);
+    line.push_str("gpu-host: ");
+    line.push_str(msg);
+    line.push('\n');
+    line
 }
 
 #[inline]
@@ -7803,5 +7815,12 @@ mod tests {
             libc::close(sv[0]);
             libc::close(sv[1]);
         }
+    }
+
+    #[test]
+    fn a_log_line_is_one_piece_with_its_prefix_and_newline() {
+        // say() hands this to a single write(2): xnuhost's readiness wait needs `gpu-host: listening on ...` whole.
+        assert_eq!(log_line("listening on @oneios-ikernel-gpu"), "gpu-host: listening on @oneios-ikernel-gpu\n");
+        assert_eq!(log_line(""), "gpu-host: \n");
     }
 }
