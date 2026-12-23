@@ -131,6 +131,7 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    66-character namespaced names by name; the real cause of the `chromaSuppression_CCUV` refusal). Air cache format 13.
 32. `0032-ir3-trees-within-budget.patch`: runtime-indexed local arrays become if-else trees only while the shader stays
    within the spill-matrix budget; otherwise they stay register-indexed (the camera's `huemap`, 3940 blocks, was refused).
+33. `0033-air-unsigned-saturating.patch`: `llvm.usub.sat` and `llvm.uadd.sat` (the camera's `imbMapReduction`).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

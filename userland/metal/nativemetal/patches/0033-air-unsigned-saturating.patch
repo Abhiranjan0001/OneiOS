@@ -1,0 +1,39 @@
+From eb2af0b3998cd5c3d2758dbb31124296228d4aa2 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 01:21:54 +0530
+Subject: [PATCH] air-to-nir: llvm.usub.sat and llvm.uadd.sat
+
+cameracaptured's H13FastBayerProc::imbMapReduction calls llvm.usub.sat.i32 and was refused as an unknown intrinsic
+(booted, pulls-allv2cam, after 0032 let huemap compile). Unsigned saturating subtract and add are compares and
+selects per lane, at the operands' bit size.
+---
+ cpp/air-to-nir/src/air_to_nir.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 6061400..1ab5fab 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -8594,6 +8594,19 @@ private:
+         if ((starts_with(op, "air.min.u.") || starts_with(op, "llvm.umin.")) && a0() && a1()) {
+             out.ssa = nir_umin(&b_, a0(), a1()); return true;
+         }
++        // Unsigned saturating add and subtract (cameracaptured's H13FastBayerProc::imbMapReduction: llvm.usub.sat.i32),
++        // as compares and selects, per lane.
++        if (starts_with(op, "llvm.usub.sat.") && a0() && a1()) {
++            nir_def *zero = nir_imm_intN_t(&b_, 0, a0()->bit_size);
++            out.ssa = nir_bcsel(&b_, nir_uge(&b_, a0(), a1()), nir_isub(&b_, a0(), a1()), zero);
++            return true;
++        }
++        if (starts_with(op, "llvm.uadd.sat.") && a0() && a1()) {
++            nir_def *sum = nir_iadd(&b_, a0(), a1());
++            nir_def *ones = nir_imm_intN_t(&b_, ~uint64_t(0), a0()->bit_size);
++            out.ssa = nir_bcsel(&b_, nir_ult(&b_, sum, a0()), ones, sum);
++            return true;
++        }
+         if ((starts_with(op, "air.abs.s.") || starts_with(op, "llvm.abs.")) && a0()) {
+             out.ssa = nir_iabs(&b_, a0()); return true;
+         }
+-- 
+2.56.1.windows.2
+

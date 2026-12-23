@@ -686,3 +686,10 @@ local arrays became if-else trees at every access. Patch 0032 keeps the shader f
 alone take it over the budget, so the arrays stay indexed in registers, as larger arrays always are. Not booted yet.
 The camera preview stays black for another reason: the Tab S9 camera trial (`prepare-tab-s9-ikernel --camera`) was not
 installed, and cameracaptured reports `Failed to load CaptureDeviceCreate function`.
+
+Booted 2026-12-24 (pulls-allv2cam: `ikernel-native-adreno-apps=*`, the Tab S9 camera trial, patches to 0032): `huemap`
+compiled. The next camera refusal was `H13FastBayerProc::imbMapReduction` (`llvm.usub.sat.i32`), which patch 0033
+translates (not booted yet). The dock and widget glass glitched with every program on V2 too, so Reims-drawn surfaces
+are not its cause (nor UBWC, nor CoreAnimation's compute blur: pulls-noubwc, pulls-caflags). With the camera trial
+installed, cameracaptured reported the cameras' availability changing about 1600 times in a minute and the Home Screen
+stopped taking touches; the trial was undone (`prepare-tab-s9-ikernel --restore-camera`).
