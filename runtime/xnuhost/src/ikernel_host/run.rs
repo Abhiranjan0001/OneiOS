@@ -1185,6 +1185,23 @@ mod tests {
     }
 
     #[test]
+    fn poster_pacing_is_never_injected_and_preserves_explicit_value() {
+        const KEY: &str = "REIMS_VGPU_POSTER_PACING=";
+        let base = vec!["PATH=/system/bin".to_owned()];
+        for custom_driver in [false, true] {
+            let default_env = gpu_host_env(&base, "/data/runtime", custom_driver, &|_| false);
+            assert!(!default_env.iter().any(|e| e.starts_with(KEY)));
+            for value in ["0", "1", "", "invalid"] {
+                let explicit = format!("{KEY}{value}");
+                let mut configured = base.clone();
+                configured.push(explicit.clone());
+                let env = gpu_host_env(&configured, "/data/runtime", custom_driver, &|_| false);
+                assert_eq!(env.iter().filter(|e| e.starts_with(KEY)).collect::<Vec<_>>(), vec![&explicit]);
+            }
+        }
+    }
+
+    #[test]
     fn rollback_120fps_env_vars_wire_to_ikernel_and_gpuhost() {
         let base = vec!["PATH=/system/bin".to_owned()];
 
