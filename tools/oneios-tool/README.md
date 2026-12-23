@@ -2114,7 +2114,9 @@ oneios-tool sym find --no-index NAME...          # every symbol whose name holds
 code only. `find --no-index` reads each image's own symbol table and the `.symbols` file's local symbols. A partial
 copy of a cache (the main file, `.01`, `.25.dylddata`, `.26.dyldreadonly`, `.symbols`, `.81.dyldlinkedit`: what
 24B156's hooks needed) is read as far as it goes; the index says how many subcache files are not there and those
-images get no names.
+images get no names. A cache copied from a device has no `.symbols` file (the local symbols ship only in the
+restore image): the index is then built from the images' own symbol tables (2026-12-23, the Tab S9's 24C69 cache in
+`out/dsc-24C69`, indexed in 41 s; before, it stopped at "no .symbols file").
 
 **`sym cstr`, `sym ptrs`, `sym refs`, `sym dis` (2026-11-25, fix/s24-fps-heat-camera):** reading the cache's data and
 code, for answering "does iOS 27 still have this name, and who uses it" without IDA. All four read the cache itself

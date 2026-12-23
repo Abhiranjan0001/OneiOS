@@ -370,10 +370,10 @@ impl Cache {
                 }
             }
         }
-        let sym: &[u8] = self
-            .symbols_file
-            .as_ref()
-            .ok_or_else(|| anyhow!("{}: no {}.symbols file", self.dir.display(), self.main_name))?;
+        // A cache copied from a device has no .symbols file (local symbols ship only in the restore image):
+        // the images' own symbol tables are then all there is.
+        let Some(sym) = self.symbols_file.as_ref() else { return Ok(out) };
+        let sym: &[u8] = sym;
         let cut = || anyhow!("{}.symbols: the local symbols are cut", self.main_name);
         let local = self.local_symbols.as_ref().ok_or_else(cut)?;
         let wanted = addr.wrapping_sub(self.base);
