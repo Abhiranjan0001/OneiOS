@@ -414,7 +414,17 @@ Their cause is in the driver. RenderBox (SwiftUI's renderer, in iconservicesagen
 usage=0x5)`, and `heapTextureSizeAndAlignWithDescriptor:` sized it 0, so RenderBox logged `unable to create heap: 0`
 and `frame N may contain invalid results`, and the widget renderer stopped on a RenderBox `precondition failure`.
 Patch `0013-v2-two-plane-xr10-fp16.patch` holds 550 and its sRGB twin 551 as RGBA16Float in every process, through
-the path BGRA10_XR already had for the compositor (userland/metal/nativemetal/README.md, item 13). Not booted yet.
+the path BGRA10_XR already had for the compositor (userland/metal/nativemetal/README.md, item 13). Booted in
+loop-all-star3: `unable to create heap` 0 (was 16); iconservicesagent then asked for memoryless 550 render targets
+(`storage=3 usage=0x4`, 16 refusals), which patch 0014 takes too (item 14; not booted yet).
+
+The widgets stayed black, for another reason. The widget renderer draws each widget into an IOSurface in Apple's
+two-plane RGB 4:4:4 format 542 (FourCC `_RB4`), which backboardd then shows. V2 takes such a surface as a texture by
+converting it into an RGBA8 copy (patches 0008 and 0010), and its log says each one was empty when converted
+(`two-plane RGB texture converted: mtlFmt=542 fourcc=0x5f524234 544x544 ... luma=0..0 chroma=0..0`). A render pass
+into such a texture writes the copy; nothing writes the two planes back, so the surface backboardd shows stays zero:
+black. Under Reims (the default, compositor-only V2) these surfaces draw. Not fixed yet: V2 needs a GPU pass that
+encodes a rendered copy back into the surface's two planes.
 
 ### Submits no longer wait for the GPU (2026-12-22, booted on the tablet)
 

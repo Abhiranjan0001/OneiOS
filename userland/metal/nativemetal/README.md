@@ -75,6 +75,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    so in a heap. RenderBox makes its targets in this format; without it V2 returned nil, RenderBox's heap was 0 bytes
    and icons and widgets drew nothing (black widgets with `ikernel-native-adreno-apps=*`). Compile-time checks in
    `NativeMetalXR10.h`.
+14. `0014-v2-two-plane-xr10-memoryless.patch`: memoryless 2D 550/551 render targets take the same FP16 path
+   (`nm_v2_xr10::fp16Texture`); with its heap made by 0013, RenderBox asked for those next and got nil.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

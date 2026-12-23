@@ -1,0 +1,58 @@
+From 2752f77fac5248f97739b04a0b32d7a3be77e2b7 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 20:27:46 +0530
+Subject: [PATCH] NativeAdrenoMetalV2: memoryless 550/551 render targets as
+ FP16 too
+
+With its heap made (previous commit), RenderBox's render-target-only attachments in
+RGB10A8_2P_XR10 are memoryless (storage=3 usage=0x4): iconservicesagent logged
+'newTextureWithDescriptor: -> nil (unmapped_fmt ... mtlFmt=550 ... storage=3 usage=0x4)'
+16 times on the Galaxy Tab S9. A memoryless texture has no CPU or IOSurface view either,
+so 550/551 take the FP16 path for it as well (nm_v2_xr10::fp16Texture).
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm |  2 +-
+ objc/NativeAdrenoMetalV2/NativeMetalXR10.h      | 10 ++++++++++
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6dc59ab..d8eeacd 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -39834,7 +39834,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     // compression metadata) via the normal FP16 path. Keep the caller's
+     // logical pixel format on the returned Metal object.
+     if (nm_v2_xr10::usesFP16(desc.pixelFormat) &&
+-        nm_v2_xr10::private2D(desc.storageMode, desc.textureType)) {
++        nm_v2_xr10::fp16Texture(desc.pixelFormat, desc.storageMode, desc.textureType)) {
+         MTLTextureDescriptor *physical = [desc copy];
+         physical.pixelFormat = MTLPixelFormatRGBA16Float;
+         NMV2Texture *texture = (NMV2Texture *)[self newTextureWithDescriptor:physical];
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalXR10.h b/objc/NativeAdrenoMetalV2/NativeMetalXR10.h
+index 475b86f..a5dff0c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalXR10.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalXR10.h
+@@ -42,11 +42,21 @@ constexpr bool private2D(MTLStorageMode storage, MTLTextureType type) {
+     return storage == MTLStorageModePrivate && type == MTLTextureType2D;
+ }
+ 
++// The device textures held as FP16: private 2D ones, and for 550/551 also memoryless ones (RenderBox's
++// render-target-only attachments, which no CPU or IOSurface sees either).
++constexpr bool fp16Texture(MTLPixelFormat format, MTLStorageMode storage, MTLTextureType type) {
++    return private2D(storage, type) ||
++        (twoPlaneXR10(format) && storage == MTLStorageModeMemoryless && type == MTLTextureType2D);
++}
++
+ // 550 and 551 are FP16 in every process; BGRA10_XR only in the compositor that asks for it.
+ static_assert(usesFP16((MTLPixelFormat)550, false) && usesFP16((MTLPixelFormat)551, false));
+ static_assert(!usesFP16((MTLPixelFormat)549, false) && !usesFP16((MTLPixelFormat)552, false));
+ static_assert(!usesFP16(MTLPixelFormatBGRA10_XR, false) && usesFP16(MTLPixelFormatBGRA10_XR, true));
+ static_assert(!usesFP16(MTLPixelFormatRGBA16Float, true) && !usesFP16(MTLPixelFormatBGRA8Unorm, true));
++static_assert(fp16Texture((MTLPixelFormat)550, MTLStorageModeMemoryless, MTLTextureType2D) &&
++              !fp16Texture(MTLPixelFormatBGRA10_XR, MTLStorageModeMemoryless, MTLTextureType2D) &&
++              !fp16Texture((MTLPixelFormat)550, MTLStorageModeShared, MTLTextureType2D));
+ 
+ // A display driver may opt in to the same private representation for an
+ // exact scanout layout. Never infer it from the FourCC or row pitch alone.
+-- 
+2.56.1.windows.2
+
