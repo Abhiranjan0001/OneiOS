@@ -21,6 +21,7 @@ use xh_core::{loge, logi};
 use super::bridge::{Bridge, Paths, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
+use super::gpu_warmup;
 use super::options::{self, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
@@ -187,7 +188,7 @@ pub fn guest_display_plan(
 /// `userland/metal/rt/RtSwitches.inc` (disables concurrent binning while letting Turnip select GMEM/sysmem).
 pub const DEFAULT_TURNIP_TU_DEBUG: &str = "nocb";
 
-fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
+pub(super) fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
     let prefix = format!("{key}=");
     out.retain(|e| !e.starts_with(&prefix));
     out.push(format!("{prefix}{value}"));
@@ -751,6 +752,7 @@ fn run_children(
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
         let gpu_policy = policy.cfs_only();
+        let warmup_request = gpu_warmup::prepare(&mut gpu_env);
         match supervisor::spawn(&argv, &gpu_env, &gpu_policy) {
             Ok(gpu) => {
                 gpu_pid = Some(gpu.pid);
@@ -768,6 +770,9 @@ fn run_children(
                     on_event.clone(),
                     Some(Box::new(move || panel_on_exit.set_scanout_active(false))),
                 );
+                if let Some(request) = warmup_request {
+                    request.wait();
+                }
             }
             Err(e) => {
                 loge!("ikernel: cannot start gpu-host {}: {}", path, e);

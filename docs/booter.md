@@ -3511,3 +3511,37 @@ For SM-S948 iKernel capture, xnuhost preserves a fixed-rate wide camera
 request for 1920x1080 during start, restart and lens switch. Telephoto
 and variable-rate preview keep the 4:3 HAL workaround. The capture
 wire protocol is unchanged. See [rear video](hardware.md#ikernel-rear-video-and-43-capture).
+
+### Opt-in iKernel pipeline warmup
+
+The normal iKernel session does not record or replay a custom pipeline journal.
+To experiment, set `REIMS_VGPU_PRECOMPILE` in the supervisor environment to an
+absolute, private, writable directory for this GPU/driver/guest combination.
+Do not reuse a journal from another runtime or an untrusted source. An unset or
+empty value disables recording and replay; ordinary Mesa and Reims caches are
+unchanged. Keep the directory outside any source-control checkout.
+
+1. Record with no `hot.list`. Optionally set `REIMS_VGPU_PIPELINE_TRACE=1`,
+   exercise the workload, and return normally. Recording alone does not run replay.
+2. Run `oneios-tool warmup-select LOG --window START_NS:END_NS --max-keys 8`.
+   Windows use `CLOCK_MONOTONIC` nanoseconds and can be repeated. Check that the
+   keys are from the intended workload and match usable entries in the journal.
+   Write the selected lowercase keys, one per line, to `hot.list` in that
+   directory while the GPU host is stopped. No list is shipped.
+3. On the next session, the GPU host attempts those keys once in order. It
+   verifies and replays each selected entry before reading the next one. The
+   launcher's one-second monotonic budget includes GPU-host startup; boot
+   continues even if a file read or driver call already in progress finishes
+   later. Missing keys do not trigger a full-journal fallback.
+
+Request-specific progress releases the boot wait. Check each
+`pipeline-warmup` result and `overrun_ns` to establish what actually ran;
+`done` does not prove a pipeline cache hit. Android may defer compute until
+first dispatch or defer speculative render finishes under memory pressure.
+This does not replay animations or warm future draw variants. Trace measures
+actual blocking on a single identifiable pending pipeline; it neither identifies
+the physical frame that missed its deadline nor measures driver cache hits.
+
+To turn off replay but keep recording, remove or rename the local `hot.list`
+while the GPU host is stopped. Clear the environment setting to disable both.
+The feature is experimental and has no verified handset frame-time benefit.

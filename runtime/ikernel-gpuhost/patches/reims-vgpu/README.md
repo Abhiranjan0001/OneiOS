@@ -79,3 +79,10 @@ Reims entry 56 replaces local 0026, paired with Metal entry 90 in place of 0032.
 0010 retains the Main10 two-plane checks and 0013 scopes the KMS transfer to the actual draw.
 0027 checks the swapchain format suffix. 0028 verifies the host-memory fallback by checking
 the copy and both directions of a blit. Host-tested with isolated Vulkan tests on Radeon, not booted.
+
+[0034](0034-android-selective-pipeline-warmup.patch) bounds the optional
+pipeline journal's recording queue and replaces the GPU host's force/full-journal
+replay with one request-scoped, deadline-bounded pass over an explicit
+`hot.list`. It validates replay dependencies, reports skipped/deferred work
+separately from fully finished creates and optionally records keyed first-use
+waits. See [opt-in iKernel pipeline warmup](../../../../docs/booter.md#opt-in-ikernel-pipeline-warmup).
