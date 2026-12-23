@@ -680,7 +680,6 @@ pub fn prune_launchd_doc_for(doc: &mut Dictionary, watch: bool) {
 }
 
 const INSTALLER_JOB_KEY: &str = "/System/Library/LaunchDaemons/dev.idroid.installd.plist";
-const INSTALLER_PROGRAM: &str = "/usr/libexec/idroid-installd";
 const DNS_JOB_KEY: &str = "/System/Library/LaunchDaemons/dev.idroid.dns.plist";
 const MDNS_JOB_KEY: &str = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist";
 /// Dispatch queue label in the UDP-only helper. Earlier binaries require a Mach listener at startup.
@@ -713,7 +712,7 @@ pub fn validate_native_dns(cache: &Path) -> Result<()> {
 fn installer_job() -> Value {
     dict([
         ("Label", s("dev.idroid.installd")),
-        ("ProgramArguments", strs(&[INSTALLER_PROGRAM])),
+        ("ProgramArguments", strs(&["/usr/libexec/idroid-installd"])),
         ("UserName", s("root")),
         ("RunAtLoad", b(true)),
         ("KeepAlive", b(true)),
@@ -754,16 +753,9 @@ pub fn ensure_own_jobs(root: &Path) -> Result<()> {
 }
 
 fn own_jobs(root: &Path, daemons: &mut Dictionary) -> bool {
-    // The installer's job only with its program: a root without it (the Tab S9 runtime ships no idroid-installd) had
-    // launchd fail the KeepAlive job's init every boot ("Missing executable detected", exit 78).
-    let mut changed = if root.join(INSTALLER_PROGRAM.trim_start_matches('/')).is_file() {
-        let installer = installer_job();
-        let changed = daemons.get(INSTALLER_JOB_KEY) != Some(&installer);
-        daemons.insert(INSTALLER_JOB_KEY.into(), installer);
-        changed
-    } else {
-        daemons.remove(INSTALLER_JOB_KEY).is_some()
-    };
+    let installer = installer_job();
+    let mut changed = daemons.get(INSTALLER_JOB_KEY) != Some(&installer);
+    daemons.insert(INSTALLER_JOB_KEY.into(), installer);
     let binary = match fs::read(root.join("usr/libexec/idroid-dns")) {
         Ok(binary) => Some(binary),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
@@ -1516,12 +1508,6 @@ mod tests {
         assert!(jobs.contains_key("helper.plist"));
     }
 
-    fn put_installer(root: &Path) {
-        let program = root.join(INSTALLER_PROGRAM.trim_start_matches('/'));
-        fs::create_dir_all(program.parent().unwrap()).unwrap();
-        fs::write(program, b"installer").unwrap();
-    }
-
     #[test]
     fn test_ensure_own_jobs() {
         let dir = TempDir::new();
@@ -1536,13 +1522,6 @@ mod tests {
         )
         .unwrap();
 
-        // No program: no job.
-        ensure_own_jobs(root).unwrap();
-        let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
-        let lds = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
-        assert!(!lds.contains_key(INSTALLER_JOB_KEY));
-
-        put_installer(root);
         ensure_own_jobs(root).unwrap();
         let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
         let lds = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
@@ -1631,7 +1610,6 @@ mod tests {
         fs::create_dir_all(&xpc).unwrap();
         let cache = xpc.join("launchd.plist");
         write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
-        put_installer(root);
         prune_launchd_cache(root).unwrap();
         let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
         let jobs = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
@@ -1697,7 +1675,6 @@ mod tests {
         )
         .unwrap();
 
-        put_installer(root);
         job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
         let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
         let doc_dict = doc.as_dictionary().unwrap();

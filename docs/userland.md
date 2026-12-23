@@ -1524,8 +1524,9 @@ Launchd jobs of the native root on the Tab S9 (2026-12-23, iPadOS 24C69, NativeM
 - `com.apple.threadradiod` is disabled (`LAUNCHD_DISABLED_LABELS` in `oneios-fwprep/src/launchd.rs`, beside
   `ThreadCommissionerService`). With no Thread radio it failed its Skywalk channel 25 times (`gPciStatus=3`), exited 1,
   and launchd started it again about 10 times a boot. Booted with the key in `disabled.plist`: 0 starts (loop-thread).
-- `dev.idroid.installd` is registered only when `/usr/libexec/idroid-installd` is in the root (`own_jobs`). The Tab S9
-  runtime ships no installer, and launchd failed the KeepAlive job every boot (`Missing executable detected`, exit 78).
-  Host-tested only (`cargo test -p oneios-fwprep`): the tablet's switch runs the runtime's own `oneios-tool`.
+- `dev.idroid.installd` stays registered (`own_jobs`) although the Tab S9 runtime ships no
+  `/usr/libexec/idroid-installd`: launchd fails it once a boot (`Missing executable detected`, exit 78) and does not
+  retry it. Registering it only with its program was tried and reverted (57e3a5f5): the V54 syncs run `ensure_own_jobs`
+  on a temporary root that holds only the launchd files, so the check would drop the job where the installer is present.
 - `com.apple.spaceattributiond` stays callable on purpose (`adapt_space_attribution`) and exits 0 on each call
   (about 11 a boot): the Data volume has no clone mapping, so it reports the Space Attribution Framework unsupported.
