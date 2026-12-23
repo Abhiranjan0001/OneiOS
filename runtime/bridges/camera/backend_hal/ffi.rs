@@ -356,6 +356,9 @@ struct Stream {
     /// negotiated still output stream dimensions (`None` when preview-only)
     still: Option<(usize, usize)>,
     max_inflight: usize,
+    /// The buffers each request in flight carries (frame, stream, index): a provider that gives a buffer back with
+    /// another id than ours (the Galaxy S24 Exynos gives 0) still returns it to its request and stream.
+    frame_slots: Vec<(u32, i32, usize)>,
     inflight: usize,
     /// binder callback / still worker threads currently copying out of a locked AHardwareBuffer (outside STREAM lock)
     copying: usize,
@@ -472,6 +475,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     height: 0,
     still: None,
     max_inflight: 0,
+    frame_slots: Vec::new(),
     inflight: 0,
     copying: 0,
     lock_err_logged: false,
@@ -708,7 +712,39 @@ fn with_raw_buffer(
 /// Releases the STREAM lock while locking/converting/unlocking the AHardwareBuffer so binder callbacks
 /// (shutter timestamps, buffer requests) are not blocked during frame conversion.
 fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
-    let Some(index) = usize::try_from(r.id).ok().filter(|&i| i >= 1 && i <= st.buffers.len()).map(|i| i - 1) else {
+    let ours = usize::try_from(r.id).ok().filter(|&i| i >= 1 && i <= st.buffers.len()).map(|i| i - 1);
+    // A buffer with an id that is not ours, or not the one its request carried: the request's own, on its stream.
+    let by_slot = st.frame_slots.iter().position(|&(f, s, _)| f == r.frame && s == r.stream);
+    let index = match (ours, by_slot) {
+        (Some(i), Some(slot)) if st.frame_slots[slot].2 == i => Some(i),
+        (_, Some(slot)) if r.result => {
+            let i = st.frame_slots[slot].2;
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                cam_log!(
+                    "hal: frame {} came back with buffer id {} on stream {} (ours: {}): taken as its request's buffer",
+                    r.frame,
+                    r.id,
+                    r.stream,
+                    i + 1
+                );
+                flush_stderr();
+            }
+            Some(i)
+        }
+        (ours, _) => ours,
+    };
+    if let (Some(i), Some(slot)) = (index, by_slot) {
+        if st.frame_slots[slot].2 == i {
+            st.frame_slots.swap_remove(slot);
+        }
+    }
+    let Some(index) = index else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            cam_log!("hal: a buffer came back with id {} for frame {} that matches none of ours", r.id, r.frame);
+            flush_stderr();
+        }
         if r.result && st.inflight > 0 {
             st.inflight -= 1;
         }
@@ -1011,6 +1047,11 @@ fn submit() {
                 st.settings = idle_settings;
             }
         }
+        if let Some(b) = buffer {
+            // Before the call: its result can come back before processCaptureRequest returns.
+            st.frame_slots.retain(|&(_, _, i)| i != b);
+            st.frame_slots.push((frame, 0, b));
+        }
         let handle = buffer.and_then(|b| {
             st.buffers[b].state.held = true;
             (!st.buffers[b].state.sent).then(|| handle_of(st.buffers[b].buffer)).flatten()
@@ -1021,6 +1062,8 @@ fn submit() {
             }
             let i = st.buffers.iter().position(|b| !b.state.held && b.state.stream == STILL_STREAM)?;
             st.buffers[i].state.held = true;
+            st.frame_slots.retain(|&(_, _, b)| b != i);
+            st.frame_slots.push((frame, STILL_STREAM, i));
             Some(i)
         });
         let still_handle =
@@ -1055,6 +1098,7 @@ fn submit() {
             st.buffers[i].state.sent = true;
             if reply.is_none() {
                 st.buffers[i].state.held = false;
+                st.frame_slots.retain(|&(_, _, b)| b != i);
             }
         }
         if reply.is_none() {
@@ -1066,6 +1110,7 @@ fn submit() {
             }
             if let Some(b) = buffer {
                 st.buffers[b].state.held = false;
+                st.frame_slots.retain(|&(_, _, i)| i != b);
             }
             st.submitting = false;
             stream_error(st, libc::EIO);
@@ -1929,6 +1974,7 @@ impl HalBackend {
             unsafe { AHardwareBuffer_release(b.buffer) };
         }
         st.inflight = 0;
+        st.frame_slots.clear();
         st.still = None;
         st.still_hal_buffers = false;
         st.stills = StillPlan::new();

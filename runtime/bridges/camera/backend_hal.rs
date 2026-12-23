@@ -628,6 +628,8 @@ fn wait_fence(p: &mut impl Parcel) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Returned {
     pub id: i64,
+    /// The stream it belongs to, as the HAL says (0 preview, `STILL_STREAM`; -1 when the parcel did not say).
+    pub stream: i32,
     pub frame: u32,
     pub picture: bool,
     pub result: bool,
@@ -638,9 +640,10 @@ pub struct Returned {
 fn take_stream_buffer(p: &mut impl Parcel, frame: u32, with_picture: bool, done: &mut impl FnMut(Returned)) -> bool {
     let Some(end) = get_begin(p) else { return false };
     let mut id = 0;
+    let mut stream = -1;
     let mut status = 1;
     let ok = (|| {
-        p.read_i32()?; // streamId
+        stream = p.read_i32()?;
         id = p.read_i64()?;
         skip_parcelable(p).then_some(())?;
         status = p.read_i32()?;
@@ -650,7 +653,7 @@ fn take_stream_buffer(p: &mut impl Parcel, frame: u32, with_picture: bool, done:
     if ok {
         wait_fence(p);
     }
-    done(Returned { id, frame, picture: ok && with_picture && status == 0, result: with_picture });
+    done(Returned { id, stream, frame, picture: ok && with_picture && status == 0, result: with_picture });
     p.set_position(end)
 }
 
@@ -2290,14 +2293,41 @@ pub(crate) mod tests {
         }
         let mut got = Vec::new();
         read_results(p.rewind(), &mut |r| got.push(r));
-        let r = |id, frame, picture| Returned { id, frame, picture, result: true };
+        let r = |id, frame, picture| Returned { id, stream: 0, frame, picture, result: true };
         assert_eq!(got, [r(1, 4, true), r(2, 4, false), r(3, 5, true)]);
         let mut p = Fake::default();
         p.write_i32(1);
         returned_buffer(&mut p, 2, 0);
         let mut got = Vec::new();
         read_returned(p.rewind(), &mut |r| got.push(r));
-        assert_eq!(got, [Returned { id: 2, frame: 0, picture: false, result: false }]);
+        assert_eq!(got, [Returned { id: 2, stream: 0, frame: 0, picture: false, result: false }]);
+    }
+
+    #[test]
+    fn a_result_buffer_keeps_its_stream_whatever_its_id() {
+        // The Galaxy S24 Exynos provider gives every buffer back with bufferId 0; its streamId is right, and the
+        // helper finds the request's own buffer by frame and stream.
+        let mut p = Fake::default();
+        p.write_i32(1);
+        let s = put_begin(&mut p);
+        p.write_i32(62);
+        p.write_i64(0);
+        put_metadata(&mut p, &[0; 6]);
+        p.write_i32(2);
+        for stream in [0, STILL_STREAM] {
+            let b = put_begin(&mut p);
+            p.write_i32(stream);
+            p.write_i64(0);
+            put_handle(&mut p, None);
+            p.write_i32(0);
+            put_handle(&mut p, None);
+            put_end(&mut p, b);
+        }
+        put_end(&mut p, s);
+        let mut got = Vec::new();
+        read_results(p.rewind(), &mut |r| got.push(r));
+        let r = |stream| Returned { id: 0, stream, frame: 62, picture: true, result: true };
+        assert_eq!(got, [r(0), r(STILL_STREAM)]);
     }
 
     #[test]
@@ -3122,7 +3152,7 @@ pub(crate) mod tests {
         assert_eq!(ae.exposure_ns, 12_500_000);
         assert_eq!(ae.iso, 400);
         assert!((ae.zoom_ratio - 2.0).abs() < 1e-6);
-        assert_eq!(got, [Returned { id: 1, frame: 35, picture: true, result: true }]);
+        assert_eq!(got, [Returned { id: 1, stream: 0, frame: 35, picture: true, result: true }]);
     }
 
     #[test]
