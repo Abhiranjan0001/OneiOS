@@ -1,0 +1,72 @@
+From ca1256942b96b69c57371c97ffaaab98637270ee Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 20:40:50 +0530
+Subject: [PATCH] NativeAdrenoMetalV2: read two-plane RGB surfaces as Metal
+ does, red Cr and blue Cb
+
+Metal reads RGB8_420_2P / RGB8_422_2P / RGB8_444_2P texels as red Cr (the chroma pair's
+second code), green Y and blue Cb (its first): measured on an Apple M4 and modelled so by
+Reims (metal2vulkan bind/ycbcr_convert). The import (0008, 0010) read red from the first
+code. With the compositor alone on V2, the widget renderer (on Reims) wrote its '_RB4'
+widget surfaces Metal's way and backboardd read them swapped: Notes' yellow header and
+Calendar's red day showed blue on the Galaxy Tab S9. The import and the write-back (0015)
+now use Metal's order.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 381f2b7..dc4010b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -38609,7 +38609,8 @@ static BOOL nm_v2_two_plane_convert(IOSurfaceRef iosurface, size_t width, size_t
+             for (size_t x = 0; x < width; ++x) {
+                 const uint8_t *c = cr + std::min(x * w1 / width, w1 - 1u) * 2u;
+                 if (caSurface) {
+-                    out_row[x] = 0xFF000000u | ((uint32_t)c[1] << 16) | ((uint32_t)lr[x] << 8) | (uint32_t)c[0];
++                    // Metal reads red Cr (the pair's second code), green Y, blue Cb (its first).
++                    out_row[x] = 0xFF000000u | ((uint32_t)c[0] << 16) | ((uint32_t)lr[x] << 8) | (uint32_t)c[1];
+                     continue;
+                 }
+                 const float l = ((float)lr[x] - yOff) * yScale;
+@@ -38687,7 +38688,7 @@ static void nm_v2_two_plane_refresh(void) {
+ static std::atomic<uint32_t> g_nm_v2_two_plane_write_logs{0};
+ 
+ // Writes `tex` (the RGBA8 copy of a CoreAnimation 4:4:4 two-plane RGB surface, '_RB4') back into the surface's two
+-// planes: G into the first, R and B into the second, the inverse of nm_v2_two_plane_convert. Rows go in bands in
++// planes: G into the first, B (Cb) then R (Cr) into the second, the inverse of nm_v2_two_plane_convert. Rows go in bands in
+ // parallel. The seed the write leaves is the source's, so this process's next commit does not convert it again,
+ // while a reader in another process (backboardd) sees the seed move and converts it again (0010).
+ static void nm_v2_two_plane_write_back(id<MTLTexture> tex, NMV2TwoPlaneSource *src) {
+@@ -38717,8 +38718,8 @@ static void nm_v2_two_plane_write_back(id<MTLTexture> tex, NMV2TwoPlaneSource *s
+                 for (size_t x = 0; x < width; ++x) {
+                     const uint32_t p = row[x]; // RGBA8 in memory: R, G, B, A
+                     lr[x] = (uint8_t)(p >> 8);        // G
+-                    cr[2u * x] = (uint8_t)p;          // R, the import's c[0]
+-                    cr[2u * x + 1u] = (uint8_t)(p >> 16); // B, the import's c[1]
++                    cr[2u * x] = (uint8_t)(p >> 16);  // B, Cb: the pair's first code
++                    cr[2u * x + 1u] = (uint8_t)p;     // R, Cr: its second
+                 }
+             }
+         });
+@@ -40914,7 +40915,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     const OSType fourcc = IOSurfaceGetPixelFormat(iosurface);
+     const uint8_t rangeTag = (uint8_t)(fourcc & 0xFFu);
+     // CoreAnimation's own two-plane RGB surfaces carry '_RB0' / '_RB2' / '_RB4' (0x5F5242xx) and hold RGB, not
+-    // Y'CbCr: G in the first plane, R and B in the second (on the tablet nearly all grey-looking samples have
++    // Y'CbCr: G in the first plane, B then R in the second, read as Metal reads them: red Cr, blue Cb (on the tablet nearly all grey-looking samples have
+     // equal codes in both planes, almost none a chroma of 128).
+     const BOOL caSurface = (fourcc & 0xFFFFFF00u) == 0x5F524200u;
+     // Otherwise only linear 8-bit bi-planar layouts ('420v', '422f', '444v', ...); Apple's compressed '&...'
+@@ -40982,7 +40983,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+             for (size_t x = 0; x < width; ++x) {
+                 const uint8_t *c = cr + std::min(x * w1 / width, w1 - 1u) * 2u;
+                 if (caSurface) {
+-                    out_row[x] = 0xFF000000u | ((uint32_t)c[1] << 16) | ((uint32_t)lr[x] << 8) | (uint32_t)c[0];
++                    out_row[x] = 0xFF000000u | ((uint32_t)c[0] << 16) | ((uint32_t)lr[x] << 8) | (uint32_t)c[1];
+                     continue;
+                 }
+                 const float l = ((float)lr[x] - yOff) * yScale;
+-- 
+2.56.1.windows.2
+

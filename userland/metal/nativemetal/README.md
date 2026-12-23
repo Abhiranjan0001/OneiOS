@@ -79,9 +79,13 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    (`nm_v2_xr10::fp16Texture`); with its heap made by 0013, RenderBox asked for those next and got nil.
 15. `0015-v2-two-plane-rgb-write-back.patch`: a render pass into the RGBA8 copy of a CoreAnimation two-plane RGB
    4:4:4 surface (`_RB4`, converted at import by 0008) writes it back into the surface's planes when its command
-   buffer completes (G to the first, R and B to the second), in parallel bands; the writer keeps the new seed, so
+   buffer completes (G to the first, then Cb and Cr: patch 0016), in parallel bands; the writer keeps the new seed, so
    a reader elsewhere converts it again (0010). The widget renderer draws widgets into such surfaces for backboardd;
    without this they stayed empty and the widgets black. 4:2:0 and 4:2:2 `_RB` surfaces are not written back.
+16. `0016-v2-two-plane-rgb-red-is-cr.patch`: two-plane RGB texels read as Metal reads them, red Cr (the chroma
+   pair's second code), green Y, blue Cb (its first), as Reims models them (`bind/ycbcr_convert.rs`); 0008 read red
+   from the first code, so a surface another driver wrote (the widget renderer on Reims, with the compositor alone on
+   V2) showed red and blue swapped. The write-back (0015) uses the same order.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

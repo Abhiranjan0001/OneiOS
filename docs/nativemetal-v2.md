@@ -431,9 +431,12 @@ Booted in loop-all-star4 (runtime b7b7b0cb, V2 with patches 0013 to 0015, `ikern
 Home Screen widgets drew (Clock, Notes, Calendar, News, Weather). The widget renderer logged `two-plane RGB texture
 written back: 544x544 fourcc=0x5f524234 seed 2`, and backboardd's imports of the same surfaces read
 `luma=0..255 chroma=0..255 ... seed=2` where they had read zeros. RenderBox's errors: `unable to create heap` 0,
-`mtlFmt=550` refusals 0. The colours are the device's: Notes' header yellow and Calendar's day red, where the
-compositor-only Reims shots (loop-tabletrt) show them blue, so Reims swaps red and blue on these surfaces (not
-fixed). Left with every program on V2: cameracaptured's pipelines (render targets in two-plane formats 540 and 543,
+`mtlFmt=550` refusals 0. Notes' header drew yellow and Calendar's day red, where the compositor-only shots
+(loop-tabletrt) show them blue. That swap was V2's: Metal reads these formats as red Cr (the chroma pair's second
+code) and blue Cb (its first), as Reims models them, and V2's import (0008) read red from the first code. With the
+compositor alone on V2 the widget renderer is on Reims, which writes Metal's order, and backboardd read it swapped;
+with every program on V2 the write-back and the import agreed on the wrong order. Patch 0016 takes Metal's order in
+both (not booted yet). Left with every program on V2: cameracaptured's pipelines (render targets in two-plane formats 540 and 543,
 imageblock operations, Apple's precompiled pipeline libraries) and nine RenderBox faults in iconservicesagent whose
 message the log keeps private; icons draw.
 
