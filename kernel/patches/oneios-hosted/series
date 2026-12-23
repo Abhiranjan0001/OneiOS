@@ -755,3 +755,10 @@
 0131-cellular-messages-migration.patch
 # Exact RB_HALT in the final hosted VFS sweep may retain its verified read-only root until the host exits.
 0132-verified-root-poweroff.patch
+# 0134 (2026-12-20, ported from kernel/native-vm/gunyah/oneios/oneos-gunyah-launch-constraint-data.patch):
+# iOS 27.3 (24C69) launch constraint data fields (is_exec, caller_is_platform, caller_is_launchd) and accessors
+# read by 24C69 AMFI in mac_proc_check_launch_constraints. Safe on 24A446 and 24B156 (launch_type stays at offset 0).
+0134-ios273-launch-constraint-data.patch
+# Complete hosted power-off and restart after root-domain shutdown notifications and PM quiescence.
+# Keep the shutdown watchdog and panic paths intact (Galaxy S26 Ultra, #459).
+0135-hosted-halt-restart.patch

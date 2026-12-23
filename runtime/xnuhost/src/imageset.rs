@@ -798,6 +798,8 @@ impl Verify {
         copy: impl FnOnce(&[u8]) -> Result<(), IoFailed>,
     ) -> Result<bool, IoFailed> {
         thread_local! {
+            // Rust 1.100's Android TLS macro wraps even a const block in an initializer function.
+            #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
             static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
         if length == 0 {

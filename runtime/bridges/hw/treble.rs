@@ -1038,9 +1038,11 @@ pub struct DrmCardInfo {
 }
 
 /// Probes `/dev/dri/card0..card7` and named built-in panel connectors (`DSI-1`, `DSI-2`, `eDP-1`, `LVDS-1`, `DPI-1`)
-/// under `root` without walking sysfs. Returns the first card whose built-in connector status is `"connected"`.
-pub fn discover_drm_card(root: &str) -> Option<DrmCardInfo> {
+/// under `root` without walking sysfs. Returns every card/connector pair whose built-in connector status is
+/// `"connected"` in deterministic `(card, connector)` order (so foldables report both inner and cover displays).
+pub fn discover_drm_cards(root: &str) -> Vec<DrmCardInfo> {
     const CONNECTORS: [&str; 5] = ["DSI-1", "DSI-2", "eDP-1", "LVDS-1", "DPI-1"];
+    let mut out = Vec::new();
     for idx in 0..8u32 {
         let card_rel = format!("/dev/dri/card{idx}");
         if !Path::new(&format!("{root}{card_rel}")).exists() {
@@ -1054,11 +1056,60 @@ pub fn discover_drm_card(root: &str) -> Option<DrmCardInfo> {
                 let mode = read_trimmed(&base.join("modes"), 256)
                     .and_then(|m| m.lines().next().map(|l| l.trim().to_owned()))
                     .unwrap_or_default();
-                return Some(DrmCardInfo { card_path: card_rel, connector: conn_name, mode });
+                out.push(DrmCardInfo { card_path: card_rel.clone(), connector: conn_name, mode });
             }
         }
     }
-    None
+    out
+}
+
+/// Probes `/dev/dri/card0..card7` and named built-in panel connectors (`DSI-1`, `DSI-2`, `eDP-1`, `LVDS-1`, `DPI-1`)
+/// under `root` without walking sysfs. Returns the first card whose built-in connector status is `"connected"`.
+pub fn discover_drm_card(root: &str) -> Option<DrmCardInfo> {
+    discover_drm_cards(root).into_iter().next()
+}
+
+/// Probes `/sys/class/input/event0..event31/device/name` under `root` (strictly read-only, bounded to 32 named paths,
+/// no directory walks) and returns up to 4 deduplicated, sanitized ASCII touchscreen names matching known touchscreen
+/// driver keywords. Non-`[A-Za-z0-9._-]` bytes are stripped so every entry is safe as a single `host-info` token.
+pub fn discover_touch_names(root: &str) -> Vec<String> {
+    const KEYWORDS: [&str; 13] = [
+        "touch",
+        "tsp",
+        "goodix",
+        "focaltech",
+        "synaptics",
+        "novatek",
+        "himax",
+        "fts",
+        "ilitek",
+        "sec_touch",
+        "atmel_mxt",
+        "nt36",
+        "gt9",
+    ];
+    let mut out = Vec::new();
+    for idx in 0..32u32 {
+        if out.len() >= 4 {
+            break;
+        }
+        let path = PathBuf::from(format!("{root}/sys/class/input/event{idx}/device/name"));
+        let Some(raw) = read_trimmed(&path, 128) else { continue };
+        let lower = raw.to_ascii_lowercase();
+        if !KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+            continue;
+        }
+        let clean: String = raw
+            .bytes()
+            .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            .take(24)
+            .map(char::from)
+            .collect();
+        if !clean.is_empty() && !out.iter().any(|existing| existing == &clean) {
+            out.push(clean);
+        }
+    }
+    out
 }
 
 // ---- Generic Treble Wi-Fi STA interface discovery (named paths only) ------------------------------------------------
@@ -1093,6 +1144,21 @@ pub struct CpuIsaInfo {
 }
 
 impl CpuIsaInfo {
+    /// Short single-token ISA tag for `host-info` (`armv8.3+-pac`, `armv8.1/8.2-nopac`, `armv8.0-nopac`),
+    /// or `None` when `/proc/cpuinfo` had no readable ARM64 `Features` line.
+    pub fn short_token(&self) -> Option<&'static str> {
+        if !self.readable {
+            return None;
+        }
+        if self.pac {
+            Some("armv8.3+-pac")
+        } else if self.lse || self.rcpc {
+            Some("armv8.1/8.2-nopac")
+        } else {
+            Some("armv8.0-nopac")
+        }
+    }
+
     /// Concise diagnostic line for `bridgectl treble` (`cpu isa: ...`).
     pub fn summary_line(&self) -> String {
         if !self.readable {

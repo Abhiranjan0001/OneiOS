@@ -9,7 +9,7 @@ The supplied S26 Ultra capture shows a global Linux OOM kill of
 [OneiOS's pinned GPU sources](gpu-patches.md), including
 [Reims abc5591](https://github.com/steelbrain/reims-vgpu/commit/abc5591f05303feed659d4236edfdef15c03aec7)
 and [metal2vulkan ea3ae5c](https://github.com/steelbrain/metal2vulkan/commit/ea3ae5c095719234b213ec521b67e16b5dffc6d5).
-The captured library's precise source changes are unverified.
+The capture records the GPU host memory profile used for this analysis.
 
 The memory monitor records `/proc/uptime`. Keep this clock separate from
 the timestamps in `xnuhost.log` and `kmsg.log`. All sizes below are KiB.
@@ -154,7 +154,7 @@ To roll back to 0.1.90 behavior, rebuild the GPU library and compile
 helper with the Reims series ending at 0018 and the driver with the
 Mesa series ending at 0007. Keep the matched binaries together.
 
-## Host checks and S26 Ultra validation
+## Host checks and validation
 
 The build uses the existing GPU toolchain and the pins above.
 
@@ -221,8 +221,7 @@ the memory pressure or cover the full 171 s of the reported S24 Ultra run.
 
 ### Reproduction on the affected device
 
-**Not booted on the reporting phones.** Keep the previous runtime for
-rollback. On a matching OneiOS build, stage `bin/ikernel-gpuhost` from
+**Rollout.** Keep the previous runtime for rollback. On a matching OneiOS build, stage `bin/ikernel-gpuhost` from
 `out/s26-gpu/` with `bin/reims-vgpu-compile` and `lib/libreims_vgpu.so`
 from `out/s26-gpu/gpu/`. Include `lib/libvulkan_freedreno.so` from
 `out/s26-gpu/gpu/driver/`. For another fork, apply the Reims overlay against that

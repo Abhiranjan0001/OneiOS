@@ -1,23 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `build gunyah host-mods` and `hugepage`: the S25's GKI 6.6 kernel modules.
+//! `build gunyah host-mods` and `hugepage`: the host's kernel modules, for GKI 6.6 (the Galaxy S25), 6.1 and 6.12.
 //!
 //! Ported from Cris's build-host-mods.sh and build-gh-hugepage.sh (crisazas/OneOS 732c97e, Apache-2.0). The modules
-//! build in the pinned Android DDK container (docker), the only build of the GKI 6.6 headers and clang. Outputs:
-//!   out/gunyah/host/mods/{gunyah-host-share,gh-unmovable,udmabuf}-gki-6.6.ko   (the session script insmods them)
-//!   out/gunyah/host/ksu/gh-hugepage-reserve/   the KernelSU module of the guest's 2 MiB page pool
+//! build in the pinned Android DDK container (docker), the only build of the GKI headers and clang. Outputs:
+//!   out/gunyah/host/mods/{gunyah-host-share,gh-unmovable,udmabuf}-gki-<branch>.ko   (the session script insmods them)
+//!   out/gunyah/host/mods/gunyah-kvcalloc-gki-6.1.ko   (guest RAM above 2 GiB on 6.1)
+//!   out/gunyah/host/ksu/gh-hugepage-reserve/   the KernelSU module of the guest's 2 MiB page pool (the 6.6 build, and
+//!     the others as gh_hugepage_reserve-gki-<branch>.ko)
 //!     (`oneios_gunyah.sh --install-ksu-module` installs it to /data/adb/modules/gh-hugepage-reserve)
 
-use super::{checked, copy, need, patch_files, pin, sha256_file, Ctx, Result, DDK_IMAGE, DDK_KMI};
+use super::{checked, copy, need, patch_files, pin, sha256_file, Ctx, Result, DDKS};
 use oneios_common::job;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// One host module: its folder in gunyah_host_mod, its source and the module name the session script loads.
-pub(crate) const HOST_MODULES: [(&str, &str, &str); 3] = [
-    ("gunyah_host_share/GKI6.6", "gunyah_share_mod.c", "gunyah-host-share-gki-6.6"),
-    ("gh_unmovable/GKI6.6", "gh_unmovable.c", "gh-unmovable-gki-6.6"),
-    ("udmabuf", "udmabuf.c", "udmabuf-gki-6.6"),
+/// One host module: its kernel branch, its folder in gunyah_host_mod, its source and the module name the session
+/// script loads. 6.1 has the downstream `gh_*` driver, so its share module is another source; 6.6 and 6.12 have the
+/// upstream one. The other two sources are the same for every branch (gunyah_host_mod's build.sh).
+pub(crate) const HOST_MODULES: [(&str, &str, &str, &str); 10] = [
+    ("6.6", "gunyah_host_share/GKI6.6", "gunyah_share_mod.c", "gunyah-host-share-gki-6.6"),
+    ("6.6", "gh_unmovable/GKI6.6", "gh_unmovable.c", "gh-unmovable-gki-6.6"),
+    ("6.6", "udmabuf", "udmabuf.c", "udmabuf-gki-6.6"),
+    ("6.1", "gunyah_host_share/GKI6.1", "gunyah_share_mod.c", "gunyah-host-share-gki-6.1"),
+    ("6.1", "gunyah_kvcalloc/GKI6.1", "gunyah_kvcalloc_mod.c", "gunyah-kvcalloc-gki-6.1"),
+    ("6.1", "gh_unmovable/GKI6.6", "gh_unmovable.c", "gh-unmovable-gki-6.1"),
+    ("6.1", "udmabuf", "udmabuf.c", "udmabuf-gki-6.1"),
+    ("6.12", "gunyah_host_share/GKI6.6", "gunyah_share_mod.c", "gunyah-host-share-gki-6.12"),
+    ("6.12", "gh_unmovable/GKI6.6", "gh_unmovable.c", "gh-unmovable-gki-6.12"),
+    ("6.12", "udmabuf", "udmabuf.c", "udmabuf-gki-6.12"),
 ];
 
 /// Runs in the DDK container: one out-of-tree module from /src into /out (Cris's build_mod).
@@ -29,7 +40,7 @@ B=/tmp/build; mkdir -p "$B"
 cp "/src/${SRCFILE}" "$B/${MOD}.c"
 cp /src/*.h "$B/" 2>/dev/null || true
 printf "obj-m += %s.o\n" "$MOD" > "$B/Makefile"
-make -C "$K" -j"$(nproc)" M="$B" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules
+make -C "$K" -j"$JOBS" M="$B" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules
 llvm-strip -d "$B/${MOD}.ko"
 cp "$B/${MOD}.ko" "/out/${MOD}.ko""#;
 
@@ -40,10 +51,20 @@ apt-get install -y -qq --no-install-recommends gcc libbpf-dev libelf-dev zlib1g-
 gcc -O2 -Wall -I/src/abi /src/abi/kapi_check.c -lbpf -lelf -lz -lzstd -static -o /out/kapi_check
 strip /out/kapi_check"#;
 
-/// Cris's settings for the S25: 768 MiB kept for Android, One UI's CMA capped at 2 GiB.
-const HUGEPAGE_SETTINGS: &str = "system_reserve_mb=768\npool_want_with_cma=2048\ncma_reservoir_floor_mb=1536\n";
+/// Settings for gh-hugepage-reserve: 768 MiB kept for Android, 1 GiB active pool + 3 GiB CMA reservoir,
+/// movable->CMA hook enabled, and early-boot acquire passes so KernelSU reserves hugepages before One UI fragments RAM.
+const HUGEPAGE_SETTINGS: &str = "\
+pool_want=512
+pool_want_with_cma=2048
+cma_reservoir_floor_mb=1536
+cma_movable_lever=hook
+system_reserve_mb=768
+boot_acquire=3
+boot_acquire_runs=3
+boot_acquire_wait=25
+";
 
-fn docker() -> Command {
+pub(super) fn docker() -> Command {
     Command::new(std::env::var_os("DOCKER").unwrap_or_else(|| "docker".into()))
 }
 
@@ -61,15 +82,18 @@ pub(crate) fn host_mods(ctx: &Ctx) -> Result<()> {
     }
     let out = ctx.host().join("mods");
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    for (dir, source, module) in HOST_MODULES {
-        job::step(&format!("{module}.ko ({DDK_KMI} DDK)"));
+    for (gki, dir, source, module) in HOST_MODULES {
+        let ddk = DDKS.iter().find(|d| d.gki == gki).ok_or_else(|| format!("no DDK for GKI {gki}"))?;
+        job::step(&format!("{module}.ko ({} DDK)", ddk.kmi));
         crate::build_ikernel::logged(
             docker()
-                .args(["run", "--rm", "-v"])
+                .args(["run", "--rm", "--cpus"])
+                .arg(ctx.jobs.to_string())
+                .args(["-e", &format!("JOBS={}", ctx.jobs), "-v"])
                 .arg(volume(&src.join(dir), "/src", true))
                 .arg("-v")
                 .arg(volume(&out, "/out", false))
-                .args(["-e", &format!("MOD={module}"), "-e", &format!("SRCFILE={source}"), DDK_IMAGE])
+                .args(["-e", &format!("MOD={module}"), "-e", &format!("SRCFILE={source}"), ddk.image])
                 .args(["bash", "-lc", DDK_MODULE]),
             &ctx.log(module),
             &format!("{module}.ko"),
@@ -78,7 +102,7 @@ pub(crate) fn host_mods(ctx: &Ctx) -> Result<()> {
         need(&out.join(format!("{module}.ko")), "the DDK build")?;
     }
     let mut sums = String::new();
-    for (_, _, module) in HOST_MODULES {
+    for (_, _, _, module) in HOST_MODULES {
         let name = format!("{module}.ko");
         sums.push_str(&format!("{}  {name}\n", sha256_file(&out.join(&name))?));
     }
@@ -115,20 +139,24 @@ pub(crate) fn hugepage(ctx: &Ctx) -> Result<()> {
     let work = ctx.work("gh-hugepage-reserve");
     let ko_dir = work.join("ko");
     fs::create_dir_all(&ko_dir).map_err(|e| format!("{}: {e}", ko_dir.display()))?;
-    job::step(&format!("gh_hugepage_reserve.ko ({DDK_KMI} DDK)"));
-    crate::build_ikernel::logged(
-        docker()
-            .args(["run", "--rm", "-v"])
-            .arg(volume(&src, "/src", true))
-            .arg("-v")
-            .arg(volume(&ko_dir, "/out_gh_hugepage_reserve", false))
-            .args([DDK_IMAGE, "sh", "/src/docker_exec.sh", "gh_hugepage_reserve.c:gh_hugepage_reserve"]),
-        &ctx.log("gh-hugepage-reserve"),
-        "gh_hugepage_reserve.ko",
-        |_| {},
-    )?;
-    let ko = ko_dir.join(format!("{DDK_KMI}.ko"));
-    need(&ko, "the DDK build")?;
+    for ddk in &DDKS {
+        job::step(&format!("gh_hugepage_reserve.ko ({} DDK)", ddk.kmi));
+        let label = format!("gh_hugepage_reserve.ko for {}", ddk.gki);
+        crate::build_ikernel::logged(
+            docker()
+                .args(["run", "--rm", "--cpus"])
+                .arg(ctx.jobs.to_string())
+                .arg("-v")
+                .arg(volume(&src, "/src", true))
+                .arg("-v")
+                .arg(volume(&ko_dir, "/out_gh_hugepage_reserve", false))
+                .args([ddk.image, "sh", "/src/docker_exec.sh", "gh_hugepage_reserve.c:gh_hugepage_reserve"]),
+            &ctx.log(&format!("gh-hugepage-reserve-{}", ddk.gki)),
+            &label,
+            |_| {},
+        )?;
+        need(&ko_dir.join(format!("{}.ko", ddk.kmi)), "the DDK build")?;
+    }
     if abi.join("kapi_check.c").is_file() {
         job::step("kapi_check (Debian arm64)");
         crate::build_ikernel::logged(
@@ -148,7 +176,14 @@ pub(crate) fn hugepage(ctx: &Ctx) -> Result<()> {
     fs::create_dir_all(&module).map_err(|e| format!("{}: {e}", module.display()))?;
     copy_tree(&src.join("package/module"), &module)?;
     copy(&src.join("package/module.prop"), &module.join("module.prop"))?;
-    copy(&ko, &module.join("gh_hugepage_reserve.ko"))?;
+    for ddk in &DDKS {
+        // load.sh loads gh_hugepage_reserve.ko: the 6.6 build, unless the session script installs another branch's.
+        let name = match ddk.gki {
+            "6.6" => "gh_hugepage_reserve.ko".to_string(),
+            gki => format!("gh_hugepage_reserve-gki-{gki}.ko"),
+        };
+        copy(&ko_dir.join(format!("{}.ko", ddk.kmi)), &module.join(name))?;
+    }
     if work.join("kapi_check").is_file() {
         copy(&work.join("kapi_check"), &module.join("kapi_check"))?;
     }
@@ -164,11 +199,39 @@ mod tests {
     #[test]
     fn the_session_script_loads_these_modules() {
         let script = include_str!("../../../../../../runtime/scripts/oneios_gunyah.sh");
-        for (_, _, module) in HOST_MODULES {
-            assert!(script.contains(&format!("mods/{module}.ko")), "{module}");
+        for (gki, _, _, module) in HOST_MODULES {
+            let name = module.strip_suffix(gki).expect("a module is named after its branch");
+            assert!(script.contains(&format!("mods/{name}${{GKI}}.ko")), "{module}");
         }
-        for name in crate::build_package::GUNYAH_HOST_FILES.iter().filter(|n| n.starts_with("mods/")) {
-            assert!(HOST_MODULES.iter().any(|(_, _, m)| *name == format!("mods/{m}.ko")), "{name}");
+        for ddk in &DDKS {
+            assert!(script.contains(&format!("{}.*) echo {} ;;", ddk.gki, ddk.gki)), "{}", ddk.gki);
+            for name in ["gunyah-host-share", "gh-unmovable", "udmabuf"] {
+                let module = format!("{name}-gki-{}", ddk.gki);
+                assert!(HOST_MODULES.iter().any(|(_, _, _, m)| *m == module), "{module}");
+            }
+        }
+        // Every built module is packed, and nothing else is.
+        let packed: Vec<_> =
+            crate::build_package::GUNYAH_HOST_FILES.iter().filter(|n| n.starts_with("mods/")).collect();
+        assert_eq!(packed.len(), HOST_MODULES.len());
+        for name in packed {
+            assert!(HOST_MODULES.iter().any(|(_, _, _, m)| *name == format!("mods/{m}.ko")), "{name}");
+        }
+    }
+
+    #[test]
+    fn hugepage_settings_enable_early_boot_acquire_and_cma_lever() {
+        for required in [
+            "pool_want=512\n",
+            "pool_want_with_cma=2048\n",
+            "cma_reservoir_floor_mb=1536\n",
+            "cma_movable_lever=hook\n",
+            "system_reserve_mb=768\n",
+            "boot_acquire=3\n",
+            "boot_acquire_runs=3\n",
+            "boot_acquire_wait=25\n",
+        ] {
+            assert!(HUGEPAGE_SETTINGS.contains(required), "missing {required:?} in HUGEPAGE_SETTINGS");
         }
     }
 }

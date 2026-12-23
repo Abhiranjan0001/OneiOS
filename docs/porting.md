@@ -4,6 +4,11 @@ Start with a **hosted session**: iOS runs alongside Android, and you can test bo
 
 ## 1. Record the exact device and collect a baseline
 
+For a phone already running the automatic profile, start with the owner's
+[device test report](../CONTRIBUTING.md#report-a-device-test). Keep acceleration and
+return evidence tied to the same model, codename, firmware, image and runtime version.
+The automatic session requires iKernel and hardware Metal, including on non-Adreno GPUs.
+
 Check the [supported devices](../README.md), [forks](forks.md), and [tracker](https://hackios.appaiproxy.com) before duplicating a port. Record the retail model **and** Android codename, SoC/GPU, Android build, kernel version, amount of RAM and panel modes. Snapdragon and Exynos versions of the same retail phone are different targets. Use an authorized test phone with a known recovery path and backups. The commands below assume Android is running normally, no iOS session is open, and ADB is authorized. The hardware snapshot requires working root on the test phone; it does not obtain it.
 
 From the repository root, build the CLI from the same checkout you plan to test:
@@ -22,7 +27,7 @@ If more than one device is connected, set `ANDROID_SERIAL` to the chosen ADB ser
 
 | Evidence | How to use it |
 | --- | --- |
-| `phone status` | Record the detected host row, the property that selected it, root and session state. An unknown row is expected for a new model. A nearby model selected by SoC alone is not proof of compatibility. The CLI prediction does not replace the runtime's effective settings at boot. |
+| `phone status` | Record the detected host row, the property that selected it, root and session state. Expect `automatic (untested)` for a new model with a codename, including its inferred `form-factor=`, similar `base=` / `base-by=`, `gpu-probe=`, `udmabuf=`, `ram-mib=`, `isa=`, `panels=`, `backlight=`, `wifi=`, and `touch=` tokens (also emitted as `Host profile: host-info: ...` in `oneios_switch.sh --check` and surfaced under `versions:` in `oneios-tool log summary`). Check the actual session log for hardware Metal and the first flip. |
 | `hw.txt`, `props.txt`, `version.txt`, `cpuregs.txt`, `kernel.config` (when available), `phone cpu` | Establish board, kernel, CPU topology, frequency domains and memory baseline; do not copy another SoC's affinity or performance policy. |
 | `drm.txt`, `treble.txt` | Start with panel modes, named GPU and memory-sharing nodes, and vendor HAL manifests. `drm.txt` checks the named `card0-DSI-1` connector only; blank output is not proof the panel is unsupported. Node presence is not proof of working scanout or buffer sharing. |
 | Input, audio, brightness, battery, thermal and sensors | Confirm the actual input device and axes, brightness range, audio route, sensor names and units. Start with [Treble backend diagnostics](treble.md#inspecting-a-new-treble-phone-read-only) and the [bridge READMEs](../runtime/bridges/README.md). For the staged Qualcomm sensor tool, `"$T" phone qrtr` is an optional lookup, not proof that sensor streams work. |
@@ -38,7 +43,7 @@ If more than one device is connected, set `ANDROID_SERIAL` to the chosen ADB ser
 | App and package discoverability | [Manifest generator](../tools/oneios-tool/crates/oneios-phone/src/devices.rs) and the generated [devices.json](../devices.json). Check the offered iOS build IDs and tested/experimental state. Do not copy another model's build list or claim that a guest version works from a host test. If the app needs changes beyond the manifest, handle that in OneOS and link the companion PR. |
 | Preflight and fixtures | Update the [shell gate](../scripts/port/verify-host.sh) and its [stand-in tests](../scripts/port/test-verify-host.sh) if adding the tuple to its supported cases. The runtime/CLI match and shell preflight are separate checks. |
 
-Read the [matcher](../runtime/bridges/hw/host_device.rs) before adding selectors. Model detection uses prefixes; the fallback path can match on codename, SoC, platform or the device-tree compatible string. Filling out all the columns does **not** make them an AND condition. If a broad match can apply the wrong defaults, tighten the match in both implementations and pin it with regression tests instead of depending on row order. Explicit session settings can override profile defaults; use a normal config snapshot when debugging unexpected selections.
+Read the [matcher](../runtime/bridges/hw/host_device.rs) before adding selectors. Model detection uses prefixes and can also match by codename. Only incomplete identities reach the SoC, platform or device tree fallbacks. Enforce any required combination of fields explicitly in the runtime and CLI. Cover positive and negative matches with regression tests. Check explicit session settings when debugging unexpected selections.
 
 Keep the initial row hosted-only (`takeover: false`). Start with existing options and measured values, not performance settings borrowed from a different phone. A panel fallback is a physical mode (`WIDTHxHEIGHT@HZ`), not an FPS result. `corner-radius` takes guest **points**, not physical pixels: for a same-size 3× guest, a measured 101 px corresponds to about 34 points. Keep the original pixel value in the hardware record. Do not change defaults for another device to make yours boot.
 

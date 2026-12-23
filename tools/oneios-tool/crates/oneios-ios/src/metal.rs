@@ -2566,14 +2566,14 @@ mod tests {
     /// Both hooks files against the plug-in of the pinned NativeMetal (when external/ has it): every address and option
     /// the arm64e code uses is named, and what stage_edit makes of it holds only the target's.
     #[test]
-    fn both_hooks_files_fit_the_pinned_plugin() {
+    fn every_hooks_file_fits_the_pinned_plugin() {
         let upstream =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
         let Ok(text) = std::fs::read_to_string(&upstream) else {
             eprintln!("skipped: no {} (scripts/setup/get-references.sh NativeMetal)", upstream.display());
             return;
         };
-        for target in ["iPhone18,2 24A446", "iPhone18,2 24B156", "iPad17,3 24A446"] {
+        for target in ["iPhone18,2 24A446", "iPhone18,2 24B156", "iPhone18,2 24C69", "iPad17,3 24A446"] {
             let hooks = hooks_file(target);
             let (mut t, _) = hook_options(&text, &hooks).unwrap();
             let mut items = vec![hooks["anchor"].clone()];
@@ -2587,8 +2587,7 @@ mod tests {
             if target.starts_with("iPad17,3") {
                 // the identity mapping: the pinned plug-in was written against this cache
                 assert_eq!(t, text, "{target}: the plug-in text changed");
-            }
-            if target.ends_with("24B156") {
+            } else if !target.ends_with("24A446") {
                 for gone in [
                     "0x1846dce88",
                     "0x184461928",
@@ -2602,7 +2601,10 @@ mod tests {
                 ] {
                     assert!(!t.contains(gone), "{target}: {gone} is still there");
                 }
-                assert!(t.contains("0x1edf3e5cc + 159 + slide") && t.contains("0x1edf3e5cc + 129 + gSlide"));
+                let options = hooks["replace"][2]["value"].as_str().unwrap();
+                assert!(
+                    t.contains(&format!("{options} + 159 + slide")) && t.contains(&format!("{options} + 129 + gSlide"))
+                );
             }
         }
     }

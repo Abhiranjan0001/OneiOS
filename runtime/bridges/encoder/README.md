@@ -9,6 +9,41 @@ encoder, so CMPhoto writes HEIC: chronod's widget snapshots, screenshots, the ph
 The native iKernel VideoToolbox bridge converts packed BGRA compositor frames to NV12 before
 submitting 8-bit streaming input to this helper. The conversion respects the IOSurface's crop,
 stride, and visible offset and uses parallel strips. See [native runtime](../../../docs/native-runtime.md).
+An AirPlay report of missing slices now sends a sync request through the same
+codec socket and MediaCodec session. The [guest test](../../../docs/port-handoff/airplay-codec.md#receiver-reports-of-missing-slices)
+checks HEVC recovery after a missed request, including the response metadata
+and the packed contents of both NV12 planes. Host-tested only, phone not booted.
+The guest adds the [negotiated AirPlay flags](../../../docs/port-handoff/airplay-codec.md#negotiated-hevc-frames)
+when returning HEVC to AVConference. The helper sends the original Annex B
+stream for all clients. The guest reads the sequence parameter set to
+[report the actual format](../../../docs/port-handoff/airplay-codec.md#hevc-format-descriptions)
+to VideoToolbox, including whether a P010 request yielded 8 or 10 bits.
+
+For [AVConference screen video](../../../docs/port-handoff/airplay-codec.md#screen-rate-and-keyframes)
+the OCDC and helper OPEN messages reserve `u32::MAX - 1` in the GOP word.
+The guest schedules refreshes in frames. The helper requests HEVC at the
+sender's bitrate, BT.709 limited-range SDR, zero B frames and no extra
+periodic keyframes. If CBR fails, VBR gets the same settings before
+retrying the old streaming parameters. The default GOP word remains
+`u32::MAX`. Host tests passed, phone not booted.
+
+On Android 16 and later, the helper checks NV12 video streams against
+the hardware encoder's advertised input, coded size, frame rate and bitrate
+at open. An existing matching hardware choice wins. If the first vendor
+encoder lacks that support, the helper tries an advertised hardware encoder
+by canonical name and retains the original open path if configuration fails.
+No new check runs on each frame. P010, still pictures, missing codec-store
+symbols and pre-16 Android keep their previous paths. See the
+[upstream selection](https://github.com/tiann/iDroid/commit/2ec513e1).
+
+On an output format change the Android helper reads [AVC](https://github.com/tiann/iDroid/commit/89f12b6e)
+parameter sets from separate `csd-0` and `csd-1` buffers or from a packed `csd-0`.
+[HEVC](https://github.com/tiann/iDroid/commit/2ec513e1) uses the three sets in
+`csd-0`. The helper copies only complete, bounded Annex-B sets before the
+format is released. A codec that sends an in-band configuration packet
+keeps that path. Otherwise the first picture gets the missing prefix in
+its existing output copy. There is no extra coded packet, key frame or
+timestamp. This covers the native VideoToolbox and hosted device links.
 
 **State (2026-11-15, hevc-guest):** host and guest are built, and proven together on the PC as far as a PC boot goes
 (the kernel's codec archive brings the device up and publishes the service; `codec/README.md` has the boot's lines).

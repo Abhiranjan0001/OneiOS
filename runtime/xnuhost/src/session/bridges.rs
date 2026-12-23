@@ -3,8 +3,8 @@
 //! thermal steps, the network (the phone's Wi-Fi, a tap, the stand-in radio), sound, the camera, the video encoder.
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -71,11 +71,37 @@ fn current_place_mask(vcpu: usize) -> u64 {
     PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()).map_or(0, |p| place_mask(p, vcpu))
 }
 
+/// The host refused `mask`: try the vCPU's cluster mask `wide`, then `all`, the CPUs of every vCPU of the plan. The
+/// mask that `set` took and what it is, or None.
+fn widen(mask: u64, wide: u64, all: u64, mut set: impl FnMut(u64) -> bool) -> Option<(u64, &'static str)> {
+    if wide != 0 && wide != mask && set(wide) {
+        return Some((wide, "cluster mask"));
+    }
+    (all != 0 && all != mask && all != wide && set(all)).then_some((all, "plan's CPUs"))
+}
+
 fn place(tid: i32, vcpu: usize) {
     let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return };
     let mask = place_mask(p, vcpu);
     if let Err(e) = bcpu::set_affinity(tid, mask) {
-        if tid == 0 {
+        // The single core, or the whole cluster, can be isolated by Qualcomm core_ctl (EINVAL): widen the mask.
+        let wide = p.plan.v[vcpu].affinity();
+        let all = p.plan.v.iter().fold(0, |m, v| m | v.affinity());
+        if let Some((to, what)) = widen(mask, wide, all, |m| bcpu::set_affinity(tid, m).is_ok()) {
+            // Every vCPU thread says so (tid 0); iOS threads are placed all the time, so only their first one does.
+            static TASK_LOGGED: AtomicBool = AtomicBool::new(false);
+            if tid == 0 || !TASK_LOGGED.swap(true, Relaxed) {
+                logi!(
+                    "cpu: vCPU {} on host CPUs {:#x}: {} -> placed on the {} {:#x} instead{}",
+                    vcpu,
+                    mask,
+                    xh_core::sys::error_text(&e),
+                    what,
+                    to,
+                    if tid == 0 { "" } else { " (an iOS thread; logged once)" }
+                );
+            }
+        } else if tid == 0 {
             loge!("cpu: vCPU {} on host CPUs {:#x}: {}", vcpu, mask, xh_core::sys::error_text(&e));
         }
     }
@@ -1505,11 +1531,21 @@ pub fn request_shutdown() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr,
+        clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr, widen,
         SCHED_FLAG_UCLAMP_BOTH, SCHED_FLAG_UCLAMP_MAX,
     };
     use crate::cpu;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_refused_mask_widens_to_the_cluster_and_then_the_plan() {
+        let (core, cluster, all) = (0x08, 0x78, 0xff);
+        assert_eq!(widen(core, cluster, all, |_| true), Some((cluster, "cluster mask")));
+        assert_eq!(widen(core, cluster, all, |m| m == all), Some((all, "plan's CPUs")));
+        // core_ctl already gave the cluster mask: only the plan's CPUs are left to try
+        assert_eq!(widen(cluster, cluster, all, |m| m == all), Some((all, "plan's CPUs")));
+        assert_eq!(widen(core, cluster, all, |_| false), None);
+    }
 
     #[test]
     fn native_cellular_boot_args_keep_user_jobs_or_leave_input_unchanged() {

@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_BUILD: &str = "24A446";
 
 /// Every Apple build whose prelink pairing files are packed into `lib/kb/<BUILD>/` of the OneiOS runtime package.
-pub const BUILDS: &[&str] = &["24A446", "24A446J820", "24B156"];
+pub const BUILDS: &[&str] = &["24A446", "24A446J820", "24B156", "24C69"];
 
-/// Maps a runtime `kb` folder key (`24A446`, `24A446J820`, `24B156`) to its `(os_prefix, apple_build, prelink_suffix)`.
+/// Maps a runtime `kb` folder key (`24A446`, `24A446J820`, `24B156`, `24C69`) to its `(os_prefix, apple_build, prelink_suffix)`.
 fn source_spec(build: &str) -> (&'static str, &str, &'static str) {
     if let Some(apple) = build.strip_suffix("J820") {
         ("ipados-", apple, "j820")
@@ -268,6 +268,7 @@ mod tests {
             ("ios-27.0.1-24A446", "24A446", "v54"),
             ("ipados-27.0.1-24A446", "24A446", "j820"),
             ("ios-27.2.1-24B156", "24B156", "v54"),
+            ("ios-27.3-24C69", "24C69", "v54"),
         ] {
             let pairs = if suffix == "v54" {
                 format!("kernel/prelink/pairs-{build}.json")

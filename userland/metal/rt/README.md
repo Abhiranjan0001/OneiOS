@@ -4,7 +4,7 @@ The owner's decision of 2026-11-23: "We need to refactor our patches on top of t
 from metal2vulkan `624bab3` (2026-10-29) to the newest `development` of
 [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan), where the runtime was rewritten as
 `metal2vulkan-runtime` 0.2 ("rt": one path for every device, no vendor identity, no environment gate). Our work is
-carried as a new, smaller patch set on top. Since v0.1.38 `rt` is the release default (`scripts/release/release.sh`
+carried as a new, smaller patch set on top. Since v0.1.38 `rt` is the release default (`oneios-tool release`
 builds `METAL_RUNTIME=rt` by default and refuses publishing legacy `624bab3` without `ONEIOS_ALLOW_LEGACY_METAL=1`);
 the old add-on (624bab3, standalone `userland/metal/build.sh` with `METAL_RUNTIME` unset) stays as the fallback
 (docs/switches.md, the add-on row).
@@ -424,7 +424,7 @@ once, then kept in the plug-in's cache directory): not measured on the phone. On
 of QuartzCore and two CoreImage libraries took 0.11 + 0.05 + 0.14 s through Turnip's compiler (noop shim); the phone's
 cores are slower and the real clients make many more variants than one per function.
 
-**6, the fallback.** Both add-ons are kept: the rt one (release default since v0.1.38 in `scripts/release/release.sh`)
+**6, the fallback.** Both add-ons are kept: the rt one (release default since v0.1.38 in `oneios-tool release`)
 and the 624bab3 fallback (`--metal-legacy`, or standalone `userland/metal/build.sh` with `METAL_RUNTIME` unset); the Mac
 stages either with `oneios-tool phone addon FILE` (docs/switches.md, "The Metal add-on").
 

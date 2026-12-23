@@ -14,6 +14,7 @@ use crate::build_progress::{format_duration, human_bytes, is_bytes, Record as Pr
 
 const REDRAW_INTERVAL: Duration = Duration::from_millis(120);
 const BAR_WIDTH: usize = 24;
+const COMPACT_COLUMNS: usize = 80;
 
 /// A collection of lane progress bars, or line-oriented output when stderr is
 /// not a terminal. This type is safe to share between lane output threads.
@@ -28,11 +29,28 @@ struct State {
     last_draw: Option<Instant>,
 }
 
+#[derive(Clone, Copy)]
+enum Outcome {
+    Done,
+    Failed,
+    Blocked,
+}
+
+impl Outcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "FAILED",
+            Self::Blocked => "BLOCKED",
+        }
+    }
+}
+
 struct Lane {
     name: String,
     record: ProgressRecord,
     started: Instant,
-    finished: bool,
+    outcome: Option<(Outcome, u64)>,
 }
 
 impl State {
@@ -40,25 +58,22 @@ impl State {
         match self.lanes.iter().position(|entry| entry.name == lane) {
             Some(index) => {
                 self.lanes[index].record = record;
-                self.lanes[index].finished = false;
+                self.lanes[index].outcome = None;
                 false
             }
             None => {
-                self.lanes.push(Lane { name: lane.to_owned(), record, started: Instant::now(), finished: false });
+                self.lanes.push(Lane { name: lane.to_owned(), record, started: Instant::now(), outcome: None });
                 true
             }
         }
     }
 
-    fn finish(&mut self, lane: &str) {
-        match self.lanes.iter_mut().find(|entry| entry.name == lane) {
-            Some(entry) => entry.finished = true,
-            None => self.lanes.push(Lane {
-                name: lane.to_owned(),
-                record: ProgressRecord { phase: "finished".to_owned(), ..ProgressRecord::default() },
-                started: Instant::now(),
-                finished: true,
-            }),
+    fn finish(&mut self, lane: &str, outcome: Outcome) {
+        if !self.lanes.iter().any(|entry| entry.name == lane) {
+            self.update(lane, ProgressRecord::default());
+        }
+        if let Some(entry) = self.lanes.iter_mut().find(|entry| entry.name == lane) {
+            entry.outcome = Some((outcome, entry.started.elapsed().as_secs()));
         }
     }
 }
@@ -68,9 +83,14 @@ impl Bars {
     /// otherwise progress and ordinary messages are emitted as complete lines.
     pub fn new() -> Self {
         Self {
-            active: io::stderr().is_terminal(),
+            active: io::stderr().is_terminal()
+                && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb")),
             state: Mutex::new(State { lanes: Vec::new(), drawn: 0, last_draw: None }),
         }
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.active
     }
 
     /// Report a transformed `@@BUILD_PROGRESS` JSON value for one lane.
@@ -91,6 +111,16 @@ impl Bars {
         }
     }
 
+    /// Refresh elapsed times when an interactive caller keeps child lines in a file.
+    pub fn refresh(&self) {
+        if self.active {
+            let mut state = lock(&self.state);
+            if state.last_draw.is_some_and(|last| last.elapsed() >= REDRAW_INTERVAL) {
+                draw(&mut state);
+            }
+        }
+    }
+
     /// Report one ordinary stdout or stderr line without losing it behind the
     /// bars. The original destination and the existing lane prefix are kept.
     pub fn line(&self, lane: &str, stderr: bool, line: &str) {
@@ -106,12 +136,37 @@ impl Bars {
 
     /// Mark a lane finished and immediately redraw it (or emit a fallback line).
     pub fn finish(&self, lane: &str) {
+        self.complete(lane, Outcome::Done);
+    }
+
+    pub fn fail(&self, lane: &str) {
+        self.complete(lane, Outcome::Failed);
+    }
+
+    pub fn block(&self, lane: &str) {
+        self.complete(lane, Outcome::Blocked);
+    }
+
+    /// Display a short notice above the live rows; the final message and log
+    /// keep the complete diagnostic.
+    pub fn notice(&self, lane: &str, message: &str) {
         let mut state = lock(&self.state);
-        state.finish(lane);
+        if self.active {
+            clear(&mut state);
+            eprintln!("{}", clip_row(&format!("[{lane}] {message}"), terminal_columns().saturating_sub(1)));
+            draw(&mut state);
+        } else {
+            write_plain(lane, true, message);
+        }
+    }
+
+    fn complete(&self, lane: &str, outcome: Outcome) {
+        let mut state = lock(&self.state);
+        state.finish(lane, outcome);
         if self.active {
             draw(&mut state);
         } else {
-            write_plain(lane, true, "finished");
+            write_plain(lane, true, outcome.label());
         }
     }
 }
@@ -160,23 +215,95 @@ fn clear(state: &mut State) {
     state.drawn = 0;
 }
 
+fn terminal_columns() -> usize {
+    #[cfg(unix)]
+    {
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        // TIOCGWINSZ writes the current PTY dimensions into this winsize.
+        if unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0 {
+            return usize::from(size.ws_col);
+        }
+    }
+    40
+}
+
 fn draw(state: &mut State) {
     let mut output = io::stderr().lock();
     if state.drawn > 0 {
         let _ = write!(output, "\x1b[{}F", state.drawn);
     }
+    // Leave the last column unused so the cursor never enters pending-wrap.
+    let columns = terminal_columns().saturating_sub(1);
+    let mut rows = 0;
+    if state.lanes.len() > 1 {
+        let finished = state.lanes.iter().filter(|lane| matches!(lane.outcome, Some((Outcome::Done, _)))).count();
+        let failed = state.lanes.iter().filter(|lane| matches!(lane.outcome, Some((Outcome::Failed, _)))).count();
+        let mut header = format!("Progress: {finished}/{} done", state.lanes.len());
+        if failed > 0 {
+            header.push_str(&format!(" | {failed} failed"));
+        }
+        let _ = write!(output, "\r\x1b[2K{}\n", clip_row(&header, columns));
+        rows += 1;
+    }
     for lane in &state.lanes {
-        let _ = write!(output, "\r\x1b[2K{}\n", format_lane(lane));
+        let _ = write!(output, "\r\x1b[2K{}\n", render_lane(lane, columns));
+        rows += 1;
     }
     let _ = output.flush();
-    state.drawn = state.lanes.len();
+    state.drawn = rows;
     state.last_draw = Some(Instant::now());
+}
+
+// Dashboard labels are ASCII on purpose: CJK, emoji, tabs, and control
+// characters must not move the cursor or create unaccounted physical rows.
+// The original text is retained in normal output and in the release logs.
+fn clip_row(text: &str, columns: usize) -> String {
+    let mut row: String =
+        text.chars().take(columns).map(|ch| if ch.is_ascii_graphic() || ch == ' ' { ch } else { ' ' }).collect();
+    if text.chars().nth(columns).is_some() && columns > 3 {
+        row.truncate(columns - 3);
+        row.push_str("...");
+    }
+    row
+}
+
+fn render_lane(lane: &Lane, columns: usize) -> String {
+    if columns >= COMPACT_COLUMNS && lane.outcome.is_none() && lane.record.total.is_some() {
+        let detailed = format_lane(lane);
+        if detailed.chars().count() <= columns {
+            return clip_row(&detailed, columns);
+        }
+    }
+    let name = clip_row(&lane.name, 10);
+    if let Some((outcome, seconds)) = lane.outcome {
+        return clip_row(&format!("{name:<8} {} {}", outcome.label(), format_duration(seconds)), columns);
+    }
+
+    let elapsed = format_duration(lane.record.elapsed_secs.unwrap_or_else(|| lane.started.elapsed().as_secs()));
+    let progress = lane.record.done.zip(lane.record.total).and_then(|(done, total)| percentage(done, total));
+    let mut suffix = elapsed;
+    if let Some(pct) = progress {
+        let percent = format!("{:.0}%", pct.floor());
+        suffix = format!("{percent} {suffix}");
+        if columns >= 38 {
+            let width = if columns >= 48 { 8 } else { 4 };
+            let filled = (pct * width as f64 / 100.0) as usize;
+            suffix = format!("[{}{}] {suffix}", "=".repeat(filled), "-".repeat(width - filled));
+        }
+    }
+    let prefix = format!("{name:<8} ");
+    let budget = columns.saturating_sub(prefix.len() + 1 + suffix.len());
+    if budget == 0 {
+        return clip_row(&format!("{name} {suffix}"), columns);
+    }
+    let phase = clip_row(&lane.record.phase, budget);
+    format!("{prefix}{phase:<budget$} {suffix}")
 }
 
 fn format_lane(lane: &Lane) -> String {
     let elapsed = lane.record.elapsed_secs.unwrap_or_else(|| lane.started.elapsed().as_secs());
-    let (bar, percentage) = progress_bar(lane.record.done, lane.record.total, lane.finished);
-    let percentage = if lane.finished {
+    let (bar, percentage) = progress_bar(lane.record.done, lane.record.total, lane.outcome.is_some());
+    let percentage = if lane.outcome.is_some() {
         "  done".to_owned()
     } else {
         percentage.map_or_else(|| "   --%".to_owned(), |percentage| format!("{percentage:>5.1}%"))
@@ -191,7 +318,7 @@ fn format_lane(lane: &Lane) -> String {
             line.push_str(&format_amount(total, unit));
         }
     }
-    if !lane.finished {
+    if !lane.outcome.is_some() {
         if let Some(rate) = lane.record.rate {
             line.push_str("  ");
             line.push_str(&format_rate(rate, lane.record.unit.as_deref()));
@@ -202,7 +329,7 @@ fn format_lane(lane: &Lane) -> String {
         }
     }
     line.push(' ');
-    line.push_str(if lane.finished { "finished" } else { &lane.record.phase });
+    line.push_str(if lane.outcome.is_some() { "finished" } else { &lane.record.phase });
     line.push(' ');
     line.push_str(&format_duration(elapsed));
     line
@@ -247,7 +374,7 @@ fn progress_bar(done: Option<u64>, total: Option<u64>, finished: bool) -> (Strin
             let bar = format!("{}{}", "=".repeat(filled), "-".repeat(BAR_WIDTH - filled));
             (bar, percentage(done, total))
         }
-        _ => ("?".repeat(BAR_WIDTH), None),
+        _ => ("-".repeat(BAR_WIDTH), None),
     }
 }
 
@@ -316,7 +443,7 @@ mod tests {
                 }),
             ),
             started: Instant::now(),
-            finished: false,
+            outcome: None,
         };
         let line = format_lane(&lane);
         assert!(line.contains("25.0%"), "{line}");
@@ -337,11 +464,11 @@ mod tests {
             let record = ProgressRecord::parse("fetch", &value);
             assert_eq!(record.total, None);
             assert_eq!(record.eta(), None);
-            let lane = Lane { name: "fetch".to_owned(), record, started: Instant::now(), finished: false };
+            let lane = Lane { name: "fetch".to_owned(), record, started: Instant::now(), outcome: None };
             let line = format_lane(&lane);
             assert!(line.contains("--%"), "{line}");
             assert!(line.contains("12 files"), "{line}");
-            assert!(line.contains("????"), "{line}");
+            assert!(line.contains("----"), "{line}");
             assert!(!line.contains("NaN"), "{line}");
             assert!(!line.contains("inf"), "{line}");
         }
@@ -352,16 +479,48 @@ mod tests {
         let record = ProgressRecord::parse("helpers", &json!({"phase":"helpers: working"}));
         assert!(format_text(&record, 3).contains("working 3s"));
         let (bar, percentage) = progress_bar(record.done, record.total, false);
-        assert_eq!(bar, "?".repeat(BAR_WIDTH));
+        assert_eq!(bar, "-".repeat(BAR_WIDTH));
         assert_eq!(percentage, None);
 
         let (bar, _) = progress_bar(record.done, record.total, true);
         assert_eq!(bar, "=".repeat(BAR_WIDTH));
-        let lane = Lane { name: "helpers".to_owned(), record, started: Instant::now(), finished: true };
+        let lane =
+            Lane { name: "helpers".to_owned(), record, started: Instant::now(), outcome: Some((Outcome::Done, 3)) };
         let line = format_lane(&lane);
         assert!(line.contains("done"), "{line}");
         assert!(line.contains("finished"), "{line}");
         assert!(!line.contains("NaN"), "{line}");
+    }
+
+    #[test]
+    fn portrait_rows_fit_and_keep_the_stage_and_count() {
+        let value = json!({"phase": "Compile runtime libraries", "done": 17, "total": 50, "elapsed_secs": 63});
+        let mut lane = Lane {
+            name: "runtime".to_owned(),
+            record: ProgressRecord::parse("runtime", &value),
+            started: Instant::now(),
+            outcome: None,
+        };
+        for width in [20, 28, 32, 39, 47, 63, 79, 80, 119] {
+            let row = render_lane(&lane, width);
+            assert!(row.len() <= width, "{width}: {row}");
+            assert!(row.contains("34%") || row.contains("34.0%"), "{row}");
+            if width >= 32 {
+                assert!(row.contains("Compile"), "{row}");
+            }
+        }
+
+        lane.record = ProgressRecord::parse("runtime", &json!({"phase": "Compile\nMetal\t界", "elapsed_secs": 63}));
+        let row = render_lane(&lane, 39);
+        assert!(!row.contains(['?', '%', '\n', '\t']), "{row}");
+        assert!(row.ends_with("1m03s"), "{row}");
+
+        lane.outcome = Some((Outcome::Failed, 65));
+        assert_eq!(render_lane(&lane, 39), "runtime  FAILED 1m05s");
+        lane.outcome = Some((Outcome::Done, 65));
+        assert_eq!(render_lane(&lane, 39), "runtime  done 1m05s");
+        lane.outcome = Some((Outcome::Blocked, 65));
+        assert_eq!(render_lane(&lane, 39), "runtime  BLOCKED 1m05s");
     }
 
     #[test]

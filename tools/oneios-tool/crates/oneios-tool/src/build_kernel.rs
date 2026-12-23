@@ -37,13 +37,14 @@ fn profile(name: &str) -> Result<(&'static str, &'static str, &'static str), Str
     match name {
         "24A446" | "ios-27.0.1-24A446" => Ok(("24A446", "ios-27.0.1-24A446", "ios-27.0.1-iPhone18,2.toml")),
         "24B156" | "ios-27.2.1-24B156" => Ok(("24B156", "ios-27.2.1-24B156", "ios-27.2.1-iPhone18,2.toml")),
+        "24C69" | "ios-27.3-24C69" => Ok(("24C69", "ios-27.3-24C69", "ios-27.3-iPhone18,2.toml")),
         "24B91034" | "duo" | "ios-27.2.1-24B91034" => {
             Ok(("24B91034", "ios-27.2.1-24B91034", "ios-27.2.1-iPhone19,4.toml"))
         }
         "ipados-27.0.1-24A446" => Ok(("24A446", "ipados-27.0.1-24A446", "ipados-27.0.1-iPad17,3.toml")),
         "ipados-27.2.1-24B156" => Ok(("24B156", "ipados-27.2.1-24B156", "ipados-27.2.1-iPad17,3.toml")),
         _ => Err(format!(
-            "unsupported hosted profile {name:?}; choose 24A446, 24B156, duo, ipados-27.0.1-24A446, or ipados-27.2.1-24B156"
+            "unsupported hosted profile {name:?}; choose 24A446, 24B156, 24C69, 24B91034 (duo), ipados-27.0.1-24A446, or ipados-27.2.1-24B156"
         )),
     }
 }
@@ -238,6 +239,7 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         oneios_commit: None,
         xnuprelink_commit: None,
         remove_work: false,
+        native: false,
     })
     .map_err(|e| format!("{e:#}"))
 }
@@ -253,8 +255,11 @@ pub fn main(args: Args, root: &Path) -> i32 {
 }
 
 #[test]
-fn duo_profile() {
+fn duo_and_ios273_profiles() {
     for spec in ["duo", "24B91034", "ios-27.2.1-24B91034"] {
         assert_eq!(profile(spec).unwrap(), ("24B91034", "ios-27.2.1-24B91034", "ios-27.2.1-iPhone19,4.toml"));
+    }
+    for spec in ["24C69", "ios-27.3-24C69"] {
+        assert_eq!(profile(spec).unwrap(), ("24C69", "ios-27.3-24C69", "ios-27.3-iPhone18,2.toml"));
     }
 }

@@ -26,9 +26,33 @@ Wireless CarPlay splits cleanly across the existing `ikernel` / `xnuhost` bounda
 - **Bluetooth HCI**: Reuses `runtime/xnuhost/src/ikernel_host/bt_link.rs` + `runtime/ikernel/src/bt.rs` (native Android HIDL/AIDL Bluetooth HAL over `<scratch>/bt.sock`) for pairing and Wireless iAP2 (`00000000-deca-fade-deca-deafdecacafe`) discovery.
 - **Hardware H.264 Encoding**: Reuses OneiOS's existing `oneencoder` crate (`oneios-encoder` dynamic helper linking Android `libmediandk`) configured in CBR streaming mode (`i-frame-interval = 2s`, `prepend-sps-pps-to-idr-frames = 1`, `clamp(w * h * fps / 8, 2 Mbps, 40 Mbps)`).
 
+## Receiver touch
+
+The [native IOKit path](../runtime/ikernel/src/iokit/car_touch.rs) ports
+[iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663). With CarPlay
+enabled on an iPhone guest, `airplayd` can publish an AirPlay touchscreen through
+`IOHIDResource`. The device must carry a nonzero display UUID and the supported
+two-contact absolute descriptor. An explicit `ikernel-carplay-display-uuid`
+restricts the accepted UUID. Approval is propagated only when the receiver
+supplies it. The built-in panel keeps its own contacts, sender ID and edge gestures.
+
+Each connection owns its generation. Reports arriving before the HID queue
+opens are kept in a bounded queue. A stalled queue reserves room for lifts
+and cancellations and may drop intervening motion. Reopening restores held
+contacts. Disconnect cancels them in the old mapping, and a late close from
+that generation leaves its replacement alone.
+
+Host tests exercise the producer and reader across a guest fork, registry
+matching and termination, a stalled reader, and queue reopen. Android linked.
+Receiver validation is still outstanding. Check that the receiver accepts
+two fingers, the phone keeps its own drag, and reconnecting while held leaves
+no contact stuck on either display. This path requires the receiver session
+and retains the limitations below.
+
 ## Enabling Experimental CarPlay
 
-CarPlay is disabled by default (`ikernel-carplay=0`). Once coordinator integration from `out/agents/boot22-carplay-handoff.md` is applied, opt in per session via `xnuhost.conf` (outside `image/`):
+CarPlay is disabled by default (`ikernel-carplay=0`). The native coordinator
+passes the session options from `xnuhost.conf` outside `image/`.
 
 ```sh
 oneios-tool phone conf set ikernel-carplay 1

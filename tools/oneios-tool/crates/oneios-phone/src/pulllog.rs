@@ -24,6 +24,9 @@ use std::time::Instant;
 pub const TEXT_FILE: &str = "ioslog.txt";
 pub const KEYBOARD_FILE: &str = "ioslog-keyboard.txt";
 pub const HAPTICS_FILE: &str = "ioslog-haptics.txt";
+/// The Apple ID chain's report (`ioslog appleid`) and its JSON, beside the others.
+pub const APPLEID_FILE: &str = "ioslog-appleid.txt";
+pub const APPLEID_JSON: &str = "ioslog-appleid.json";
 /// What the phone says when the boot's text is empty; the store's boots table follows it (2026-11-23: a pull beside
 /// an open session gave "20 bytes", an empty gzip, and nothing said why).
 pub const EMPTY_SAID: &str = "pull-log: no entries of that boot in the store as read; its boots:";
@@ -96,6 +99,19 @@ fn run_reports(text: &Path, out_dir: &Path) -> Result<()> {
         print!("{}", report.text(oneios_ioslog::health::TOP, false));
         println!("{}: these lines, and under each kind its texts, every process and example lines", path.display());
     }
+    let (text, json) = oneios_ioslog::appleid::report(std::slice::from_ref(&source))
+        .map_err(|e| anyhow::anyhow!("ioslog appleid: {e:#}"))?;
+    std::fs::write(out_dir.join(APPLEID_FILE), &text)
+        .with_context(|| out_dir.join(APPLEID_FILE).display().to_string())?;
+    std::fs::write(out_dir.join(APPLEID_JSON), serde_json::to_string_pretty(&json)? + "\n")
+        .with_context(|| out_dir.join(APPLEID_JSON).display().to_string())?;
+    println!("--- ioslog appleid {source}");
+    println!("{}", oneios_ioslog::appleid::stopped_line(&text));
+    println!(
+        "{} and {}: the steps, every error's code chain (add the session's xnuhost.log: oneios-tool ioslog appleid {source} XNUHOST_LOG)",
+        out_dir.join(APPLEID_FILE).display(),
+        out_dir.join(APPLEID_JSON).display()
+    );
     Ok(())
 }
 

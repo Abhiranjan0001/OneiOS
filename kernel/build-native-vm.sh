@@ -18,6 +18,7 @@
 #   CLEAN=1               remove the build tree first
 #   JOBS=N                parallelism
 #   XNU_LINUX_PREFIX=...  xnu-linux-toolchain prefix on Linux (default $ROOT/out/toolchain)
+#   ONEIOS_OS_PROFILE=... the iOS build (kernel/unixnu/profiles/os; default ios-27.0.1-24A446; Gunyah overlay only)
 #   GUNYAH_OVERLAY=1|0    apply the Galaxy S25 Gunyah patches by Cris (kernel/native-vm/gunyah) in an isolated
 #                         worktree (default 1: the Galaxy S25, SM-S931B, on Gunyah is the default native target); 0 builds
 #                         the plain native tree for /dev/kvm
@@ -172,10 +173,34 @@ prepare_gunyah_tree() {
     "$tree/kernel/device/board.toml"
   grep -q '"oneios-tool kernel gen gunyah-storage"' "$tree/kernel/device/board.toml" \
     || die "the Gunyah overlay's board.toml has no storage archive line to replace"
+  # Another iOS build (ONEIOS_OS_PROFILE): the board archives read the original classes' records of the build that the
+  # device copy's os_profile names.
+  if [ -n "${ONEIOS_OS_PROFILE:-}" ]; then
+    sed -i "s/^os_profile = .*/os_profile = \"$ONEIOS_OS_PROFILE\"/" "$tree/kernel/device/board.toml"
+    grep -qx "os_profile = \"$ONEIOS_OS_PROFILE\"" "$tree/kernel/device/board.toml" \
+      || die "the overlay's board.toml has no os_profile line"
+  fi
   # The owner's key of the verified root (oneios-tool build gunyah policies) comes from this checkout: the
   # worktree's out/ is empty.
   export ONEIOS_GUNYAH_ANCHOR="${ONEIOS_GUNYAH_ANCHOR:-$ROOT/out/gunyah/verified-root/RootAnchor.c}"
+  if [ "${ONEIOS_GUNYAH_SEED:-0}" = 1 ]; then
+    # Seed kernels take the provider from the boot collection the phone builds.
+    # Never ship the restricted source fallback linked into a development kernel.
+    cp "$GUNYAH_DIR/seed/original-corecrypto.patch" "$tree/kernel/device/patches/xnu-12377/"
+    printf '\n%s\n' original-corecrypto.patch >> "$tree/kernel/device/patches/xnu-12377/series"
+    # No source-provider code is present to seal. Kernel seed verification
+    # requires the build record to confirm no restricted archive was linked.
+    export ONEIOS_SKIP_SOURCE_SEAL=1
+  fi
   EXTERNAL_DIR=$tree/external "$tree/kernel/fetch.sh"
+  # The native storage archive uses these two pinned submodules. The general
+  # source fetch initializes only ArmCpu, ArmDTPlatform and the matcher kit.
+  if [ "$overlay_only" = 0 ]; then
+    git -C "$tree/external/Droid-VM-UniXNU" submodule update --init --depth 1 -- \
+      drivers/VirtioMmioBlock kits/VerifiedRoot
+    REF_DIR="$tree/external" "$ROOT/scripts/setup/get-references.sh" \
+      NativeHidInput NativeAdreno NativeMetal NativeMobileDisplay AdrenoPM4 ArmSmmu4K
+  fi
   for p in $(gunyah_patches unixnu-droidvm '*.patch'); do
     echo "build-native-vm: gunyah overlay: applying ${p#"$ROOT"/} to external/UniXNU-droidvm"
     patch -d "$tree/external/UniXNU-droidvm" -tNp1 --no-backup-if-mismatch -s < "$p" \
@@ -189,13 +214,7 @@ if [ "$check_only" = 1 ]; then
   echo "build-native-vm: defconfig=$CONFIG_NAME (verified: no CONFIG_XNU_HOSTED=y)"
   echo "build-native-vm: out=$OUT_DIR (isolated from out/kernel and out/kernel-hosted*)"
   if [ "$HOST" = Linux ]; then
-    if [ -x /usr/bin/xcrun ] && [ -x /usr/bin/plutil ] && [ -x /usr/bin/codesign ] && [ -x /bin/csh ]; then
-      echo "build-native-vm: linux-shims: installed in /usr/bin"
-    elif command -v bwrap >/dev/null 2>&1; then
-      echo "build-native-vm: linux-shims: bubblewrap (bwrap) available for temporary /usr/bin overlay"
-    else
-      echo "build-native-vm: linux-shims: warning: neither /usr/bin/{xcrun,plutil,codesign,csh} nor bwrap found (install bubblewrap before building)"
-    fi
+    echo "build-native-vm: linux-shims: staged in the local UniXNU toolchain during build"
   fi
   report_gunyah_compat
   if [ "$GUNYAH_OVERLAY" = 1 ]; then

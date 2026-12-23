@@ -1,9 +1,28 @@
+
+**iOS 27.3 (24C69)** (2026-12-19, the same way; `userland/metal/hooks/iPhone18,2-24C69.json`, cache UUID
+`5ECB9505-32B9-32AF-BB5B-EEE0FF200944`): everything moved again, the two option numbers are 24B156's, and
+`CA_FP16_MIN_HEADROOM` is `debug_values[83]` (81 before). Only the Gunyah guest kit carries this plug-in. Built, the
+hooks file checked against the pinned plug-in source; **not run in a guest**.
 # GPU: virtio-gpu 3D on the phone's Adreno
 
 The [Tab S9 NativeAdreno Metal trial](tab-s9.md#nativeadreno-metal-trial)
 connects one guest app to Android KGSL through the NativeAdreno ABI v2.
 The [host protocol](../runtime/ikernel-gpuhost/PROTOCOL.md#nativeadreno-abi-bring-up)
 describes the shared CPU buffer mappings and fence replies.
+## Automatic profile graphics
+
+Unlisted phones using an automatic profile take the native iKernel path. The guest's Reims Metal bundle
+connects to `ikernel-gpuhost` through `--gpu @oneios-ikernel-gpu`. The GPU host can use bundled Turnip
+on compatible Adreno hardware or the device's Vulkan driver. Reims patch 0029 requires an integrated or
+discrete hardware device and rejects CPU, virtual and known software drivers. The supervisor needs a
+live DRM link and the [hardware readiness message](../runtime/ikernel-gpuhost/PROTOCOL.md) before
+launching iKernel. Failure ends setup and the normal return path restores Android.
+
+Check for `reims-vgpu: hardware Metal via Vulkan on`, `gpu-host: hardware Metal ready on @oneios-ikernel-gpu`
+and `ikernel: scanout: first flip committed`. A GPU node or a standalone self-test cannot prove a working
+guest display. Confirm usable frames, input and return separately. Host-tested only.
+
+## Hosted XNU graphics
 
 **Hosted XNU default Metal runtime: `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, 2026-12-20).**
 `oneios-tool build guest metal`, `build all`, and `release` now default to
@@ -24,6 +43,9 @@ release with this default).
 For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.
+For a [bulk-only surface](../runtime/ikernel/PORTING.md#iosurface-attachment-publication),
+QuartzCore can copy an empty attachment dictionary before the first keyed
+write. The Rust IOSurface and IOKit host suites passed. Not booted.
 
 A NativeAdreno compositor's framebuffer (drawn by Adreno through KGSL, not by
 a Reims client) reaches the scanout through the GPU host's display: gpulink
@@ -103,6 +125,37 @@ above 16 KiB through 1 MiB out of per-invocation storage. The runtime
 uploads their bytes once per compiled pipeline. Small tables, writable
 thread-local memory and compute keep their existing paths. This change
 has host coverage only.
+
+**Native iKernel present replies.** In [#463, item 1](https://github.com/akshaynexus/OneiOS/issues/463),
+Report #60 recorded 13 frames in 1.02 seconds at 17017.073. The longest
+gap between guest SwapEnd calls was 282.843 ms. The longest present took
+2.454 ms. At 17043.889 those numbers were 1,225.153 ms and 35.693 ms.
+Both windows had zero scanout release waits. Much of the delay occurred
+before frames reached the display worker.
+
+MediaRemoteUI used ordinary queue priority. Its 49 ms median was an upper
+bound across 35 completions in 100.6 seconds. It includes any waits between
+parts of a split command buffer. The host's 50 ms present warning runs on
+the display caller. The interrupt thread waits for device notifications
+without a timer. The heap purge logged at 17044.813 ran on the separate
+reclaim worker. These observations cannot identify the cause of the
+MediaRemoteUI delay or the SpringBoard restart.
+
+The fake device reproduced a separate stall. A full control submit ring
+could leave a presenter holding the lock needed to deliver earlier replies.
+The GPU host now serializes submissions separately, registers replies
+before publishing the record and rechecks the surface before blanking.
+Host tests cover delivery while the ring remains full and rejection of a
+frame during blanking. Report #60 does not establish ring occupancy.
+
+Host-tested only, not booted. Stage the matching `xnuhost` and
+`ikernel-gpuhost` binaries. Play Safari video with audio, swipe Home and
+repeatedly expand Now Playing. Compare `SwapEnd`, `present`, `gpu-host: delivery`,
+`the scanout:` and `thermal: bg backoff` over the same interval. On the
+default S25 Ultra profile, a SoC-only heavy reading needs confirmation
+after one second to trigger the background clamp. Trapping still acts
+immediately. Five seconds below heavy release the SoC clamp. Check that
+SpringBoard stays responsive and the return to One UI works.
 
 **Native iKernel memory reclaim.** The S25 Ultra running 0.1.91 in
 [#324](https://github.com/akshaynexus/OneiOS/issues/324) reported failed
@@ -947,6 +1000,15 @@ At start the log line is `gpu: kgsl-svm: guards at GPU addresses read with no BO
 [0x77a500000, +1024 KiB)`. What reads these addresses (and what then uses the zeros) is still not known.
 Host tests: `guards_cover_known_fault_addresses_yield_to_bos_and_come_back`, `a_fault_gets_a_guard_in_a_window_free_of_bos`.
 
+**Reused GPU addresses on KGSL SVM (S23, `0x43050a00`).**
+- The guest can give the address of a BO it has not released yet to a new BO. KGSL still held the range, so the
+  new BO could be left without GPU memory and the context's submits refused. The renderer now flushes the context,
+  writes the old BO back and unmaps it: `gpu: kgsl-svm: va-reuse N: context C: res R unmapped, ...`.
+- Lasting diagnostics: `va-diag` names the holders of an address a BO could not get (first 100 failures);
+  `sync-diag` (10 s) gives the sync pool's lock waits, busy time and CPU time.
+- Tested: host tests. On an S23 `SM-S911U1`, iOS `24B156`, `va-reuse` fired twice in a session of about 380 s with
+  no `has no GPU memory` line and no backboardd exit. Sessions of 15 minutes or more are not tested.
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with
@@ -1648,7 +1710,7 @@ leaves the seed's Metal plug-in in place; `oneios-camera-addon: boot addon: N fi
 **An image made on the phone gets the Metal plug-in from the runtime (2026-11-24).** Before this, the phone's Make
 iOS image (`serve make-image`) placed no plug-in (the app gives none, the runtime carried none), and iOS composited
 on the CPU unless a developer staged the boot add-on from the Mac. Now a release's runtime carries the bundle and
-the capture plug-in in `lib/guest/` (`scripts/release/release.sh` builds them from HEAD; `runtime/package.sh`
+the capture plug-in in `lib/guest/` (`oneios-tool release` builds them from HEAD; `runtime/package.sh`
 `METAL_DIR`, `CAMERA_DIR`; [releases.md](releases.md)), and `make-image` seeds the staged runtime's into the image
 when the bundle's `oneios-target` is the image's, with their CDHashes in `owner-trust.json`
 ([image-format.md](image-format.md), "The Metal plug-in of an image made on the phone"). The same log lines as
@@ -1662,7 +1724,7 @@ metal2vulkan-rt plug-in refused the blur over `BGR10_XR`, issue #81) and booted 
 fix) still ran v0.1.36's plug-in (`oneios-gpu-addon: boot addon: -1 files (-1 none)`: nothing replaced the seed's;
 the same seed and a Data store carried on from the #81 boots), and backboardd aborted three times with `Metal failed
 to build render pipeline`. xnuhost had a fallback to the runtime's `kernel/gpuaddon` (v0.1.39), but no release
-carried one. Now `scripts/release/release.sh` packs each plug-in it builds also as the runtime's boot addon
+carried one. Now `oneios-tool release` packs each plug-in it builds also as the runtime's boot addon
 (`runtime/package.sh` `METAL_BOOT_ADDON=1`: the default build's `NativeAdrenoMetal.gpuaddon` as `kernel/gpuaddon`,
 24A446's as `kernel/24A446/gpuaddon`, each with its `.cdhashes`; about 9.5 MB each), and xnuhost, when the image set
 has no `kernel.kc.gpuaddon`, takes `kernel/<the set's build>/gpuaddon`, else `kernel/gpuaddon`, only when every
@@ -2691,9 +2753,20 @@ check visually for stale frames on lock and wake.
 Two upstream iDroid changes are now in the Rust port. IOSurface creation normalizes known
 lossless formats to linear storage before allocation. Unknown compressed formats still return
 `kIOReturnUnsupported`. GPU placement scans run at most twice per second during queue creation
-bursts and reuse successful placements. If a caller enables Android frame hints, capped sessions
-prioritize the reporting, window and frame threads. Native takeover still passes `--no-frame-hint`.
-Host tests cover both changes. Check wallpaper saving, Safari video, and app transitions on the phone.
+bursts and reuse successful placements. Frame hints are now enabled by default in native takeover
+(iDroid #3081, #3623): `ikernel-gpuhost` runs an off-frame-path worker over Android's
+`performance_hint` service or directly over the vendor `IPower/default` HAL (`onehal::power`) when
+`system_server` is stopped, ranks active vGPU workers ahead of sleeping queues within the 32-thread
+cap, tracks iOS's compositor and SpringBoard/app main threads (`gpulink::FRAME_THREAD`, keeping the
+newest SpringBoard slot alongside the compositor), guards against unexpected realtime promotion, and
+closes sessions on `SIGHUP` (sent by `xnuhost` when return to One UI starts) and `SIGTERM`. Set
+`ikernel-features=-frame-hint` to pass `--no-frame-hint` and suppress `FRAME_THREAD`. For Mali/PanVK
+(`IDROID_VULKAN_DRIVER_NAME=libvulkan_panfrost.so`), `display_out.rs`'s `--display RELAY` path
+unlocks `DisplayOut` while polling the acquire fence against a 500 ms monotonic deadline and waits
+for active polls in `replace_reader` (iDroid #3591); `--scanout` DRM takeover forwards acquire
+fences directly to `xnuhost` KMS without polling on the CPU. Host tests and Android arm64 checks
+cover these changes (not yet phone-booted). Check wallpaper saving, Safari video, app transitions,
+and `gpu-host: the frame hint:` lines on the phone.
 See [linear surfaces](https://github.com/tiann/iDroid/pull/1050) and [thread selection](https://github.com/tiann/iDroid/commit/2578e0cbf5ba4a7b3e6709dd72a511e160aec3bf).
 
 **Boot 38, S24 Ultra, 24B156.** SpringBoard repeatedly requested 1440 × 3120
@@ -2800,10 +2873,18 @@ clamp elevated and triggered recurring thread scans.
 The ikernel hold accepts unattended bursts with flip gaps of at most 25 ms, and gaps of at most 250 ms within
 500 ms of touch or panel wake. A slower unattended flip can still start a boost at 10 percent GPU busy.
 Boot 31 showed continuous 120 Hz redraws holding 1 GHz at 14 percent busy before a drag. After two seconds
-of fast uninterrupted flips without recent input, the watchdog now requires 20 percent busy to extend a hold
+of fast flips without recent input, the watchdog requires 20 percent busy to extend a hold
 and 70 percent to raise a released floor. This hysteresis accounts for rising utilization at lower clocks.
 Touch and panel wake still boost immediately. KGSL remains free to use peak clocks, and the thermal limits
 are unchanged. Active thread scans are spaced at least five seconds apart.
+
+In [S24 Ultra report 467](https://github.com/akshaynexus/OneiOS/issues/467), an otherwise continuous
+120 Hz stream had individual gaps of 29–40 ms about four seconds apart. Each gap restarted the two-second
+burst and the configured 1200 ms hold. The host now remembers the last fast flip for up to 250 ms. A late
+flip within that interval retains the steady thresholds. Sustained slow ticks cannot extend that interval.
+GPU-only renewals and steady re-entry release the UI CPU minima. An unavailable busy counter grants no
+extension. These paths are host-tested with the reported gaps, including touch during a GPU-only hold.
+The change has not been phone-booted. See the [comparison procedure](port-handoff/ikernel-power.md#validation).
 
 The host regression replays the 50 ms idle flips and checks GPU and CPU boost release, then restores the boost with a
 fast flip. On S24 Ultra Boot 33 the boost released at idle, with KGSL reaching 231 MHz
@@ -2845,6 +2926,32 @@ do not eliminate the stall. These runs had different thermal conditions and do
 not isolate the performance effect of either change.
 
 ### Native AOD input and wake latency
+
+The [Galaxy S23 Ultra report](https://github.com/akshaynexus/OneiOS/issues/470)
+(SM-S918U1, iKernel 24C69, runtime 0.1.110) recorded 55–61 ms from power key
+down to the UI boost summary for 226–239 threads. At 8685.407 the key woke
+the phone from AOD. KGSL went from Warm to Full at 8685.408, the thread scan
+finished at 8685.468 and the panel reported 120 Hz at 8685.734. The next
+full scanout window had 20 frames in 1.02 s with zero drops or release
+waits. MercuryPosterEx used 517.5 ms of GPU time over 15 completions.
+The old log measures scan completion. It cannot establish when the first
+display thread received its boost or attribute all lost frames to the scan.
+
+The native worker previously collected every descendant thread before
+applying the first CPU clamp. It now verifies the identity and ancestry of
+cached display processes, applies the existing tiers as threads are found
+and discovers the remaining tasks once. Posters retain their lower tier.
+The rate-limited `ui uclamp: burst` line reports `first-display-us` to
+the first verified display-tier write (`none` when absent) and `scan-us`
+for the entire scan. The thermal limits, hold durations and idle restoration
+from 0.1.111 still apply.
+
+Host-tested and Android arm64 linted only, not booted. Stage the matching
+runtime including `bin/xnuhost`. Lock, wait in AOD and wake with the side
+key under comparable thermal conditions. Check the two scan timings,
+`input: power key`, `panel power`, `gpu-host: the scanout:`, `SwapBegin`
+timeouts, GPU delivery and `thermal:`. Confirm the GPU hold releases at
+idle and One UI returns normally.
 
 Boot 38 had 27 GPU hold releases during 127 seconds with just two clock
 updates. Raw touch and pen contacts still reach iOS during AOD, but do not
@@ -3193,17 +3300,18 @@ IOSurface now supports cross-process keyed values, protects pending lookups
 from concurrent release and normalizes linear `&20h` to `2C0h` (RG16Float).
 
 With an xtool SDK and no offline Metal compiler, `oneios-tool build ikernel guest`
-embeds the pinned shader source in `metaltri`, `metalsurf`, `metalblur` and
-`metalfetch`. The tests call `newLibraryWithSource:options:error:` at runtime.
+embeds the pinned shader source in `metaltri`, `metalsurf`, `metalblur`, `metalfetch`,
+`metalroute` and `metalxr`. The tests call `newLibraryWithSource:options:error:` at runtime.
 The [build options](building.md#native-runtime-build-ikernel-and-phone-ikernel)
 still accept `IOS_METALLIB`. The S24 Ultra boot exercised the installed renderer.
-Only the host build and embedded bytes were verified for these four tests.
+The new guest tests are host-built only. `metalrecord` uses CoreVideo to check both
+planes of a padded recording surface after a Metal store.
 
-### Native Android GPU port, 15 December 2026
+### Native Android GPU port, 21 December 2026
 
-The native GPU stack follows the [iDroid c554e1d0 lock](https://github.com/tiann/iDroid/blob/c554e1d05e7e70794c91dd455c6fee82175e46c1/gpu/sources.lock).
-[Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817)
-and [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec)
+The native GPU stack now follows the [iDroid 40914818 lock](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/sources.lock).
+[Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
+and [Metal2Vulkan e57bd01c](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2)
 build together. The [patch inventory](port-handoff/gpu-patches.md) records which Android
 changes moved upstream and which still apply after each manifest. The Vulkan shim now
 links the [adapter](https://github.com/tiann/iDroid/pull/1550), and the Turnip build
@@ -3508,3 +3616,200 @@ The owner preferred this build in use. The measurements do not establish
 a consistent gain over pacing alone, sustained 120 FPS or blur correctness.
 One UI and the original files were restored. All 40 runtime hashes matched
 on rebuild and 41 Reims presentation tests passed serially.
+
+### Upright display on a sideways panel (Galaxy Z Fold5 inner screen, issue 396)
+
+The Fold5's inner panel scans 2176x1812 while the phone is upright at 1812x2176,
+so an unturned iKernel picture is rotated 90 degrees against the touchscreen.
+`panel-rotate=auto|0|90|270` (xnuhost.conf / `--set`, see [booter](booter.md))
+names the clockwise turn of iOS's picture on a panel whose KMS mode is wider than
+tall; a portrait mode is never turned. `auto` leaves a phone's own value, and the
+`galaxy-fold5` row sets `panel-rotate=270` (90 degrees counter-clockwise; the
+cover screen stays unturned).
+
+xnuhost gives iOS the upright panel size (the scanout link still carries the
+panel's own KMS mode) and starts `ikernel-gpuhost` with `--scanout-turn 270`.
+`ikernel-gpuhost` passes the turn to Reims overlay
+[0025](../runtime/ikernel-gpuhost/patches/reims-vgpu/0025-android-turn-the-direct-window.patch)
+through `rvg_android_set_panel_turn` before it creates the graphics device. The
+present pass then uses turned texture coordinates in the one full-viewport draw,
+so there is no extra pass, copy or CPU work; the window layout and the mode
+offered the guest exchange their sides. Without a turn every path is unchanged.
+
+Host-tested only (unit tests for the size, command line and corner coordinates
+pass; the runtime and the Reims patch are built by the release): not yet
+phone-booted on the Fold5, so the Fold5 default is pending a boot A/B of
+`frame:`, touch and `thermal:` lines.
+
+### iKernel Maps rendering (#464 and #468)
+
+The [route fixes](https://github.com/tiann/iDroid/commit/479a4068) pull scaled vertex attributes where
+fixed-function input lacks the format and use feedback for multisample reads on affected PowerVR builds
+([manifest](port-handoff/gpu-patches.md) entries 88 and 89, formerly 0030 and 0031).
+[XR10 feedback](https://github.com/tiann/iDroid/commit/484c6744) needs both Metal entry 90
+and Reims entry 56, formerly Metal 0032 and Reims 0026. The later swizzle overlay retains
+the surface exception. Metal 0033 keeps an input-capable
+optimal image for a sampled 2D buffer target when linear placement would remove input attachments from
+the whole pass. Required in-place aliases stay strict. The PowerVR patch keeps its enum and test additions
+separate from the Mali ordering change in sibling patch 0029. Reims 0027 and 0028 cover the swapchain
+diagnostic and copied host views.
+
+The December 21 rebase supersedes Metal 0034 (shader cache semantics 2493).
+OneiOS 0018 uses 2510 on top of iDroid b39c8ec7's 2509, invalidating stale pipeline refusals.
+Entry 88 includes the scaled-attribute regression previously carried as 0036.
+
+0035 preserves input support if the driver rejects the requested pitch after its format query succeeds.
+The indexed regression forces that refusal with a sampled buffer-backed target beside two render-only
+targets. It now checks the pitched output byte for byte after two draws, covering reads of both the
+clear and the first draw.
+
+On drivers supporting both ordered inputs and attachment feedback, including the bundled Turnip,
+userland Metal 0003 now selects each feedback layout **before** creating the Vulkan render pass.
+Previously the pass could specify `GENERAL` while the barriers and descriptors used the feedback
+layout. Manifest entry 73 matches the in-pass barrier to the subpass's feedback flags and
+shader read mask. Metal 0037 retains the second indexed draw regression.
+0038 resolves two-plane RGB8 fetches through the target's descriptor. The internal RGBA16Float image
+has no index of its own.
+
+At the [December 21 rebase](https://github.com/tiann/iDroid/pull/4215), userland 0006
+leaves aliasable buffer images and unified images in `GENERAL` through a clear.
+An actual feedback draw can switch layouts. This preserves vertex dependencies and
+avoids a redundant barrier pair. Userland 0007 checks the extra XR10 descriptor when
+feedback samples an alpha plane. Userland 0008 resets the test recorder's submission
+history for recycled Vulkan device handles. [Screen capture](https://github.com/tiann/iDroid/pull/4075)
+stores both planes of explicit YCbCr targets. The [mirroring change](https://github.com/tiann/iDroid/pull/4136)
+reduces arithmetic width where the YCbCr range permits it.
+
+Metal 0039 handles an explicit buffer read that overlaps a render target backed by a separate image.
+The GPU copies the live image back between renderings and restores its current layout. This lets
+vertex data see the clear or preceding draw while keeping the final store and userland 0004's
+protection against uploads over live pixels. In the [host regression](../runtime/ikernel-gpuhost/patches/metal2vulkan/README.md#maps-rendering-xr10-alpha-and-buffer-backed-framebuffer-fetch)
+the stale vertex colours produced black instead of white. A disjoint buffer in the same allocation
+requires no interruption.
+
+Metal 0040 tests the exact ordering and copy counts for each attachment path. A clear before a
+same-pixel read still needs a barrier when the layout is ready at pass start. A subsequent read
+of another pixel still requires global ordering. Both the 35 focused tests and the overlapping
+57-test suite passed on hardware Vulkan and Mesa lavapipe with no Vulkan validation errors.
+
+Host-tested only. The SM-S948B v0.1.110 log shows Maps GPU deliveries with zero rejected placements.
+The first minute, including Maps, recorded 26,097 in-pass barriers and 41,039 in-place reads across
+all apps. The `Draw-FetchedAttachment` for `primitive_gradient_fragment` falls outside the Maps windows,
+so the log cannot identify that draw as the Colosseum glitch. With the updated iKernel GPU runtime on
+24C69, revisit the Colosseum in 3D, pan and rotate, and check the geometry and shading. Check
+`gpu-host: delivery` for Maps, `GPU presents` failures and any new `Draw-FetchedAttachment` lines.
+Check XR10 translucency after surface reuse.
+
+The ADPF worker creates both sessions with three quarters of the panel period and caps each roster at
+31 threads. Only the guest report can grow to reflect measured CPU time on an active app main thread.
+The compositor and SpringBoard are excluded from this measurement. The worker rotates through candidates
+and keeps one schedstat descriptor open.
+
+Before changing the host session the worker checks that each selected thread
+still belongs to the GPU host and fills vacated slots from the next live candidates.
+If a guest request fails, the worker checks guest names and membership once more.
+It retries a changed selection at full size before reducing the thread count,
+retains a matching session and closes an empty session
+([iDroid #4143](https://github.com/tiann/iDroid/pull/4143)).
+In a host test a guest app exited during creation. All nine remaining threads
+joined the session despite an advertised limit of five. To verify on device,
+compare `gpu-host: the frame hint:` session sizes and refusals while switching
+apps, and check that return to One UI closes both sessions.
+
+At GPU startup, CPU placement combines the affinity masks of live threads and intersects the
+result with online CPUs. The scan stops when every online CPU is covered. A pinned leader
+cannot hide a wider sibling. If no thread mask is readable, the host falls back to the process
+status mask, then to the online list. With no online list it scans all the tasks.
+This carries over [iDroid's CPU discovery changes](https://github.com/tiann/iDroid/commit/74917edc8738b4752c5c040e499995782de09186).
+The [GPU host](../runtime/ikernel-gpuhost/src/host/affinity.rs) refreshes its placement
+plan at most once every 500 ms on queue creation ([iDroid #4032](https://github.com/tiann/iDroid/commit/f8bb52b4)).
+A changed CPU set invalidates previous placements. Requests inside the interval
+reuse the result without reading thread masks. In a 64-thread test the unrestricted
+case needed one affinity read and the restricted case needed all 64. No task scan
+runs on present. Placement thresholds, normal scheduling and hint limits are unchanged.
+
+Host-tested only. Compare frame hint session sizes, frame intervals, Maps delivery times and thermal
+lines during identical pans. The report alone does not establish a frame rate improvement.
+
+### Red and blue swapped on in-place XR reads (Galaxy S26 Ultra)
+
+Since v0.1.112 the Galaxy S26 Ultra showed red and blue swapped in some scenes. The
+Metal-to-Vulkan update in that release brought upstream
+[6ebf7be](https://github.com/steelbrain/metal2vulkan/commit/6ebf7be88fca9adfddb23dc0d1239b1c6bf84a6c).
+It exchanges red and blue on every in-place read of a single-plane XR colour, which is a read through
+an input attachment or a tile image. `BGRA10_XR` already takes that exchange from
+`InPlaceSwizzle::SwapRb`, so its in-place reads exchanged twice and returned red and blue swapped.
+A device reads a colour in place only on that path, so other phones may not show it.
+[Userland 0009](../userland/metal/ikernel-patches/metal2vulkan/0009-exchange-bgra10-xr-in-place-reads-once.patch)
+keeps the colour input exchange for `BGR10_XR` and its sRGB twin only, and raises
+`SEMANTICS_VERSION` so cached pipelines compile again. The translator test
+`an_in_place_xr_colour_exchanges_red_and_blue_once` counts three exchanges before the patch and two
+after it for a `BGRA10_XR` fetch blend. Host-tested only, not booted. On the S26 Ultra, compare the
+screens that showed swapped colours, then check XR content such as HDR photos, the Weather app and
+Lock Screen wallpapers on the S24 Ultra and the S25.
+
+### GPU role and utilization
+
+iKernel answers the IOGPU device client's background-role query (trap 13).
+RgfxAccelerator exposes the KGSL busy percentage in PerformanceStatistics
+for both single and aggregate property reads. The shared sample is cached
+for 200 ms so two readers do not separately reset the hardware interval.
+
+In-place GPU blocks up to 4 MiB can be returned asynchronously when the
+allocator has headroom. At most eight returns are outstanding. Free stays
+in submission order and a worker reclaims only device-confirmed releases.
+Pressure or a missing worker keeps the synchronous path.
+
+### IOSurface release
+
+The iKernel guest keeps a last-released in-place surface out of the free
+list while its GPU block is busy. Releases and allocations retry up to 16
+ranges with a single host query. The guest thread can return to the
+deallocator that still owes the host a block release. Registration pins
+the mapping until the reply. A lost reply also requires the original
+client to drain before reuse. The host and guest still support legacy
+synchronous SurfaceGone. Host tests cover mixed busy/free batches and
+claim rotation. Device timing has not been validated.
+
+A successful active-screen direct present also reports work to ADPF, including when the
+device answers without a copy notice. Only an explicit copy notice contributes
+to the swap-to-picture statistics. Refused, blank and AOD presents supply no hint.
+In the SM-S918U1 capture a sparse clock frame at 8333.499 selected an interactive
+thread roster at 8333.503. AOD now sends zero as the optional hint period,
+preserving timestamps, fences and scanout. The next active frame restores its
+ordinary budget. Host-tested only. Check that minute ticks no longer restart
+`the frame hint` sessions or KGSL boosts.
+
+### Galaxy S23 Ultra notification shade (#469)
+
+The [SM-S918U1 report](https://github.com/akshaynexus/OneiOS/issues/469)
+ran v0.1.110 at 120 Hz. At 7763.908 s the host sent 34 frames in one
+second. BackBoard used 733.1 ms of GPU time for 40 completions. At
+7804.943 s it used 871.5 ms for 47 completions and the host sent 41
+frames. Neither window showed dropped frames or waits for scanout buffer
+release. The minute ending at 7772.358 s recorded 73,222 in-place reads
+and 37,739 in-pass barriers. These counters cover all applications. The
+capture has no gesture markers to identify the shade precisely.
+
+Turnip advertises rasterization-order colour attachment access. The
+`unordered-fetch-within-draw` precision note also covers a shader's
+sampled fallback. An input read in an ordered subpass can still use the
+hardware ordering. [Metal 0041](../runtime/ikernel-gpuhost/patches/metal2vulkan/0041-track-ordered-input-writes-by-colour.patch)
+uses the pipeline's colour write masks to avoid a barrier when foreground
+draws leave a backdrop untouched. A later read of the foreground still
+orders those writes. Loading a target, restarting rendering and sampling
+another pixel retain their existing synchronization.
+
+Host-tested only. The [Vulkan regression](../runtime/ikernel-gpuhost/patches/metal2vulkan/README.md#ordered-input-barriers-on-the-galaxy-s23-ultra)
+reduced eight barriers to two for nine ordered reads with both textures
+pixel-exact. The phone was not booted. Stage the matching iKernel runtime
+including `libreims_vgpu.so`, repeat shade pulls at comparable temperatures
+and check the backdrop visually. Compare `reims-vgpu: passes`,
+`gpu-host: delivery` for BackBoard, `the scanout:` intervals and `thermal:`.
+The host test does not establish a phone frame rate.
+
+[Metal 0042](../runtime/ikernel-gpuhost/patches/metal2vulkan/0042-test-visibility-on-ordered-input-and-feedback-paths.patch)
+checks visibility queries across ordered input and sampled feedback. Both
+paths must return the same two sample counts (192 and 64), even though they
+split queries at different barriers. The 142-test runs on software and
+desktop hardware Vulkan passed, as did the reduced-capability runs.

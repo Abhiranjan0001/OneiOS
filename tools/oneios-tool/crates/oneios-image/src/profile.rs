@@ -85,6 +85,7 @@ fn is_uuid(text: &str) -> bool {
 /// Resolve known firmware names to repository-relative profile paths.
 pub fn resolve_profile_path(spec: &str) -> Option<&'static str> {
     match spec {
+        "24C69" | "ios-27.3-24C69" => Some("profiles/ios-27.3-iPhone18,2.toml"),
         "24B156" | "ios-27.2.1-24B156" => Some("profiles/ios-27.2.1-iPhone18,2.toml"),
         "24A446" | "ios-27.0.1-24A446" => Some("profiles/ios-27.0.1-iPhone18,2.toml"),
         "24B91034" | "duo" | "ios-27.2.1-24B91034" => Some("profiles/ios-27.2.1-iPhone19,4.toml"),
@@ -391,6 +392,8 @@ mod tests {
     #[test]
     fn resolve_profile_path_aliases() {
         for (spec, file) in [
+            ("24C69", "ios-27.3-iPhone18,2.toml"),
+            ("ios-27.3-24C69", "ios-27.3-iPhone18,2.toml"),
             ("24B156", "ios-27.2.1-iPhone18,2.toml"),
             ("24A446", "ios-27.0.1-iPhone18,2.toml"),
             ("24B91034", "ios-27.2.1-iPhone19,4.toml"),

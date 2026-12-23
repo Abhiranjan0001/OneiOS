@@ -9,7 +9,7 @@
 #   CommandLineTools/usr/libexec/migcom
 #   XcodeDefault.xctoolchain/usr/bin/iig the Python iig of xnu-linux-toolchain, with the two xnu-12377 fixes
 #                                        (`oneios-tool kernel iig-fix`: Rust, built when missing or stale)
-#   bin/lzfse, usrbin/{xcrun,plutil,codesign}  UniXNU's shims; build-linux.sh binds them into /usr/bin
+#   bin/{lzfse,xcrun}                   on the kernel driver's PATH
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SRC=${XNU_LINUX_PREFIX:-$ROOT/out/toolchain}
@@ -26,7 +26,7 @@ UNIXNU=${UNIXNU_LAYOUT_SRC:-$ROOT/external/Droid-VM-UniXNU}
 # Run by hand on a clean checkout, the pin is fetched first (build-hosted.sh fetches it before it calls this).
 [ -n "${UNIXNU_LAYOUT_SRC:-}" ] || [ -d "$UNIXNU" ] || "$ROOT/kernel/fetch.sh" Droid-VM-UniXNU
 for need in "$UNIXNU"/scripts/linux/{cc,codesign,gm4,install,plutil,xcrun,setup-toolchain.py} "$ROOT/kernel/linux/clang-wrapper" \
-    "$SRC"/bin/{tcsh,mig,iig,lzfse,unifdef} "$SRC/src/cctools-port/cctools/libmacho/.libs/libmacho.a" \
+    "$SRC"/bin/{tcsh,csh,mig,iig,lzfse,unifdef} "$SRC/src/cctools-port/cctools/libmacho/.libs/libmacho.a" \
     "$SRC/src/cctools-port/cctools/libstuff/.libs/libstuff.a"; do
   [ -f "$need" ] || { echo "unixnu-layout: $need is missing (the old layout is kept)" >&2; exit 1; }
 done
@@ -43,12 +43,7 @@ for tool in dsymutil; do ln -s "$(command -v $tool || command -v llvm-$tool)" "$
 for shim in cc codesign gm4 install plutil; do install -m755 "$UNIXNU/scripts/linux/$shim" "$CLT/bin/$shim"; done
 install -m755 "$ROOT/kernel/linux/clang-wrapper" "$CLT/bin/clang"
 ln -s clang "$CLT/bin/clang++"
-# The three shims UniXNU's installer writes to /usr/bin as root (USR_BIN_SHIMS); build-linux.sh binds them there.
-mkdir -p "$DST/usrbin"
-for shim in xcrun plutil codesign; do install -m755 "$UNIXNU/scripts/linux/$shim" "$DST/usrbin/$shim"; done
-ln -s ../usrbin/xcrun "$DST/bin/xcrun"
-# xnu's SETUP/config/doconf starts with #!/bin/csh; a host without csh gets the toolchain's tcsh there the same way.
-install -m755 "$SRC/bin/tcsh" "$DST/usrbin/csh"
+install -m755 "$UNIXNU/scripts/linux/xcrun" "$DST/bin/xcrun"
 install -m755 "$SRC/bin/mig" "$CLT/bin/mig"
 ln -s "$SRC/bin/migcom" "$CLT/libexec/migcom"
 for tool in unifdef tcsh csh; do ln -s "$SRC/bin/$tool" "$CLT/bin/$tool"; done

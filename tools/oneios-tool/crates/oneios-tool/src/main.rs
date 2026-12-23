@@ -24,6 +24,7 @@ mod build_progress;
 mod build_runtime;
 #[allow(dead_code)]
 mod jailbreak;
+mod release;
 
 #[derive(Subcommand)]
 enum BuildCommand {
@@ -79,6 +80,8 @@ enum Tool {
     /// Name user addresses of a boot log in the image's dyld shared cache (scripts/debug/dsc.py); `sym kernel`
     /// names the kernel addresses of a panic in kernel.kc and xnu.macho (`oneios-tool sym kernel --help`)
     Sym(oneios_sym::Cli),
+    /// Build, verify, and optionally publish a full OneiOS release
+    Release(release::Args),
     /// Read an xnuhost session log: stacks, timeline, diff, gpu, cpu, display, perf
     Log {
         #[command(subcommand)]
@@ -112,6 +115,13 @@ enum Tool {
     Cycle(oneios_phone::cycle::Args),
     /// Single members of a ZIP (an IPSW) without downloading it: ls, cat, get, head (scripts/fetch/remotezip.py)
     Remotezip {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// The Rust fwprep (install, job, registry, ...) inside this binary, for a phone whose runtime has no bin/fwprep
+    /// (`phone ikernel prepare-macos --local` falls back to it)
+    #[command(hide = true)]
+    Fwprep {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -254,6 +264,9 @@ fn main() {
                     2
                 }
             }),
+            Some("gunyah") if args.get(3).map(String::as_str) == Some("prepare") => {
+                std::process::exit(build_gunyah::prepare(&args[4..]))
+            }
             Some("gunyah") => std::process::exit(match build_root() {
                 Ok(root) => build_gunyah::run(&root, &args[3..]),
                 Err(error) => {
@@ -373,6 +386,13 @@ fn main() {
                 }
             },
             Tool::Build { .. } => unreachable!("build commands were dispatched before parsing"),
+            Tool::Release(args) => match build_root() {
+                Ok(root) => release::main(args, &root),
+                Err(error) => {
+                    eprintln!("release: {error}");
+                    2
+                }
+            },
             Tool::Sym(cli) => oneios_sym::main(cli),
             Tool::Log { command } => oneios_log::main(command),
             Tool::Prelink { command } => oneios_prelink::main(command),
@@ -383,6 +403,7 @@ fn main() {
             Tool::App(cli) => oneios_phone::app_main(cli),
             Tool::Cycle(args) => oneios_phone::cycle::main(args),
             Tool::Remotezip { args } => oneios_image::remotezip::main(&args),
+            Tool::Fwprep { args } => oneios_phone::fwprep_main(&args),
             Tool::Rangeserve { args } => oneios_image::rangeserve::main(&args),
             Tool::Package { command } => oneios_package::main(command),
             Tool::Serve(cli) => oneios_serve::main(cli),

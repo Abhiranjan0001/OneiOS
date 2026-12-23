@@ -1,10 +1,20 @@
 # Galaxy S25 FE port assessment
 
-**2026-12-15 · [OneiOS main at 0d770207](https://github.com/akshaynexus/OneiOS/commit/0d7702078db000a93301b1d206256d936cbe0dc7) · Not booted here.** Start with one experimental
-target, **SM-S731B, hosted XNU, iPhone18,2 iOS 27.2.1 (`24B156`), CPU composition**.
+**2026-12-21 · Experimental hosted-2D host profile added (host-tested only, awaiting first phone boot on SM-S731B).**
+Initial assessment: 2026-12-15 ([OneiOS main at 0d770207](https://github.com/akshaynexus/OneiOS/commit/0d7702078db000a93301b1d206256d936cbe0dc7)).
+Target: **SM-S731B, hosted XNU, iPhone18,2 iOS 27.2.1 (`24B156`), 2D CPU composition over shared memory**.
 The existing guest build is a credible starting point. The first port needs strict device selection,
 a working SurfaceFlinger session and a proven way back. Accelerated graphics and native iKernel
-each need separate work. This assessment changes no profile, default, package or support status.
+each need separate work.
+
+## Implementation status (2026-12-21)
+
+- **Done (host-tested, not yet phone-booted):**
+  - Added strict `galaxy-s25-fe` matching requiring exact `SM-S731B` + `r13s` + `s5e9945` together (excluding the row from generic candidate sets, rejecting missing/conflicting identities and the documented A56 model spoof) in [host_device.rs](../../runtime/bridges/hw/host_device.rs) and [host.rs](../../tools/oneios-tool/crates/oneios-phone/src/host.rs).
+  - Configured hosted-only 2D defaults (`gpu=2d`, `session-mode=hosted`, `panel-fallback=1080x2340@120`, `width=720`, `height=1560`, `scale=2`, `hz=60`, `takeover: false`).
+  - Added the hardware record [host-galaxy-s25-fe-s5e9945.toml](../../profiles/host-galaxy-s25-fe-s5e9945.toml) capturing the confirmed issue #432 facts (`SM-S731B`, `r13s`, `s5e9945`, `erd9945`, kernel `6.1.162-android14-11`, `card1-DSI-1` `1080x2340@120hs`/`60hs`/`60phs`, Samsung Xclipse 940 on Vulkan 1.3.304 ANGLE).
+  - Added `galaxy-s25-fe` in [devices.rs](../../tools/oneios-tool/crates/oneios-phone/src/devices.rs) (`tested=false`, `takeover=false`, offering `24B156` only with an experimental hosted-only warning) and regenerated [devices.json](../../devices.json).
+- **Remaining before claiming a mainline boot:** on-device baseline capture and first boot on `SM-S731B`, plus follow-up patches for xnuhost 3D/image guards, `verify-host.sh`, CFMS stand-in (if needed on mainline), and OneOS app alignment.
 
 ## Evidence and its limits
 

@@ -12,7 +12,11 @@ use std::collections::BTreeSet;
 pub const DEFAULT_PANEL_PORT: u16 = 27042;
 /// The S24 Ultra's panel density (1440 x 3120 on 6.8 inches).
 pub const DEFAULT_PPI: u32 = 505;
-/// The first program: iOS's launchd.
+/// Default macOS desktop density on landscape phones (2x HiDPI on 2560x1182 -> 1280x591 logical desktop).
+pub const DEFAULT_MACOS_PPI: u32 = 416;
+/// Maximum default macOS desktop width on landscape phones (preserving physical aspect ratio, matching iDroid).
+pub const DEFAULT_MACOS_MAX_WIDTH: u32 = 2560;
+/// The first program: iOS's / macOS's launchd.
 pub const DEFAULT_PROGRAM: &str = "/sbin/launchd";
 /// The GPU host's socket (abstract namespace) when one runs.
 pub const GPU_SOCKET: &str = "@oneios-ikernel-gpu";
@@ -59,6 +63,97 @@ pub fn valid_native_adreno_apps(value: &str) -> bool {
                 && *name != "backboardd"
                 && !names[..i].contains(name)
         })
+}
+
+/// macOS WindowServer / CoreAnimation rendering environment passed via `ikernel --guest-env`
+/// (matching iDroid `Gpu.java:740-753`; omits iOS-only `CA_DISABLE_PRECOMPILED_PIPELINES`,
+/// `CA_DISABLE_COMPRESSED_CG_IMAGES`, and `CA_VIBRANT_CLAMP_LIMIT`).
+pub const MACOS_GUEST_ENV: &[&str] = &[
+    "RB_DISABLE_GPU=1",
+    "CA_DISABLE_COMPUTE_BLUR=1",
+    "CA_DISABLE_BACKDROP_COMPUTE=1",
+    "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
+    "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1",
+];
+
+/// Which Apple guest OS an `ikernel` root contains.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuestOs {
+    #[default]
+    Ios,
+    MacOs,
+}
+
+impl GuestOs {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::MacOs => "macos",
+        }
+    }
+}
+
+/// Configured `ikernel-os=auto|ios|macos`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuestOsSetting {
+    #[default]
+    Auto,
+    Ios,
+    MacOs,
+}
+
+impl GuestOsSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ios => "ios",
+            Self::MacOs => "macos",
+        }
+    }
+}
+
+/// Configured `ikernel-input=auto|trackpad|touch-mouse` (`auto` -> `trackpad` on macOS, `touch` on iOS).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputModeSetting {
+    #[default]
+    Auto,
+    Trackpad,
+    TouchMouse,
+}
+
+impl InputModeSetting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Trackpad => "trackpad",
+            Self::TouchMouse => "touch-mouse",
+        }
+    }
+}
+
+/// Resolves whether an `ikernel` root boots iOS or macOS.
+///
+/// Honors explicit `GuestOsSetting::Ios` / `GuestOsSetting::MacOs`. Under `GuestOsSetting::Auto`, inspects
+/// `<root>/System/Library/CoreServices/SystemVersion.plist` for `<string>macOS</string>` or
+/// `<root>/System/Library/Caches/idroid/identity` for `machine=Mac`, defaulting to [`GuestOs::Ios`] otherwise.
+pub fn detect_guest_os(root: &std::path::Path, setting: GuestOsSetting) -> GuestOs {
+    match setting {
+        GuestOsSetting::Ios => return GuestOs::Ios,
+        GuestOsSetting::MacOs => return GuestOs::MacOs,
+        GuestOsSetting::Auto => {}
+    }
+    if let Ok(bytes) = std::fs::read(root.join("System/Library/CoreServices/SystemVersion.plist")) {
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("<string>macOS</string>") {
+            return GuestOs::MacOs;
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(root.join("System/Library/Caches/idroid/identity")) {
+        if text.lines().any(|line| line.trim().starts_with("machine=Mac")) {
+            return GuestOs::MacOs;
+        }
+    }
+    GuestOs::Ios
 }
 
 /// A refused `ikernel-*` setting.
@@ -108,6 +203,8 @@ pub struct Settings {
     pub vsync: bool,
     /// ikernel-swap-release=1|0 (1): swap-release pacing in `ikernel` (`0` sets `IKERNEL_SWAP_RELEASE=0`)
     pub swap_release: bool,
+    /// ikernel-features=LIST: what ikernel took over from iDroid, `name` on and `-name` off, by commas (docs/booter.md)
+    pub features: String,
     /// ikernel-swap-pacing=1|0 (1): limit compositor lead on the S24 Ultra and Tab S9 with the staged GPU driver.
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
@@ -140,6 +237,12 @@ pub struct Settings {
     pub carplay: bool,
     /// ikernel-carplay-display-uuid=UUID: 36-byte display UUID for external-touchscreen HID matching
     pub carplay_display_uuid: String,
+    /// ikernel-os=auto|ios|macos (auto): guest OS selection for `ikernel` roots
+    pub os: GuestOsSetting,
+    /// ikernel-panel=WxH (None): optional guest desktop resolution override (320..=7680 x 240..=4320)
+    pub panel: Option<(u32, u32)>,
+    /// ikernel-input=auto|trackpad|touch-mouse (auto): touchscreen input mode (`auto` -> trackpad on macOS, touch on iOS)
+    pub input: InputModeSetting,
 }
 
 const KEYS: &[&str] = &[
@@ -155,6 +258,7 @@ const KEYS: &[&str] = &[
     "ikernel-log",
     "ikernel-vsync",
     "ikernel-swap-release",
+    "ikernel-features",
     "ikernel-swap-pacing",
     "ikernel-home-grid",
     "ikernel-refresh-source",
@@ -170,6 +274,9 @@ const KEYS: &[&str] = &[
     "ikernel-tweaks",
     "ikernel-carplay",
     "ikernel-carplay-display-uuid",
+    "ikernel-os",
+    "ikernel-panel",
+    "ikernel-input",
 ];
 
 impl Default for Settings {
@@ -188,6 +295,7 @@ impl Default for Settings {
             log: String::new(),
             vsync: true,
             swap_release: true,
+            features: String::new(),
             swap_pacing: true,
             home_grid: true,
             refresh_source: RefreshSource::Kms,
@@ -203,7 +311,23 @@ impl Default for Settings {
             tweaks: false,
             carplay: false,
             carplay_display_uuid: String::new(),
+            os: GuestOsSetting::Auto,
+            panel: None,
+            input: InputModeSetting::Auto,
         }
+    }
+}
+
+fn parse_panel_size(value: &str) -> Result<Option<(u32, u32)>, KeyError> {
+    if value == "auto" {
+        return Ok(None);
+    }
+    let Some((w, h)) = value.split_once('x') else { return Err(KeyError::Bad) };
+    let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) else { return Err(KeyError::Bad) };
+    if (320..=7680).contains(&w) && (240..=4320).contains(&h) {
+        Ok(Some((w, h)))
+    } else {
+        Err(KeyError::Bad)
     }
 }
 
@@ -268,6 +392,13 @@ impl Settings {
             }
             "ikernel-vsync" => self.vsync = parse_bool(value)?,
             "ikernel-swap-release" => self.swap_release = parse_bool(value)?,
+            "ikernel-features" => {
+                if !value.is_empty() && !value.split(',').all(|w| oneios_switches::IKERNEL_FEATURES.contains(&w.trim()))
+                {
+                    return Err(KeyError::Bad);
+                }
+                self.features = value.to_owned();
+            }
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
             "ikernel-refresh-source" => {
@@ -304,6 +435,23 @@ impl Settings {
                 }
                 self.carplay_display_uuid = value.to_owned();
             }
+            "ikernel-os" => {
+                self.os = match value {
+                    "auto" => GuestOsSetting::Auto,
+                    "ios" => GuestOsSetting::Ios,
+                    "macos" => GuestOsSetting::MacOs,
+                    _ => return Err(KeyError::Bad),
+                };
+            }
+            "ikernel-panel" => self.panel = parse_panel_size(value)?,
+            "ikernel-input" => {
+                self.input = match value {
+                    "auto" => InputModeSetting::Auto,
+                    "trackpad" => InputModeSetting::Trackpad,
+                    "touch-mouse" => InputModeSetting::TouchMouse,
+                    _ => return Err(KeyError::Bad),
+                };
+            }
             _ => return Err(KeyError::Unknown),
         }
         self.given.insert(known);
@@ -334,6 +482,7 @@ impl Settings {
                 "ikernel-log" => self.log.clone_from(&lower.log),
                 "ikernel-vsync" => self.vsync = lower.vsync,
                 "ikernel-swap-release" => self.swap_release = lower.swap_release,
+                "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
@@ -349,6 +498,9 @@ impl Settings {
                 "ikernel-tweaks" => self.tweaks = lower.tweaks,
                 "ikernel-carplay" => self.carplay = lower.carplay,
                 "ikernel-carplay-display-uuid" => self.carplay_display_uuid.clone_from(&lower.carplay_display_uuid),
+                "ikernel-os" => self.os = lower.os,
+                "ikernel-panel" => self.panel = lower.panel,
+                "ikernel-input" => self.input = lower.input,
                 _ => continue,
             }
             self.given.insert(key);
@@ -395,6 +547,12 @@ impl Settings {
                 self.gpu_driver = "off".to_owned();
             }
         }
+    }
+
+    /// Whether `ikernel-features` leaves a feature on: the last word on it counts, and no word is on.
+    pub fn feature_on(&self, name: &str) -> bool {
+        let mut words = self.features.rsplit(',').map(str::trim);
+        words.find(|w| w.strip_prefix('-').unwrap_or(w) == name).is_none_or(|w| w == name)
     }
 
     pub fn gpu_host(&self) -> Option<&str> {
@@ -483,8 +641,15 @@ pub struct Panel {
 }
 
 /// ikernel's command line (the C reference's options, which the Rust port keeps): no RAM size, no CPU set, no GPU
-/// level; iOS's processes take what they use.
+/// level; the guest's processes take what they use.
 pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
+    argv_for_guest(s, panel, s.ppi, GuestOs::Ios, 0)
+}
+
+/// Guest-OS-aware `ikernel` command line: preserves the exact iOS invocation for [`GuestOs::Ios`], and for
+/// [`GuestOs::MacOs`] passes `--panel WxH@PPI`, `--touch-rotate DEG` (when non-zero), macOS `--guest-env` rendering
+/// flags, and omits iOS-only sockets (`torch`, `gnss`, `baseband`, `carplay`, `avc`) and jailbreak switches.
+pub fn argv_for_guest(s: &Settings, panel: Panel, ppi: u32, guest_os: GuestOs, touch_rotate: u32) -> Vec<String> {
     let mut a = vec![
         s.bin.clone(),
         "--root".into(),
@@ -494,34 +659,58 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
         "--panel-port".into(),
         s.panel_port.to_string(),
         "--panel".into(),
-        format!("{}x{}@{}", panel.width, panel.height, s.ppi),
+        format!("{}x{}@{}", panel.width, panel.height, ppi),
         "--refresh".into(),
         panel.hz.to_string(),
         "--battery-socket".into(),
         s.battery_socket(),
-        "--torch-socket".into(),
-        s.torch_socket(),
-        "--bt-socket".into(),
-        s.bt_socket(),
-        "--brightness-socket".into(),
-        s.brightness_socket(),
-        "--gnss-socket".into(),
-        s.gnss_socket(),
-        "--baseband-socket".into(),
-        s.baseband_socket(),
-        "--codec-socket".into(),
-        s.codec_socket(),
     ];
-    if s.carplay {
-        a.push("--carplay-socket".into());
-        a.push(s.carplay_socket());
-        a.push("--avc-socket".into());
-        a.push(s.avc_socket());
-    }
-    if s.jailbreak {
-        a.push("--jailbreak".into());
-        if s.tweaks {
-            a.push("--tweaks".into());
+    match guest_os {
+        GuestOs::Ios => {
+            a.extend([
+                "--torch-socket".into(),
+                s.torch_socket(),
+                "--bt-socket".into(),
+                s.bt_socket(),
+                "--brightness-socket".into(),
+                s.brightness_socket(),
+                "--gnss-socket".into(),
+                s.gnss_socket(),
+                "--baseband-socket".into(),
+                s.baseband_socket(),
+                "--codec-socket".into(),
+                s.codec_socket(),
+            ]);
+            if s.carplay {
+                a.push("--carplay-socket".into());
+                a.push(s.carplay_socket());
+                a.push("--avc-socket".into());
+                a.push(s.avc_socket());
+            }
+            if s.jailbreak {
+                a.push("--jailbreak".into());
+                if s.tweaks {
+                    a.push("--tweaks".into());
+                }
+            }
+        }
+        GuestOs::MacOs => {
+            a.extend([
+                "--bt-socket".into(),
+                s.bt_socket(),
+                "--brightness-socket".into(),
+                s.brightness_socket(),
+                "--codec-socket".into(),
+                s.codec_socket(),
+            ]);
+            if touch_rotate != 0 {
+                a.push("--touch-rotate".into());
+                a.push(touch_rotate.to_string());
+            }
+            for &kv in MACOS_GUEST_ENV {
+                a.push("--guest-env".into());
+                a.push(kv.into());
+            }
         }
     }
     if s.gpu_host().is_some() {
@@ -825,5 +1014,110 @@ mod tests {
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
         assert!(!s.hdr);
         assert!(s.scanout_ubwc, "higher layer explicit scanout-ubwc=1 beats lower layer 0");
+    }
+
+    #[test]
+    fn macos_settings_validation_merge_and_detection() {
+        let mut s = Settings::default();
+        assert_eq!(s.os, GuestOsSetting::Auto);
+        assert_eq!(s.panel, None);
+        assert_eq!(s.input, InputModeSetting::Auto);
+
+        assert_eq!(s.set("ikernel-os", "linux"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-panel", "319x240"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-panel", "7681x240"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-panel", "320x239"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-panel", "320x4321"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-panel", "2560"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-input", "stylus"), Err(KeyError::Bad));
+        assert_eq!(s, Settings::default());
+
+        s.set("ikernel-os", "macos").unwrap();
+        s.set("ikernel-panel", "2560x1182").unwrap();
+        s.set("ikernel-input", "touch-mouse").unwrap();
+        assert_eq!(s.os, GuestOsSetting::MacOs);
+        assert_eq!(s.panel, Some((2560, 1182)));
+        assert_eq!(s.input, InputModeSetting::TouchMouse);
+
+        let mut lower = Settings::default();
+        lower.set("ikernel-os", "ios").unwrap();
+        lower.set("ikernel-panel", "1920x1080").unwrap();
+        lower.set("ikernel-input", "trackpad").unwrap();
+        s.merge_under(&lower);
+        assert_eq!(s.os, GuestOsSetting::MacOs);
+        assert_eq!(s.panel, Some((2560, 1182)));
+        assert_eq!(s.input, InputModeSetting::TouchMouse);
+
+        let mut empty = Settings::default();
+        empty.merge_under(&lower);
+        assert_eq!(empty.os, GuestOsSetting::Ios);
+        assert_eq!(empty.panel, Some((1920, 1080)));
+        assert_eq!(empty.input, InputModeSetting::Trackpad);
+
+        // detect_guest_os: SystemVersion.plist, identity fallback, and explicit overrides.
+        let base = std::env::temp_dir().join(format!("xnuhost-guest-os-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ios_root = base.join("ios");
+        let mac_plist = base.join("mac-plist");
+        let mac_ident = base.join("mac-ident");
+        std::fs::create_dir_all(ios_root.join("System/Library/CoreServices")).unwrap();
+        std::fs::write(
+            ios_root.join("System/Library/CoreServices/SystemVersion.plist"),
+            "<plist><dict><key>ProductName</key><string>iPhone OS</string></dict></plist>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(mac_plist.join("System/Library/CoreServices")).unwrap();
+        std::fs::write(
+            mac_plist.join("System/Library/CoreServices/SystemVersion.plist"),
+            "<plist><dict><key>ProductName</key><string>macOS</string></dict></plist>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(mac_ident.join("System/Library/Caches/idroid")).unwrap();
+        std::fs::write(mac_ident.join("System/Library/Caches/idroid/identity"), "machine=MacBookAir10,1\n").unwrap();
+
+        assert_eq!(detect_guest_os(&ios_root, GuestOsSetting::Auto), GuestOs::Ios);
+        assert_eq!(detect_guest_os(&ios_root, GuestOsSetting::MacOs), GuestOs::MacOs);
+        assert_eq!(detect_guest_os(&mac_plist, GuestOsSetting::Auto), GuestOs::MacOs);
+        assert_eq!(detect_guest_os(&mac_plist, GuestOsSetting::Ios), GuestOs::Ios);
+        assert_eq!(detect_guest_os(&mac_ident, GuestOsSetting::Auto), GuestOs::MacOs);
+        assert_eq!(detect_guest_os(&base.join("missing"), GuestOsSetting::Auto), GuestOs::Ios);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_argv_sets_guest_env_touch_rotate_and_omits_ios_only_flags() {
+        let mut s = Settings::default();
+        s.set("ikernel-carplay", "1").unwrap();
+        s.set("ikernel-jailbreak", "1").unwrap();
+        s.set("ikernel-tweaks", "1").unwrap();
+        s.resolve("/rt", "/data/image", "/data", &|p| p == "/rt/bin/ikernel-gpuhost");
+
+        let a =
+            argv_for_guest(&s, Panel { width: 2560, height: 1182, hz: 120 }, DEFAULT_MACOS_PPI, GuestOs::MacOs, 270);
+        let line = a.join(" ");
+        assert!(line.contains("--panel 2560x1182@416"), "{line}");
+        assert!(line.contains("--touch-rotate 270"), "{line}");
+        for kv in MACOS_GUEST_ENV {
+            assert!(line.contains(&format!("--guest-env {kv}")), "missing {kv} in {line}");
+        }
+        for forbidden in [
+            "CA_DISABLE_PRECOMPILED_PIPELINES",
+            "CA_DISABLE_COMPRESSED_CG_IMAGES",
+            "CA_VIBRANT_CLAMP_LIMIT",
+            "--torch-socket",
+            "--gnss-socket",
+            "--baseband-socket",
+            "--carplay-socket",
+            "--avc-socket",
+            "--jailbreak",
+            "--tweaks",
+        ] {
+            assert!(!line.contains(forbidden), "unexpected iOS-only arg {forbidden} in {line}");
+        }
+        assert!(line.contains("--battery-socket /data/ikernel-scratch/battery.sock"), "{line}");
+        assert!(line.contains("--bt-socket /data/ikernel-scratch/bt.sock"), "{line}");
+        assert!(line.contains("--brightness-socket /data/ikernel-scratch/brightness.sock"), "{line}");
+        assert!(line.contains("--codec-socket /data/ikernel-scratch/codec.sock"), "{line}");
+        assert!(line.contains("--gpu @oneios-ikernel-gpu /sbin/launchd"), "{line}");
     }
 }

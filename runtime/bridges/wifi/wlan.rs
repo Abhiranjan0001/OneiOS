@@ -43,6 +43,11 @@ const NETLINK_GENERIC: i32 = 16;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_ACK: u16 = 4;
+/// Maximum nl80211 generic-netlink request length (fits Wonder 1.6 16-slot channel schedules, ~600 B).
+const GENL_REQUEST_MAX: usize = 2048;
+/// Buffer and payload ceiling for `PhoneWonder::vendor` (16-slot `SET_CHANNEL_SCHEDULE_REQ` is ~520 B).
+const VENDOR_NL_BUF: usize = 1088;
+const VENDOR_DATA_MAX: usize = VENDOR_NL_BUF - 48;
 const NLM_F_DUMP: u16 = 0x300;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -340,7 +345,7 @@ impl Nl80211 {
 
     fn request(&mut self, family: u16, cmd: u8, flags: u16, attrs: &[u8]) -> Result<(), i32> {
         let len = NLMSG_HDRLEN + GENL_HDRLEN + attrs.len();
-        if len > 512 {
+        if len > GENL_REQUEST_MAX {
             return Err(-libc::E2BIG);
         }
         self.seq = self.seq.wrapping_add(1);
@@ -1834,10 +1839,10 @@ impl WonderOps for PhoneWonder {
     }
 
     fn vendor(&mut self, ifindex: u32, subcmd: u32, data: &[u8]) -> Result<Vec<u8>, i32> {
-        if data.len() > 256 - 48 {
+        if data.len() > VENDOR_DATA_MAX {
             return Err(-libc::E2BIG);
         }
-        let mut w = nl::Writer::new(256);
+        let mut w = nl::Writer::new(VENDOR_NL_BUF);
         w.u32(ATTR_IFINDEX, ifindex).u32(ATTR_VENDOR_ID, OUI_GOOGLE).u32(ATTR_VENDOR_SUBCMD, subcmd);
         if !data.is_empty() {
             w.attr(ATTR_VENDOR_DATA, data); // raw: Wonder parses it
@@ -2098,5 +2103,28 @@ mod tests {
         assert_eq!(read_state(path, 0, 1), Err(false));
         assert_eq!(restore(path), Err(-libc::EINVAL));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wonder_16_slot_channel_schedule_fits_vendor_and_genl_limits() {
+        use super::super::wonder::{set_channel_schedule, ChannelScheduleReq, WonderScheduleEntry};
+        let entries = [WonderScheduleEntry::nop_20mhz(5745); 16];
+        let payload = set_channel_schedule(
+            1024,
+            &ChannelScheduleReq {
+                next_idx: 0,
+                dwell_time_tu: 64,
+                switch_time_tsf: Some(123_456),
+                tsf_offset_us: None,
+                entries: &entries,
+            },
+        )
+        .expect("16-slot Wonder schedule encodes");
+        assert!(payload.len() <= VENDOR_DATA_MAX, "payload {} > VENDOR_DATA_MAX {VENDOR_DATA_MAX}", payload.len());
+        let mut w = nl::Writer::new(VENDOR_NL_BUF);
+        w.u32(ATTR_IFINDEX, 10).u32(ATTR_VENDOR_ID, OUI_GOOGLE).u32(ATTR_VENDOR_SUBCMD, 6);
+        w.attr(ATTR_VENDOR_DATA, &payload);
+        let attrs = w.finish().expect("vendor nl80211 attrs fit in VENDOR_NL_BUF");
+        assert!(NLMSG_HDRLEN + GENL_HDRLEN + attrs.len() <= GENL_REQUEST_MAX);
     }
 }

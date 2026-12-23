@@ -23,6 +23,31 @@ total. They produce one critical edge. The test also simulates an earlier
 warning and recovery. The report does not show whether clients would have
 had enough time to reclaim memory.
 
+## Lock-screen reclaim under pressure
+
+The S23 Ultra reports [#469](https://github.com/akshaynexus/OneiOS/issues/469)
+and [#470](https://github.com/akshaynexus/OneiOS/issues/470) share a single
+24C69 capture. It shows 35 extension kills, including WeatherPoster,
+WeatherFace, WeatherWidget and WeatherAppIntents. MercuryPosterExtension
+submitted work at 9173.257, was killed at 9173.960 shortly after wake and
+submitted work under a new host PID at 9176.944. Its replacement was
+killed at 9194.650. The capture contains no per-process priority values.
+
+iKernel previously acknowledged RunningBoard's priority changes and picked
+victims in process-table order. It now uses the latest requested or
+assertion-driven band within each existing tier. An idle widget goes
+before a foreground poster. Ties keep slot order. A promotion or change
+of eligibility before signal delivery causes that candidate to be skipped.
+An active extension is still eligible when there is no cheaper choice.
+The 12% and 6% thresholds, eight and sixteen kill budgets, 20-second path
+cooldown, WebKit policy and One UI return reserve are unchanged.
+
+Host-tested only, not booted. `runtime/ikernel/test-host.sh proc::tests`
+covers the guest ABI, permissions, promotion during a snapshot and an
+eight-victim batch. Compare `ikernel: jetsam:` lines (now including the
+band), poster GPU client PIDs and the first second of scanout after each
+wake on a phone. No new image is needed.
+
 Each IOSurface create, lookup or temporary hold increases a shared reference count. A
 killed process loses its local mapping table before it can detach. IPC previously released
 only Mach port references, so the backing allocation could survive every restart.

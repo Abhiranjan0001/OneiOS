@@ -205,7 +205,7 @@ fn camera(root: &Path, guest: &Path, restore: bool, check: bool) -> Result<()> {
             .into_iter()
             .map(|name| (name.to_owned(), CameraLens { width: 1920, height: 1080, ..Default::default() }))
             .collect();
-        let profile = configure_camera_profile(&current[1].0, &lenses)?;
+        let profile = configure_camera_profile(&current[1].0, &lenses, "SM-X710")?;
         let doc = unmarshal(&profile)?;
         let devices = doc
             .as_dictionary()

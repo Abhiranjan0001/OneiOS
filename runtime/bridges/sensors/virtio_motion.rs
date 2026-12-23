@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::sensors::compass::{parse_cal_event, MagCal, MSG_CAL_EVENT};
 use crate::sensors::pb;
 use crate::sensors::qrtr::{self, Server};
 use crate::sensors::sns::{self, Sns, Suid};
@@ -20,8 +21,6 @@ use crate::sensors::{self, Hub, Kind, LightFn, Listeners, Motion, MotionFn, Pres
 
 /// The last motion frame sent to the guest (14 fields) and when it was sent.
 type LastMotion = ([i32; 14], Instant);
-
-const MSG_CAL_EVENT: u32 = 1022; // SNS_CAL_MSGID_SNS_CAL_EVENT
 
 fn parse_prox_std_event(p: &[u8]) -> Option<(bool, u32)> {
     let mut floats = Vec::new();
@@ -173,81 +172,6 @@ fn spawn_prox_thread(
             let _ = send_sns_req(&sock, &svc, &mut txn, &suid, sns::MSG_DISABLE, &[]);
         })
         .ok()
-}
-
-#[derive(Clone, Copy, Debug)]
-struct MagCal {
-    bias: [f32; 3],
-    scale: [f32; 3],
-    matrix: Option<[f32; 9]>,
-    status: u32,
-    valid: bool,
-}
-
-impl Default for MagCal {
-    fn default() -> Self {
-        Self { bias: [0.0; 3], scale: [1.0; 3], matrix: None, status: 0, valid: false }
-    }
-}
-
-impl MagCal {
-    fn apply(&self, raw: [f32; 3]) -> [f32; 3] {
-        if !self.valid {
-            return raw;
-        }
-        let d = [
-            (raw[0] - self.bias[0]) * self.scale[0],
-            (raw[1] - self.bias[1]) * self.scale[1],
-            (raw[2] - self.bias[2]) * self.scale[2],
-        ];
-        if let Some(m) = self.matrix {
-            [
-                m[0] * d[0] + m[1] * d[1] + m[2] * d[2],
-                m[3] * d[0] + m[4] * d[1] + m[5] * d[2],
-                m[6] * d[0] + m[7] * d[1] + m[8] * d[2],
-            ]
-        } else {
-            d
-        }
-    }
-}
-
-fn parse_cal_event(p: &[u8]) -> Option<MagCal> {
-    let mut bias = Vec::new();
-    let mut scale = Vec::new();
-    let mut matrix = Vec::new();
-    let mut status = 0u32;
-    for f in pb::fields(p)? {
-        match (f.num, f.wire) {
-            (1, pb::FIXED32 | pb::LEN) => pb::floats(&f, &mut bias, 3),
-            (2, pb::FIXED32 | pb::LEN) => pb::floats(&f, &mut scale, 3),
-            (3, pb::FIXED32 | pb::LEN) => pb::floats(&f, &mut matrix, 9),
-            (4, pb::VARINT) => status = f.v as u32,
-            _ => {}
-        }
-    }
-    if bias.len() < 3 || !bias[..3].iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let sc = if scale.len() >= 3 && scale[..3].iter().all(|v| v.is_finite() && *v > 0.01 && *v < 100.0) {
-        [scale[0], scale[1], scale[2]]
-    } else {
-        [1.0; 3]
-    };
-    let mat = if matrix.len() == 9 && matrix.iter().all(|v| v.is_finite()) {
-        let mut arr = [0.0f32; 9];
-        arr.copy_from_slice(&matrix);
-        // Guard against degenerate zero matrix
-        let trace = arr[0].abs() + arr[4].abs() + arr[8].abs();
-        if trace > 0.1 {
-            Some(arr)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Some(MagCal { bias: [bias[0], bias[1], bias[2]], scale: sc, matrix: mat, status, valid: true })
 }
 
 fn send_sns_req(

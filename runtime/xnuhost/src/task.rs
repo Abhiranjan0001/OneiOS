@@ -1334,6 +1334,8 @@ mod machine {
     static REFAULT_FIRST_10: AtomicU64 = AtomicU64::new(0);
     static REFAULT_NEXT_20: AtomicU64 = AtomicU64::new(0);
     thread_local! {
+        // Rust 1.100's Android TLS macro wraps even a const block in an initializer function.
+        #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
         static REFAULT_NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 

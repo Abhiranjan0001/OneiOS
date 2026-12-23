@@ -115,7 +115,7 @@ Left 3 and 4 done (2026-11-25, on `ios272/userland`, which has `ios272/base` mer
 - **The app's pairing files**: `oneios-tool app kb 24B156` wrote the fork's `assets/kb-24B156/`; `prelink build`
   from them alone gives the same `09df2833` (the phone's Update the kernel and Make iOS image path).
 - **The runtime carries both**: `runtime/package.sh` `KERNEL_MORE_DIRS` (`kernel/24B156/`, runtime.json
-  `"kernels"`) and `METAL_MORE_DIRS` (`lib/guest/24B156/`, `"metals"`, `"cameras"`); `scripts/release/release.sh`
+  `"kernels"`) and `METAL_MORE_DIRS` (`lib/guest/24B156/`, `"metals"`, `"cameras"`); `oneios-tool release`
   takes each extra line of `kernel/release-kernel.txt` and builds the Metal plug-in for both targets. `serve
   make-image` picks the plug-in, the kernel and `kb-<build>/` of the image's build; the app names them too.
 - **The Metal plug-in for 24B156**: `userland/metal/hooks/iPhone18,2-24B156.json` (the userland helper's, reviewed);

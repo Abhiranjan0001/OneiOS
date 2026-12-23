@@ -277,10 +277,15 @@ each once; xnuhost of the staged runtime is asked, `runtime/bin/xnuhost --host-i
 other phone, since 2026-12-18: the preflight goes on and prints `Warning: Android takeover is not tested on this phone
 (...)`); `takeover=no` (a runtime up to 0.1.94, whose xnuhost refuses the session there) is refused; a runtime without `--host-info` (from before 2026-11-23) is refused, and so is one from before `takeover-stops=`
 when the image names it (xnuhost then refuses the conf); at least one cpufreq policy and the cell's temperature must be
-readable. The preflight then prints `Session mode: Android takeover (session-mode=takeover, from the app|the image's
+readable. The preflight then prints `Host profile: host-info: ...` (after reading `xnuhost --host-info`, including
+automatic-profile tokens such as `form-factor=`, `base=`, `base-by=`, `gpu-probe=`, `udmabuf=`, `panel=`,
+`panels=`, `backend=`, `haptics=`, `ram-mib=`, `isa=`, `backlight=`, `wifi=`, `touch=`, `soc=`, `platform=`,
+bounded under 400 bytes) and `Session mode: Android takeover (session-mode=takeover, from the app|the image's
 xnuhost.conf; host-info's line): iOS gets the touchscreen alone; Android's services stopped for the session: NAMES
 (from the default list|the image's xnuhost.conf (takeover-stops=...)); a CPU cap from the cell's temperature (50 C
-up); ...`.
+up); ...`. If `ONEIOS_REQUIRE_METAL=1` is passed while `xnuhost.conf` has `host-device=none`, preflight refuses
+with `automatic profile detection is off (host-device=none in xnuhost.conf). Remove host-device=none or set
+host-device=auto`.
 
 **The stop list** (`takeover-stops=`, takeover-stages 2026-11-23; the plan's stage 2b): services of One UI's zygote's
 restart list that no bridge of a session uses. Every return restarts that list already (section 6), so a stop adds no
@@ -379,6 +384,21 @@ is unchanged. See [first switch](../docs/building.md#first-ikernel-switch-on-iph
   policy of section 5 (`RLIMIT_RTPRIO` 40, `RLIMIT_RTTIME` 200 ms, `CAP_SYS_NICE` dropped, `ikernel-realtime=0`
   rollback), keeps its return guard thread at `SCHED_FIFO` 50 when granted, never grabs side keys, and kills and reaps
   every descendant on exit or stop before restoring the panel.
+
+## 4c. Gunyah readiness
+
+OneOS root status emits `@@RESULT gunyah 1` when it finds `/dev/gunyah`, the Gunyah runtime components and
+the guest files in `/data/local/tmp/oneos-ios`. A missing result or `@@RESULT gunyah 0` keeps the configured
+engine as the automatic choice. An explicit Gunyah selection still passes `gunyah` to the switch so its
+preflight can report missing inputs before stopping One UI. See [Gunyah setup](../docs/gunyah.md#the-build-in-order).
+
+`@@RESULT gunyah-prepare 1` means the runtime lists both guest kit manifests and the phone has `/dev/gunyah`.
+The `gunyah-prepare` verb verifies the staged tool and manifests before running the phone's
+`oneios-tool build gunyah prepare`. Preparation keeps One UI running. It first ends a setup that an earlier
+try left running (the phone tool's `build gunyah prepare` processes only). `gunyah-reset` deletes
+`/data/local/tmp/oneos-ios` and `.oneos-ios.prepare`; it refuses during a session and while one of them is mounted.
+`@@RESULT gunyah-files 1` says there is something to reset. The separate switch verifies runtime
+integrity and the return safeguards before launch and uses the Gunyah stage instead of the hosted image.
 
 ## 5. What xnuhost must do for the switch
 
@@ -567,6 +587,22 @@ S24 Ultra the entry holds no defaults, and the session's command line is unchang
 `--host-device NAME` (force a row) or `--host-device none` (today's defaults on any phone); a name that is not in the
 table ends xnuhost at start (exit 2) with `xnuhost: host-device=NAME is not a known phone (...)`. xnuhost's log says
 the result in one line after its first, `host: NAME (...), matched by ro.product.model=...; read: ...; defaults: ...`.
+
+### Automatic profile contract
+
+For an unlisted ARM64 phone with a complete identity, OneOS can request
+`status ikernel-metal` or `switch VERSION 1 takeover ikernel-metal`.
+The app launcher sets `ONEIOS_ENGINE=ikernel`, `ONEIOS_SESSION_MODE=takeover`
+and `ONEIOS_REQUIRE_METAL=1` for this request. Saved engine preferences stay intact.
+The staged switch asks xnuhost for `--host-info` before selecting the engine.
+It requires the prefix `host-info: device=automatic takeover=untested engine=ikernel metal=required `
+and prints `Automatic profile: iKernel with hardware Metal required` when the takeover checks pass.
+OneOS requires that exact line as well as successful preflight. The detached switch checks again,
+records `control/base/require-metal` and passes the requirement to the inner xnuhost.
+
+The GPU host must confirm a hardware Metal device before iKernel can start. A missing helper,
+old library, software renderer or missing scanout fails setup. The normal return and battery
+guards remain active. For the log messages, see [automatic profile graphics](../docs/gpu.md#automatic-profile-graphics).
 
 ## 7. Overlay mode
 
@@ -803,6 +839,13 @@ The single `@@RESULT storage` JSON record has `used_bytes` (the sum of `system_b
 the previous setting. The value covers the OS and its data together. Automatic
 leaves 2 GiB of shared storage for Android. The next launch applies the reported
 capacity without allocating a partition. See [storage reporting](../docs/native-runtime.md#native-iphone-storage-reporting).
+
+### What iOS uses on the phone
+
+`oneios_root.sh storage show` answers `@@RESULT storage-item <id> <KiB>` per part (`image`, `runtime`, `other`, `gunyah`,
+`old-ios`, `kernel-backup`, `downloads`) and `@@RESULT storage-free <KiB>`. A file linked into two places counts once, in
+the part that uses it. `storage clean <downloads|kernel-backup>...` deletes those two only. The old iOS copy goes with
+`remove-old-ios`, the Gunyah guest with `gunyah-reset`. All of them refuse during a session.
 
 ### iKernel firmware repair
 

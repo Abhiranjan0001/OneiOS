@@ -77,8 +77,11 @@ struct BatchState {
 thread_local! {
     /// Set while the device hands a guest's frame to the backend (on the vCPU): a frame for the guest made there
     /// does not wait for buffers.
+    // Rust 1.100's Android TLS macro wraps even a const block in an initializer function.
+    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
     static IN_SEND: Cell<bool> = const { Cell::new(false) };
     /// Coalesces RX queue interrupts across a host receive batch (e.g. one `recvmmsg` burst).
+    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
     static RX_BATCH: RefCell<BatchState> = const { RefCell::new(BatchState { depth: 0, pending: None }) };
 }
 

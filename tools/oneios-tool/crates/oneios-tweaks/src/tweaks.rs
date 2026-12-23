@@ -213,10 +213,10 @@ fn version(cx: &mut Context) -> Result<()> {
     if cx.o.camera_most_compatible {
         if !matches!(
             (cx.build.as_str(), have.and_then(P::as_str)),
-            ("24A446", Some("27.0.1")) | ("24B156", Some("27.2.1"))
+            ("24A446", Some("27.0.1")) | ("24B156", Some("27.2.1")) | ("24C69", Some("27.3"))
         ) {
             bail!(Refused(
-                "--camera-most-compatible is limited to the iOS 27 camera profiles (24A446 and 24B156)".into()
+                "--camera-most-compatible is limited to the iOS 27 camera profiles (24A446, 24B156 and 24C69)".into()
             ));
         }
         let Some(plugin) = camera_plugin_path(cx)? else {
@@ -1182,9 +1182,10 @@ fn kernel_features(cx: &mut Context) -> Result<()> {
     );
     cx.contract.set("kernel_features", list);
     // Where the function is in this build's cache (runtime/xnuhost/src/config.rs SCALE_FIXUPS_3X): 24A446's text is
-    // kept as it was; 24B156 has the same function at another offset.
+    // kept as it was; 24B156 and 24C69 have the same function at other offsets.
     let at = match cx.build.as_str() {
         "24B156" => "-[CADisplayMode preferredScale] (QuartzCore, read in 24B156's dyld_shared_cache_arm64e.01 at 0x3f9d6f4: the same code as 24A446's at 0x40b1758)",
+        "24C69" => "-[CADisplayMode preferredScale] (QuartzCore, read in 24C69's dyld_shared_cache_arm64e.01 at 0x3fd8e44: the same code as 24A446's at 0x40b1758)",
         _ => "-[CADisplayMode preferredScale] (QuartzCore, read in 24A446's dyld_shared_cache_arm64e.01 at 0x40b1758; the cache is the one the iPad has)",
     };
     let note = format!("{at} returns the mode's own preferred scale when it has one; else, in a virtual device, 2 or the mode's native scale field if that is more; else 2 for a mode taller than 1080 pixels and 1 otherwise. /chosen display-scale is not read there. So @2x is what it answers unchanged, and for @3x xnuhost adds two text fixups (runtime/xnuhost/src/config.rs scale_fixups) that make both answers 3. Not verified in a running guest: no frame of SpringBoard's has been rendered yet.");

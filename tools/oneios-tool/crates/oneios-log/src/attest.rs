@@ -95,7 +95,7 @@ pub fn device_fp_for_stage(stage: &str) -> Result<String> {
                 h.update(stage.as_bytes());
                 seed.copy_from_slice(&h.finalize());
             }
-            fs::write(&key_path, &seed).map_err(|e| anyhow!("{}: {e}", key_path.display()))?;
+            fs::write(&key_path, seed.as_slice()).map_err(|e| anyhow!("{}: {e}", key_path.display()))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

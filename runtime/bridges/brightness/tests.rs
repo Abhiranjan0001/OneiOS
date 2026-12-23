@@ -793,6 +793,115 @@ fn temporary_output_cap_preserves_latest_linear_brightness_on_wake() {
 }
 
 #[test]
+fn oled_aod_survives_floor_levels_before_and_after_entry_and_respects_output_limits() {
+    let _hw = crate::hw::settings_lock();
+    for (model, top, active, dim) in [("SM-S928B", 12750, 13152, 232), ("SM-S918U1", 612, 22165, 120)] {
+        let tmp = Tmp::new(model);
+        let panel = tmp.path("panel0-backlight");
+        mkdir(&panel);
+        put(&panel, "max_brightness", &format!("{top}\n"));
+        put(&panel, "brightness", "80\n");
+        let (sent, received) = std::sync::mpsc::channel();
+        let b = Bright::open(&Options {
+            backend: Backend::Samsung,
+            device_model: Some(model.into()),
+            backlight_dir: Some(tmp.0.clone()),
+            touch_dir: Some(tmp.path("no-touch")),
+            no_als: true,
+            trace: Some(Arc::new(move |event, value| {
+                if event == "panel" {
+                    sent.send(value.parse::<u32>().unwrap()).unwrap();
+                }
+            })),
+            ..Options::default()
+        })
+        .unwrap();
+        let next = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+        let cap = map(AOD_DIM_LEVEL_DEFAULT, false, 1, top);
+        let visible = map(dim, true, 1, top);
+        assert!(1 < visible && visible < cap);
+        // Both an explicit zero and a tiny nonzero request can land on
+        // the same panel step as Off. The fade can precede the AOD edge.
+        b.set_native(active, true, 0);
+        assert_eq!(next(), map(active, true, 1, top));
+        b.set_native(0, true, 0);
+        assert_eq!(next(), 1);
+        b.display_aod(Some("IDPW"));
+        assert_eq!(next(), cap);
+        b.set_native(dim, true, 0);
+        assert_eq!(next(), visible);
+        b.set_native(1, true, 0);
+        b.set_native(0, false, 500);
+        b.display_aod(Some("brightness.sock"));
+        // Output caps still win. Removing one should restore the last
+        // visible dim value, even after a late fade or repeat AOD edge.
+        b.set_output_cap(Some(0));
+        assert_eq!(next(), 1);
+        b.set_output_cap(None);
+        assert_eq!(next(), visible);
+        b.display(true, Some("wake"));
+        assert_eq!(next(), map(active, true, 1, top));
+        b.display_aod(Some("again"));
+        assert_eq!(next(), cap);
+        b.display(false, Some("real off"));
+        assert_eq!(next(), 1);
+        b.close();
+        assert_eq!(next(), 80);
+    }
+}
+
+#[test]
+fn oled_aod_keeps_a_distinct_dim_step_on_short_backlight_ranges() {
+    let _hw = crate::hw::settings_lock();
+    for (floor, top, setting, expected) in [
+        (1, 127, 0, 2),
+        (5, 132, 0, 6),
+        (1, 255, 0, 2),
+        (1, 127, 1, 1), // an explicit ceiling wins
+        (1, 2, 0, 1),   // the only other step would be full brightness
+    ] {
+        let tmp = Tmp::new("oled-range");
+        let panel = tmp.path("panel0-backlight");
+        mkdir(&panel);
+        put(&panel, "max_brightness", &format!("{top}\n"));
+        put(&panel, "brightness", &format!("{floor}\n"));
+        let (sent, received) = std::sync::mpsc::channel();
+        let b = Bright::open(&Options {
+            backend: Backend::Treble,
+            oled_aod: Some(true),
+            backlight_dir: Some(tmp.0.clone()),
+            no_als: true,
+            floor,
+            aod_dim_level: setting,
+            trace: Some(Arc::new(move |event, value| {
+                if event == "panel" {
+                    sent.send(value.parse::<u32>().unwrap()).unwrap();
+                }
+            })),
+            ..Options::default()
+        })
+        .unwrap();
+        let next = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!((next(), next()), (floor + 1, floor), "Treble modeset");
+        b.set_native(FULL, true, 0);
+        assert_eq!(next(), top);
+        b.display_aod(Some("IDPW"));
+        assert_eq!(next(), expected, "range {floor}..{top}, setting {setting}");
+        b.set_native(0, true, 0);
+        if expected != floor {
+            b.set_output_cap(Some(0));
+            assert_eq!(next(), floor);
+            b.set_output_cap(None);
+            assert_eq!(next(), expected);
+        }
+        b.display(true, Some("wake"));
+        assert_eq!(next(), top);
+        b.close();
+        assert_eq!(next(), floor);
+    }
+}
+
+#[test]
 fn paired_aod_edges_preserve_linear_wake_target_and_output_cap() {
     let _hw = crate::hw::settings_lock();
     let tmp = Tmp::new("paired-aod");
@@ -850,9 +959,9 @@ fn oled_aod_gating_and_three_state_power_transitions() {
     touch_node(&sec, "tsp", "sec_touchscreen\n", false);
     put(&tsp, "cmd", "");
 
-    // 1. Non-OLED LCD panel (no OLED model, lcd_type=BOE_IPS_LCD): AOD is disabled and DisplayPower::Aod safely
+    // 1. Non-OLED LCD panel (no OLED model, lcd_type=SAMSUNG_PLS_LCD): AOD is disabled and DisplayPower::Aod safely
     // falls back to Off (backlight floored, touch IC asleep with DT2W).
-    put(&lcd, "lcd_type", "BOE_IPS_LCD_1080P\n");
+    put(&lcd, "lcd_type", "SAMSUNG_PLS_LCD_1080P\n");
     let trace = Trace::default();
     let lcd_opts = Options {
         backlight_dir: Some(tmp.0.clone()),
@@ -875,6 +984,8 @@ fn oled_aod_gating_and_three_state_power_transitions() {
     assert!(!display_on());
     assert!(!is_aod());
     assert!(trace.is("t:1,0 t:1,1 p:1") && get(&tsp, "enabled") == 1 && get(&panel, "brightness") == 1);
+    // The guest may still send an AOD level after the host declined AOD.
+    b.set_native(232, true, 0);
     b.display_power(DisplayPower::On, Some("wake-lcd"));
     ms(80);
     assert_eq!(display_power(), DisplayPower::On);
@@ -900,7 +1011,8 @@ fn oled_aod_gating_and_three_state_power_transitions() {
         probe.close();
     }
 
-    // Sysfs LTPO `vrr_lfd` marker enables OLED AOD even on an uncatalogued OLED phone.
+    // An uncatalogued UTF-8 model must reach the LTPO probe even if a known
+    // model's ASCII prefix length would split a multibyte character.
     let ltpo_lcd = tmp.path("lcd-ltpo");
     mkdir(&ltpo_lcd);
     put(&ltpo_lcd, "vrr_lfd", "1\n");
@@ -908,7 +1020,7 @@ fn oled_aod_gating_and_three_state_power_transitions() {
         backlight_dir: Some(tmp.0.clone()),
         touch_dir: Some(sec.clone()),
         lcd_dir: Some(ltpo_lcd),
-        device_model: Some("Unknown-LTPO-Phone".into()),
+        device_model: Some("小米手机旗舰".into()),
         no_als: true,
         aot_enable: true,
         trace: Some(trace.hook()),
@@ -978,16 +1090,39 @@ fn oled_aod_gating_and_three_state_power_transitions() {
     assert_eq!(Options::from_env().oled_aod, None);
     std::env::set_var("ONEIOS_AOD", "0");
     assert_eq!(Options::from_env().oled_aod, Some(false));
+    let (sent, received) = std::sync::mpsc::channel();
     let forced_off = Bright::open(&Options {
         backlight_dir: Some(tmp.0.clone()),
         touch_dir: Some(tmp.path("no-touch")),
         device_model: Some("SM-S928B".into()),
         oled_aod: Some(false),
         no_als: true,
+        trace: Some(Arc::new(move |event, value| {
+            if event == "panel" {
+                sent.send(value.parse::<u32>().unwrap()).unwrap();
+            }
+        })),
         ..Options::default()
     })
     .unwrap();
     assert!(!forced_off.info().aod_supported);
+    let next = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+    forced_off.set_native(FULL, true, 0);
+    assert_eq!(next(), 25500);
+    assert_eq!(forced_off.display_power(DisplayPower::Aod, Some("IDPW")), DisplayPower::Off);
+    assert_eq!(next(), 1);
+    forced_off.set_native(232, true, 0);
+    forced_off.display_aod(Some("brightness.sock"));
+    forced_off.display(true, Some("wake"));
+    assert_eq!(next(), 25500);
+    forced_off.display(false, Some("ordinary Off"));
+    assert_eq!(next(), 1);
+    forced_off.set_native(FULL / 2, true, 0);
+    assert_eq!(next(), map(FULL / 2, true, 1, 25500));
+    forced_off.display_aod(Some("blocked AOD from Off"));
+    assert_eq!(next(), 1);
+    forced_off.display(true, Some("wake"));
+    assert_eq!(next(), map(FULL / 2, true, 1, 25500));
     forced_off.close();
     std::env::set_var("ONEIOS_AOD", "1");
     assert_eq!(Options::from_env().oled_aod, Some(true));

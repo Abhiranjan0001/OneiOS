@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use oneios_common::job;
@@ -35,6 +35,7 @@ enum Build {
     A446,
     #[value(name = "24B156")]
     B156,
+    /// iOS 27.3 on iPhone18,2 (the Gunyah guest's GPU boot add-on), or iPadOS 27.3 on iPad17,3 (the Tab S9's client).
     #[value(name = "24C69")]
     C69,
     #[value(name = "24B91034", alias = "duo")]
@@ -54,8 +55,7 @@ impl Build {
     fn device(self) -> &'static str {
         match self {
             Self::B91034 => "iPhone19,4",
-            Self::C69 => "iPad17,3",
-            Self::A446 | Self::B156 => "iPhone18,2",
+            Self::A446 | Self::B156 | Self::C69 => "iPhone18,2",
         }
     }
 
@@ -126,10 +126,9 @@ struct GuestOutput {
     /// Directory for generated guest components.
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Metal runtime backend (default: UniXNU/NativeMetal; iPad17,3 keeps metal2vulkan-rt until NativeMetal is
-    /// tablet-booted: pass `--metal-runtime nativemetal` to build it).
-    #[arg(long, value_enum, conflicts_with_all = ["metal_rt", "no_metal_rt"])]
-    metal_runtime: Option<MetalRuntime>,
+    /// Metal runtime backend for xnuhost (default: UniXNU/NativeMetal).
+    #[arg(long, value_enum, default_value = "nativemetal", conflicts_with_all = ["metal_rt", "no_metal_rt"])]
+    metal_runtime: MetalRuntime,
     /// Explicitly select the metal2vulkan-rt + Turnip fallback instead of UniXNU/NativeMetal.
     #[arg(long, conflicts_with = "no_metal_rt")]
     metal_rt: bool,
@@ -144,12 +143,8 @@ impl GuestOutput {
             MetalRuntime::Legacy
         } else if self.metal_rt {
             MetalRuntime::Rt
-        } else if let Some(runtime) = self.metal_runtime {
-            runtime
-        } else if matches!(self.device, Device::IPad173) {
-            MetalRuntime::Rt
         } else {
-            MetalRuntime::NativeMetal
+            self.metal_runtime
         }
     }
 }
@@ -331,11 +326,10 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     let device = settings.device;
     let metal_runtime = settings.resolved_runtime();
     if matches!(build, Build::C69)
-        && (!matches!(device, Device::IPad173)
-            || !matches!(&action, Action::Metal(_))
-            || metal_runtime == MetalRuntime::Legacy)
+        && matches!(device, Device::IPad173)
+        && (!matches!(&action, Action::Metal(_)) || metal_runtime == MetalRuntime::Legacy)
     {
-        return Err("24C69 is available for iPad17,3 with the client Metal runtime only".into());
+        return Err("iPadOS 24C69 (iPad17,3) is available with the client Metal runtime only".into());
     }
     let runtime = metal_runtime.id();
     let out = settings.out.clone().unwrap_or_else(|| {
@@ -344,7 +338,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             build.id(),
             metal_runtime == MetalRuntime::Legacy,
         );
-        let rt = if metal_runtime == MetalRuntime::Rt { "-rt" } else { "" };
+        let rt = if metal_runtime == MetalRuntime::Legacy { "" } else { metal_runtime.out_suffix() }; // guest_kit_dir adds -legacy
         root.join("out").join(format!("{kit}{rt}"))
     });
     fs::create_dir_all(&out)?;
@@ -542,6 +536,32 @@ fn build_jobs() -> usize {
     }
 }
 
+fn default_linux_clang(candidates: [&Path; 2]) -> Result<PathBuf> {
+    for clang in candidates {
+        if Command::new(clang)
+            .args([
+                "-target",
+                "arm64e-apple-ios27.0",
+                "-Werror",
+                "-fno-objc-msgsend-selector-stubs",
+                "-x",
+                "objective-c",
+                "-c",
+                "/dev/null",
+                "-o",
+                "/dev/null",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return Ok(clang.to_path_buf());
+        }
+    }
+    Err("ios toolchain: no clang supports -fno-objc-msgsend-selector-stubs for arm64e iOS (install a compatible system clang or set IOS_CLANG)".into())
+}
+
 /// Rust form of scripts/ios/env.sh. The compiler wrappers still use that file;
 /// build orchestration gets the same values without a shell configuration pass.
 pub(super) struct IosEnv {
@@ -673,6 +693,7 @@ impl IosEnv {
                 Command::new("xcrun").args(["--sdk", "iphoneos", "--find", "clang"]),
                 "find the iPhoneOS clang",
             )?),
+            None if host == "Linux" => default_linux_clang([Path::new("/usr/bin/clang"), Path::new("clang")])?,
             None => PathBuf::from("clang"),
         };
         Ok(Self { host, sdk, sdk_version, ld, ld_version, cctools, tbd, min, target, clang, dir, repo })
@@ -818,5 +839,33 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
 fn duo_profile() {
     for spec in ["duo", "24B91034"] {
         assert_eq!(Build::from_str(spec, false).unwrap().target(Device::IPhone182), "iPhone19,4 24B91034");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_clang_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn guest_clang_checks_the_flag_and_prefers_the_system_compiler() {
+        let dir = std::env::temp_dir().join(format!("oneios-guest-clang-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let stub = |name, script| {
+            let path = dir.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let incompatible = stub("swiftly-clang", "#!/bin/sh\nexit 1\n");
+        let script = "#!/bin/sh\n[ \"$*\" = '-target arm64e-apple-ios27.0 -Werror -fno-objc-msgsend-selector-stubs -x objective-c -c /dev/null -o /dev/null' ]\n";
+        let system = stub("system-clang", script);
+        let path = stub("path-clang", script);
+
+        assert_eq!(default_linux_clang([&system, &path]).unwrap(), system);
+        assert_eq!(default_linux_clang([&system, &incompatible]).unwrap(), system);
+        assert_eq!(default_linux_clang([&incompatible, &path]).unwrap(), path);
+        assert!(default_linux_clang([&incompatible, &dir.join("missing")]).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

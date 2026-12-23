@@ -146,6 +146,29 @@ pub const TAKEOVER_STOPPABLE: [&str; 8] =
 /// valid name (options.rs `valid_native_adreno_apps`, at most 8); the catalog offers these.
 pub const NATIVE_ADRENO_APPS: [&str; 8] =
     ["Calculator", "MobileNotes", "MobileSafari", "Preferences", "Weather", "Maps", "Measure", "Magnifier"];
+/// Valid tokens for `ikernel-features=LIST` (`name` enables, `-name` disables; last word wins).
+pub const IKERNEL_FEATURES: &[&str] = &[
+    "port-limit",
+    "-port-limit",
+    "fault-handlers",
+    "-fault-handlers",
+    "export-remap",
+    "-export-remap",
+    "queued-present",
+    "-queued-present",
+    "qos-policy",
+    "-qos-policy",
+    "compass-motion",
+    "-compass-motion",
+    "soft-pacga",
+    "-soft-pacga",
+    "home-cores",
+    "-home-cores",
+    "tsd-reads",
+    "-tsd-reads",
+    "frame-hint",
+    "-frame-hint",
+];
 
 /// The switches, in the order of xnuhost's `switches:` line (takeover-stops, which the line does not have, after
 /// session-mode).
@@ -586,8 +609,45 @@ pub const SWITCHES: &[Switch] = &[
             conf("gunyah-force", BOOL, "0", None),
             "VM",
             "Force Gunyah VM start",
-            "1: bypass host probe checks when testing Gunyah on an experimental unlocked kernel. 0: respect probe \
-             verdict (default).",
+            "1: try Gunyah again after a start that was refused or restarted the phone. Locked Galaxy S24 firmware stays \
+             blocked. 0: respect the probe (default).",
+        )
+    },
+    Switch {
+        also: &[""],
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-features", Kind::List { items: IKERNEL_FEATURES, unique: false, trim: true }, "", None),
+            "iKernel",
+            "iDroid features",
+            "Comma-separated iDroid features to disable (-name) or re-enable (name): port-limit, fault-handlers, \
+             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint. \
+             Empty leaves every feature on by default.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-realtime", BOOL, "1", Some("0")),
+            "iKernel",
+            "iKernel realtime threads",
+            "1: give threads iOS marks realtime a bounded SCHED_FIFO band (1..40, RLIMIT_RTTIME 200 ms, return guard \
+             above at FIFO 50). 0: run every iKernel thread under normal CFS.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-hdr", BOOL, "0", None),
+            "iKernel",
+            "iKernel HDR scanout",
+            "1: request negotiated BT.2020 PQ/HLG scanout on compatible DRM connectors. 0: SDR scanout (default).",
         )
     },
     Switch {
@@ -997,6 +1057,9 @@ pub const KEYS: &[Key] = &[
     atoi("session-abi"),
     key("mode", Kind::Text { max_len: 16 }),
     key("engine", Kind::Choice(&["xnu", "ikernel"])),
+    key("ikernel-os", Kind::Choice(&["auto", "ios", "macos"])),
+    key("ikernel-panel", Kind::Text { max_len: 16 }),
+    key("ikernel-input", Kind::Choice(&["auto", "trackpad", "touch-mouse"])),
     path("ikernel-bin"),
     path("ikernel-root"),
     path("ikernel-scratch"),
@@ -1005,7 +1068,6 @@ pub const KEYS: &[Key] = &[
     path("ikernel-gpu-driver"),
     int("ikernel-panel-port", 1024, 65534),
     int("ikernel-ppi", 120, 1000),
-    flag("ikernel-realtime"),
     flag("ikernel-vsync"),
     flag("ikernel-swap-release"),
     flag("ikernel-swap-pacing"),
@@ -1018,7 +1080,6 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-native-adreno-compositor"),
     key("ikernel-native-metal-env", Kind::Text { max_len: 512 }),
     flag("ikernel-scanout-ubwc"),
-    flag("ikernel-hdr"),
     flag("ikernel-jailbreak"),
     flag("ikernel-tweaks"),
     flag("ikernel-carplay"),
@@ -1066,6 +1127,7 @@ pub const KEYS: &[Key] = &[
     atoi("height"),
     Key { also: &["0"], ..int("hz", 24, 240) },
     key("panel-fallback", Kind::Text { max_len: 0 }),
+    key("panel-rotate", Kind::Choice(&["auto", "0", "90", "270"])),
     key("scale", Kind::Choice(&["2", "3"])),
     flag("scale-fixup"),
     int("corner-radius", 0, 200),

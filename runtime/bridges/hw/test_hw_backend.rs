@@ -53,7 +53,15 @@ fn host_device() {
     let t = host_table();
     assert_eq!(t.first().map(|e| e.name), Some("galaxy-s24-ultra"));
     for (i, e) in t.iter().enumerate() {
-        assert!(!e.name.is_empty() && !e.label.is_empty() && !e.models.is_empty());
+        assert!(
+            !e.name.is_empty()
+                && !e.label.is_empty()
+                && !e.models.is_empty()
+                && !e.socs.is_empty()
+                && !e.platforms.is_empty(),
+            "{}: missing name/label/models/socs/platforms",
+            e.name
+        );
         assert!(std::ptr::eq(host_find(e.name).unwrap(), e));
         assert!(t[..i].iter().all(|o| !o.name.eq_ignore_ascii_case(e.name)));
         for c in e.config {
@@ -62,6 +70,7 @@ fn host_device() {
                 key,
                 "gpu"
                     | "panel-fallback"
+                    | "panel-rotate"
                     | "corner-radius"
                     | "artwork-subtype"
                     | "boot-args-add"
@@ -102,6 +111,7 @@ fn host_device() {
                     | "clocks-top"
                     | "task-trim-idle"
                     | "cpu-pin"
+                    | "cpu-pin-core-ctl"
                     | "wifi-cell-if-no-wifi"
                     | "cell-iradio"
                     | "ipsw-profile"
@@ -116,6 +126,7 @@ fn host_device() {
                     || v.starts_with("ONEIOS_THERMAL_SOC_SAMPLES=")
                     || v.starts_with("ONEIOS_THERMAL_SKIN=")
                     || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
+                    || v.starts_with("ONEIOS_CAMERA_RAW=")
                     || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
                     || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
                     || v.starts_with("ONEIOS_CPU_ALL_P=")
@@ -181,19 +192,26 @@ fn host_device() {
     assert_eq!(host_find("GALAXY-TAB-S9-WIFI").unwrap().name, "galaxy-tab-s9-wifi");
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-tab-s9-wifi"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-tab-s9-wifi, galaxy-s25-fe"
     );
     for (model, dev, soc, want) in [
         ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
         ("SM-S918B", "dm3q", "SM8550", "galaxy-s23-ultra"),
         ("SM-F731B", "b5q", "SM8550", "galaxy-flip5"),
         ("SM-F766B", "b7r", "SM8750", "galaxy-flip7"),
+        ("SM-F766B", "b7s", "s5e9955", "galaxy-flip7"),
         ("SM-F946B", "q5q", "SM8550", "galaxy-fold5"),
+        ("SM-F946B", "", "SM8550", "galaxy-fold5"),
         ("SM-F956B", "q6q", "SM8650", "galaxy-fold6"),
         ("SM-F966B", "q7q", "SM8750", "galaxy-fold7"),
     ] {
-        let p = phone(&tmp, want, model, dev, "", soc, "QTI");
+        let p = phone(&tmp, &format!("{want}-{model}-{dev}-{soc}"), model, dev, "", soc, "QTI");
         assert_eq!(detect(&p, &empty), (want, format!("matched by ro.product.model={model}")));
+    }
+    // Generic SoC fallback precedence stays on the flagship entries.
+    for (soc, want) in [("SM8550", "galaxy-s23"), ("SM8650", "galaxy-s24-ultra"), ("SM8750", "galaxy-s25-ultra")] {
+        let p = phone(&tmp, &format!("soc-only-{soc}"), "", "", "", soc, "QTI");
+        assert_eq!(detect(&p, &empty), (want, format!("matched by ro.soc.model={soc} (the SoC's entry)")));
     }
 
     // Each known phone by its model (the phone gates' properties).
@@ -320,7 +338,7 @@ fn host_device() {
             && s25p.takeover
     );
     let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
-    assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
+    assert_eq!(detect(&p, &empty), ("unknown", "unknown phone".to_owned()));
     let p = phone(&tmp, "platform", "", "", "SUN", "", "");
     let (got, why) = detect(&p, &empty);
     assert!(got == "galaxy-s25-ultra" && why.contains("ro.board.platform=SUN"));
@@ -365,31 +383,48 @@ fn host_device() {
     assert!(host_choose("pixel", &p, &empty).unwrap_err().contains("host-device=pixel is not a known phone"));
     assert_eq!(host_choose("", &p, &empty).unwrap().0, Some(&t[0]));
 
-    // The environment's defaults: taken when unset, a variable already set wins (the S26 Ultra's brightness cap & CPU placement).
-    for v in ["ONEIOS_BRIGHT_MAX", "ONEIOS_AUDIO_PROBE_PREFILL", "ONEIOS_CPU_FAST_FIRST", "ONEIOS_CPU_PIN_CORE_CTL"] {
+    // The environment's defaults: taken when unset, a variable already set wins (the S26 Ultra's brightness cap,
+    // camera path & CPU placement).
+    for v in [
+        "ONEIOS_BRIGHT_MAX",
+        "ONEIOS_AUDIO_PROBE_PREFILL",
+        "ONEIOS_CAMERA_RAW",
+        "ONEIOS_CPU_FAST_FIRST",
+        "ONEIOS_CPU_PIN_CORE_CTL",
+    ] {
         env::remove_var(v);
     }
     let s26 = host_find("galaxy-s26-ultra").unwrap();
     assert_eq!(
         host_env_describe(s26),
-        "ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
+        "ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CAMERA_RAW=0, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
     );
     host_env_apply(s26);
     assert_eq!(env::var("ONEIOS_BRIGHT_MAX").as_deref(), Ok("2300"));
     assert_eq!(env::var("ONEIOS_AUDIO_PROBE_PREFILL").as_deref(), Ok("1"));
+    assert_eq!(env::var("ONEIOS_CAMERA_RAW").as_deref(), Ok("0"));
     assert_eq!(env::var("ONEIOS_CPU_FAST_FIRST").as_deref(), Ok("1"));
     assert_eq!(env::var("ONEIOS_CPU_PIN_CORE_CTL").as_deref(), Ok("1"));
     env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
+    env::remove_var("ONEIOS_CAMERA_RAW");
     env::remove_var("ONEIOS_CPU_FAST_FIRST");
     env::remove_var("ONEIOS_CPU_PIN_CORE_CTL");
     env::set_var("ONEIOS_BRIGHT_MAX", "1000");
+    env::set_var("ONEIOS_CAMERA_RAW", "1");
     assert_eq!(
         host_env_describe(s26),
-        "ONEIOS_BRIGHT_MAX=2300 not taken (the environment's 1000), ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
+        "ONEIOS_BRIGHT_MAX=2300 not taken (the environment's 1000), ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CAMERA_RAW=0 not taken (the environment's 1), ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
     );
     host_env_apply(s26);
     assert_eq!(env::var("ONEIOS_BRIGHT_MAX").as_deref(), Ok("1000"));
-    for v in ["ONEIOS_BRIGHT_MAX", "ONEIOS_AUDIO_PROBE_PREFILL", "ONEIOS_CPU_FAST_FIRST", "ONEIOS_CPU_PIN_CORE_CTL"] {
+    assert_eq!(env::var("ONEIOS_CAMERA_RAW").as_deref(), Ok("1"));
+    for v in [
+        "ONEIOS_BRIGHT_MAX",
+        "ONEIOS_AUDIO_PROBE_PREFILL",
+        "ONEIOS_CAMERA_RAW",
+        "ONEIOS_CPU_FAST_FIRST",
+        "ONEIOS_CPU_PIN_CORE_CTL",
+    ] {
         env::remove_var(v);
     }
     // S24 Ultra sets ONEIOS_CPU_FAST_FIRST=1 and ONEIOS_CPU_PIN_CORE_CTL=1 (and respects explicit =0 env opt-out).
@@ -414,12 +449,16 @@ fn host_device() {
     env::set_var("ONEIOS_HOST_PROPS", &p);
     env::set_var("ONEIOS_HOST_ROOT", &empty);
     let (e, line) = host_tool(&mut hw).unwrap();
-    assert!(e == Some(s26) && env::var("ONEIOS_BRIGHT_MAX").as_deref() == Ok("2300"));
+    assert!(
+        e == Some(s26)
+            && env::var("ONEIOS_BRIGHT_MAX").as_deref() == Ok("2300")
+            && env::var("ONEIOS_CAMERA_RAW").as_deref() == Ok("0")
+    );
     assert_eq!(
         line,
         "host: galaxy-s26-ultra, matched by ro.product.model=SM-S948B; read: ro.product.model=SM-S948B \
          ro.product.device=(none) ro.board.platform=(none) ro.soc.model=SM8850 ro.soc.manufacturer=QTI; defaults: \
-         ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, \
+         ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CAMERA_RAW=0, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, \
          hw-backend-haptics=treble"
     );
     assert!(
@@ -427,7 +466,13 @@ fn host_device() {
             && hw.one[Bridge::Haptics as usize] == Backend::Treble
             && hw.all == Backend::Unset
     );
-    for v in ["ONEIOS_BRIGHT_MAX", "ONEIOS_AUDIO_PROBE_PREFILL", "ONEIOS_CPU_FAST_FIRST", "ONEIOS_CPU_PIN_CORE_CTL"] {
+    for v in [
+        "ONEIOS_BRIGHT_MAX",
+        "ONEIOS_AUDIO_PROBE_PREFILL",
+        "ONEIOS_CAMERA_RAW",
+        "ONEIOS_CPU_FAST_FIRST",
+        "ONEIOS_CPU_PIN_CORE_CTL",
+    ] {
         env::remove_var(v);
     }
     env::set_var("ONEIOS_HOST_PROPS", phone(&tmp, "s24u", "SM-S928B", "e3q", "pineapple", "SM8650", "QTI"));
@@ -447,8 +492,8 @@ fn host_device() {
     let (e, line) = host_tool(&mut hw).unwrap();
     assert!(
         e.is_none()
-            && line.contains("host: unknown phone (ro.product.model=Pixel 11 Pro ")
-            && line.contains("): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1")
+            && line.starts_with("host: automatic (untested)")
+            && hw.all == Backend::Treble
             && hw.one[Bridge::Haptics as usize] == Backend::Treble
             && hw.fallback == Some(true)
             && hw.one[Bridge::Backlight as usize] == Backend::Treble
@@ -458,7 +503,8 @@ fn host_device() {
     let (e, line) = host_tool(&mut hw_sam).unwrap();
     assert!(
         e.is_none()
-            && line.ends_with("): today's defaults")
+            && line.starts_with("host: automatic (untested)")
+            && hw_sam.all == Backend::Samsung
             && hw_sam.one[Bridge::Haptics as usize] == Backend::Unset
             && hw_sam.fallback.is_none()
     );
@@ -628,4 +674,203 @@ fn settings_choice_and_lines() {
     );
     settings.configure(&HwSettings::default());
     assert!(select(Bridge::Haptics, Backend::Unset) == Backend::Samsung && !hw_current().fallback_allowed());
+}
+
+#[test]
+fn automatic_profile_similar_base_and_hardware_facts() {
+    let tmp = TempDir::new("auto-profile");
+
+    // 1. Galaxy Z Fold8 Ultra (SM-F976B / q8q / SM8850 / canoe): dual panels, PAC, 12 GB, Samsung haptics=treble,
+    //    matches galaxy-fold7 by fold-family without inheriting unsafe table defaults.
+    let fold8_root = tmp.at("fold8");
+    tmp.put("fold8/dev/kgsl-3d0", "");
+    tmp.put("fold8/dev/udmabuf", "");
+    tmp.put("fold8/dev/dri/card0", "");
+    tmp.put("fold8/sys/class/drm/card0-DSI-1/status", "connected\n");
+    tmp.put("fold8/sys/class/drm/card0-DSI-1/modes", "2504x2256\n1920x1080\n");
+    tmp.put("fold8/sys/class/drm/card0-DSI-2/status", "connected\n");
+    tmp.put("fold8/sys/class/drm/card0-DSI-2/modes", "1080x2520\n");
+    tmp.put("fold8/sys/class/backlight/panel0-backlight/max_brightness", "13510\n");
+    tmp.put("fold8/sys/class/net/wlan0/phy80211/name", "phy0\n");
+    tmp.put("fold8/sys/class/input/event0/device/name", "gpio_keys\n");
+    tmp.put("fold8/sys/class/input/event5/device/name", "sec_touchscreen\n");
+    tmp.put("fold8/sys/class/input/event9/device/name", "sec_touchscreen2\n");
+    tmp.put("fold8/sys/class/input/event10/device/name", "sec_touchscreen\n"); // duplicate
+    tmp.put("fold8/proc/meminfo", "MemTotal:       11746000 kB\nMemAvailable:    8000000 kB\n");
+    tmp.put("fold8/proc/cpuinfo", "Features\t: fp asimd atomics lrcpc paca pacg\n");
+
+    let cards = treble::discover_drm_cards(&fold8_root);
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].connector, "card0-DSI-1");
+    assert_eq!(cards[1].connector, "card0-DSI-2");
+    assert_eq!(treble::discover_touch_names(&fold8_root), vec!["sec_touchscreen", "sec_touchscreen2"]);
+
+    let fold8_props = phone(&tmp, "fold8", "SM-F976B", "q8q", "canoe", "SM8850", "QTI");
+    let (entry, facts, _) = host_choose("auto", &fold8_props, &fold8_root).unwrap();
+    assert!(entry.is_none());
+    let profile = facts.automatic_profile(&fold8_root).expect("automatic profile");
+    assert_eq!(profile.form_factor, host_device::FormFactor::FoldBook);
+    assert_eq!(profile.base.map(|b| b.name), Some("galaxy-fold7"));
+    assert_eq!(profile.base_by, "fold-family");
+    assert_eq!(profile.gpu_probe, "kgsl-adreno");
+    assert!(profile.udmabuf);
+    assert_eq!(profile.panel, Some((2504, 2256)));
+    assert_eq!(profile.panels, vec!["DSI-1:2504x2256", "DSI-2:1080x2520"]);
+    assert_eq!(profile.backend, Backend::Samsung);
+    assert_eq!(profile.ram_mib, Some(11470));
+    assert_eq!(profile.cpu_isa.short_token(), Some("armv8.3+-pac"));
+    assert_eq!(profile.backlight.as_deref(), Some("panel0-backlight:13510"));
+    assert_eq!(profile.wifi.as_deref(), Some("wlan0"));
+    assert_eq!(profile.touch, vec!["sec_touchscreen", "sec_touchscreen2"]);
+    assert_eq!(profile.soc, "SM8850");
+    assert_eq!(profile.platform, "canoe");
+
+    let defs = profile.safe_config_defaults();
+    assert_eq!(
+        defs,
+        vec![
+            "hw-backend=samsung",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "panel-fallback=2504x2256",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ]
+    );
+    // Safe defaults never inherit unsafe/device-specific table keys.
+    for forbidden in
+        ["ipsw-profile=", "panel-rotate=", "boot-args-add=", "gpu=2d", "clocks-top=", "pen=", "session-mode="]
+    {
+        assert!(!defs.iter().any(|d| d.starts_with(forbidden)), "unexpected {forbidden} in {defs:?}");
+    }
+
+    let summary = profile.summary();
+    let full_host_info =
+        format!("host-info: device=automatic takeover=untested engine=ikernel metal=required {summary}");
+    assert!(full_host_info.len() < 400, "host-info too long ({} bytes): {full_host_info}", full_host_info.len());
+    for token in summary.split(' ') {
+        assert!(token.contains('='), "bad token {token}");
+        assert!(
+            token.bytes().all(
+                |b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'.' | b'_' | b':' | b',' | b'+' | b'/' | b'-')
+            ),
+            "unsafe chars in {token}"
+        );
+    }
+    for want in [
+        "form-factor=fold-book",
+        "base=galaxy-fold7",
+        "base-by=fold-family",
+        "gpu-probe=kgsl-adreno",
+        "udmabuf=yes",
+        "panel=2504x2256",
+        "backend=samsung",
+        "haptics=treble",
+        "ram-mib=11470",
+        "isa=armv8.3+-pac",
+        "soc=SM8850",
+        "platform=canoe",
+        "panels=DSI-1:2504x2256,DSI-2:1080x2520",
+        "backlight=panel0-backlight:13510",
+        "wifi=wlan0",
+        "touch=sec_touchscreen,sec_touchscreen2",
+    ] {
+        assert!(summary.contains(want), "missing {want} in {summary}");
+    }
+
+    // When DRM panel is absent on Fold8, panel-fallback falls back to galaxy-fold7's 1968x2184@120.
+    let empty_root = tmp.at("empty");
+    std::fs::create_dir_all(&empty_root).unwrap();
+    let fold8_nodrm = facts.automatic_profile(&empty_root).unwrap();
+    assert_eq!(fold8_nodrm.panel, None);
+    assert!(fold8_nodrm.safe_config_defaults().contains(&"panel-fallback=1968x2184@120".to_owned()));
+
+    // 2. Samsung Z Flip8 (SM-F776B / b8q): FoldFlip -> galaxy-flip7 by fold-family.
+    let flip8_props = phone(&tmp, "flip8", "SM-F776B", "b8q", "canoe", "SM8850", "QTI");
+    let (_, flip8_facts, _) = host_choose("auto", &flip8_props, &empty_root).unwrap();
+    let flip8 = flip8_facts.automatic_profile(&empty_root).unwrap();
+    assert_eq!(flip8.form_factor, host_device::FormFactor::FoldFlip);
+    assert_eq!(flip8.base.map(|b| b.name), Some("galaxy-flip7"));
+    assert_eq!(flip8.base_by, "fold-family");
+
+    // 3. Redmi 12C (2212ARNC4L / earth / mt6768, issue #480): Slab, no base, non-PAC armv8.1/8.2, Mali, no udmabuf.
+    let redmi_root = tmp.at("redmi12c");
+    tmp.put("redmi12c/dev/mali0", "");
+    tmp.put("redmi12c/dev/dri/card0", "");
+    tmp.put("redmi12c/sys/class/drm/card0-DSI-1/status", "connected\n");
+    tmp.put("redmi12c/sys/class/drm/card0-DSI-1/modes", "720x1650\n");
+    tmp.put("redmi12c/sys/class/leds/lcd-backlight/max_brightness", "255\n");
+    tmp.put("redmi12c/sys/class/net/wlan0/wireless/link", "1\n");
+    tmp.put("redmi12c/sys/class/input/event3/device/name", "Goodix Capacitive TouchScreen\n");
+    tmp.put("redmi12c/proc/meminfo", "MemTotal:        3840000 kB\n");
+    tmp.put("redmi12c/proc/cpuinfo", "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics\n");
+    let redmi_props = phone(&tmp, "redmi12c", "2212ARNC4L", "earth", "mt6768", "MT6768", "MediaTek");
+    let (_, redmi_facts, _) = host_choose("auto", &redmi_props, &redmi_root).unwrap();
+    let redmi = redmi_facts.automatic_profile(&redmi_root).unwrap();
+    assert_eq!(redmi.form_factor, host_device::FormFactor::Slab);
+    assert!(redmi.base.is_none() && redmi.base_by == "none");
+    assert_eq!(redmi.gpu_probe, "mali-proprietary");
+    assert!(!redmi.udmabuf);
+    assert_eq!(redmi.backend, Backend::Treble);
+    assert_eq!(redmi.ram_mib, Some(3750));
+    assert_eq!(redmi.cpu_isa.short_token(), Some("armv8.1/8.2-nopac"));
+    assert_eq!(redmi.backlight.as_deref(), Some("lcd-backlight:255"));
+    assert_eq!(redmi.wifi.as_deref(), Some("wlan0"));
+    assert_eq!(redmi.touch, vec!["GoodixCapacitiveTouchScr"]); // stripped spaces, capped at 24 chars
+    let redmi_summary = redmi.summary();
+    for want in [
+        "form-factor=slab",
+        "base=none",
+        "base-by=none",
+        "gpu-probe=mali-proprietary",
+        "udmabuf=no",
+        "panel=720x1650",
+        "backend=treble",
+        "haptics=treble",
+        "ram-mib=3750",
+        "isa=armv8.1/8.2-nopac",
+        "soc=MT6768",
+        "platform=mt6768",
+        "backlight=lcd-backlight:255",
+        "wifi=wlan0",
+    ] {
+        assert!(redmi_summary.contains(want), "missing {want} in {redmi_summary}");
+    }
+
+    // 4. Non-Samsung book foldable (2 panels with near-square inner) and flip foldable (tall + small square cover).
+    let book_root = tmp.at("pixel-fold");
+    tmp.put("pixel-fold/dev/dri/card0", "");
+    tmp.put("pixel-fold/sys/class/drm/card0-DSI-1/status", "connected\n");
+    tmp.put("pixel-fold/sys/class/drm/card0-DSI-1/modes", "2208x1840\n");
+    tmp.put("pixel-fold/sys/class/drm/card0-DSI-2/status", "connected\n");
+    tmp.put("pixel-fold/sys/class/drm/card0-DSI-2/modes", "1080x2092\n");
+    let pf_props = phone(&tmp, "pfold", "Pixel Fold 2", "comet", "zumapro", "Tensor G4", "Google");
+    let (_, pf_facts, _) = host_choose("auto", &pf_props, &book_root).unwrap();
+    let pf = pf_facts.automatic_profile(&book_root).unwrap();
+    assert_eq!(pf.form_factor, host_device::FormFactor::FoldBook);
+    assert_eq!(pf.base.map(|b| b.name), Some("galaxy-fold7"));
+    assert_eq!(pf.base_by, "form-factor");
+    assert_eq!(pf.soc, "Tensor-G4");
+
+    // Non-Samsung book foldable on SM8750 matches galaxy-fold7 by form-factor+soc.
+    let op_props = phone(&tmp, "opopen", "CPH2551", "OP5913L1", "sun", "SM8750", "QTI");
+    let (_, op_facts, _) = host_choose("auto", &op_props, &book_root).unwrap();
+    let op = op_facts.automatic_profile(&book_root).unwrap();
+    assert_eq!(op.form_factor, host_device::FormFactor::FoldBook);
+    assert_eq!(op.base.map(|b| b.name), Some("galaxy-fold7"));
+    assert_eq!(op.base_by, "form-factor+soc");
+
+    // Non-Samsung clamshell (1080x2640 inner + 720x748 outer cover) -> FoldFlip, galaxy-flip7 by form-factor.
+    let flip_root = tmp.at("razr");
+    tmp.put("razr/dev/dri/card0", "");
+    tmp.put("razr/sys/class/drm/card0-DSI-1/status", "connected\n");
+    tmp.put("razr/sys/class/drm/card0-DSI-1/modes", "1080x2640\n");
+    tmp.put("razr/sys/class/drm/card0-DSI-2/status", "connected\n");
+    tmp.put("razr/sys/class/drm/card0-DSI-2/modes", "720x748\n");
+    let razr_props = phone(&tmp, "razr", "motorola razr", "arcfox", "taro2", "SM7450", "QTI");
+    let (_, razr_facts, _) = host_choose("auto", &razr_props, &flip_root).unwrap();
+    let razr = razr_facts.automatic_profile(&flip_root).unwrap();
+    assert_eq!(razr.form_factor, host_device::FormFactor::FoldFlip);
+    assert_eq!(razr.base.map(|b| b.name), Some("galaxy-flip7"));
+    assert_eq!(razr.base_by, "form-factor");
 }

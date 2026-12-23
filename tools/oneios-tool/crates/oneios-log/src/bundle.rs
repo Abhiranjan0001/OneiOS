@@ -16,10 +16,10 @@ use crate::redact::{fmt_counts, Engine};
 use anyhow::{anyhow, bail, Result};
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
-use oneios_common::logs::rel_path_of;
+use oneios_common::logs::{rel_path_of, GUNYAH_FILES};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Zero leaves private bundles without an application-level size cap.
@@ -181,6 +181,7 @@ fn dos_time(mtime: Option<SystemTime>) -> (u16, u16) {
 pub fn file_name_of(id: &str) -> String {
     match id {
         "session" | "xnuhost" => "xnuhost-session.log".to_owned(),
+        gunyah if gunyah.starts_with("gunyah-") => format!("{gunyah}.log"),
         other => {
             let rel = rel_path_of(other).unwrap_or_else(|_| other.to_owned());
             rel.rsplit('/').next().unwrap_or(&rel).to_owned()
@@ -190,7 +191,8 @@ pub fn file_name_of(id: &str) -> String {
 
 /// The ids a bundle without "include" asks for: the session's log, the five newest earlier sessions'
 /// `logs/xnuhost-<epoch>.log`, the update logs (`logs/update-*.log`) when there are any, and the small ones —
-/// iOS's live log, the switch, the return, the display helper, the watchdog feeder, the USB watcher. Missing
+/// iOS's live log, the switch, the return, the display helper, the watchdog feeder, the USB watcher,
+/// the last Gunyah session's four. Missing
 /// ones are named in the bundle, not an error.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum History {
@@ -200,10 +202,17 @@ pub enum History {
     All,
 }
 
+/// The Gunyah session's logs, on a phone that has run one.
+fn gunyah_ids(stage: &str) -> Vec<String> {
+    let ran = Path::new(stage).join("../oneos-ios/logs").is_dir();
+    GUNYAH_FILES.iter().filter(|_| ran).map(|f| f.0.to_owned()).collect()
+}
+
 fn default_ids(stage: &str, history: History) -> Vec<String> {
     let mut ids = vec!["xnuhost".to_owned()];
     if history == History::Latest {
         ids.extend(["ioslog", "switch", "return", "display", "watchdog", "usb"].map(str::to_owned));
+        ids.extend(gunyah_ids(stage));
         return ids;
     }
     let mut earlier: Vec<(u64, String)> = std::fs::read_dir(format!("{stage}/logs"))
@@ -230,6 +239,7 @@ fn default_ids(stage: &str, history: History) -> Vec<String> {
     updates.sort();
     ids.extend(updates);
     ids.extend(["ioslog", "switch", "return", "display", "watchdog", "usb"].map(str::to_owned));
+    ids.extend(gunyah_ids(stage));
     ids
 }
 
@@ -1103,6 +1113,21 @@ mod tests {
             ["display-hz=60", "identity-serial", "secret", "not-a-real-policy", "display-strips=3", "gpu-kgsl-ui-rb=9"]
         {
             assert!(!section.contains(forbidden), "{forbidden}: {section}");
+        }
+    }
+
+    #[test]
+    fn the_last_gunyah_sessions_logs_are_in_every_default_bundle() {
+        let stage = Stage::new("gunyah");
+        let logs = stage.root.join("oneos-ios/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("kms-session.log"), "==> Starting crosvm\n").unwrap();
+        std::fs::write(logs.join("crosvm.log"), "kms: no scanout\n").unwrap();
+        for history in [History::Legacy, History::Latest, History::All] {
+            let (inputs, missing) = stage_inputs_for_history(&stage.stage(), &[], history).unwrap();
+            let names: Vec<_> = inputs.iter().map(|i| i.name.as_str()).filter(|n| n.starts_with("gunyah")).collect();
+            assert_eq!(names, ["gunyah-session.log", "gunyah-crosvm.log"], "{history:?}");
+            assert!(missing.iter().any(|id| id == "gunyah-console"));
         }
     }
 

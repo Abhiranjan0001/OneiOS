@@ -705,7 +705,7 @@ fn parse_text_head<'a>(
 }
 
 /// True when the file's first line is an entry of `ioslog show`'s text.
-fn is_text(path: &str) -> bool {
+pub(crate) fn is_text(path: &str) -> bool {
     let mut start = Vec::new();
     let read = std::fs::File::open(path).and_then(|f| f.take(4096).read_to_end(&mut start));
     if read.is_err() || !Path::new(path).is_file() {
@@ -718,7 +718,13 @@ fn is_text(path: &str) -> bool {
 
 /// Count the entries of `ioslog show`'s text. A line that is no entry's first line belongs to the message of
 /// the entry before it.
-pub fn count_text(mut text: impl BufRead, counter: &mut Counter) -> Result<()> {
+pub fn count_text(text: impl BufRead, counter: &mut Counter) -> Result<()> {
+    each_text_entry(text, |time, process, message, raw| counter.add(time, process, message, || raw.to_string()))
+}
+
+/// Every entry of `ioslog show`'s text, in order: its time (ns), its process's name, its message and its
+/// lines as written. A line that is no entry's first line belongs to the message of the entry before it.
+pub(crate) fn each_text_entry(mut text: impl BufRead, mut f: impl FnMut(f64, &str, &str, &str)) -> Result<()> {
     let mut day_cache = None;
     let mut line_buf = Vec::with_capacity(512);
     // Reusable buffers for the entry currently being accumulated (multi-line messages).
@@ -741,7 +747,7 @@ pub fn count_text(mut text: impl BufRead, counter: &mut Counter) -> Result<()> {
         let line = String::from_utf8_lossy(&line_buf);
         if let Some((time, process, message)) = parse_text_head(&line, &mut day_cache) {
             if has_entry {
-                counter.add(cur_time, &cur_proc, &cur_msg, || cur_raw.clone());
+                f(cur_time, &cur_proc, &cur_msg, &cur_raw);
             }
             cur_time = time;
             cur_proc.clear();
@@ -759,7 +765,7 @@ pub fn count_text(mut text: impl BufRead, counter: &mut Counter) -> Result<()> {
         }
     }
     if has_entry {
-        counter.add(cur_time, &cur_proc, &cur_msg, || cur_raw.clone());
+        f(cur_time, &cur_proc, &cur_msg, &cur_raw);
     }
     Ok(())
 }

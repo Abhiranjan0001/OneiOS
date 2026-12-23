@@ -80,13 +80,24 @@ pub const BG_BACKOFF_TRAPPING_UCLAMP_MAX: u32 = 192;
 
 /// Process `comm` names (15-byte Linux task names) that always remain uncapped under background thermal backoff
 /// (including every process `kgsl_boost.rs`'s `UiClamp` may boost so `uclamp.max` never conflicts with `uclamp.min`).
-pub const THERMAL_BG_PROTECTED_COMMS: [&str; 14] = [
+pub const THERMAL_BG_PROTECTED_COMMS: [&str; 24] = [
     "backboardd",
     "SpringBoard",
     "WindowServer",
     "ikernel-gpuhost",
     "audiomxd",
     "mediaserverd",
+    // Now Playing, Live Activities and media producers also run unboosted helper threads.
+    "MediaRemoteUI",
+    "mediaremoted",
+    "WidgetRenderer_",
+    "chronod",
+    "MobileSafari",
+    "com.apple.WebKi",
+    "cameracaptured",
+    "Camera",
+    "coreaudiod",
+    "avconferenced",
     "launchd",
     "xnuhost",
     "UIKitSystem",
@@ -465,7 +476,7 @@ mod tests {
 
         // Background daemons at nice >= 0 with no uclamp.min boost are eligible.
         assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 0, 0, "searchd"));
-        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 10, 0, "cameracaptured"));
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 10, 0, "photoanalysisd"));
         assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "biomed"));
 
         // Realtime, negative nice (foreground apps -4 / compositor -8), boosted threads, and protected procs are never eligible.
@@ -474,6 +485,7 @@ mod tests {
         assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, -8, 0, "backboardd"));
         assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, 0, 512, "searchd"));
         for protected in THERMAL_BG_PROTECTED_COMMS {
+            assert!(protected.len() <= 15, "{protected} exceeds Linux comm");
             assert!(
                 !is_thermal_bg_backoff_eligible(SCHED_OTHER, 0, 0, protected),
                 "{protected} must never be background-throttled"

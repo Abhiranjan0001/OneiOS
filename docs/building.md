@@ -15,6 +15,10 @@ runtime package; this does not change standard release defaults.
 
 ## Build from one CLI
 
+Git keeps shell scripts, compiler wrappers, patch series and Dockerfiles at LF even
+when a shared checkout has `core.autocrlf=true`. The edk2 virtio patch keeps the
+original CRLF context required by its target. Leave its line endings intact.
+
 Build the host tool once, then run the complete flow from a OneiOS checkout:
 
 ```sh
@@ -34,7 +38,7 @@ $T build kernel --profile 24B156 --out cli
 $T build runtime out/stage-24B156
 $T build guest all --build 24B156
 $T build guest nativemetal test                      # UniXNU/NativeMetal Rust workspace + xnuhost VirtGpuChannel tests
-$T build guest metal --device iPad17,3 --build 24C69 --metal-runtime nativemetal   # V2 for the Tab S9 (its default: rt)
+$T build guest metal --device iPad17,3 --build 24C69 --metal-runtime nativemetal   # V2 for the Tab S9 (the default; `--metal-runtime rt` builds the Reims backup)
 $T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
 $T build helpers core
 $T build ikernel                                   # native runtime binaries (rust + gpuhost)
@@ -294,7 +298,9 @@ scripts/bg.sh kernel-hosted env HOSTED_OUT=me kernel/build-hosted.sh
 ```
 
 - **Linux** (x86_64 or arm64): stock clang plus xnu-linux-toolchain's ld64, mig and iig, set up by the script into
-  `out/toolchain` (no root; bubblewrap for the `/usr/bin` shims). Packages: [kernel/README.md](../kernel/README.md).
+  `out/toolchain` (no root; host shims on the local toolchain PATH). Packages: [kernel/README.md](../kernel/README.md).
+  For Linux iOS user-space builds, the default compiler is the first of `/usr/bin/clang` or `clang` on PATH
+  that accepts `-fno-objc-msgsend-selector-stubs` for arm64e iOS. Set `IOS_CLANG` to override it.
 - **macOS 27**: Xcode's clang and iphoneos SDK at `/Applications/Xcode.app` (`XCODE_APP=` for another place) and
   Homebrew's `cmake ninja unifdef llvm lld` (installed when missing). The pin is Xcode 27.2 (the Mac build host since 2026-11-12); `ALLOW_XCODE=1` builds
   with another. No container, no Linux toolchain.
@@ -443,7 +449,7 @@ oneios-tool build package 0.1.0-dev      # -> out/release/oneios-runtime-0.1.0-d
                                   #    --with-gunyah (or WITH_GUNYAH=1, optional GUNYAH_BIN=PATH) requires bin/oneios-gunyah
                                   #    and lib/gunyah's crosvm, firmware and host modules (oneios-tool build gunyah host),
                                   #    and emits "gunyah_runner": "bin/oneios-gunyah" in runtime.json (omitted when absent);
-                                  #    CI and scripts/release/release.sh package with --with-gunyah by default;
+                                  #    CI and oneios-tool release package with --with-gunyah by default;
                                   #    OUT_DIR=DIR KERNEL_DIR=DIR for another output and kernel (relative: from the current folder)
                                   #    METAL_DIR=DIR (userland/metal/build.sh's output) CAMERA_DIR=DIR (userland/camera/build.sh's):
                                   #    the iOS plug-ins as lib/guest/, which the phone's Make iOS image seeds (releases.md)
@@ -555,6 +561,18 @@ prlimit --nofile=1024:1024 -- cargo test --locked --manifest-path runtime/ikerne
 
 ### Native runtime (`build ikernel` and `phone ikernel`)
 
+For a standalone Mac guest, `ikernel --root DIR --casefold-volume /Users/darwin/Fold /guest/program`
+can publish a separate mount identity for an existing Linux casefold directory.
+All parents must be ordinary, case-sensitive directories. This option never changes
+host flags. The default path and attribute queries already report per-directory
+case sensitivity. See [Mac casefold volumes](../runtime/ikernel/PORTING.md#mac-casefold-volumes).
+
+On hosts known to permit `openat2`, `ikernel --root DIR --direct-lookup /guest/program`
+allows [symlink-free direct lookup](../runtime/ikernel/PORTING.md#optional-direct-mac-lookup)
+for a Mac guest's writable trees. Omit this flag under older Android syscall
+filters. It is off by default. Directory handles on sealed macOS System already
+reuse their canonical names for bulk listings and directory changes.
+
 `oneios-tool build ikernel [TARGET...]` builds the native iOS runtime artifacts into one output folder (default
 `out/ikernel`, override `--out DIR`), sharing caches under `out/ikernel-cache` and using all available CPUs by default
 (`oneios-tool --jobs N build ikernel` or `JOBS=N` limits them).
@@ -565,7 +583,8 @@ oneios-tool build ikernel all --skip gpu                         # standard targ
 oneios-tool build ikernel fwprep                                 # Rust oneios-fwprep -> bin/fwprep (Android) + host/fwprep
 oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
-oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle]
+oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac]
+oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS SDK host) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
 ```
 
@@ -574,11 +593,11 @@ oneios-tool build ikernel ref [--src DIR]                        # C++ reference
 | `rust` | Rust `runtime/ikernel` (`aarch64-linux-android`, static) | `bin/ikernel` |
 | `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
 | `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
-| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench` with `--guest-parts`. Omitting the option selects all ten. Linux uses the xtool SDK and embeds source for four Metal tests. | Signed guest files under `guest/` in root layout, benchmark pair under `bench/` |
-| `gpu` | Reims `35ae0d81`, Metal2Vulkan `13d88d6e`, libadrenotools and Mesa Turnip from iDroid’s `gpu/sources.lock` and ordered `gpu/patches/*/series` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
+| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench` with `--guest-parts`, plus macOS-host-only `audio-mac,dns-mac,mac-input`. Omitting the option selects the eleven iOS parts. Linux uses the xtool SDK and embeds source for six Metal tests. | Signed guest files under `guest/` (iOS) and `guest-mac/` (macOS) in root layout, benchmark pair under `bench/` |
+| `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on a macOS host) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, optional `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
-On Linux, `metaltri`, `metalsurf`, `metalfetch` and `metalblur` carry the pinned
+On Linux, `metaltri`, `metalsurf`, `metalfetch`, `metalblur`, `metalroute` and `metalxr` carry the pinned
 `metaltri.metal` source in `__DATA,__oneios_msl`. The guest compiles it with Metal when
 the test runs. Xcode is unnecessary for this build. Set `IOS_METALLIB=FILE` to use
 an offline library instead. macOS retains the `xcrun` build. These tests need a
@@ -600,7 +619,7 @@ An unfiltered guest build without an NDK skips the Android peer with a notice.
 in the build output for `phone ikernel netbench` and is excluded from the runtime package.
 
 The [iDroid submodule and source pins](references.md#native-runtime-reference-pin) select
-`c554e1d05e7e70794c91dd455c6fee82175e46c1` for `ref`, `fwprep --fwprep-ref`, upstream guest
+`b39c8ec716758af8b3411661f9b7532823b4cc27` for `ref`, `fwprep --fwprep-ref`, upstream guest
 sources and the native GPU stack. A combined build extracts the exact revision once
 with `git archive`, ignoring working edits. The builder tries `IDROID_REF`,
 `external/ikernel-oneios`, `out/ref/idroid` and finally `out/ikernel-cache/idroid.git`, fetching missing
@@ -623,7 +642,10 @@ An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebui
 ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
 The native runtime also carries the signed V54 DNS, audio, camera, GPS, Ultra layout
 helper and [OneiOS companion](../userland/OneiOSApp/README.md) in
-`lib/guest/ikernel/24B156/`. If a prebuilt has no guest kit, packaging builds the
+`lib/guest/ikernel/24B156/`. If `out/ikernel/guest-mac/` is present with validated macOS
+guest bundles (`reims-graphics.bundle`, `iDroidAudio.driver`, `idroid-dns`, optional
+`idroid-mac-input`), runtime staging copies them into `lib/guest-mac/` without touching
+`lib/guest/`; Linux-only builds omit `lib/guest-mac/` without error. If a prebuilt has no guest kit, packaging builds the
 kit from source. Older kits may omit the layout helper or the companion. Release
 checks require both. A partial app bundle or an invalid identity stops packaging.
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
@@ -642,13 +664,40 @@ in addition to the stable targets. On Linux run
 pkg-config, Bison, Flex, glslangValidator >= 12.2, Meson >= 1.7, and Mesa's Mako, PyYAML and packaging
 dependencies. Then run `IKERNEL_DIR="$PWD/out/ikernel" oneios-tool build package --with-ikernel VERSION`.
 [Release CI](releases.md#ci-and-releases) verifies the guest checksums across that transfer. A local
-`scripts/release/release.sh VERSION --skip-tests --build-only` also needs the native GPU prerequisites
+`oneios-tool release VERSION --skip-tests --build-only` also needs the native GPU prerequisites
 unless given a complete `IKERNEL_DIR`. The hosted plug-ins have their own prerequisites in section 9.
 
 For a **standalone, headless** run beside One UI, use `phone ikernel stage` and `prepare-root`.
 These use `/data/local/tmp/oneios/ikernel/root` and the `oneios_ikernel` cgroup. The standalone default
 IPSW targets iPhone14,7. For an installed iPhone18,2 takeover root, use [section 6](#6-on-the-phone).
 Every `phone ikernel` command requires an explicit adb serial even with a single device attached.
+
+For a separate **macOS 27.2.1 (`MacBookAir10,1`, `26B131`)** root alongside iOS 27 (without touching
+`/data/local/tmp/oneios/ikernel-root` or `image/`), build the macOS guest bundles on a macOS host and
+prepare the root on the phone:
+
+```sh
+# On a macOS host with Xcode / macOS SDK:
+oneios-tool build ikernel gpu --gpu-parts bundle-mac
+oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input
+
+# On a host connected to the phone (requires staged bin/fwprep and bin/ikernel):
+export ANDROID_SERIAL=SERIAL
+oneios-tool phone ikernel prepare-macos \
+  [--ipsw PATH_OR_URL] \
+  [--root /data/ikernel-macos-root] \
+  [--scratch /data/ikernel-macos-scratch] \
+  [--guest-mac out/ikernel/guest-mac] \
+  [--force]
+
+# Switch the next takeover session to macOS (and back to iOS 27):
+oneios-tool phone conf set ikernel-root=/data/ikernel-macos-root
+oneios-tool phone conf set ikernel-scratch=/data/ikernel-macos-scratch
+oneios-tool phone switch
+# Back to iOS 27:
+oneios-tool phone conf unset ikernel-root
+oneios-tool phone conf unset ikernel-scratch
+```
 
 ```sh
 export ANDROID_SERIAL=SERIAL
@@ -671,6 +720,17 @@ oneios-tool phone ikernel stop
 ```
 
 The standalone comparison has host tests. [Boot 40](#native-phone-validation) used the OneOS switch.
+
+For a standalone Rust iKernel boot, you can optionally restrict specific guest programs to performance
+or efficiency cores. Pass exact, case-sensitive executable basenames separated by commas after `--`.
+
+```sh
+oneios-tool phone ikernel boot -- --p-cores SpringBoard,backboardd --e-cores analyticsd
+```
+
+`--p-cores` takes precedence if a name occurs in both lists. Each selection needs at least two allowed
+CPUs in that cluster. Omit both options on the next boot to use normal scheduling. OneOS takeover
+does not set either option. See [CPU selection at exec](port-handoff/idroid-exec-cores.md).
 
 ### Shared objects: the link rule and the NEEDED check
 
@@ -1148,7 +1208,9 @@ See [native startup](native-runtime.md#first-switch-and-loader-check) for the pr
 
 #### Native iOS storage
 
-In OneOS select **iOS → On this phone → iOS storage** in iKernel mode.
+In OneOS select **iOS → On this phone → iOS storage**. With every engine it shows what the iOS image, its data, the
+runtime, the Gunyah guest and old files use, and deletes the old ones you tick
+([../app/docs/oneios.md](../app/docs/oneios.md)). In iKernel mode, **Change how much space iOS can use** opens the size.
 Choose automatic sizing or enter a total in whole GiB. The host CLI uses the same setting.
 
 ```sh
@@ -1185,7 +1247,9 @@ missing directory. Rebuilding the image preserves the existing native root.
 
 **Normal updates need no host tool.** Install the new runtime in OneOS and switch to
 iKernel. Before stopping Android, the switch updates the default 24B156 root with
-the matching Reims bundle, DNS, audio, camera, GPS and AirPlay settings. It also
+the matching Reims bundle, DNS, audio, camera, GPS and AirPlay settings. It seeds
+[ReplayKit AVC](port-handoff/fwprep.md#replaykit-recording-on-updated-roots) on
+fresh and upgraded roots unless the guest already chose a recording codec. It also
 [restores the seven parked wallpaper providers](userland.md) and refreshes
 LaunchServices registration on the next boot when a provider moves. It checks
 the V54 tree and avoids custom roots. Island controls and SAPD remain opt-in.
@@ -1229,6 +1293,19 @@ iOS page. The hosted image still reports 24B156. If iOS asks to finish setup,
 follow the prompts without erasing the phone. Check your photos, documents,
 app data and preferences, then launch OneiOS. The two copies have independent
 data after the switch. **Remove the iOS files** deletes both installations.
+
+**Delete the old copy.** When iOS 27.3 works, OneOS's iOS page shows **Delete the old iOS 27.2.1 copy** with the
+space it uses. It deletes the old system, its disk and its copy of the iOS data; there is no way back to 27.2.1
+afterwards without a new download. The same from a root shell on the phone:
+
+```sh
+oneios-tool phone ikernel old-v54 --local /data/local/tmp/oneios            # reports "old iOS 24B156 BYTES"
+oneios-tool phone ikernel old-v54 --local /data/local/tmp/oneios --remove   # deletes it
+```
+
+It refuses while iOS runs, when the selected system is not a whole 24C69, and after an interrupted exchange
+(host-tested only).
+
 For phone validation, look
 for `iKernel: installed 24C69`, a successful switch and `BootedOSVersion = 24C69`
 in the iOS log, then check the migrated data and return to One UI.
@@ -1488,6 +1565,15 @@ to replace only the V54 profile and ISP. This leaves preferences, registry, iden
 launch jobs alone. Take a `phone ikernel backup --out DIR` before staging. A first-time
 installation needs the full sync below.
 
+Full sync and camera-only sync rebuild the profile from the saved original.
+A runtime guest update also regenerates it during `phone ikernel prepare-v54`.
+If the HAL is busy, preparation keeps the previous camera profile. Retry the
+camera-only command when the HAL is available. Both sync paths keep the firmware
+microphone presets and stereo support when the driver includes the microphone FIFO.
+The duplicated mono input has no cinematic microphone array. The `cam3` refresh
+applies this correction to existing 24B156 and 24C69 roots.
+Set `ONEIOS_IKERNEL_MIC=0` in the preparation or sync environment to omit it.
+
 For a [provider-only update](port-handoff/boot39-camera.md) on an existing compatible runtime,
 select `--guest-parts camera` and use just `--camera-provider` in the sync above. This stages
 the signed ISP.mediacapture with the V54 profile, including the rear secondary stream configuration.
@@ -1495,6 +1581,10 @@ The migration repairs rear stream references and removes stale zoom calibration 
 the user's camera settings. Retry a concurrent preference change after the writer exits. If you
 also changed the host bridge, stage matching `xnuhost`, `oneios-camera` and `camctl` binaries while stopped.
 See [camera routing](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).
+
+On SM-S948, install the matching ISP and V54 profile together. The rear wide
+Photo preview and fixed-rate video need distinct HAL requests even at the same
+nominal Fig dimensions and rate. A normal runtime preparation supplies both.
 
 `sync-v54 --camera-lenses auto` reads the installed HAL inventory when supported.
 Only an SM-S928 without inventory support falls back to the recorded S24 Ultra map.
@@ -1763,6 +1853,10 @@ lock were outside both gestures. The updated CLI was host-tested on those saved 
 For the experimental native USB transport, stage the matching runtime and both session scripts.
 See [USB mux alongside adb](usb.md) for the `usb-mux.on` marker, prerequisites, validation and rollback.
 
+With matching host and Android tools, `oneios-tool phone ikernel rebuild-icons`
+moves a stopped V54 [icon cache](userland.md#persistent-icon-recovery) out of the
+guest. Use `--restore` while stopped to roll back.
+
 For repeated ClockPoster ambient descriptor crashes on V54, stop iOS and run
 `oneios-tool phone ikernel repair-ambient-clock` before the next switch. Save the printed
 backup path. See [ambient clock recovery](userland.md#ambient-clock-recovery) for checks and rollback.
@@ -2010,7 +2104,7 @@ $S/runtime/bin/oneios-tool image sapd-place --stage $S --out DIR --kit KITDIR  #
   `corefp-kit`, `conf`, `boot`) and then `@@PATCHES done: N items, A applied, M missing, U unknown`, which is what
   proves it ran; `@@PATCHES error: WHY` (exit 1) for an unreadable stage, exit 3 for a wrong command line. The `conf`
   item names the file each kill-switch came from, with xnuhost's precedence (the last file's line wins, `boot-args`
-  beats `boot-args-add`).
+  beats `boot-args-add`). A disabled SAPD sidecar or overlay also marks `conf` missing.
 - **`image addon-merge --stage STAGE --out DIR [--replace]`**: the staged runtime's boot add-on (`runtime/kernel/<build>/gpuaddon`,
   else `runtime/kernel/gpuaddon`) reaches an image set that already has its own `kernel.kc.gpuaddon`. A member the
   sidecar lacks is added, the sidecar's own members are kept in their order, and a member both hold differently is
@@ -2166,7 +2260,8 @@ reads it, [a56-gpu.md](a56-gpu.md) 2), `displayctl test`,
 Each tool's README has its exact commands and what a pass looks like. **None of this has run on the phone yet.**
 
 **Which phone xnuhost thinks it is on:** `oneios-tool phone status` prints `host: NAME (...), matched by
-ro.product.model=...; defaults: ...` (or `host: unknown phone (...)`), and `bridgectl host` on the phone the same with the
+ro.product.model=...; defaults: ...`, `host: automatic (untested), engine=ikernel metal=required` for an
+unlisted model and codename, or `host: unknown phone (...)` for incomplete facts. `bridgectl host` shows the
 whole table; xnuhost's log has the line at its start. On another phone the defaults of its row in
 `runtime/bridges/hw/host_device.rs` apply ([hardware.md](hardware.md) 7h); `--host-device none` (or
 `ONEIOS_HOST_DEVICE=none` for the ctl tools) runs today's defaults, `--host-device NAME` forces a row.
@@ -2366,17 +2461,52 @@ plug-ins occupy `kernel/` and `lib/guest/`; 24A446 occupies their `24A446/` subd
 not skip the package checks. The stricter local SAPD preflight rejects incomplete kits; see
 [the SAPD build notes](sapd.md) for which files are checked.
 
-`scripts/release/release.sh VERSION [--build-only]` (run under `scripts/bg.sh`) builds the same files on the build
-machine, runs CI's checks and the host tests in parallel, and publishes the release without waiting for the
-runners. Its runtime carries the Metal plug-in and the capture plug-in, built from HEAD in the runtime lane
+`oneios-tool release VERSION --skip-tests [--build-only]` builds the release on the build machine and runs
+package and signing checks. The APK, runtime preparation, SAPD kit, and Gunyah build lanes run concurrently
+and reuse the host CLI. Packaging waits for Gunyah where required and does not run if its build fails.
+Release defaults to the available CPU count; use `--jobs N` to limit build workers. Concurrent lanes split
+the budget, and newly-started commands reuse the capacity of finished lanes. A running command keeps the
+budget it started with. Gunyah's crosvm, EDK2, and host modules build in separate work directories.
+A foreground terminal shows a live summary and one row per lane. The rows shorten to the terminal width, so a
+portrait SSH session can show the current stage, known percent, elapsed time, and failures without wrapping.
+Failures show a short reason and block release finalization; independent lanes can finish.
+Full compiler output stays in `out/release-local/VERSION/logs/`; use `--progress text` to stream it instead.
+For a background job, use `scripts/bg.sh` and plain-text logs. Use `--build-only` to generate the assets and
+linked release notes without uploading them. The runtime
+carries the Metal plug-in and the
+capture plug-in, built from HEAD in the runtime lane
 (`userland/metal/build.sh`, `userland/camera/build.sh`; `--metal-dir DIR` takes a built one, `--no-metal` leaves them
 out), and the Galaxy A56's GPU plug-ins (`userland/metal-amd`, or `--metal-amd-dir DIR`, `--no-metal-amd`: releases.md); CI's runtime has neither, so a phone-made image with a CI runtime composites on the CPU. It signs the APK with the debug key CI uses, `secrets/oneios-debug.keystore`, which is git-ignored (releases.md,
 "Releasing from a build machine" and "The debug key").
+For a local Gunyah host build, install the pinned Rust toolchain and targets before the first release:
+
+```sh
+rustup toolchain install 1.85.1 --profile minimal --target aarch64-linux-android,aarch64-unknown-none-softfloat
+```
+
+Release preflight checks these targets before starting any build lanes. It does not install them automatically.
+An APK-only release, an explicit prebuilt Gunyah host, or a release without Gunyah does not require this preflight.
+
+On Arch Linux and derivatives such as CachyOS, the CLI checks the selected Gunyah build tools before starting.
+For a local firmware, host-module, or guest-kit build it lists the missing packages and asks before running
+`sudo pacman -S --needed`. CI and non-interactive shells get the manual command instead; the CLI never installs
+packages without confirmation. A cached or prebuilt Gunyah host skips the host dependencies, but not checks for
+explicitly requested EFI loaders or a native kernel seed. A custom `CLANG_BIN` must already contain the full
+CLANGPDB toolchain. When building host modules, Docker must also be running and accessible to the current user.
+The CLI checks this but does not start the service or grant Docker permissions.
+
+The firmware build parallelizes submodule fetches and BaseTools within its job budget. See [Gunyah build
+logs](gunyah.md#the-build-in-order) if a checkout is slow or interrupted.
+
+The release runtime supplies the Gunyah host files. `oneios-tool build all --profile BUILD --with-gunyah-guest-kit`
+also builds that build's native template and the EFI loaders for [on-phone guest setup](gunyah.md#on-phone-setup-with-the-guest-kit).
+Without the guest kit, use the [manual Gunyah staging instructions](gunyah.md#the-build-in-order).
+
 `oneios-tool build package VERSION` builds the phone's `bin/oneios-tool` with `ONEIOS_VERSION=VERSION`: its `serve` hello's
 `tool` is the release's version (up to v0.1.16 every release said the crate's `0.1.0`; issue 75).
 The first release is [`v0.1.0`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.0) (2026-11-10).
 
-**The SAPD kit lane.** `scripts/release/release.sh VERSION` also builds and publishes the SAPD kit the phone fetches
+**The SAPD kit lane.** `oneios-tool release VERSION` also builds and publishes the SAPD kit the phone fetches
 without a PC, as a lane of its own with its log in `out/release-local/VERSION/logs/kit.log`. The lane calls
 `oneios-tool build kit VERSION --out out/release-local/VERSION/files --work out/release-local/VERSION/kit`, which
 runs the existing builders (`build guest sapd --component ios,inject` for the phone signer and the inject and
@@ -2672,6 +2802,43 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+`fwprep data`, `fwprep job`, `phone ikernel prepare-v54` and `phone ikernel sync-v54`
+share the [screen recording preference](userland.md#screen-recording). No image rebuild
+is required for an existing default root. The same stopped-root refresh restores
+[missing media services](port-handoff/fwprep.md#screen-service-repair) from the
+original launchd cache. Offline Data and job preparation reclaim
+[retired boot directories](port-handoff/fwprep.md#retired-boot-directories).
+Use these commands on stopped roots only. `fwprep locale -root DIR -locale en_GB`
+also updates the [stock iPhone 14 sales region](port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile).
+Mac registry refresh [repairs the original generated APFS UUIDs](port-handoff/fwprep.md#mac-volume-identifiers).
+On Mac roots, Data and job preparation also seed [desktop preferences](port-handoff/fwprep.md#mac-desktop-preferences).
+With the updated kernel, run `out/ikernel/host/fwprep job -root DIR` on a stopped
+Mac root to restore [Shortcuts action listeners](port-handoff/fwprep.md#mac-shortcuts).
+
+The Rust [firmware preparer](port-handoff/fwprep.md) validates DeviceTree padding,
+IPSW sections, APFS extents and the bounds of each cache slide table and mapping.
+`out/ikernel/host/fwprep registry -root DIR`
+repairs missing or corrupt registries from the retained DeviceTree. A successful refresh
+invalidates stale MobileGestalt files. An up-to-date root keeps its regenerated caches.
+
+The [iDroid source update](https://github.com/tiann/iDroid/compare/60710777...40914818)
+supplies the C++ reference and the [native graphics stack](port-handoff/gpu-patches.md).
+From `tools/oneios-tool`, run
+`cargo test --locked -p oneios-tool metal_ikernel_patches_carry_cc_widget_and_clock_fixes`
+to check the order, names and source markers of the eight userland Metal2Vulkan patches.
+`oneios-tool build ikernel guest --guest-parts tests` also builds `metalrecord`,
+`necpclaim`, `abi-necpclaim`, `abi-sendcontrol`, `abi-sockopt` and `abi-exec_pipe`.
+The build provides the Darwin 27 declarations missing from SDK 26.5. Run the signed
+programs on a staged guest to check results. Cross-compilation alone checks linkage.
+
+`oneios-tool image patches --stage DIR` retains the 16-row format. Its `conf` row
+includes `sheng-gpu-addon=0` and service sources staged with `--disable-sapd`.
+See [native service checks](sapd.md) for the expected rows before and after a kit is staged.
+
+Native `phone ikernel prepare-v54` and `sync-v54` select the microphone profile
+from the installed or incoming audio driver. See [phone setup](#6-on-the-phone).
+Offline `fwprep camera -microphone` still preserves the original firmware entry.
+
 `oneios-tool build guest sapd --component host,ios` builds both binaries without fetching storefront assets.
 Use `--unicorn-tarball FILE` for a local copy of the pinned Unicorn 2.1.4 source archive. Both source builds
 use the same verified archive. `--unicorn-src DIR` sets the extraction directory (default `out/unicorn-src`).
@@ -2727,12 +2894,18 @@ The GPU builder tests also check the Mesa patch list. Rebuild both native parts 
 [Reims pressure checks](port-handoff/s26-compile.md). A prebuilt `TURNIP`
 override skips compiling the patched driver.
 
+The offline command `out/ikernel/host/fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]`
+uses the saved firmware profile. Include `-microphone` only with a microphone-capable guest audio driver.
+
 For fresh native iPhone roots, `oneios-tool build ikernel fwprep` builds host and Android tools
-with the v27 launchd policy. For an offline copy of a v14 through v26 iPhone root,
+with the v31 launchd policy. For an offline copy of a v14 through v30 iPhone root,
 `out/ikernel/host/fwprep job -root DIR` updates the cache in place using its stock backup.
 Keep the previous cache, disabled plist and prune stamp together for rollback. For an existing
 takeover root, rebuilding the host CLI and running `phone ikernel sync-v54` also refreshes baseband
 metadata. Staging a new DNS helper requires the matching [guest build](#native-runtime-build-ikernel-and-phone-ikernel).
+
+Use `oneios-tool phone ikernel rebuild-icons [--restore]` for
+[persistent icon recovery](userland.md#persistent-icon-recovery) with iOS stopped.
 
 Use `oneios-tool phone ikernel storage --json` for the [native capacity](#native-ios-storage)
 in bytes. The phone tool measures the stopped root and iKernel reads that record at launch.
@@ -2888,6 +3061,9 @@ oneios-tool ioslog keyboard data.img [--detail] [-o FILE]           # the keyboa
 oneios-tool ioslog haptics data.img [--detail] [-o FILE]            # the path of a haptic, step by step (feedbacks asked, the engine,
                                                                     #   the server, the Actuator's chain, level and device): the first
                                                                     #   step with a 0 is where it stops (README.md "haptics")
+oneios-tool ioslog appleid ioslog.txt xnuhost.log [--json] [--detail]  # where an Apple ID sign-in stopped: the steps in order,
+                                                                    #   every error's code chain and meaning, the kernel's
+                                                                    #   `ikernel: appleid:` lines (README.md "appleid")
 oneios-tool ioslog save data.img out/session.logarchive             # the .logarchive the manual steps made
 oneios-tool image apfs-checkpoints data.img                         # the store's checkpoints: which pass the checks, and why the others do not
 oneios-tool image apfs-check out/image/20F66/os.img [PATH] [-v]       # every compressed file as iOS reads it: exit 1 names the ones it cannot
@@ -2931,6 +3107,13 @@ pressure as jetsam kills. The GPU row includes `gpu-host:` output and the superv
 The summary also shows the first GPU host allocation failure even if an earlier pipeline error
 appears in that row. Check the child's status before interpreting xnuhost exit 4. iKernel also
 returns that code when the GPU host exits.
+
+For native iOS, inspect the first watchdog kill, abort and breakpoint in the
+selected window. In [#469](https://github.com/akshaynexus/OneiOS/issues/469)
+the Settings watchdog and launchd abort occurred over 17 minutes apart.
+`log summary --json` gives separate deaths and preserves launchd's failing
+exit alongside the session status. It does not count a breakpoint alone as
+a death. See [the summary guide](../tools/oneios-tool/README.md) for clean shutdown.
 
 ```sh
 oneios-tool log summary xnuhost.log                 # the last boot (--all: every boot)

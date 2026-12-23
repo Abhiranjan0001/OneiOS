@@ -56,6 +56,61 @@ static id oneios_transport_ports(id self, SEL cmd) {
   if ([ports isKindOfClass:[NSSet class]]) return [NSSet setWithObject:@"PortTypeBack"];
   return @[@"PortTypeBack"];
 }
+// The graph sees the physical frame on its wide source. Its optical base must
+// follow the delivered lens, otherwise BW crops an already-telephoto image as
+// though it came from the wide sensor.
+static float oneios_mux_camera_base_zoom(float base, uint32_t role) {
+  if (role == ONEIOS_ROLE_TELE3) return base * 3.0f;
+  if (role == ONEIOS_ROLE_TELE5) return base * 5.0f;
+  if (role == ONEIOS_ROLE_FRONT) return base * ONEIOS_FRONT_UI_BASE_ZOOM;
+  return base;
+}
+typedef float (*OneIOSStreamBaseZoom)(id, SEL);
+static OneIOSStreamBaseZoom oneios_original_stream_base;
+static OneIOSStreamBaseZoom oneios_original_stream_base_after_gdc;
+
+static float oneios_graph_stream_base(id stream, float base) {
+  // CameraUI's front "1x" is 1.585x of the iPhone front sensor. The S26 front
+  // sensor's native field already matches that 1x view, so make the graph treat
+  // 1.585 as its base instead of cropping the native stream by 1.585.
+  if ([@"PortTypeFront" isEqual:oneios_still_get(stream, "portType")])
+    return oneios_mux_camera_base_zoom(base, ONEIOS_ROLE_FRONT);
+  uint32_t role = __atomic_load_n(&g_oneios_mux_frame_role, __ATOMIC_RELAXED);
+  if ((role != ONEIOS_ROLE_TELE3 && role != ONEIOS_ROLE_TELE5) ||
+      ![@"PortTypeBack" isEqual:oneios_still_get(stream, "portType")]) return base;
+  return oneios_mux_camera_base_zoom(base, role);
+}
+
+static float oneios_stream_base(id self, SEL cmd) {
+  return oneios_graph_stream_base(self, oneios_original_stream_base(self, cmd));
+}
+
+static float oneios_stream_base_after_gdc(id self, SEL cmd) {
+  return oneios_graph_stream_base(self, oneios_original_stream_base_after_gdc(self, cmd));
+}
+
+static void oneios_install_stream_base_zoom(void) {
+  Class stream = objc_getClass("BWFigVideoCaptureStream");
+  if (!stream) return;
+  @synchronized ((id)stream) {
+    if (oneios_original_stream_base) return;
+    Method base = class_getInstanceMethod(stream, sel_registerName("baseZoomFactor"));
+    Method gdc = class_getInstanceMethod(stream, sel_registerName("baseZoomFactorAfterGDC"));
+    const char *baseType = base ? method_getTypeEncoding(base) : NULL;
+    const char *gdcType = gdc ? method_getTypeEncoding(gdc) : NULL;
+    if (!baseType || !gdcType || strcmp(baseType, "f16@0:8") || strcmp(gdcType, "f16@0:8")) return;
+    oneios_original_stream_base = (OneIOSStreamBaseZoom)method_getImplementation(base);
+    oneios_original_stream_base_after_gdc = (OneIOSStreamBaseZoom)method_getImplementation(gdc);
+    if (!oneios_original_stream_base || !oneios_original_stream_base_after_gdc) {
+      oneios_original_stream_base = NULL;
+      oneios_original_stream_base_after_gdc = NULL;
+      return;
+    }
+    method_setImplementation(base, (IMP)oneios_stream_base);
+    method_setImplementation(gdc, (IMP)oneios_stream_base_after_gdc);
+  }
+}
+
 // A primary-stream change stalls still capture until BW receives a sample
 // from the new source node. On our multiplexed stream that sample will
 // always arrive on Back. Use the selector's client zoom before the scaler
@@ -80,6 +135,7 @@ static id oneios_select_master(id self, SEL cmd, id current, id stats, float zoo
   return oneios_original_master(self, cmd, current, stats, zoom, flash, mode, stationary, objects, controls);
 }
 static void oneios_install_transport_ports(void) {
+  oneios_install_stream_base_zoom();
   Class selector = objc_getClass("BWBravoStreamSelector");
   if (selector) @synchronized ((id)selector) {
     SEL sel = sel_registerName("recommendMasterStreamUsingCurrentMasterStream:frameStatisticsByPortType:"

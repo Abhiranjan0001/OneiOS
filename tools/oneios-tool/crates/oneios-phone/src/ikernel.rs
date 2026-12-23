@@ -13,6 +13,7 @@
 //! - `prepare-v54`: verify the takeover root, or create it once from the verified 24B156 image while One UI runs.
 //! - `upgrade-v54`: prepare an independent V54 root and disk from pinned firmware, retaining the source Data tree.
 //! - `update-v54`: OneOS's on-device 24B156 to 24C69 update. Select the new pair without starting iOS.
+//! - `old-v54`: report or delete the installation `update-v54` replaced, once 24C69 is installed and whole.
 //! - `run PROGRAM [ARGS]`: one guest program (iDroid's scripts/run.sh), its output printed and kept as a log.
 //! - `boot`: `/sbin/launchd` in the background (iDroid's scripts/boot.sh), log `ikernel`. Headless: One UI's display
 //!   is not touched (taking the screen over is the existing `phone switch` path's alone).
@@ -33,7 +34,7 @@
 use crate::adb::{last_lines, Adb};
 use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
-use oneios_fwprep::data::{airplay_clock_default, AIRPLAY_PREFS};
+use oneios_fwprep::data::{airplay_clock_default, replaykit_codec_default, AIRPLAY_PREFS, REPLAYKIT_PREFS};
 pub use oneios_fwprep::launchd::DNS_UDP_MARKER;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -43,6 +44,7 @@ mod clockcheck;
 mod home;
 mod mercury_cache;
 mod netbench;
+mod prepare_macos;
 mod prepare_v54;
 mod transitions;
 
@@ -116,6 +118,15 @@ pub enum CameraLenses {
 pub enum Command {
     /// Quarantine the generated ambient ClockPoster cache after repeated missing-descriptor crashes (iOS stopped).
     RepairAmbientClock,
+    /// Move the stopped V54 guest's icon cache aside so iOS can rebuild it on the next boot.
+    RebuildIcons {
+        /// Put the saved cache back, preserving a replacement if iOS generated one.
+        #[arg(long)]
+        restore: bool,
+        /// Run in the installed phone tool.
+        #[arg(long, hide = true)]
+        local: bool,
+    },
     /// Park takeover Mesa and Reims caches for a cold boot, or restore them after return.
     ColdGpuCache {
         /// Put the original caches back and retain the test caches separately.
@@ -177,6 +188,15 @@ pub enum Command {
         /// Only identify the installed build. No network or changes.
         #[arg(long)]
         check: bool,
+    },
+    /// Report the installation iOS 27.3 replaced, or delete it. Needs iOS 27.3 installed, whole and stopped.
+    OldV54 {
+        /// Stopped native stage on this phone
+        #[arg(long, value_name = "STAGE")]
+        local: PathBuf,
+        /// Delete the old system, its disk and its copy of the iOS data. There is no way back to it
+        #[arg(long)]
+        remove: bool,
     },
     /// Stage an independent iPhone18,2 root and disk. Does not select the new root or start iOS.
     UpgradeV54 {
@@ -251,6 +271,27 @@ pub enum Command {
         #[arg(long, default_value_t = 40)]
         min_free_gb: u64,
         /// Make the root again when one is there
+        #[arg(long)]
+        force: bool,
+    },
+    /// Install and prepare a separate macOS 27.2.1 (MacBookAir10,1, 26B131) root on the phone without touching iOS 27
+    PrepareMacos {
+        /// Run locally on the phone against STAGE (used by oneios_root.sh prepare-macos)
+        #[arg(long, value_name = "STAGE")]
+        local: Option<PathBuf>,
+        /// macOS 27.2.1 (26B131) IPSW https URL or absolute path on the phone (default: UniversalMac_27.2.1_26B131_Restore.ipsw)
+        #[arg(long, value_name = "PATH_OR_URL")]
+        ipsw: Option<String>,
+        /// Target macOS root directory on the phone (defaults to <STAGE>/ikernel-macos-root with --local, or /data/ikernel-macos-root over adb)
+        #[arg(long, value_name = "DIR")]
+        root: Option<String>,
+        /// Target macOS scratch directory on the phone (defaults to <STAGE>/ikernel-macos-scratch with --local, or /data/ikernel-macos-scratch over adb)
+        #[arg(long, value_name = "DIR")]
+        scratch: Option<String>,
+        /// Local directory containing macOS guest bundles (reims-graphics.bundle, iDroidAudio.driver, idroid-dns)
+        #[arg(long, value_name = "DIR")]
+        guest_mac: Option<PathBuf>,
+        /// Rebuild the macOS root even if one already exists
         #[arg(long)]
         force: bool,
     },
@@ -1330,6 +1371,7 @@ pub fn collect_update_items(
         use oneios_package::pack;
         let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
             path == Path::new(pack::IKERNEL_ISLAND)
+                || path == Path::new(pack::IKERNEL_CAMERA_ZOOM)
                 || pack::ikernel_guest_files()
                     .chain(pack::IKERNEL_APP_FILES)
                     .any(|(file, mode)| path == Path::new(file) && mode & 0o111 != 0)
@@ -1410,6 +1452,34 @@ fn is_network_seed(item: &UpdateItem) -> bool {
         && item.rel.rsplit_once('/').is_some_and(|(dir, name)| dir == NETWORK_DIR && NETWORK_SEEDS.contains(&name))
 }
 
+/// These constant paths may be absent on a first install. Refuse a link at
+/// any component, even a dangling one that would otherwise look absent.
+fn guest_pref_path(root: &str, rel: &str) -> String {
+    let mut condition = String::new();
+    for child in Path::new(rel).ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        let path = child.display();
+        let kind = if child == Path::new(rel) { "-f" } else { "-d" };
+        condition = format!(
+            r#"[ ! -L "{root}/{path}" ] && {{ [ ! -e "{root}/{path}" ] || [ {kind} "{root}/{path}" ]; }} && {condition}"#
+        );
+    }
+    condition.push(':');
+    condition
+}
+
+fn replaykit_snapshot() -> String {
+    let safe = guest_pref_path("$R", REPLAYKIT_PREFS);
+    format!(
+        r#"if {safe}; then
+    if [ -f "$R/{REPLAYKIT_PREFS}" ]; then
+        digest=$(sha256sum "$R/{REPLAYKIT_PREFS}" | cut -d' ' -f1)
+        echo "@@REPLAYKIT_PREFS $digest"
+    else echo '@@REPLAYKIT_PREFS absent'; fi
+else echo '@@REPLAYKIT_PREFS skip'; fi
+"#
+    )
+}
+
 fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
     s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
@@ -1466,10 +1536,17 @@ fi
             );
             continue;
         }
+        if item.in_root && item.rel == REPLAYKIT_PREFS {
+            let safe = guest_pref_path("$S/ikernel-root", REPLAYKIT_PREFS);
+            s += &format!("{safe} || {{ echo '@@REFUSED changed ReplayKit preferences path'; exit 1; }}\n");
+        }
         if let Some((_, original_sha)) = original_files.iter().find(|(rel, _)| item.in_root && *rel == item.rel) {
             // Mobile's guest owner/mode can differ from Linux's via user.idroid.{owner,mode}.
-            let preserve =
-                if matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS) { " -p --preserve=xattr" } else { " -p" };
+            let preserve = if matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS | REPLAYKIT_PREFS) {
+                " -p --preserve=xattr"
+            } else {
+                " -p"
+            };
             s += &format!(
                 "if [ ! -L \"{dst}\" ] && [ -f \"{dst}\" ] && [ \"$(sha256sum \"{dst}\" | cut -d' ' -f1)\" = \"{original_sha}\" ]; then\n\
                    rm -f \"{dst}.part\"\n\
@@ -1485,7 +1562,7 @@ fi
             );
             continue;
         }
-        if item.in_root && matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS) {
+        if item.in_root && matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS | REPLAYKIT_PREFS) {
             // A first-run seed has no previous hash. Never replace a file created since the pull.
             // Root creates the host file. Without an owner xattr, ikernel's darwin::default_owner
             // maps /private/var/mobile to guest 501:501, so mode 0600 gives mobile read/write.
@@ -2104,6 +2181,12 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         }
         return prepare_v54::upgrade::update(local, *check).map(|_| 0);
     }
+    if let Command::OldV54 { local, remove } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::upgrade::old(local, *remove).map(|_| 0);
+    }
     if let Command::Storage { local: Some(stage), gib, auto, json } = &command {
         if serial.is_some() {
             bail!("choose --local or --serial");
@@ -2138,11 +2221,31 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         }
         return prepare_v54::upgrade::prepare(stage, build.as_deref().context("missing --build")?).map(|_| 0);
     }
+    if let Command::RebuildIcons { local: true, restore } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::icons(Path::new(crate::adb::STAGE), *restore).map(|_| 0);
+    }
     if let Command::PrepareV54 { local: Some(stage), check, repair } = &command {
         if serial.is_some() {
             bail!("choose --local or --serial");
         }
         return prepare_v54::local_with_repair(stage, *check, *repair).map(|_| 0);
+    }
+    if let Command::PrepareMacos { local: Some(stage), ipsw, root, scratch, guest_mac, force } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_macos::run_local(
+            stage,
+            ipsw.as_deref(),
+            root.as_deref(),
+            scratch.as_deref(),
+            guest_mac.as_deref(),
+            *force,
+        )
+        .map(|_| 0);
     }
     if let Command::Stage { dir } = &command {
         // the files are read before the phone is asked anything
@@ -2173,6 +2276,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
     let adb = connect(serial)?;
     match command {
         Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
+        Command::OldV54 { .. } => unreachable!("on-device cleanup handled before connecting to adb"),
         Command::Stage { dir } => stage(&adb, &dir).map(|_| 0),
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
         Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
@@ -2215,9 +2319,25 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {
             prepare_root(&adb, ipsw.as_deref(), rust, min_free_gb, force).map(|_| 0)
         }
+        Command::PrepareMacos { ipsw, root, scratch, guest_mac, force, .. } => prepare_macos::run(
+            &adb,
+            ipsw.as_deref(),
+            root.as_deref().unwrap_or(prepare_macos::DEFAULT_MAC_ROOT),
+            scratch.as_deref().unwrap_or(prepare_macos::DEFAULT_MAC_SCRATCH),
+            guest_mac.as_deref(),
+            force,
+        )
+        .map(|_| 0),
         Command::Run { opts, timeout, program } => run(&adb, &opts, &program, timeout),
         Command::Boot { opts, gpu, extra } => boot(&adb, &opts, gpu, &extra).map(|_| 0),
         Command::Stop => stop(&adb).map(|_| 0),
+        Command::RebuildIcons { restore, .. } => {
+            adb.refuse_in_session()?;
+            let opt = if restore { " --restore" } else { "" };
+            let cmd = format!("pidof xnuhost ikernel >/dev/null 2>&1 && {{ echo 'stop iOS first'; exit 2; }}; {}/runtime/bin/oneios-tool phone ikernel rebuild-icons --local{opt}",crate::adb::STAGE);
+            print!("{}", adb.root_ok(&cmd, "moving the V54 icon cache")?);
+            Ok(0)
+        }
         Command::RepairAmbientClock => {
             adb.refuse_in_session()?;
             let reply = adb.root_ok(AMBIENT_CLOCK_REPAIR, "quarantining invalid ambient clock cache")?;
@@ -2733,8 +2853,8 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
 ///    `launchd.rs` disables + `ensure_own_jobs()` (`dev.idroid.dns` & `dev.idroid.installd`), and stages them back
 ///    atomically with SHA-256 verification. CommCenter and its mobile helper are enabled when the session
 ///    configuration sets `native-cellular=1`. Re-run this command after changing that setting.
-/// 3. Rebuilds the V54 rear groups and front camera from the saved original for 1080p NV12 preview
-///    and 12 MP stills, and seeds JPEG only if Camera has no saved format.
+/// 3. Rebuilds the V54 rear groups and front camera from the saved original for HAL video, MultiCam and microphone input
+///    and 12 MP stills. Seeds JPEG only if Camera has no saved format.
 /// 4. Optionally stages `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/{iDroidAudio,Info.plist}` and
 ///    `System/Library/MediaCapture/ISP.mediacapture`.
 /// 5. Applies the verified 24B156 `-[CADisplayMode preferredScale]` @3x patch to `dyld_shared_cache_arm64e.01`
@@ -2792,7 +2912,7 @@ fn camera_lens_map(
         return Ok(oneios_fwprep::camera::s24_ultra_default_lenses());
     }
     let records = inventory.context("stage a matching runtime/bin/camctl with HAL inventory support first")?;
-    let lenses = oneios_fwprep::camera_inventory::parse_inventory(records)
+    let mut lenses = oneios_fwprep::camera_inventory::parse_inventory(records)
         .map_err(|e| anyhow!("invalid HAL camera inventory: {e}"))?;
     // A busy or partially enumerated logical group must not quietly remove a
     // real S24 lens. Other Samsung models can have fewer physical cameras.
@@ -2800,13 +2920,35 @@ fn camera_lens_map(
     if s24 && !["ultrawide", "tele3", "tele5"].iter().all(|r| roles.contains(r)) {
         bail!("incomplete SM-S928 camera inventory, preserve the current profile or use --camera-lenses s24");
     }
+    if model.starts_with("SM-S948") {
+        oneios_fwprep::camera::normalize_s26_ultra_stills(&mut lenses);
+    }
     eprintln!("sync-v54 camera: HAL roles {}", roles.join(", "));
     Ok(lenses)
 }
 
 const V54_CAMERA: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
+const CAMERA_AUDIO_DRIVER: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio";
+const CAMERA_MIC_FIFO: &str = "/dev/idroid-mic-pcm";
 
-fn camera_profile_item(adb: &Adb, camera_lenses: CameraLenses, source: &[u8], work: &Path) -> Result<UpdateItem> {
+fn driver_has_microphone(bytes: &[u8]) -> bool {
+    bytes.windows(CAMERA_MIC_FIFO.len()).any(|w| w == CAMERA_MIC_FIFO.as_bytes())
+}
+
+#[test]
+fn camera_requires_the_driver_input_endpoint() {
+    assert!(driver_has_microphone(b"\0/dev/idroid-mic-pcm\0"));
+    assert!(!driver_has_microphone(b"/dev/idroid-audio-pcm"));
+}
+
+fn camera_profile_item(
+    adb: &Adb,
+    audio: Option<&Path>,
+    camera_lenses: CameraLenses,
+    source: &[u8],
+    work: &Path,
+) -> Result<UpdateItem> {
+    use crate::adb::STAGE;
     let model = adb.root_ok("getprop ro.product.model", "reading camera model")?;
     let raw = if camera_lenses == CameraLenses::S24 {
         None
@@ -2818,7 +2960,14 @@ fn camera_profile_item(adb: &Adb, camera_lenses: CameraLenses, source: &[u8], wo
         (result.out.trim() != "@@NO_INVENTORY").then_some(result.out)
     };
     let lenses = camera_lens_map(model.trim(), camera_lenses, raw.as_deref())?;
-    let patched = oneios_fwprep::camera::configure_camera_profile(source, &lenses)
+    let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
+        && if let Some(dir) = audio {
+            driver_has_microphone(&fs::read(dir.join("iDroidAudio"))?)
+        } else {
+            adb.root(&format!("test \"$ONEIOS_IKERNEL_MIC\" != 0 && grep -aq {CAMERA_MIC_FIFO} {STAGE}/ikernel-root/{CAMERA_AUDIO_DRIVER}"))?.ok()
+        };
+    let input = oneios_fwprep::camera::CameraMicrophone::idroid_pcm(microphone);
+    let patched = oneios_fwprep::camera::configure_camera_profile_with_input(source, &lenses, model.trim(), input)
         .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
     let cam_out = work.join("AVCaptureSession.patched.plist");
     fs::write(&cam_out, &patched)?;
@@ -2884,7 +3033,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
             bail!("--camera-only requires the original V54 profile saved by a full sync");
         }
         let mut items = extra_items;
-        items.push(camera_profile_item(adb, camera_lenses, &original.stdout, &work)?);
+        items.push(camera_profile_item(adb, audio_driver, camera_lenses, &original.stdout, &work)?);
         for item in &mut items {
             item.sha256 = sha256_file_local(&item.local)?;
         }
@@ -2963,6 +3112,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
          else echo '@@V54_CAMERA_ABSENT'\n\
          fi\n"
     );
+    pull_script += &replaykit_snapshot();
     if devicetree.is_none() {
         pull_script += "cp \"$R/System/Library/Caches/idroid/DeviceTree\" \"$P/DeviceTree\"\n";
     }
@@ -3106,6 +3256,10 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         fs::write(&launchd_local, inject_island(&fs::read(&launchd_local)?, model)?)?;
     }
     oneios_fwprep::camera::default_camera_encoding(&root_tmp).map_err(|e| anyhow!("default_camera_encoding: {e}"))?;
+    if adb.root_ok("getprop ro.product.model", "reading camera model")?.trim().starts_with("SM-S948") {
+        oneios_fwprep::camera::disable_s26_smart_framing(&root_tmp)
+            .map_err(|e| anyhow!("disable_s26_smart_framing: {e}"))?;
+    }
 
     // 3. Stage all updated files into ikernel-root atomically with SHA-256 verification.
     let mut items = vec![
@@ -3155,6 +3309,47 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         let local = root_tmp.join(AIRPLAY_PREFS);
         fs::write(&local, bytes)?;
         items.push(UpdateItem { local, rel: AIRPLAY_PREFS.into(), sha256: String::new(), mode: "0600", in_root: true });
+    }
+    // Keep the guest file out of the shared pull directory. Corrupt or linked
+    // overrides are not evidence of an absent key. Leave them as they are.
+    let replaykit = r
+        .out
+        .lines()
+        .find_map(|s| s.strip_prefix("@@REPLAYKIT_PREFS "))
+        .context("missing ReplayKit snapshot status")?;
+    if replaykit != "skip" {
+        let prior = if replaykit == "absent" {
+            None
+        } else {
+            let safe = guest_pref_path("/data/local/tmp/oneios/ikernel-root", REPLAYKIT_PREFS);
+            let file = format!("/data/local/tmp/oneios/ikernel-root/{REPLAYKIT_PREFS}");
+            let cmd = adb.root_cmd(&format!("{safe} && cat {file}"));
+            let raw = adb.exec_out(&cmd)?.wait_with_output()?;
+            anyhow::ensure!(
+                raw.status.success() && hex(&Sha256::digest(&raw.stdout)) == replaykit,
+                "ReplayKit preferences changed during sync, retry"
+            );
+            Some(raw.stdout)
+        };
+        match replaykit_codec_default(prior.as_deref()) {
+            Ok(Some(bytes)) => {
+                if prior.is_some() {
+                    original_files.push((REPLAYKIT_PREFS.into(), replaykit.to_owned()));
+                }
+                let local = root_tmp.join(REPLAYKIT_PREFS);
+                fs::create_dir_all(local.parent().unwrap())?;
+                fs::write(&local, bytes)?;
+                items.push(UpdateItem {
+                    local,
+                    rel: REPLAYKIT_PREFS.into(),
+                    sha256: String::new(),
+                    mode: "0644",
+                    in_root: true,
+                });
+            }
+            Ok(None) => (),
+            Err(err) => eprintln!("sync-v54: keeping damaged ReplayKit preferences: {err}"),
+        }
     }
     if original_camera_sha.as_ref() != Some(&sha256_file_local(&camera_prefs)?) {
         if let Some(sha) = original_camera_sha {
@@ -3244,7 +3439,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     if has_v54_cam {
-        items.push(camera_profile_item(adb, camera_lenses, &fs::read(&cam_orig_local)?, &work)?);
+        items.push(camera_profile_item(adb, audio_driver, camera_lenses, &fs::read(&cam_orig_local)?, &work)?);
     }
     items.extend(oneios_app_items);
     for (name, local) in pulled_sb_icons {
@@ -4119,6 +4314,11 @@ mod tests {
         let lenses = camera_lens_map("SM-S918", CameraLenses::Auto, Some(pair)).unwrap();
         assert_eq!(lenses.len(), 2);
         assert_eq!(lenses["Back Camera"].width, 4080);
+        assert_eq!(lenses["Back Camera"].equiv35_mm, Some(22.0));
+        let s26 = camera_lens_map("SM-S948B", CameraLenses::Auto, Some(pair)).unwrap();
+        assert_eq!((s26["Back Camera"].width, s26["Back Camera"].height), (4000, 3000));
+        assert_eq!(s26["Back Camera"].equiv35_mm, Some(23.0));
+        assert_eq!((s26["Front Camera"].width, s26["Front Camera"].height), (4000, 3000));
     }
 
     #[test]
@@ -4350,8 +4550,35 @@ identity-udid-version=2
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn replaykit_sync_distinguishes_missing_linked_and_existing_domains() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("oneios-replaykit-sync-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(REPLAYKIT_PREFS);
+        let run = || {
+            let script = format!("set -e\nR=$PWD\n{}", replaykit_snapshot());
+            let output = std::process::Command::new("sh").current_dir(&dir).args(["-c", &script]).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(run(), "@@REPLAYKIT_PREFS absent\n");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "prior").unwrap();
+        assert_eq!(run(), format!("@@REPLAYKIT_PREFS {}\n", sha256_file_local(&path).unwrap()));
+        fs::remove_file(&path).unwrap();
+        symlink("absent", &path).unwrap();
+        assert_eq!(run(), "@@REPLAYKIT_PREFS skip\n");
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+        symlink(&dir, path.parent().unwrap()).unwrap();
+        assert_eq!(run(), "@@REPLAYKIT_PREFS skip\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn camera_sync_seeds_once_and_rejects_stale_preference_updates() {
-        for path in [CAMERA_PREFS, AIRPLAY_PREFS] {
+        for path in [CAMERA_PREFS, AIRPLAY_PREFS, REPLAYKIT_PREFS] {
             check_mobile_preference_sync(path);
         }
     }
@@ -4362,6 +4589,7 @@ identity-udid-version=2
         let dir = std::env::temp_dir().join(format!("oneios-camera-sync-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let prefs = dir.join("ikernel-root").join(path);
+        let mode = if path == REPLAYKIT_PREFS { 0o644 } else { 0o600 };
         let run = |contents: &str, old: Option<&str>| {
             let upload = dir.join("upload");
             fs::create_dir(&upload).unwrap();
@@ -4372,7 +4600,7 @@ identity-udid-version=2
                 local,
                 in_root: true,
                 rel: path.into(),
-                mode: "0600",
+                mode: if path == REPLAYKIT_PREFS { "0644" } else { "0600" },
             };
             let snapshots = old.map(|sha| (path.to_owned(), sha.to_owned()));
             let script = update_script(&[item], snapshots.as_slice())
@@ -4391,7 +4619,7 @@ identity-udid-version=2
             String::from_utf8(output.stdout).unwrap()
         };
         assert!(run("seed", None).contains("@@UPDATED"));
-        assert_eq!(fs::metadata(&prefs).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&prefs).unwrap().permissions().mode() & 0o777, mode);
         let seed_sha = sha256_file_local(&prefs).unwrap();
         fs::write(&prefs, "user choice").unwrap();
         assert!(run("second seed", None).contains("@@SKIPPED"));
