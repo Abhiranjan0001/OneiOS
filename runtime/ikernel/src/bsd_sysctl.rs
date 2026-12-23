@@ -43,13 +43,48 @@ pub(crate) fn ncpu() -> c_int {
     if cached > 0 {
         return cached;
     }
-    // SAFETY: sysconf has no precondition.
-    let count = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) as c_int };
+    // Not sysconf(_SC_NPROCESSORS_CONF): bionic reads it with fopen, under stdio's process-wide lock, and a process
+    // forked while another thread held that lock waits on it forever. On the Tab S9 (2026-12-23) datamigrator's
+    // xpcproxy hung so in posix_spawn's commpage install, and backboardd, bluetoothd and SpringBoard with it.
+    let count = possible_cpus();
     if count > 0 {
         CPUS.store(count, Ordering::Relaxed);
     }
     count.max(1)
 }
+/// The count of /sys/devices/system/cpu/possible ("0-7", or a list "0-3,6"), read with open and read alone; 0 when
+/// it cannot be read.
+fn possible_cpus() -> c_int {
+    let mut buf = [0u8; 128];
+    // SAFETY: a NUL-terminated path; the fd is closed below.
+    let fd = unsafe { libc::open(c"/sys/devices/system/cpu/possible".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return 0;
+    }
+    // SAFETY: buf is writable for its length.
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    // SAFETY: fd is ours.
+    unsafe { libc::close(fd) };
+    if n <= 0 {
+        return 0;
+    }
+    count_cpu_list(&buf[..n as usize])
+}
+
+/// Counts the CPUs of a kernel CPU list such as "0-7\n" or "0-3,6"; 0 for anything else.
+fn count_cpu_list(list: &[u8]) -> c_int {
+    let Ok(text) = core::str::from_utf8(list) else { return 0 };
+    let mut count = 0;
+    for part in text.trim().split(',') {
+        let (lo, hi) = part.split_once('-').unwrap_or((part, part));
+        match (lo.parse::<c_int>(), hi.parse::<c_int>()) {
+            (Ok(lo), Ok(hi)) if hi >= lo => count += hi - lo + 1,
+            _ => return 0,
+        }
+    }
+    count
+}
+
 pub(crate) fn memsize() -> i64 {
     static RAM_BYTES: AtomicI64 = AtomicI64::new(0);
     let cached = RAM_BYTES.load(Ordering::Relaxed);
@@ -660,6 +695,16 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_lists_are_counted() {
+        assert_eq!(count_cpu_list(b"0-7\n"), 8);
+        assert_eq!(count_cpu_list(b"0-3,6\n"), 5);
+        assert_eq!(count_cpu_list(b"0\n"), 1);
+        assert_eq!(count_cpu_list(b""), 0);
+        assert_eq!(count_cpu_list(b"7-0"), 0);
+        assert!(possible_cpus() > 0);
+    }
 
     #[test]
     fn sysctl_reads_the_shared_commpage_epoch_and_session_id() {

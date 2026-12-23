@@ -848,6 +848,19 @@ attempting a destructive exchange. A thread only claims a pending request
 when the exchange succeeds. This avoids writing shared cache lines on the
 common empty path. Child exit notification and waitpid semantics are unchanged.
 
+### CPU count without stdio in exec (2026-12-23)
+
+iKernel read the host CPU count with `sysconf(_SC_NPROCESSORS_CONF)`, both for the commpage (`commpage::install`, run
+in every exec) and for `hw.ncpu`. Bionic answers it with `fopen`, under stdio's process-wide lock. A process forked
+while another thread held that lock waits on it forever. On the Tab S9 (SM-X710, iPadOS 24C69, V2 compositor) one
+boot hung so: datamigrator's xpcproxy sat in `posix_spawn` -> `enter_image` -> `commpage::install` -> `sysconf` ->
+`fopen` -> `__sfp`, and appprotectiond (`_DMIsMigrationNeeded`), backboardd (`_DMProgressHostIsReady`, and
+bluetoothd behind appprotectiond) and SpringBoard (`FBSystemShellInitialize`) waited behind it: no Home Screen, no
+input. `bsd_sysctl::ncpu()` now counts `/sys/devices/system/cpu/possible` with `open` and `read` alone, and the
+commpage uses it. Host test `cpu_lists_are_counted`; booted on the Tab S9 (loop-ncpu: datamigrator ran, SpringBoard
+reached `FBSServiceMilestoneDataMigrationCompleted`). The hang was found with the guest stack dump (SIGPWR) of each
+waiting process, out/session-logs/2026-12-22-x710-nativemetal-v2-compositor/loop-restore.
+
 ### Region lookups and Mach message storage (2026-12-15)
 
 Memory objects and mach_vm_region now share a single reader for
