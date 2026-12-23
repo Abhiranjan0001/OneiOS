@@ -1518,3 +1518,14 @@ requires no further launchd migration on an already synced root.
 ## Tab S9 native runtime update
 
 On [SM-X710](tab-s9.md#experimental-native-ikernel-on-sm-x710), native iKernel publishes 2x pad artwork and the switch updates the offline CoreAudio driver and DNS job. The DNS bridge handles com.apple.dnssd.service while mDNSResponder keeps its control service.
+
+Launchd jobs of the native root on the Tab S9 (2026-12-23, iPadOS 24C69, NativeMetal V2 compositor):
+
+- `com.apple.threadradiod` is disabled (`LAUNCHD_DISABLED_LABELS` in `oneios-fwprep/src/launchd.rs`, beside
+  `ThreadCommissionerService`). With no Thread radio it failed its Skywalk channel 25 times (`gPciStatus=3`), exited 1,
+  and launchd started it again about 10 times a boot. Booted with the key in `disabled.plist`: 0 starts (loop-thread).
+- `dev.idroid.installd` is registered only when `/usr/libexec/idroid-installd` is in the root (`own_jobs`). The Tab S9
+  runtime ships no installer, and launchd failed the KeepAlive job every boot (`Missing executable detected`, exit 78).
+  Host-tested only (`cargo test -p oneios-fwprep`): the tablet's switch runs the runtime's own `oneios-tool`.
+- `com.apple.spaceattributiond` stays callable on purpose (`adapt_space_attribution`) and exits 0 on each call
+  (about 11 a boot): the Data volume has no clone mapping, so it reports the Space Attribution Framework unsupported.
