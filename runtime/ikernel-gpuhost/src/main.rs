@@ -687,10 +687,22 @@ fn require_hardware_metal(opened: Option<rvg::HardwareGpuOpenedFn>) -> Result<()
     }
 }
 
+/// The NativeAdreno listener and its workers are `ikernel-gpuhost` processes too, so `kill -USR1 $(pidof
+/// ikernel-gpuhost)` (the panel capture and ring dump of docs/phone-takeover-screenshot.md) reaches them. Their
+/// default action ends the process and with it every V2 client's connection for the session; they ignore both.
+fn ignore_dump_signals() {
+    // SAFETY: SIG_IGN for two signals no other code here handles; called before any thread starts.
+    unsafe {
+        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+        libc::signal(libc::SIGUSR2, libc::SIG_IGN);
+    }
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let [option] = raw_args.as_slice() {
         if option == "--native-adreno-worker" {
+            ignore_dump_signals();
             if let Err(err) = native_adreno_worker() {
                 say(&format!("native-adreno worker failed: {err}"));
                 std::process::exit(1);
@@ -732,6 +744,7 @@ fn main() {
     }
     if let [option, path] = raw_args.as_slice() {
         if option == "--native-adreno-socket" {
+            ignore_dump_signals();
             if let Err(code) = native_adreno_listener(path) {
                 std::process::exit(code);
             }
