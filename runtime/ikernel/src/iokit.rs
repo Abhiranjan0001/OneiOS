@@ -139,6 +139,17 @@ struct LatestMotion {
 }
 static g_latest_motion: Global<*mut LatestMotion> = Global::new(core::ptr::null_mut());
 
+// The latest device orientation (1 portrait .. 6 face down; 0 none yet), which the AOP's
+// LastOrientation command answers (backboardd's CoreMotion asks it when it starts orientation
+// updates). The process that takes the host's samples writes it whether or not it has the
+// orientation service open.
+#[repr(C)]
+struct LatestOrientation {
+    lock: shm::Lock,
+    orientation: u32,
+}
+static g_latest_orientation: Global<*mut LatestOrientation> = Global::new(core::ptr::null_mut());
+
 // User devices and the event system live in different guest processes. Deliver reports
 // in order to the process that owns the consumer service's IODataQueue and Mach port.
 #[repr(C)]
@@ -177,6 +188,8 @@ pub fn init_input() {
 pub fn init() {
     // SAFETY: start-up, one thread.
     unsafe { *g_latest_motion.get() = shm::make::<LatestMotion>(1) };
+    // SAFETY: as above.
+    unsafe { *g_latest_orientation.get() = shm::make::<LatestOrientation>(1) };
     crate::bsd_fs::storage::init();
     prepare_registry();
 }
@@ -2987,6 +3000,32 @@ fn conns() -> &'static ObjectList<Connection> {
 // The client of IOHIDLib's FastPath (locationd's device motion): reads the latest event
 // through a mapping of its own instead of the queue.
 const kHidFastPathClientType: u32 = 2;
+// AppleSPULib's driver interface ('ashd'), which CoreMotion opens on the AOP device above a sensor's
+// HID service (its parent's parent) to send it commands (backboardd's device orientation: without it
+// CoreMotion stops, and the iPad never turns).
+// The library's driver class opens (3), closes (4) and sends commands (0); its device class, which
+// CoreMotion gets, opens (4), closes (5) and sends commands (6). The events themselves still come
+// through the event system. Its shared queue is not offered: the library carries on without it.
+const kSpuHidDriverClientType: u32 = 0x6173_6864;
+
+// Each AOP command once a process (--log missing shows every call): the endpoint, the bytes, the
+// size of the reply asked for.
+fn note_spu_command(endpoint: u64, command: &[u8], reply: u32) {
+    let first = command.first().copied().unwrap_or(0);
+    if said_before(0x5350_5500_0000_0000 | (endpoint & 0xffff) << 8 | u64::from(first)) {
+        return;
+    }
+    let hex: Vec<u8> =
+        command[..command.len().min(32)].iter().flat_map(|b| format!("{b:02x}").into_bytes()).chain([0]).collect();
+    logf!(
+        "ikernel: spu: endpoint %llu command (%zu bytes, reply %u, orientation %u): %s",
+        endpoint as c_ulonglong,
+        command.len(),
+        reply as c_uint,
+        latest_orientation(),
+        hex.as_ptr() as *const c_char
+    );
+}
 const kFastPathBytes: u64 = 0x10000;
 
 fn release_fast_path(c: &mut ConnectionState) {
@@ -5380,6 +5419,23 @@ fn orientation_from_host(d: &mut HidService, orientation: u32, time_ns: u64) {
     hid_enqueue(d, as_bytes(&q));
 }
 
+fn remember_orientation(orientation: u32) {
+    if !(1..=6).contains(&orientation) {
+        return;
+    }
+    // SAFETY: allocated in shared memory by init() before the first fork, never freed.
+    let Some(lo) = (unsafe { (*g_latest_orientation.get()).as_mut() }) else { return };
+    let _hold = shm::Hold::new(&lo.lock);
+    lo.orientation = orientation;
+}
+
+fn latest_orientation() -> u32 {
+    // SAFETY: as in remember_orientation.
+    let Some(lo) = (unsafe { (*g_latest_orientation.get()).as_ref() }) else { return 0 };
+    let _hold = shm::Hold::new(&lo.lock);
+    lo.orientation
+}
+
 fn device_motion_from_host(st: &mut HidState, node: c_int, m: &[f32; 10], time_ns: u64) {
     let ts = mach_time_of(&mut st.device_motion_floor, time_ns);
     let mut report = DeviceMotionReport { version: 3, status_high: 1, ..Default::default() };
@@ -5727,6 +5783,9 @@ fn input_from_host(in_: &hostlink::Input) {
         for m in &kMotionSensors {
             if m.sensor != in_.a as c_int {
                 continue;
+            }
+            if m.sensor == hostlink::kOrientation {
+                remember_orientation(in_.x as u32);
             }
             let Some(d_idx) = hid_service_for_idx(&st, m.page, m.usage) else { return };
             if m.sensor == hostlink::kOrientation {
@@ -7094,6 +7153,15 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                 }
             }
+            if conforms(&g_nodes()[node as usize], b"AppleSPUHIDDevice") {
+                if type_ != kSpuHidDriverClientType {
+                    out.ret = kIOReturnUnsupported;
+                    return true;
+                }
+                out.ports.push(connection_port(Connection::new(node, type_)));
+                out.u32(0); // result
+                return true;
+            }
             if conforms(&g_nodes()[node as usize], b"IOHIDEventService") && type_ == kHidFastPathClientType {
                 let m = motion_sensor_of_node(node);
                 if !matches!(m, Some(m) if m.sensor == hostlink::kDeviceMotion) {
@@ -7399,6 +7467,34 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     return true;
                 }
                 obytes[0..2].copy_from_slice(&kRoles[idx as usize].to_le_bytes());
+            } else if cn.type_ == kSpuHidDriverClientType {
+                match selector {
+                    // The driver class's command: done, with an empty reply.
+                    0 => {
+                        note_spu_command(0, &inband, inband_out as u32);
+                        obytes.clear();
+                    }
+                    3..=5 => {}
+                    // The device class's command (scalar: the AOP's endpoint, 32 for orientation; the
+                    // struct in, whose first byte is the command; the reply in the struct out). The
+                    // orientation endpoint's LastOrientation (2) is answered with the command, the
+                    // orientation (0 before the host has sent one) and the mach time; the others,
+                    // Config (4, form factor and handle cover) among them, with zeros of the size asked.
+                    6 => {
+                        let id = scalars.first().copied().unwrap_or(0);
+                        let command = inband.first().copied().unwrap_or(0);
+                        note_spu_command(id, &inband, inband_out as u32);
+                        if id == 32 && command == 2 && obytes.len() >= 10 {
+                            obytes[0] = command;
+                            obytes[1] = latest_orientation() as u8;
+                            obytes[2..10].copy_from_slice(&commpage::absolute_time().to_le_bytes());
+                        }
+                    }
+                    _ => {
+                        out.ret = kIOReturnUnsupported;
+                        return true;
+                    }
+                }
             } else if cn.type_ == kHidFastPathClientType {
                 // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
                 // event), none when the host's device motion is not on (a quarter of a second old).

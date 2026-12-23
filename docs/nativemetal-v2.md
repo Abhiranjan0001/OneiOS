@@ -510,3 +510,9 @@ for a type IOHIDLib does not offer. On real hardware the AOP's services are serv
 factory `44F6B535-C083-49EF-BFF0-138653A21786`), whose user client iKernel does not have; backboardd's "missing
 accel HID service plugin" is the same gap for the accelerometer. The fix is that user client, not a registry entry.
 The registry and FastPath attempt is kept in a stash, not on the branch.
+
+Found and fixed the same day, and it was not the plug-in type alone. CoreMotion opens the plug-in on the orientation
+service's grandparent, the AOP's `AppleSPUHIDDevice`, with type `7ACF5332-1A35-4893-87CB-BA64E1887FAE`. iKernel's
+service hung off Root. With that chain in the registry and iKernel's `'ashd'` user client (open, close, and the
+LastOrientation command), backboardd booted with `Got cached orientation 6` and sent SpringBoard faceDown instead
+of unknown. Details are in docs/hardware.md, "Native iKernel: CoreMotion's AOP driver interface".

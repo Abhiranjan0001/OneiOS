@@ -5761,6 +5761,29 @@ The research behind it: `docs/ports-2026-11-25-hw.md` sections 1 and 2.
   Host-tested; not yet phone-booted.
   - Transient SEE error events `6` (`NOT_AVAILABLE`) and `4` (`INVALID_STATE`) are now logged with human-readable names.
 
+### Native iKernel: CoreMotion's AOP driver interface (rotation, Tab S9 SM-X710, 2026-12-23)
+
+On native iKernel the iPad's Home Screen stayed portrait: backboardd's CoreMotion stopped orientation updates
+("latest 0") and told SpringBoard the device orientation was unknown. Its `CLSPUHIDDriverInterface` takes the
+"Device Orientation" HID service `{0x20, 0x8a}`, goes up two parents in the IOService plane and opens
+`AppleSPU.kext/PlugIns/AppleSPULib.plugin` (plug-in type `7ACF5332-1A35-4893-87CB-BA64E1887FAE`) on that node, the
+AOP's `AppleSPUHIDDevice`. iKernel's service hung off Root, so the plug-in lookup reached Root
+(`IOKit property IOCFPlugInTypes of Root: not found` with `ikernel-log=missing`).
+
+- The registry (fwprep, `spu_device`, registry version 2) now puts the orientation service under an
+  `AppleSPUHIDInterface` under an `AppleSPUHIDDevice` that carries the plug-in type.
+- iKernel (`iokit.rs`) opens the library's user client `'ashd'` on that device. Selectors 3 to 5 open and close it.
+  Selector 6 is a command: the scalar is the AOP endpoint (32 for orientation), and the first struct byte is the
+  command. LastOrientation (2) is answered with 10 bytes: the command, the orientation, and the mach time.
+  The host's latest orientation is kept in shared memory. Other commands get zeros of the size asked, Config (4) among
+  them: form factor 17, no handle cover. Each new command is logged once (`spu: command ...`).
+
+Booted on the X710 (registry7, iKernel 8): `Opened hid driver interface`, `Got cached orientation 6`, `Updating device
+orientation from CoreMotion to: faceDown (6)`, `Sending orientation: faceDown (6) event to ... SpringBoard`. The host
+read face down (light 0 lux, the tablet lying on its screen). Live turns use the same service's orientation events.
+They were not exercised: nobody turned the tablet. backboardd's "missing accel HID service plugin" (its raw
+accelerometer clients) remains.
+
 ### Native iKernel Boot 23 motion processing
 
 On the S24 Ultra, the 306041.181 s report counted 14,225 samples each from the accelerometer and gyroscope

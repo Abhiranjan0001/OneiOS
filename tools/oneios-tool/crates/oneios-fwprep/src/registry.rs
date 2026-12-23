@@ -1343,7 +1343,7 @@ pub fn battery_service(id: &mut Ids) -> RegNode {
 // Motion: the AOP's sensors with the usage pairs the DeviceTree gives them, plus device motion
 // and device orientation.
 pub fn motion_services(id: &mut Ids) -> Vec<RegNode> {
-    vec![
+    let mut services = vec![
         hid_service(id, "accel", "Accelerometer", 0xff00, 0x03, VDict::default()),
         hid_service(id, "gyro", "Gyro", 0xff00, 0x09, VDict::default()),
         hid_service(id, "compass", "Compass", 0xff00, 0x0a, VDict::default()),
@@ -1361,8 +1361,43 @@ pub fn motion_services(id: &mut Ids) -> Vec<RegNode> {
                 )])),
             )]),
         ),
-        hid_service(id, "orientation", "Device Orientation", 0x20, 0x8a, VDict::default()),
-    ]
+    ];
+    let orientation = hid_service(id, "orientation", "Device Orientation", 0x20, 0x8a, VDict::default());
+    services.push(spu_device(id, "orientation", orientation));
+    services
+}
+
+// The AOP device and interface above a sensor's HID service, as on an iPad: backboardd's CoreMotion
+// takes the service's parent's parent and opens AppleSPULib's driver interface (plug-in type
+// 7ACF5332-..., user client 'ashd') on it to send the sensor commands.
+fn spu_device(id: &mut Ids, name: &str, service: RegNode) -> RegNode {
+    let interface = RegNode {
+        name: format!("{name}-interface"),
+        class: "AppleSPUHIDInterface".into(),
+        chain: cat(BASE, &["IOHIDInterface", "AppleSPUHIDInterface"]),
+        planes: 1,
+        props: VDict(vec![kv("IOClass", v_str("AppleSPUHIDInterface"))]),
+        id: id.take(),
+        children: vec![service],
+    };
+    RegNode {
+        name: name.into(),
+        class: "AppleSPUHIDDevice".into(),
+        chain: cat(BASE, &["AppleSPUHIDDevice"]),
+        planes: 1,
+        props: VDict(vec![
+            kv("IOClass", v_str("AppleSPUHIDDevice")),
+            kv(
+                "IOCFPlugInTypes",
+                Value::Dict(VDict(vec![kv(
+                    "7ACF5332-1A35-4893-87CB-BA64E1887FAE",
+                    v_str("AppleSPU.kext/PlugIns/AppleSPULib.plugin"),
+                )])),
+            ),
+        ]),
+        id: id.take(),
+        children: vec![interface],
+    }
 }
 
 // The ring/silent switch: a telephony device whose Ringer key (0x2E) is down at ring.
@@ -1456,7 +1491,7 @@ pub fn make_registry(devicetree: &Path, out: &Path, camera: bool) -> Result<()> 
 pub const REGISTRY_VERSION: &str = "7\n";
 pub const WATCH_REGISTRY_VERSION: &str = "3.1\n";
 pub const MAC_REGISTRY_VERSION: &str = "mac-1\n";
-pub const PAD_REGISTRY_VERSION: &str = "1\n";
+pub const PAD_REGISTRY_VERSION: &str = "2\n";
 
 fn stamp_for(dt: &DtNode) -> &'static str {
     let model = dt.prop("model").unwrap_or_default();
