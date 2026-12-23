@@ -113,6 +113,28 @@ const CONTEXTSTORED: &str = "com.apple.contextstored";
 // one Tab S9 boot (24C69, loop-appleid). On demand, without its launch events, it starts only when asked.
 const NFCD: &str = "com.apple.nfcd";
 
+// iPad17,3 is an iPad Pro, so iOS expects Face ID: backboardd's AttentionAwareness Pearl sampler starts a presence
+// detection about every 1.5 seconds for the whole session, each fails on the tablet (no TrueDepth camera), and
+// SpringBoard's idle timer and Home grabber receive the attention-lost events (about 1300 log lines a 2.5 minute
+// boot, loop-tabletrt). Settings' "Attention Aware Features" is Accessibility's AXSAttentionAwarenessFeatures
+// (the key table beside GuidedAccessEnabled and InvertColorsEnabled in the 24C69 shared cache); off, the sampler
+// says "User has AttentionAware features off, cannot start streaming operation with Pearl" instead.
+const ACCESSIBILITY: &str = "private/var/mobile/Library/Preferences/com.apple.Accessibility.plist";
+const ATTENTION: &str = "AXSAttentionAwarenessFeatures";
+
+/// Seeds Attention Aware Features off unless the user's preferences already say either way, keeping the file's
+/// guest owner, mode and format (`update_preference`). Only in a mobile home iOS has made: before the first boot
+/// there is none, and this never creates it.
+fn attention_off(root: &Path) -> Result<()> {
+    let path = checked_file(root, ACCESSIBILITY)?;
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Ok(());
+    }
+    crate::data::update_preference(path, 0o644, |old| {
+        crate::data::preference_default(old, ATTENTION, plist::Value::Boolean(false))
+    })
+}
+
 // fwprep disables the JetEngine asset service in the data volume and can also
 // prune its system job. Only lift the override if a stock listener is available.
 fn asset_service(root: &Path, cache: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
@@ -516,6 +538,9 @@ fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
         changed = true;
     }
     println!("Tab S9: iDroidAudio.driver and idroid-dns {}", if changed { "updated" } else { "already current" });
+    if let Err(err) = attention_off(root) {
+        eprintln!("Tab S9: keeping the Attention Aware Features preference: {err}");
+    }
     Ok(())
 }
 
@@ -579,6 +604,32 @@ mod tests {
             .collect::<Vec<_>>();
         files.push(("addons/NativeAdrenoMetal.bundle/stray".into(), 0o644, vec![1]));
         oneios_ios::addon::pack(&files).unwrap()
+    }
+
+    #[test]
+    fn attention_aware_features_start_off_and_a_users_choice_is_kept() {
+        let (root, guest) = setup();
+        let prefs = root.join(ACCESSIBILITY);
+        // Before the first boot there is no mobile home, and sync makes none.
+        sync(root.path(), guest.path(), false).unwrap();
+        assert!(!prefs.parent().unwrap().exists());
+        fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+        sync(root.path(), guest.path(), true).unwrap();
+        assert!(!prefs.exists(), "a check writes nothing");
+        sync(root.path(), guest.path(), false).unwrap();
+        assert_eq!(unmarshal(&fs::read(&prefs).unwrap()).unwrap(), dict([(ATTENTION, b(false))]));
+        // Turned on in Settings, it stays on; other keys are kept.
+        let chosen = marshal_binary(&dict([(ATTENTION, b(true)), ("InvertColorsEnabled", b(true))])).unwrap();
+        fs::write(&prefs, &chosen).unwrap();
+        sync(root.path(), guest.path(), false).unwrap();
+        assert_eq!(fs::read(&prefs).unwrap(), chosen);
+        // Another key alone: the default joins it.
+        fs::write(&prefs, marshal_binary(&dict([("InvertColorsEnabled", b(true))])).unwrap()).unwrap();
+        sync(root.path(), guest.path(), false).unwrap();
+        assert_eq!(
+            unmarshal(&fs::read(&prefs).unwrap()).unwrap(),
+            dict([("InvertColorsEnabled", b(true)), (ATTENTION, b(false))])
+        );
     }
 
     #[test]

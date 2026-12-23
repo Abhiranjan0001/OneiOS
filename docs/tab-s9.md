@@ -455,7 +455,12 @@ Counted in one boot of about 2.5 minutes (unlock, Calculator, Home). Each still 
   fails (`Pearl attention sampler error!`); SpringBoard's idle timer and Home grabber receive the attention-lost
   events. The tablet has no Face ID hardware. A candidate is the accessibility setting behind
   `_AXSAttentionAwarenessFeaturesEnabled` (Settings, Attention Aware Features); its preference key and whether it stops
-  the sampler are unconfirmed.
+  the sampler are unconfirmed. Fixed, host-tested only: the 24C69 shared cache has the key, `AXSAttentionAwarenessFeatures`
+  in Accessibility's preference table (`com.apple.Accessibility`, beside `GuidedAccessEnabled`), and the sampler's own
+  "User has AttentionAware features off, cannot start streaming operation with Pearl". `fwprep tab-s9-services` now
+  seeds it off in the mobile home (once iOS has made it), keeping a choice made in Settings. Test
+  `attention_aware_features_start_off_and_a_users_choice_is_kept`. Proof on the next boot: no
+  `Pearl attention sampler error!`.
 - **audiomxd DSP** (919 lines): `HALS_IOStreamDSP` reports `failed to run DSP` on every I/O cycle while audio runs
   (system sounds, key clicks). The error code is private in the log.
 - **spaceattributiond** (relaunched every 10 seconds): it exits because `/private/var` does not advertise clone
