@@ -640,6 +640,9 @@ session), so the panel kept the last portrait frame and looked frozen. V2 now re
 notes each render pass into it, and at commit adds one A2D copy into the surface turned by the engine's ROTATE field
 (a GPU blit, no CPU work). Test: `orientation.request` 3, `nmv2-err` count 0, owner checks which way the panel turns;
 `NM_V2_ROTATE_FLIP=1` (`ikernel-native-metal-env`) swaps 90 and 270 if it is upside down.
+Booted in pulls-wallpaper (2026-12-23): with landscape held, backboardd made `rotated iosurface texture rot=3 turn=3
+desc=2560x1600 surface=1600x2560 fmt=80` twice and V2 refused none (95 before); iOS laid the Home Screen out for
+landscape. Which way the panel shows it is for the owner to check.
 
 Patch 0026 compiles the camera's `CMIStyleEngineCreateISPSTENCoefficients::Create`, which failed with `unsupported
 aggregate/value type in PHI node`. A host scan of CMImaging's metallib (pulled from the tablet into the git-ignored

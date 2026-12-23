@@ -295,8 +295,11 @@ oneios-tool phone conf set ikernel-native-adreno-compositor 1
 A listed name also serves any other program of that file name (2026-12-23), so an app extension or daemon can be
 named alone: `ikernel-native-adreno-apps=MercuryPosterExtension` puts only the Lock Screen and Notification Center
 wallpaper on V2. On Reims it costs about 70 ms of GPU a frame and held the panel near 14 fps whenever it showed (the
-notification panel lag). launchd, xpcproxy and backboardd are never served by name. Host-tested
-(`a_star_serves_every_program_and_backboardd_only_as_the_compositor`).
+notification panel lag). launchd, xpcproxy and backboardd are never served by name. Booted (pulls-wallpaper,
+2026-12-23, V2 patches 0013 to 0027): the wallpaper drew correctly on V2 and left Reims, the compositor's longest
+fence wait during the panel pulls fell from 80 ms to 20 ms, frames in seconds that drew rose from 28.0 to 32.7 fps
+mean, and the pull animations ran at 55 to 113 fps. The default list is now `Calculator,MercuryPosterExtension`
+(xnuhost and fwprep); set `ikernel-native-adreno-apps=Calculator` to keep the wallpaper on Reims.
 
 Proof lines: `ikernel: NativeAdreno is available to * and backboardd (compositor)`, `native-adreno client N:` lines
 from SpringBoard and the apps, and no `native-adreno refused a client`. Set the apps back to `Calculator` to return

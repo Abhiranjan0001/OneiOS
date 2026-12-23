@@ -353,7 +353,11 @@ pub(crate) fn metal_cmd(args: &[String]) -> Result<()> {
     let mut flags = FlagSet::new("tab-s9-metal");
     flags.string("root", "", "prepared iPad17,3 guest root");
     flags.string("addon", "", "verified runtime GPU add-on for this iPadOS build");
-    flags.string("apps", "Calculator", "comma-separated apps the Metal plug-in serves (ikernel-native-adreno-apps)");
+    flags.string(
+        "apps",
+        "Calculator,MercuryPosterExtension",
+        "comma-separated apps the Metal plug-in serves (ikernel-native-adreno-apps)",
+    );
     flags.bool("check", false, "validate without writing");
     flags.parse(args)?;
     let root = flags.get_str("root");

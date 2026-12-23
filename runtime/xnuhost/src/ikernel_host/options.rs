@@ -21,8 +21,10 @@ pub const DEFAULT_PROGRAM: &str = "/sbin/launchd";
 /// The GPU host's socket (abstract namespace) when one runs.
 pub const GPU_SOCKET: &str = "@oneios-ikernel-gpu";
 
-/// The apps the NativeAdreno trial serves when `ikernel-native-adreno-apps` is not given.
-pub const DEFAULT_NATIVE_ADRENO_APPS: &str = "Calculator";
+/// The apps the NativeAdreno trial serves when `ikernel-native-adreno-apps` is not given: Calculator, and the Lock
+/// Screen and Notification Center wallpaper (MercuryPosterExtension), about 70 ms of GPU a frame on Reims (booted on the
+/// Tab S9, pulls-wallpaper 2026-12-23: the compositor's longest fence wait 80 -> 20 ms, pull animations 55-113 fps).
+pub const DEFAULT_NATIVE_ADRENO_APPS: &str = "Calculator,MercuryPosterExtension";
 /// The most apps one NativeAdreno trial names (the GPU host serves 64 clients at once; `*` names every program).
 pub const MAX_NATIVE_ADRENO_APPS: usize = 8;
 
@@ -789,7 +791,10 @@ mod tests {
     #[test]
     fn native_adreno_apps_are_checked_and_merged() {
         let mut s = Settings::default();
-        assert_eq!(s.native_adreno_apps, "Calculator", "the trial keeps Calculator unless told otherwise");
+        assert_eq!(
+            s.native_adreno_apps, "Calculator,MercuryPosterExtension",
+            "the trial keeps Calculator and the wallpaper unless told otherwise"
+        );
         for bad in ["", ",", "Calculator,", "A b", "../x", "backboardd", "Notes,Notes", "a,b,c,d,e,f,g,h,i"] {
             assert_eq!(s.set("ikernel-native-adreno-apps", bad), Err(KeyError::Bad), "{bad:?}");
         }
