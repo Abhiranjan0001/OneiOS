@@ -1,0 +1,78 @@
+From 3b3a3319688ae65b0ef35cd17c99a67c681f2ee0 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 00:10:43 +0530
+Subject: [PATCH] metal: the landscape shadow is a linear IOSurface texture
+ like the portrait one
+
+The owner confirmed the screen turns with patch 0025, but the dock's glass glitched in landscape only (iOS's own
+landscape screenshot drew it right). The shadow was a private texture, which V2 may lay out compressed (UBWC); V2
+refuses partial copies out of UBWC textures, and CoreAnimation copies part of its target for the glass backdrop. The
+shadow is now a texture over a landscape IOSurface of the display surface's pixel format: linear, the same kind as
+the portrait target, on the same paths.
+---
+ .../NativeAdrenoMetalV2.mm                    | 32 ++++++++++++++++---
+ 1 file changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index bf588b9..9df6290 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -38594,10 +38594,14 @@ static std::atomic<uint32_t> g_nm_v2_two_plane_refresh_logs{0};
+ @interface NMV2RotatedTarget : NSObject {
+ @public
+     NMV2Texture *_surface;
++    IOSurfaceRef _shadowSurface;  // the landscape IOSurface behind the shadow texture (owned)
+     uint32_t _rotate;
+ }
+ @end
+ @implementation NMV2RotatedTarget
++- (void)dealloc {
++    if (_shadowSurface) CFRelease(_shadowSurface);
++}
+ @end
+ 
+ static std::mutex g_nm_v2_rot_mu;
+@@ -38634,16 +38638,36 @@ static id<MTLTexture> nm_v2_rotated_texture(id<MTLDevice> device, MTLTextureDesc
+     id<MTLTexture> surfaceTex = [device newTextureWithDescriptor:sd iosurface:iosurface plane:0];
+     if (![surfaceTex isKindOfClass:[NMV2Texture class]]) return nil;
+ 
++    // The shadow is the same kind of texture as the portrait one: linear, over an IOSurface of the surface's pixel
++    // format, landscape. A private texture can be laid out compressed (UBWC), where V2 refuses the partial copies
++    // CoreAnimation makes out of its target (the dock's glass backdrop): the glass glitched in landscape only.
++    const size_t bpe = IOSurfaceGetBytesPerElement(iosurface) ? IOSurfaceGetBytesPerElement(iosurface) : 4u;
++    const size_t bpr = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)desc.width * bpe);
++    NSDictionary *props = @{
++        (id)kIOSurfaceWidth: @(desc.width),
++        (id)kIOSurfaceHeight: @(desc.height),
++        (id)kIOSurfaceBytesPerElement: @(bpe),
++        (id)kIOSurfaceBytesPerRow: @(bpr),
++        (id)kIOSurfacePixelFormat: @(IOSurfaceGetPixelFormat(iosurface)),
++    };
++    IOSurfaceRef shadowSurface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
++    if (!shadowSurface) {
++        nm_v2_oslog_err("rotated iosurface texture: no %lux%lu shadow surface", (unsigned long)desc.width,
++                        (unsigned long)desc.height);
++        return nil;
++    }
+     MTLTextureDescriptor *wd = [desc copy];
+     if ([wd respondsToSelector:@selector(setRotation:)]) wd.rotation = 0;
+-    wd.storageMode = MTLStorageModePrivate;
+-    wd.usage = desc.usage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+-    id<MTLTexture> shadow = [device newTextureWithDescriptor:wd];
+-    if (![shadow isKindOfClass:[NMV2Texture class]]) return nil;
++    id<MTLTexture> shadow = [device newTextureWithDescriptor:wd iosurface:shadowSurface plane:0];
++    if (![shadow isKindOfClass:[NMV2Texture class]]) {
++        CFRelease(shadowSurface);
++        return nil;
++    }
+     objc_setAssociatedObject(shadow, &kNmV2RotationKey, @(rot), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ 
+     NMV2RotatedTarget *t = [NMV2RotatedTarget new];
+     t->_surface = (NMV2Texture *)surfaceTex;
++    t->_shadowSurface = shadowSurface;
+     t->_rotate = turn;
+     {
+         std::lock_guard<std::mutex> lock(g_nm_v2_rot_mu);
+-- 
+2.56.1.windows.2
+

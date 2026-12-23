@@ -642,7 +642,9 @@ notes each render pass into it, and at commit adds one A2D copy into the surface
 `NM_V2_ROTATE_FLIP=1` (`ikernel-native-metal-env`) swaps 90 and 270 if it is upside down.
 Booted in pulls-wallpaper (2026-12-23): with landscape held, backboardd made `rotated iosurface texture rot=3 turn=3
 desc=2560x1600 surface=1600x2560 fmt=80` twice and V2 refused none (95 before); iOS laid the Home Screen out for
-landscape. Which way the panel shows it is for the owner to check.
+landscape. The owner confirmed the panel turns the right way (2026-12-24). The dock's glass glitched in landscape
+only; patch 0029 makes the shadow a linear IOSurface texture like the portrait target (a private one may be
+compressed, and V2 refuses partial copies out of compressed textures, which the glass backdrop is). Not booted yet.
 
 Patch 0026 compiles the camera's `CMIStyleEngineCreateISPSTENCoefficients::Create`, which failed with `unsupported
 aggregate/value type in PHI node`. A host scan of CMImaging's metallib (pulled from the tablet into the git-ignored
