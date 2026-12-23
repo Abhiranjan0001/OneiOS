@@ -127,6 +127,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    in landscape: its backdrop is a partial copy out of the target, which V2 refuses for UBWC).
 30. `0030-air-fc-used-by-reachable.patch`: a required function constant must be supplied only if a function the entry
    point reaches reads it (the camera's `chromaSuppression_CCUV` was refused for a constant only its sibling shaders read).
+31. `0031-air-fc-name-256.patch`: function constant names are 256 bytes (they were cut at 63, and NRF supplies its
+   66-character namespaced names by name; the real cause of the `chromaSuppression_CCUV` refusal). Air cache format 13.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

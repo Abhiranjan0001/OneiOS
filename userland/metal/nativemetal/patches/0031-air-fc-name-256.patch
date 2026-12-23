@@ -1,0 +1,44 @@
+From 152c71b0dbc89734ff9e134531a614b7020505e3 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 00:48:41 +0530
+Subject: [PATCH] air-to-nir: function constant names are 256 bytes, not 64
+
+NmAirFuncConstInfo.name held 63 characters. NRF names its constants in full
+(H13FastPostDemosaicProc::FunctionConstants::chromaSmoothingSpacing, 66) and supplies them by that name, so V2's
+name table held a cut name, the named value was dropped, and cameracaptured's chromaSuppression_CCUV was refused
+for a required constant it had been given (booted, pulls-r0029 and pulls-r0030). The air cache format is 13: its
+records carry the wider name.
+---
+ cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h  | 2 +-
+ cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+index d5000cc..b804542 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+@@ -10,7 +10,7 @@
+ extern "C" {
+ #endif
+ 
+-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(12) /* v12: UBO integer-divisor reflection & specialization + global_addr_buffer_mask */
++#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(13) /* v13: function constant names are 256 bytes (v12: UBO integer-divisor reflection & specialization + global_addr_buffer_mask) */
+ #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
+ #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
+ 
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 1cbabe7..5919158 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -329,7 +329,7 @@ typedef struct NmAirFuncConstInfo {
+     uint32_t type;          /* NmAirFuncConstType */
+     uint32_t required;      /* 1 if required */
+     uint32_t specialized;   /* 1 if value was supplied */
+-    char     name[64];
++    char     name[256];     /* the full user name: NRF's are namespaced, e.g. H13FastPostDemosaicProc::FunctionConstants::chromaSmoothingSpacing (66) */
+ } NmAirFuncConstInfo;
+ 
+ typedef struct NmAirUboRange {
+-- 
+2.56.1.windows.2
+

@@ -670,3 +670,10 @@ was refused for the function constant `chromaSmoothingSpacing`, which only its s
 read; patch 0030 counts only the functions the entry point reaches (not booted yet). `H13FastBayerProc::huemap`
 exceeds IR3's spill-matrix budget (3940 blocks after unrolling); the budget stays, as it keeps the compile's time and
 memory bounded in the camera daemon.
+
+Booted 2026-12-24 (pulls-r0030): 0030 did not clear the `chromaSuppression_CCUV` refusal; the function does read
+`chromaSmoothingSpacing`. The cause: NRF supplies it by its full name,
+`H13FastPostDemosaicProc::FunctionConstants::chromaSmoothingSpacing` (66 characters, found in the shared cache), and
+V2 kept function constant names in 64 bytes, so its name table held a cut name and the value was dropped. Patch 0031
+makes them 256 bytes (air cache format 13). 0030 stays: it is what Metal does for constants a function never reads.
+Not booted yet.
