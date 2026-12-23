@@ -51,7 +51,8 @@ const INPUT_RECENT_NS: u64 = 500_000_000;
 const DEFAULT_HOLD_MS: u64 = 2500;
 /// At hold expiry (or an idle probe), real load must justify boosting a slow unattended scene. Boot #21 held the
 /// floor through low-load 20 Hz ticks from `CA_DISABLE_APT=1`. A slow saturated poster still raises the floor.
-const BUSY_KEEP_PCT: u32 = 25;
+const BUSY_KEEP_PCT: u32 = 10;
+const STEADY_BUSY_KEEP_PCT: u32 = 20;
 /// Minimum interval between KGSL/PMIC thermal sysfs reads inside `KgslBoost`.
 const THERMAL_CACHE_NS: u64 = 1_000_000_000;
 /// Sentinel for an unset pushed temperature in tenths of a degree C.
@@ -59,13 +60,9 @@ const THERMAL_UNKNOWN_DECI_C: i32 = i32::MIN;
 /// Fast flips (40 Hz or more) qualify even without touch, including a scroll settling after the finger lifts.
 const SMOOTH_FRAME_GAP_NS: u64 = 25_000_000;
 const BUSY_PATH: &str = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
-/// Thread list refresh while active (new app threads): at most this often on continuous frames/drags, never on a
-/// timer. Boot #21: 1 s refreshes walked ~650 thread comms a second (4-6% of xnuhost's CPU while boosted).
+/// Thread list refresh while active (new app threads): at most this often, on an event, never on a timer. Boot #21:
+/// 1 s refreshes walked ~650 thread comms a second (4-6% of xnuhost's CPU while boosted).
 const UI_REFRESH_NS: u64 = 5_000_000_000;
-/// Faster thread-list pickup on a distinct new tap/gesture (separated by >= 200 ms from the previous touch) so
-/// rapidly opened apps receive `UiClamp` promptly without re-enabling continuous 1 Hz drag scans.
-const UI_TAP_REFRESH_NS: u64 = 1_500_000_000;
-const DISTINCT_TAP_GAP_NS: u64 = 200_000_000;
 /// Target interactive floor for Adreno 750 Liquid Glass / Control Center animations: pin to peak `idx 0`
 /// (~1000 MHz on S24 Ultra) while cool/nominal (`ThermalTier::Full`, always bounded by KGSL `thermal_pwrlevel`).
 /// Smooth thermal step-down targets (% of top GPU frequency) under real case/battery or sustained SoC pressure:
@@ -621,6 +618,8 @@ impl Inner {
             }
             UiBoostLevel::Off
         };
+        // Release KGSL sysfs lock before the /proc walk so touch_wake never waits on UiClamp scans.
+        drop(_io);
         // The /proc walk and hundreds of scheduler updates can take several frame periods.
         // Apply the thermally checked floor (or restore it) first, even if the CPU scan is slow.
         if let Some(ui) = &self.ui {
@@ -664,25 +663,29 @@ impl Inner {
                 return;
             }
             let fresh = !st.want_active && !st.active;
-            // Only poke touch_wake on fresh burst entry/wake when hardware touch_wake exists.
-            // Never wake xh-ik-kgsl at 20 Hz during an already-running burst just to poll PMIC thermistors.
-            let poke = self.sysfs.has_touch_wake()
-                && (!st.active || !st.want_active)
+            // Wake Adreno GMU out of IFPC immediately on fresh taps/gestures (rate-limited to 50 ms) while
+            // skipping redundant pokes mid-stream at 120 Hz. Watchdog handles pure touch_wake pokes without
+            // re-running apply_floor_now or PMIC thermal reads.
+            let check = self.sysfs.has_touch_wake()
                 && (!matches!(input, Input::PanelWake) || !st.want_active)
                 && self.should_poke_touch_wake(now_ns, fresh);
-            let prev_input_ns = st.last_input_ns;
+            let streaming = matches!(input, Input::Contact)
+                && st.active
+                && st.want_active
+                && st.applied_idx.is_some()
+                && st.last_frame_ns != 0
+                && st.last_input_ns != 0
+                && now_ns.saturating_sub(st.last_frame_ns) <= SMOOTH_FRAME_GAP_NS
+                && now_ns.saturating_sub(st.last_input_ns) <= SMOOTH_FRAME_GAP_NS;
+            let poke = check && !streaming;
             st.last_input_ns = now_ns;
             st.fast_since_ns = 0;
             st.busy_demand = st.power == PowerMode::On;
             let restore_ui = st.arm_burst(now_ns, duration_ns);
-            let distinct_tap = matches!(input, Input::Contact)
-                && prev_input_ns != 0
-                && now_ns.saturating_sub(prev_input_ns) >= DISTINCT_TAP_GAP_NS;
-            let refresh_window = if distinct_tap { UI_TAP_REFRESH_NS } else { UI_REFRESH_NS };
             if self.async_sysfs {
                 st.pending_touch_wake |= poke;
                 st.refresh_pending |= restore_ui;
-                let refresh = self.ui_refresh_due_within(&mut st, now_ns, refresh_window);
+                let refresh = self.ui_refresh_due(&mut st, now_ns);
                 if !st.active || poke || restore_ui || refresh {
                     self.wake.notify_one();
                 }
@@ -824,19 +827,15 @@ impl Inner {
         }
     }
 
-    /// While active, asks the watchdog for a thread-list refresh at most once per `window_ns` (new app threads).
-    fn ui_refresh_due_within(&self, st: &mut State, now_ns: u64, window_ns: u64) -> bool {
+    /// While active, asks the watchdog for a thread-list refresh at most once every five seconds (new app threads).
+    fn ui_refresh_due(&self, st: &mut State, now_ns: u64) -> bool {
         let due = st.active
             && !st.gpu_only
             && st.thermal_tier != ThermalTier::Critical
             && !st.refresh_pending
-            && self.ui.as_ref().is_some_and(|u| u.refresh_due_within(now_ns, window_ns));
+            && self.ui.as_ref().is_some_and(|u| u.refresh_due(now_ns));
         st.refresh_pending |= due;
         due
-    }
-
-    fn ui_refresh_due(&self, st: &mut State, now_ns: u64) -> bool {
-        self.ui_refresh_due_within(st, now_ns, UI_REFRESH_NS)
     }
 
     fn busy_enough(&self, now_ns: u64, active: bool) -> bool {
@@ -845,7 +844,7 @@ impl Inner {
         // stream let the governor choose the clock, with hysteresis for the higher
         // busy percentage at lower clocks. Touch and wake always bypass this.
         let threshold = match (steady, active) {
-            (true, true) => BUSY_KEEP_PCT,
+            (true, true) => STEADY_BUSY_KEEP_PCT,
             (true, false) => 70,
             _ => BUSY_KEEP_PCT,
         };
@@ -879,33 +878,37 @@ impl Inner {
                 st.busy_extensions += 1;
             }
         }
-        let (stop, do_touch_wake, target_on, wait) = {
+        let (stop, do_touch_wake, target_on, need_floor, wait) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.stop {
                 st.want_active = false;
                 st.pending_touch_wake = false;
                 st.pending_busy_probe = false;
-                (true, false, false, None)
+                (true, false, false, true, None)
             } else {
                 if st.want_active && (!st.showing() || now_ns >= st.hold_until_ns) {
                     st.want_active = false;
                     st.gpu_only = false;
                     st.hold_until_ns = 0;
                 }
-                st.refresh_pending = false; // apply_floor_now below refreshes when due
+                let refresh = std::mem::take(&mut st.refresh_pending);
                 let do_wake = st.showing() && std::mem::take(&mut st.pending_touch_wake);
                 let target = st.want_active && st.showing();
-                // Recheck the thermal tier at the original hold interval even across the two lock bursts.
+                let pure_touch_wake = do_wake && target == st.active && !refresh && !expiring;
+                // Recheck the thermal tier at the original hold interval even across the two lock bursts,
+                // skipping apply_floor_now only when waking solely for a mid-burst touch_wake poke.
                 let wait =
                     target.then(|| Duration::from_nanos(st.hold_until_ns.saturating_sub(now_ns).min(self.hold_ns)));
-                (false, do_wake, target, wait)
+                (false, do_wake, target, !pure_touch_wake, wait)
             }
         };
         if do_touch_wake {
             let _io = self.sysfs_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.sysfs.poke_touch_wake();
         }
-        self.apply_floor_now(target_on, false, now_ns);
+        if need_floor {
+            self.apply_floor_now(target_on, false, now_ns);
+        }
         if stop {
             None
         } else {
@@ -951,7 +954,7 @@ impl KgslBoost {
                     hold_ms,
                     SMOOTH_FRAME_GAP_NS / 1_000_000,
                     BUSY_KEEP_PCT,
-                    BUSY_KEEP_PCT,
+                    STEADY_BUSY_KEEP_PCT,
                     if touch_wake_ok { "on" } else { "off" },
                     if ui.is_some() { "on" } else { "off" }
                 );
@@ -1682,14 +1685,9 @@ impl UiClamp {
         UiClamp { ops, last_scan_ns: AtomicU64::new(0), st: Mutex::new(UiState::default()) }
     }
 
-    /// While on, a refresh is due every `window_ns` (cheap check from the event paths).
-    fn refresh_due_within(&self, now_ns: u64, window_ns: u64) -> bool {
-        now_ns.saturating_sub(self.last_scan_ns.load(Ordering::Relaxed)) >= window_ns
-    }
-
-    #[cfg(test)]
+    /// While on, a refresh is due every five seconds (cheap check from the event paths).
     fn refresh_due(&self, now_ns: u64) -> bool {
-        self.refresh_due_within(now_ns, UI_REFRESH_NS)
+        now_ns.saturating_sub(self.last_scan_ns.load(Ordering::Relaxed)) >= UI_REFRESH_NS
     }
 
     fn restore(&self, st: &mut UiState) {
@@ -1881,15 +1879,17 @@ mod tests {
         // Active burst already holds the floor: zero redundant touch_wake or 20 Hz thermal reads during drag.
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert_eq!(thermal_reads.load(Ordering::Relaxed), 1);
-        // Even if scanout pauses while the burst is still active, no redundant wake storm.
+        // When scanout pauses (> 25 ms) during touches, touch_wake pokes once per 50 ms to keep Adreno GMU out
+        // of IFPC without triggering any redundant PMIC thermal reads.
         for frame in 1..=8 {
             k.touch_at(start + 1_000_000_000 + frame * 8_333_333, false);
         }
-        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert_eq!(thermal_reads.load(Ordering::Relaxed), 1);
         // After the hold expires, a fresh touch pokes touch_wake once again.
         assert_eq!(k.watchdog_step(start + 3_000_000_000), Some(None));
         k.touch_at(start + 3_100_000_000, false);
-        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
         assert_eq!(thermal_reads.load(Ordering::Relaxed), 2);
     }
 
@@ -3151,7 +3151,9 @@ mod tests {
         boost.update_thermal_at(Some(980), Some(370), Some(300), 26_000_000_000);
         boost.update_thermal_at(Some(980), Some(370), Some(300), 31_000_000_000);
         k.apply_floor_now(true, false, 31_000_000_000);
-        assert_eq!(*sets.lock().unwrap(), vec![(100, 0), (101, 0)]);
+        let mut released = sets.lock().unwrap().clone();
+        released.sort_unstable();
+        assert_eq!(released, vec![(100, 0), (101, 0)]);
     }
 
     #[test]

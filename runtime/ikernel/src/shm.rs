@@ -18,8 +18,7 @@ use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 // (large blocks are kept on their own free list by exact page count).
 const kArenaSize: u64 = 8u64 << 30; // virtual; pages are allocated on touch
 const kClasses: usize = 16; // 32 << 0 .. 32 << 15 (1 MiB)
-const kReclaimClassMin: u64 = 65_536; // >= 64 KiB size-class blocks reclaim tail pages on free
-const kPunched: u64 = 1; // low bit of a queued block whose tail pages were discarded
+const kPunched: u64 = 1; // low bit of a queued large block whose tail pages were discarded
 
 /// Header in front of every allocation.
 #[repr(C)]
@@ -482,10 +481,6 @@ fn alloc_impl(n: usize, zero_fill: bool) -> *mut c_void {
             if b.is_null() {
                 let batch: u64 = if size <= 1024 { 4 } else { 1 };
                 let _h = Hold::new(&(*hdr).lock);
-                if size >= kReclaimClassMin && size > page {
-                    let mask = page - 1;
-                    (*hdr).bump = ((*hdr).bump + mask) & !mask;
-                }
                 let mut total = size * batch;
                 if (*hdr).bump + total > kArenaSize {
                     total = size;
@@ -616,12 +611,11 @@ fn free_with(p: *mut c_void, discard: impl FnOnce(*mut c_void, usize) -> bool) {
         let c = class_of(raw_size as usize);
         let small = c >= 0 && (32u64 << c) == raw_size;
         // Give tail pages back to the memfd (before the lock: the block is still the caller's
-        // alone) for large blocks and page-aligned >= 64 KiB size-class blocks.
-        let reclaim_small =
-            small && raw_size >= kReclaimClassMin && raw_size > page && ((b as usize) & (page as usize - 1)) == 0;
-        let punched = (!small || reclaim_small)
-            && raw_size > page
-            && discard(b.cast::<u8>().add(page as usize).cast(), (raw_size - page) as usize);
+        // alone) only for large (> 1 MiB) blocks. Size-class blocks (<= 1 MiB) stay warm on their
+        // sharded freelists so hot Mach OOL / graphics / IPC churn never triggers MADV_REMOVE TLB
+        // shootdowns or minor page-fault storms mid-frame.
+        let punched =
+            !small && raw_size > page && discard(b.cast::<u8>().add(page as usize).cast(), (raw_size - page) as usize);
         let hdr = *g_hdr.get();
         if small {
             let ci = c as usize;
@@ -728,30 +722,22 @@ mod tests {
     }
 
     #[test]
-    fn arena_reuse_reclaims_medium_class_tail_pages() {
+    fn arena_reuse_keeps_size_class_blocks_warm_without_madvise_faults() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();
-        const N: usize = 200 * 1024; // 256 KiB size class (>= 64 KiB)
-        let page = g_page.load(Ordering::Relaxed) as usize;
+        const N: usize = 200 * 1024; // 256 KiB size class (<= 1 MiB)
         let m1 = alloc(N);
-        assert_eq!((m1 as usize - size_of::<Block>()) & (page - 1), 0);
+        let mut discard_called = false;
         // SAFETY: m1 owns N bytes of arena memory.
         unsafe {
             ptr::write_bytes(m1.cast::<u8>(), 0xa5, N);
-            free(m1);
-            let tail = m1.cast::<Block>().sub(1).cast::<u8>().add(page);
-            let tail_len = (256 * 1024) - page;
-            let resident = || {
-                let mut pages = vec![0u8; tail_len / page];
-                assert_eq!(libc::mincore(tail.cast(), tail_len, pages.as_mut_ptr()), 0);
-                pages.iter().filter(|p| **p & 1 != 0).count()
-            };
-            let discarded = resident() == 0;
+            free_with(m1, |_, _| {
+                discard_called = true;
+                true
+            });
+            assert!(!discard_called, "hot size-class blocks must stay warm without MADV_REMOVE");
             let m2 = alloc(N);
             assert_eq!(m2, m1);
-            if discarded {
-                assert_eq!(resident(), 0);
-            }
             assert!(std::slice::from_raw_parts(m2.cast::<u8>(), N).iter().all(|&v| v == 0));
             free(m2);
         }

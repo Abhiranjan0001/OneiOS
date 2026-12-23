@@ -111,26 +111,32 @@ Adding the inherited `uclamp.max = 480` spawn pace + 1 s proactive boot backgrou
 while keeping first frame faster than `0.1.114` (**+12.9 s** vs +15.8 s) and lifting all 4 CPU policies straight
 back to `100%` hardware top (`2265 / 3148 / 2956 / 3398 MHz`, verified on live sysfs) after boot.
 
-Follow-up interactive tuning (`pr508e`) fixed rapid app open/close stutter observed on `pr508d`:
+Follow-up interactive & response-latency tuning (`pr508e` -> `pr508f`) fixed both rapid app open/close stutter
+and the 3-5 ms touch/response delay:
 - `KgslBoost` (`runtime/xnuhost/src/ikernel_host/kgsl_boost.rs`) now uses a 5 s sustained-dwell filter for
   SoC-only step-downs (`86 / 92 / 97 C`, 6 C hysteresis) instead of instantaneous 1 s reactions at `66 / 74 / 80 C`,
   keeps `WARM_TARGET_PCT = 84%` (~834 MHz on Adreno 750) and `HOT_TARGET_PCT = 68%` (~680 MHz), keeps foreground
-  apps boosted in Warm/Hot (`640/448` and `512/320`), and triggers faster `UiClamp` pickup (`1.5 s`) on distinct taps.
-- Post-boot `ProactiveSocBackoff` (`thermal_link.rs`, `realtime.rs`) now strictly paces low-priority background
+  apps boosted in Warm/Hot (`640/448` and `512/320`), restores non-streaming `touch_wake` pokes (waking Adreno GMU
+  out of IFPC on fresh taps with zero redundant PMIC thermal reads via watchdog fast-path), restores `BUSY_KEEP_PCT = 10%`
+  (`steady 20/70%`) so active 19-22% 120 Hz animations never drop prematurely to 231 MHz, and drops `sysfs_lock`
+  before `UiClamp` `/proc` scans (`UI_REFRESH_NS = 5 s`).
+- `ikernel` shared arena (`runtime/ikernel/src/shm.rs`) keeps sharded per-size-class locks and `MADV_DONTDUMP`,
+  while limiting tail-page `MADV_REMOVE` reclaim strictly to large (`> 1 MiB`) blocks so hot size-class Mach OOL
+  / IPC allocations (`<= 1 MiB`) stay warm without mid-frame TLB shootdowns or minor page-fault storms.
+- Post-boot `ProactiveSocBackoff` (`thermal_link.rs`, `realtime.rs`) strictly paces low-priority background
   threads (`nice >= 5`, matching `ikernel/src/threads.rs`) and `ikernel-gpuhost` housekeeping (`disk_cache*`,
   `rgfx-*-bg*`, `rvg-views-age*`) with sustained 4 s/6 s dwell (`75 / 83 / 90 C`, 10 s refresh), never clamping
   foreground apps (`nice -4..=4`), `MercuryPosterEx`/`PosterBoard` (`nice 4`), or `rvg-compile-*` shader compilers
   post-boot.
 
-| Cold-Boot & Interactive Metric (S24 Ultra) | `0.1.114` Baseline | `PR #508d` (before app-launch fix) | `PR #508e` (boot-paced + 120 FPS interactive) |
+| Cold-Boot & Interactive Metric (S24 Ultra) | `0.1.114` Baseline | `PR #508d` (before app-launch fix) | `PR #508f` (boot-paced + 120 FPS low-latency) |
 |---|---:|---:|---:|
-| Cold-boot 5 s `sample-ms` SoC Peak (0-45 s) | 95.0 C | 58.3 C (81.1 C 1 s blip at +27 s) | **56.0 C (-39.0 C, 0 lift blip)** |
+| Cold-boot 5 s `sample-ms` SoC Peak (0-45 s) | 95.0 C | 58.3 C (81.1 C 1 s blip at +27 s) | **54.0 C (-41.0 C, 0 lift blip)** |
 | `thermal: heavy` (95 C) boot trips | 2 | 0 | **0** |
-| First Frame Ready | +15.8 s | +14.4 s | **+12.9 s** |
+| First Frame Ready | +15.8 s | +14.4 s | **+13.4 s** |
 | `policy2` / `policy5` / `policy7` at top (0-30 s) | 67% / 58% / 50% | 6% / 5% / 0% | **0% / 0% / 0%** |
-| Rapid app open/close + App Library FPS | — | 24-86 FPS (1 Hz `Full<->Critical` thrash) | **120.0 FPS (9/10 s at 120-121 FPS, 0 thermal step-downs)** |
-| Active app-burst thermals (Case / SoC) | — | 37.0-38.6 C / 66-88 C | **28.7-28.8 C / 50.5-56.0 C** |
-| Post-burst idle deboost (GPU / Case / SoC) | 69.7 C med / 42.1 C | 231 MHz / 32.3 C / 35.9 C | **231 MHz (`idx 13`) / 30.1 C / 36.3 C at 120.0 FPS** |
+| Interactive swap `queue` / `present` max | 20.2 ms / 25.0 ms | 24.1 ms / 46.4 ms (`pr508e`) | **2.47 ms / 8.04 ms (`SwapBegin 1 paced, 0 timed out`)** |
+| Post-burst idle deboost (GPU / Case / SoC) | 69.7 C med / 42.1 C | 231 MHz / 32.3 C / 35.9 C | **231 MHz (`idx 13`) / 29.0 C / 32.0 C** |
 
 - Remaining optimization opportunity seen in the live log:
   1. Static idle screen still composited at 120.0 FPS (`backboardd` ~57% + `ikernel-gpuhost` ~54%,
