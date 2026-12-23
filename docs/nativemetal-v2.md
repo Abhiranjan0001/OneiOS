@@ -373,6 +373,17 @@ shows SpringBoard's `CaptureScreen` taking 12 ms and one snapshot, and no error 
 (`org.unixnu.nativemetal`) in that window. V2's IOSurface counters (`ios_rej=7/0/0/0`) count surfaces it does not
 cache, not failed imports. Not fixed yet.
 
+### The second fence wait per submit is gone (2026-12-23, host-tested only)
+
+With submits no longer waiting, the two waits per submit were still there, in another place. In loop-tabletrt
+backboardd's client logged `518 submits ... fence waits 1034 (0 timed out), 1198.8 ms total` in 10 s. The guest's
+Method 6 waited for fence F, and then iKernel handed the surfaces written up to F to Reims, each after a wait of its
+own on its own fence, which is at or before F and so already retired: one more round trip to the GPU host and KGSL
+per submit. `wait_fence` now passes F as retired and those handoffs go to Reims without a wait
+(`complete_handoffs`, test `handoffs_at_or_before_a_retired_fence_are_not_waited_for_again`); a handoff forced by
+more than eight pending submissions, or by a close or a freed import, still waits. The proof on the tablet: about
+half the fence waits per 10 s in the `native-adreno client` lines for the same number of submits. Not booted.
+
 ### Submits no longer wait for the GPU (2026-12-22, booted on the tablet)
 
 Reading the code behind those fence waits showed two places where backboardd's V2 client was serialised:

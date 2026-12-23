@@ -395,9 +395,15 @@ fn wait_any(id: u64, channel: Option<&Channel>, input: &[u8]) -> Result<(), i32>
 /// Has Reims read again the surfaces these submissions wrote, each once its fence retired. Runs with no
 /// NativeAdreno lock held: the fence waits and Reims' surface locks never wait behind, or hold up, the client's
 /// other calls. A failed wait (a GPU fault, a timeout) drops that handoff and is returned after the rest.
-fn complete_handoffs(id: u64, channel: Option<Channel>, handoffs: Vec<Handoff>) -> Result<(), i32> {
+/// `retired` is a fence the caller saw retire (0 for none). A client's fences retire in order (the same order
+/// `take_handoffs_through` relies on), so a handoff at or before it is handed over with no wait of its own.
+fn complete_handoffs(id: u64, channel: Option<Channel>, handoffs: Vec<Handoff>, retired: u64) -> Result<(), i32> {
     let mut result = Ok(());
     for handoff in handoffs {
+        if handoff.fence <= retired {
+            hand_to_reims(handoff.writers, &mut result);
+            continue;
+        }
         let mut wait = [0u8; 16];
         wait[..8].copy_from_slice(&handoff.fence.to_le_bytes());
         wait[8..].copy_from_slice(&HANDOFF_WAIT_NS.to_le_bytes());
@@ -406,15 +412,20 @@ fn complete_handoffs(id: u64, channel: Option<Channel>, handoffs: Vec<Handoff>) 
             result = Err(status);
             continue;
         }
-        let status = gpu::surface_lock_batch(handoff.writers, false);
-        if status != 0 {
-            report_surface_event(1 << 8, c"compositor handoff failed", status);
-            result = Err(status);
-        } else if !FIRST_SURFACE_WRITE.swap(true, Ordering::Relaxed) {
-            logf!("ikernel: NativeAdreno retired a submission with a writable IOSurface mapping");
-        }
+        hand_to_reims(handoff.writers, &mut result);
     }
     result
+}
+
+/// Has Reims read again the surfaces one retired submission wrote; a failure is kept in `result`.
+fn hand_to_reims(writers: Vec<u32>, result: &mut Result<(), i32>) {
+    let status = gpu::surface_lock_batch(writers, false);
+    if status != 0 {
+        report_surface_event(1 << 8, c"compositor handoff failed", status);
+        *result = Err(status);
+    } else if !FIRST_SURFACE_WRITE.swap(true, Ordering::Relaxed) {
+        logf!("ikernel: NativeAdreno retired a submission with a writable IOSurface mapping");
+    }
 }
 
 /// The guest's Method 6. On the wait channel the GPU wait holds no lock of this process, so the client's submits
@@ -428,12 +439,15 @@ fn wait_fence(id: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
     }
     let channel = clients().clients.get(&id).ok_or(NOT_OPEN)?.channel();
     wait_any(id, channel.as_ref(), input)?;
-    hand_off_through(id, fence)?;
+    // `fence` retired, so its handoffs need no wait each. Before, every submit that wrote a surface cost a second
+    // Method 6 round trip here: backboardd made 1034 fence waits for 518 submits in 10 s (loop-tabletrt).
+    hand_off_through(id, fence, fence)?;
     Ok(Vec::new())
 }
 
-/// Completes client `id`'s handoffs up to `fence` in its handoff turn, without CLIENTS held while it waits.
-fn hand_off_through(id: u64, fence: u64) -> Result<(), i32> {
+/// Completes client `id`'s handoffs up to `fence` in its handoff turn, without CLIENTS held while it waits. Those at
+/// or before `retired` (a fence the caller saw retire, or 0) are handed over without a wait.
+fn hand_off_through(id: u64, fence: u64, retired: u64) -> Result<(), i32> {
     let handing = clients().clients.get(&id).ok_or(NOT_OPEN)?.handing.clone();
     let _turn = handing.lock().unwrap_or_else(PoisonError::into_inner);
     let (channel, handoffs) = {
@@ -441,7 +455,7 @@ fn hand_off_through(id: u64, fence: u64) -> Result<(), i32> {
         let c = state.clients.get_mut(&id).ok_or(NOT_OPEN)?;
         (c.channel(), c.take_handoffs_through(fence))
     };
-    complete_handoffs(id, channel, handoffs)
+    complete_handoffs(id, channel, handoffs, retired)
 }
 
 pub fn close(id: u64) {
@@ -671,7 +685,7 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
     }
     if let Some(fence) = overflow {
         drop(state);
-        hand_off_through(id, fence)?;
+        hand_off_through(id, fence, 0)?;
     }
     Ok(output)
 }
@@ -831,6 +845,16 @@ mod tests {
         for bad in [&b"*,Calculator"[..], b"Calculator,*", b"**"] {
             assert!(served(bad, false).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn handoffs_at_or_before_a_retired_fence_are_not_waited_for_again() {
+        // No client is open under this id, so a wait fails with NOT_OPEN: only a handoff after `retired` waits.
+        let id = u64::MAX;
+        let handoffs = |fences: &[u64]| fences.iter().map(|&fence| Handoff { fence, writers: Vec::new() }).collect();
+        assert_eq!(complete_handoffs(id, None, handoffs(&[3, 5, 9]), 9), Ok(()));
+        assert_eq!(complete_handoffs(id, None, handoffs(&[3, 5, 9]), 5), Err(NOT_OPEN));
+        assert_eq!(complete_handoffs(id, None, handoffs(&[3]), 0), Err(NOT_OPEN), "0: every handoff waits");
     }
 
     #[test]
