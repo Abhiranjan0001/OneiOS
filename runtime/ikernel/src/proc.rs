@@ -2310,6 +2310,50 @@ pub(crate) fn set_jetsam_priority(pid: i32, priority: i32) -> Sys {
     Sys::ok(0)
 }
 
+// XNU memorystatus_priority_entry_t: pid, priority, user_data, limit (MiB), state.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct PriorityEntry {
+    pub pid: i32,
+    pub priority: i32,
+    pub user_data: u64,
+    pub limit: i32,
+    pub state: u32,
+}
+
+// memorystatus_control(MEMORYSTATUS_CMD_GET_PRIORITY_LIST) for one pid. launchd asks it of every job it spawns
+// and wants the entry's size back; the old answer, 0 with nothing written, made it log "failed to query memory
+// status priority" with whatever errno was left over (35 times in one Tab S9 boot). The priority is the band
+// iKernel reclaims by. pid 0, the list of every process, keeps its empty answer.
+pub(crate) fn priority_entry(pid: i32, addr: u64, size: u64) -> Sys {
+    const ENTRY: usize = size_of::<PriorityEntry>();
+    if pid == 0 {
+        return Sys::ok(0);
+    }
+    if addr == 0 || (size as usize) < ENTRY {
+        return Sys::fail(d::EINVAL_);
+    }
+    let t = table_ptr();
+    // SAFETY: the process lock protects the target slot, as in set_jetsam_priority.
+    let entry = unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited {
+            return Sys::fail(d::ESRCH_);
+        }
+        PriorityEntry {
+            pid,
+            priority: i32::from(reclaim_band(&*p)),
+            limit: crate::mig::default_task_limit_mb() as i32,
+            ..Default::default()
+        }
+    };
+    if !crate::trap::copy_out(addr, ptr::from_ref(&entry).cast(), ENTRY) {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(ENTRY as u64)
+}
+
 fn reclaim_band(p: &Proc) -> i16 {
     if p.jetsam_assigned {
         return p.jetsam_band;
@@ -4979,6 +5023,34 @@ pub(crate) mod tests {
         victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
         order_victims(&mut victims);
         assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 1]);
+    }
+
+    #[test]
+    fn a_priority_query_returns_one_entry_with_the_reclaim_band() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(27);
+        let page = vm::test_guest_page();
+        let query = |pid, addr, size| {
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            crate::bsd::bsd(&mut ctx, crate::gen::B_memorystatus_control, &[1, pid, 0, addr, size])
+        };
+        let size = size_of::<PriorityEntry>() as u64;
+        assert_eq!(size, 24);
+        // SAFETY: the test owns the guest page and its single process slot.
+        unsafe {
+            let p = self_ptr();
+            (*p).task_role = 1;
+            let addr = page + 1; // guest buffer need not be aligned
+            assert_eq!(query(27, addr, size), Sys::ok(size));
+            let entry = (addr as *const PriorityEntry).read_unaligned();
+            assert_eq!((entry.pid, entry.priority), (27, i32::from(reclaim_band(&*p))));
+            assert_eq!(query(0, 0, 0), Sys::ok(0));
+            assert_eq!(query(27, addr, size - 1), Sys::fail(d::EINVAL_));
+            assert_eq!(query(27, 0, size), Sys::fail(d::EINVAL_));
+            assert_eq!(query(28, addr, size), Sys::fail(d::ESRCH_));
+            assert_eq!(query(27, u64::MAX - 4, size), Sys::fail(d::EFAULT_));
+        }
     }
 
     #[test]

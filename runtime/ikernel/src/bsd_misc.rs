@@ -752,6 +752,7 @@ fn iopolicysys(cmd: u64, addr: u64) -> Sys {
     Sys::ok(0)
 }
 
+const MEMORYSTATUS_CMD_GET_PRIORITY_LIST: u32 = 1;
 const MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES: u32 = 2;
 const MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB: u32 = 28;
 
@@ -775,6 +776,9 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
         B_memorystatus_available_memory => Sys::ok(crate::mig::self_limit_bytes_remaining()),
         B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES => {
             set_priority_properties(a[1] as i32, a[2] as u32, a[3], a[4])
+        }
+        B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_GET_PRIORITY_LIST => {
+            proc::priority_entry(a[1] as i32, a[3], a[4])
         }
         B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB => {
             // RunningBoard passes the signed MiB limit in flags. Non-positive

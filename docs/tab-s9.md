@@ -421,3 +421,5 @@ that KGSL timestamp syncpoints are worth adding. The format is in
 `runtime/ikernel-gpuhost/PROTOCOL.md`.
 
 `tablet_runtime()` in iKernel (proc.rs) now matches any iPad17,3 build (2026-12-23). It named 24A446 alone, so on 24C69 with NativeMetal V2 the tablet's scheduling tiers, memory-pressure rules, the catalog log and chronod's wait for BackBoard were off. Booted (loop-tabletrt, 24C69): "chronod startup: BackBoard swaps ready", catalog lines for appstored and itunesstored, unlock, Calculator and Home as before.
+
+iKernel answers `memorystatus_control(MEMORYSTATUS_CMD_GET_PRIORITY_LIST)` for one pid with one 24-byte entry (pid, the band it reclaims by, the default limit) and returns its size, as XNU does (2026-12-23). It returned 0 and wrote nothing, so launchd logged "failed to query memory status priority" with a leftover errno (ENOENT, ENOTSUP, ERANGE) for the jobs it spawned, 35 times in loop-tabletrt. Host test `a_priority_query_returns_one_entry_with_the_reclaim_band`; not booted yet (the tablet was off adb).
