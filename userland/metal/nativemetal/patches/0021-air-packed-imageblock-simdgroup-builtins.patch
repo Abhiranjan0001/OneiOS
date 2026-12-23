@@ -1,0 +1,78 @@
+From 2efe918e63c9510f3e517e865ad96d660556471f Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 21:36:33 +0530
+Subject: [PATCH] air-to-nir: packed 8-bit imageblock members and the
+ SIMD-group builtins called as functions
+
+The 0020 round named the rest of cameracaptured's compile failures:
+- LTM, ggFusion, warpFrameWithBlendingWeight: 'imageblock copy element of 4 bytes over
+  a 2-byte block: air.write_imageblock_slice_to_texture_2d.v2f16'. A block of one byte
+  per channel read as halfs is a packed member (rg8unorm<half2>, rgba8unorm<half4>);
+  the copy now loads its 8-bit codes and scales them by 1/255. Inferred from the sizes
+  (the AIR could not be read here); signed packed members would read as unorm.
+- postDemosaicProcStage_directionalLowpass_YCbCr: air.get_simdgroup_index_in_threadgroup
+  called as a function. It and get_thread_index_in_simdgroup / get_threads_per_simdgroup
+  now give the same values as their kernel-argument forms.
+---
+ cpp/air-to-nir/src/air_imageblock.inc |  7 ++++++-
+ cpp/air-to-nir/src/air_to_nir.cpp     | 19 +++++++++++++++++++
+ 2 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/cpp/air-to-nir/src/air_imageblock.inc b/cpp/air-to-nir/src/air_imageblock.inc
+index d2ee854..36d1a53 100644
+--- a/cpp/air-to-nir/src/air_imageblock.inc
++++ b/cpp/air-to-nir/src/air_imageblock.inc
+@@ -73,6 +73,10 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
+             elem_bytes = part.compare(i + 1, std::string::npos, "32") == 0 ? 4u : 2u;
+         }
+     }
++    // A block of one byte per channel holds a packed member (`rg8unorm<half2>`, `rgba8unorm<half4>`, ...): 8-bit unorm
++    // codes that the shader reads as halfs. Signed packed formats cannot be told apart here and read as unorm.
++    const bool unorm8 = count && is_float && count*elem_bytes>imageblock_stride_ && imageblock_stride_==count;
++    if (unorm8) elem_bytes = 1u;
+     uint64_t region=0;
+     if (!count)
+         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"imageblock copy of an unknown element type: "+name);
+@@ -115,7 +119,8 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
+     struct _nir_load_shared_indices load{};
+     load.align_mul=elem_bytes;
+     nir_def *v=_nir_build_load_shared(&b_,count,elem_bytes*8u,address,load);
+-    nir_def *color=resize_vec(!is_float ? (elem_bytes == 4u ? v : nir_i2i32(&b_,v)) : is_f32 ? v : nir_f2f32(&b_,v),4);
++    if (unorm8) v=nir_fmul_imm(&b_,nir_u2f32(&b_,v),1.0/255.0);
++    nir_def *color=unorm8 ? resize_vec(v,4) : resize_vec(!is_float ? (elem_bytes == 4u ? v : nir_i2i32(&b_,v)) : is_f32 ? v : nir_f2f32(&b_,v),4);
+     nir_def *coord=resize_vec(nir_iadd(&b_,dst,delta),4);
+     struct _nir_bindless_image_store_indices write{};
+     write.image_dim=GLSL_SAMPLER_DIM_2D;
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index eb66513..94dd06e 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -8845,6 +8845,25 @@ private:
+             }
+             return true;
+         }
++        // The SIMD-group builtins called as functions (air.get_simdgroup_index_in_threadgroup.i16 and the like, in
++        // code that does not take them as kernel arguments): the same values as the argument forms.
++        if (starts_with(op, "air.get_simdgroup_index_in_threadgroup.") ||
++            starts_with(op, "air.get_thread_index_in_simdgroup.") ||
++            starts_with(op, "air.get_threads_per_simdgroup.")) {
++            meta_.uses_subgroups = true;
++            nir_def *v = nullptr;
++            if (starts_with(op, "air.get_simdgroup_index_in_threadgroup.")) {
++                v = func_uses_sgm_ ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
++                                   : nir_load_subgroup_id(&b_);
++            } else if (starts_with(op, "air.get_thread_index_in_simdgroup.")) {
++                v = func_uses_sgm_ ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
++                                   : nir_load_subgroup_invocation(&b_);
++            } else {
++                v = func_uses_sgm_ ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_);
++            }
++            out.ssa = nir_u2uN(&b_, v, nir_bit_size_for_scalar(cur_mod_->types[inst.type_id]));
++            return true;
++        }
+         // simd_shuffle_and_fill_down / _up (data, filling, delta[, modulo]): within groups of `modulo` lanes (the
+         // SIMD-group by default), lane i reads lane i + delta (i - delta) of `data` where that stays in its group,
+         // otherwise `filling`'s lane past the group's end (before its start), as if `filling` followed (preceded)
+-- 
+2.56.1.windows.2
+

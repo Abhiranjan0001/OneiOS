@@ -102,6 +102,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    (two shuffles and a select, with the optional modulo) and imageblock slice copies of any 1-4 component 16- or
    32-bit float or integer type; each imageblock refusal names its reason. For cameracaptured's
    `DownScaleFiltered2x`, `warpFrameWithBlendingWeight`, `LTM`, `ggFusion`, `postDemosaicProcStage_dotFix`.
+21. `0021-air-packed-imageblock-simdgroup-builtins.patch`: imageblock copies of packed 8-bit members (a block of one
+   byte per channel read as halfs, `rg8unorm<half2>`: loaded as codes / 255; inferred from the sizes, signed packed
+   members would read as unorm), and `get_simdgroup_index_in_threadgroup`, `get_thread_index_in_simdgroup`,
+   `get_threads_per_simdgroup` called as functions.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

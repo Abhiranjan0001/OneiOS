@@ -616,4 +616,9 @@ Patch 0020 (AIR compiler): `simd_shuffle_and_fill_down/up` (cameracaptured's `Do
 slice copies of any 1-4 component 16/32-bit type (`warpFrameWithBlendingWeight`, `LTM`, `ggFusion`,
 `postDemosaicProcStage_dotFix` failed with `invalid imageblock copy type or extent`); refusals now name the reason.
 Still unsupported: `write_imageblock_slice_to_texture_2d_array`, `block_read_texture_2d`, Apple's precompiled pipeline
-libraries. Not built yet. Not booted.
+libraries.
+
+Booted in loop-all-0020: `DownScaleFiltered2x` and `postDemosaicProcStage_dotFix` compile; the named refusals left
+were packed imageblock members (`... 4 bytes over a 2-byte block: ...texture_2d.v2f16`: `LTM`, `ggFusion`,
+`warpFrameWithBlendingWeight`) and `get_simdgroup_index_in_threadgroup` called as a function. Patch 0021 handles both
+(the packed members read as 8-bit unorm, inferred from the sizes). Not built yet. Not booted.
