@@ -425,7 +425,17 @@ converting it into an RGBA8 copy (patches 0008 and 0010), and its log says each 
 into such a texture writes the copy; nothing writes the two planes back, so the surface backboardd shows stays zero:
 black. Under Reims (the default, compositor-only V2) these surfaces draw. Not fixed yet: V2 needs a GPU pass that
 encodes a rendered copy back into the surface's two planes. Patch 0015 does this on the CPU, in parallel bands, when the
-render pass's command buffer completes (README item 15). Not booted yet.
+render pass's command buffer completes (README item 15).
+
+Booted in loop-all-star4 (runtime b7b7b0cb, V2 with patches 0013 to 0015, `ikernel-native-adreno-apps=*`): all five
+Home Screen widgets drew (Clock, Notes, Calendar, News, Weather). The widget renderer logged `two-plane RGB texture
+written back: 544x544 fourcc=0x5f524234 seed 2`, and backboardd's imports of the same surfaces read
+`luma=0..255 chroma=0..255 ... seed=2` where they had read zeros. RenderBox's errors: `unable to create heap` 0,
+`mtlFmt=550` refusals 0. The colours are the device's: Notes' header yellow and Calendar's day red, where the
+compositor-only Reims shots (loop-tabletrt) show them blue, so Reims swaps red and blue on these surfaces (not
+fixed). Left with every program on V2: cameracaptured's pipelines (render targets in two-plane formats 540 and 543,
+imageblock operations, Apple's precompiled pipeline libraries) and nine RenderBox faults in iconservicesagent whose
+message the log keeps private; icons draw.
 
 ### Submits no longer wait for the GPU (2026-12-22, booted on the tablet)
 
