@@ -1,0 +1,75 @@
+From be6c6ef02626cac0cfb70d2bd1ddd9a68e149a38 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 21:46:55 +0530
+Subject: [PATCH] NativeAdrenoMetalV2: cubic sampler filtering on the A740's
+ hardware cubic filter
+
+Samplers with Apple's cubic min/mag filter (iconservicesagent's) were approximated by
+nearest, which made scaled content blocky. The A740 filters cubic in hardware
+(A6XX_TEX_CUBIC, Mesa has_tex_filter_cubic for A7xx; Turnip uses it for
+VK_EXT_filter_cubic): NM_A740_FILTER_CUBIC now selects it.
+---
+ cpp/pm4-a740/include/pm4_a740/descriptors_a740.h |  1 +
+ cpp/pm4-a740/src/descriptors_a740.cpp            |  2 ++
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm  | 16 ++++++++--------
+ 3 files changed, 11 insertions(+), 8 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+index e347a3a..b410001 100644
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -59,6 +59,7 @@ enum NmA740TexType {
+ enum NmA740TexFilter {
+     NM_A740_FILTER_NEAREST = 0,
+     NM_A740_FILTER_LINEAR  = 1,
++    NM_A740_FILTER_CUBIC   = 2, // A6XX_TEX_CUBIC: A650 and A7xx (Mesa has_tex_filter_cubic)
+ };
+ 
+ enum NmA740MipFilter {
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index 9ebe7e1..8427258 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -1436,10 +1436,12 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
+     const enum a6xx_tex_aniso aniso = map_aniso(params->max_anisotropy);
+     const bool use_aniso = (aniso != A6XX_TEX_ANISO_1);
+     const enum a6xx_tex_filter mag =
++        (params->mag_filter == NM_A740_FILTER_CUBIC) ? A6XX_TEX_CUBIC :
+         (params->mag_filter == NM_A740_FILTER_LINEAR)
+             ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
+             : A6XX_TEX_NEAREST;
+     const enum a6xx_tex_filter min =
++        (params->min_filter == NM_A740_FILTER_CUBIC) ? A6XX_TEX_CUBIC :
+         (params->min_filter == NM_A740_FILTER_LINEAR)
+             ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
+             : A6XX_TEX_NEAREST;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d97f881..5671471 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -46820,14 +46820,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     sp.lod_min_clamp = 0.0f;
+     sp.lod_max_clamp = 1000.0f;
+     if (descriptor) {
+-        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
+-        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
+-            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
+-        }
+-        sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
+-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+-        sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
+-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
++        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter, which the A740 has in
++        // hardware (A6XX_TEX_CUBIC, as Turnip uses it for VK_EXT_filter_cubic).
++        auto filter = [](NSUInteger f) {
++            return f == 2u ? NM_A740_FILTER_CUBIC
++                 : f == (NSUInteger)MTLSamplerMinMagFilterLinear ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
++        };
++        sp.min_filter = filter((NSUInteger)descriptor.minFilter);
++        sp.mag_filter = filter((NSUInteger)descriptor.magFilter);
+         switch (descriptor.mipFilter) {
+             case MTLSamplerMipFilterNearest: sp.mip_filter = NM_A740_MIP_NEAREST; break;
+             case MTLSamplerMipFilterLinear:  sp.mip_filter = NM_A740_MIP_LINEAR; break;
+-- 
+2.56.1.windows.2
+

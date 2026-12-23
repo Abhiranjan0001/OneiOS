@@ -622,3 +622,7 @@ Booted in loop-all-0020: `DownScaleFiltered2x` and `postDemosaicProcStage_dotFix
 were packed imageblock members (`... 4 bytes over a 2-byte block: ...texture_2d.v2f16`: `LTM`, `ggFusion`,
 `warpFrameWithBlendingWeight`) and `get_simdgroup_index_in_threadgroup` called as a function. Patch 0021 handles both
 (the packed members read as 8-bit unorm, inferred from the sizes). Not built yet. Not booted.
+
+Patch 0022 lowers integer `air.min3` / `air.max3` (`directionalLowpass_YCbCr`). Patch 0023 gives samplers with Apple's
+cubic filter the A740's hardware cubic filter (`A6XX_TEX_CUBIC`; Mesa marks A7xx `has_tex_filter_cubic`), which
+iconservicesagent's sampler had as nearest (`cubic filtering approximated by nearest`). Not built yet. Not booted.

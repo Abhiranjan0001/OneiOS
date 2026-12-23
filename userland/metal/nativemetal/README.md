@@ -106,6 +106,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    byte per channel read as halfs, `rg8unorm<half2>`: loaded as codes / 255; inferred from the sizes, signed packed
    members would read as unorm), and `get_simdgroup_index_in_threadgroup`, `get_thread_index_in_simdgroup`,
    `get_threads_per_simdgroup` called as functions.
+22. `0022-air-integer-min3-max3.patch`: `air.min3` / `air.max3` on signed and unsigned integers
+   (cameracaptured's `directionalLowpass_YCbCr`, `air.min3.u.i16`).
+23. `0023-v2-hardware-cubic-filter.patch`: samplers with Apple's cubic filter use the A740's hardware cubic filter
+   (`A6XX_TEX_CUBIC`, as Turnip does for `VK_EXT_filter_cubic`) instead of nearest (iconservicesagent).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

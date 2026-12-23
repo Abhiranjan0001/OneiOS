@@ -1,0 +1,38 @@
+From 003cbf6e7f2efa002ce84aaf27f8e2dfe0c0a8c7 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 21:46:55 +0530
+Subject: [PATCH] air-to-nir: integer min3 / max3
+
+cameracaptured's postDemosaicProcStage_directionalLowpass_YCbCr failed on
+air.min3.u.i16 after 0021. air.min3/max3 with .s. or .u. are now two two-operand
+integer steps of that signedness (the float fmin3/fmax3 were already lowered).
+---
+ cpp/air-to-nir/src/air_to_nir.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 94dd06e..79a6cd3 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -8154,6 +8154,18 @@ private:
+             out.ssa = nir_fmax(&b_, nir_fmin(&b_, a, b), nir_fmin(&b_, nir_fmax(&b_, a, b), c));
+             return true;
+         }
++        // Integer min3 / max3 (air.min3.u.i16, air.max3.s.i32, ...): two two-operand steps of the same signedness.
++        if ((starts_with(op, "air.min3.") || starts_with(op, "air.max3.")) && a0() && a1() && a2() &&
++            (contains(op, ".s.") || contains(op, ".u."))) {
++            const bool is_min = starts_with(op, "air.min3.");
++            const bool is_signed = contains(op, ".s.");
++            auto step = [&](nir_def *x, nir_def *y) {
++                return is_min ? (is_signed ? nir_imin(&b_, x, y) : nir_umin(&b_, x, y))
++                              : (is_signed ? nir_imax(&b_, x, y) : nir_umax(&b_, x, y));
++            };
++            out.ssa = step(step(a0(), a1()), a2());
++            return true;
++        }
+         if (starts_with(op, "air.median3.") && a0() && a1() && a2()) {
+             nir_def *a = a0(), *b = a1(), *c = a2();
+             if (contains(op, ".s.")) {
+-- 
+2.56.1.windows.2
+
