@@ -1,0 +1,98 @@
+From e8161d8ed4254ed693d9f038bb3a81469f8965e5 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 20:17:14 +0530
+Subject: [PATCH] NativeAdrenoMetalV2: private RGB10A8_2P_XR10 (550/551)
+ textures as FP16 in every process
+
+RenderBox (SwiftUI's renderer) makes private 2D render targets of Apple's two-plane
+extended-range format 550 (and its sRGB twin 551) on an extended-range display. V2 had
+no mapping: newTextureWithDescriptor returned nil (unmapped_fmt mtlFmt=550), and
+heapTextureSizeAndAlignWithDescriptor sized it 0, so RenderBox's heap was 0 bytes and
+newHeap nil ('unable to create heap: 0'). iconservicesagent and the widget renderer then
+drew nothing: four of five Home Screen widgets black on the Galaxy Tab S9 with every
+program on V2.
+
+A shader samples and writes 550 as XR RGB and [0, 1] alpha, which RGBA16Float holds; a
+private texture has no CPU or IOSurface view of its planes. So 550/551 take the existing
+BGRA10_XR-as-FP16 path (nm_v2_xr10::usesFP16) in every process, for device and heap
+textures and their heap sizes; pipelines already map attachment formats through it.
+---
+ .../NativeAdrenoMetalV2.mm                    | 20 +++++++++++++++++++
+ objc/NativeAdrenoMetalV2/NativeMetalXR10.h    | 16 ++++++++++++++-
+ 2 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 32c07be..6dc59ab 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -17437,6 +17437,19 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+     NM_CPUPROF_SCOPE(kNmProfHeapTex);
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
++    // 550/551 (RGB10A8_2P_XR10) from a private heap: RenderBox's targets, held as FP16 as the device does.
++    if (nm_v2_xr10::twoPlaneXR10(desc.pixelFormat) &&
++        nm_v2_xr10::private2D(_desc.storageMode, desc.textureType)) {
++        MTLTextureDescriptor *physical = [desc copy];
++        physical.pixelFormat = MTLPixelFormatRGBA16Float;
++        NMV2Texture *texture = (NMV2Texture *)[self _newHeapTextureWithDescriptor:physical
++                                                                   explicitOffset:explicitOff
++                                                                hasExplicitOffset:hasExplicit];
++        if (!texture || texture->_nmPixelFormat != NM_FMT_RGBA16_FLOAT) return nil;
++        texture->_desc = [desc copy];
++        texture->_xr10FP16 = YES;
++        return texture;
++    }
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+     const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
+@@ -42100,6 +42113,13 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     if (!desc || desc.width == 0 || desc.height == 0) {
+         return MTLSizeAndAlign{ 0, 256u };
+     }
++    // 550/551 take an FP16 texture's room in a heap (_newHeapTextureWithDescriptor:). Sized 0 they made RenderBox's
++    // heap 0 bytes and newHeap nil ("unable to create heap: 0"): no icons or widgets drawn under V2.
++    if (nm_v2_xr10::twoPlaneXR10(desc.pixelFormat) && desc.textureType == MTLTextureType2D) {
++        MTLTextureDescriptor *physical = [desc copy];
++        physical.pixelFormat = MTLPixelFormatRGBA16Float;
++        return [self heapTextureSizeAndAlignWithDescriptor:physical];
++    }
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
+         return MTLSizeAndAlign{ 0, 4096u };
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalXR10.h b/objc/NativeAdrenoMetalV2/NativeMetalXR10.h
+index f0727b4..475b86f 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalXR10.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalXR10.h
+@@ -26,14 +26,28 @@ inline bool currentProcess() {
+     return enabled;
+ }
+ 
++// Apple's private two-plane extended-range format, 550 RGB10A8_2P_XR10 (a BGR10_XR colour plane and an 8-bit alpha
++// plane), and 551, its _sRGB twin. RenderBox (SwiftUI's renderer: icons, widgets) makes private 2D render targets of
++// it on an extended-range display. A shader samples and writes RGB in the XR range and alpha in [0, 1], which FP16
++// holds exactly; the planes are only its memory layout, and a private texture has no CPU or IOSurface view of them.
++constexpr bool twoPlaneXR10(MTLPixelFormat format) {
++    return (uint64_t)format == 550u || (uint64_t)format == 551u;
++}
++
+ constexpr bool usesFP16(MTLPixelFormat format, bool compositor = currentProcess()) {
+-    return compositor && format == MTLPixelFormatBGRA10_XR;
++    return twoPlaneXR10(format) || (compositor && format == MTLPixelFormatBGRA10_XR);
+ }
+ 
+ constexpr bool private2D(MTLStorageMode storage, MTLTextureType type) {
+     return storage == MTLStorageModePrivate && type == MTLTextureType2D;
+ }
+ 
++// 550 and 551 are FP16 in every process; BGRA10_XR only in the compositor that asks for it.
++static_assert(usesFP16((MTLPixelFormat)550, false) && usesFP16((MTLPixelFormat)551, false));
++static_assert(!usesFP16((MTLPixelFormat)549, false) && !usesFP16((MTLPixelFormat)552, false));
++static_assert(!usesFP16(MTLPixelFormatBGRA10_XR, false) && usesFP16(MTLPixelFormatBGRA10_XR, true));
++static_assert(!usesFP16(MTLPixelFormatRGBA16Float, true) && !usesFP16(MTLPixelFormatBGRA8Unorm, true));
++
+ // A display driver may opt in to the same private representation for an
+ // exact scanout layout. Never infer it from the FourCC or row pitch alone.
+ using PanelLayout = bool (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+-- 
+2.56.1.windows.2
+

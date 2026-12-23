@@ -69,6 +69,12 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    instead of the slim CCU-colour-only sync, which left glass text over garbage rectangles (a pass that clears its
    attachment and reads it back saw old contents). Found by booting with `NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC=1`,
    which alone cleared it; a wait and a UCHE invalidate added to the slim sync did not. A750 keeps the slim sync.
+13. `0013-v2-two-plane-xr10-fp16.patch`: private 2D textures in Apple's two-plane extended-range format 550
+   (`RGB10A8_2P_XR10`) and its sRGB twin 551 are held as RGBA16Float in every process, through the FP16 path
+   BGRA10_XR already had for the compositor (`nm_v2_xr10::usesFP16`), from the device and from a heap, and are sized
+   so in a heap. RenderBox makes its targets in this format; without it V2 returned nil, RenderBox's heap was 0 bytes
+   and icons and widgets drew nothing (black widgets with `ikernel-native-adreno-apps=*`). Compile-time checks in
+   `NativeMetalXR10.h`.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

@@ -404,8 +404,17 @@ Clock drew); with Calculator alone on V2 (loop-tabletrt) all five drew. The one 
 did not merge). `memobj::gpu_backing` took only one host mapping; a run of back-to-back private anonymous mappings
 of one protection now becomes one memory file, as `vm::share_into` already moves such a run whole
 (`anonymous_run_prot`, test `a_buffer_over_split_anonymous_mappings_of_one_protection_is_one_run`). The refusal
-line now names the program (`guest buffer refused in NAME: ...`), once per kind in each program. Whether this was
-the widgets' cause is not known yet: host-tested only (iKernel 715 pass), not booted.
+line now names the program (`guest buffer refused in NAME: ...`), once per kind in each program. Booted in
+loop-all-star2 (runtime b7b7b0cb): the refusal was iconservicesagent's (`more than one mapping at 0xa810f4000+0x8000`,
+so a split that is not one anonymous run), and the widgets were still black: not their cause.
+
+Their cause is in the driver. RenderBox (SwiftUI's renderer, in iconservicesagent and the widget renderer
+`com.apple.chrono.WidgetRenderer`) makes private 2D render targets in Apple's two-plane extended-range format 550
+(`RGB10A8_2P_XR10`). V2 had no mapping: `newTextureWithDescriptor: -> nil (unmapped_fmt rc=0 mtlFmt=550 ... storage=2
+usage=0x5)`, and `heapTextureSizeAndAlignWithDescriptor:` sized it 0, so RenderBox logged `unable to create heap: 0`
+and `frame N may contain invalid results`, and the widget renderer stopped on a RenderBox `precondition failure`.
+Patch `0013-v2-two-plane-xr10-fp16.patch` holds 550 and its sRGB twin 551 as RGBA16Float in every process, through
+the path BGRA10_XR already had for the compositor (userland/metal/nativemetal/README.md, item 13). Not booted yet.
 
 ### Submits no longer wait for the GPU (2026-12-22, booted on the tablet)
 
