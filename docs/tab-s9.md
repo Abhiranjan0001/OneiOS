@@ -427,3 +427,26 @@ iKernel answers `memorystatus_control(MEMORYSTATUS_CMD_GET_PRIORITY_LIST)` for o
 `fclonefileat` from a descriptor whose file has no name left copies from the open file itself (data, attributes, guest mode, flags, owners) (2026-12-23). biomed hands over an unlinked temporary file and clones it into place; iKernel turned the descriptor back into a path and failed with ENOENT, 118 failed Biome saves in loop-tabletrt. Host test `fclonefileat_clones_an_unlinked_temporary_file_from_its_descriptor`; not booted yet.
 
 iKernel accepts the socket hints SO_RANDOMPORT, SO_DELEGATED and SO_NOWAKEFROMSLEEP as advisory options: set is accepted, get answers 0 (2026-12-23). mDNSResponder sets them on its resolver sockets and logged "Protocol not available" for each, 144 times in loop-tabletrt. Host test `resolver_socket_hints_are_accepted_and_read_back_as_zero`; not booted yet.
+
+### Open log issues on 24C69 with V2 (loop-tabletrt, 2026-12-23)
+
+Counted in one boot of about 2.5 minutes (unlock, Calculator, Home). Each still needs a tablet boot to settle.
+
+- **Face ID attention sampler** (about 1,300 lines; biometrickitd, backboardd, SpringBoard): backboardd's
+  `AWPearlAttentionSampler` starts a presence detection about every 1.5 seconds for the whole session and each one
+  fails (`Pearl attention sampler error!`); SpringBoard's idle timer and Home grabber receive the attention-lost
+  events. The tablet has no Face ID hardware. A candidate is the accessibility setting behind
+  `_AXSAttentionAwarenessFeaturesEnabled` (Settings, Attention Aware Features); its preference key and whether it stops
+  the sampler are unconfirmed.
+- **audiomxd DSP** (919 lines): `HALS_IOStreamDSP` reports `failed to run DSP` on every I/O cycle while audio runs
+  (system sounds, key clicks). The error code is private in the log.
+- **spaceattributiond** (relaunched every 10 seconds): it exits because `/private/var` does not advertise clone
+  mapping. iKernel advertises it only with a storage budget (`bsd_fs/storage.rs`), which starts on iPhones alone, from
+  the record that the phone tool writes for iPhone18,2 roots.
+- **dasd battery temperature** (about 600 lines): `VirtualTemperature unavailable across all AppleSmartBatteryPack
+  nodes`. An `AppleSmartBatteryPack` node under the power source with live temperatures did not change it (tried
+  2026-12-23, reverted); how dasd finds the pack is unknown.
+- **wifid analytics** (one failed lookup and a 15-second wait every 15 seconds): fwprep disables wifianalyticsd as
+  telemetry. Left as is: the retry is cheap and the daemon is not.
+- **cfprefsd** (about 3,400 lines, all in the first minute): `Couldn't open ... No such file or directory` from both
+  cfprefsd processes, reads of preference files that do not exist yet. No retry storm.
