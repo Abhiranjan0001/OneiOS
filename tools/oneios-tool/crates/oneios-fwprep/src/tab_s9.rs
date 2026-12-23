@@ -22,6 +22,7 @@ pub(crate) fn services_cmd(args: &[String]) -> Result<()> {
     flags.string("guest", "", "runtime TabS9Services.bundle");
     flags.bool("camera", false, "install the experimental J820 camera provider");
     flags.bool("restore-camera", false, "restore the pre-test camera configuration");
+    flags.string("camera-inventory", "", "camctl --backend hal inventory output, required by -camera");
     flags.bool("check", false, "validate without writing");
     flags.parse(args)?;
     let root = flags.get_str("root");
@@ -36,7 +37,14 @@ pub(crate) fn services_cmd(args: &[String]) -> Result<()> {
     }
     if install || restore {
         check_identity(Path::new(&root))?;
-        return camera(Path::new(&root), Path::new(&guest), restore, flags.get_bool("check"));
+        let file = flags.get_str("camera-inventory");
+        let inventory = if file.is_empty() {
+            None
+        } else {
+            Some(fs::read_to_string(&file).map_err(path_err("read", Path::new(&file)))?)
+        };
+        let (root, guest) = (Path::new(&root), Path::new(&guest));
+        return camera(root, guest, inventory.as_deref(), restore, flags.get_bool("check"));
     }
     sync(Path::new(&root), Path::new(&guest), flags.get_bool("check"))
 }
@@ -204,7 +212,7 @@ const CAM_PATHS: [&str; 3] = [
 ];
 const CAM_BACKUP: &str = "System/Library/Caches/idroid/tab-s9-camera.plist";
 
-fn camera(root: &Path, guest: &Path, restore: bool, check: bool) -> Result<()> {
+fn camera(root: &Path, guest: &Path, inventory: Option<&str>, restore: bool, check: bool) -> Result<()> {
     use crate::camera::{camera_registry, configure_camera_profile, CameraLens};
     let backup = checked_file(root, CAM_BACKUP)?;
     let paths = CAM_PATHS.iter().map(|name| checked_file(root, name)).collect::<Result<Vec<_>>>()?;
@@ -244,11 +252,46 @@ fn camera(root: &Path, guest: &Path, restore: bool, check: bool) -> Result<()> {
             return Err(errorf!("no Tab S9 camera backup"));
         }
         let provider = payload(guest, "ISP.mediacapture", 6)?;
-        // The host bridge scales and rotates both lenses into 1920x1080 NV12.
+        // The host bridge scales and rotates both lenses into 1920x1080 NV12. The
+        // capture graph needs each lens's PixelSize, FocalLength and LensFNumber:
+        // without them cameracaptured fails the stream and the Camera app retries
+        // forever. Take them from Android's HAL, never from a guess.
+        let text = inventory.ok_or_else(|| errorf!("the camera trial needs camctl --backend hal inventory"))?;
+        // Only the optics come from the HAL: the bridge delivers 1920x1080 whatever
+        // the sensor's still size (the rear 13 MP still exceeds the native still lane).
+        let text: String = text
+            .lines()
+            .map(|line| {
+                let words = line.split(' ').map(|w| match w.split_once('=') {
+                    Some(("still_w", _)) => "still_w=1920",
+                    Some(("still_h", _)) => "still_h=1080",
+                    _ => w,
+                });
+                words.collect::<Vec<_>>().join(" ") + "\n"
+            })
+            .collect();
+        let hal = crate::camera_inventory::parse_inventory(&text)?;
         let lenses = ["Back Camera", "Front Camera"]
             .into_iter()
-            .map(|name| (name.to_owned(), CameraLens { width: 1920, height: 1080, ..Default::default() }))
-            .collect();
+            .map(|name| {
+                let m = &hal[name];
+                if m.pixel_size.is_none() || m.focal_length.is_none() || m.lens_f_number.is_none() {
+                    return Err(errorf!("HAL inventory lacks the {name} optics"));
+                }
+                let lens = CameraLens {
+                    width: 1920,
+                    height: 1080,
+                    pixel_size: m.pixel_size,
+                    focal_length: m.focal_length,
+                    lens_f_number: m.lens_f_number,
+                    equiv35_mm: m.equiv35_mm,
+                    has_auto_focus: m.has_auto_focus,
+                    minimum_focus_distance_mm: m.minimum_focus_distance_mm,
+                    ..Default::default()
+                };
+                Ok((name.to_owned(), lens))
+            })
+            .collect::<Result<std::collections::HashMap<_, _>>>()?;
         let profile = configure_camera_profile(&current[1].0, &lenses, "SM-X710")?;
         let doc = unmarshal(&profile)?;
         let devices = doc
@@ -735,7 +778,12 @@ mod tests {
         fs::write(&target, &profile).unwrap();
         let registry = fs::read(root.join(CAM_PATHS[2])).unwrap();
         let mut provider = fs::read(guest.join("idroid-dns")).unwrap();
-        let run = |restore, check| camera(root.path(), guest.path(), restore, check);
+        const HAL: &str = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=0 orientation=90 still_w=4128 still_h=3096 min_focus_d=10 equiv35_mm=26 pixel_um=1.12 focal_mm=4.3 aperture=2.0\noneios-camera-v1 role=front id_hex=31 parent_hex=- facing=front logical=0 orientation=270 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm=13 pixel_um=1.12 focal_mm=2.2 aperture=2.4\n";
+        let run = |restore, check| camera(root.path(), guest.path(), Some(HAL), restore, check);
+        // Without measured optics the capture graph fails every stream: refuse.
+        let bare = HAL.replace(" pixel_um=1.12", "");
+        assert!(camera(root.path(), guest.path(), None, false, true).is_err());
+        assert!(camera(root.path(), guest.path(), Some(&bare), false, true).is_err());
         fs::write(guest.join("ISP.mediacapture"), &provider).unwrap();
         assert!(run(false, false).is_err());
         provider[12..16].copy_from_slice(&6u32.to_le_bytes());
@@ -747,6 +795,14 @@ mod tests {
         assert_eq!(fs::read(root.join(CAM_PATHS[0])).unwrap(), provider);
         let changed = fs::read(&target).unwrap();
         assert_ne!(changed, profile);
+        let doc = unmarshal(&changed).unwrap();
+        let devices = doc.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+        for (name, focal) in [("Back Camera", 4.3), ("Front Camera", 2.2)] {
+            let device = devices.iter().find(|d| str_field(d, "uniqueName") == name).unwrap();
+            let optics = device.as_dictionary().unwrap()["iDroidLensProperties"].as_dictionary().unwrap();
+            assert_eq!(optics["PixelSize"].as_real(), Some(1.12));
+            assert_eq!(optics["FocalLength"].as_real(), Some(focal));
+        }
         run(false, false).unwrap();
         fs::write(&target, b"external change").unwrap();
         assert!(run(true, false).is_err());

@@ -21,6 +21,17 @@ if [ "$1" = --camera ] || [ "$1" = --restore-camera ]; then
     # Only the explicitly requested test touches camera settings.
     if [ "$1" = --camera ]; then
         (cd "$S" && sh oneios_switch.sh --check) || fail "Preflight failed before camera setup"
+        # The capture graph needs each lens's pixel size, focal length and
+        # aperture. Read them from Android's camera HAL (characteristics only,
+        # no stream) while One UI owns the cameras.
+        [ -x "$R/bin/camctl" ] && grep -aFq oneios-camera-v1 "$R/bin/camctl" || fail "Missing camctl with HAL inventory"
+        inv=$S/tmp/tab-s9-camera-inventory
+        mkdir -p "$S/tmp"
+        toybox timeout -k 1 12 "$R/bin/camctl" --backend hal inventory >"$inv" || fail "camctl HAL inventory failed"
+        status=0
+        "$R/bin/fwprep" tab-s9-services -root "$dest" -guest "$R/lib/guest/TabS9Services.bundle" -camera -camera-inventory "$inv" || status=$?
+        rm -f "$inv"
+        exit "$status"
     fi
     exec "$R/bin/fwprep" tab-s9-services -root "$dest" -guest "$R/lib/guest/TabS9Services.bundle" "${1#-}"
 fi
