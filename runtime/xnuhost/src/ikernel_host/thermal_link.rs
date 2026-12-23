@@ -38,8 +38,8 @@ use super::control_link::ControlReporter;
 use super::kgsl_boost::KgslBoost;
 use super::panel::Panel;
 use super::realtime::{
-    boot_init_uclamp_max, is_thermal_bg_backoff_eligible_thread, thermal_bg_uclamp_max, BG_BACKOFF_TRAPPING_UCLAMP_MAX,
-    UCLAMP_MAX_UNBOUNDED,
+    boot_init_uclamp_max, is_proactive_soc_bg_eligible_thread, is_thermal_bg_backoff_eligible_thread,
+    thermal_bg_uclamp_max, BG_BACKOFF_TRAPPING_UCLAMP_MAX, UCLAMP_MAX_UNBOUNDED,
 };
 use super::wire;
 
@@ -329,7 +329,13 @@ const S25_SOC_REFRESH_NS: u64 = 5_000_000_000;
 /// further if SoC rises, then lifts all protected UI/GPU/app threads back to `1024` (unbounded) once boot settles.
 const BOOT_BG_PACE_WINDOW_NS: u64 = 28_000_000_000;
 const BOOT_BG_REFRESH_NS: u64 = 2_000_000_000;
-const SOC_BG_HYST_DECI_C: i32 = 40;
+/// Post-boot proactive SoC background pacing cadence and dwell: never react to 1 s app-launch spikes and never
+/// walk /proc every second during rapid app switching.
+const PROACTIVE_SOC_REFRESH_NS: u64 = 10_000_000_000;
+const PROACTIVE_SOC_RISE_DWELL_NS: u64 = 4_000_000_000;
+const PROACTIVE_SOC_FALL_DWELL_NS: u64 = 6_000_000_000;
+const BOOT_SOC_BG_HYST_DECI_C: i32 = 40;
+const POST_BOOT_SOC_BG_HYST_DECI_C: i32 = 60;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum ProactiveBgTier {
@@ -354,7 +360,7 @@ impl ProactiveBgTier {
     }
 
     fn raw_for(soc_deci_c: i32, in_boot: bool, margin: i32) -> Self {
-        let (light, med, strong) = if in_boot { (480, 580, 680) } else { (600, 660, 740) };
+        let (light, med, strong) = if in_boot { (480, 580, 680) } else { (750, 830, 900) };
         if soc_deci_c >= strong - margin {
             Self::Strong
         } else if soc_deci_c >= med - margin {
@@ -370,12 +376,13 @@ impl ProactiveBgTier {
         if soc_deci_c == UNKNOWN {
             return Self::Off;
         }
+        let hyst = if in_boot { BOOT_SOC_BG_HYST_DECI_C } else { POST_BOOT_SOC_BG_HYST_DECI_C };
         let up = Self::raw_for(soc_deci_c, in_boot, 0);
         if up > self {
             return up;
         }
         if up < self {
-            let cool = Self::raw_for(soc_deci_c, in_boot, SOC_BG_HYST_DECI_C);
+            let cool = Self::raw_for(soc_deci_c, in_boot, hyst);
             if cool < self {
                 return cool;
             }
@@ -388,14 +395,45 @@ impl ProactiveBgTier {
 struct ProactiveSocBackoff {
     start_ns: Option<u64>,
     tier: ProactiveBgTier,
+    was_in_boot: bool,
+    pending_tier: Option<(ProactiveBgTier, u64)>,
 }
 
 impl ProactiveSocBackoff {
     fn update(&mut self, soc_deci_c: i32, now_ns: u64) -> (u32, bool) {
         let start = *self.start_ns.get_or_insert(now_ns);
         let in_boot = now_ns.saturating_sub(start) < BOOT_BG_PACE_WINDOW_NS;
-        self.tier = self.tier.step(soc_deci_c, in_boot);
-        (self.tier.ceiling(in_boot), in_boot)
+        if in_boot {
+            self.was_in_boot = true;
+            self.pending_tier = None;
+            self.tier = self.tier.step(soc_deci_c, true);
+            return (self.tier.ceiling(true), true);
+        }
+        // Leaving boot window: immediately re-evaluate against post-boot thresholds without holding boot tiers.
+        if self.was_in_boot {
+            self.was_in_boot = false;
+            self.pending_tier = None;
+            self.tier = ProactiveBgTier::raw_for(soc_deci_c, false, 0);
+            return (self.tier.ceiling(false), false);
+        }
+        let want = self.tier.step(soc_deci_c, false);
+        if want == self.tier {
+            self.pending_tier = None;
+        } else {
+            let dwell = if want > self.tier { PROACTIVE_SOC_RISE_DWELL_NS } else { PROACTIVE_SOC_FALL_DWELL_NS };
+            match self.pending_tier {
+                Some((pending, since_ns)) if (pending > self.tier) == (want > self.tier) => {
+                    if now_ns.saturating_sub(since_ns) >= dwell {
+                        self.tier = want;
+                        self.pending_tier = None;
+                    }
+                }
+                _ => {
+                    self.pending_tier = Some((want, now_ns));
+                }
+            }
+        }
+        (self.tier.ceiling(false), false)
     }
 }
 
@@ -591,6 +629,7 @@ struct BgBackoffState {
     // Hundreds to thousands of TIDs. Each refresh checks every guest thread.
     applied: HashMap<i32, BgCeiling>,
     active_ceiling: u32,
+    active_bg_only: bool,
     last_scan_ns: u64,
     disabled: bool,
     /// Inherited boot-window `uclamp.max` set on `ikernel` / `ikernel-gpuhost` at spawn (`Some(480)` until lifted).
@@ -606,6 +645,7 @@ impl Default for BgBackoffState {
         Self {
             applied: HashMap::new(),
             active_ceiling: UCLAMP_MAX_UNBOUNDED,
+            active_bg_only: false,
             last_scan_ns: 0,
             disabled: false,
             boot_init_cap: None,
@@ -701,10 +741,10 @@ impl BgThermalBackoff {
 
     #[cfg(test)]
     fn update(&self, level: u32, now_ns: u64) {
-        self.apply(level, thermal_bg_uclamp_max(level), now_ns, BG_BACKOFF_REFRESH_NS, false);
+        self.apply(level, thermal_bg_uclamp_max(level), now_ns, BG_BACKOFF_REFRESH_NS, false, false);
     }
 
-    fn apply(&self, level: u32, ceiling: u32, now_ns: u64, refresh_ns: u64, in_boot: bool) {
+    fn apply(&self, level: u32, ceiling: u32, now_ns: u64, refresh_ns: u64, in_boot: bool, proactive_bg_only: bool) {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if st.disabled {
             return;
@@ -746,6 +786,7 @@ impl BgThermalBackoff {
                     }
                 }
                 st.active_ceiling = UCLAMP_MAX_UNBOUNDED;
+                st.active_bg_only = false;
                 st.last_scan_ns = 0;
                 if was_active {
                     logi!("ikernel: thermal: bg backoff off (restored {} thread(s) to previous uclamp.max)", restored);
@@ -753,8 +794,8 @@ impl BgThermalBackoff {
             }
             return;
         }
-        let level_changed = st.active_ceiling != ceiling;
-        if !level_changed && st.last_scan_ns != 0 && now_ns.saturating_sub(st.last_scan_ns) < refresh_ns {
+        let mode_changed = st.active_ceiling != ceiling || st.active_bg_only != proactive_bg_only;
+        if !mode_changed && st.last_scan_ns != 0 && now_ns.saturating_sub(st.last_scan_ns) < refresh_ns {
             return;
         }
         let prev_count = st.applied.len();
@@ -771,8 +812,18 @@ impl BgThermalBackoff {
             if !in_boot && boot_cap.is_some_and(|b| before == b) {
                 before = UCLAMP_MAX_UNBOUNDED;
             }
-            let eligible =
-                is_thermal_bg_backoff_eligible_thread(t.policy, t.nice, t.util_min, &t.proc_comm, &t.thread_comm);
+            let eligible = if proactive_bg_only {
+                is_proactive_soc_bg_eligible_thread(t.policy, t.nice, t.util_min, &t.proc_comm, &t.thread_comm)
+            } else {
+                is_thermal_bg_backoff_eligible_thread(
+                    t.policy,
+                    t.nice,
+                    t.util_min,
+                    &t.proc_comm,
+                    &t.thread_comm,
+                    in_boot,
+                )
+            };
             let target = if eligible { ceiling.min(before) } else { before };
             if t.util_max != target {
                 match self.ops.set_uclamp_max(t.tid, target) {
@@ -802,8 +853,9 @@ impl BgThermalBackoff {
 
         st.applied = next_applied;
         st.active_ceiling = ceiling;
+        st.active_bg_only = proactive_bg_only;
         st.last_scan_ns = now_ns.max(1);
-        if level_changed || (prev_count == 0 && !st.applied.is_empty()) {
+        if mode_changed || (prev_count == 0 && !st.applied.is_empty()) {
             let tag = if level == NOMINAL { "soc-pace" } else { level_name(level) };
             logi!(
                 "ikernel: thermal: bg backoff {} (uclamp.max {} on {} background thread(s); foreground/UI/GPU uncapped)",
@@ -829,11 +881,12 @@ struct BgRequest {
     now_ns: u64,
     refresh_ns: u64,
     in_boot: bool,
+    proactive_bg_only: bool,
 }
 
 impl BgRequest {
     fn run(self, bg: &BgThermalBackoff) {
-        bg.apply(self.level, self.ceiling, self.now_ns, self.refresh_ns, self.in_boot);
+        bg.apply(self.level, self.ceiling, self.now_ns, self.refresh_ns, self.in_boot, self.proactive_bg_only);
     }
 }
 
@@ -853,7 +906,14 @@ impl BgPending {
         } else {
             BG_BACKOFF_REFRESH_NS
         };
-        self.request = Some(BgRequest { level: state.level, ceiling, now_ns, refresh_ns, in_boot: false });
+        self.request = Some(BgRequest {
+            level: state.level,
+            ceiling,
+            now_ns,
+            refresh_ns,
+            in_boot: false,
+            proactive_bg_only: false,
+        });
     }
 
     fn sample_live(&mut self, state: &ThermalState, s25_ultra: bool, proactive: bool, now_ns: u64) {
@@ -861,16 +921,19 @@ impl BgPending {
         let (pro_ceiling, in_boot) =
             if proactive { self.proactive.update(state.raw.soc, now_ns) } else { (UCLAMP_MAX_UNBOUNDED, false) };
         let ceiling = base.min(pro_ceiling);
+        let proactive_bg_only = !in_boot && base >= UCLAMP_MAX_UNBOUNDED && pro_ceiling < UCLAMP_MAX_UNBOUNDED;
         let refresh_ns = if ceiling < UCLAMP_MAX_UNBOUNDED {
             if in_boot {
                 BOOT_BG_REFRESH_NS
+            } else if proactive_bg_only {
+                PROACTIVE_SOC_REFRESH_NS
             } else {
                 S25_SOC_REFRESH_NS
             }
         } else {
             BG_BACKOFF_REFRESH_NS
         };
-        self.request = Some(BgRequest { level: state.level, ceiling, now_ns, refresh_ns, in_boot });
+        self.request = Some(BgRequest { level: state.level, ceiling, now_ns, refresh_ns, in_boot, proactive_bg_only });
     }
 }
 
@@ -2009,5 +2072,94 @@ mod tests {
         observe(450, 30);
         assert_eq!(ops.util_max_of(401), 1024);
         assert_eq!(ops.util_max_of(402), 1024);
+    }
+
+    #[test]
+    fn post_boot_proactive_soc_backoff_never_starves_foreground_apps_or_shader_compiles() {
+        use onebridges::thermal::{decide, Limits};
+        let ops = FakeBgOps::new(
+            vec![
+                BgThreadSched {
+                    tid: 501,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "Preferences".into(),
+                    thread_comm: "Preferences".into(),
+                },
+                BgThreadSched {
+                    tid: 502,
+                    policy: 0,
+                    nice: 4,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "MercuryPosterEx".into(),
+                    thread_comm: "MercuryPosterEx".into(),
+                },
+                BgThreadSched {
+                    tid: 503,
+                    policy: 0,
+                    nice: 4,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "ikernel-gpuhost".into(),
+                    thread_comm: "rvg-compile-0".into(),
+                },
+                BgThreadSched {
+                    tid: 504,
+                    policy: 0,
+                    nice: 10,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "photoanalysisd".into(),
+                    thread_comm: "photoanalysisd".into(),
+                },
+                BgThreadSched {
+                    tid: 505,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "ikernel-gpuhost".into(),
+                    thread_comm: "disk_cache:0".into(),
+                },
+            ],
+            false,
+        );
+        let backoff = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+        let mut pending = BgPending::default();
+        let mut observe = |soc: i32, sec: u64| {
+            let state = decide(&Limits::default(), &Raw { skin: 360, battery: 300, soc, ..Raw::default() }, None);
+            pending.sample_live(&state, false, true, sec * 1_000_000_000);
+            pending.request.take().unwrap().run(&backoff);
+        };
+
+        // Start in boot (cool), then enter post-boot interactive use at +30 s.
+        observe(400, 1);
+        observe(450, 30);
+
+        // Brief 2 s app-launch SoC spike (85 C at +32 s..+34 s, then cools at +35 s): ZERO clamping!
+        observe(850, 32);
+        observe(850, 34);
+        assert_eq!(ops.util_max_of(504), 1024);
+        assert_eq!(ops.util_max_of(501), 1024);
+        observe(550, 35);
+
+        // Sustained 85 C for 4 s (+40 s -> +44 s): clamps ONLY background daemon (nice 10) + disk_cache housekeeping!
+        // Foreground app Preferences (nice 0), MercuryPosterEx (nice 4), and rvg-compile-0 stay 100% uncapped (1024).
+        observe(850, 40);
+        observe(850, 44);
+        assert_eq!(ops.util_max_of(501), 1024, "foreground app nice 0 must stay uncapped");
+        assert_eq!(ops.util_max_of(502), 1024, "MercuryPosterEx nice 4 must stay uncapped");
+        assert_eq!(ops.util_max_of(503), 1024, "rvg-compile-0 must stay uncapped post-boot");
+        assert_eq!(ops.util_max_of(504), 320, "background nice 10 daemon must be paced");
+        assert_eq!(ops.util_max_of(505), 320, "gpuhost disk_cache housekeeping must be paced");
+
+        // Sustained cool (< 69 C for 6 s): restores cleanly to 1024.
+        observe(550, 46);
+        observe(550, 52);
+        assert_eq!(ops.util_max_of(504), 1024);
+        assert_eq!(ops.util_max_of(505), 1024);
     }
 }

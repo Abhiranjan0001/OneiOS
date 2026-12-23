@@ -104,27 +104,33 @@ Live proof lines observed on device:
 - Conditions caveat: the `0.1.114` baseline session started warmer (`38.6 C` case / `35.7 C` battery,
   discharging on battery, interactive session), while the PR #508 run started cooler (`26.4 C` case /
   `23.3 C` battery, USB plugged in at 100% Full, structured idle + lock-wake + 3-min stutter benchmarks).
-### Cold-Boot Spike Elimination (`0.1.114-pr508d`, S24 Ultra `SM-S928B`)
+### Cold-Boot Spike Elimination and 120 FPS Rapid App Open/Close (`0.1.114-pr508e`, S24 Ultra `SM-S928B`)
 
-Adding the inherited `uclamp.max = 480` spawn pace + 1 s proactive SoC background pacing + temporary `62%`
-`scaling_max_freq` boot ramp in `oneios_switch.sh --cpu-cap` eliminated the initial 95 C boot spike while
-keeping first frame faster than `0.1.114` (**+14.4 s** vs +15.8 s) and lifting all 4 CPU policies straight back
-to `100%` hardware top (`2265 / 3148 / 2956 / 3398 MHz`, verified on live sysfs) after boot:
+Adding the inherited `uclamp.max = 480` spawn pace + 1 s proactive boot background pacing + temporary `62%`
+`scaling_max_freq` boot ramp (`40 s`) in `oneios_switch.sh --cpu-cap` eliminated the initial 95 C boot spike
+while keeping first frame faster than `0.1.114` (**+12.9 s** vs +15.8 s) and lifting all 4 CPU policies straight
+back to `100%` hardware top (`2265 / 3148 / 2956 / 3398 MHz`, verified on live sysfs) after boot.
 
-| Cold-Boot Metric (0-35 s) | `0.1.114` Baseline | `PR #508` (pre-boot-pace) | `PR #508d` (boot-paced) |
+Follow-up interactive tuning (`pr508e`) fixed rapid app open/close stutter observed on `pr508d`:
+- `KgslBoost` (`runtime/xnuhost/src/ikernel_host/kgsl_boost.rs`) now uses a 5 s sustained-dwell filter for
+  SoC-only step-downs (`86 / 92 / 97 C`, 6 C hysteresis) instead of instantaneous 1 s reactions at `66 / 74 / 80 C`,
+  keeps `WARM_TARGET_PCT = 84%` (~834 MHz on Adreno 750) and `HOT_TARGET_PCT = 68%` (~680 MHz), keeps foreground
+  apps boosted in Warm/Hot (`640/448` and `512/320`), and triggers faster `UiClamp` pickup (`1.5 s`) on distinct taps.
+- Post-boot `ProactiveSocBackoff` (`thermal_link.rs`, `realtime.rs`) now strictly paces low-priority background
+  threads (`nice >= 5`, matching `ikernel/src/threads.rs`) and `ikernel-gpuhost` housekeeping (`disk_cache*`,
+  `rgfx-*-bg*`, `rvg-views-age*`) with sustained 4 s/6 s dwell (`75 / 83 / 90 C`, 10 s refresh), never clamping
+  foreground apps (`nice -4..=4`), `MercuryPosterEx`/`PosterBoard` (`nice 4`), or `rvg-compile-*` shader compilers
+  post-boot.
+
+| Cold-Boot & Interactive Metric (S24 Ultra) | `0.1.114` Baseline | `PR #508d` (before app-launch fix) | `PR #508e` (boot-paced + 120 FPS interactive) |
 |---|---:|---:|---:|
-| 5 s `sample-ms` SoC Peak (0-35 s) | 95.0 C | 95.3 C | **58.3 C (-37.0 C)** |
-| `thermal: heavy` (95 C) boot trips | 2 | 1 | **0** |
-| First Frame Ready | +15.8 s | +13.6 s | **+14.4 s** |
-| `policy2` (3.15 GHz) at top (0-30 s) | 67% | 67% | **6%** |
-| `policy5` (2.96 GHz) at top (0-30 s) | 58% | 58% | **5%** |
-| `policy7` (3.40 GHz X4) at top (0-30 s) | 50% | 50% | **0%** |
-| Post-boot (35-110 s) SoC / Case / FPS | 69.7 C med / 42.1 C / 86 med | 42.1 C avg / 31.7 C / 119.7 med | **40.5 C avg / 32.8 C / 120.0 med (0 dropped)** |
-
-Note: in the `pr508d` capture (`BOOT_PACE_SECS=32`), `--cpu-cap` lifted `scaling_max_freq` 7 s after switch start
-(`+26 s` of `xnuhost` time), leaving one 1-second 81.1 C blip at `+27.0 s` before dropping to `54.4 C` at `+28.0 s`;
-the default `BOOT_PACE_SECS` was aligned to `40 s` (~`+33 s` of `xnuhost` time) in `oneios_switch.sh` so the lift
-happens cleanly after `xnuhost`'s `+30 s` boot settle.
+| Cold-boot 5 s `sample-ms` SoC Peak (0-45 s) | 95.0 C | 58.3 C (81.1 C 1 s blip at +27 s) | **56.0 C (-39.0 C, 0 lift blip)** |
+| `thermal: heavy` (95 C) boot trips | 2 | 0 | **0** |
+| First Frame Ready | +15.8 s | +14.4 s | **+12.9 s** |
+| `policy2` / `policy5` / `policy7` at top (0-30 s) | 67% / 58% / 50% | 6% / 5% / 0% | **0% / 0% / 0%** |
+| Rapid app open/close + App Library FPS | — | 24-86 FPS (1 Hz `Full<->Critical` thrash) | **120.0 FPS (9/10 s at 120-121 FPS, 0 thermal step-downs)** |
+| Active app-burst thermals (Case / SoC) | — | 37.0-38.6 C / 66-88 C | **28.7-28.8 C / 50.5-56.0 C** |
+| Post-burst idle deboost (GPU / Case / SoC) | 69.7 C med / 42.1 C | 231 MHz / 32.3 C / 35.9 C | **231 MHz (`idx 13`) / 30.1 C / 36.3 C at 120.0 FPS** |
 
 - Remaining optimization opportunity seen in the live log:
   1. Static idle screen still composited at 120.0 FPS (`backboardd` ~57% + `ikernel-gpuhost` ~54%,
