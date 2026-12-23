@@ -1,0 +1,51 @@
+From c8aecc95390809222a5f3f127f270a2baf711059 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 01:09:00 +0530
+Subject: [PATCH] air-to-nir: local arrays stay register-indexed when their
+ if-else trees exceed the spill budget
+
+cameracaptured's H13FastBayerProc::huemap was refused before finalize at 3940 blocks (budget 128M blocks x defs,
+booted pulls-r0029, pulls-caflags). Runtime-indexed local arrays of up to 128 elements became if-else trees at
+every access. When the trees alone take the shader over the budget, the shader from before them is kept: its arrays
+stay indexed in registers, as arrays over 128 elements always are, instead of the shader being refused. Only shaders
+with local variables pay for the clone.
+---
+ cpp/air-to-nir/src/ir3_pipeline.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index a9f979b..b7e3d2d 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -6007,7 +6007,11 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
+ 
+     // Lower runtime-indexed local arrays up to 128 elements to if-else trees (eliminates
+     // MERGEDREGS half-reg `r<a0.x + K>` hazards and avoids private-memory spilling on FP32 arrays).
++    // When the trees alone would exceed the spill-matrix budget (cameracaptured's H13FastBayerProc::huemap: 3940
++    // blocks, refused), the arrays stay indexed in registers as larger arrays always do, not the shader refused.
++    nir_shader *before_trees = nullptr;
+     if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
++        before_trees = nir_shader_clone(nullptr, nir);
+         if (nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 128)) {
+             nir_opt_deref(nir);
+             nir_opt_copy_prop_vars(nir);
+@@ -6037,6 +6041,16 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
+             }
+         }
+     }
++    if (before_trees) {
++        std::string trees_err;
++        const uint64_t trees_limit =
++            ir3_spill_matrix_limit_for_stage(nir->info.stage == MESA_SHADER_COMPUTE, false);
++        if (exceeds_ir3_spill_matrix_budget(nir, trees_limit, "if-else trees", trees_err)) {
++            nir_shader_replace(nir, before_trees);  // takes before_trees
++        } else {
++            ralloc_free(before_trees);
++        }
++    }
+ 
+     opt_bitpack_peepholes(nir);
+     opt_loop_redundant_keyed_cache(nir);
+-- 
+2.56.1.windows.2
+

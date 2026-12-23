@@ -679,3 +679,10 @@ Booted 2026-12-24 (pulls-r0030): 0030 did not clear the `chromaSuppression_CCUV`
 V2 kept function constant names in 64 bytes, so its name table held a cut name and the value was dropped. Patch 0031
 makes them 256 bytes (air cache format 13). 0030 stays: it is what Metal does for constants a function never reads.
 Not booted yet.
+
+Booted 2026-12-24 (pulls-caflags, patches 0013 to 0031): 0031 cleared the `chromaSuppression_CCUV` refusal; the
+camera's only refused shader left was `H13FastBayerProc::huemap` (3940 blocks before finalize). Its runtime-indexed
+local arrays became if-else trees at every access. Patch 0032 keeps the shader from before the trees when the trees
+alone take it over the budget, so the arrays stay indexed in registers, as larger arrays always are. Not booted yet.
+The camera preview stays black for another reason: the Tab S9 camera trial (`prepare-tab-s9-ikernel --camera`) was not
+installed, and cameracaptured reports `Failed to load CaptureDeviceCreate function`.
