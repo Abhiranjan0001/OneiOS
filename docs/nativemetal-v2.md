@@ -625,4 +625,6 @@ were packed imageblock members (`... 4 bytes over a 2-byte block: ...texture_2d.
 
 Patch 0022 lowers integer `air.min3` / `air.max3` (`directionalLowpass_YCbCr`). Patch 0023 gives samplers with Apple's
 cubic filter the A740's hardware cubic filter (`A6XX_TEX_CUBIC`; Mesa marks A7xx `has_tex_filter_cubic`), which
-iconservicesagent's sampler had as nearest (`cubic filtering approximated by nearest`). Not built yet. Not booted.
+iconservicesagent's sampler had as nearest (`cubic filtering approximated by nearest`). Booted in loop-all-0023:
+icons and widgets draw, the cubic note is gone, `directionalLowpass_YCbCr` compiles and the camera pipeline reaches its
+next stage (`chromaSuppression_CCUV`: `required Metal function constant missing: index=1`).
