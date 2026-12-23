@@ -97,10 +97,23 @@ fn install_file(root: &Path, path: &Path, bytes: &[u8], mode: u32) -> Result<boo
 
 const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
 const ASSET: &str = "com.apple.jetpackassetd";
+// A Wi-Fi iPad runs CommCenter too, from its own job (the other one is for cellular models): it answers
+// CoreTelephony's clients that there is no baseband. fwprep disables it for every guest; without it SpringBoard,
+// locationd, identityservicesd, bluetoothd and wifid reconnect to com.apple.commcenter.coretelephony.xpc again and
+// again (520 failed CoreTelephony calls in one Tab S9 boot, 2026-12-23).
+const COMMCENTER: &str = "com.apple.CommCenter";
+const COMMCENTER_JOB: &str = "com.apple.CommCenter-noncellular.plist";
 
 // fwprep disables the JetEngine asset service in the data volume and can also
 // prune its system job. Only lift the override if a stock listener is available.
 fn asset_service(root: &Path, cache: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
+    on_demand_job(root, cache, ASSET, "")
+}
+
+// The stock job `label` (its key ending in `key_suffix`) in the launchd cache, started on demand: restored from
+// launchd.plist.orig if fwprep pruned it. Whether it has a Mach listener (only then may its override be lifted),
+// and the new cache if it changed.
+fn on_demand_job(root: &Path, cache: &[u8], label: &str, key_suffix: &str) -> Result<(Option<Vec<u8>>, bool)> {
     use plist::Value;
     let mut doc = unmarshal(cache)?;
     let jobs = doc
@@ -108,8 +121,8 @@ fn asset_service(root: &Path, cache: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
         .and_then(|d| d.get_mut("LaunchDaemons"))
         .and_then(Value::as_dictionary_mut)
         .ok_or_else(|| errorf!("missing LaunchDaemons"))?;
-    let matches = |v: &Value| str_field(v, "Label") == ASSET;
-    if let Some(current) = jobs.values_mut().find(|job| matches(job)) {
+    let matches = |key: &str, v: &Value| str_field(v, "Label") == label && key.ends_with(key_suffix);
+    if let Some(current) = jobs.iter_mut().find(|(key, job)| matches(key, job)).map(|(_, job)| job) {
         let Some(spec) = current.as_dictionary_mut() else {
             return Ok((None, false));
         };
@@ -133,7 +146,7 @@ fn asset_service(root: &Path, cache: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
         return Ok((None, false));
     };
     for (key, v) in daemons {
-        if !matches(v) || jobs.contains_key(key) {
+        if !matches(key, v) || jobs.contains_key(key) {
             continue;
         }
         let mut job = v.clone();
@@ -428,19 +441,33 @@ fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
     let dns_update = tablet_dns_cache(&raw, &dns)?;
     let (assets, available) = asset_service(root, dns_update.as_deref().unwrap_or(&raw))?;
     let updated = assets.or(dns_update);
+    let (commcenter, telephony) = on_demand_job(root, updated.as_deref().unwrap_or(&raw), COMMCENTER, COMMCENTER_JOB)?;
+    let updated = commcenter.or(updated);
     let disabled = checked_file(root, DISABLED)?;
     let mut overrides = None;
-    if available && disabled.is_file() {
+    let lift: Vec<&str> = [(ASSET, available), (COMMCENTER, telephony)]
+        .into_iter()
+        .filter_map(|(label, listener)| listener.then_some(label))
+        .collect();
+    if !lift.is_empty() && disabled.is_file() {
         let mut doc = unmarshal(&read_file(&disabled)?)?;
         let flags = doc.as_dictionary_mut().ok_or_else(|| errorf!("expected disabled.plist dictionary"))?;
-        if flags.get(ASSET).and_then(plist::Value::as_boolean) == Some(true) {
-            flags.remove(ASSET);
+        let lifted: Vec<String> = flags
+            .iter()
+            .filter(|(label, v)| lift.contains(&label.as_str()) && v.as_boolean() == Some(true))
+            .map(|(label, _)| label.clone())
+            .collect();
+        for label in &lifted {
+            flags.remove(label);
+        }
+        if !lifted.is_empty() {
             overrides = Some(marshal_xml_indent(&doc)?);
         }
     }
     println!(
-        "Tab S9: JetEngine asset job {}, disabled override change={}",
+        "Tab S9: JetEngine asset job {}, CommCenter job {}, disabled override change={}",
         if available { "present" } else { "missing" },
+        if telephony { "present" } else { "missing" },
         overrides.is_some()
     );
     let driver = checked_file(root, &format!("{DRIVER}/iDroidAudio"))?;
@@ -694,6 +721,42 @@ mod tests {
         let ino = fs::metadata(&cache).unwrap().ino();
         run(false);
         assert_eq!(fs::metadata(&cache).unwrap().ino(), ino);
+    }
+
+    #[test]
+    fn wifi_commcenter_job_returns_on_demand_and_its_override_is_lifted() {
+        let (root, guest) = setup();
+        let disabled = root.join(DISABLED);
+        fs::create_dir_all(disabled.parent().unwrap()).unwrap();
+        fs::write(&disabled, marshal_binary(&dict([(COMMCENTER, b(true)), ("other", b(true))])).unwrap()).unwrap();
+        let services = || dict([("com.apple.commcenter.coretelephony.xpc", b(true))]);
+        let cellular = "/System/Library/LaunchDaemons/com.apple.CommCenter.plist";
+        let wifi = format!("/System/Library/LaunchDaemons/{COMMCENTER_JOB}");
+        let stock = dict([(
+            "LaunchDaemons",
+            dict([
+                (cellular, dict([("Label", s(COMMCENTER)), ("MachServices", services()), ("RunAtLoad", b(true))])),
+                (wifi.as_str(), dict([("Label", s(COMMCENTER)), ("MachServices", services()), ("KeepAlive", b(true))])),
+            ]),
+        )]);
+        fs::write(root.join("System/Library/xpc/launchd.plist.orig"), marshal_binary(&stock).unwrap()).unwrap();
+        sync(root.path(), guest.path(), false).unwrap();
+        let doc = unmarshal(&fs::read(root.join(CACHE)).unwrap()).unwrap();
+        let jobs = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+        assert!(!jobs.contains_key(cellular));
+        let spec = jobs[&wifi].as_dictionary().unwrap();
+        assert!(spec.contains_key("MachServices") && !spec.contains_key("KeepAlive"));
+        assert_eq!(unmarshal(&fs::read(&disabled).unwrap()).unwrap(), dict([("other", b(true))]));
+        // Without a listener the override stays.
+        let (root, guest) = setup();
+        let disabled = root.join(DISABLED);
+        fs::create_dir_all(disabled.parent().unwrap()).unwrap();
+        let flags = marshal_binary(&dict([(COMMCENTER, b(true))])).unwrap();
+        fs::write(&disabled, &flags).unwrap();
+        let bare = dict([("LaunchDaemons", dict([(wifi.as_str(), dict([("Label", s(COMMCENTER))]))]))]);
+        fs::write(root.join("System/Library/xpc/launchd.plist.orig"), marshal_binary(&bare).unwrap()).unwrap();
+        sync(root.path(), guest.path(), false).unwrap();
+        assert_eq!(fs::read(&disabled).unwrap(), flags);
     }
 
     #[test]

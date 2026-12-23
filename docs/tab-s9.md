@@ -195,6 +195,8 @@ On the [previous build](https://github.com/Abhiranjan0001/OneiOS/commit/a2954ee1
 
 The offline sync restores the stock JetEngine asset listener from the original launchd cache when pruned and clears its disabled flag when available. Look for the JetEngine asset job status. Test App Store browsing without signing in. Catalog loading, purchases and the Home Screen layout remain unverified.
 
+The same sync restores the Wi-Fi iPad's own CommCenter job (`com.apple.CommCenter-noncellular.plist`, not the cellular one) as an on-demand job and clears its disabled flag (2026-12-23). fwprep disables CommCenter for every guest; on the tablet SpringBoard, locationd, identityservicesd, bluetoothd and wifid then reconnected to `com.apple.commcenter.coretelephony.xpc` all the time (520 failed CoreTelephony calls in one 24C69 boot). A real Wi-Fi iPad runs CommCenter to answer them that there is no baseband. The sync prints `CommCenter job present`. Host test `wifi_commcenter_job_returns_on_demand_and_its_override_is_lifted`; not yet booted.
+
 Import the new runtime in OneOS. Keep the current image, root and disks. Check again validates the guest files without writing. The next real switch installs the signed CoreAudio driver and DNS service into the offline iPad17,3 24A446 root before Android stops. To do that step manually with the session stopped, use Termux under One UI.
 
     su
