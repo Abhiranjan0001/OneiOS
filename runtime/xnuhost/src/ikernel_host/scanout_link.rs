@@ -236,6 +236,39 @@ pub fn listen_seqpacket(addr: &str) -> std::io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// The host row's ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1 (galaxy-s24-exynos), set by `run` from the row's env list.
+static FB_WIDTH_FROM_PITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `run`: linear frames get a framebuffer as wide as their pitch (the host row asks for it).
+pub fn set_fb_width_from_pitch(on: bool) {
+    FB_WIDTH_FROM_PITCH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The KMS framebuffer width for a frame `width` pixels wide with rows `stride` bytes apart. exynos-drm's DPP reads a
+/// linear framebuffer at width x 4 bytes a row whatever its pitch (Galaxy S24 Exynos, docs/s24-exynos.md): the
+/// Xclipse's 1080-wide frame, linear at gralloc's 4352-byte stride (1088 pixels), came out sheared in ~17 bands, the
+/// same at a pitch of 4352 or 4320, and a dump of the buffer was a clean frame at 4352. Where the row asks for it, a
+/// linear frame of a 4-byte format gets a framebuffer as wide as its pitch (1088); the plane's source rectangle, the
+/// panel's 1080 from the modeset, leaves the padding off the panel. Elsewhere, or for a tiled modifier: `width`.
+fn fb_width_for(width: u32, stride: u32, modifier: u64, fourcc: u32) -> u32 {
+    if FB_WIDTH_FROM_PITCH.load(std::sync::atomic::Ordering::Relaxed) {
+        pitch_width(width, stride, modifier, fourcc)
+    } else {
+        width
+    }
+}
+
+/// [`fb_width_for`]'s rule, pure: the pitch in 4-byte pixels for a padded linear frame, else `width`.
+fn pitch_width(width: u32, stride: u32, modifier: u64, fourcc: u32) -> u32 {
+    // Only the 4-byte SDR layouts are covered by the observed DPP behavior. Keep HDR, tiled and other formats unchanged.
+    let sdr = [*b"AB24", *b"XB24", *b"AR24", *b"XR24"].contains(&fourcc.to_le_bytes());
+    if sdr && modifier == 0 && stride.is_multiple_of(4) && stride > width.saturating_mul(4) {
+        stride / 4
+    } else {
+        width
+    }
+}
+
 /// Connects to an `AF_UNIX` `SOCK_SEQPACKET` address (`@name` or filesystem path); used by tests.
 #[cfg(test)]
 pub fn connect_seqpacket(addr: &str) -> std::io::Result<OwnedFd> {
@@ -1119,9 +1152,10 @@ impl Connection {
                 if let Some(old) = self.buffers.remove(&pkt.buffer) {
                     self.retire_or_destroy(pkt.buffer, old, backend);
                 }
+                let fb_width = fb_width_for(pkt.width, pkt.stride, pkt.modifier, pkt.fourcc);
                 match backend.import_buffer(
                     dmabuf.as_raw_fd(),
-                    pkt.width,
+                    fb_width,
                     pkt.height,
                     pkt.stride,
                     pkt.offset,
@@ -1133,7 +1167,7 @@ impl Connection {
                         logi!(
                             "ikernel: scanout: imported buffer {} ({}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
                             pkt.buffer,
-                            pkt.width,
+                            fb_width,
                             pkt.height,
                             pkt.stride,
                             pkt.offset,
@@ -1738,6 +1772,21 @@ fn receiver_main(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pitch_width_exynos() {
+        // The Galaxy S24 Exynos frame: 1080 wide, gralloc's 4352-byte rows, linear -> a 1088-wide framebuffer.
+        let abgr = u32::from_le_bytes(*b"AB24");
+        assert_eq!(pitch_width(1080, 4352, 0, abgr), 1088);
+        assert_eq!(pitch_width(1080, 4352, 0, u32::from_le_bytes(*b"AB30")), 1080);
+        assert_eq!(pitch_width(1080, 4352, 0, u32::from_le_bytes(*b"NV12")), 1080);
+        // Already tight, a tiled modifier, or a pitch that is not whole 4-byte pixels: the frame's width.
+        assert_eq!(pitch_width(1080, 4320, 0, abgr), 1080);
+        assert_eq!(pitch_width(1080, 4352, 0x0300_0000_0000_0001, abgr), 1080);
+        assert_eq!(pitch_width(1080, 4354, 0, abgr), 1080);
+        // Off unless the host row asks: fb_width_for is the frame's width.
+        assert_eq!(fb_width_for(1080, 4352, 0, abgr), 1080);
+    }
 
     #[test]
     fn scanout_thread_sched_readback_line() {

@@ -460,6 +460,13 @@ pub fn main(config: &Config) -> i32 {
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
     configure_hw_backends(&config.hw);
+    // The exact Exynos row alone requests a framebuffer width matching its padded linear stride.
+    let pitch_width =
+        !is_macos && config.host.as_ref().is_some_and(|h| h.0.env.contains(&"ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"));
+    super::scanout_link::set_fb_width_from_pitch(pitch_width);
+    if pitch_width {
+        logi!("ikernel: scanout: galaxy-s24-exynos: framebuffers as wide as their pitch");
+    }
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let explicit_ppi = s.was_set("ikernel-ppi").then_some(s.ppi);
