@@ -98,6 +98,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 19. `0019-v2-two-plane-rgb-10-bit.patch`: the 10-bit twins (543-545) over `x420`-style surfaces (codes in the high
    bits of 16-bit words): imported into an RGB10A2 copy with the same codes and filter, drawn into through pipelines
    that take RGB10A2 (cameracaptured, `mtlFmt=543`), and written back as 10-bit codes.
+20. `0020-air-shuffle-and-fill-imageblock-types.patch`: the AIR compiler lowers `simd_shuffle_and_fill_down/up`
+   (two shuffles and a select, with the optional modulo) and imageblock slice copies of any 1-4 component 16- or
+   32-bit float or integer type; each imageblock refusal names its reason. For cameracaptured's
+   `DownScaleFiltered2x`, `warpFrameWithBlendingWeight`, `LTM`, `ggFusion`, `postDemosaicProcStage_dotFix`.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

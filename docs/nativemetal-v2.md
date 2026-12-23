@@ -611,3 +611,9 @@ pipelines into it, and the write-back. Booted in loop-all-0019 (every program on
 is refused for a two-plane format any more (`unsupported color` 0, was 2 for `mtlFmt=543`), no surface is turned away,
 and the widgets are written back as before. cameracaptured still refuses imageblock shaders and Apple's precompiled
 pipeline libraries.
+
+Patch 0020 (AIR compiler): `simd_shuffle_and_fill_down/up` (cameracaptured's `DownScaleFiltered2x`) and imageblock
+slice copies of any 1-4 component 16/32-bit type (`warpFrameWithBlendingWeight`, `LTM`, `ggFusion`,
+`postDemosaicProcStage_dotFix` failed with `invalid imageblock copy type or extent`); refusals now name the reason.
+Still unsupported: `write_imageblock_slice_to_texture_2d_array`, `block_read_texture_2d`, Apple's precompiled pipeline
+libraries. Not built yet. Not booted.
