@@ -630,4 +630,13 @@ icons and widgets draw, the cubic note is gone, `directionalLowpass_YCbCr` compi
 next stage (`chromaSuppression_CCUV`: `required Metal function constant missing: index=1`).
 Patch 0024 asks only for the function constants a function uses (Metal's rule): a library function's module declares
 every constant of its source, and V2 refused `chromaSuppression_CCUV` for `chromaSmoothingSpacing`, which it does not
-use. Not built yet. Not booted.
+use. Built in WSL (userland-0024). Not booted.
+
+Patch 0025 makes the screen turn on V2. The sensor path already worked: backboardd sends landscape, SpringBoard lays
+out for landscape and iOS screenshots are 2560x1600. But backboardd draws a turned screen through
+`newTextureWithDescriptor:iosurface:plane:` with a 2560x1600 descriptor (the private `rotation` set) over the
+1600x2560 panel surface, and V2 refused every one (`iosurface_p0_bounds_err`: 95 in rot-live, 90 in the owner's
+session), so the panel kept the last portrait frame and looked frozen. V2 now returns a landscape shadow texture,
+notes each render pass into it, and at commit adds one A2D copy into the surface turned by the engine's ROTATE field
+(a GPU blit, no CPU work). Test: `orientation.request` 3, `nmv2-err` count 0, owner checks which way the panel turns;
+`NM_V2_ROTATE_FLIP=1` (`ikernel-native-metal-env`) swaps 90 and 270 if it is upside down.

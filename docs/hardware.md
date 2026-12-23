@@ -6289,7 +6289,8 @@ A test tool, so rotation is checked over adb with nobody holding the tablet: xnu
 holds that `UIDeviceOrientation` (3 landscape-left) in place of the sensor's, 0 returns to the sensor. The file is
 taken and removed; `ikernel: sensors: orientation override N` and the next `sensors: orientation -> N` say what
 was sent. The held value is read once per motion frame, so it needs iOS subscribed to orientation (it always is
-once backboardd is up). Host-tested (`cargo test -p xnuhost --lib sensors control_link`); not yet booted.
+once backboardd is up). Host-tested (`cargo test -p xnuhost --lib sensors control_link`) and booted on the Tab S9 (rot-live, 2026-12-23): `orientation
+override 3` and `orientation -> 3` logged, SpringBoard turned to landscape.
 
 ### Native iKernel Boot 23 motion processing
 

@@ -112,7 +112,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    (`A6XX_TEX_CUBIC`, as Turnip does for `VK_EXT_filter_cubic`) instead of nearest (iconservicesagent).
 24. `0024-air-required-constants-in-use.patch`: a required function constant must be supplied only when the function
    uses it (its global or a static-init copy is an operand outside the constructors, or in a constant expression),
-   as Metal does; a library module declares all its source's constants (cameracaptured's `chromaSuppression_CCUV`).
+. `0025-v2-rotated-iosurface-textures.patch`: Metal's texture rotation over a display surface. When the screen turns,
+   backboardd makes its render target from a descriptor the surface's size swapped with the private `rotation` set;
+   V2 hands it a landscape shadow texture and ends each command buffer that draws into it with one A2D copy into the
+   surface, turned by the A2D engine (`NM_CMD_FLAG_COPY_ROTATE`). `NM_V2_ROTATE_FLIP=1` swaps 90 and 270.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
