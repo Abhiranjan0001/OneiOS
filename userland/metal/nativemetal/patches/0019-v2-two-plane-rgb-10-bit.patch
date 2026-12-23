@@ -1,0 +1,268 @@
+From e1e39f3f0bd40363907a4fe275d58c36748b1780 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 23 Dec 2026 21:12:13 +0530
+Subject: [PATCH] NativeAdrenoMetalV2: 10-bit two-plane RGB formats (543-545),
+ read, drawn into and written back
+
+RGB10_420_2P / RGB10_422_2P / RGB10_444_2P over 'x420'-style surfaces (10-bit codes in
+the high bits of little-endian 16-bit words) are imported into an RGB10A2 copy with the
+same codes and chroma filter as the 8-bit formats, pipelines into them take RGB10A2
+instead of being refused (cameracaptured, mtlFmt=543), and the write-back stores 10-bit
+codes. 8-bit surfaces are unchanged.
+---
+ .../NativeAdrenoMetalV2.mm                    | 117 ++++++++++++------
+ 1 file changed, 76 insertions(+), 41 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5da9f3d..d97f881 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -38590,16 +38590,39 @@ static inline void nm_v2_chroma_taps(size_t v, bool halved, size_t n, size_t tap
+     weight[1] = 1u;
+ }
+ 
+-// The RGBA8 texels of RGB8_420_2P / RGB8_422_2P / RGB8_444_2P (MTLPixelFormat 540-542) over two 8-bit planes, as Metal
+-// reads them over any surface (CoreAnimation's '_RB0' / '_RB2' / '_RB4' and CoreVideo's '420v', '422f', '444v'
+-// alike): the codes themselves with no YCbCr matrix, red Cr (the chroma pair's second code), green Y, blue Cb (its
+-// first). The format, not the surface, sets the chroma layout; 4:2:0 weighs the four nearest chroma texels 9 / 3 / 3 /
+-// 1, 4:2:2 its row's two 3 / 1, and each sum S rounds as (S + 8) >> 4 (Reims, metal2vulkan bind/ycbcr_convert.rs,
+-// measured on an Apple M4). Rows go in parallel bands.
++// The two-plane RGB formats: RGB8_420_2P, RGB8_422_2P, RGB8_444_2P (540-542, 8-bit codes, an RGBA8 copy) and
++// RGB10_420_2P, RGB10_422_2P, RGB10_444_2P (543-545, 10-bit codes in the high bits of little-endian 16-bit words, an
++// RGB10A2 copy).
++static inline bool nm_v2_two_plane_rgb_format(uint64_t format) { return format >= 540u && format <= 545u; }
++static inline unsigned nm_v2_two_plane_code_bytes(uint64_t format) { return format >= 543u ? 2u : 1u; }
++static inline bool nm_v2_two_plane_half_x(uint64_t format) { return (format - 540u) % 3u != 2u; }
++static inline bool nm_v2_two_plane_half_y(uint64_t format) { return (format - 540u) % 3u == 0u; }
++static inline MTLPixelFormat nm_v2_two_plane_copy_format(uint64_t format) {
++    return format >= 543u ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA8Unorm;
++}
++static inline unsigned nm_v2_two_plane_code(const uint8_t *row, size_t i, unsigned bytes) {
++    return bytes == 1u ? row[i] : (unsigned)(row[2u * i] | (row[2u * i + 1u] << 8)) >> 6;
++}
++static inline void nm_v2_two_plane_put(uint8_t *row, size_t i, unsigned code, unsigned bytes) {
++    if (bytes == 1u) {
++        row[i] = (uint8_t)code;
++    } else {
++        row[2u * i] = (uint8_t)(code << 6);
++        row[2u * i + 1u] = (uint8_t)(code >> 2);
++    }
++}
++
++// The texels (RGBA8, or RGB10A2 for the 10-bit formats) of a two-plane RGB format over its two planes, as Metal reads
++// them over any surface (CoreAnimation's '_RB0' / '_RB2' / '_RB4' and CoreVideo's '420v', '422f', 'x420', ... alike):
++// the codes themselves with no YCbCr matrix, red Cr (the chroma pair's second code), green Y, blue Cb (its first). The
++// format, not the surface, sets the chroma layout; 4:2:0 weighs the four nearest chroma texels 9 / 3 / 3 / 1, 4:2:2 its
++// row's two 3 / 1, and each sum S rounds as (S + 8) >> 4 (Reims, metal2vulkan bind/ycbcr_convert.rs, measured on an
++// Apple M4). Rows go in parallel bands.
+ static void nm_v2_two_plane_codes(const uint8_t *luma, size_t lumaRow, const uint8_t *chroma, size_t chromaRow,
+                                   size_t w1, size_t h1, size_t width, size_t height, uint64_t format, uint32_t *dst) {
+-    const bool halfX = format != 542u;
+-    const bool halfY = format == 540u;
++    const bool halfX = nm_v2_two_plane_half_x(format);
++    const bool halfY = nm_v2_two_plane_half_y(format);
++    const unsigned bytes = nm_v2_two_plane_code_bytes(format);
+     const size_t cw = std::min(w1, halfX ? (width + 1u) / 2u : width);
+     const size_t ch = std::min(h1, halfY ? (height + 1u) / 2u : height);
+     const size_t bands = std::min<size_t>(height, 16u);
+@@ -38622,23 +38645,25 @@ static void nm_v2_two_plane_codes(const uint8_t *luma, size_t lumaRow, const uin
+                 for (int j = 0; j < 2; ++j) {
+                     for (int i = 0; i < 2; ++i) {
+                         const unsigned w = wy[j] * wx[i];
+-                        const uint8_t *c = rows[j] + tx[i] * 2u;
+-                        cb += w * c[0];
+-                        cr += w * c[1];
++                        cb += w * nm_v2_two_plane_code(rows[j], tx[i] * 2u, bytes);
++                        cr += w * nm_v2_two_plane_code(rows[j], tx[i] * 2u + 1u, bytes);
+                     }
+                 }
+-                out_row[x] = 0xFF000000u | ((cb >> 4) << 16) | ((uint32_t)lr[x] << 8) | (cr >> 4);
++                const uint32_t g = nm_v2_two_plane_code(lr, x, bytes);
++                out_row[x] = bytes == 1u ? 0xFF000000u | ((cb >> 4) << 16) | (g << 8) | (cr >> 4)
++                                         : 0xC0000000u | ((cb >> 4) << 20) | (g << 10) | (cr >> 4);
+             }
+         }
+     });
+ }
+ 
+-// Converts `iosurface`'s two planes into `dst` (width x height RGBA8) as `format` (540-542) reads them, under a
+-// read-only lock. False when the planes cannot be read as such; `seed` is the surface's seed under that lock.
++// Converts `iosurface`'s two planes into `dst` (width x height texels of the copy) as `format` (540-545) reads them,
++// under a read-only lock. False when the planes cannot be read as such; `seed` is the surface's seed under that lock.
+ static BOOL nm_v2_two_plane_convert(IOSurfaceRef iosurface, size_t width, size_t height, uint64_t format,
+                                     uint32_t *dst, uint32_t *seed) {
+     const size_t w1 = IOSurfaceGetWidthOfPlane(iosurface, 1);
+     const size_t h1 = IOSurfaceGetHeightOfPlane(iosurface, 1);
++    const size_t bytes = nm_v2_two_plane_code_bytes(format);
+     if (w1 == 0 || h1 == 0) return NO;
+     if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return NO;
+     *seed = IOSurfaceGetSeed(iosurface);
+@@ -38647,9 +38672,9 @@ static BOOL nm_v2_two_plane_convert(IOSurfaceRef iosurface, size_t width, size_t
+     const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(iosurface, 0);
+     const size_t chromaRow = IOSurfaceGetBytesPerRowOfPlane(iosurface, 1);
+     const size_t allocEnd = (size_t)IOSurfaceGetBaseAddress(iosurface) + IOSurfaceGetAllocSize(iosurface);
+-    if (!luma || !chroma || lumaRow < width || chromaRow < w1 * 2u ||
+-        (size_t)luma + lumaRow * (height - 1u) + width > allocEnd ||
+-        (size_t)chroma + chromaRow * (h1 - 1u) + w1 * 2u > allocEnd) {
++    if (!luma || !chroma || lumaRow < width * bytes || chromaRow < w1 * 2u * bytes ||
++        (size_t)luma + lumaRow * (height - 1u) + width * bytes > allocEnd ||
++        (size_t)chroma + chromaRow * (h1 - 1u) + w1 * 2u * bytes > allocEnd) {
+         IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+         return NO;
+     }
+@@ -38717,7 +38742,7 @@ static void nm_v2_two_plane_refresh(void) {
+ 
+ static std::atomic<uint32_t> g_nm_v2_two_plane_write_logs{0};
+ 
+-// Writes `tex` (the RGBA8 copy of a two-plane RGB surface, MTLPixelFormat 540-542) back into the surface's two
++// Writes `tex` (the RGBA8 or RGB10A2 copy of a two-plane RGB surface, MTLPixelFormat 540-545) back into the surface's two
+ // planes, the inverse of nm_v2_two_plane_codes: G into the first; into the second, for each chroma texel, B (Cb) then
+ // R (Cr) averaged over the texels it covers (2 x 2 in 4:2:0, 2 x 1 in 4:2:2, its own in 4:4:4, rounded). Chroma rows
+ // go in bands in parallel, each with its luma rows. The seed the write leaves is the source's, so this process's next
+@@ -38727,8 +38752,12 @@ static void nm_v2_two_plane_write_back(id<MTLTexture> tex, NMV2TwoPlaneSource *s
+     IOSurfaceRef surface = src->_surface;
+     const size_t width = src->_width;
+     const size_t height = src->_height;
+-    const size_t sx = src->_format != 542u ? 2u : 1u;
+-    const size_t sy = src->_format == 540u ? 2u : 1u;
++    const size_t sx = nm_v2_two_plane_half_x(src->_format) ? 2u : 1u;
++    const size_t sy = nm_v2_two_plane_half_y(src->_format) ? 2u : 1u;
++    const size_t bytes = nm_v2_two_plane_code_bytes(src->_format);
++    // A texel's red, green and blue codes: RGBA8 bytes, or RGB10A2's 10-bit fields.
++    const unsigned bits = bytes == 1u ? 8u : 10u;
++    const uint32_t mask = (1u << bits) - 1u;
+     const size_t cw = (width + sx - 1u) / sx;
+     const size_t ch = (height + sy - 1u) / sy;
+     std::unique_ptr<uint32_t[]> pixels(new (std::nothrow) uint32_t[width * height]);
+@@ -38740,10 +38769,10 @@ static void nm_v2_two_plane_write_back(id<MTLTexture> tex, NMV2TwoPlaneSource *s
+     const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+     const size_t chromaRow = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
+     const size_t allocEnd = (size_t)IOSurfaceGetBaseAddress(surface) + IOSurfaceGetAllocSize(surface);
+-    const BOOL fits = luma && chroma && lumaRow >= width && chromaRow >= cw * 2u &&
++    const BOOL fits = luma && chroma && lumaRow >= width * bytes && chromaRow >= cw * 2u * bytes &&
+         IOSurfaceGetWidthOfPlane(surface, 1) >= cw && IOSurfaceGetHeightOfPlane(surface, 1) >= ch &&
+-        (size_t)luma + lumaRow * (height - 1u) + width <= allocEnd &&
+-        (size_t)chroma + chromaRow * (ch - 1u) + cw * 2u <= allocEnd;
++        (size_t)luma + lumaRow * (height - 1u) + width * bytes <= allocEnd &&
++        (size_t)chroma + chromaRow * (ch - 1u) + cw * 2u * bytes <= allocEnd;
+     if (fits) {
+         const uint32_t *const px = pixels.get();
+         const size_t bands = std::min<size_t>(ch, 16u);
+@@ -38754,7 +38783,7 @@ static void nm_v2_two_plane_write_back(id<MTLTexture> tex, NMV2TwoPlaneSource *s
+                 for (size_t y = ya; y < yb; ++y) {
+                     const uint32_t *row = px + y * width;
+                     uint8_t *lr = luma + y * lumaRow;
+-                    for (size_t x = 0; x < width; ++x) lr[x] = (uint8_t)(row[x] >> 8); // RGBA8 in memory: G
++                    for (size_t x = 0; x < width; ++x) nm_v2_two_plane_put(lr, x, (row[x] >> bits) & mask, bytes); // G
+                 }
+                 uint8_t *cr = chroma + cy * chromaRow;
+                 for (size_t cx = 0; cx < cw; ++cx) {
+@@ -38766,13 +38795,13 @@ static void nm_v2_two_plane_write_back(id<MTLTexture> tex, NMV2TwoPlaneSource *s
+                     for (size_t y = ya; y < yb; ++y) {
+                         for (size_t x = xa; x < xb; ++x) {
+                             const uint32_t p = px[y * width + x];
+-                            r += p & 0xFFu;
+-                            b += (p >> 16) & 0xFFu;
++                            r += p & mask;
++                            b += (p >> (2u * bits)) & mask;
+                             ++n;
+                         }
+                     }
+-                    cr[2u * cx] = (uint8_t)((b + n / 2u) / n);      // B, Cb: the pair's first code
+-                    cr[2u * cx + 1u] = (uint8_t)((r + n / 2u) / n); // R, Cr: its second
++                    nm_v2_two_plane_put(cr, 2u * cx, (b + n / 2u) / n, bytes);      // B, Cb: the pair's first code
++                    nm_v2_two_plane_put(cr, 2u * cx + 1u, (r + n / 2u) / n, bytes); // R, Cr: its second
+                 }
+             }
+         });
+@@ -38789,7 +38818,7 @@ static void nm_v2_two_plane_write_back(id<MTLTexture> tex, NMV2TwoPlaneSource *s
+     }
+ }
+ 
+-// A render pass of `cb` into a converted two-plane RGB texture (540-542, any chroma layout and surface): written back
++// A render pass of `cb` into a converted two-plane RGB texture (540-545, any chroma layout and surface): written back
+ // to its surface when `cb` completes. Before, RenderBox's drawing (the widget renderer's widgets) stayed in the copy and the surface that
+ // backboardd shows stayed empty: black widgets.
+ static void nm_v2_two_plane_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *desc) {
+@@ -40966,9 +40995,15 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     // CoreAnimation's own two-plane RGB surfaces carry '_RB0' / '_RB2' / '_RB4' (0x5F5242xx): G in the first plane, B then R
+     // in the second. Every surface is read as Metal reads these formats, its codes (nm_v2_two_plane_codes).
+     const BOOL caSurface = (fourcc & 0xFFFFFF00u) == 0x5F524200u;
+-    // Otherwise only linear 8-bit bi-planar layouts ('420v', '422f', '444v', ...); Apple's compressed '&...'
+-    // forms cannot be read as plain planes.
+-    if (!caSurface && ((fourcc >> 24) == '&' || (rangeTag != 'v' && rangeTag != 'f'))) {
++    const uint64_t format = (uint64_t)desc.pixelFormat;
++    const size_t bytes = nm_v2_two_plane_code_bytes(format);
++    // Otherwise only linear bi-planar layouts: 8-bit ('420v', '422f', '444v', ...) for 540-542, 10-bit in 16-bit words
++    // ('x420', 'xf22', 'x444', ...) for 543-545; Apple's compressed '&...' forms cannot be read as plain planes. A
++    // 10-bit surface's planes must hold 16-bit codes (CoreAnimation's 10-bit fourcc is not known yet).
++    const BOOL cvSurface = bytes == 1u ? (rangeTag == 'v' || rangeTag == 'f') : (fourcc >> 24) == 'x';
++    if ((fourcc >> 24) == '&' || (!caSurface && !cvSurface) ||
++        (bytes == 2u && (IOSurfaceGetBytesPerElementOfPlane(iosurface, 0) != 2u ||
++                          IOSurfaceGetBytesPerElementOfPlane(iosurface, 1) != 4u))) {
+         nm_v2_log_nil_tex(kMethod, "two_plane_rgb_fourcc", desc, 0, (int32_t)fourcc);
+         return nil;
+     }
+@@ -40983,7 +41018,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         return nil;
+     }
+ 
+-    MTLTextureDescriptor *outDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++    MTLTextureDescriptor *outDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:nm_v2_two_plane_copy_format(format)
+                                                                                       width:width
+                                                                                      height:height
+                                                                                   mipmapped:NO];
+@@ -41005,9 +41040,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(iosurface, 0);
+     const size_t chromaRow = IOSurfaceGetBytesPerRowOfPlane(iosurface, 1);
+     const size_t allocEnd = (size_t)IOSurfaceGetBaseAddress(iosurface) + IOSurfaceGetAllocSize(iosurface);
+-    if (!luma || !chroma || lumaRow < width || chromaRow < w1 * 2u ||
+-        (size_t)luma + lumaRow * (height - 1u) + width > allocEnd ||
+-        (size_t)chroma + chromaRow * (h1 - 1u) + w1 * 2u > allocEnd) {
++    if (!luma || !chroma || lumaRow < width * bytes || chromaRow < w1 * 2u * bytes ||
++        (size_t)luma + lumaRow * (height - 1u) + width * bytes > allocEnd ||
++        (size_t)chroma + chromaRow * (h1 - 1u) + w1 * 2u * bytes > allocEnd) {
+         IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+         nm_v2_log_nil_tex(kMethod, "two_plane_rgb_planes", desc, 0, (int32_t)fourcc);
+         return nil;
+@@ -41016,14 +41051,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     // Every surface as Metal reads these formats: the codes, no YCbCr matrix (CoreVideo's '420v' too), converted in
+     // parallel bands.
+     uint32_t *const dst = pixels.get();
+-    nm_v2_two_plane_codes(luma, lumaRow, chroma, chromaRow, w1, h1, width, height, (uint64_t)desc.pixelFormat, dst);
++    nm_v2_two_plane_codes(luma, lumaRow, chroma, chromaRow, w1, h1, width, height, format, dst);
+     unsigned lo[2] = {255u, 255u};
+     unsigned hi[2] = {0u, 0u};
+     size_t samples = 0u;
+     size_t greyAsRgb = 0u;
+     size_t greyAsYcc = 0u;
+     const BOOL logIt = g_nm_v2_two_plane_rgb_logs.fetch_add(1u, std::memory_order_relaxed) < 8u;
+-    if (logIt) {
++    if (logIt && bytes == 1u) {
+         // The range of the stored codes tells video from full range. Pixels whose two other codes equal the
+         // first (grey if the planes are G and R/B) against pixels whose chroma is 128 (grey if Y'CbCr) tell
+         // which the planes hold.
+@@ -41080,7 +41115,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "plane_oob", desc, 0, (int32_t)plane);
+         return nil;
+     }
+-    if (planeCount == 2 && plane == 0 && (uint64_t)desc.pixelFormat >= 540u && (uint64_t)desc.pixelFormat <= 542u) {
++    if (planeCount == 2 && plane == 0 && nm_v2_two_plane_rgb_format((uint64_t)desc.pixelFormat)) {
+         return [self _nmV2NewTwoPlaneRgbTexture:desc iosurface:iosurface];
+     }
+ 
+@@ -45575,9 +45610,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+         // Match the storage used for both compositor scratch targets and
+         // approved display surfaces when configuring GMEM and blending.
+-        // Two-plane RGB targets (540-542) are drawn into their RGBA8 copies (nm_v2_two_plane_write_back).
++        // Two-plane RGB targets (540-545) are drawn into their RGBA8 or RGB10A2 copies (nm_v2_two_plane_write_back).
+         const MTLPixelFormat physical = nm_v2_xr10::usesFP16(ca.pixelFormat) ? MTLPixelFormatRGBA16Float
+-            : ((uint64_t)ca.pixelFormat >= 540u && (uint64_t)ca.pixelFormat <= 542u) ? MTLPixelFormatRGBA8Unorm
++            : nm_v2_two_plane_rgb_format((uint64_t)ca.pixelFormat) ? nm_v2_two_plane_copy_format((uint64_t)ca.pixelFormat)
+             : ca.pixelFormat;
+         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)physical);
+         if (mapped == NM_FMT_NONE) {
+-- 
+2.56.1.windows.2
+

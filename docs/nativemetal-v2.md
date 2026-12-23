@@ -605,3 +605,6 @@ Booted in loop-all-0018 (runtime b7b7b0cb, V2 with 0013 to 0018, every program o
 refused twice. All five widgets still draw in their colours, written back as before. Camera opens and its controls
 draw; the viewfinder is black because no capture device exists (`FigCaptureGetCaptureDeviceCreateFunction: Failed to
 load CaptureDeviceCreate function`: the Tab S9 camera trial is not installed), not because of the GPU.
+
+Patch 0019 adds the 10-bit twins (543-545, `RGB10_420_2P` and so on, over `x420`-style surfaces): an RGB10A2 copy,
+pipelines into it, and the write-back. Not built yet. Not booted.

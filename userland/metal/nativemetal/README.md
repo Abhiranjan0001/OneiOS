@@ -95,6 +95,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    draw into) instead of being refused (cameracaptured, `unsupported color[0] mtlFmt=540`), and the write-back after a
    pass covers 4:2:0 and 4:2:2 surfaces of every kind (each chroma texel the rounded average of the texels it covers).
    The 10-bit formats (543-545) are not imported yet.
+19. `0019-v2-two-plane-rgb-10-bit.patch`: the 10-bit twins (543-545) over `x420`-style surfaces (codes in the high
+   bits of 16-bit words): imported into an RGB10A2 copy with the same codes and filter, drawn into through pipelines
+   that take RGB10A2 (cameracaptured, `mtlFmt=543`), and written back as 10-bit codes.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
