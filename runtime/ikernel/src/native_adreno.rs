@@ -156,12 +156,18 @@ fn report_surface_event(bit: u32, phase: &CStr, status: i32) {
     }
 }
 
-/// Logs the first refusal of each kind, where and with which host protection, for the session.
+/// Logs the first refusal of each kind in each program: which program, where and with which host protection.
 fn report_refusal(why: memobj::GpuRefusal, address: u64, len: u64, prot: libc::c_int) {
     let bit = 1 << (16 + why as u32);
     if SURFACE_EVENTS.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        // SAFETY: written only by exec_image, before any thread of the new image runs.
+        let exe = unsafe { &*crate::g_exe_path.get() };
+        let end = exe.iter().position(|&b| b == 0).unwrap_or(exe.len());
+        let base = exe[..end].iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
         logf!(
-            "ikernel: NativeAdreno guest buffer refused: %s at %#llx+%#llx (host prot %d)",
+            "ikernel: NativeAdreno guest buffer refused in %.*s: %s at %#llx+%#llx (host prot %d)",
+            (end - base) as libc::c_int,
+            exe[base..].as_ptr(),
             why.name().as_ptr(),
             address as libc::c_ulonglong,
             len as libc::c_ulonglong,

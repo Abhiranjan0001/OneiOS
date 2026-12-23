@@ -371,9 +371,10 @@ refusals and no `MTLBinaryArchive` error other than the one at start.
 (`ioslog show ... --dyld-cache <root>/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e`),
 shows SpringBoard's `CaptureScreen` taking 12 ms and one snapshot, and no error from backboardd, CoreAnimation or V2
 (`org.unixnu.nativemetal`) in that window. V2's IOSurface counters (`ios_rej=7/0/0/0`) count surfaces it does not
-cache, not failed imports. Not fixed yet.
+cache, not failed imports. In loop-all-star (runtime 29a0fc44, 2026-12-23) the Home Screen, Calculator and its mode
+menu shots were whole again, with the surface locks and handoffs of the two sections below in.
 
-### The second fence wait per submit is gone (2026-12-23, host-tested only)
+### The second fence wait per submit is gone (2026-12-23, booted on the tablet)
 
 With submits no longer waiting, the two waits per submit were still there, in another place. In loop-tabletrt
 backboardd's client logged `518 submits ... fence waits 1034 (0 timed out), 1198.8 ms total` in 10 s. The guest's
@@ -382,15 +383,29 @@ own on its own fence, which is at or before F and so already retired: one more r
 per submit. `wait_fence` now passes F as retired and those handoffs go to Reims without a wait
 (`complete_handoffs`, test `handoffs_at_or_before_a_retired_fence_are_not_waited_for_again`); a handoff forced by
 more than eight pending submissions, or by a close or a freed import, still waits. The proof on the tablet: about
-half the fence waits per 10 s in the `native-adreno client` lines for the same number of submits. Not booted.
+half the fence waits per 10 s in the `native-adreno client` lines for the same number of submits. Booted in
+loop-all-star: `530 submits (530 IBs, 0 failed); ... fence waits 529 (0 timed out), 1721.9 ms total` in 10 s, one
+wait per submit. The time waited did not fall with them: the second wait was on a fence already retired.
 
 The same submits also locked every mapped IOSurface with the GPU's host twice, read-only before the submit (Reims'
 GPU writes first) and for write after it (Reims refreshes its device copy). The host holds only surfaces Reims
 works on in place or shows from their pages, and iKernel flags both (`on_gpu`, `display_gpu`) before the host hears
 of them; for any other surface the lock found no block and returned at once. With the V2 compositor that is most of
 what backboardd draws, so those locks are no longer sent (`iosurface::retain_reims_held`, test
-`only_surfaces_reims_may_hold_are_locked_with_the_host`). A surface missing from the table is still locked. Not
-booted.
+`only_surfaces_reims_may_hold_are_locked_with_the_host`). A surface missing from the table is still locked. Booted
+in loop-all-star.
+
+### Black widgets with every program on V2 and buffers over split mappings (2026-12-23)
+
+With `ikernel-native-adreno-apps=*` (loop-all-star) the Home Screen drew four of its five widgets solid black (the
+Clock drew); with Calculator alone on V2 (loop-tabletrt) all five drew. The one V2 refusal of the session was
+`guest buffer refused: more than one mapping at 0xa810ec000+0x8000 (host prot 3)`: Metal's
+`newBufferWithBytesNoCopy` on read-write memory that the host keeps as two mappings (private anonymous regions it
+did not merge). `memobj::gpu_backing` took only one host mapping; a run of back-to-back private anonymous mappings
+of one protection now becomes one memory file, as `vm::share_into` already moves such a run whole
+(`anonymous_run_prot`, test `a_buffer_over_split_anonymous_mappings_of_one_protection_is_one_run`). The refusal
+line now names the program (`guest buffer refused in NAME: ...`), once per kind in each program. Whether this was
+the widgets' cause is not known yet: host-tested only (iKernel 715 pass), not booted.
 
 ### Submits no longer wait for the GPU (2026-12-22, booted on the tablet)
 

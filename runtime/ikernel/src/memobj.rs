@@ -3227,7 +3227,16 @@ pub fn gpu_backing(addr: u64, len: u64) -> Result<(std::os::fd::OwnedFd, u64), (
         return refuse(if vm::is_free(addr, len) { GpuRefusal::Free } else { GpuRefusal::NoAccess });
     }
     if mi.lo > addr || mi.hi < end {
-        return refuse(GpuRefusal::Spans);
+        // Back-to-back private anonymous mappings of one protection (malloc's regions the host did not merge, a
+        // widget host's drawing buffer): one memory file of them all, as share_into moves such a run whole.
+        return match anonymous_run_prot(addr, end) {
+            Some(prot) if prot & PROT_EXEC == 0 && prot & PROT_READ != 0 => {
+                let file = vm::make_shareable_file(addr, len, prot).ok_or((GpuRefusal::File, prot))?;
+                remember_gpu_file(addr, end, &file);
+                Ok((file, 0))
+            }
+            _ => refuse(GpuRefusal::Spans),
+        };
     }
     if mi.prot & PROT_EXEC != 0 || mi.prot & PROT_READ == 0 {
         return refuse(GpuRefusal::Protection);
@@ -3269,6 +3278,31 @@ pub fn gpu_backing(addr: u64, len: u64) -> Result<(std::os::fd::OwnedFd, u64), (
     let file = vm::make_shareable_file(addr, len, prot).ok_or((GpuRefusal::File, prot))?;
     remember_gpu_file(addr, end, &file);
     Ok((file, 0))
+}
+
+/// The protection of [addr, end) where host mappings with no gap cover it, all private, anonymous and of that one
+/// protection (logical: a copy-on-write snapshot is not anonymous, so is not taken here).
+fn anonymous_run_prot(addr: u64, end: u64) -> Option<c_int> {
+    let (mut covered, mut prot_seen, mut ok) = (addr, None, false);
+    visit_maps(addr, |lo, hi, _, prot, shared, path| {
+        if hi <= covered {
+            return true;
+        }
+        let path = trim_spaces(path);
+        let anonymous = path.is_empty() || path[0] == b'[';
+        if lo > covered || shared || !anonymous || prot_seen.is_some_and(|p| p != prot) {
+            return false;
+        }
+        prot_seen = Some(prot);
+        covered = hi;
+        ok = covered >= end;
+        !ok
+    });
+    if ok {
+        prot_seen
+    } else {
+        None
+    }
 }
 
 /// The memory files `gpu_backing` made of guest memory, by the range they back, so that the next import of the same
@@ -3962,6 +3996,35 @@ mod tests {
         assert_eq!(refused(0x5_0000_0800, 0x1000), Some(GpuRefusal::Range));
         assert_eq!(refused(u64::MAX - 0xfff, 0x2000), Some(GpuRefusal::Range));
         assert_eq!(GpuRefusal::NoAccess.name(), c"no access");
+    }
+
+    #[test]
+    fn a_buffer_over_split_anonymous_mappings_of_one_protection_is_one_run() {
+        // SAFETY: a fresh private anonymous mapping of four pages, split and unmapped only here.
+        unsafe {
+            let p = libc::mmap(
+                ptr::null_mut(),
+                0x4000,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            let a = p as u64;
+            // Another flag on the second page: the host has three mappings now, all read-write.
+            assert_eq!(libc::madvise((a + 0x1000) as *mut c_void, 0x1000, libc::MADV_DONTFORK), 0);
+            let rw = libc::PROT_READ | libc::PROT_WRITE;
+            assert_eq!(anonymous_run_prot(a, a + 0x3000), Some(rw));
+            assert_eq!(anonymous_run_prot(a + 0x1000, a + 0x2000), Some(rw));
+            // Another protection in the run: not one.
+            assert_eq!(libc::mprotect((a + 0x2000) as *mut c_void, 0x1000, libc::PROT_READ), 0);
+            assert_eq!(anonymous_run_prot(a, a + 0x3000), None);
+            // A hole in the run: not one.
+            assert_eq!(libc::munmap((a + 0x2000) as *mut c_void, 0x1000), 0);
+            assert_eq!(anonymous_run_prot(a, a + 0x4000), None);
+            libc::munmap(p, 0x4000);
+        }
     }
 
     #[test]
