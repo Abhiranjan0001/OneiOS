@@ -1,0 +1,114 @@
+From 16ed432a61f29aee93dabf198fdd2ca9c17c9143 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 00:07:44 +0530
+Subject: [PATCH] air-to-nir: air.block_read_texture_2d as a block of texel
+ reads
+
+NRF's red_face_fix (and maskedCubeApply, kernelRawDF*) call air.block_read_texture_2d.v4f16 / .v4f32 with
+(tex, read sampler, coord, offset, lod, clamp_mode, T *dst, unused, <2 x i32> block): the arguments of
+air.read_texture_2d, a destination array and a constant block (2x1 in every call). It was refused as an unknown
+intrinsic. Each texel of the block is now read as air.read_texture_2d reads one, at coord + offset + (i, j), and stored
+row by row into dst; its texture counts as read-only like a read's.
+---
+ cpp/air-to-nir/src/air_imageblock.inc | 58 +++++++++++++++++++++++++++
+ cpp/air-to-nir/src/air_to_nir.cpp     |  4 ++
+ 2 files changed, 62 insertions(+)
+
+diff --git a/cpp/air-to-nir/src/air_imageblock.inc b/cpp/air-to-nir/src/air_imageblock.inc
+index a098754..fda13ac 100644
+--- a/cpp/air-to-nir/src/air_imageblock.inc
++++ b/cpp/air-to-nir/src/air_imageblock.inc
+@@ -139,3 +139,61 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
+     nir_pop_loop(&b_,y.first);
+     return true;
+ }
++
++// air.block_read_texture_2d.<T>(tex, read sampler, coord, offset, lod, clamp_mode, T *dst, unused, <2 x i32> block):
++// the block of texels at coord + offset + (i, j), i < block.x, j < block.y, row by row into dst[j * block.x + i], each
++// read as air.read_texture_2d.<T> reads one (the same arguments; NRF's red_face_fix reads 2x1 blocks of half4).
++bool lower_block_read_call(const std::string &name, const AirInst &inst,
++                           const std::vector<AirVal> &args, AirVal &out) {
++    (void)out;
++    const std::string prefix = "air.block_read_texture_2d.";
++    if (!starts_with(name, prefix) || args.size() != 9u || !args[0].is_ptr || !args[6].is_ptr || !args[2].ssa ||
++        args[2].ssa->num_components != 2u || !args[3].ssa || !args[8].ssa || args[8].ssa->num_components != 2u)
++        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported block read " + name + " (" +
++                    std::to_string(args.size()) + " arguments)");
++    const std::string elem = name.substr(name.rfind('.') + 1u);
++    unsigned count = 1u;
++    size_t at = 0u;
++    if (elem.size() > 1u && elem[0] == 'v' && elem[1] >= '1' && elem[1] <= '4') {
++        count = (unsigned)(elem[1] - '0');
++        at = 2u;
++    }
++    const bool is_half = elem.compare(at, std::string::npos, "f16") == 0;
++    if (!is_half && elem.compare(at, std::string::npos, "f32") != 0)
++        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "block read of an unsupported element type: " + name);
++    uint32_t elem_tid = UINT32_MAX;
++    uint32_t scalar_tid = UINT32_MAX;
++    for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
++        const AirType &ty = cur_mod_->types[t];
++        const TypeKind want = is_half ? TypeKind::Half : TypeKind::Float;
++        if (ty.kind == want && scalar_tid == UINT32_MAX) scalar_tid = t;
++        if (ty.kind == TypeKind::Vector && ty.count == count && ty.elem_type < cur_mod_->types.size() &&
++            cur_mod_->types[ty.elem_type].kind == want && elem_tid == UINT32_MAX)
++            elem_tid = t;
++    }
++    if (count == 1u) elem_tid = scalar_tid;
++    uint64_t bx = 0, by = 0;
++    if (elem_tid == UINT32_MAX || !eval_const_u64(nir_channel(&b_, args[8].ssa, 0), bx) ||
++        !eval_const_u64(nir_channel(&b_, args[8].ssa, 1), by) || bx == 0 || by == 0 || bx * by > 16u)
++        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "block read with a non-constant or large block: " + name);
++    const unsigned elem_bytes = count * (is_half ? 2u : 4u);
++    const std::string read_name = "air.read_texture_2d." + elem;
++    AirInst read_inst = inst;
++    read_inst.type_id = elem_tid;
++    nir_def *coord = nir_i2i32(&b_, args[2].ssa);
++    for (uint64_t j = 0; j < by; ++j) {
++        for (uint64_t i = 0; i < bx; ++i) {
++            std::vector<AirVal> read_args(args.begin(), args.begin() + 6);
++            read_args[2].ssa = nir_iadd(&b_, coord, nir_imm_ivec2(&b_, (int)i, (int)j));
++            AirVal texel;
++            if (!lower_texture_call(read_name, read_inst, read_args, texel)) return false;
++            texel.type_id = elem_tid;
++            PointerRef dst = args[6].ptr;
++            nir_def *base = dst.byte_offset ? dst.byte_offset : nir_imm_int(&b_, 0);
++            dst.byte_offset = nir_iadd_imm(&b_, base, (int64_t)((j * bx + i) * elem_bytes));
++            dst.pointee_tid = elem_tid;
++            if (!lower_store(dst, texel, elem_bytes)) return false;
++        }
++    }
++    return true;
++}
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 9b3b96b..632d3aa 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1475,6 +1475,7 @@ private:
+                         starts_with(cn, "air.sample_depth_") ||
+                         starts_with(cn, "air.sample_compare_") ||
+                         starts_with(cn, "air.read_texture_") ||
++                        starts_with(cn, "air.block_read_texture_") ||
+                         starts_with(cn, "air.read_depth_") ||
+                         starts_with(cn, "air.gather_")) {
+                         ++fn_tex_ops;
+@@ -1718,6 +1719,7 @@ private:
+                                            starts_with(cn, "air.sample_depth_") ||
+                                            starts_with(cn, "air.sample_compare_") ||
+                                            starts_with(cn, "air.read_texture_") ||
++                                           starts_with(cn, "air.block_read_texture_") ||
+                                            starts_with(cn, "air.read_depth_") ||
+                                            starts_with(cn, "air.gather_") ||
+                                            starts_with(cn, "air.get_width_") ||
+@@ -7533,6 +7535,8 @@ private:
+             }
+         }
+ 
++        if (starts_with(name,"air.block_read_texture_2d."))
++            return lower_block_read_call(name,inst,args,out);
+         if (starts_with(name,"air.imageblock_") || starts_with(name,"air.get_imageblock_") ||
+             starts_with(name,"air.write_imageblock_") || starts_with(name,"air.read_imageblock_"))
+             return lower_imageblock_call(name,inst,args,out);
+-- 
+2.56.1.windows.2
+

@@ -655,3 +655,9 @@ the slice before the lod), read from the declaration in STF's metallib. The same
 the element type was the name's first type part, which in `air.write_imageblock_slice_to_texture_2d.i16.v4f16` (about
 80 calls in STF and NRF) is the ushort coordinates' `i16`, so those copies wrote one 16-bit integer a pixel. It is
 now the last part. Not built yet. Not booted.
+
+Patch 0028 compiles NRF's `red_face_fix` (and `maskedCubeApply`, `kernelRawDF*`), which call
+`air.block_read_texture_2d.v4f16`. Read from NRFV4's declarations and call sites: its arguments are
+`air.read_texture_2d`'s (texture, read sampler, coordinate, offset, lod, clamp mode), then a destination array, an
+unused pointer and a constant block size (2x1 in every call). Each texel of the block is now one such read, stored
+into the array. Not built yet. Not booted.

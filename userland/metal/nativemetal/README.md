@@ -120,6 +120,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 . `0027-air-imageblock-2d-array-and-element-type.patch`: imageblock slice copies to 2D array textures (the slice
    before the lod, Metal's `write(slice, coord, array, lod)`), and the element type read from the name's last part:
    for ushort-coordinate copies (`2d.i16.v4f16`) the first part is the coordinates' `i16`.
+28. `0028-air-block-read-texture.patch`: `air.block_read_texture_2d` (NRF's `red_face_fix`) as a block of
+   `air.read_texture_2d` reads at `coord + offset + (i, j)`, stored row by row into its destination array.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
