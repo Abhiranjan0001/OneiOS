@@ -287,6 +287,11 @@ fn camera(root: &Path, guest: &Path, restore: bool, check: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether root is the Galaxy Tab S9's prepared iPadOS (iPad17,3 24A446 or 24C69 in its guest identity).
+pub fn tablet_root(root: &Path) -> bool {
+    tablet_build(root).is_ok()
+}
+
 fn tablet_build(root: &Path) -> Result<&'static str> {
     let identity = read_file(checked_file(root, IDENTITY)?)?;
     let identity = std::str::from_utf8(&identity).map_err(|e| errorf!("invalid guest identity: {e}"))?;

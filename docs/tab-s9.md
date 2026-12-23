@@ -441,8 +441,11 @@ Counted in one boot of about 2.5 minutes (unlock, Calculator, Home). Each still 
 - **audiomxd DSP** (919 lines): `HALS_IOStreamDSP` reports `failed to run DSP` on every I/O cycle while audio runs
   (system sounds, key clicks). The error code is private in the log.
 - **spaceattributiond** (relaunched every 10 seconds): it exits because `/private/var` does not advertise clone
-  mapping. iKernel advertises it only with a storage budget (`bsd_fs/storage.rs`), which starts on iPhones alone, from
-  the record that the phone tool writes for iPhone18,2 roots.
+  mapping. iKernel advertises it only with a storage budget (`bsd_fs/storage.rs`), which started on iPhones alone, from
+  the record that the phone tool wrote for iPhone18,2 roots. Fixed, host-tested only: the phone tool's preparation
+  now writes and refreshes the record for the tablet's root as well (`prepare-v54`, recognised by its guest identity),
+  and iKernel reads it on iPads. The record also sizes statfs, the disk in IOKit and the entitled reserve, as on the
+  iPhone. Test `the_tab_s9_root_gets_and_refreshes_its_storage_record`. It needs a runtime with the new oneios-tool.
 - **dasd battery temperature** (about 600 lines): `VirtualTemperature unavailable across all AppleSmartBatteryPack
   nodes`. An `AppleSmartBatteryPack` node under the power source with live temperatures did not change it (tried
   2026-12-23, reverted); how dasd finds the pack is unknown.

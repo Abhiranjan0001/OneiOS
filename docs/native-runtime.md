@@ -99,7 +99,7 @@ control channel and preserve their lifetime through fence completion.
 
 ## Native iPhone storage reporting
 
-The default 24B156 guest shares Android `/data`. Passing through the whole host
+The default 24B156 guest shares Android `/data`. The Galaxy Tab S9's iPadOS root (iPad17,3, 24A446 or 24C69 in its guest identity) gets the same record and the same budget since 2026-12-23. Passing through the whole host
 capacity made unrelated One UI files count as iOS usage. While stopped, the phone
 tool counts allocated blocks in `ikernel-root`, including the OS and user data.
 It counts hard links once, skips other filesystems and does not follow symlinks.

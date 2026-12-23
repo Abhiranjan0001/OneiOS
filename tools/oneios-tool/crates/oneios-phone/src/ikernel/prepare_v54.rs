@@ -416,6 +416,17 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                         oneios_fwprep::data::clear_set_aside(&root);
                     }
                 }
+            } else if root == stage.join("ikernel-root") && oneios_fwprep::tablet_root(&root) {
+                // The Galaxy Tab S9's iPadOS shares /data the same way. Without the record iKernel gave it no
+                // storage budget, so /private/var advertised no clone mapping and spaceattributiond, which needs it,
+                // exited at each launch and launchd relaunched it every 10 seconds for the whole session.
+                if check && storage::stale(stage, &root)? {
+                    println!("iKernel root needs preparation before takeover (refresh iOS storage)");
+                    return Ok(());
+                }
+                if !check {
+                    storage::prepare(&root)?;
+                }
             }
             println!("iKernel root ready");
             return Ok(());
@@ -554,6 +565,35 @@ mod tests {
         local(&stage, false).unwrap();
         assert_eq!(fs::read(root.join("user-data")).unwrap(), b"keep");
         assert!(!stage.join(".ikernel-prepare").exists());
+    }
+
+    #[test]
+    fn the_tab_s9_root_gets_and_refreshes_its_storage_record() {
+        let (stage, _cleanup) = fixture();
+        let root = stage.join("ikernel-root");
+        fs::create_dir_all(root.join("System/Library/Caches/idroid")).unwrap();
+        fs::create_dir_all(root.join("private/var/mobile")).unwrap();
+        fs::write(root.join("fixture.cache"), b"valid").unwrap();
+        let record = root.join("System/Library/Caches/idroid/oneios-storage");
+        // A root that is neither the V54 iPhone root nor the tablet's gets no record, as before.
+        local(&stage, false).unwrap();
+        assert!(!record.exists());
+        fs::write(root.join("System/Library/Caches/idroid/identity"), "machine=iPad17,3\nos_build=24C69\n").unwrap();
+        assert!(oneios_fwprep::tablet_root(&root));
+        // The check only reports; preparation writes the record.
+        local(&stage, true).unwrap();
+        assert!(!record.exists());
+        local(&stage, false).unwrap();
+        assert!(record.exists());
+        assert!(!storage::stale(&stage, &root).unwrap());
+        // After a session the record is measured again.
+        fs::create_dir_all(stage.join("session")).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        File::options().write(true).open(&record).unwrap().set_modified(old).unwrap();
+        fs::write(stage.join("session/xnuhost.pid"), "1\n").unwrap();
+        assert!(storage::stale(&stage, &root).unwrap());
+        local(&stage, false).unwrap();
+        assert!(!storage::stale(&stage, &root).unwrap());
     }
 
     #[test]

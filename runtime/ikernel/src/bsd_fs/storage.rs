@@ -89,7 +89,9 @@ impl Budget {
 /// Read before the first guest fork so even early statfs calls and lazy
 /// registry construction in other processes agree on the same capacity.
 pub(crate) fn init() {
-    if !identity::get().machine().to_bytes().starts_with(b"iPhone") {
+    // The phone tool writes the record for the iPhone's root and the Galaxy Tab S9's (iPad17,3).
+    let machine = identity::get().machine().to_bytes();
+    if !machine.starts_with(b"iPhone") && !machine.starts_with(b"iPad") {
         return;
     }
     let mut hp = [0; path::kMax];

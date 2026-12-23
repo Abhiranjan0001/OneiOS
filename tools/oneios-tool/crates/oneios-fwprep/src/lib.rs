@@ -26,6 +26,7 @@ pub mod macos;
 pub mod registry;
 pub mod registry_migrate;
 mod tab_s9;
+pub use tab_s9::tablet_root;
 pub mod wifi;
 
 pub use util::{Error, Result};
