@@ -464,18 +464,27 @@ jobs:
           void check() { os_log(OS_LOG_DEFAULT, "Metal"); }
           EOF
           flags=(-O2 -Wall -Wextra -target "$IOS_TARGET" -isysroot "$IOS_SDK" -std=c++17 -fobjc-arc -Werror -fstack-protector-strong -fsyntax-only "$RUNNER_TEMP/log.mm")
+          # Clang 19 has no -fno-objc-msgsend-selector-stubs, which scripts/setup/ios-toolchain.sh (since upstream
+          # e5514664) asks the guest clang for; it has no selector stubs to turn off, so the wrappers drop the flag.
+          extra=""
           if ! clang++ "${flags[@]}" 2>"$RUNNER_TEMP/log.err"; then
             grep -q "unknown attribute 'stack_protector_ignore'" "$RUNNER_TEMP/log.err" || { cat "$RUNNER_TEMP/log.err"; exit 1; }
-            mkdir "$RUNNER_TEMP/metal-cc"
-            ln -s "$(command -v clang)" "$RUNNER_TEMP/metal-cc/clang"
-            cat > "$RUNNER_TEMP/metal-cc/clang++" <<'EOF'
-          #!/bin/bash
-          exec clang++ "$@" -Wno-error=unknown-attributes
-          EOF
-            chmod +x "$RUNNER_TEMP/metal-cc/clang++"
-            "$RUNNER_TEMP/metal-cc/clang++" "${flags[@]}"
-            echo "IOS_CLANG=$RUNNER_TEMP/metal-cc/clang" >> "$GITHUB_ENV"
+            extra="-Wno-error=unknown-attributes"
           fi
+          mkdir -p "$RUNNER_TEMP/metal-cc"
+          for tool_bin in clang clang++; do
+            tool_extra=""
+            [ "$tool_bin" = clang++ ] && tool_extra=$extra
+            cat > "$RUNNER_TEMP/metal-cc/$tool_bin" <<EOF
+          #!/bin/bash
+          args=()
+          for a in "\$@"; do [ "\$a" = "-fno-objc-msgsend-selector-stubs" ] || args+=("\$a"); done
+          exec $tool_bin "\${args[@]}" $tool_extra
+          EOF
+            chmod +x "$RUNNER_TEMP/metal-cc/$tool_bin"
+          done
+          "$RUNNER_TEMP/metal-cc/clang++" "${flags[@]}"
+          echo "IOS_CLANG=$RUNNER_TEMP/metal-cc/clang" >> "$GITHUB_ENV"
       - name: Cache Linux linker tools
         if: runner.os == 'Linux'
         id: metal-linker
