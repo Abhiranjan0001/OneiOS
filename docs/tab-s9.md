@@ -197,6 +197,8 @@ The offline sync restores the stock JetEngine asset listener from the original l
 
 The same sync restores the Wi-Fi iPad's own CommCenter job (`com.apple.CommCenter-noncellular.plist`, not the cellular one) as an on-demand job and clears its disabled flag (2026-12-23). fwprep disables CommCenter for every guest; on the tablet SpringBoard, locationd, identityservicesd, bluetoothd and wifid then reconnected to `com.apple.commcenter.coretelephony.xpc` all the time (520 failed CoreTelephony calls in one 24C69 boot). A real Wi-Fi iPad runs CommCenter to answer them that there is no baseband. The sync prints `CommCenter job present`. Host test `wifi_commcenter_job_returns_on_demand_and_its_override_is_lifted`; not yet booted.
 
+It also restores `com.apple.contextstored`, the context store (`com.apple.coreduetd.context`), as an on-demand listener without its launch events, and clears its disabled flag (2026-12-23). fwprep disables it for every guest against boot storms; on the tablet dasd then failed 8021 context reads in one boot, and SpringBoard, backboardd, chronod and duetexpertd could not look the service up. The sync prints `context store job present`. Host test `context_store_returns_as_a_listener_without_its_launch_events`; not yet booted.
+
 Import the new runtime in OneOS. Keep the current image, root and disks. Check again validates the guest files without writing. The next real switch installs the signed CoreAudio driver and DNS service into the offline iPad17,3 24A446 root before Android stops. To do that step manually with the session stopped, use Termux under One UI.
 
     su

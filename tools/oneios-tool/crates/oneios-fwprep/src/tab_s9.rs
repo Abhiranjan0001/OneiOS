@@ -103,6 +103,11 @@ const ASSET: &str = "com.apple.jetpackassetd";
 // again (520 failed CoreTelephony calls in one Tab S9 boot, 2026-12-23).
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_JOB: &str = "com.apple.CommCenter-noncellular.plist";
+// The context store (com.apple.coreduetd.context) is contextstored's, which fwprep disables for every guest
+// against boot storms. On the tablet dasd then failed 8021 context reads in one boot (24C69, loop-taps), and
+// SpringBoard, backboardd, chronod, duetexpertd and others could not look it up. On demand, without its launch
+// events, it starts only when a client asks.
+const CONTEXTSTORED: &str = "com.apple.contextstored";
 
 // fwprep disables the JetEngine asset service in the data volume and can also
 // prune its system job. Only lift the override if a stock listener is available.
@@ -443,9 +448,11 @@ fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
     let updated = assets.or(dns_update);
     let (commcenter, telephony) = on_demand_job(root, updated.as_deref().unwrap_or(&raw), COMMCENTER, COMMCENTER_JOB)?;
     let updated = commcenter.or(updated);
+    let (context, context_store) = on_demand_job(root, updated.as_deref().unwrap_or(&raw), CONTEXTSTORED, "")?;
+    let updated = context.or(updated);
     let disabled = checked_file(root, DISABLED)?;
     let mut overrides = None;
-    let lift: Vec<&str> = [(ASSET, available), (COMMCENTER, telephony)]
+    let lift: Vec<&str> = [(ASSET, available), (COMMCENTER, telephony), (CONTEXTSTORED, context_store)]
         .into_iter()
         .filter_map(|(label, listener)| listener.then_some(label))
         .collect();
@@ -465,9 +472,10 @@ fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
         }
     }
     println!(
-        "Tab S9: JetEngine asset job {}, CommCenter job {}, disabled override change={}",
+        "Tab S9: JetEngine asset job {}, CommCenter job {}, context store job {}, disabled override change={}",
         if available { "present" } else { "missing" },
         if telephony { "present" } else { "missing" },
+        if context_store { "present" } else { "missing" },
         overrides.is_some()
     );
     let driver = checked_file(root, &format!("{DRIVER}/iDroidAudio"))?;
@@ -757,6 +765,31 @@ mod tests {
         fs::write(root.join("System/Library/xpc/launchd.plist.orig"), marshal_binary(&bare).unwrap()).unwrap();
         sync(root.path(), guest.path(), false).unwrap();
         assert_eq!(fs::read(&disabled).unwrap(), flags);
+    }
+
+    #[test]
+    fn context_store_returns_as_a_listener_without_its_launch_events() {
+        let (root, guest) = setup();
+        let disabled = root.join(DISABLED);
+        fs::create_dir_all(disabled.parent().unwrap()).unwrap();
+        fs::write(&disabled, marshal_binary(&dict([(CONTEXTSTORED, b(true))])).unwrap()).unwrap();
+        let key = "/System/Library/LaunchDaemons/com.apple.contextstored.plist";
+        let job = dict([
+            ("Label", s(CONTEXTSTORED)),
+            ("MachServices", dict([("com.apple.coreduetd.context", b(true))])),
+            ("LaunchEvents", dict([("com.apple.notifyd.matching", dict([("boot", dict([]))]))])),
+        ]);
+        let stock = dict([("LaunchDaemons", dict([(key, job)]))]);
+        fs::write(root.join("System/Library/xpc/launchd.plist.orig"), marshal_binary(&stock).unwrap()).unwrap();
+        sync(root.path(), guest.path(), false).unwrap();
+        let doc = unmarshal(&fs::read(root.join(CACHE)).unwrap()).unwrap();
+        let spec = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap()[key].as_dictionary().unwrap();
+        assert!(spec.contains_key("MachServices") && !spec.contains_key("LaunchEvents"));
+        assert_eq!(unmarshal(&fs::read(&disabled).unwrap()).unwrap(), dict([]));
+        // A second sync changes nothing.
+        let ino = fs::metadata(root.join(CACHE)).unwrap().ino();
+        sync(root.path(), guest.path(), false).unwrap();
+        assert_eq!(fs::metadata(root.join(CACHE)).unwrap().ino(), ino);
     }
 
     #[test]
