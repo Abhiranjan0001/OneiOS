@@ -349,8 +349,11 @@ pub(crate) fn metal_cmd(args: &[String]) -> Result<()> {
 }
 
 /// A comma-separated list of 1 to 8 distinct app names, each 1 to 64 ASCII letters, digits, `-` or `_`, never
-/// `backboardd` (xnuhost's `valid_native_adreno_apps`).
+/// `backboardd`, or `*` alone, which the plug-in reads as every client (xnuhost's `valid_native_adreno_apps`).
 fn valid_apps(apps: &str) -> bool {
+    if apps == "*" {
+        return true;
+    }
     let names: Vec<&str> = apps.split(',').collect();
     names.len() <= 8
         && names.iter().enumerate().all(|(i, name)| {
@@ -363,7 +366,9 @@ fn valid_apps(apps: &str) -> bool {
 
 fn stage_metal(root: &Path, blob: &[u8], apps: &str, check: bool) -> Result<()> {
     if !valid_apps(apps) {
-        return Err(errorf!("invalid NativeAdreno app list {apps:?}: 1 to 8 distinct app names, comma-separated"));
+        return Err(errorf!(
+            "invalid NativeAdreno app list {apps:?}: 1 to 8 distinct app names, comma-separated, or *"
+        ));
     }
     let clients = format!("{apps}\n");
     let build = tablet_build(root)?;
@@ -595,10 +600,13 @@ mod tests {
         // Several apps share the plug-in through its comma-separated client list.
         stage_metal(root.path(), &addon, "Calculator,MobileNotes", false).unwrap();
         assert_eq!(fs::read(extensions.join(METAL_CLIENTS)).unwrap(), b"Calculator,MobileNotes\n");
-        for bad in ["", "Calculator,", "A b", "backboardd", "Notes,Notes", "a,b,c,d,e,f,g,h,i"] {
+        for bad in ["", "Calculator,", "A b", "backboardd", "Notes,Notes", "a,b,c,d,e,f,g,h,i", "*,Calculator", "**"] {
             assert!(stage_metal(root.path(), &addon, bad, false).is_err(), "{bad:?}");
         }
         assert_eq!(fs::read(extensions.join(METAL_CLIENTS)).unwrap(), b"Calculator,MobileNotes\n");
+        // `*` alone: the plug-in serves every client (the whole session on NativeMetal V2).
+        stage_metal(root.path(), &addon, "*", false).unwrap();
+        assert_eq!(fs::read(extensions.join(METAL_CLIENTS)).unwrap(), b"*\n");
     }
 
     #[test]

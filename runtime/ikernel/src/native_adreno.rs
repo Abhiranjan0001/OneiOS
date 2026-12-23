@@ -39,6 +39,8 @@ const MAX_HANDOFFS: usize = 8;
 
 struct Config {
     programs: Vec<Box<[u8]>>,
+    /// `*`: every program the guest runs is served (backboardd still only as the compositor).
+    all: bool,
     socket: CString,
 }
 
@@ -82,12 +84,34 @@ fn served_programs(apps: &[u8], compositor: bool) -> Option<Vec<Box<[u8]>>> {
     Some(programs)
 }
 
+/// `ikernel-native-adreno-apps=*`: NativeMetal V2 for every program, the whole session on the GPU without Reims.
+const ALL_APPS: &[u8] = b"*";
+/// Never served by `*`: they never draw, and launchd forks and xpcproxy execs all day (enter_image keeps the client
+/// mutex out of those paths).
+const NEVER_SERVED: [&[u8]; 2] = [b"/sbin/launchd", b"/usr/libexec/xpcproxy"];
+
+/// The programs one session serves and whether it serves all of them. `*` alone serves every program but
+/// backboardd, which stays the compositor switch's (`--native-adreno-compositor`) as with a list.
+fn served(apps: &[u8], compositor: bool) -> Option<(Vec<Box<[u8]>>, bool)> {
+    if apps == ALL_APPS {
+        return Some((if compositor { vec![COMPOSITOR.into()] } else { Vec::new() }, true));
+    }
+    Some((served_programs(apps, compositor)?, false))
+}
+
+impl Config {
+    fn serves(&self, exe: &[u8]) -> bool {
+        self.programs.iter().any(|program| exe == &**program)
+            || (self.all && exe != COMPOSITOR && !NEVER_SERVED.contains(&exe))
+    }
+}
+
 pub fn configure(apps: &CStr, socket: &CStr, compositor: bool) -> bool {
-    let Some(programs) = served_programs(apps.to_bytes(), compositor) else { return false };
+    let Some((programs, all)) = served(apps.to_bytes(), compositor) else { return false };
     if socket.to_bytes().len() < 2 || socket.to_bytes().len() >= 108 || !matches!(socket.to_bytes()[0], b'/' | b'@') {
         return false;
     }
-    CONFIG.set(Config { programs, socket: socket.to_owned() }).is_ok()
+    CONFIG.set(Config { programs, all, socket: socket.to_owned() }).is_ok()
 }
 
 pub fn enabled() -> bool {
@@ -95,7 +119,7 @@ pub fn enabled() -> bool {
 }
 
 pub fn enabled_for(exe: &CStr) -> bool {
-    if !CONFIG.get().is_some_and(|config| config.programs.iter().any(|program| exe.to_bytes() == &**program)) {
+    if !CONFIG.get().is_some_and(|config| config.serves(exe.to_bytes())) {
         return false;
     }
     let root = Path::new(std::ffi::OsStr::from_bytes(path::root().to_bytes()));
@@ -779,6 +803,34 @@ mod tests {
         let served = served_programs(b"Calculator", true).unwrap();
         assert_eq!(&*served[1], b"/usr/libexec/backboardd");
         assert!(served_programs(b"", true).is_none());
+    }
+
+    #[test]
+    fn a_star_serves_every_program_and_backboardd_only_as_the_compositor() {
+        let socket = CString::new("@test").unwrap();
+        let config = |apps: &[u8], compositor| {
+            let (programs, all) = served(apps, compositor).unwrap();
+            Config { programs, all, socket: socket.clone() }
+        };
+        let everyone = config(b"*", false);
+        for exe in [
+            &b"/Applications/Calculator.app/Calculator"[..],
+            b"/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+        ] {
+            assert!(everyone.serves(exe));
+        }
+        assert!(!everyone.serves(COMPOSITOR), "backboardd needs the compositor switch");
+        for exe in NEVER_SERVED {
+            assert!(!everyone.serves(exe));
+        }
+        assert!(config(b"*", true).serves(COMPOSITOR));
+        let listed = config(b"Calculator", false);
+        assert!(listed.serves(b"/Applications/Calculator.app/Calculator"));
+        assert!(!listed.serves(b"/Applications/MobileNotes.app/MobileNotes"));
+        // `*` is alone or not at all.
+        for bad in [&b"*,Calculator"[..], b"Calculator,*", b"**"] {
+            assert!(served(bad, false).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

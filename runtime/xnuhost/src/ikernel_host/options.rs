@@ -23,7 +23,7 @@ pub const GPU_SOCKET: &str = "@oneios-ikernel-gpu";
 
 /// The apps the NativeAdreno trial serves when `ikernel-native-adreno-apps` is not given.
 pub const DEFAULT_NATIVE_ADRENO_APPS: &str = "Calculator";
-/// The most apps one NativeAdreno trial names (the listener serves 16 clients at once).
+/// The most apps one NativeAdreno trial names (the GPU host serves 64 clients at once; `*` names every program).
 pub const MAX_NATIVE_ADRENO_APPS: usize = 8;
 
 /// The most `NAME=VALUE` entries `ikernel-native-metal-env` takes (ikernel keeps 16 `--guest-env` strings).
@@ -53,8 +53,13 @@ pub fn valid_native_metal_env(value: &str) -> bool {
 }
 
 /// A comma-separated list of 1 to [`MAX_NATIVE_ADRENO_APPS`] distinct app names (`/Applications/NAME.app/NAME`),
-/// each 1 to 64 ASCII letters, digits, `-` or `_`. Never `backboardd`: the compositor stays on Reims.
+/// each 1 to 64 ASCII letters, digits, `-` or `_`, or `*` alone: every program (iKernel keeps launchd, xpcproxy and,
+/// without `ikernel-native-adreno-compositor`, backboardd out). Never `backboardd` by name: that is the compositor
+/// switch's.
 pub fn valid_native_adreno_apps(value: &str) -> bool {
+    if value == "*" {
+        return true;
+    }
     let names: Vec<&str> = value.split(',').collect();
     names.len() <= MAX_NATIVE_ADRENO_APPS
         && names.iter().enumerate().all(|(i, name)| {
@@ -790,6 +795,10 @@ mod tests {
         assert_eq!(s, Settings::default(), "a refused value changes nothing");
         let most = (0..MAX_NATIVE_ADRENO_APPS).map(|i| format!("A{i}")).collect::<Vec<_>>().join(",");
         assert!(valid_native_adreno_apps(&most));
+        assert!(valid_native_adreno_apps("*"), "every app");
+        for bad in ["*,Calculator", "Calculator,*", "**"] {
+            assert!(!valid_native_adreno_apps(bad), "{bad:?}");
+        }
         let mut lower = Settings::default();
         lower.set("ikernel-native-adreno-apps", "Calculator,MobileNotes").unwrap();
         s.merge_under(&lower);

@@ -579,7 +579,9 @@ fn native_adreno_worker() -> std::io::Result<()> {
 }
 
 fn native_adreno_listener(path: &str) -> Result<(), i32> {
-    const MAX_CLIENTS: usize = 16;
+    // With `ikernel-native-adreno-apps=*` every Metal client of the session (SpringBoard, the apps, their extensions,
+    // widgets) has a worker: 16 refused the 17th, which then had no Metal device at all.
+    const MAX_CLIENTS: usize = 64;
     let listener = bind_listener(path)?;
     // SAFETY: bind_listener returned a new, owned descriptor.
     let _listener = unsafe { OwnedFd::from_raw_fd(listener) };

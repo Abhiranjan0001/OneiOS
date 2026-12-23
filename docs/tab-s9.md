@@ -278,6 +278,24 @@ The switch also takes a UniXNU/NativeMetal (V2) add-on in the same place
 `libvulkan_freedreno.dylib`: `fwprep tab-s9-metal` stages it without one and
 removes a Turnip left by an earlier add-on.
 
+The whole session on V2 (2026-12-23): `ikernel-native-adreno-apps=*` gives NativeAdreno to every program iOS runs
+(SpringBoard, every app and extension, the daemons that draw), not to a list. With
+`ikernel-native-adreno-compositor=1` as well, no iOS program renders through Reims. `*` stands alone (`*,Calculator`
+is refused). iKernel still keeps launchd and xpcproxy out (they never draw, and launchd forks all day), and
+backboardd unless the compositor switch is on. fwprep writes `*` to the plug-in's client list, which the plug-in
+reads as every client. The GPU host now runs up to 64 NativeAdreno workers, one per connection, where 16 left the
+17th client with no Metal device at all. Host-tested only (`a_star_serves_every_program_and_backboardd_only_as_the_compositor`,
+`native_adreno_apps_are_checked_and_merged`, fwprep's client list test); not yet booted:
+
+```sh
+oneios-tool phone conf set ikernel-native-adreno-apps '*'
+oneios-tool phone conf set ikernel-native-adreno-compositor 1
+```
+
+Proof lines: `ikernel: NativeAdreno is available to * and backboardd (compositor)`, `native-adreno client N:` lines
+from SpringBoard and the apps, and no `native-adreno refused a client`. Set the apps back to `Calculator` to return
+to the trial.
+
 The first tablet run (2026-12-21, runtime 0.99.31, 24C69) showed a blank
 screen. backboardd opened NativeAdreno and made one submit, then aborted at
 each start with `Assertion failed: (context.display), function

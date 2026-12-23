@@ -3054,7 +3054,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 21] = [
+    const LOOSE: [&str; 22] = [
         "host-device",
         "panel-fallback",
         "ikernel-panel",
@@ -3079,6 +3079,8 @@ fn the_catalog() {
         "ikernel-log",
         // options.rs takes only NM_* / NATIVE_METAL_* NAME=VALUE entries (valid_native_metal_env)
         "ikernel-native-metal-env",
+        // options.rs takes `*` only alone (valid_native_adreno_apps); the catalog's list would also take `*,Calculator`
+        "ikernel-native-adreno-apps",
     ];
     for k in KEYS {
         let rule = k.rule();
