@@ -210,7 +210,7 @@ impl Scanout {
             let mut pixels = 0;
             let mut error = None;
             while counts.len() < 24 && start.elapsed() < Duration::from_secs(2) {
-                let Ok(a) = rx.recv_timeout(Duration::from_millis(100)) else {break};
+                let Ok(a) = rx.recv_timeout(Duration::from_millis(if capture_to.is_some() { 2000 } else { 100 })) else {break};
                 if let Some(dir) = capture_to.take() {
                     match capture(&a, &dir) {
                         Ok(path) => say(&format!("the scanout: captured the panel to {}", path.display())),
