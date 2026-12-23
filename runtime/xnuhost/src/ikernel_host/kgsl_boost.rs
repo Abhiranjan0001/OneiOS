@@ -2111,7 +2111,10 @@ mod tests {
         k.display_power_at(8_685_734_000_000, PowerMode::On);
         assert_eq!(*sets.lock().unwrap(), [(101, UI_UCLAMP), (105, UI_UCLAMP), (104, APP_UCLAMP)]);
         k.display_power_at(8_687_800_000_000, PowerMode::Off);
-        assert_eq!(threads.lock().unwrap().iter().map(|t| t.util_min).collect::<Vec<_>>(), [64, 0, 0, 0, 0]);
+        assert_eq!(
+            threads.lock().unwrap().iter().map(|t| t.util_min).collect::<Vec<_>>(),
+            [UI_IDLE_UCLAMP, 0, 0, 0, UI_IDLE_UCLAMP]
+        );
     }
 
     #[test]
@@ -2420,7 +2423,7 @@ mod tests {
         busy.store(u64::from(BUSY_KEEP_PCT), Ordering::Relaxed);
         assert!(boost.inner.watchdog_step(2_300_000_000).unwrap().is_some());
         assert_eq!(*writes.lock().unwrap(), vec![1]);
-        assert_eq!(*clamps.lock().unwrap(), vec![(100, UI_UCLAMP), (100, 0)]);
+        assert_eq!(*clamps.lock().unwrap(), vec![(100, UI_UCLAMP), (100, UI_IDLE_UCLAMP)]);
 
         // Boot #21 produced a flip every 50 ms with very little actual GPU work.
         busy.store(3, Ordering::Relaxed);
@@ -2480,7 +2483,7 @@ mod tests {
         now += 8_333_333;
         k.on_frame_at(now);
         assert_eq!(*writes.lock().unwrap(), [0, 13, 0]);
-        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, 0)]);
+        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, UI_IDLE_UCLAMP)]);
         // A missing busy counter cannot renew a hold forever.
         busy.store(u64::MAX, Ordering::Relaxed);
         for _ in 0..150 {
@@ -2507,9 +2510,9 @@ mod tests {
         let k = &boost.inner;
         k.touch_at(1_000_000_000, false);
         assert!(k.watchdog_step(2_200_000_000).unwrap().is_some());
-        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, 0)]);
+        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, UI_IDLE_UCLAMP)]);
         k.touch_at(2_210_000_000, false);
-        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, 0), (100, UI_UCLAMP)]);
+        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, UI_IDLE_UCLAMP), (100, UI_UCLAMP)]);
         assert_eq!(*sys.writes.lock().unwrap(), [0]);
         // A probe that was queued before the touch cannot replace its hold.
         let mut state = k.state.lock().unwrap();
