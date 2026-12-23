@@ -1305,6 +1305,56 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     Ok(manifest)
 }
 
+/// Plans the guest-root marker and config operations for `oneios-tool phone ikernel jailbreak`.
+pub fn phone_action_commands(ikernel_root: &str, action: &PhoneAction) -> Result<Vec<String>, String> {
+    if ikernel_root.is_empty() || ikernel_root.contains('\n') || ikernel_root.contains('\'') {
+        return Err(format!("unsafe ikernel_root path: {ikernel_root:?}"));
+    }
+    let jb = format!("{ikernel_root}/private/var/jb");
+    let idroid = format!("{ikernel_root}/private/var/idroid");
+    let cmds = match action {
+        PhoneAction::Status => vec![format!(
+            "printf 'jb_dir=%s\\njb_enabled=%s\\ntweaks_enabled=%s\\nsafe_mode=%s\\n' \
+             \"$([ -d '{jb}' ] && echo 1 || echo 0)\" \
+             \"$([ -f '{jb}/.oneios_jb_enabled' ] && echo 1 || echo 0)\" \
+             \"$([ -f '{jb}/.oneios_tweaks_enabled' ] && echo 1 || echo 0)\" \
+             \"$([ -f '{jb}/.oneios_safe_mode' ] || [ -f '{idroid}/safe-mode.txt' ] && echo 1 || echo 0)\""
+        )],
+        PhoneAction::Enable => vec![format!("mkdir -p '{jb}' && printf '1\\n' > '{jb}/.oneios_jb_enabled'")],
+        PhoneAction::Disable => vec![format!(
+            "rm -f '{jb}/.oneios_jb_enabled' '{jb}/.oneios_tweaks_enabled' '{idroid}/tweaks-enabled'"
+        )],
+        PhoneAction::EnableTweaks => vec![format!(
+            "mkdir -p '{jb}' && printf '1\\n' > '{jb}/.oneios_jb_enabled' && printf '1\\n' > '{jb}/.oneios_tweaks_enabled'"
+        )],
+        PhoneAction::DisableTweaks => {
+            vec![format!("rm -f '{jb}/.oneios_tweaks_enabled' '{idroid}/tweaks-enabled'")]
+        }
+        PhoneAction::SafeModeReset => vec![format!(
+            "rm -f '{jb}/.oneios_safe_mode' '{idroid}/safe-mode.txt' \
+             '{ikernel_root}/private/var/mobile/.eksafemode' '{jb}/var/mobile/.eksafemode' \
+             '{jb}/usr/lib/ellekit/.safemode'"
+        )],
+        PhoneAction::Unpack { .. } => {
+            return Err("Unpack runs locally via unpack_local_archive, not as a remote shell command".to_owned());
+        }
+    };
+    Ok(cmds)
+}
+
+/// Unpacks a user-supplied `.tar`, `.tar.gz`/`.tgz`, or `.tar.zst` archive safely into `dest`,
+/// preserving existing user `Library/dpkg` and APT sources when `preserve_user_state` is `true`.
+pub fn unpack_local_archive(
+    archive: &Path,
+    dest: &Path,
+    preserve_user_state: bool,
+    ios_version: &str,
+) -> Result<ExtractReport, String> {
+    let report = extract_auto_tar(archive, dest, preserve_user_state, None)?;
+    ensure_sileo_runtime_layout(dest, ios_version)?;
+    Ok(report)
+}
+
 fn download_file(url: &str, dst: &Path) -> Result<(), String> {
     let part = tmp_sibling(dst);
     let status = Command::new("curl")
