@@ -1257,7 +1257,7 @@ is not in the runtime package.
 (`userland/metal/nativemetal/**`, `userland/nativemetal-v2/**`, their two workflows) or `scripts/wsl-precheck.sh`:
 none of its jobs uses them, and a V2 change is built by `nativemetal-v2.yml`. Run it by hand when a runtime package is
 wanted anyway. `metal-plugin.yml`'s apt steps retry a download five times with a 30 s timeout and stop after 15 min,
-since a stalled `apt.llvm.org` once held a V2 build for 33 minutes. Both of its Linux jobs put clang 19 behind wrappers in `$RUNNER_TEMP/metal-cc` (`IOS_CLANG`) that drop `-fno-objc-msgsend-selector-stubs`: `scripts/setup/ios-toolchain.sh` asks the guest clang for that flag since upstream e5514664, and clang 19 has no selector stubs to turn off.
+since a stalled `apt.llvm.org` once held a V2 build for 33 minutes. Its `metal_runtime` input defaults to `rt` (Reims), because `oneios-tool` itself defaults to NativeMetal since the upstream merge; nativemetal-v2.yml passes `nativemetal`. Both of its Linux jobs put clang 19 behind wrappers in `$RUNNER_TEMP/metal-cc` (`IOS_CLANG`) that drop `-fno-objc-msgsend-selector-stubs`: `scripts/setup/ios-toolchain.sh` asks the guest clang for that flag since upstream e5514664, and clang 19 has no selector stubs to turn off.
 `.github/scripts/reims-guest-cache.sh` hashes the guest producer and its source and signing inputs, including the
 shared Rust CLI and the pinned iKernel source. Unrelated Android host runtime edits do not change the key.
 Only a fresh build whose Xcode, iPhoneOS SDK and Rust build IDs match the script's pin can seed the cache. If the
