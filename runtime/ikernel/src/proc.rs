@@ -1491,8 +1491,11 @@ fn read_current_sched() -> Result<SchedReadback, c_int> {
     Ok(SchedReadback { policy: attr.policy, nice, util_min: attr.util_min })
 }
 
+// The Galaxy Tab S9's iPadOS, whichever build it boots: 24A446, and 24C69 with NativeMetal V2. Until 2026-12-23
+// this named 24A446 alone (a79196a6, when it was the tablet's only build), so on 24C69 its scheduling tiers,
+// memory-pressure rules and chronod's wait for BackBoard were off.
 pub(crate) fn tablet_runtime() -> bool {
-    identity::get().machine() == c"iPad17,3" && identity::get().os_build() == c"24A446"
+    identity::get().machine() == c"iPad17,3"
 }
 
 pub(crate) fn background_intent(path: &[u8], tablet: bool) -> bool {

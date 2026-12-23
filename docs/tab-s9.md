@@ -419,3 +419,5 @@ with the Reims `delivery` lines from the same workload. Many dependency
 waits over 1 ms would mean the host holds GPU work back on the CPU, and
 that KGSL timestamp syncpoints are worth adding. The format is in
 `runtime/ikernel-gpuhost/PROTOCOL.md`.
+
+`tablet_runtime()` in iKernel (proc.rs) now matches any iPad17,3 build (2026-12-23). It named 24A446 alone, so on 24C69 with NativeMetal V2 the tablet's scheduling tiers, memory-pressure rules, the catalog log and chronod's wait for BackBoard were off. Booted (loop-tabletrt, 24C69): "chronod startup: BackBoard swaps ready", catalog lines for appstored and itunesstored, unlock, Calculator and Home as before.
