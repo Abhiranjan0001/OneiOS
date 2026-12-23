@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Short, opt-in scanout comparison. No pixel data leaves the mapped buffers.
+//! Short, opt-in scanout comparison. No pixel data leaves the mapped buffers, except the owner's opt-in panel
+//! capture: when [`CAPTURE_DIR`] exists at the SIGUSR1 that starts a comparison, the first sampled frame is written
+//! there as a binary PPM. iOS's own screenshot re-renders the layer tree, so it can look right while the panel does
+//! not (the Tab S9's landscape glass); this is what the panel scanned out. Off unless that directory is made.
 use super::*;
 use std::os::fd::BorrowedFd;
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -131,6 +134,52 @@ fn count(a: &[u32], b: &[u32], stride: usize, width: usize) -> Result<usize, Str
     })
 }
 
+/// The opt-in capture directory (absent: no capture). Its pictures never leave the device unless pulled.
+pub(crate) const CAPTURE_DIR: &str = "/data/local/tmp/oneios/session/scanout-capture";
+
+/// One frame of linear AB24 / XB24 (bytes R, G, B, A/X in memory) as a binary PPM: the visible width only, in four
+/// parallel strips (never a single-threaded pass over a frame).
+fn ppm(data: &[u32], stride: usize, width: usize, height: usize) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || stride < width || data.len() < stride * height {
+        return Err("bad frame size".into());
+    }
+    let header = format!("P6\n{width} {height}\n255\n");
+    let mut out = vec![0u8; header.len() + width * height * 3];
+    out[..header.len()].copy_from_slice(header.as_bytes());
+    let rows = height.div_ceil(4);
+    thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(4);
+        for (i, dst) in out[header.len()..].chunks_mut(rows * width * 3).enumerate() {
+            let src = &data[i * rows * stride..];
+            workers.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        for (row, line) in dst.chunks_exact_mut(width * 3).enumerate() {
+                            for (px, rgb) in
+                                src[row * stride..row * stride + width].iter().zip(line.as_chunks_mut::<3>().0)
+                            {
+                                rgb.copy_from_slice(&px.to_le_bytes()[..3]);
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        workers.into_iter().try_for_each(|w| w.join().map_err(|_| "worker failed".to_string()))
+    })?;
+    Ok(out)
+}
+
+fn capture(frame: &Frame, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let l = frame.layout;
+    let read = frame.read()?;
+    let bytes = ppm(read.data, l.stride as usize / 4, l.width as usize, l.height as usize)?;
+    drop(read);
+    let path = dir.join(format!("scanout-{}.ppm", frame.seq));
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
 fn compare(a: &Frame, b: &Frame) -> Result<usize, String> {
     let layout = a.layout;
     if (Layout { id: b.layout.id, ..layout }) != b.layout {
@@ -150,6 +199,8 @@ impl Scanout {
         let (tx, rx) = sync_channel::<Frame>(0);
         let link = Arc::downgrade(self);
         let say = self.say;
+        let dir = std::path::Path::new(CAPTURE_DIR);
+        let mut capture_to = dir.is_dir().then(|| dir.to_path_buf());
         let task = thread::Builder::new().name("scanout-diff".into()).spawn(move || {
             let start = Instant::now();
             let mut counts = Vec::with_capacity(24);
@@ -160,6 +211,12 @@ impl Scanout {
             let mut error = None;
             while counts.len() < 24 && start.elapsed() < Duration::from_secs(2) {
                 let Ok(a) = rx.recv_timeout(Duration::from_millis(100)) else {break};
+                if let Some(dir) = capture_to.take() {
+                    match capture(&a, &dir) {
+                        Ok(path) => say(&format!("the scanout: captured the panel to {}", path.display())),
+                        Err(e) => say(&format!("the scanout: panel capture failed: {e}")),
+                    }
+                }
                 let Ok(b) = rx.recv_timeout(Duration::from_millis(50)) else {break};
                 if a.seq.wrapping_add(1) != b.seq { continue; }
                 match compare(&a,&b) {
@@ -221,6 +278,29 @@ mod tests {
         }
         l.modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
         assert!(mapping_size(l).is_err());
+    }
+
+    #[test]
+    fn panel_capture_is_rgb_of_the_visible_width_in_row_order() {
+        // 3x5 visible in a stride of 4; AB24 0xAABBGGRR, padding column set to catch overreads.
+        let mut data = vec![0xdead_beefu32; 4 * 5];
+        for y in 0..5u32 {
+            for x in 0..3u32 {
+                data[(y * 4 + x) as usize] = 0xff00_0000 | (x << 16) | (y << 8) | (10 * y + x);
+            }
+        }
+        let out = ppm(&data, 4, 3, 5).unwrap();
+        let header = b"P6\n3 5\n255\n";
+        assert_eq!(&out[..header.len()], header);
+        let px = &out[header.len()..];
+        assert_eq!(px.len(), 3 * 5 * 3);
+        for y in 0..5usize {
+            for x in 0..3usize {
+                let i = (y * 3 + x) * 3;
+                assert_eq!(&px[i..i + 3], &[(10 * y + x) as u8, y as u8, x as u8]);
+            }
+        }
+        assert!(ppm(&data, 4, 3, 6).is_err());
     }
 
     #[test]
