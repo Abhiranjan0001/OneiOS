@@ -646,3 +646,9 @@ aggregate/value type in PHI node`. A host scan of CMImaging's metallib (pulled f
 `out/air-probe`) found the cause: nine `<10 x float>` PHIs, a vector NIR has no width for, used only by insertelement
 and extractelement; it is the only function of the library's 215 with such a vector. Such vectors are now held as 8
 or 16 lanes in registers, never through memory. Not built yet. Not booted.
+
+Patch 0027 adds imageblock slice copies to 2D array textures (STF's `stfLtmLtcLinsysPolyExpandInput`: ten arguments,
+the slice before the lod), read from the declaration in STF's metallib. The same scan found a fault in the 2D copy:
+the element type was the name's first type part, which in `air.write_imageblock_slice_to_texture_2d.i16.v4f16` (about
+80 calls in STF and NRF) is the ushort coordinates' `i16`, so those copies wrote one 16-bit integer a pixel. It is
+now the last part. Not built yet. Not booted.
