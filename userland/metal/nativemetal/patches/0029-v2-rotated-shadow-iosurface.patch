@@ -1,4 +1,4 @@
-From 3b3a3319688ae65b0ef35cd17c99a67c681f2ee0 Mon Sep 17 00:00:00 2001
+From 0c82659d96dc151243b3264d01607c9ef31b55ef Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Thu, 24 Dec 2026 00:10:43 +0530
 Subject: [PATCH] metal: the landscape shadow is a linear IOSurface texture

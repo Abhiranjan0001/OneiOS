@@ -1,4 +1,4 @@
-From 16ed432a61f29aee93dabf198fdd2ca9c17c9143 Mon Sep 17 00:00:00 2001
+From 8c5be936b13c3e6f52a9a98019e0fb8045a0766b Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Thu, 24 Dec 2026 00:07:44 +0530
 Subject: [PATCH] air-to-nir: air.block_read_texture_2d as a block of texel
@@ -15,7 +15,7 @@ row by row into dst; its texture counts as read-only like a read's.
  2 files changed, 62 insertions(+)
 
 diff --git a/cpp/air-to-nir/src/air_imageblock.inc b/cpp/air-to-nir/src/air_imageblock.inc
-index a098754..fda13ac 100644
+index a098754..9dc7fdc 100644
 --- a/cpp/air-to-nir/src/air_imageblock.inc
 +++ b/cpp/air-to-nir/src/air_imageblock.inc
 @@ -139,3 +139,61 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
@@ -30,7 +30,7 @@ index a098754..fda13ac 100644
 +                           const std::vector<AirVal> &args, AirVal &out) {
 +    (void)out;
 +    const std::string prefix = "air.block_read_texture_2d.";
-+    if (!starts_with(name, prefix) || args.size() != 9u || !args[0].is_ptr || !args[6].is_ptr || !args[2].ssa ||
++    if (!starts_with(name, prefix.c_str()) || args.size() != 9u || !args[0].is_ptr || !args[6].is_ptr || !args[2].ssa ||
 +        args[2].ssa->num_components != 2u || !args[3].ssa || !args[8].ssa || args[8].ssa->num_components != 2u)
 +        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported block read " + name + " (" +
 +                    std::to_string(args.size()) + " arguments)");
