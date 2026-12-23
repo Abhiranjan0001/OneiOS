@@ -384,6 +384,14 @@ per submit. `wait_fence` now passes F as retired and those handoffs go to Reims 
 more than eight pending submissions, or by a close or a freed import, still waits. The proof on the tablet: about
 half the fence waits per 10 s in the `native-adreno client` lines for the same number of submits. Not booted.
 
+The same submits also locked every mapped IOSurface with the GPU's host twice, read-only before the submit (Reims'
+GPU writes first) and for write after it (Reims refreshes its device copy). The host holds only surfaces Reims
+works on in place or shows from their pages, and iKernel flags both (`on_gpu`, `display_gpu`) before the host hears
+of them; for any other surface the lock found no block and returned at once. With the V2 compositor that is most of
+what backboardd draws, so those locks are no longer sent (`iosurface::retain_reims_held`, test
+`only_surfaces_reims_may_hold_are_locked_with_the_host`). A surface missing from the table is still locked. Not
+booted.
+
 ### Submits no longer wait for the GPU (2026-12-22, booted on the tablet)
 
 Reading the code behind those fence waits showed two places where backboardd's V2 client was serialised:

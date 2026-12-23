@@ -630,7 +630,11 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
     } else {
         BTreeMap::new()
     };
-    let status = gpu::surface_lock_batch(surfaces.keys().copied(), true);
+    // Only surfaces Reims may hold have producers to wait for or a device copy to refresh; for the rest (with the
+    // V2 compositor, most of what backboardd draws) the host's lock is a round trip that finds nothing.
+    let mut readers: Vec<u32> = surfaces.keys().copied().collect();
+    iosurface::retain_reims_held(&mut readers);
+    let status = gpu::surface_lock_batch(readers, true);
     if status != 0 {
         report_surface_event(1 << 4, c"producer wait failed", status);
         return Err(status);
@@ -642,8 +646,9 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
             report_surface_event(1 << 6, c"no mapped surface on rejected submission", status);
         }
     })?;
-    let writers: Vec<u32> =
+    let mut writers: Vec<u32> =
         surfaces.into_iter().filter_map(|(surface, permissions)| (permissions & 2 != 0).then_some(surface)).collect();
+    iosurface::retain_reims_held(&mut writers);
     let mut overflow = None;
     if !writers.is_empty() {
         let fence = u64::from_le_bytes(output.get(..8).ok_or(IPC_ERROR)?.try_into().unwrap());

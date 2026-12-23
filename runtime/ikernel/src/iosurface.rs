@@ -1926,6 +1926,23 @@ pub struct DisplayPages {
     pub bytes_per_element: u64,
 }
 
+/// Keeps the surfaces the GPU's host (Reims) may hold: one asked to be worked on in place (`pages_for_gpu`) or shown
+/// from its pages (`display_pages`). Both set their flag before the host hears of the surface, so for any other the
+/// host's lock finds no block and returns at once: a round trip NativeAdreno's submits need not make.
+pub(crate) fn retain_reims_held(ids: &mut Vec<u32>) {
+    if ids.is_empty() {
+        return;
+    }
+    let t = table();
+    let _h = shm::Hold::new(&t.lock);
+    ids.retain(|&id| reims_may_hold(&t.data, id));
+}
+
+/// A surface not in the table (gone, or dying) is kept: the host may still hold its block.
+fn reims_may_hold(t: &TableData, id: u32) -> bool {
+    find_slot(t, id).is_none_or(|slot| t.s[slot].on_gpu || t.s[slot].display_gpu)
+}
+
 /// For the display (a swap): where the pixels of surface `id` lie in the surface RAM and how, where NativeAdreno was
 /// given them and the GPU's host was not (a NativeAdreno compositor's framebuffer, which only Adreno draws), so the
 /// host's display shows them from the pages. None for any other surface, and for one of planes or a visible origin
@@ -2720,6 +2737,24 @@ mod tests {
         assert_eq!(batch[0].id, 60);
         assert_eq!(claim_retiring(&mut t, me, true, 0, &mut batch), 3);
         assert_eq!(batch[..3].iter().map(|x| x.id).collect::<Vec<_>>(), [76, 77, 78]);
+    }
+
+    #[test]
+    fn only_surfaces_reims_may_hold_are_locked_with_the_host() {
+        let mut t = zeroed_test_table();
+        t.next_id = 1;
+        table_ensure_free_list(&mut t);
+        // 1: NativeAdreno's alone, 2: Reims works on it in place, 3: the host's display shows it, 4: dying.
+        for (id, on_gpu, display_gpu, dying) in
+            [(1, false, false, false), (2, true, false, false), (3, false, true, false), (4, false, false, true)]
+        {
+            let slot = table_alloc_slot(&mut t).unwrap();
+            let s = &mut t.s[slot];
+            (s.used, s.id, s.on_gpu, s.display_gpu, s.dying) = (true, id, on_gpu, display_gpu, dying);
+            hash_insert(&mut t, id, slot);
+        }
+        let held: Vec<u32> = (1..=5).filter(|&id| reims_may_hold(&t, id)).collect();
+        assert_eq!(held, [2, 3, 4, 5], "a dying or unknown surface is still locked");
     }
 
     #[test]
