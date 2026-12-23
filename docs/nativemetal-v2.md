@@ -607,4 +607,7 @@ draw; the viewfinder is black because no capture device exists (`FigCaptureGetCa
 load CaptureDeviceCreate function`: the Tab S9 camera trial is not installed), not because of the GPU.
 
 Patch 0019 adds the 10-bit twins (543-545, `RGB10_420_2P` and so on, over `x420`-style surfaces): an RGB10A2 copy,
-pipelines into it, and the write-back. Not built yet. Not booted.
+pipelines into it, and the write-back. Booted in loop-all-0019 (every program on V2, Camera opened): no pipeline
+is refused for a two-plane format any more (`unsupported color` 0, was 2 for `mtlFmt=543`), no surface is turned away,
+and the widgets are written back as before. cameracaptured still refuses imageblock shaders and Apple's precompiled
+pipeline libraries.
