@@ -1197,3 +1197,11 @@ trail.
   sends); backboardd's are CoreGraphics and ImageIO code with no public name. These were call-graph recordings, so
   the figures include callees; a self-time profile is next. None of the named time is in our GPU host or iKernel
   code (`/data/runtime/bin/ikernel` 0.2%, the kernel about 3%).
+- Self-time profiles (p51, 2026-12-25, landscape Notification Centre drag, same build): SpringBoard's own time is in
+  the iOS libraries of the dyld cache (32% in its top 200 entries) and only 1.1% in iKernel, 3.9% in the kernel.
+  backboardd: 21% the dyld cache, 11.7% the kernel (`try_to_wake_up` 4.1%, `task_defex_enforce` 1.3%, futex and
+  socket wakeups: the cost of waking threads, much of it iKernel's Mach messaging), 2.5% the V2 add-on
+  (NativeAdrenoMetal), 1.7% iKernel. The GPU host's counters for backboardd (client 8157) show about half the
+  submits with no client command buffer: those are the host's own panel copies (`panel_copy`, one quarter-turn
+  copy per frame, counted by `count_submit`), not empty client calls. The slow frames are not in the GPU path: the
+  V2 add-on and the GPU host are a few percent of the compositor's time.
