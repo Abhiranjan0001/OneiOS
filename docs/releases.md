@@ -1389,7 +1389,8 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   two slow root-script test classes; each checks Gradle's results for exactly its assigned tests, failing
   on missing, repeated, failed or unexpectedly skipped cases. The same three fixture-gated integrations may
   skip when their real tool or firmware profile is absent. The main Linux APK build still runs every other unit test,
-  builds and verifies the APK, and publishes only if the combined APK verdict passes.
+  builds and verifies the APK, and publishes only if the combined APK verdict passes. Each shard installs any missing
+  `mksh`, `busybox` or `nodejs` (the shard list and verify step run under Node) so it also runs on the ARC image.
 - **apk-macos**: select `macos_apk_tests` when manually dispatching an APK build to investigate host
   compatibility. It is not part of normal PR/push CI and does not change the Reims Mac build.
 

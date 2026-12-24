@@ -1874,6 +1874,8 @@ jobs:
           set -euo pipefail
           need=()
           command -v mksh >/dev/null || need+=(mksh)
+          # The shard list and verify step run under Node; the ARC image may lack it.
+          command -v node >/dev/null || need+=(nodejs)
           if [ ! -x /usr/bin/busybox ] && [ ! -x /bin/busybox ]; then
             need+=(busybox)
           fi
@@ -1883,6 +1885,7 @@ jobs:
           fi
           command -v dash
           command -v mksh
+          command -v node
           mkdir -p "$GRADLE_USER_HOME/init.d"
           cp .github/scripts/gradle-central.gradle "$GRADLE_USER_HOME/init.d/"
       - name: Run and verify shell-test shard
