@@ -658,6 +658,22 @@ pub const SWITCHES: &[Switch] = &[
     },
     Switch {
         phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        warning: Some(
+            "Experimental opt-in for Adreno 740/750 (SM8550/SM8650) only; unsupported GPUs or a missing \
+             UniXNU/NativeMetal bundle fall back to Reims/metal2vulkan.",
+        ),
+        ..text(
+            conf("ikernel-gpu-engine", Kind::Choice(&["reims", "nativemetal"]), "reims", None),
+            "iKernel",
+            "iKernel GPU engine",
+            "reims: default Metal2Vulkan + Reims GPU host runtime (all supported GPUs). nativemetal: opt-in \
+             UniXNU/NativeMetal (direct AIR->IR3 + PM4 on KGSL) on supported Adreno 740/750 models.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
         line: false,
         auto: Some(
             "Unset is off in iKernel; in hosted XNU Takeover it auto-enables on a physically matched Galaxy S24 Ultra \

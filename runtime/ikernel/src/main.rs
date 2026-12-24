@@ -58,6 +58,7 @@ mod mach;
 mod macho;
 mod memobj;
 mod mig;
+mod nativemetal;
 mod pacga;
 mod path;
 mod proc;
@@ -217,7 +218,7 @@ mod main_cpp {
     fn usage() -> ! {
         let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
 [--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] \
-[--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... \
+[--gpu SOCKET | --gpu-record FILE | --gpu-engine reims|nativemetal] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... \
 [--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] \
 [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... [--gamepad SLOT VID PID FLAGS UUID NAME]... \
 [--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--casefold-volume PATH] [--direct-lookup] \
@@ -319,6 +320,7 @@ mod main_cpp {
             let mut display: *const c_char = null();
             let mut gpu_record: *const c_char = null();
             let mut gpu_host: *const c_char = null();
+            let mut gpu_engine_nativemetal = false;
             let mut scratch: *const c_char = null();
             let mut fold_volume: *const c_char = null();
             let mut battery_socket: *const c_char = null();
@@ -520,6 +522,16 @@ mod main_cpp {
                 } else if eq(a, c"--gpu") && has {
                     i += 1;
                     gpu_host = arg(i);
+                } else if eq(a, c"--gpu-engine") && has {
+                    i += 1;
+                    let engine = arg(i);
+                    if eq(engine, c"nativemetal") {
+                        gpu_engine_nativemetal = true;
+                    } else if eq(engine, c"reims") {
+                        gpu_engine_nativemetal = false;
+                    } else {
+                        usage();
+                    }
                 } else if eq(a, c"--gpu-only") && has {
                     i += 1;
                     let prog = cstr(arg(i)).to_string_lossy().into_owned();
@@ -702,15 +714,18 @@ mod main_cpp {
             memobj::init();
             iosurface::init();
             iokit::init_input();
-            // A GPU device recorded on a host: the accelerator Metal finds answers for it.
-            if if !gpu_host.is_null() {
+            // A GPU device: opt-in NativeMetal (direct KGSL on Adreno 740/750), Reims host socket,
+            // or recorded device.
+            if if gpu_engine_nativemetal {
+                !gpu::use_nativemetal()
+            } else if !gpu_host.is_null() {
                 !gpu::use_host(cstr(gpu_host))
             } else {
                 !gpu_record.is_null() && !gpu::use_record(cstr(gpu_record))
             } {
                 libc::exit(2);
             }
-            if !gpu_host.is_null() && first_pid == 1 {
+            if (gpu_engine_nativemetal || !gpu_host.is_null()) && first_pid == 1 {
                 gpu::seed_corevideo_alignment(path::root());
             }
             vm::reserve_all();

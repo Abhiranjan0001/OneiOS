@@ -480,10 +480,11 @@ jobs:
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/ci-ios-sdk
-          key: ci-ios-sdk-v1-24A94232
+          path: .ci-ios-sdk
+          key: ci-ios-sdk-v2-24A94232
           restore-keys: |
-            ci-ios-sdk-v1-
+            ci-ios-sdk-v2-
+          enableCrossOsArchive: true
       - name: Try xcode-27 guest build (30s acquisition timeout)
         id: xcode
         env:
@@ -499,7 +500,7 @@ jobs:
         run: |
           set -euo pipefail
           linux_sdk=false
-          if [ -s "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" ] || [ "$HAS_IOS_SDK_URL" = true ]; then
+          if [ -s ".ci-ios-sdk/iPhoneOS.sdk.tar.gz" ] || [ "$HAS_IOS_SDK_URL" = true ]; then
             linux_sdk=true
           else
             for root in "${IOS_SDK:-}" "${IOS_SDK_DIR_VAR:-}" \
@@ -513,6 +514,9 @@ jobs:
             done
           fi
           LINUX_SDK_AVAILABLE="$linux_sdk" bash .github/scripts/reims-xcode-dispatch.sh
+      - name: Clean temporary iPhoneOS SDK cache folder if xcode-27 succeeded
+        if: steps.xcode.outputs.used == 'true'
+        run: rm -rf .ci-ios-sdk
       - name: Download this run's Linux oneios-tool
         if: steps.xcode.outputs.used != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -529,11 +533,13 @@ jobs:
           chmod 0755 oneios-tool
           printf 'ONEIOS_TOOL=%s\n' "$RUNNER_TEMP/ci-linux-oneios-tool/oneios-tool" >> "$GITHUB_ENV"
       - name: Locate or fetch the Linux iPhoneOS SDK
+        id: ios-sdk-locate
         if: steps.xcode.outputs.used != 'true'
         env:
           IOS_SDK_DIR_VAR: ${{ vars.ONEIOS_IOS_SDK_DIR }}
           IOS_SDK_URL: ${{ secrets.ONEIOS_IOS_SDK_URL }}
           IOS_SDK_SHA256: ${{ secrets.ONEIOS_IOS_SDK_SHA256 }}
+          SHOULD_SEED_SDK_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ios-sdk-cache.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
           find_sdk() {
@@ -556,10 +562,10 @@ jobs:
               break
             fi
           done
-          if [ -z "$sdk" ] && [ -s "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" ]; then
+          if [ -z "$sdk" ] && [ -s ".ci-ios-sdk/iPhoneOS.sdk.tar.gz" ]; then
             dst="$RUNNER_TEMP/ios-sdk"
             mkdir -p "$dst"
-            tar -xzf "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" -C "$dst"
+            tar -xzf ".ci-ios-sdk/iPhoneOS.sdk.tar.gz" -C "$dst"
             sdk=$(find_sdk "$dst") || { echo "::error::Cached ci-ios-sdk archive did not contain an iPhoneOS*.sdk with usr/include/stdio.h."; exit 1; }
           fi
           if [ -z "$sdk" ] && [ -n "$IOS_SDK_URL" ]; then
@@ -583,14 +589,32 @@ jobs:
             echo "::error::xcode-27 was not acquired within 30s (or failed), and no Linux iPhoneOS SDK is configured (configure ONEIOS_IOS_SDK_URL secret or a Linux runner with xtool via ONEIOS_LINUX_IOS_RUNNER)."
             exit 1
           fi
+          rm -rf .ci-ios-sdk
+          if [ "$SHOULD_SEED_SDK_CACHE" = true ]; then
+            mkdir -p .ci-ios-sdk
+            tar -C "$(dirname "$sdk")" -czf .ci-ios-sdk/iPhoneOS.sdk.tar.gz "$(basename "$sdk")"
+            ls -lh .ci-ios-sdk/iPhoneOS.sdk.tar.gz
+            echo "packed=true" >> "$GITHUB_OUTPUT"
+          fi
           printf 'IOS_SDK=%s\nIOS_TBD=%s\n' "$sdk" "$RUNNER_TEMP/no-ios-tbd" >> "$GITHUB_ENV"
+      - name: Save Linux iPhoneOS SDK to private Actions cache on main
+        if: steps.xcode.outputs.used != 'true' && steps.ios-sdk-locate.outputs.packed == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-ios-sdk
+          key: ci-ios-sdk-v2-24A94232
+          enableCrossOsArchive: true
+      - name: Clean temporary iPhoneOS SDK cache directory
+        if: always() && steps.xcode.outputs.used != 'true'
+        run: rm -rf .ci-ios-sdk
       - name: Restore cached Linux ld64 + libtapi iOS toolchain
         id: ld64-cache
         if: steps.xcode.outputs.used != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: out/ios-toolchain
-          key: ci-ios-toolchain-ld64-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
+          key: ci-ios-toolchain-ld64-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
       - name: Install Linux iOS cross-compile prerequisites
         if: steps.xcode.outputs.used != 'true'
         run: |
@@ -614,8 +638,11 @@ jobs:
             fi
             need_pkgs+=(clang-23)
           fi
-          if [ ! -x "${IOS_LD:-out/ios-toolchain/cctools/bin/ld}" ]; then
+          ld_bin="${IOS_LD:-out/ios-toolchain/cctools/bin/ld}"
+          if [ ! -x "$ld_bin" ]; then
             need_pkgs+=(clang lld cmake ninja-build patchelf libssl-dev uuid-dev libxml2-dev libblocksruntime-dev pkg-config autoconf automake libtool zstd)
+          elif ldd "$ld_bin" 2>/dev/null | grep -q 'libbsd.so.0 => not found'; then
+            need_pkgs+=(libbsd0)
           fi
           if [ "${#need_pkgs[@]}" -gt 0 ]; then
             sudo apt-get update
@@ -633,9 +660,17 @@ jobs:
           printf 'IOS_CLANG=%s\n' "$cc" >> "$GITHUB_ENV"
       - name: Build Apple ld64 with libtapi for Linux on cache miss
         if: steps.xcode.outputs.used != 'true' && steps.ld64-cache.outputs.cache-hit != 'true'
+        env:
+          SHOULD_SEED_LD64_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
+          set -euo pipefail
           if [ -x "${IOS_LD:-out/ios-toolchain/cctools/bin/ld}" ]; then
             echo "Using preinstalled iOS ld64: ${IOS_LD:-out/ios-toolchain/cctools/bin/ld}"
+            if [ "$SHOULD_SEED_LD64_CACHE" = true ] && [ ! -x out/ios-toolchain/cctools/bin/ld ]; then
+              src=$(dirname "$(dirname "$(dirname "$IOS_LD")")")
+              mkdir -p out/ios-toolchain
+              cp -a "$src"/. out/ios-toolchain/
+            fi
           else
             scripts/setup/ios-toolchain.sh --ld
           fi
@@ -656,7 +691,15 @@ jobs:
           bundle=reims-graphics.bundle
           grep -A1 '<key>CFBundleExecutable</key>' "$bundle/Info.plist" | grep -q '<string>reims-graphics</string>'
           test -f "$bundle/wire-version-3"
-          "$ONEIOS_TOOL" ios macho-check --sdk "$bundle/reims-graphics"
+          stub_dir="$RUNNER_TEMP/reims-stubs"
+          rm -rf "$stub_dir"
+          mkdir -p "$stub_dir/System/Library/PrivateFrameworks/IOGPU.framework"
+          ln -s "$IOS_SDK/usr" "$stub_dir/usr"
+          ln -s "$IOS_SDK/System/Library/Frameworks" "$stub_dir/System/Library/Frameworks"
+          iogpu_tbd=$(find "$GITHUB_WORKSPACE/out/ikernel-cache" -path '*/gpu/bundle/compat/IOGPU.framework/IOGPU.tbd' -print -quit)
+          [ -s "$iogpu_tbd" ] || { echo "::error::Missing compat IOGPU.tbd stub for macho-check"; exit 1; }
+          ln -s "$iogpu_tbd" "$stub_dir/System/Library/PrivateFrameworks/IOGPU.framework/IOGPU.tbd"
+          "$ONEIOS_TOOL" ios macho-check --tbd "$stub_dir" "$bundle/reims-graphics"
           sha256sum "$bundle/reims-graphics" "$bundle/Info.plist" "$bundle/wire-version-3" > reims.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1632,9 +1675,22 @@ jobs:
           SECRET_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
           SECRET_USER: ${{ secrets.GH_PACKAGES_USER }}
         run: .github/scripts/packages-token.sh
+      - name: Use preinstalled Java 21 when present
+        id: java-check
+        run: |
+          for cand in "${JAVA_HOME_21_X64:-}" /usr/lib/jvm/java-21-openjdk-amd64 /usr/lib/jvm/temurin-21-jdk-amd64; do
+            if [ -n "$cand" ] && [ -x "$cand/bin/java" ]; then
+              echo "JAVA_HOME=$cand" >> "$GITHUB_ENV"
+              echo "$cand/bin" >> "$GITHUB_PATH"
+              echo "have=true" >> "$GITHUB_OUTPUT"
+              "$cand/bin/java" -version
+              exit 0
+            fi
+          done
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.java-check.outputs.have != 'true'
         with:
-          distribution: temurin
+          distribution: zulu
           java-version: 21
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
@@ -1784,9 +1840,22 @@ jobs:
           SECRET_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
           SECRET_USER: ${{ secrets.GH_PACKAGES_USER }}
         run: .github/scripts/packages-token.sh
+      - name: Use preinstalled Java 21 when present
+        id: java-check
+        run: |
+          for cand in "${JAVA_HOME_21_X64:-}" /usr/lib/jvm/java-21-openjdk-amd64 /usr/lib/jvm/temurin-21-jdk-amd64; do
+            if [ -n "$cand" ] && [ -x "$cand/bin/java" ]; then
+              echo "JAVA_HOME=$cand" >> "$GITHUB_ENV"
+              echo "$cand/bin" >> "$GITHUB_PATH"
+              echo "have=true" >> "$GITHUB_OUTPUT"
+              "$cand/bin/java" -version
+              exit 0
+            fi
+          done
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.java-check.outputs.have != 'true'
         with:
-          distribution: temurin
+          distribution: zulu
           java-version: 21
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
@@ -1805,6 +1874,8 @@ jobs:
           set -euo pipefail
           need=()
           command -v mksh >/dev/null || need+=(mksh)
+          # The shard list and verify step run under Node; the ARC image may lack it.
+          command -v node >/dev/null || need+=(nodejs)
           if [ ! -x /usr/bin/busybox ] && [ ! -x /bin/busybox ]; then
             need+=(busybox)
           fi
@@ -1814,6 +1885,7 @@ jobs:
           fi
           command -v dash
           command -v mksh
+          command -v node
           mkdir -p "$GRADLE_USER_HOME/init.d"
           cp .github/scripts/gradle-central.gradle "$GRADLE_USER_HOME/init.d/"
       - name: Run and verify shell-test shard
@@ -1887,9 +1959,22 @@ jobs:
           SECRET_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
           SECRET_USER: ${{ secrets.GH_PACKAGES_USER }}
         run: .github/scripts/packages-token.sh
+      - name: Use preinstalled Java 21 when present
+        id: java-check
+        run: |
+          for cand in "${JAVA_HOME_21_X64:-}" /usr/lib/jvm/java-21-openjdk-amd64 /usr/lib/jvm/temurin-21-jdk-amd64; do
+            if [ -n "$cand" ] && [ -x "$cand/bin/java" ]; then
+              echo "JAVA_HOME=$cand" >> "$GITHUB_ENV"
+              echo "$cand/bin" >> "$GITHUB_PATH"
+              echo "have=true" >> "$GITHUB_OUTPUT"
+              "$cand/bin/java" -version
+              exit 0
+            fi
+          done
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.java-check.outputs.have != 'true'
         with:
-          distribution: temurin
+          distribution: zulu
           java-version: 21
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:

@@ -199,6 +199,8 @@ use crate::g_exe_path;
 pub const kServiceClass: &CStr = c"IOAcceleratorES";
 /// The connect type of the bundle's own client on it ('RGFX'): the one whose calls are many.
 pub const kBundleClient: u32 = 0x52474658;
+/// The connect type of UniXNU/NativeMetal's `NativeAdrenoABI` v2 client ('AG').
+pub const kNativeAdrenoClient: u32 = crate::nativemetal::NATIVE_ADRENO_PLUGIN_OPEN_TYPE;
 
 // ---- shared events across processes (with a host) ------------------------------------------------
 //
@@ -1414,6 +1416,32 @@ pub fn use_host(socket_path: &CStr) -> bool {
     ok
 }
 
+/// --gpu-engine nativemetal: direct KGSL backend for UniXNU/NativeMetal on Adreno 740/750.
+pub fn use_nativemetal() -> bool {
+    let Some(hw) = crate::nativemetal::init() else {
+        return false;
+    };
+    g_surface_rows.store(crate::nativemetal::ADRENO740_LINEAR_ROW_ALIGN, Ordering::Relaxed);
+    g_vendor_id.store(crate::nativemetal::ADRENO_VENDOR_ID, Ordering::Relaxed);
+    g_device_id.store(hw.chip_id, Ordering::Relaxed);
+    g_present.store(true, Ordering::Release);
+    true
+}
+
+/// Whether the opt-in UniXNU/NativeMetal direct KGSL engine is active instead of Reims.
+pub fn is_nativemetal() -> bool {
+    crate::nativemetal::active()
+}
+
+/// Human-readable GPU model string for IORegistry (`AGXAccelerator` / `RgfxAccelerator`).
+pub fn model_name() -> &'static [u8] {
+    if is_nativemetal() {
+        crate::nativemetal::model_name()
+    } else {
+        b"GPU"
+    }
+}
+
 /// Whether there is a device: the registry has the accelerator only then.
 pub fn present() -> bool {
     g_present.load(Ordering::Acquire)
@@ -1582,7 +1610,10 @@ pub fn open(type_: u32) -> i32 {
     if !present() {
         return kIOReturnUnsupported;
     }
-    if type_ == kRgfxClient {
+    if type_ == kNativeAdrenoClient && is_nativemetal() {
+        return crate::nativemetal::open_client();
+    }
+    if type_ == kRgfxClient && !is_nativemetal() {
         let _hold = g_mem_lock.hold();
         g_opens.fetch_add(1, Ordering::AcqRel);
         return 0;
@@ -1595,6 +1626,10 @@ pub fn open(type_: u32) -> i32 {
 
 /// IOServiceClose of such a connection.
 pub fn close(type_: u32) {
+    if type_ == kNativeAdrenoClient && is_nativemetal() {
+        crate::nativemetal::close_client();
+        return;
+    }
     if type_ != kRgfxClient {
         return;
     }
@@ -1634,6 +1669,9 @@ pub fn close(type_: u32) {
 
 /// Forgets this process's context (exec: the address space is gone).
 pub fn reset() {
+    if is_nativemetal() {
+        crate::nativemetal::reset_process();
+    }
     let path = cbuf(&g!(g_exe_path)[..]).to_bytes();
     let app = is_frame_app_process(path);
     g_poster.store(is_wallpaper_producer(path), Ordering::Relaxed);
@@ -1658,6 +1696,9 @@ pub fn reset() {
 
 /// In a fork's child: the parent's client and context are not its own.
 pub fn reset_after_fork() {
+    if is_nativemetal() {
+        crate::nativemetal::reset_after_fork();
+    }
     g_compositor.store(false, Ordering::Relaxed);
     bump_frame_gen();
     // The parent's client is the parent's: its connections are only closed here, which ends
@@ -1741,6 +1782,13 @@ pub fn method(
         return kIOReturnUnsupported;
     }
 
+    if type_ == kNativeAdrenoClient && is_nativemetal() {
+        if !in_.is_empty() || !out.is_empty() {
+            return kIOReturnBadArgument;
+        }
+        return crate::nativemetal::call_method(struct_in, struct_out_max, struct_out);
+    }
+
     if type_ != kRgfxClient {
         // The IOGPU base's device client.
         if !in_.is_empty() || !out.is_empty() || !struct_in.is_empty() {
@@ -1754,8 +1802,9 @@ pub fn method(
         if selector == kIOGPUSelConfig && struct_out_max == kIOGPUConfigSize as u64 {
             // No memory of the GPU's own (0x10); the shared memory is the region's.
             struct_out.resize(kIOGPUConfigSize as usize, 0);
-            struct_out[kIOGPUConfigSharedMemory..kIOGPUConfigSharedMemory + 8]
-                .copy_from_slice(&g!(g_record).region_size.to_ne_bytes());
+            let shared =
+                if is_nativemetal() { crate::nativemetal::SURFACE_RAM_BYTES } else { g!(g_record).region_size };
+            struct_out[kIOGPUConfigSharedMemory..kIOGPUConfigSharedMemory + 8].copy_from_slice(&shared.to_ne_bytes());
             return 0;
         }
         return kIOReturnUnsupported;
@@ -2203,8 +2252,27 @@ pub fn release_spawn_surface_ram() {
     }
 }
 
+/// IOConnectMapMemory64 on a GPU user client (`NativeAdrenoABI` v2 BO CPU view).
+pub fn map_memory(type_: u32, mtype: u32) -> Result<(u64, u64), i32> {
+    if type_ == kNativeAdrenoClient && is_nativemetal() {
+        return crate::nativemetal::map_memory(mtype);
+    }
+    Err(kIOReturnUnsupported)
+}
+
+/// IOConnectUnmapMemory64 on a GPU user client (`NativeAdrenoABI` v2 BO CPU view).
+pub fn unmap_memory(type_: u32, mtype: u32) -> i32 {
+    if type_ == kNativeAdrenoClient && is_nativemetal() {
+        return crate::nativemetal::unmap_memory(mtype);
+    }
+    kIOReturnUnsupported
+}
+
 /// The surface RAM's file, open in this process, and its size: false where the host has none.
 pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
+    if is_nativemetal() {
+        return crate::nativemetal::surface_ram(fd, size);
+    }
     if host_empty() {
         return false;
     }
@@ -2300,6 +2368,9 @@ pub fn released_surfaces(ids: &[u64]) -> u64 {
 /// Surface `id` is gone from every process. False where the host still uses its pages, which
 /// then are no other surface's.
 pub fn surface_gone(id: u32) -> bool {
+    if is_nativemetal() {
+        return true;
+    }
     any_call(gpulink::kSurfaceGone, &[id as u64]) == 0
 }
 

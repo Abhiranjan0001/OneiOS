@@ -22,13 +22,60 @@ use super::bridge::{Bridge, Paths, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
 use super::gpu_warmup;
-use super::options::{self, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
+use super::options::{self, GpuEngine, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
 use crate::config::Config;
 use crate::display;
 use crate::session::EXIT_SETUP;
 
+/// Probes `/dev/kgsl-3d0` via `IOCTL_KGSL_DEVICE_GETPROPERTY(KGSL_PROP_DEVICE_INFO)` and returns
+/// the raw hardware `chip_id` for `ikernel-gpu-engine=nativemetal` hardware gating.
+fn probe_kgsl_chip_id() -> Result<u32, String> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::fd::AsRawFd;
+
+    #[repr(C)]
+    struct KgslDeviceGetproperty {
+        kind: u32,
+        value: *mut c_void,
+        sizebytes: usize,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct KgslDevinfo {
+        device_id: u32,
+        chip_id: u32,
+        mmu_enabled: u32,
+        gmem_gpubaseaddr: libc::c_ulong,
+        gpu_id: u32,
+        gmem_sizebytes: usize,
+    }
+
+    const KGSL_IOC_TYPE: u8 = 0x09;
+    const KGSL_PROP_DEVICE_INFO: u32 = 0x01;
+    const IOCTL_KGSL_DEVICE_GETPROPERTY: u32 =
+        xh_core::ioctl::iowr(KGSL_IOC_TYPE, 0x02, size_of::<KgslDeviceGetproperty>());
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kgsl-3d0")
+        .map_err(|e| format!("open /dev/kgsl-3d0: {e}"))?;
+    let mut info = KgslDevinfo::default();
+    let mut prop = KgslDeviceGetproperty {
+        kind: KGSL_PROP_DEVICE_INFO,
+        value: (&raw mut info).cast::<c_void>(),
+        sizebytes: size_of::<KgslDevinfo>(),
+    };
+    // SAFETY: `file` is an open `/dev/kgsl-3d0` fd and `prop`/`info` match KGSL UAPI layouts.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), IOCTL_KGSL_DEVICE_GETPROPERTY as _, &mut prop) };
+    if rc != 0 {
+        return Err(format!("KGSL_PROP_DEVICE_INFO: {}", std::io::Error::last_os_error()));
+    }
+    Ok(info.chip_id)
+}
 /// How long the GPU host may take to listen before setup fails (ms).
 pub const GPU_HOST_START_MS: u64 = 15_000;
 /// The scanout link's socket (abstract namespace): xnuhost listens, the GPU host connects (PROTOCOL.md).
@@ -644,7 +691,28 @@ pub fn main(config: &Config) -> i32 {
     bridge.start_devices();
     let mut hid = is_macos.then(|| super::hid::spawn(bridge.panel.clone())).flatten();
     let usb_mux = if is_macos { None } else { super::usb_mux::start(config) };
-    let code = run_children(config, &policy, &signals, guest_os, plan, &bridge, sapd.is_some());
+    let resolved_gpu = if s.gpu_engine == GpuEngine::NativeMetal {
+        let has_bundle = options::nativemetal_bundle_path(Path::new(&s.root), guest_os).is_file();
+        options::resolve_gpu_engine(s.gpu_engine, probe_kgsl_chip_id(), &facts.soc_model, &facts.platform, has_bundle)
+    } else {
+        options::ResolvedGpuEngine { engine: GpuEngine::Reims, chip_id: None, gpu_label: None, fallback_reason: None }
+    };
+    if let Some(reason) = &resolved_gpu.fallback_reason {
+        logi!("ikernel: gpu engine: nativemetal requested but unavailable ({}); falling back to reims", reason);
+    } else if resolved_gpu.engine == GpuEngine::NativeMetal {
+        logi!(
+            "ikernel: gpu engine: nativemetal ({}, chip_id=0x{:08x})",
+            resolved_gpu.gpu_label.unwrap_or("Adreno"),
+            resolved_gpu.chip_id.unwrap_or(0)
+        );
+    }
+    let code = run_children(
+        config,
+        &policy,
+        &signals,
+        ChildrenPlan { guest_os, display: plan, gpu_engine: resolved_gpu.engine, sapd: sapd.is_some() },
+        &bridge,
+    );
     drop(usb_mux);
     if let Some(h) = hid.as_mut() {
         h.stop();
@@ -731,15 +799,21 @@ fn wire_panel_color_with(panel: &super::panel::Panel, apply: impl Fn(Option<[f32
     panel.set_on_color(Some(Box::new(apply)));
 }
 
+struct ChildrenPlan {
+    guest_os: GuestOs,
+    display: GuestDisplayPlan,
+    gpu_engine: GpuEngine,
+    sapd: bool,
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
     signals: &std::os::fd::OwnedFd,
-    guest_os: GuestOs,
-    plan: GuestDisplayPlan,
+    children: ChildrenPlan,
     bridge: &Arc<Bridge>,
-    sapd: bool,
 ) -> i32 {
+    let ChildrenPlan { guest_os, display: plan, gpu_engine, sapd } = children;
     let panel = plan.panel;
     let turn = plan.scanout_turn;
     let b = Arc::clone(bridge);
@@ -748,77 +822,89 @@ fn run_children(
     let env = env();
     bridge.panel.set_scanout_owner(super::scanout_link::drm_kms_owner());
     wire_panel_color(&bridge.panel);
-    // 4. the GPU host first: ikernel connects to it at its first Vulkan call
+    // 4. the GPU host first (Reims mode): ikernel connects to it at its first Vulkan call.
+    // Under opt-in NativeMetal (`ikernel-gpu-engine=nativemetal`), ikernel drives KGSL directly
+    // without spawning `ikernel-gpuhost`.
     bridge.panel.set_scanout_active(false);
-    if config.require_metal && (s.gpu_host().is_none() || !super::scanout_link::drm_listening()) {
+    if config.require_metal
+        && gpu_engine == GpuEngine::Reims
+        && (s.gpu_host().is_none() || !super::scanout_link::drm_listening())
+    {
         loge!("ikernel: automatic profile requires hardware Metal and a live DRM scanout link");
         return EXIT_SETUP;
     }
     let mut gpu_pid: Option<libc::pid_t> = None;
     // No Adreno (no KGSL): a Mali such as the Pixel 6 Pro's G78. Asked once for the GPU host's floor and the command line.
     let adreno = std::path::Path::new("/dev/kgsl-3d0").exists();
-    if let Some(path) = s.gpu_host() {
-        let gpu_driver = s.gpu_driver();
-        let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"));
-        let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
-            std::path::Path::new(d).is_dir()
-        });
-        if config.require_metal {
-            set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
-        }
-        if gpu_driver.is_some() {
-            gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
-        }
-        queue_display_env(&mut gpu_env, s);
-        if bridge.is_s24_ultra()
-            && gpu_driver.is_some()
-            && s.scanout_ubwc
-            && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC="))
-        {
-            gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
-        }
-        // No Adreno (no KGSL): a Mali such as the G78 sits under the full floor by shaderOutputLayer and 512-thread
-        // workgroups alone; the small floor takes it, and the GPU then draws for the apps only.
-        if !adreno {
-            set_env_var(&mut gpu_env, "M2V_SMALL_FLOOR", "1");
-        }
-        logi!("ikernel: gpu host: {}", argv.join(" "));
-        // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
-        // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
-        let gpu_policy = policy.cfs_only();
-        let warmup_request = gpu_warmup::prepare(&mut gpu_env);
-        match supervisor::spawn(&argv, &gpu_env, &gpu_policy) {
-            Ok(gpu) => {
-                gpu_pid = Some(gpu.pid);
-                let mut log = childlog::reader(gpu.log);
-                if !gpu_ready(gpu.pid, &mut log, config.require_metal) {
+    if gpu_engine == GpuEngine::Reims {
+        if let Some(path) = s.gpu_host() {
+            let gpu_driver = s.gpu_driver();
+            let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"));
+            let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
+                std::path::Path::new(d).is_dir()
+            });
+            if config.require_metal {
+                set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
+            }
+            if gpu_driver.is_some() {
+                gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
+            }
+            queue_display_env(&mut gpu_env, s);
+            if bridge.is_s24_ultra()
+                && gpu_driver.is_some()
+                && s.scanout_ubwc
+                && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC="))
+            {
+                gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
+            }
+            // No Adreno (no KGSL): a Mali such as the G78 sits under the full floor by shaderOutputLayer and 512-thread
+            // workgroups alone; the small floor takes it, and the GPU then draws for the apps only.
+            if !adreno {
+                set_env_var(&mut gpu_env, "M2V_SMALL_FLOOR", "1");
+            }
+            logi!("ikernel: gpu host: {}", argv.join(" "));
+            // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
+            // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
+            let gpu_policy = policy.cfs_only();
+            let warmup_request = gpu_warmup::prepare(&mut gpu_env);
+            match supervisor::spawn(&argv, &gpu_env, &gpu_policy) {
+                Ok(gpu) => {
+                    gpu_pid = Some(gpu.pid);
+                    let mut log = childlog::reader(gpu.log);
+                    if !gpu_ready(gpu.pid, &mut log, config.require_metal) {
+                        supervisor::kill_all();
+                        return EXIT_SETUP;
+                    }
+                    on_event(Event::GpuHost);
+                    bridge.panel.set_scanout_active(super::scanout_link::drm_listening());
+                    let panel_on_exit = bridge.panel.clone();
+                    follow_thread_with_exit(
+                        log,
+                        "gpu-host",
+                        on_event.clone(),
+                        Some(Box::new(move || panel_on_exit.set_scanout_active(false))),
+                    );
+                    if let Some(request) = warmup_request {
+                        request.wait();
+                    }
+                }
+                Err(e) => {
+                    loge!("ikernel: cannot start gpu-host {}: {}", path, e);
                     supervisor::kill_all();
                     return EXIT_SETUP;
                 }
-                on_event(Event::GpuHost);
-                bridge.panel.set_scanout_active(super::scanout_link::drm_listening());
-                let panel_on_exit = bridge.panel.clone();
-                follow_thread_with_exit(
-                    log,
-                    "gpu-host",
-                    on_event.clone(),
-                    Some(Box::new(move || panel_on_exit.set_scanout_active(false))),
-                );
-                if let Some(request) = warmup_request {
-                    request.wait();
-                }
-            }
-            Err(e) => {
-                loge!("ikernel: cannot start gpu-host {}: {}", path, e);
-                supervisor::kill_all();
-                return EXIT_SETUP;
             }
         }
     }
-    let argv = options::argv_for_guest(s, plan.panel, plan.ppi, guest_os, plan.touch_rotate, adreno);
+    let argv =
+        options::argv_for_guest_with_engine(s, plan.panel, plan.ppi, guest_os, plan.touch_rotate, gpu_engine, adreno);
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
-    swap_pacing_env(&mut ik_env, s);
+    if gpu_engine == GpuEngine::Reims {
+        swap_pacing_env(&mut ik_env, s);
+    } else {
+        ik_env.retain(|e| !e.starts_with("IKERNEL_SWAP_PACING="));
+    }
     features_env(&mut ik_env, s);
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
