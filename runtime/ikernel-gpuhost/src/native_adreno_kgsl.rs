@@ -231,6 +231,36 @@ struct KgslBo {
 // SAFETY: RealKgslBackend holds exclusive ownership of the device fd and mappings via &mut self.
 unsafe impl Send for KgslBo {}
 
+/// A buffer the guest freed while GPU work submitted before the free (which may name it) was still running: its GPU
+/// object and mapping go once every context has retired the timestamp it had reached at the free. Freeing used to
+/// wait for all of it on the request thread (up to 5.5 ms on the Tab S9 in a Notification Centre drag, with
+/// backboardd's caller blocked meanwhile).
+struct PendingFree {
+    id: u32,
+    ptr: Option<*mut c_void>,
+    bytes: usize,
+    gpuaddr: Option<u64>,
+    /// (context, timestamp): the latest submission of each context at the free.
+    waits: Vec<(u32, u32)>,
+}
+
+// SAFETY: as KgslBo: owned by the backend, used through &mut self.
+unsafe impl Send for PendingFree {}
+
+/// The latest submission of each context among the fences not yet retired.
+fn latest_waits(fences: &BTreeMap<u64, (u32, u32)>) -> Vec<(u32, u32)> {
+    let mut latest = BTreeMap::new();
+    for &(ctx, ts) in fences.values() {
+        latest.insert(ctx, ts); // fences ascend, so the last one of a context is its latest
+    }
+    latest.into_iter().collect()
+}
+
+/// Whether `[a, a + an)` and `[b, b + bn)` share a byte.
+fn overlaps(a: u64, an: u64, b: u64, bn: u64) -> bool {
+    a < b.saturating_add(bn) && b < a.saturating_add(an)
+}
+
 /// Convert nanoseconds to KGSL's millisecond wait timeout, rounding up nonzero waits.
 pub fn timeout_ns_to_ms(timeout_ns: u64) -> u32 {
     if timeout_ns == 0 {
@@ -438,6 +468,9 @@ pub struct RealKgslBackend {
     /// The panel copies' GPU time since the last `panel copy:` line: (copies, ticks, longest).
     copy_ticks: (u64, u64, u64),
     next_host_ib: usize,
+    /// Freed buffers waiting for the GPU work that may still name them ([`PendingFree`]), and their bytes.
+    pending_frees: Vec<PendingFree>,
+    pending_bytes: usize,
 }
 
 // SAFETY: the host IBs' mappings are this backend's alone, used through &mut self.
@@ -526,6 +559,8 @@ impl RealKgslBackend {
             host_ibs: Vec::new(),
             copy_ticks: (0, 0, 0),
             next_host_ib: 0,
+            pending_frees: Vec::new(),
+            pending_bytes: 0,
         };
         Ok((backend, u64::from(default_ctx)))
     }
@@ -597,8 +632,57 @@ impl RealKgslBackend {
 /// How long freeing a buffer or closing a queue waits for the GPU work already submitted to retire. Submits return
 /// before the GPU runs them, so the GPU is usually still busy when the guest frees a buffer it used in the last frame.
 const IDLE_WAIT_NS: u64 = 1_000_000_000;
+/// Freed buffers held for running GPU work, in bytes, past which the next call waits for them as a free used to.
+const PENDING_FREE_BYTES: usize = 256 << 20;
 
 impl RealKgslBackend {
+    /// Whether every (context, timestamp) has retired, waiting up to `timeout_ns` for each (0: one read each). A
+    /// context closed since has retired all its work (`close_queue` waits for it).
+    fn waits_retired(&mut self, waits: &[(u32, u32)], timeout_ns: u64) -> io::Result<bool> {
+        for &(ctx, ts) in waits {
+            if !self.contexts.contains(&ctx) {
+                continue;
+            }
+            match wait_timestamp(self.fd.as_raw_fd(), ctx, ts, timeout_ns)? {
+                Some(observed) => self.record_retirement(ctx, observed),
+                None => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Frees a held buffer's GPU object and its host mapping.
+    fn finish_free(&mut self, p: PendingFree) -> io::Result<()> {
+        self.pending_bytes -= p.bytes;
+        let freed = free_gpuobj(&self.fd, p.id);
+        if let Some(ptr) = p.ptr {
+            // SAFETY: the mapping of the freed BO, owned by this entry alone.
+            unsafe { libc::munmap(ptr, p.bytes) };
+        }
+        freed
+    }
+
+    /// Frees the held buffers whose GPU work has retired. Waits (as a free used to) only for a buffer whose GPU
+    /// address `reuse` would map again, or for all of them past [`PENDING_FREE_BYTES`].
+    fn reap_frees(&mut self, reuse: Option<(u64, u64)>) -> io::Result<()> {
+        let mut i = 0;
+        while i < self.pending_frees.len() {
+            let p = &self.pending_frees[i];
+            let must = self.pending_bytes > PENDING_FREE_BYTES
+                || reuse.zip(p.gpuaddr).is_some_and(|((at, n), g)| overlaps(at, n, g, p.bytes as u64));
+            let waits = p.waits.clone();
+            if self.waits_retired(&waits, if must { IDLE_WAIT_NS } else { 0 })? {
+                let p = self.pending_frees.swap_remove(i);
+                self.finish_free(p)?;
+            } else if must {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Waits (up to `IDLE_WAIT_NS` for each context) until every submission so far, or `only_ctx`'s, has retired.
     fn ensure_idle(&mut self, only_ctx: Option<u32>) -> io::Result<()> {
         if self.faulted_submit {
@@ -1154,6 +1238,11 @@ impl KgslBackend for RealKgslBackend {
     }
 
     fn map_bo(&mut self, backend_handle: u64, req: AbiBoMap) -> io::Result<u64> {
+        // A freed buffer still held at this address must go first: KGSL and the host mapping both need the range.
+        let unmapped = self.bos.get(&backend_handle).filter(|b| b.gpuaddr.is_none()).map(|b| b.mmapsize as u64);
+        if let (Some(bytes), false) = (unmapped, self.pending_frees.is_empty()) {
+            self.reap_frees(Some((req.iova, bytes)))?;
+        }
         let bo = self
             .bos
             .get_mut(&backend_handle)
@@ -1222,8 +1311,22 @@ impl KgslBackend for RealKgslBackend {
             self.bos.get(&backend_handle).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown KGSL BO"))?;
         let id = bo.id;
         if id != 0 {
-            self.ensure_idle(None)?;
-            free_gpuobj(&self.fd, id)?;
+            if self.faulted_submit {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            // PM4 may name buffers through command streams, even when its manifest is absent: the buffer stays until
+            // the work submitted before this free retires, without holding up the caller.
+            let waits = latest_waits(&self.fences);
+            let bo = self.bos.remove(&backend_handle).unwrap();
+            self.pending_bytes += bo.mmapsize;
+            self.pending_frees.push(PendingFree {
+                id,
+                ptr: bo.mapped_ptr,
+                bytes: bo.mmapsize,
+                gpuaddr: bo.gpuaddr,
+                waits,
+            });
+            return self.reap_frees(None);
         }
         let bo = self.bos.remove(&backend_handle).unwrap();
         if let Some(ptr) = bo.mapped_ptr {
@@ -1250,6 +1353,10 @@ impl KgslBackend for RealKgslBackend {
     }
 
     fn submit_ibs(&mut self, backend_queue: u64, ibs: &[Ib], _wait_fence: u64) -> io::Result<u64> {
+        if !self.pending_frees.is_empty() {
+            // Each frame gives the held buffers back as their work retires (one timestamp read each).
+            let _ = self.reap_frees(None);
+        }
         if self.next_fence > u64::from(u32::MAX) || self.fences.len() + self.retired.len() >= MAX_UNCOMPACTED_FENCES {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
@@ -1392,6 +1499,10 @@ impl KgslBackend for RealKgslBackend {
             kgsl_ioctl(&self.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &mut destroy)?;
             self.contexts.pop();
         }
+        // No context is left, so nothing can still name a held buffer.
+        for p in std::mem::take(&mut self.pending_frees) {
+            self.finish_free(p)?;
+        }
         Ok(())
     }
 }
@@ -1407,6 +1518,9 @@ impl Drop for RealKgslBackend {
             unsafe { libc::munmap(ib.ptr, ib.bytes) };
             let mut free = KgslGpumemFreeId { id: ib.id, pad: 0 };
             let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
+        }
+        for p in std::mem::take(&mut self.pending_frees) {
+            let _ = self.finish_free(p);
         }
         let bo_ids: Vec<KgslBo> = std::mem::take(&mut self.bos).into_values().collect();
         for bo in bo_ids {
@@ -1495,6 +1609,21 @@ mod tests {
         assert_eq!(timeout_ns_to_ms(1_000_000), 1);
         assert_eq!(timeout_ns_to_ms(1_000_001), 2);
         assert_eq!(timeout_ns_to_ms(u64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn a_free_holds_for_the_latest_work_of_each_context() {
+        let fences = BTreeMap::from([(3, (7, 10)), (4, (9, 2)), (5, (7, 11)), (6, (9, 3))]);
+        assert_eq!(latest_waits(&fences), [(7, 11), (9, 3)]);
+        assert!(latest_waits(&BTreeMap::new()).is_empty(), "all retired: freed at once");
+    }
+
+    #[test]
+    fn a_held_buffer_blocks_only_a_mapping_over_its_range() {
+        assert!(overlaps(0x1000, 0x1000, 0x1fff, 1));
+        assert!(!overlaps(0x1000, 0x1000, 0x2000, 0x1000), "adjacent");
+        assert!(overlaps(0x2000, 0x4000, 0x3000, 0x10));
+        assert!(!overlaps(u64::MAX - 4, 8, 0, 4), "no wrap");
     }
 
     #[test]

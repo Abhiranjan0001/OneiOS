@@ -1140,3 +1140,12 @@ trail.
   yet (the tablet was at 23%, under the battery safeguard).
 - Turning the UI uclamp boost off (`IKERNEL_UI_UCLAMP=0`, p44) is worse: a paused page swipe 94 fps (116 with it), a
   paused Notification Centre pull 93 (102), drags 102-107. The boost stays.
+- A freed buffer no longer waits for the GPU (`ikernel-gpuhost` `native_adreno_kgsl.rs`, `free_bo`). It waited for
+  every context's latest submission to retire (`ensure_idle`), on the request thread, with backboardd's calling
+  thread blocked meanwhile: 14 such waits in a 2 s Notification Centre drag, up to 5.5 ms each, two of them just before
+  23 ms frames. Now the free notes each context's latest timestamp and holds the GPU object and its host mapping
+  (`PendingFree`); it goes when those timestamps have retired, read without waiting (`IOCTL_KGSL_READTIMESTAMP`) at
+  the next free and at every submit. It still waits for a held buffer whose GPU address a new mapping reuses (KGSL
+  and the host mapping both need the range), for all of them past 256 MiB held, and at a drain. Host-tested (157
+  ikernel-gpuhost tests, `a_free_holds_for_the_latest_work_of_each_context`,
+  `a_held_buffer_blocks_only_a_mapping_over_its_range`); not booted yet.
