@@ -1175,3 +1175,9 @@ trail.
   p48-trace had caught the GPU host's main thread running 23 ms inside one 47 ms frame; this is per-submit work on
   that thread. Host tests: 170 pass (`rotblit` fails the same way without the change: the WSL V2 header lacks
   `NM_CMD_FLAG_COPY_ROTATE_SHIFT`). Not booted yet.
+- Booted the free-reaping GPU host (p49, 2026-12-25, gpuhost b19a528bafe8, iKernel and V2 add-on unchanged): boot,
+  unlock and both gesture sets with no error and no host refusal. With the finger on the glass, drags 118/117/116 fps
+  portrait and 112/116/116 landscape, 0 frames over 17 ms in four of the six; flings 113-121. That is level with
+  p47 (120/117/117, 109/118/117) within run-to-run spread: the change costs nothing and its gain does not show at
+  this resolution. The first portrait drag after the Notification Centre pull again waited 115 ms for its first frame
+  (p47: 141 ms, p46: 3 ms), the later ones 0-1 ms. SoC 57.6 C.
