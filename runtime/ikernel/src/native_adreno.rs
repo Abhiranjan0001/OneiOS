@@ -47,6 +47,9 @@ struct Config {
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static CLIENTS: Mutex<Clients> = Mutex::new(Clients { next: 1, clients: BTreeMap::new() });
 static ACTIVE_IMAGE: AtomicBool = AtomicBool::new(false);
+/// Whether this process is the compositor (backboardd), set at each exec: only its display framebuffers are made
+/// to fit V2's compressed layout ([`panel_ubwc_here`]).
+static IN_COMPOSITOR: AtomicBool = AtomicBool::new(false);
 static MARKERS: AtomicU32 = AtomicU32::new(0);
 static FIRST_SURFACE_WRITE: AtomicBool = AtomicBool::new(false);
 static SURFACE_EVENTS: AtomicU32 = AtomicU32::new(0);
@@ -285,6 +288,7 @@ pub fn enter_image(exe: &CStr) {
         }
     }
     ACTIVE_IMAGE.store(enabled_for(exe), Ordering::Release);
+    IN_COMPOSITOR.store(exe.to_bytes() == COMPOSITOR, Ordering::Release);
 }
 
 pub fn open() -> Result<u64, i32> {
@@ -463,6 +467,14 @@ pub fn last_write(surface: u32) -> Option<(u64, u64)> {
 /// while its panel ring runs): V2 compresses the Tab S9 framebuffer in place (UBWC 4), which the panel copy reads.
 /// iKernel answers `hw.unixnu_dpu_ubwc_scanout` 2 and makes the framebuffer surfaces [`PANEL_UBWC_EXTRA`] larger.
 /// Opt-in while it is measured.
+/// [`panel_ubwc`] in the compositor only. The display framebuffers are backboardd's; a surface of the same shape made
+/// by another process (a screenshot's, which the CPU reads as rows) must stay linear: sized for the compressed layout,
+/// V2 in backboardd compressed it in place too, and portrait screenshots came out as compressed bytes read as rows
+/// (the Tab S9, pulls-p18-default, 2026-12-24).
+pub fn panel_ubwc_here() -> bool {
+    panel_ubwc() && IN_COMPOSITOR.load(Ordering::Acquire)
+}
+
 pub fn panel_ubwc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {

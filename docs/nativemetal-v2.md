@@ -1020,3 +1020,13 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   (power + volume up) comes out as tiled or compressed pixels read as rows, where the default session's screenshots
   are correct with the compressed framebuffer on. The default (the compositor, Calculator and the wallpaper on V2)
   stays.
+
+### Screenshots garbled with the compressed framebuffer (2026-12-24, the Tab S9)
+
+- Since the compressed framebuffer became the default (dd9d1b6c), iOS's portrait screenshots came out as compressed
+  bytes read as rows (pulls-p18-default `home.png`); landscape ones (2560x1600) were correct. With it off
+  (`NM_V2_PANEL_UBWC=0`, pulls-p26-allv2-noubwc) the portrait screenshot is correct. A screenshot's surface has the
+  display framebuffer's shape (1600x2560 BGRA, 6400-byte rows): iKernel sized it for the compressed layout too, and V2 in
+  backboardd compressed it in place.
+- Fix: iKernel sizes a surface for the compressed layout only in backboardd, the display framebuffers' creator
+  (`native_adreno::panel_ubwc_here`, set at each exec). Host-tested: runtime/ikernel 717 passed.

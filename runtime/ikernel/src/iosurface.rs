@@ -730,7 +730,7 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
     }
     // A Tab S9 display framebuffer, while V2 may compress it in place (native_adreno::panel_ubwc): room for its
     // flags after the rows, so V2's UBWC 4 layout fits the surface itself.
-    if crate::native_adreno::panel_ubwc() && is_panel_framebuffer(p) {
+    if crate::native_adreno::panel_ubwc_here() && is_panel_framebuffer(p) {
         p.alloc_size = p.alloc_size.max(6400 * 2560 + crate::native_adreno::PANEL_UBWC_EXTRA);
     }
     if p.alloc_size == 0 {
