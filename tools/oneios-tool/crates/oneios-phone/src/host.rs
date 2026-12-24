@@ -1,6 +1,6 @@
 //! The host phone in `oneios-tool phone status`: the same properties and files xnuhost reads at its start
 //! (runtime/bridges/hw/host_device.rs), read through `adb shell`, matched against the same table, in the
-//! same order (a model prefix, a codename, the SoC, soc0's machine, the platform, the device tree's compatible list).
+//! same order (model, codename, then only for incomplete identities SoC, soc0, platform and device tree).
 //!
 //! The table is the bridges' (runtime/bridges/hw/host_device.rs, the source of truth): [`TABLE`] mirrors it, and the
 //! test `table_matches_the_bridges` reads that file and fails when the two differ, so a phone added there must be
@@ -413,6 +413,9 @@ pub const TABLE: &[HostDevice] = &[
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
+    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550, kalama; profiles/host-galaxy-s23-ultra-sm8550.toml, issue #531).
+    // SM-S918U1 booted iOS 27.3 (24C69) in iKernel with hardware GPU acceleration verified at 120 Hz; keep
+    // takeover: false until post-0.1.114 App Store stability and clean return to One UI are confirmed.
     HostDevice {
         name: "galaxy-s23-ultra",
         label: "Galaxy S23 Ultra (SM-S918, SM8550)",
@@ -627,6 +630,10 @@ fn compatible_has(list: &str, name: &str) -> bool {
     parts.chunks(2).any(|pair| pair.len() == 2 && pair[1].eq_ignore_ascii_case(name))
 }
 
+fn identified(f: &Facts) -> bool {
+    [&f.model, &f.device].iter().all(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown"))
+}
+
 /// The entry the facts match, in host_device.rs's order, and the fact that matched it.
 pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
@@ -691,6 +698,9 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
             return Some((e, format!("ro.product.device={}", f.device)));
         }
     }
+    if identified(f) {
+        return None;
+    }
     for e in candidates() {
         for s in e.socs {
             if !f.soc_model.is_empty() && s.eq_ignore_ascii_case(&f.soc_model) {
@@ -740,6 +750,7 @@ pub fn line(f: &Facts) -> String {
             let defaults = if defaults.is_empty() { "none (today's)".to_string() } else { defaults.join(", ") };
             format!("host: {} ({}), matched by {why}; defaults: {defaults}", e.name, e.label)
         }
+        None if identified(f) => format!("host: automatic (untested), engine=ikernel metal=required; read: {}", describe(f)),
         None => format!("host: unknown phone ({}): xnuhost keeps today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1 (host-device=NAME forces one)", describe(f)),
     }
 }
@@ -782,9 +793,13 @@ mod tests {
         assert_eq!(name(&facts("SM-S942U", "m1q", "canoe", "SM8850")), "galaxy-s26");
         assert_eq!(name(&facts("SM-S942B", "m1s", "s5e9965", "s5e9965")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("", "m1s", "", "")), "galaxy-s26-exynos");
-        // The Exynos S24 (docs/s24-exynos.md): by model or codename; never the FE models on the same s5e9945.
+        // The Exynos S24 needs the exact model, codename and SoC together; never an FE model on the same SoC.
         assert_eq!(name(&facts("SM-S921B", "e1s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
         assert_ne!(name(&facts("", "e1s", "", "")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B", "e1s", "erd9945", "")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B", "e1s", "erd9945", "SM8650")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B/DS", "e1s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S926B", "e2s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
         assert_ne!(name(&facts("SM-S731B", "r13s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
         assert_ne!(name(&facts("SM-S721B", "r12s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
         assert_eq!(name(&facts("SM-A566E", "a56x", "s5e8855", "s5e8855")), "galaxy-a56");
@@ -800,6 +815,9 @@ mod tests {
         assert_eq!(name(&facts("SM-S911U", "", "", "SM8550")), "galaxy-s23");
         assert_eq!(name(&facts("", "", "kalama", "")), "galaxy-s23");
         // Experimental S23/Flip/Fold rows: populated socs/platforms match cleanly while preserving flagship SoC fallback.
+        let (s23u, why) = matched(&facts("SM-S918U1", "dm3q", "kalama", "SM8550")).expect("SM-S918U1");
+        assert_eq!((s23u.name, why.as_str(), s23u.takeover), ("galaxy-s23-ultra", "ro.product.model=SM-S918U1", false));
+        assert_eq!(name(&facts("", "dm3q", "", "")), "galaxy-s23-ultra");
         assert_eq!(name(&facts("SM-F946B", "", "", "SM8550")), "galaxy-fold5");
         assert_eq!(name(&facts("SM-F946B", "q5q", "kalama", "SM8550")), "galaxy-fold5");
         assert_eq!(name(&facts("SM-F766B", "b7s", "s5e9955", "s5e9955")), "galaxy-flip7");
@@ -814,7 +832,9 @@ mod tests {
         assert_eq!(name(&facts("", "", "trinket", "")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "", "", "Trinket")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "pa1q", "", "")), "galaxy-s25");
-        assert_eq!(name(&facts("SM-S921U", "e1q", "pineapple", "SM8650")), "galaxy-s24-ultra");
+        let base = facts("SM-S921U", "e1q", "pineapple", "SM8650");
+        assert_eq!(name(&base), "unknown");
+        assert!(line(&base).starts_with("host: automatic (untested), engine=ikernel metal=required"));
         assert_eq!(name(&facts("", "", "SUN", "")), "galaxy-s25-ultra");
         assert_eq!(name(&facts("Pixel 11 Pro", "frankel", "zuma", "Tensor G5")), "unknown");
         let dt = Facts { compatible: "qcom,pineapple-mtp,qcom,pineapple".into(), ..Default::default() };

@@ -1,11 +1,38 @@
 # Releases
 
+## v0.1.114
+
+Stop iOS and install **OneOS 0.5.221** (versionCode **350**, [app pin](https://github.com/akshaynexus/OneOS/commit/1fbb07d0dd8259af75e80d5b2b37a0cd7c051ce7)) together with **OneiOS runtime 0.1.114**. Keep your existing iKernel image and data. Named device profiles (including Galaxy S24 Ultra) keep their existing defaults unchanged.
+
+- **Wi-Fi ([#478](https://github.com/akshaynexus/OneiOS/issues/478), [#473](https://github.com/akshaynexus/OneiOS/issues/473))** — [Native Wi-Fi fixes](https://github.com/akshaynexus/OneiOS/commit/729f129e): restored `Answer::Bytes` for `IOC_CARD_CAPABILITIES` (`rq.req_len = 12` and 0-length size probes), enabled required 802.11w PMF (`ieee80211w=2`) in `plan_join()` when scanned WPA2/transition BSSes advertise `pmf_required`, decoded 64-byte ASCII hex PSKs into 32-byte `KEY_PMK`, forwarded directed SSID probes on `IOC_SCAN_REQ`, fixed 6 GHz channel 2 (`5935 MHz`) frequency conversion, added `NL80211_BSS_BEACON_IES` fallback in `nl80211_dump_scan`, and added secret-free `IOC_ASSOCIATE` rejection and `scan done:` band/security diagnostics.
+- **Automatic host profiles and foldables ([#479](https://github.com/akshaynexus/OneiOS/issues/479))** — [Similar-base matching and diagnostics](https://github.com/akshaynexus/OneiOS/commit/7a0b456a): infers `form-factor` (`slab`, `fold-book`, `fold-flip`) and matches unlisted phones to the closest tested base (`form-factor+soc`, Samsung `fold-family` such as Fold8 `SM-F976B`/`q8q` -> `galaxy-fold7`, `soc`, or `form-factor`) applying only portable safe defaults (`hw-backend-haptics=treble`, `hw-backend-fallback=1`, probed/base `panel-fallback`, safe `sensors-hz`/`ram-session-reserve`). Logs `host:` unconditionally at the start of every iKernel session, prints `Host profile: host-info: ...` during switch preflight, surfaces `host:` in `oneios-tool log summary`, and explicitly diagnoses `host-device=none` blocking automatic detection.
+- **OneOS device-test gating and private profile reporting ([#480](https://github.com/akshaynexus/OneiOS/issues/480), [#481](https://github.com/akshaynexus/OneiOS/issues/481))** — [OneOS 0.5.221](https://github.com/akshaynexus/OneOS/commit/1fbb07d0dd8259af75e80d5b2b37a0cd7c051ce7): gates **Report a device test** behind a staged runtime, staged iOS image, a completed return (`lastReturn != null`), all four basic checks (Home Screen, display, touch, safe return), and redacted session logs; captures `host-info` in `oneios_root.sh status` plus safe Android hardware facts; attaches private `profile_info` and `session_info` to `POST /api/reports` (kept private on the iOSOnAnd tracker, never posted to public GitHub issues); and adds standalone **Send private profile & session info** (`POST /api/device-profiles` with `X-OneiOS-Profile`, PoW attestation, and server-side redacted ZIP log verification).
+
+### Validation
+
+**Host-tested only. Phone not booted.** Passed `cargo fmt --all --check` (`runtime`, `runtime/ikernel`, `tools/oneios-tool`), `onebridges` (319 passed), `xnuhost` (761 passed), `ikernel` Wi-Fi (24 passed), `oneios-log` (43 unit + 15 integration passed), `test-cpu-cap.sh`, `test-gunyah-engine.sh`, `.github/scripts/check-invariants.sh`, and Android Gradle unit tests (`:core:model:test`, `:core:root:testDebugUnitTest`, `:app:testFullDebugUnitTest`).
+
+## v0.1.113
+
+Stop iOS and install **OneOS 0.5.220** (versionCode **349**, [OneOS #39](https://github.com/akshaynexus/OneOS/pull/39), [app pin](https://github.com/akshaynexus/OneOS/commit/0d97452c24f6b3a64234f4ddd43e07fd353f710f)) together with **OneiOS runtime 0.1.113**. Keep your existing iKernel image and data. Named device profiles keep their existing behavior unchanged.
+
+- **Device detection** — [Runtime profile selection](https://github.com/akshaynexus/OneiOS/commit/21147f03) and [phone status](https://github.com/akshaynexus/OneiOS/commit/f1e153ff) keep an identified, unlisted ARM64 phone separate from a tested model sharing its chipset and generate an experimental automatic profile from its detected hardware.
+- **Graphics and startup guard** — [Switch preflight](https://github.com/akshaynexus/OneiOS/commit/f1accb66) and [hardware Metal readiness](https://github.com/akshaynexus/OneiOS/commit/1146e38b) require native iKernel, DRM takeover, and a hardware Vulkan device on automatic profiles. Software-only rendering and missing or incompatible GPU helpers fail setup cleanly and restore Android. Ship the switch script, `xnuhost`, GPU host, Reims library, and guest bundle together.
+- **OneOS** — [Automatic profile offer](https://github.com/akshaynexus/OneOS/commit/50b13f5f) requires a matching runtime with iKernel and hardware Metal and retains both untested warnings. After returning to Android, [Report a device test](https://github.com/akshaynexus/OneOS/commit/90d89e87) prepares an editable GitHub support request with separate boot, display, touch, GPU, and return fields; GPU acceleration starts as unknown until confirmed, and promotion to a named profile remains separate.
+
+### Validation
+
+**Host-tested only. Phone not booted.** Validated with host fixtures (including simulated Galaxy A57 properties and S24 Ultra chipset-collision checks), Android ARM64 builds, 860 OneOS unit tests (7 skipped), the full Rust workspace and GPU tests, and all 43 packaging checks. No change to the public support table. See the [device test checklist](../CONTRIBUTING.md#report-a-device-test).
+
 ## v0.1.112
 
 Stop iOS and install **OneOS 0.5.217** (versionCode **346**,
 [OneOS #38](https://github.com/akshaynexus/OneOS/pull/38)) before updating
 the **OneiOS runtime to 0.1.112**. Keep your existing iKernel image and data.
 The order matters on a phone built with an older app that missed the Weather service kit.
+
+This release includes [the S23 Ultra, display and microphone fixes in #472](https://github.com/akshaynexus/OneiOS/pull/472)
+and [the Wi-Fi, screen capture and iDroid updates in #475](https://github.com/akshaynexus/OneiOS/pull/475).
 
 ### Galaxy S23 Ultra · SM-S918U1 · 24C69
 
@@ -29,9 +56,14 @@ The order matters on a phone built with an older app that missed the Weather ser
 [Keep a late lock fade from blanking the clock](https://github.com/akshaynexus/OneiOS/commit/ac4fcb31)
 on the S24 Ultra and other detected OLED panels. [Keep clock updates live at 1 Hz guest VSync](https://github.com/akshaynexus/OneiOS/commit/5feb7635)
 during the hold, skip interactive performance hints and resume normal timing on wake.
-With Always On Display disabled, locking still turns the display off.
+[Pause unused motion sensors](https://github.com/akshaynexus/OneiOS/commit/db4ab00c) while retaining
+orientation and wake inputs. [Keep short brightness ranges above the off step](https://github.com/akshaynexus/OneiOS/commit/d12b240e)
+and [recognize localized model names](https://github.com/akshaynexus/OneiOS/commit/8a79592e).
+[Samsung LCDs](https://github.com/akshaynexus/OneiOS/commit/336e7665) and
+[disabled AOD](https://github.com/akshaynexus/OneiOS/commit/0d071408) stay dark on lock.
+The physical panel still chooses its own supported refresh rate.
 
-### Microphone
+### Audio
 
 [Prepare one stopped Android recording input](https://github.com/akshaynexus/OneiOS/commit/e8dfc51e)
 [during iKernel startup](https://github.com/akshaynexus/OneiOS/commit/70d85342). The route uses
@@ -39,6 +71,66 @@ With Always On Display disabled, locking still turns the display off.
 [iDroid](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/app/src/dev/idroid/panel/MicLink.java).
 Recording starts on guest demand, stops after about 200 ms of inactivity and discards unread audio
 before the next recording. A request during initial preparation can still wait for Android.
+
+[Pause playback after the speaker queue drains](https://github.com/akshaynexus/OneiOS/commit/acaa21ca)
+and retain the next audio packet across resume.
+
+### Wi-Fi
+
+- **Joining after entering a password** — iOS [gets the association result immediately](https://github.com/akshaynexus/OneiOS/commit/dca81b31)
+  and [reads a fresh result](https://github.com/akshaynexus/OneiOS/commit/6b831535) while the host obtains an address.
+  A new attempt [ignores callbacks from the old one](https://github.com/akshaynexus/OneiOS/commit/c86874f4),
+  [including a callback already being processed](https://github.com/akshaynexus/OneiOS/commit/6196c8c4).
+  A WPA2 join can [choose a compatible radio](https://github.com/akshaynexus/OneiOS/commit/69b836ee)
+  when another band with the same network name requires WPA3. An explicit access point choice still wins.
+- **Control Center and Settings** — A tap in Control Center [disconnects from the network](https://support.apple.com/en-us/102412).
+  The Wi-Fi switch stays on in Settings. The [host](https://github.com/akshaynexus/OneiOS/commit/4111b916)
+  and [guest](https://github.com/akshaynexus/OneiOS/commit/09e7417d) now report that change to both clients
+  before a new scan. [Carrier](https://github.com/akshaynexus/OneiOS/commit/4c699b84) and
+  [address queries](https://github.com/akshaynexus/OneiOS/commit/e4693bce) no longer keep a disconnected network active.
+  Turning Wi-Fi off in Settings powers down the radio. Leaving or retrying
+  [interrupts a pending DHCP exchange](https://github.com/akshaynexus/OneiOS/commit/d08a5925).
+  [Separate scan readers](https://github.com/akshaynexus/OneiOS/commit/943c0908) can finish their own network lists.
+  Each client [drops its old list on power-off](https://github.com/akshaynexus/OneiOS/commit/acb04038),
+  even if it [misses both switch changes](https://github.com/akshaynexus/OneiOS/commit/8839aa2b).
+
+### Screen recording and AirPlay
+
+- **Recording** — [Restore missing screen service listeners](https://github.com/akshaynexus/OneiOS/commit/0e434cc8)
+  and [default ReplayKit to H.264](https://github.com/akshaynexus/OneiOS/commit/f7a094bc) when the preference is absent.
+  The encoder [checks the requested hardware format](https://github.com/akshaynexus/OneiOS/commit/0e66496f)
+  and [accepts split or packed video headers](https://github.com/akshaynexus/OneiOS/commit/ff62a3ca).
+- **Mirroring** — Adapt [iDroid's AirPlay sender](https://github.com/tiann/iDroid/commit/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1)
+  to the existing OneiOS encoder. [Transfer network policy between sender processes](https://github.com/akshaynexus/OneiOS/commit/51ba0238),
+  [carry video traffic settings](https://github.com/akshaynexus/OneiOS/commit/a000e3f0),
+  [use hardware rate control on matching firmware](https://github.com/akshaynexus/OneiOS/commit/e86e979f),
+  [follow the negotiated frame rate](https://github.com/akshaynexus/OneiOS/commit/a0540e1b) and
+  [recover from missing slices](https://github.com/akshaynexus/OneiOS/commit/c905a244).
+  HEVC streams [keep the negotiated final byte](https://github.com/akshaynexus/OneiOS/commit/b19bf4d5)
+  and [describe the actual bit depth](https://github.com/akshaynexus/OneiOS/commit/80747c03).
+
+### Native runtime and graphics
+
+- [Update the iDroid pin](https://github.com/akshaynexus/OneiOS/commit/f8384dc6) from
+  [60710777 through 40914818](https://github.com/tiann/iDroid/compare/60710777...40914818).
+  The Android build uses these guest sources and graphics libraries with the OneiOS Rust kernel.
+  Changes specific to iDroid's Android app stay in the reference checkout.
+- [Update Reims, Metal2Vulkan and Turnip](https://github.com/akshaynexus/OneiOS/commit/baa806ca) for
+  [Maps routes](https://github.com/tiann/iDroid/pull/4083), [App Library transparency](https://github.com/tiann/iDroid/pull/4099)
+  and [two-plane video](https://github.com/tiann/iDroid/pull/4075). Keep the
+  [S23 Ultra drawing fixes](https://github.com/akshaynexus/OneiOS/commit/b9123d84).
+  [Refresh performance hints](https://github.com/akshaynexus/OneiOS/commit/c868a169) when app threads exit.
+- [Space out repeated memory-pressure restarts](https://github.com/akshaynexus/OneiOS/commit/556f020b)
+  and [keep IOKit replies separate across threads](https://github.com/akshaynexus/OneiOS/commit/df306445).
+  Older ARM CPUs can run [additional load and store instructions](https://github.com/akshaynexus/OneiOS/commit/5e54892e)
+  and [scalar rounding instructions](https://github.com/akshaynexus/OneiOS/commit/8dbc16cc) in software.
+- With CarPlay enabled, [route receiver touches to their own display](https://github.com/akshaynexus/OneiOS/commit/93d5aef3).
+  A receiver reconnect leaves the phone's touchscreen alone.
+- [Refresh the GPU core selection when available CPUs change](https://github.com/akshaynexus/OneiOS/commit/3eb7a595).
+  The host still skips repeated scans during bursts of queue creation.
+- [Check archive boundaries](https://github.com/akshaynexus/OneiOS/commit/6e255fbe) before extracting data,
+  [allow a stopped V54 icon cache to be rebuilt with rollback](https://github.com/akshaynexus/OneiOS/commit/b941842e)
+  and [combine repeated Mac pointer motion](https://github.com/akshaynexus/OneiOS/commit/00b4061f) while preserving button presses.
 
 ### Validation
 
@@ -48,6 +140,14 @@ the power socket, and two short recordings with a simulated 5.194 s input setup.
 The ordered rendering test reduced eight barriers to two over nine reads with both textures pixel-exact.
 Device checks remain for Weather data, repeated Settings transitions, frame pacing, audible playback,
 clock visibility past the next minute, physical refresh rate and power consumption.
+
+All 64 paired Wi-Fi runs passed with a simulated radio, including a rejected password,
+a successful retry, a disconnect during DHCP and a rapid off/on in Settings.
+The S23 Ultra and S24 Ultra logs only showed successful joins. The reported manual
+join failure and stuck Wi-Fi indicator still need confirmation on a phone.
+The GPU stack passed 91 Vulkan tests on each of two configurations. Four HEVC test
+clips decoded with all 24 frame hashes intact. Physical microphone capture, screen
+recording with audio and playback on an AirPlay receiver remain unverified.
 
 ## v0.1.111
 
@@ -1132,7 +1232,7 @@ the hosted Metal plug-in for a selected target.
 ```
 plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
        ├── host-test-shards ubuntu-24.04 tool/iKernel tests, ELF and host scripts, runtime units/lint/ARM64 → host-tests
-       ├── reims        xcode-27       signed arm64e guest for the runtime job
+       ├── reims        ubuntu/xcode   tries xcode-27 (30s acquire timeout), else falls back to Linux iOS cross-compile
        ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
        ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
        ├── apk-script-tests ubuntu-24.04 all StageScriptTest and OneiosScriptTest cases across ten lanes
@@ -1160,8 +1260,17 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
 | a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` as selected (optionally run `apk-macos`) | the release `v<version>`, its tag made at the dispatched commit when missing |
 | a dispatch of `metal-plugin` (Actions; input `target`, default `iPhone18,2 24B156`) | the selected Metal plug-in on `xcode-27` | no release; a separate Actions artifact |
 
-- **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, and `refs_key` (the
-  pinned `virglrenderer` + `XnuPrelink` commits for reference caching). For a pull request or a branch push, it
+- **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, `refs_key` (the
+  pinned `virglrenderer` + `XnuPrelink` commits for reference caching), and the per-pool runner split (`fast_runner`,
+  `shard_a_runner`, `shard_b_runner`, `linux_runner`, `heavy_runner`, `reims_runner`) via
+  `.github/scripts/select-linux-runner.sh`. GitHub-hosted `ubuntu-24.04` slots are used first while open headroom
+  exists (below `ONEIOS_GH_CONCURRENCY_LIMIT`, default `16`, and `ONEIOS_GH_QUEUED_THRESHOLD`, default `4`); once
+  GitHub is busy, pools are balanced proportionally across GitHub-hosted (`ONEIOS_GH_CAPACITY`, default `20`) and the
+  self-hosted ARC scale set (`vars.ONEIOS_LINUX_IOS_RUNNER`, `ONEIOS_ARC_CAPACITY`, default `8`) so neither pool sits
+  idle while the other builds a backlog (owner `reims` uses ARC for instant 30s `xcode-27` -> Linux `clang-23`/`ld64`
+  fallback; `ONEIOS_PREFER_ARC=true` routes all owner pools except Docker-requiring `gunyah-host` to ARC; external/fork
+  PRs always stay 100% on `ubuntu-24.04`). For a pull
+  request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
   changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
   `N.N.N[-suffix]` and its commit on `main`. A tag whose GitHub release already exists (published from a build machine by
@@ -1170,15 +1279,27 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   git (`check-tracked-files.sh`); key runtime, kernel, Metal, and release invariants (`.github/scripts/check-invariants.sh`);
   `bash -n` and `shellcheck -S error`; and `cargo fmt --all --check` across `runtime`, `tools/oneios-tool`,
   `tools/oneios-gui`, and `tools/sapd`.
-- **reims** calls `metal-plugin` with `reims_only: true`. The Rust builder uses Xcode to compile the native guest
-  and signs the Mach-O ad hoc. The job checks `CFBundleExecutable`, arm64e and the wire marker. It runs
-  `codesign --verify` on a standalone copy because the guest uses an embedded executable signature without a
-  macOS bundle resource seal. It then uploads only the original executable, plist, wire marker and
-  SHA-256 list as `ikernel-reims` for one day. The SDK stays on macOS. Ubuntu verifies those hashes after download
-  and again in the unpacked runtime. The same job publishes the audio driver and plist, ISP provider,
-  DNS and GPS executables as `ikernel-guest`. Their SHA-256 list is checked at both points too.
-  The native packager restricts the five guest paths and verifies the Mach-O types,
-  ad hoc signing identities and service markers. The pinned hosted seed excludes Reims.
+- **reims** dispatches `metal-plugin` (`reims_only: true`) on `xcode-27` via `.github/scripts/reims-xcode-dispatch.sh`
+  with a 30-second runner-acquisition timeout. If `xcode-27` acquires the job within 30 seconds and succeeds, the Rust
+  builder uses Xcode to compile the native guest and signs the Mach-O ad hoc; the job checks `CFBundleExecutable`,
+  arm64e and the wire marker, runs `codesign --verify` on a standalone copy, and forwards `ikernel-reims` and
+  `ikernel-guest` (plus `guest_toolchain` for main cache seeding). On `main`, both the `xcode-27` job and
+  trusted Linux `reims` fallback runs seed `iPhoneOS*.sdk` (with the CoreAudio HAL headers) into private GitHub Actions
+  cache (`ci-ios-sdk-v2-<sdk_build>` using the OS-independent `.ci-ios-sdk` path and `enableCrossOsArchive: true`) and
+  seed `ci-ios-toolchain-ld64-v2-*` so subsequent runs (including approved fork PRs on `ubuntu-24.04`) can fall back to
+  Linux cross-compilation without ever committing SDK files to git, uploading them as workflow artifacts, or shipping
+  them in releases.
+  If `xcode-27` does not acquire the job within 30 seconds and a Linux iPhoneOS SDK is available (from the private
+  `ci-ios-sdk-v2-*` Actions cache, `xtool` on a self-hosted Linux runner, `vars.ONEIOS_IOS_SDK_DIR`, or private
+  `secrets.ONEIOS_IOS_SDK_URL`), the queued macOS run is cancelled immediately and `reims` falls back directly on Linux
+  (if no SDK is cached or configured yet, it waits for `xcode-27` once to seed the cache). Fork and non-owner PRs never
+  schedule onto a self-hosted `ONEIOS_LINUX_IOS_RUNNER` (they stay on GitHub-hosted `ubuntu-24.04`). On Linux it reuses
+  `linux-tool`'s `oneios-tool`, uses a preinstalled `IOS_LD` or caches Apple `ld64` + `libtapi` from
+  `scripts/setup/ios-toolchain.sh --ld`, and cross-compiles and ad-hoc signs the same `arm64e` Reims bundle and V54
+  guest helpers, verifying `arm64e` Mach-O linkage via `oneios-tool ios macho-check --sdk`.
+  Ubuntu verifies those hashes after download and again in the unpacked runtime. The native packager restricts the
+  five guest paths and verifies the Mach-O types, ad hoc signing identities and service markers. The pinned hosted
+  seed excludes Reims.
 - **metal-plugin** on manual dispatch uses `xcode-27`. It fetches the pinned public sources, builds
   `NativeAdrenoMetal.bundle` and its `.gpuaddon` sidecar for the selected target, and uploads the bundle, build record,
   check report and build log as a separate artifact. It has no guest image-set input, so it accepts the absence of the
@@ -1186,7 +1307,9 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   The target must have a checked-in hooks file before any toolchain fetch; a successful run verifies the target marker,
   arm64e binaries, Mach-O check, build record and sidecar, and uploads a SHA-256 manifest. Missing build outputs fail the
   job. It does not publish a release or feed the runtime job.
-- A repository-owner PR with equivalent guest inputs can assemble the runtime on Linux using verified signed guest outputs from main. It still runs the full package and runtime checks. Fork PRs and releases retain fresh guest builds.
+- A repository-owner PR with equivalent guest inputs reuses verified signed guest outputs from main on Linux when the
+  cache is populated, and falls back to `reims` on a cache miss instead of failing immediately. It still runs the full
+  package and runtime checks. Fork PRs and releases retain fresh guest builds.
 - See [CI compile caches](ci-cache.md) for the package target paths, cache keys, and timing checks.
 - **host-tests** is the existing verdict check. On a runtime run, all six `host-test-shards` jobs must succeed;
   a failed or skipped matrix does not pass the gate. The shards run the same focused tools and native iKernel tests,
@@ -1266,7 +1389,8 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   two slow root-script test classes; each checks Gradle's results for exactly its assigned tests, failing
   on missing, repeated, failed or unexpectedly skipped cases. The same three fixture-gated integrations may
   skip when their real tool or firmware profile is absent. The main Linux APK build still runs every other unit test,
-  builds and verifies the APK, and publishes only if the combined APK verdict passes.
+  builds and verifies the APK, and publishes only if the combined APK verdict passes. Each shard installs any missing
+  `mksh`, `busybox` or `nodejs` (the shard list and verify step run under Node) so it also runs on the ARC image.
 - **apk-macos**: select `macos_apk_tests` when manually dispatching an APK build to investigate host
   compatibility. It is not part of normal PR/push CI and does not change the Reims Mac build.
 

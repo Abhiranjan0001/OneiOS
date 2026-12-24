@@ -275,7 +275,9 @@ pub fn install() {
     vm::mark(vm::kCommpage, vm::kPage, true);
     vm::mark(vm::kCommpageRo, vm::kPage, true);
     let ro = vm::kCommpageRo as *mut u8;
-    let ncpu = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) } as c_int;
+    // Seed hw.ncpu before guest forks. Bionic sysconf opens cpu/possible
+    // through stdio, whose lock can be inherited from a vanished sibling.
+    let ncpu = crate::bsd_sysctl::ncpu();
     let caps = capabilities(ncpu);
     let mut si: libc::sysinfo = unsafe { core::mem::zeroed() };
     unsafe { libc::sysinfo(&mut si) };
@@ -377,7 +379,13 @@ mod clock_tests {
 
     #[test]
     fn clock_and_wait_rounding_never_wrap() {
-        for ticks in [0, 1, 2, 3, kFrequency - 1, kFrequency, kFrequency + 1, u64::MAX] {
+        // The timespec path keeps a wide product even beyond the last
+        // tick whose nanoseconds fit u64. A wrapped product yields 3 ns.
+        let edge = (u128::from(u64::MAX) * 3 / 125) as u64;
+        let wrap = u64::MAX / 125 + 1;
+        assert_eq!(wrap.wrapping_mul(125) / 3, 3);
+        for ticks in [0, 1, 2, 3, kFrequency - 1, kFrequency, kFrequency + 1, wrap, edge - 1, edge, edge + 1, u64::MAX]
+        {
             for up in [false, true] {
                 let time = tick_time(ticks, up);
                 assert!((0..1_000_000_000).contains(&time.tv_nsec));

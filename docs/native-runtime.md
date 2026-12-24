@@ -13,8 +13,8 @@ hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/60710777dd401b5d7846961d7ba6aebc6b7b0851).
-The GPL-3.0-or-later submodule, C++ reference and guest builder use `60710777`.
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/409148180bd899feae6a7394d98bbe96addc552f).
+The GPL-3.0-or-later submodule, C++ reference and guest builder use `40914818`.
 The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
 The [December 20 reference update](https://github.com/tiann/iDroid/compare/ab9709aa20dbaf95ee869b212f636d0078855cc0...60710777dd401b5d7846961d7ba6aebc6b7b0851)
 ports the applicable upstream kernel, GPU host, host bridge, DNS bridge, and `fwprep` changes to OneiOS. Its [port notes](port-handoff/idroid-225b97ce.md)
@@ -81,6 +81,18 @@ timers in 256 occupied slots went from 174.8 to 10.3 ns per scan.
 With all 256 timers armed it went from 339.8 to 194.1 ns. This excludes
 registration, thread wakeups and delivery. The workload is synthetic.
 
+A follow-up thermal and CPU/GPU efficiency pass ([ikernel-thermal-efficiency.md](port-handoff/ikernel-thermal-efficiency.md),
+host-tested only) sharded `shm` into 16 per-size-class locks with `MADV_REMOVE` tail
+reclaim for `>= 64 KiB` blocks, replaced raw spinlocks and `sched_yield()` loops with
+futex locks, eliminated redundant `lstat()` and `/proc/self/maps` walks, ported O(1)
+`kevent`/`ipc`/`sysctl` hot paths and upstream QoS/jetsam/GPU-host (`rvg-compile-*`
+`nice +4`, ADPF `#4390`, `DisplayPace` `#4240`, O(1) display events `#3107`) updates,
+demand-gated `PowerMode::On` SSC sensors, fixed `kgsl_boost` 20 Hz PMIC reads and
+`scanout_link`/`strips` leaks, enabled Turnip disk shader cache across all devices,
+honored `clocks-top=oneui` in `ikernel` mode where configured, pruned 15 crash-loop
+and Apple Intelligence daemons (`p1-2-v32`), and time-weighted `soc_avg_c` in
+`oneios-log`.
+
 ## Code ownership after cutover
 
 | Component | Owner |
@@ -88,7 +100,7 @@ registration, thread wakeups and delivery. The workload is synthetic.
 | iOS process loading, Darwin ABI, Mach services, VM and threads | The separate Rust ikernel |
 | Device-specific Android HAL and hardware access | Existing Rust code in `runtime/bridges/` and the hardware-facing pieces extracted from `xnuhost` |
 | Session supervision, thermal guards and recovery to One UI | OneiOS, preserving `oneos/interface.md` |
-| GPU command processing and display | Reuse Metal/Turnip and OneiOS's hardware path where compatible; verify ownership and synchronization before enabling direct scanout |
+| GPU command processing and display | Default: Metal2Vulkan + Reims (`reims-graphics.bundle` + `ikernel-gpuhost`, `ikernel-gpu-engine=reims`); opt-in on Adreno 740/750 (SM8550/SM8650): `UniXNU/NativeMetal` direct KGSL `0x4147` backend inside `ikernel` (`ikernel-gpu-engine=nativemetal`, falls back to `reims` when unsupported or absent; host-tested only) |
 
 The driver service must not depend on a running XNU, guest vCPUs, or hosted
 guest memory. Start with small, typed control messages and explicit resource
@@ -423,6 +435,9 @@ must reuse the root without extracting the image again.
   OneiOS's, and no OneiOS CPU or GPU frequency ceiling. iOS processes allocate Linux RAM on demand just as a OneOS
   Android GSI does; the switch retains `ram-session-reserve` for the return path. Logged at start as
   `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=RMiB realtime=on|off`.
+- The standalone Rust `ikernel` accepts optional [per-program CPU lists](port-handoff/idroid-exec-cores.md)
+  through `--p-cores` and `--e-cores`. Both lists are empty by default. The switch supplies neither option.
+  The existing SpringBoard touch boost stays within the program's allowed CPUs.
 - **Bounded realtime (`ikernel_host/realtime.rs`):** threads that iOS itself marks realtime may enter `SCHED_FIFO`
   priorities `1..=40` under `RLIMIT_RTPRIO=40`, `RLIMIT_RTTIME` (200 ms soft / 1 s hard), and `RLIMIT_NICE=-8`, with
   `CAP_SYS_NICE` dropped before `exec`. Linux kernel RT throttling (`/proc/sys/kernel/sched_rt_runtime_us`) is read and
@@ -603,6 +618,17 @@ at most 200 ms. Other kills are unchanged. The addresses are those of the shared
 Host-tested only, not booted. Proof lines: `ikernel: pid N (PATH) hangs, iOS's watchdog ends it: REASON`, then
 `ikernel: thread N (PATH pid N): in a call pc ...` and its `frame` lines.
 
+### Bounded diagnostic formatting
+
+[iDroid #4160](https://github.com/tiann/iDroid/commit/0f67e7b4) also applies to the native trap
+backtrace. The stack buffer cursor advances only by the bytes actually written. Truncation
+or a formatting error ends the line at a valid terminator without allocating. The
+`diagnostic_fragments` host test checks truncation, errors and a full buffer. Phone not booted.
+
+The same cursor bounds apply to Mach message string fragments, numeric XPC values
+and hexadecimal error fields ([iDroid #4161](https://github.com/tiann/iDroid/commit/f21924e6)).
+The existing trap logging gate, line limits and message delivery behavior are unchanged.
+
 ### Call services and BackBoard startup
 
 On S24 Ultra Boot 36 (24B156), the first BackBoard process exited with host signal 6
@@ -626,6 +652,21 @@ and built with `oneios-tool build ikernel rust`. Not booted. Update only
 alongside the Chrono wake, then verify the same call services process survives
 first scanout. A timeout or interruption logs `callservicesd startup: bounded fallback`.
 A launch after worker startup skips the wait and logs neither line.
+
+### Phone app that opens blank or ignores taps
+
+On an SM-S918B (24C69, 2026-12-22) with `native-cellular=1` and no usable SIM, the Phone app opened blank. Its main
+thread waited for `callservicesd`, which waited for `identityservicesd`. That waited for `ctkd`, which aborted about
+every ten seconds with `Unexpected aks_key_type 0`. CommCenter waited for `identityservicesd` too.
+
+AppleKeyStore selector 43 carries every operation on a SEP reference key. iKernel answered it with success and an
+empty reply, so CryptoTokenKit got a key of type 0. There is no SEP here, so on the phone profiles iKernel now
+answers `kIOReturnUnsupported`. This supplies no hardware key and does not establish Apple Account sign-in.
+
+The contributor reported on the SM-S918B with the v0.1.114-based branch: no `aks_key_type` abort in the first two
+minutes, and the Phone app drew its keypad. This backport has not been booted on a phone. The
+`serve_version_and_user_clients` unit test covers the unsupported reply and checks the existing keybag operations.
+Calls, SMS and mobile data were not tested.
 
 ### Always-On Display on existing V54 and V68 registries
 

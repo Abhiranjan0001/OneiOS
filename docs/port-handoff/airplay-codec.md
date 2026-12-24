@@ -149,6 +149,107 @@ latency still needs a receiver test.
 For rollback use the matching pre-test iKernel and encoder from
 `phone ikernel backup`. Keep the active image and guest data intact.
 
+### Receiver reports of missing slices
+
+[iDroid's mirroring change](https://github.com/tiann/iDroid/commit/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1)
+identifies a second kind of recovery request. When a receiver loses part
+of a picture, `avconferenced` can send the first macroblock of each slice
+it kept in `EncoderFirstMbInRecvSlices`. Even an empty list is a request.
+OneiOS previously ignored the field. The older S24 Ultra recordings above
+do not identify which options the sender supplied.
+
+The [native VideoToolbox driver](../../runtime/ikernel/src/codec.rs)
+now asks the existing MediaCodec session for a whole independent picture.
+It coalesces requests while one is pending and asks again if the encoder
+returns a predicted picture. HEVC can start again at a clean random-access
+picture (CRA). AVC reference restoration still needs an IDR. The encoded
+sample determines `DependsOnOthers` and `NotSync`, so a request alone cannot
+turn a dependent picture into a sync sample. The sender can still update
+the bitrate without reopening the encoder.
+
+Host-tested only, phone not booted. Run
+`runtime/ikernel/test-host.sh codec:: -- --test-threads=4`.
+The regression failed before the fix. The new HEVC test submits six pictures
+through the guest queue and a mock codec socket. It checks a live bitrate
+change, an ignored request, a successful retry, another loss and a return
+to normal inter frames. The host receives the correct luma and interleaved
+chroma bytes from a padded video-range red surface. The separate AVC test
+still exercises BGRA conversion, format changes and completion. These tests
+do not establish that an AirPlay receiver plays the stream or that ReplayKit
+saves a playable recording.
+
+### Negotiated HEVC frames
+
+[iDroid's receiver notes](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/guest/airplay/README.md)
+also describe a cause of black video. If the two ends negotiate features,
+the receiver reads and removes the final byte as field flags. Omitting it
+can cost the picture its last byte.
+
+When the host offers HEVC, the native bridge advertises that encoder to
+`/usr/libexec/avconferenced` under the identifier VideoProcessing requests.
+This client can set `NegotiationDetails` on its HEVC session. An empty
+string, `FLS` alone or a non-string clears the flags. A nonempty feature
+list enables a zero flags byte, meaning no additional fields. Each submitted
+frame keeps the setting it had at submission. Only the last NAL unit gains
+the byte, and both its length and the sample size include it.
+
+The same host test runs a common six-picture sequence through the AVConference
+and ReplayKit client paths. It checks the advertised identifiers, property
+updates, a two-slice picture, the end of negotiation and the original
+ReplayKit bytes. HEIC tiles, AVC sessions and clients outside AVConference
+retain their existing framing. Host-tested only, phone not booted.
+
+### Screen rate and keyframes
+
+The [iDroid screen sender](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/guest/camera/encoder.m)
+starts at 60 fps and 10 Mbit/s. A host regression reproduced both
+properties reading back as zero on OneiOS. The helper then chose its own
+30 fps rate and a periodic keyframe every two seconds.
+
+AVConference HEVC now reads and opens at the screen rate until the sender
+provides its own. Zero or invalid fps leaves the last usable rate in place.
+The live bitrate still follows guest changes and the tighter data rate cap.
+The [Android encoder](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/app/src/dev/idroid/panel/VideoEncoderLink.java)
+requests CBR and no B frames. The native bridge uses the same requests.
+For video-range NV12 and HD BGRA converted to NV12, it asks for BT.709 SDR,
+zero encoder latency, real-time codec priority and a
+[negative keyframe interval](https://developer.android.com/reference/android/media/MediaFormat#KEY_I_FRAME_INTERVAL).
+This leaves refreshes to the sender. A positive guest interval is counted
+in submitted frames, including a change made after the session opened.
+Guest all-intra mode at open, P010, full-range input and SD BGRA keep
+their previous interval and color handling.
+
+If the vendor rejects CBR, the helper tries VBR with the same screen
+settings before falling back to ordinary streaming. No second device,
+codec process or per-frame format conversion was added. Host tests exercise
+the guest defaults, a two-frame interval and its removal, the two OPEN
+messages, and vendor retry parameters. The nine AVConference pictures
+and six ReplayKit pictures use a mock codec. Phone not booted.
+
+### HEVC format descriptions
+
+The native encoder advertised 8-bit luma and chroma even when the coded
+picture was Main 10. A host test using an x265 stream reproduced
+`f8 f8` at offsets 17 and 18 in `hvcC` where the file used `fa fa`.
+The old phone logs do not establish whether this affected a receiver.
+
+The guest now reads the HEVC sequence parameter set from the encoder
+when creating a format description. It preserves the coded chroma format,
+both bit depths, temporal layer count and nesting flag. This also handles
+a P010 session that the vendor actually encoded in 8 bits. AVC and HEVC
+share a bounded header reader that skips emulation prevention bytes.
+An incomplete header or a parameter set too large for its length field
+fails the description instead of sending a malformed sample.
+
+Run `runtime/ikernel/test-host.sh -- codec::`. The mock encoder uses the
+parameter sets from 128×128 Main and 96×96 Main 10 test streams. The tests
+compare the entire description in the guest replies with the corresponding
+records from [FFmpeg](https://ffmpeg.org/doxygen/trunk/hevc_8c_source.html).
+Two additional 192×108 streams exercised cropping. With the rebuilt
+records in all four MP4s, FFmpeg decoded all 24 frames with the same pixel
+hashes as the source streams. These synthetic videos test the format
+description only. No vendor encoder or receiver was involved.
+
 ## Phone verification
 
 Stage the rebuilt native runtime with matching `bin/ikernel`,
@@ -159,7 +260,8 @@ Collect the host and guest logs for the same session.
 
 - Look for `codec: session N open: encode` at the negotiated dimensions
   and `requested ... bps=... fps=... gop=...`. Zero rates or `None`
-  mean helper defaults.
+  mean helper defaults. `gop=Some(4294967294)` identifies sender-timed
+  HEVC mirroring. These are requests, not proof of vendor acceptance.
 - Compare `closed: encode ... fed ..., coded ..., sync requests ..., bitrate changes ...`
   with `ikernel: codec: encode session N closed: delivered ..., IDR ..., failed ...`.
   Coded packets can include parameter sets. Delivered counts guest-acknowledged
@@ -167,3 +269,6 @@ Collect the host and guest logs for the same session.
   Expect sustained delivery, at least one IDR, and zero failures.
 - Verify moving video and recovery on the receiver. A warm-up, an open
   session, or a sync request alone cannot prove playback.
+- Separately record a moving screen with distinct red and blue regions.
+  Stop recording, open the result in Photos and check color, duration,
+  motion and audio. Repeat with microphone input enabled and disabled.

@@ -60,6 +60,8 @@ pub enum GpuPart {
     Record,
     Driver,
     Bundle,
+    BundleMac,
+    NativeMetal,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -75,6 +77,9 @@ pub enum GuestPart {
     Installer,
     Tests,
     Netbench,
+    AudioMac,
+    DnsMac,
+    MacInput,
 }
 
 const V54_PARTS: [GuestPart; 7] = [
@@ -100,10 +105,10 @@ pub struct Args {
     /// Leave a target out (repeatable)
     #[arg(long, value_enum)]
     skip: Vec<Target>,
-    /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle; default: all)
+    /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac,native-metal; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench; default: all)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
@@ -192,7 +197,7 @@ fn jobs() -> Result<usize> {
 }
 
 /// Match the external/ikernel-oneios gitlink. The GPU manifests come from this same revision.
-pub(crate) const IDROID_COMMIT: &str = "60710777dd401b5d7846961d7ba6aebc6b7b0851";
+pub(crate) const IDROID_COMMIT: &str = "b39c8ec716758af8b3411661f9b7532823b4cc27";
 pub(crate) const IDROID_URL: &str = "https://github.com/tiann/iDroid";
 
 /// Prefer an explicit mirror, then the submodule, shared reference clone and the build cache.
@@ -745,6 +750,91 @@ fn validate_bundle(bundle: &Path) -> Result<()> {
     Ok(())
 }
 
+const NATIVEMETAL_BUNDLE: &str = "lib/guest/NativeAdrenoMetal.bundle";
+const NATIVEMETAL_RECORD: &str = "lib/guest/NativeAdrenoMetal.build.json";
+
+/// Verify that a staged runtime carries a verified UniXNU/NativeMetal bundle alongside Reims so
+/// users can switch freely between `ikernel-gpu-engine=reims` (default) and `nativemetal`.
+pub(crate) fn validate_nativemetal_bundle(stage: &Path) -> Result<()> {
+    let bundle = stage.join(NATIVEMETAL_BUNDLE);
+    let record = stage.join(NATIVEMETAL_RECORD);
+    for rel in ["NativeAdrenoMetal", "Info.plist", "oneios-target"] {
+        let path = bundle.join(rel);
+        if !path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Err(format!(
+                "--with-ikernel requires {} (build UniXNU/NativeMetal with `oneios-tool build guest metal` or `oneios-tool build ikernel gpu --gpu-parts native-metal`)",
+                path.display()
+            ));
+        }
+    }
+    if !record.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Err(format!("--with-ikernel requires {}", record.display()));
+    }
+    let root = oneios_json::read(&record.to_string_lossy())
+        .map_err(|e| format!("{}: invalid build record ({e})", record.display()))?;
+    let has_unixnu =
+        oneios_json::select(&root, "sources.UniXNU-NativeMetal").ok().is_some_and(|items| !items.is_empty());
+    let has_m2v = oneios_json::select(&root, "sources.metal2vulkan").ok().is_some_and(|items| !items.is_empty());
+    if !has_unixnu || has_m2v {
+        return Err(format!(
+            "--with-ikernel requires UniXNU/NativeMetal in {} (not legacy metal2vulkan)",
+            record.display()
+        ));
+    }
+    Ok(())
+}
+
+fn metal_dir_has_nativemetal() -> bool {
+    let Some(dir) = std::env::var_os("METAL_DIR").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let dir = PathBuf::from(dir);
+    let record = dir.join("NativeAdrenoMetal.build.json");
+    let bundle = dir.join("NativeAdrenoMetal.bundle");
+    if !bundle.join("NativeAdrenoMetal").is_file()
+        || !bundle.join("Info.plist").is_file()
+        || !bundle.join("oneios-target").is_file()
+        || !record.is_file()
+    {
+        return false;
+    }
+    let Ok(root) = oneios_json::read(&record.to_string_lossy()) else {
+        return false;
+    };
+    let has_unixnu =
+        oneios_json::select(&root, "sources.UniXNU-NativeMetal").ok().is_some_and(|items| !items.is_empty());
+    let has_m2v = oneios_json::select(&root, "sources.metal2vulkan").ok().is_some_and(|items| !items.is_empty());
+    has_unixnu && !has_m2v
+}
+
+fn stage_nativemetal_from_dir(dir: &Path, out: &Path) -> Result<()> {
+    let dest_bundle = out.join(NATIVEMETAL_BUNDLE);
+    let dest_record = out.join(NATIVEMETAL_RECORD);
+    if dest_bundle.join("NativeAdrenoMetal").is_file() && dest_record.is_file() {
+        return Ok(());
+    }
+    let candidates = [
+        (
+            dir.join("gpu/nativemetal/NativeAdrenoMetal.bundle"),
+            dir.join("gpu/nativemetal/NativeAdrenoMetal.build.json"),
+        ),
+        (dir.join(NATIVEMETAL_BUNDLE), dir.join(NATIVEMETAL_RECORD)),
+    ];
+    for (src_bundle, src_record) in candidates {
+        if !src_bundle.join("NativeAdrenoMetal").is_file() || !src_record.is_file() {
+            continue;
+        }
+        if dest_bundle.exists() && src_bundle.canonicalize().ok() == dest_bundle.canonicalize().ok() {
+            return Err("IKERNEL_DIR and runtime output must be different directories".into());
+        }
+        copy_bundle_dir(&src_bundle, &dest_bundle)?;
+        copy_into_place(&src_record, &dest_record, 0o644)?;
+        println!("build ikernel: {}", dest_bundle.display());
+        return validate_nativemetal_bundle(out);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_gpu_stack(stage: &Path) -> Result<()> {
     for (_, dest) in gpu_files() {
         let path = stage.join(dest);
@@ -821,6 +911,7 @@ fn stage_gpu_stack_from_dir(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         fs::set_permissions(&dest_record, fs::Permissions::from_mode(0o644))
             .map_err(|e| format!("{}: {e}", dest_record.display()))?;
     }
+    stage_nativemetal_from_dir(dir, out)?;
     validate_gpu_stack(out)
 }
 
@@ -889,6 +980,31 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+fn stage_mac_guest(dir: &Path, out: &Path) -> Result<()> {
+    let raw_src = dir.join("guest-mac");
+    let staged_src = dir.join(pack::MAC_GUEST);
+    let source = if raw_src.is_dir() {
+        raw_src
+    } else if staged_src.is_dir() {
+        staged_src
+    } else {
+        return Ok(());
+    };
+    let files = pack::mac_guest_files_in(&source);
+    if files.is_empty() {
+        return Ok(());
+    }
+    pack::check_mac_guest(&source).map_err(|e| match e {
+        pack::Stop::Failed(s) | pack::Stop::Refused(s) => s,
+    })?;
+    let dest = out.join(pack::MAC_GUEST);
+    for (name, mode) in files {
+        copy_into_place(&source.join(name), &dest.join(name), mode)?;
+        println!("build ikernel: {}", dest.join(name).display());
+    }
+    Ok(())
+}
+
 pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path) -> Result<()> {
     for bin in ["ikernel", "ikernel-gpuhost"] {
         let src = ikernel_dir.join("bin").join(bin);
@@ -903,22 +1019,19 @@ pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path
         println!("build ikernel: {}", dest.display());
     }
     stage_gpu_stack_from_dir(root, ikernel_dir, out)?;
-    stage_native_guest(root, ikernel_dir, out)
+    stage_native_guest(root, ikernel_dir, out)?;
+    stage_mac_guest(ikernel_dir, out)
 }
 
 pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
     if let Some(dir) = std::env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()) {
         return stage_runtime_from_dir(root, Path::new(&dir), out);
     }
-    let ctx = Ctx::new(
-        root,
-        root.join("out/ikernel"),
-        jobs()?,
-        None,
-        vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle],
-        runtime_guest_parts(),
-        false,
-    );
+    let mut gpu_parts = vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle];
+    if !metal_dir_has_nativemetal() {
+        gpu_parts.push(GpuPart::NativeMetal);
+    }
+    let ctx = Ctx::new(root, root.join("out/ikernel"), jobs()?, None, gpu_parts, runtime_guest_parts(), false);
     for bin in ["ikernel", "ikernel-gpuhost"] {
         build_and_stage_port(&ctx, bin)?;
     }
@@ -1665,6 +1778,40 @@ mod tests {
         assert!(is_ws2);
         assert_eq!(ws_manifest, dir.join("tools/oneios-tool/Cargo.toml"));
         assert_eq!(ws_dir, dir.join("tools/oneios-tool"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_gpu_and_guest_parts_parse_and_stage_mac_guest_is_optional() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct T {
+            #[command(flatten)]
+            a: Args,
+        }
+        let parsed = T::try_parse_from([
+            "x",
+            "gpu",
+            "guest",
+            "--gpu-parts",
+            "bundle-mac",
+            "--guest-parts",
+            "audio-mac,dns-mac,mac-input",
+        ])
+        .unwrap();
+        assert_eq!(parsed.a.gpu_parts, [GpuPart::BundleMac]);
+        assert_eq!(parsed.a.guest_parts, [GuestPart::AudioMac, GuestPart::DnsMac, GuestPart::MacInput]);
+
+        // Absent guest-mac/ succeeds cleanly on Linux-only builds and never touches lib/guest/.
+        let dir = std::env::temp_dir().join(format!("oneios-stage-mac-guest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let out = dir.join("out");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        stage_mac_guest(&src, &out).unwrap();
+        assert!(!out.join(pack::MAC_GUEST).exists());
+        assert!(!out.join("lib/guest").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

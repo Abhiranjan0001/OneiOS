@@ -219,11 +219,9 @@ pub fn parse_dt(b: &[u8]) -> Result<DtNode> {
             let name = cstr(&entry[..32]);
             let raw_length = u32::from_le_bytes(entry[32..].try_into().unwrap());
             let length = (raw_length & 0x7fffffff) as usize;
-            let value = take(b, length)?.to_vec();
+            let value = take(b, (length + 3) & !3)?[..length].to_vec();
             let placeholder = raw_length & 0x80000000 != 0;
             n.props.push(DtProp { name, value, placeholder });
-            // The reference only requires the padding if another field follows.
-            *b = &b[((4 - length % 4) % 4).min(b.len())..];
         }
         for _ in 0..nchildren {
             n.children.push(node(b, depth + 1)?);
@@ -476,7 +474,7 @@ impl IdentityProfile {
 }
 
 // Values iBoot would fill in from syscfg; anything else left as a placeholder is dropped.
-fn default_fill(name: &str) -> Option<Vec<u8>> {
+pub(crate) fn default_fill(name: &str) -> Option<Vec<u8>> {
     match name {
         "serial-number" => Some(b"F2LXJ0NN0D27\0".to_vec()),
         "mlb-serial-number" => Some(b"C07D27000000000AB\0".to_vec()),
@@ -1465,10 +1463,10 @@ pub fn make_registry(devicetree: &Path, out: &Path, camera: bool) -> Result<()> 
     write_file(out, &serialize_registry(&node_value(&reg)), 0o644)
 }
 
-pub const REGISTRY_VERSION: &str = "8\n";
-pub const WATCH_REGISTRY_VERSION: &str = "3.2\n";
-pub const MAC_REGISTRY_VERSION: &str = "mac-2\n";
-pub const PAD_REGISTRY_VERSION: &str = "2\n";
+pub const REGISTRY_VERSION: &str = "9\n";
+pub const WATCH_REGISTRY_VERSION: &str = "3.3\n";
+pub const MAC_REGISTRY_VERSION: &str = "mac-4\n";
+pub const PAD_REGISTRY_VERSION: &str = "3\n";
 
 fn stamp_for(dt: &DtNode) -> &'static str {
     let model = dt.prop("model").unwrap_or_default();
@@ -1492,43 +1490,61 @@ pub const REGISTRY_TREE: &str = "DeviceTree";
 // kept device tree, from a downloaded tree, or by updating the battery service in place.
 pub fn refresh_registry(root: &Path, tree: &Path) -> Result<bool> {
     let dir = root.join(REGISTRY_DIR);
-    let stamp_res = read_file(dir.join(REGISTRY_STAMP));
-    let (stamp, stamp_ok) = match stamp_res {
-        Ok(b) => (b, true),
-        Err(e) if e.is_not_exist() => (Vec::new(), false),
+    let stamp = match read_file(dir.join(REGISTRY_STAMP)) {
+        Ok(b) => b,
+        Err(e) if e.is_not_exist() => Vec::new(),
         Err(e) => return Err(e),
     };
-    match read_device_tree(&dir.join(REGISTRY_TREE)) {
-        Ok((dt, _)) => {
-            if stamp == stamp_for(&dt).as_bytes() {
-                return Ok(false);
-            }
-            write_registry(&dir, &dt, None)?;
-            Ok(true)
+    // A stamp can survive a missing or truncated registry after an interrupted update.
+    let current = crate::registry_migrate::read_registry(&dir.join(REGISTRY_FILE));
+    let valid = current.is_ok();
+    let retained = read_device_tree(&dir.join(REGISTRY_TREE));
+    let version = match &retained {
+        Ok((dt, _)) => stamp_for(dt),
+        Err(e) if e.is_not_exist() && stamp.starts_with(b"mac-") => MAC_REGISTRY_VERSION,
+        Err(_) => REGISTRY_VERSION,
+    };
+    if valid && stamp == version.as_bytes() {
+        return Ok(false);
+    }
+    // This generation only invalidates old answers. Preserve a valid registry
+    // customised by sync-v54 or the camera installer, including its service IDs.
+    let only_cache = matches!(
+        (stamp.as_slice(), version),
+        (b"8\n", REGISTRY_VERSION) | (b"2\n", PAD_REGISTRY_VERSION) | (b"3.2\n", WATCH_REGISTRY_VERSION)
+    );
+    if valid && version == MAC_REGISTRY_VERSION && matches!(stamp.as_slice(), b"mac-2\n" | b"mac-3\n") {
+        let mut tree = current?;
+        if crate::macos::repair_volume_uuids(&mut tree) {
+            write_registry_and_stamp(&dir, &tree, version)?;
+        } else {
+            write_file_atomic(dir.join(REGISTRY_STAMP), version.as_bytes())?;
         }
-        Err(kept_err) => {
-            if stamp_ok && stamp == REGISTRY_VERSION.as_bytes() {
-                return Ok(false);
-            }
-            if !tree.as_os_str().is_empty() {
-                install_registry(root, tree)?;
-                return Ok(true);
-            }
-            if !kept_err.is_not_exist() {
-                return Err(kept_err.wrap("read retained device tree"));
-            }
-            match stamp.as_slice() {
+    } else if valid && only_cache {
+        write_file_atomic(dir.join(REGISTRY_STAMP), version.as_bytes())?;
+    } else {
+        match retained {
+            Ok((dt, _)) => write_registry(&dir, &dt, None)?,
+            Err(_) if !tree.as_os_str().is_empty() => install_registry(root, tree)?,
+            Err(err) if !err.is_not_exist() => return Err(err.wrap("read retained device tree")),
+            Err(_) if !valid => return Err(errorf!("registry.bin missing or invalid without a device tree")),
+            Err(_) => match stamp.as_slice() {
                 b"" | b"1\n" | b"2\n" | b"3\n" | b"4\n" | b"5\n" | b"6\n" | b"7\n" => {
                     crate::registry_migrate::migrate_registry(&dir)?;
-                    Ok(true)
                 }
-                _ => Err(errorf!(
-                    "cannot migrate registry version {} without its device tree",
-                    quote(&String::from_utf8_lossy(&stamp))
-                )),
-            }
+                _ => {
+                    return Err(errorf!(
+                        "cannot migrate registry version {} without its device tree",
+                        quote(&String::from_utf8_lossy(&stamp))
+                    ))
+                }
+            },
         }
     }
+    if let Err(err) = crate::identity::invalidate_mobilegestalt_cache(root) {
+        eprintln!("fwprep: could not clear stale MobileGestalt cache: {err}");
+    }
+    Ok(true)
 }
 
 // install_registry makes the root's registry from the device tree, and keeps the tree and
@@ -1595,6 +1611,53 @@ mod tests {
         b.extend_from_slice(&u32(12));
         b.extend_from_slice(b"device-tree\0");
         b
+    }
+
+    #[test]
+    fn final_device_tree_property_requires_alignment_padding() {
+        let mut tree = tiny_tree();
+        for length in 9..=12 {
+            tree[40..44].copy_from_slice(&(length as u32 | 0x8000_0000).to_le_bytes());
+            let parsed = parse_dt(&tree).unwrap();
+            assert_eq!(parsed.props[0].value.len(), length);
+            assert!(parsed.props[0].placeholder);
+            assert!(parse_dt(&tree[..tree.len() - 1]).is_err());
+        }
+    }
+
+    #[test]
+    fn clear_gestalt_only_after_successful_registry_refresh() {
+        let root = TempDir::new();
+        let dir = root.join(REGISTRY_DIR);
+        let tree = root.join("source");
+        write_file(&tree, &tiny_tree(), 0o644).unwrap();
+        let caches = [
+            root.join(crate::identity::MOBILEGESTALT_CACHE_REL),
+            root.join("private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist"),
+        ];
+        for cache in &caches {
+            mkdir_all(cache.parent().unwrap(), 0o755).unwrap();
+            write_file(cache, b"stale", 0o644).unwrap();
+        }
+        assert!(refresh_registry(root.path(), Path::new("")).is_err());
+        assert!(caches.iter().all(|p| p.exists()));
+        assert!(refresh_registry(root.path(), &tree).unwrap());
+        assert!(caches.iter().all(|p| !p.exists()));
+        for cache in &caches {
+            write_file(cache, b"fresh", 0o644).unwrap();
+        }
+        assert!(!refresh_registry(root.path(), Path::new("")).unwrap());
+        assert!(caches.iter().all(|p| p.exists()));
+        write_file(dir.join(REGISTRY_FILE), &[0; 64], 0o644).unwrap();
+        assert!(refresh_registry(root.path(), Path::new("")).unwrap());
+        crate::registry_migrate::read_registry(&dir.join(REGISTRY_FILE)).unwrap();
+        assert!(caches.iter().all(|p| !p.exists()));
+        let customised = node_value(&build_registry(&parse_dt(&tiny_tree()).unwrap(), true));
+        write_registry_and_stamp(&dir, &customised, "8\n").unwrap();
+        write_file(&caches[0], b"stale", 0o644).unwrap();
+        assert!(refresh_registry(root.path(), Path::new("")).unwrap());
+        assert!(!caches[0].exists());
+        assert_eq!(read_file(dir.join(REGISTRY_FILE)).unwrap(), serialize_registry(&customised));
     }
 
     #[test]

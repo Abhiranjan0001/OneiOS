@@ -19,6 +19,11 @@ on One UI's kernel:
 
 The image, the switch and the way back stay OneOS-shaped across both engines.
 
+In the native engine, [CarPlay touch](carplay.md#receiver-touch) travels from
+the guest's `airplayd` to `backboardd` through a shared reports queue.
+Its external IOHIDEventService is visible only for an attached receiver
+in an opted-in session.
+
 The native iPhone18,2 root and its APFS metadata disk can be selected
 together from a [verified full-firmware installation](native-runtime.md#staged-native-273-upgrade).
 The hosted image manifest still identifies the hosted XNU image. The
@@ -66,7 +71,7 @@ and [guest passcode state](native-runtime.md#native-iphone-passcode-state).
 | Cellular | `runtime/bridges/cell/`, `runtime/bridges/baseband/`, `runtime/ikernel/src/baseband.rs` | Native Takeover connects operating QMUX channels to the host Qualcomm radio. Firmware ownership requires a live NAS reply for the supported 24B156 cache. On a matched S25 Ultra the native session owns the [packet data fallback](cellular.md#s25-ultra-native-packet-data) across guest channel closes. Android data after return is unverified. The separate `wifi=cell` path shares an existing uplink over NAT. | [cellular.md](cellular.md#host-managed-modem-startup) |
 | Runtime package | `oneios-tool build package`, `.github/workflows/` | `oneios-runtime-<ver>-arm64.tar.zst` has xnuhost, phone helpers, a manifest and source-built hosted kernels when selected. With `--with-gunyah`, it also carries the Gunyah launcher, crosvm, EFI firmware and host modules. The optional guest kit adds EFI loaders, virtual hardware and a native kernel seed. The phone builds its own guest from pinned IPSW inputs and stages it separately. | [releases.md](releases.md), [Gunyah setup](gunyah.md#on-phone-setup-with-the-guest-kit) |
 | Opt-in Native VM + Project Treble path (`/dev/kvm` primary, `/dev/gunyah` workaround) | `kernel/build-native-vm.sh`, `oneios-tool build image`, `runtime/switches/`, `runtime/gunyah/`, `oneios-tool build runtime`, `oneios-tool build package` | Experimental opt-in native-EL1 virtio XNU + Project Treble (`hw-backend=auto\|treble`) VM acceleration (`vm-backend=auto\|kvm\|gunyah`, `bin/oneios-gunyah`): `/dev/kvm` primary for most unlocked Android phones (no Gunyah needed), `/dev/gunyah` workaround for unlocked/permissive Snapdragon devices. Off by default (`vm-backend=xnuhost` untouched for locked Galaxy S24 Ultra); **host-tested only — not yet booted on a phone**. | [gunyah.md](gunyah.md) |
-| ikernel mode (`xnuhost --mode ikernel`, Alpha) | `runtime/xnuhost/src/ikernel_host/`, `runtime/xnuhost/src/display.rs`, `runtime/ikernel/`, `runtime/ikernel-gpuhost/` | Opt-in fast native engine (`engine=ikernel`, default stays `engine=xnu`) based on the iDroid runtime: MIT `xnuhost` acts as session supervisor and `onebridges` / Project Treble hardware bridge for separate GPL `ikernel` and `ikernel-gpuhost` executables. Gives iOS all online CPUs, zero-swap Linux RAM (`memory.swap.max=0` / `swappiness=0`; the 8 GB Galaxy S24 Exynos reclaims into zram instead, [s24-exynos.md](s24-exynos.md)), no CPU/GPU caps, bounded realtime (`SCHED_FIFO` 1..40, `RLIMIT_RTTIME`, FIFO 50 return guard), hardware bridges (panel/120 Hz VRR, brightness/ALS, touch/keys/DT2W/AOD, S Pen, sensors, battery, torch, audio/volume, Wi-Fi, Bluetooth, Camera, GNSS, Baseband), and zero-copy DMA-BUF KMS scanout (`@oneios-scanout`). **Alpha; S24 Ultra phone-booted (in active parity validation)**. | [native-runtime.md](native-runtime.md), [booter.md](booter.md) 2.10, [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md) |
+| ikernel mode (`xnuhost --mode ikernel`, Alpha) | `runtime/xnuhost/src/ikernel_host/`, `runtime/xnuhost/src/display.rs`, `runtime/ikernel/`, `runtime/ikernel-gpuhost/` | Opt-in fast native engine (`engine=ikernel`, default stays `engine=xnu`) based on the iDroid runtime: MIT `xnuhost` acts as session supervisor and `onebridges` / Project Treble hardware bridge for separate GPL `ikernel` and `ikernel-gpuhost` executables. Gives iOS all online CPUs, zero-swap Linux RAM (`memory.swap.max=0` / `swappiness=0`; the 8 GB Galaxy S24 Exynos reclaims into zram instead, [s24-exynos.md](s24-exynos.md)), no CPU/GPU caps, bounded realtime (`SCHED_FIFO` 1..40, `RLIMIT_RTTIME`, FIFO 50 return guard), hardware bridges (panel/120 Hz VRR, brightness/ALS, touch/keys/DT2W/AOD, S Pen, sensors, battery, torch, audio/volume, Wi-Fi, Bluetooth, Camera, GNSS, Baseband), and zero-copy DMA-BUF KMS scanout (`@oneios-scanout`). The DRM path now keeps a KMS-native OneiOS progress splash visible until the first guest frame. Also supports standalone macOS roots on Galaxy S24 Ultra with landscape DRM rotation, trackpad/touch-mouse input, and hotplugged USB/BT keyboard and mouse forwarding ([macos-ikernel.md](macos-ikernel.md), **host-tested only**). **iOS Alpha; S24 Ultra phone-booted (in active parity validation)**. | [native-runtime.md](native-runtime.md), [macos-ikernel.md](macos-ikernel.md), [booter.md](booter.md) 2.10, [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md) |
 | OneOS fork | `akshaynexus/OneOS`, branch `oneios` | The "iOS 27 (OneiOS)" card (S24 Ultra only): downloads the runtime, imports and verifies the image set, Hardware checks, and the session scripts: arm the way back, stop zygote, start xnuhost and the display helper, return in place or by reboot. | [oneos/interface.md](../oneos/interface.md), the fork's `docs/oneios.md` |
 
 ## The runtime's code
@@ -115,12 +120,15 @@ today's behaviour), S25 Ultra, S25, S26 Ultra, A56 and
 A55. An entry holds only settings that already exist as options (an xnuhost setting `config.rs` merges as a device
 default, or an environment variable a bridge reads), and goes under every explicit setting: the command line > the
 image set's `xnuhost.conf` > the table > the built-in default. `host-device=NAME` forces an entry, `host-device=none`
-turns detection off; an unknown phone keeps today's defaults. xnuhost logs one `host: ...` line at its start (the
+turns detection off. With a complete, unmatched Android model and codename, the runtime generates an untested
+profile in memory for the session. It picks the vendor backend, reads the panel and GPU nodes and requires
+iKernel, DRM and a hardware Metal device. Only incomplete identities reach the chipset fallback.
+The trial creates no host row or Android ROM profile. xnuhost logs one `host: ...` line at its start (the
 entry, the property that matched, each default taken or not); the bridges' ctl tools and `oneios-tool phone status`
 use the same table (oneios-tool's copy, `crates/oneios-phone/src/host.rs`, is checked against the bridges' by a test). A new phone is a new table row plus its
 record, never a fork: [hardware.md](hardware.md) 7h has the table, what is marked unverified per phone, and the tests.
-A row may also allow the opt-in Android takeover (`takeover: true`: the S24 Ultra and the S26 Ultra), which
-`xnuhost --host-info` tells the OneOS switch before it stops anything.
+The `takeover` flag records whether takeover was tested. The switch checks
+`xnuhost --host-info` before it stops anything and warns for untested phones.
 
 ## Two session modes: hosted (the default) and the opt-in Android takeover
 

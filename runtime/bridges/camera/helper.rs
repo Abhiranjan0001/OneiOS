@@ -7,6 +7,9 @@
 //! ```text
 //!   oneios-camera FD [BACKEND]     FD: a SOCK_SEQPACKET to xnuhost (crate::msg)
 //!                                  BACKEND: auto (default), ndk, hal, test; or $ONEIOS_CAMERA_BACKEND
+//!   oneios-camera --sensor-stand-in PID
+//!                                  the session's ISensorManager/default stand-in (a helper starts it where
+//!                                  libIRTA.so needs a gyroscope); it ends with xnuhost PID
 //! ```
 //!
 //! It starts and ends with the session: it exits when its socket closes or on SIGTERM, and it dies with xnuhost
@@ -92,6 +95,10 @@ fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) {
 /// The helper's main: its exit code.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
+    // The session's sensor service (the gyroscope that libIRTA needs), started by a helper: backend_hal::ffi.
+    if args.get(1).map(String::as_str) == Some("--sensor-stand-in") {
+        return crate::backend_hal::sensor_stand_in_main(args.get(2).map_or(0, |pid| atoi(pid)));
+    }
     if args.len() < 2 {
         eprintln!("usage: oneios-camera FD [auto|ndk|hal|test]   (started by xnuhost; camctl tries it by hand)");
         return 2;

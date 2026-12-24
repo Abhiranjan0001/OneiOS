@@ -2,7 +2,7 @@
 
 //! kernel/main.cpp. ikernel: runs one iOS program from the firmware root with this process as its kernel.
 //!
-//!   ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
+//!   ikernel --root DIR [--casefold-volume PATH] [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--p-cores PROGRAMS] [--e-cores PROGRAMS] /guest/path [args...]
 //!   ikernel --root DIR --check-root
 //!
 //! Rust port of iDroid's kernel/ (tiann/iDroid 2340844). See PORTING.md. One module per kernel/ file.
@@ -34,6 +34,8 @@ mod codec;
 mod codesign;
 mod commpage;
 mod darwin;
+mod device_id;
+mod diskimage;
 mod exec_target;
 mod features;
 mod fsevents;
@@ -52,12 +54,15 @@ mod jailbreak;
 mod kevent;
 mod loader;
 mod lock;
+mod lse_stub;
 mod mach;
 mod macho;
 mod memobj;
 mod mig;
+mod nativemetal;
 mod pacga;
 mod path;
+mod plain_forms;
 mod proc;
 mod qos;
 mod regions;
@@ -75,17 +80,80 @@ mod wifi;
 /// namespace idroid { char g_exe_path[1024]; }
 pub static g_exe_path: global::Global<[u8; 1024]> = global::Global::new([0; 1024]);
 
-/// Records the active panel shape (`"{width}x{height}@{scale}\n"`) in `<parent-of-root>/display-mode`
+/// Boot-time HID device descriptor parsed from `--keyboard`, `--mouse`, or `--gamepad`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BootHidDevice {
+    pub present: bool,
+    pub vendor: i32,
+    pub product: i32,
+    pub flags: i32,
+    pub uuid: String,
+    pub name: String,
+}
+
+pub const K_BOOT_KEYBOARDS: usize = 8;
+pub const K_BOOT_MICE: usize = 8;
+pub const K_BOOT_GAMEPADS: usize = 4;
+
+#[derive(Default)]
+pub struct BootCliOptions {
+    pub keyboards: [BootHidDevice; K_BOOT_KEYBOARDS],
+    pub mice: [BootHidDevice; K_BOOT_MICE],
+    pub gamepads: [BootHidDevice; K_BOOT_GAMEPADS],
+    pub panel_socket: Option<String>,
+    pub audio_socket: Option<String>,
+    pub gpu_only: Vec<String>,
+}
+
+static BOOT_CLI: std::sync::Mutex<Option<BootCliOptions>> = std::sync::Mutex::new(None);
+
+pub fn with_boot_cli<R>(f: impl FnOnce(&BootCliOptions) -> R) -> R {
+    let mut guard = BOOT_CLI.lock().unwrap_or_else(|e| e.into_inner());
+    let opts = guard.get_or_insert_with(BootCliOptions::default);
+    f(opts)
+}
+
+fn with_boot_cli_mut<R>(f: impl FnOnce(&mut BootCliOptions) -> R) -> R {
+    let mut guard = BOOT_CLI.lock().unwrap_or_else(|e| e.into_inner());
+    let opts = guard.get_or_insert_with(BootCliOptions::default);
+    f(opts)
+}
+
+fn truncate_utf8(bytes: &[u8], max_len: usize) -> String {
+    let mut len = bytes.len().min(max_len);
+    while len > 0 && (bytes[len - 1] & 0xc0) == 0x80 && core::str::from_utf8(&bytes[..len]).is_err() {
+        len -= 1;
+    }
+    while len > 0 && core::str::from_utf8(&bytes[..len]).is_err() {
+        len -= 1;
+    }
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
+}
+
+/// Records the active panel shape and artwork variant in `<parent-of-root>/display-mode`
 /// and drops MobileGestalt's screen-geometry caches whenever the shape changes (iDroid #3501).
 ///
 /// Leaves `Managed Preferences/mobile/com.apple.springboard.plist` untouched (Dynamic Island
 /// idle-fill preference lives in `oneios-fwprep` per #3627, and S24/S25/S26 Ultra keeps OneiOS's
 /// own island tweak). Returns `true` if the display mode changed and cache invalidation ran.
-pub(crate) fn sync_display_mode_cache(root: &std::path::Path, width: u32, height: u32, scale: u32) -> bool {
+pub(crate) fn sync_display_mode_cache(
+    root: &std::path::Path,
+    width: u32,
+    height: u32,
+    scale: u32,
+    notch: bool,
+) -> bool {
     if width == 0 || height == 0 || scale == 0 {
         return false;
     }
-    let mode = format!("{width}x{height}@{scale}\n");
+    let shape = if !notch {
+        ""
+    } else if iokit::compact_notch(width, height, scale) {
+        "-notch-2340"
+    } else {
+        "-notch"
+    };
+    let mode = format!("{width}x{height}@{scale}{shape}\n");
     let marker_dir = match root.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => std::path::Path::new("."),
@@ -130,10 +198,7 @@ pub(crate) fn sync_display_mode_cache(root: &std::path::Path, width: u32, height
         }
     }
 
-    if ok {
-        let _ = std::fs::write(&marker, mode.as_bytes());
-    }
-    ok
+    ok && std::fs::write(&marker, mode.as_bytes()).is_ok()
 }
 
 #[cfg(not(test))]
@@ -149,13 +214,27 @@ mod main_cpp {
     use crate::log::{g_log_mask, g_log_only, log_init, Log};
     use crate::signals::{install_seccomp, install_signal_handlers, poke_add, probe_add};
     use crate::{
-        battery, darwin, gpu, hostlink, identity, iokit, iosurface, ipc, memobj, path, proc, shm, signals, torch, vm,
+        battery, bsd, bsd_fs, darwin, device_id, diskimage, gpu, hostlink, identity, iokit, iosurface, ipc, memobj,
+        path, proc, shm, signals, torch, vm,
     };
 
+    const K_AVC: u32 = 1;
+    const K_HEVC: u32 = 2;
+    const K_VP9: u32 = 8;
+    const K_AV1: u32 = 16;
+
+    extern "C" {
+        fn idroid_avc_set_requested(mask: u32);
+    }
+
     fn usage() -> ! {
-        let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... \
-[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... \
-[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] \
+        let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
+[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] \
+[--gpu SOCKET | --gpu-record FILE | --gpu-engine reims|nativemetal] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... \
+[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] \
+[--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... [--gamepad SLOT VID PID FLAGS UUID NAME]... \
+[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--casefold-volume PATH] [--direct-lookup] \
+[--p-cores PROGRAMS] [--e-cores PROGRAMS] \
 /guest/program [args...]\n       ikernel --root DIR --check-root\n";
         // SAFETY: plain system calls.
         unsafe {
@@ -253,12 +332,16 @@ mod main_cpp {
             let mut display: *const c_char = null();
             let mut gpu_record: *const c_char = null();
             let mut gpu_host: *const c_char = null();
+            let mut gpu_engine_nativemetal = false;
             let mut scratch: *const c_char = null();
+            let mut fold_volume: *const c_char = null();
             let mut battery_socket: *const c_char = null();
             let mut torch_socket: *const c_char = null();
             let mut carplay_socket: *const c_char = null();
             let mut avc_socket: *const c_char = null();
+            let mut avc_requested: u32 = 0;
             let mut first_pid: c_int = -1;
+            let mut core_programs = crate::home_cores::Programs::default();
             let mut envs: [*const c_char; 64] = [null(); 64];
             let mut nenv = 0usize;
             envs[nenv] = c"PATH=/usr/bin:/bin:/usr/sbin:/sbin".as_ptr();
@@ -281,10 +364,23 @@ mod main_cpp {
                     i += 1;
                     envs[nenv] = arg(i);
                     nenv += 1;
-                } else if eq(a, c"--guest-env") && has && proc::g_nguest_env.load(Ordering::Relaxed) < 16 {
+                } else if (eq(a, c"--guest-env") || eq(a, c"--system-env"))
+                    && has
+                    && proc::g_nguest_env.load(Ordering::Relaxed) < 16
+                {
+                    let all = eq(a, c"--system-env");
                     i += 1;
                     let n = proc::g_nguest_env.fetch_add(1, Ordering::Relaxed);
+                    (*proc::g_guest_env_all.get())[n as usize] = all;
                     (*proc::g_guest_env.get())[n as usize] = arg(i);
+                } else if eq(a, c"--avc-decoder") {
+                    avc_requested |= K_AVC;
+                } else if eq(a, c"--hevc-decoder") {
+                    avc_requested |= K_HEVC;
+                } else if eq(a, c"--vp9-decoder") {
+                    avc_requested |= K_VP9;
+                } else if eq(a, c"--av1-decoder") {
+                    avc_requested |= K_AV1;
                 } else if eq(a, c"--probe-after") && has {
                     i += 1;
                     signals::g_probe_after.store(atoi(arg(i)) as u32, Ordering::Relaxed);
@@ -325,6 +421,47 @@ mod main_cpp {
                 } else if eq(a, c"--panel-port") && has {
                     i += 1;
                     hostlink::g_port.store(atoi(arg(i)), Ordering::Relaxed);
+                } else if eq(a, c"--panel-socket") && has {
+                    i += 1;
+                    let s = cstr(arg(i)).to_string_lossy().into_owned();
+                    crate::with_boot_cli_mut(|cli| cli.panel_socket = (!s.is_empty()).then_some(s));
+                } else if eq(a, c"--audio-socket") && has {
+                    i += 1;
+                    let s = cstr(arg(i)).to_string_lossy().into_owned();
+                    crate::with_boot_cli_mut(|cli| cli.audio_socket = (!s.is_empty()).then_some(s));
+                } else if (eq(a, c"--keyboard") || eq(a, c"--mouse") || eq(a, c"--gamepad")) && i + 6 < argc {
+                    let is_mouse = eq(a, c"--mouse");
+                    let is_pad = eq(a, c"--gamepad");
+                    let slot_raw = atoi(arg(i + 1));
+                    let max_slots = if is_pad {
+                        crate::K_BOOT_GAMEPADS
+                    } else if is_mouse {
+                        crate::K_BOOT_MICE
+                    } else {
+                        crate::K_BOOT_KEYBOARDS
+                    };
+                    if slot_raw < 0 || (slot_raw as usize) >= max_slots {
+                        usage();
+                    }
+                    let dev = crate::BootHidDevice {
+                        present: true,
+                        vendor: atoi(arg(i + 2)),
+                        product: atoi(arg(i + 3)),
+                        flags: atoi(arg(i + 4)),
+                        uuid: crate::truncate_utf8(cstr(arg(i + 5)).to_bytes(), 63),
+                        name: crate::truncate_utf8(cstr(arg(i + 6)).to_bytes(), 127),
+                    };
+                    let slot = slot_raw as usize;
+                    crate::with_boot_cli_mut(|cli| {
+                        if is_pad {
+                            cli.gamepads[slot] = dev;
+                        } else if is_mouse {
+                            cli.mice[slot] = dev;
+                        } else {
+                            cli.keyboards[slot] = dev;
+                        }
+                    });
+                    i += 6;
                 } else if eq(a, c"--panel") && has {
                     i += 1;
                     let (mut pw, mut ph, mut ppi): (c_uint, c_uint, c_uint) = (0, 0, 0);
@@ -397,12 +534,37 @@ mod main_cpp {
                 } else if eq(a, c"--gpu") && has {
                     i += 1;
                     gpu_host = arg(i);
+                } else if eq(a, c"--gpu-engine") && has {
+                    i += 1;
+                    let engine = arg(i);
+                    if eq(engine, c"nativemetal") {
+                        gpu_engine_nativemetal = true;
+                    } else if eq(engine, c"reims") {
+                        gpu_engine_nativemetal = false;
+                    } else {
+                        usage();
+                    }
+                } else if eq(a, c"--gpu-only") && has {
+                    i += 1;
+                    let prog = cstr(arg(i)).to_string_lossy().into_owned();
+                    crate::with_boot_cli_mut(|cli| cli.gpu_only.push(prog));
                 } else if eq(a, c"--gpu-not") && has {
                     i += 1;
                     gpu::keep_from(cstr(arg(i)));
+                } else if eq(a, c"--direct-lookup") {
+                    path::DIRECT_LOOKUP.store(true, Ordering::Relaxed);
+                } else if eq(a, c"--casefold-volume") && has && fold_volume.is_null() {
+                    i += 1;
+                    fold_volume = arg(i);
                 } else if eq(a, c"--scratch") && has {
                     i += 1;
                     scratch = arg(i);
+                } else if eq(a, c"--p-cores") && has {
+                    i += 1;
+                    core_programs.performance = cstr(arg(i)).to_bytes();
+                } else if eq(a, c"--e-cores") && has {
+                    i += 1;
+                    core_programs.efficiency = cstr(arg(i)).to_bytes();
                 } else if eq(a, c"--only") && has {
                     i += 1;
                     let o = &mut *g_log_only.get();
@@ -448,8 +610,18 @@ mod main_cpp {
                 let phone = identity::get();
                 iokit::g_panel_width.store(phone.panel_width, Ordering::Relaxed);
                 iokit::g_panel_height.store(phone.panel_height, Ordering::Relaxed);
-                iokit::g_panel_ppi.store(phone.panel_ppi, Ordering::Relaxed);
+                // A physical --panel density (including an explicit ikernel-ppi)
+                // takes precedence over the layout's estimated density.
+                if iokit::g_panel_ppi.load(Ordering::Relaxed) == 0 {
+                    iokit::g_panel_ppi.store(phone.panel_ppi, Ordering::Relaxed);
+                }
             }
+            let notch = identity::phone()
+                && std::env::var_os("ONEIOS_PHONE_NOTCH").as_deref() == Some(std::ffi::OsStr::new("1"));
+            iokit::set_phone_notch(notch);
+            crate::threads::set_ui_nice_floor(
+                std::env::var_os("ONEIOS_UI_NICE_FLOOR").as_deref() == Some(std::ffi::OsStr::new("1")),
+            );
             if identity::phone() && eq(program, c"/sbin/launchd") {
                 let phone = identity::get();
                 let width = match iokit::g_panel_width.load(Ordering::Relaxed) {
@@ -461,7 +633,10 @@ mod main_cpp {
                     v => v,
                 };
                 let scale = identity::display_scale();
-                if crate::sync_display_mode_cache(root_path, width, height, scale) {
+                if notch {
+                    logf!("ikernel: display: conventional notch, Dynamic Island off");
+                }
+                if crate::sync_display_mode_cache(root_path, width, height, scale, notch) {
                     logf!(
                         "ikernel: display: cleared MobileGestalt cache for display mode %ux%u@%u",
                         width,
@@ -470,9 +645,30 @@ mod main_cpp {
                     );
                 }
             }
+            if avc_requested != 0 {
+                idroid_avc_set_requested(avc_requested);
+            }
             // Determine System-volume seal policy once from the host-selected guest root and preserve it across all
             // guest fork/exec calls (never derived from guest Mach-O metadata).
             darwin::g_macos_ssv.store(identity::mac(), Ordering::Relaxed);
+            if !fold_volume.is_null() && !crate::bsd_fs::casefold::configure(cstr(fold_volume)) {
+                logf!("ikernel: --casefold-volume requires a casefold directory under /Users/darwin/");
+                usage();
+            }
+            device_id::init();
+            if scratch.is_null() {
+                device_id::sync_mobilegestalt_cache(cstr(root));
+            }
+            {
+                let is_mac = identity::mac();
+                let is_pad = identity::get().machine().to_bytes().starts_with(b"iPad");
+                iokit::inject_platform_identity(
+                    device_id::serial(is_mac, is_pad).to_str().unwrap_or(""),
+                    device_id::uuid_str(is_mac).to_str().unwrap_or(""),
+                    device_id::mlb().to_str().unwrap_or(""),
+                    device_id::ecid(),
+                );
+            }
             {
                 // The volume link's socket, beside the root (the app's files directory): a filesystem socket there
                 // is this app's alone, its directory being 0700.
@@ -513,7 +709,12 @@ mod main_cpp {
             crate::commpage::init_session();
             crate::features::init();
             shm::init();
-            crate::home_cores::init();
+            bsd::sandbox::init();
+            bsd_fs::init_volumes();
+            if identity::mac() && scratch.is_null() && eq(program, c"/sbin/launchd") {
+                diskimage::boot();
+            }
+            crate::home_cores::init(core_programs);
             battery::init(); // before the first fork: every guest process reads the same report
             crate::baseband::init();
             crate::brightness::init();
@@ -538,20 +739,26 @@ mod main_cpp {
             memobj::init();
             iosurface::init();
             iokit::init_input();
-            // A GPU device recorded on a host: the accelerator Metal finds answers for it.
-            if if !gpu_host.is_null() {
+            // A GPU device: opt-in NativeMetal (direct KGSL on Adreno 740/750), Reims host socket,
+            // or recorded device.
+            if if gpu_engine_nativemetal {
+                !gpu::use_nativemetal()
+            } else if !gpu_host.is_null() {
                 !gpu::use_host(cstr(gpu_host))
             } else {
                 !gpu_record.is_null() && !gpu::use_record(cstr(gpu_record))
             } {
                 libc::exit(2);
             }
-            if !gpu_host.is_null() && identity::phone() && eq(program, c"/sbin/launchd") {
+            if (gpu_engine_nativemetal || !gpu_host.is_null()) && first_pid == 1 {
                 gpu::seed_corevideo_alignment(path::root());
             }
             vm::reserve_all();
             install_signal_handlers();
             install_seccomp();
+            if first_pid == 1 && identity::phone() {
+                memobj::start_collector();
+            }
             let mut gargv: [*const c_char; 64] = [null(); 64];
             let mut gargc = 0usize;
             let mut k = i;
@@ -604,7 +811,7 @@ mod tests {
         // S24/S25/S26 Ultra steady-state marker already recorded.
         std::fs::write(dir.path().join("display-mode"), b"1440x3120@3\n").unwrap();
 
-        assert!(!sync_display_mode_cache(&root, 1440, 3120, 3));
+        assert!(!sync_display_mode_cache(&root, 1440, 3120, 3, false));
         assert_eq!(std::fs::read(&fixed).unwrap(), b"cached-ultra-gestalt");
         assert_eq!(std::fs::read(&springboard).unwrap(), b"existing-managed-pref");
     }
@@ -629,7 +836,7 @@ mod tests {
         std::fs::write(dir.path().join("display-mode"), b"1440x3120@3\n").unwrap();
 
         // Shape change (e.g. Fold cover -> inner, or --panel override): drops both caches and updates marker.
-        assert!(sync_display_mode_cache(&root, 1812, 2176, 3));
+        assert!(sync_display_mode_cache(&root, 1812, 2176, 3, false));
         assert!(!fixed.exists());
         assert!(!uuid.exists());
         assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "1812x2176@3\n");
@@ -637,11 +844,11 @@ mod tests {
 
         // Subsequent boot with the same shape does not touch a newly generated cache.
         std::fs::write(&fixed, b"fresh-cache").unwrap();
-        assert!(!sync_display_mode_cache(&root, 1812, 2176, 3));
+        assert!(!sync_display_mode_cache(&root, 1812, 2176, 3, false));
         assert_eq!(std::fs::read(&fixed).unwrap(), b"fresh-cache");
 
         // Scale change also invalidates.
-        assert!(sync_display_mode_cache(&root, 1812, 2176, 2));
+        assert!(sync_display_mode_cache(&root, 1812, 2176, 2, false));
         assert!(!fixed.exists());
         assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "1812x2176@2\n");
     }
@@ -658,8 +865,20 @@ mod tests {
         std::fs::create_dir_all(fixed.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&victim, &fixed).unwrap();
 
-        assert!(!sync_display_mode_cache(&root, 1080, 2340, 3));
+        assert!(!sync_display_mode_cache(&root, 1080, 2340, 3, false));
         assert!(victim.exists(), "symlink target outside root must never be unlinked");
         assert!(!dir.path().join("display-mode").exists());
+    }
+
+    #[test]
+    fn notch_change_refreshes_gestalt_once_in_either_direction() {
+        let dir = TempDir::new("notch");
+        let root = dir.path().join("rootfs");
+        assert!(sync_display_mode_cache(&root, 720, 1560, 2, false));
+        std::fs::write(dir.path().join("display-mode"), "720x1560@2-notch\n").unwrap();
+        assert!(sync_display_mode_cache(&root, 720, 1560, 2, true));
+        assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "720x1560@2-notch-2340\n");
+        assert!(!sync_display_mode_cache(&root, 720, 1560, 2, true));
+        assert!(sync_display_mode_cache(&root, 720, 1560, 2, false));
     }
 }

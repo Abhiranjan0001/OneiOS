@@ -1154,6 +1154,7 @@ fn validate_ikernel(stage: &Path, with_ikernel: bool) -> Result<()> {
         return fail("--with-ikernel requires LICENSE.ikernel to be staged");
     }
     crate::build_ikernel::validate_gpu_stack(stage).map_err(Failure::new)?;
+    crate::build_ikernel::validate_nativemetal_bundle(stage).map_err(Failure::new)?;
     pack::check_ikernel_guest(&stage.join(pack::IKERNEL_GUEST)).map_err(pack_error)
 }
 
@@ -1550,10 +1551,36 @@ mod tests {
         fs::write(bundle.join("Info.plist"), b"<plist/>").unwrap();
         fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
+        let nm_dir = ikernel_out.join("gpu/nativemetal");
+        let nm_bundle = nm_dir.join("NativeAdrenoMetal.bundle");
+        fs::create_dir_all(&nm_bundle).unwrap();
+        let (nm_macho, nm_cdhash) =
+            oneios_testkit::fixture::signed_macho("org.blu-sharky.NativeAdrenoMetal", 8, true, b"nm");
+        fs::write(nm_bundle.join("NativeAdrenoMetal"), nm_macho).unwrap();
+        fs::write(nm_bundle.join("Info.plist"), b"<plist/>").unwrap();
+        fs::write(nm_bundle.join("oneios-target"), b"iPhone18,2 24B156\n").unwrap();
+        fs::write(
+            nm_dir.join("NativeAdrenoMetal.build.json"),
+            format!(
+                r#"{{"target":"iPhone18,2 24B156","bundle":"NativeAdrenoMetal.bundle","sources":{{"UniXNU-NativeMetal":"24d15979","mesa-unixnu":"85fda3b3"}},"files":{{"NativeAdrenoMetal":{{"cdhash":"{nm_cdhash}"}}}}}}"#
+            ),
+        )
+        .unwrap();
+
         crate::build_ikernel::write_test_guest(&ikernel_out.join("guest"), true);
         crate::build_ikernel::stage_runtime_from_dir(&root, &ikernel_out, &stage).unwrap();
         validate_binaries(&stage).unwrap();
         notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
+        validate_ikernel(&stage, true).unwrap();
+        // Legacy metal2vulkan record must be refused when validating mandatory UniXNU/NativeMetal.
+        let saved_record = fs::read(stage.join("lib/guest/NativeAdrenoMetal.build.json")).unwrap();
+        fs::write(
+            stage.join("lib/guest/NativeAdrenoMetal.build.json"),
+            br#"{"target":"iPhone18,2 24B156","sources":{"metal2vulkan":"abc","NativeMetal":"def"}}"#,
+        )
+        .unwrap();
+        assert!(validate_ikernel(&stage, true).unwrap_err().message.contains("UniXNU/NativeMetal"));
+        fs::write(stage.join("lib/guest/NativeAdrenoMetal.build.json"), saved_record).unwrap();
         validate_ikernel(&stage, true).unwrap();
         pack::manifest(&stage, "0.0.0-dev", "deadbeef", "0", "1", "0").unwrap();
 

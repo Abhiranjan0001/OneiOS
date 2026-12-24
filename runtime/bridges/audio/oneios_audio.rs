@@ -8,7 +8,7 @@
 
 #[cfg(target_os = "android")]
 mod ndk {
-    use onebridges::audio::aaudio_helper::{AAudio, AStream, StreamRequest, VolumeCalls};
+    use onebridges::audio::aaudio_helper::{AAudio, AStream, StreamRequest, VolumeCalls, AAUDIO_ERROR_DISCONNECTED};
     use std::ffi::{c_char, c_void, CStr};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -41,7 +41,9 @@ mod ndk {
         fn AAudioStreamBuilder_openStream(b: *mut AAudioStreamBuilder, stream: *mut *mut AAudioStream) -> i32;
         fn AAudioStreamBuilder_delete(b: *mut AAudioStreamBuilder) -> i32;
         fn AAudioStream_requestStart(s: *mut AAudioStream) -> i32;
+        fn AAudioStream_requestPause(s: *mut AAudioStream) -> i32;
         fn AAudioStream_requestStop(s: *mut AAudioStream) -> i32;
+        fn AAudioStream_getState(s: *mut AAudioStream) -> i32;
         fn AAudioStream_waitForStateChange(s: *mut AAudioStream, state: i32, next: *mut i32, timeout_ns: i64) -> i32;
         fn AAudioStream_close(s: *mut AAudioStream) -> i32;
         fn AAudioStream_write(s: *mut AAudioStream, buffer: *const c_void, frames: i32, timeout_ns: i64) -> i32;
@@ -201,13 +203,47 @@ mod ndk {
             frames_written => AAudioStream_getFramesWritten -> i64,
             frames_read => AAudioStream_getFramesRead -> i64,
         }
+        fn pause_output(&self) -> Result<bool, i32> {
+            const PAUSING: i32 = 5;
+            const PAUSED: i32 = 6;
+            // SAFETY: only the writer pauses or restarts output. Close joins it first.
+            let rc = unsafe { AAudioStream_requestPause(self.s) };
+            if rc == AAUDIO_ERROR_DISCONNECTED {
+                return Err(rc);
+            }
+            if rc != 0 {
+                return Ok(false);
+            }
+            let mut next = PAUSING;
+            // SAFETY: the stream stays live until the writer exits. Check the actual destination
+            // state, as leaving PAUSING alone also covers a disconnected device.
+            let rc = unsafe { AAudioStream_waitForStateChange(self.s, PAUSING, &mut next, 100_000_000) };
+            if rc != 0 {
+                Err(rc)
+            } else if next != PAUSED {
+                Err(AAUDIO_ERROR_DISCONNECTED)
+            } else {
+                Ok(true)
+            }
+        }
         fn input_stopped(&self) -> bool {
-            const STOPPING: i32 = 9;
-            const STOPPED: i32 = 10;
-            let mut next = STOPPING;
-            // SAFETY: the reader has joined. No other thread can close this stream.
-            let result = unsafe { AAudioStream_waitForStateChange(self.s, STOPPING, &mut next, 50_000_000) };
-            result == 0 && next == STOPPED
+            onebridges::audio::aaudio_helper::wait_for_input_stopped(
+                std::time::Duration::from_millis(200),
+                || {
+                    // SAFETY: the reader has joined (or never started). No other thread can close this stream.
+                    unsafe { AAudioStream_getState(self.s) }
+                },
+                |state, timeout_ns| {
+                    let mut next = state;
+                    // SAFETY: as above; `next` is a valid out-pointer.
+                    let rc = unsafe { AAudioStream_waitForStateChange(self.s, state, &mut next, timeout_ns) };
+                    if rc == 0 {
+                        Ok(next)
+                    } else {
+                        Err(rc)
+                    }
+                },
+            )
         }
         fn close(&self) {
             if !self.closed.swap(true, Ordering::AcqRel) {

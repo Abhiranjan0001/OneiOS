@@ -11,6 +11,7 @@
 #   oneios_switch.sh --check    the preflight only; changes nothing
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
 # --check only validates an installed root or the inputs for that preparation.
+# Automatic phone profiles require iKernel, DRM takeover and hardware Metal.
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
 #   oneios_switch.sh --watch    (internal) the watcher that returns to One UI
 #   oneios_switch.sh --keys D TOK        (internal) Volume Up + Volume Down, from device D's events
@@ -203,6 +204,21 @@ screen() { # <title|status> <text>
 # Starts the screen (the session only). The renderer gets 3 s for its first
 # frame; with or without one the switch goes on.
 bootui_begin() {
+    # iKernel's DRM takeover has a native KMS boot splash in xnuhost. SurfaceControl cannot survive its composer stop.
+    if [ "$ENGINE" = ikernel ] && [ "$DISPLAY_BACK" = drm ]; then
+        mkdir -p "$BOOTUI" || { echo "Boot screen: cannot create native status directory"; return 0; }
+        boot_gen="$(date +%s)-$$"
+        printf '%s\n' "$boot_gen" > "$BOOTUI/generation"
+        rm -f "$BOOTUI/stop" "$BOOTUI/ready" "$BOOTUI/progress" "$BOOTUI/next"
+        printf '1\n' > "$BOOTUI/verbose"
+        printf 'iOS 27 / macOS\n' > "$BOOTUI/system_name"
+        printf 'Starting OneiOS\n' > "$BOOTUI/title"
+        printf 'Starting iKernel\n' > "$BOOTUI/status"
+        printf '1 %s 0.000\n' "$BOOT_STEPS" > "$BOOTUI/progress"
+        printf '%s\n' "$(stage_name 2)" > "$BOOTUI/next"
+        echo "Boot screen: native DRM status ready"
+        return 0
+    fi
     [ "$SMODE" = takeover ] && [ "$DISPLAY_BACK" = drm ] && { echo "Boot screen: off (display=drm in takeover)"; return 0; }
     [ "${ONEIOS_BOOTUI:-1}" != 0 ] || { echo "Boot screen: off (ONEIOS_BOOTUI=0)"; return 0; }
     for f in boot_status.sh OneOSBootStatus.dex oneos_boot_icon.png; do
@@ -484,10 +500,25 @@ stage_checks() {
     fi
     check_list runtime full
 
+    # Detect an automatic profile before any engine (including Gunyah) can
+    # choose a different image. A test stage never executes its runtime.
+    if [ -z "$T" ]; then
+        read_host_info "$X"
+    elif [ -n "${ONEIOS_TEST_XNUHOST:-}" ]; then
+        read_host_info "$ONEIOS_TEST_XNUHOST"
+    fi
     engine_select
     if [ "$ENGINE" = gunyah ]; then
         # Gunyah boots a separate guest disk with its own local preparation.
         I_FORMAT=gunyah I_VERSION=27.0.1 I_BUILD=24A446
+        return 0
+    fi
+    if macos_ikernel_root_detect; then
+        [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ] && root_only "$STAGE/runtime/bin/ikernel" ||
+            refuse "engine=ikernel (macOS root): the staged runtime ${R_VERSION:-?} lacks bin/ikernel"
+        [ -f "$STAGE/runtime/bin/ikernel-gpuhost" ] && [ -x "$STAGE/runtime/bin/ikernel-gpuhost" ] && root_only "$STAGE/runtime/bin/ikernel-gpuhost" ||
+            refuse "engine=ikernel (macOS root): the staged runtime ${R_VERSION:-?} lacks bin/ikernel-gpuhost"
+        I_FORMAT=ikernel-macos I_VERSION=macOS I_BUILD=ikernel
         return 0
     fi
 
@@ -581,22 +612,16 @@ check_list() {
 #   55.7 C). The floors (scaling_min_freq, cpufreq_min_limit) and the GPU are lifted in both. The Android takeover's
 #   cell cap scales from what is written here (its top: the third column of control/base/clocks).
 CLOCKS_TOP=hardware
-clocks_top_pick() { # <xnuhost to ask>
+clocks_top_pick() {
     S26_SOC_POLICY=0
-    ci=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>/dev/null </dev/null | grep -m1 '^host-info: ')
+    ci=$HOST_INFO
     if [ "${ENGINE:-xnu}" = ikernel ]; then
-        # Keep the native default on other devices.
-        # S26 Ultra may opt into the existing One UI ceilings.
+        # S26 Ultra (SM-S948B) opts into the SoC thermal policy alongside One UI ceilings.
         case "$ci" in
             "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui "*)
                 if [ "$(getprop ro.product.model)" = SM-S948B ]; then
                     S26_SOC_POLICY=1
                 fi
-                ;;
-            *)
-                CLOCKS_TOP=hardware
-                echo "CPU clock ceiling: clocks-top=hardware (engine=ikernel: uncapped CPU and GPU clocks)"
-                return 0
                 ;;
         esac
     fi
@@ -621,8 +646,13 @@ cpufreq_limit_pick() { # <want kHz>: highest frequency in Samsung's cpufreq_tabl
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
+    rm -f "$CTL/base/ikernel-boot-pace"
     if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
         echo 1 > "$CTL/base/s26-soc-policy"
+    elif [ "${ENGINE:-xnu}" = ikernel ] && [ "${ONEIOS_BOOT_CPU_CAP:-1}" != 0 ]; then
+        # Paces CPU turbo bins (62% of top) during the first ~40 s of ikernel cold boot (~33 s of xnuhost time) so
+        # walt cannot slam Big/Prime clusters to 3.15-3.40 GHz turbo voltage during launchd startup; lifts to 100%.
+        echo 1 > "$CTL/base/ikernel-boot-pace"
     fi
     # Samsung's cpufreq_limit (drivers/cpufreq/cpufreq_limit.c of the SM8650 kernel): SSRM's one value for every
     # cluster, held as a freq QoS request of its own above scaling_max_freq and scaling_min_freq (so a write there
@@ -762,9 +792,37 @@ clocks_tops() {
 # image/overlay/userland/xnuhost.conf, then config/xnuhost.conf), else hosted. takeover runs on every phone: where
 # OneiOS's host table has not tested it (xnuhost --host-info: takeover=untested) the preflight warns. It is refused,
 # before anything changes, where the runtime's xnuhost is too old (no --host-info, or takeover=no), and where there is
-# no CPU policy for its cap. hosted adds no line and no step.
+# no CPU policy for its cap. An automatic phone always uses iKernel takeover.
 ENGINE=xnu ENGINE_FROM=default
+HOST_INFO= HOST_RAW= HOST_RC=1 AUTOMATIC=0
+# Use the same answer for engine selection, Android takeover and CPU clocks.
+# Preserve diagnostics for the existing takeover preflight error messages.
+read_host_info() {
+    set -- "$1" --host-info
+    for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do
+        [ ! -f "$f" ] || set -- "$@" --config "$f"
+    done
+    HOST_RAW=$("$@" 2>&1 </dev/null)
+    HOST_RC=$?
+    HOST_INFO=$(printf '%s\n' "$HOST_RAW" | grep -m1 '^host-info: ')
+    case "$HOST_INFO" in
+        "host-info: device=automatic takeover=untested engine=ikernel metal=required "*)
+            [ "$HOST_RC" = 0 ] || refuse "automatic profile detection failed"
+            AUTOMATIC=1 ;;
+        "host-info: device=automatic "*) refuse "automatic profiles require a runtime with iKernel and hardware Metal enforcement" ;;
+    esac
+}
 engine_select() {
+    # The app asks twice (read-only preflight, then the detached switch).
+    # Never honour its automatic launch if identification changed in between.
+    if [ "${ONEIOS_REQUIRE_METAL:-0}" = 1 ] && [ "$AUTOMATIC" != 1 ]; then
+        case "$HOST_INFO" in
+            *"host-device=none"*)
+                refuse "automatic profile detection is off (host-device=none in xnuhost.conf). Remove host-device=none or set host-device=auto" ;;
+            *)
+                refuse "the automatic profile was not detected. Update the runtime and check host-device=auto (${HOST_INFO:-no host-info})" ;;
+        esac
+    fi
     if [ -n "${ONEIOS_ENGINE:-}" ]; then
         ENGINE=$ONEIOS_ENGINE ENGINE_FROM="the app"
     else
@@ -776,12 +834,27 @@ engine_select() {
         xnu|ikernel|gunyah) ;;
         *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu, ikernel or gunyah" ;;
     esac
+    if [ "$AUTOMATIC" = 1 ]; then
+        if [ "$ENGINE_FROM" = default ]; then
+            ENGINE=ikernel ENGINE_FROM="automatic profile"
+        fi
+        [ "$ENGINE" = ikernel ] || refuse "automatic profiles require engine=ikernel (got engine=$ENGINE from $ENGINE_FROM)"
+    fi
 }
 engine_pick() {
     engine_select
     if [ "$ENGINE" = ikernel ]; then
         [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ] ||
             refuse "engine=ikernel (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} lacks bin/ikernel"
+        if [ "$AUTOMATIC" = 1 ]; then
+            [ -f "$STAGE/runtime/bin/ikernel-gpuhost" ] && [ -x "$STAGE/runtime/bin/ikernel-gpuhost" ] ||
+                refuse "automatic profiles require bin/ikernel-gpuhost in the staged runtime"
+            case "$(takeover_conf ikernel-gpu-host)" in
+                ''|auto) ;;
+                *) refuse "automatic profiles require ikernel-gpu-host=auto" ;;
+            esac
+            [ "$(takeover_conf gpu)" != 2d ] || refuse "automatic profiles require hardware Metal. Remove gpu=2d"
+        fi
     fi
     [ "$ENGINE" != gunyah ] || gunyah_pick
 }
@@ -828,8 +901,57 @@ native_root_failure() { # <exit status> <step>
 # An image set that passes the hosted checks is not an extracted iKernel
 # filesystem. Check the same guest links/cache the loader will use. Keep the
 # app's status and switch --check paths read-only, including on first install.
+# Standalone macOS iKernel root detection: when engine=ikernel and ikernel-root in xnuhost.conf points to an existing
+# macOS root (System/Library/CoreServices/SystemVersion.plist containing <string>macOS</string>), preflight validates
+# the staged runtime (including bin/ikernel and bin/ikernel-gpuhost) and `ikernel --root ... --check-root` without
+# requiring a hosted iOS image/ directory.
+MACOS_IKERNEL_ROOT=""
+macos_ikernel_root_detect() {
+    MACOS_IKERNEL_ROOT=""
+    [ "$ENGINE" = ikernel ] || return 1
+    _mr=$(takeover_conf ikernel-root)
+    [ -n "$_mr" ] || return 1
+    case "$_mr" in
+        "$STAGE"/*) _mhost="$_mr" ;;
+        /data/local/tmp/oneios/*) _mhost="$STAGE/${_mr#/data/local/tmp/oneios/}" ;;
+        /data/*)
+            _stage_path="$STAGE/${_mr#/data/}"
+            if [ -d "$_stage_path" ]; then _mhost="$_stage_path"
+            elif [ -n "$T" ]; then _mhost="$T$_mr"
+            else _mhost="$_mr"; fi ;;
+        /*)
+            if [ -n "$T" ]; then
+                case "$_mr" in "$T"/*) _mhost="$_mr" ;; *) _mhost="$T$_mr" ;; esac
+            else
+                _mhost="$_mr"
+            fi ;;
+        *) return 1 ;;
+    esac
+    _mp="$_mhost/System/Library/CoreServices/SystemVersion.plist"
+    [ -d "$_mhost" ] && [ ! -L "$_mhost" ] && [ -f "$_mp" ] && grep -Fq '<string>macOS</string>' "$_mp" 2>/dev/null || return 1
+    MACOS_IKERNEL_ROOT="$_mhost"
+    return 0
+}
 native_root_check() {
     [ "$ENGINE" = ikernel ] || return 0
+    if macos_ikernel_root_detect; then
+        checking "Checking the iKernel macOS guest filesystem…"
+        _ik="$STAGE/runtime/bin/ikernel"
+        _gh="$STAGE/runtime/bin/ikernel-gpuhost"
+        [ -f "$_ik" ] && [ -x "$_ik" ] && root_only "$_ik" ||
+            refuse "iKernel macOS root needs staged runtime bin/ikernel"
+        [ -f "$_gh" ] && [ -x "$_gh" ] && root_only "$_gh" ||
+            refuse "iKernel macOS root needs staged runtime bin/ikernel-gpuhost"
+        native_result=$("$_ik" --root "$MACOS_IKERNEL_ROOT" --check-root </dev/null 2>&1) || {
+            _merr=$(printf '%s\n' "$native_result" | awk '
+                /^WARNING: linker: / { next }
+                { gsub(/[[:cntrl:]]/, " ") }
+                NF { print; exit }')
+            refuse "iKernel macOS root check failed: ${_merr:-ikernel --check-root exited non-zero}"
+        }
+        echo "iKernel macOS root ready ($MACOS_IKERNEL_ROOT)"
+        return 0
+    fi
     checking "Checking the iKernel guest filesystem…"
     native_tool="$STAGE/runtime/bin/oneios-tool"
     [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
@@ -909,11 +1031,54 @@ display_back_pick() {
     DISPLAY_EXPLICIT=0
     [ -z "$v" ] || { DISPLAY_BACK=$v DISPLAY_EXPLICIT=1; }
 }
-composer_svc_find() {
-    for c in vendor.qti.hardware.display.composer vendor.hwcomposer-3; do
-        [ -n "$(getprop init.svc.$c)" ] && { echo "$c"; return 0; }
+composer_rc_find() {
+    set --
+    for _rf in "$T"/vendor/etc/init/*.rc "$T"/odm/etc/init/*.rc; do
+        [ -f "$_rf" ] && set -- "$@" "$_rf"
     done
-    getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer'
+    [ $# -gt 0 ] || return 0
+    awk '
+        FNR == 1 { svc = "" }
+        $1 ~ /^#/ { next }
+        $1 == "service" {
+            svc = $2
+            if ($0 ~ /android\.hardware\.graphics\.composer/ && svc ~ /^[A-Za-z0-9._:-]+$/ && !seen[svc]++) print svc
+            next
+        }
+        $1 == "on" || $1 == "import" { svc = ""; next }
+        svc != "" && $0 ~ /android\.hardware\.graphics\.composer/ && svc ~ /^[A-Za-z0-9._:-]+$/ && !seen[svc]++ { print svc }
+    ' "$@" 2>/dev/null
+}
+composer_svc_find() {
+    for _c in vendor.qti.hardware.display.composer \
+              vendor.qti.hardware.display.composer-service \
+              vendor.hwcomposer-3 \
+              vendor.hwcomposer-3-0 \
+              vendor.composer-hal-3-0 \
+              vendor.composer-3-0; do
+        [ -n "$(getprop "init.svc.$_c")" ] && { echo "$_c"; return 0; }
+    done
+    _c=$(getprop | awk -F'\\]: \\[' '
+        $1 ~ /^\[init\.svc\./ {
+            name = $1; sub(/^\[init\.svc\./, "", name)
+            state = $2; sub(/\][[:space:]]*$/, "", state)
+            if (name ~ /(hwcomposer|display\.composer|graphics\.composer|composer-hal|composer-3|composer3)/) {
+                if (state == "running") { found = 1; print name; exit }
+                if (fallback == "" && (state == "stopped" || state == "restarting")) fallback = name
+            }
+        }
+        END { if (!found && fallback != "") print fallback }
+    ' 2>/dev/null)
+    [ -n "$_c" ] && { echo "$_c"; return 0; }
+    _first=""
+    for _c in $(composer_rc_find); do
+        [ -n "$_first" ] || _first=$_c
+        if [ -n "$(getprop "init.svc.$_c")" ]; then
+            echo "$_c"
+            return 0
+        fi
+    done
+    [ -n "$_first" ] && echo "$_first"
 }
 # TSTOPS: the names, in order (empty for none); TSTOPS_FROM: where they come from. Refuses a word it does not know.
 takeover_stops_pick() {
@@ -964,7 +1129,10 @@ takeover_stops() {
     if [ "$SMODE" = takeover ] && [ "$DISPLAY_BACK" = drm ]; then
         stops="${stops:+$stops }surfaceflinger"
         _csvc=$(composer_svc_find)
-        [ -z "$_csvc" ] || stops="$stops $_csvc"
+        if [ -n "$_csvc" ]; then
+            echo "$_csvc" > "$CTL/base/composer"
+            stops="$stops $_csvc"
+        fi
     fi
     [ -n "$stops" ] || { echo "Android takeover: no service of Android stopped (takeover-stops=none)"; return 0; }
     before=$(mem_avail)
@@ -1123,15 +1291,64 @@ inner_cgroup_setup() {
         echo "oneios inner: cpuctl / (uclamp.max $(cat "$T/dev/cpuctl/cpu.uclamp.max" 2>/dev/null || echo -))"
     fi
 }
-takeover_checks() { # <xnuhost to ask>
+metal_preflight_check() {
+    [ "$AUTOMATIC" = 1 ] || [ "${ONEIOS_REQUIRE_METAL:-0}" = 1 ] || return 0
+    _gh="$STAGE/runtime/bin/ikernel-gpuhost"
+    [ -f "$_gh" ] && [ -x "$_gh" ] && root_only "$_gh" ||
+        refuse "hardware Metal preflight requires bin/ikernel-gpuhost in the staged runtime"
+    # In host shell tests (ONEIOS_TEST_ROOT), allow legacy 0-byte `touch` placeholders while always running real scripts/binaries.
+    [ -z "$T" ] || [ -s "$_gh" ] || return 0
+    checking "Checking hardware Metal / Vulkan 1.3 support (ikernel-gpuhost --check-metal)…"
+    _rt="$STAGE/runtime"
+    _ld="$_rt/lib"
+    [ -d "$_rt/lib/ikernel-gpu" ] && _ld="$_ld:$_rt/lib/ikernel-gpu"
+    [ -n "${LD_LIBRARY_PATH:-}" ] && _ld="$_ld:$LD_LIBRARY_PATH"
+    _drv=$(takeover_conf ikernel-gpu-driver)
+    _drv_dir=""
+    case "$_drv" in
+        off) ;;
+        ''|auto)
+            if [ -f "$_rt/bin/libidroid_vulkan.so" ] || [ -f "$_rt/lib/libidroid_vulkan.so" ] || [ -f "$_rt/lib/ikernel-gpu/libidroid_vulkan.so" ]; then
+                if [ -f "$_rt/lib/libvulkan_freedreno.so" ]; then
+                    _drv_dir="$_rt/lib"
+                elif [ -f "$_rt/lib/ikernel-gpu/libvulkan_freedreno.so" ]; then
+                    _drv_dir="$_rt/lib/ikernel-gpu"
+                fi
+            fi ;;
+        *) _drv_dir="$_drv" ;;
+    esac
+    _m_tmo=""
+    command -v timeout >/dev/null 2>&1 && _m_tmo="timeout 10"
+    if [ -n "$_drv_dir" ]; then
+        _m_out=$(ONEIOS_REQUIRE_METAL=1 LD_LIBRARY_PATH="$_ld" $_m_tmo "$_gh" --check-metal --driver "$_drv_dir" </dev/null 2>&1)
+        _m_rc=$?
+    else
+        _m_out=$(ONEIOS_REQUIRE_METAL=1 LD_LIBRARY_PATH="$_ld" $_m_tmo "$_gh" --check-metal </dev/null 2>&1)
+        _m_rc=$?
+    fi
+    if [ "$_m_rc" != 0 ]; then
+        _m_reason=$(printf '%s\n' "$_m_out" | awk '
+            /^WARNING: linker: / { next }
+            /^gpu-host: --driver .* not used:/ { next }
+            { gsub(/[[:cntrl:]]/, " ") }
+            NF && length(reason) < 360 { reason = reason (reason == "" ? "" : " | ") $0 }
+            END { print substr(reason, 1, 360) }')
+        refuse "hardware Metal preflight failed: ${_m_reason:-ikernel-gpuhost --check-metal exited $_m_rc (GPU does not meet Vulkan 1.3 / metal2vulkan requirements)}"
+    fi
+    _m_gpu=$(printf '%s\n' "$_m_out" | grep -m1 '^reims-vgpu: hardware Metal via Vulkan on ' || true)
+    if [ -n "$_m_gpu" ]; then
+        echo "Hardware Metal preflight: ok (${_m_gpu#reims-vgpu: })"
+    else
+        echo "Hardware Metal preflight: ok"
+    fi
+}
+takeover_checks() {
     checking "Checking Android takeover mode (xnuhost --host-info)…"
     # The stop list first: a word xnuhost does not know would make it refuse the conf below, with a less clear line.
     takeover_stops_pick
-    raw_info=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>&1 </dev/null)
-    rc=$?
-    info=$(printf '%s\n' "$raw_info" | grep -m1 '^host-info: ')
-    if [ "$rc" != 0 ] || [ -z "$info" ]; then
-        conf_err=$(printf '%s\n' "$raw_info" | awk '
+    info=$HOST_INFO
+    if [ "$HOST_RC" != 0 ] || [ -z "$info" ]; then
+        conf_err=$(printf '%s\n' "$HOST_RAW" | awk '
             /^WARNING: linker: / { next }
             /^usage: / { exit }
             { gsub(/[[:cntrl:]]/, " ") }
@@ -1182,6 +1399,8 @@ takeover_checks() { # <xnuhost to ask>
     [ $n -gt 0 ] || refuse "session-mode=takeover (from $SMODE_FROM): no CPU policy for its CPU cap (/sys/devices/system/cpu/cpufreq/policy*)"
     [ -r "$T/sys/class/power_supply/battery/temp" ] ||
         refuse "session-mode=takeover (from $SMODE_FROM): the battery-cell temperature, the CPU cap's battery-safety input, is not readable"
+    [ "$AUTOMATIC" != 1 ] || echo "Automatic profile: iKernel with hardware Metal required"
+    metal_preflight_check
     echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); battery CPU cap at 50/52/55 C with case policy logged by the watcher (only battery level 3 asks for return); the way back as in every session"
 }
 
@@ -1221,6 +1440,9 @@ cap_pct() { # choose the stricter percentage, battery wins ties
     if [ "$CPCT" -lt "$PCT" ]; then PCT=$CPCT LEVEL=$CASE_LEVEL CAP_SOURCE=case; fi
     if [ "${SOC_ON:-0}" = 1 ] && [ "${SOC_PCT:-100}" -lt "$PCT" ]; then
         PCT=$SOC_PCT LEVEL=$SOC_LEVEL CAP_SOURCE=soc
+    fi
+    if [ "${BOOT_PACE_ON:-0}" = 1 ] && [ "${BOOT_PCT:-100}" -lt "$PCT" ]; then
+        PCT=$BOOT_PCT CAP_SOURCE=boot
     fi
 }
 
@@ -1450,7 +1672,8 @@ case "$MODE" in
         # The tests' way in (test-cpu-cap.sh, against a fake phone): the clock policy pick alone.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         ENGINE=${ONEIOS_TEST_ENGINE:-ikernel}
-        clocks_top_pick "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        read_host_info "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        clocks_top_pick
         echo "S26_SOC_POLICY=${S26_SOC_POLICY:-0}"
         exit 0 ;;
     --s26-verify-clocks)
@@ -1469,8 +1692,10 @@ case "$MODE" in
         # The tests' way in (against a fake phone): the session mode's choice and its preflight, with a stand-in
         # for xnuhost's --host-info (ONEIOS_TEST_XNUHOST). Prints what the preflight prints; refuses as it refuses.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        read_host_info "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        [ -z "$HOST_INFO" ] || echo "Host profile: $HOST_INFO"
         session_mode_pick
-        [ "$SMODE" = hosted ] || takeover_checks "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        [ "$SMODE" = hosted ] || takeover_checks
         native_root_check
         echo "MODE OK $SMODE"
         exit 0 ;;
@@ -1637,6 +1862,12 @@ case "$MODE" in
         }
         LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
+        BOOT_PACE_ON=0 BOOT_PCT=100 BOOT_PACE_SECS=${ONEIOS_BOOT_CPU_CAP_SECS:-40}
+        case "$BOOT_PACE_SECS" in ''|*[!0-9]*) BOOT_PACE_SECS=40 ;; esac
+        if [ -s "$CTL/base/ikernel-boot-pace" ] && [ "$SOC_ON" != 1 ] && [ "${ONEIOS_BOOT_CPU_CAP:-1}" != 0 ] &&
+            [ "$BOOT_PACE_SECS" -gt 0 ]; then
+            BOOT_PACE_ON=1 BOOT_PCT=62
+        fi
         # Samsung's camera HYPER-HAL can latch a positive cpufreq_max_limit (e.g. 1843200) after camera open
         # and never clear it while system_server is stopped. Only release it back to -1 when clocks_save
         # explicitly recorded target -1, cpufreq_max_limit is not acting as our fallback ceiling, and no thermal
@@ -1669,7 +1900,7 @@ case "$MODE" in
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) return 1 ;; esac
             [ ! -e "$CTL/cpu-cap.off" ] || return 1
-            if printf '%s\n' -1 2>/dev/null > "$T$CPUFREQ_MAX_LIMIT_NODE"; then
+            if echo -1 2>/dev/null > "$T$CPUFREQ_MAX_LIMIT_NODE"; then
                 read -r got < "$T$CPUFREQ_MAX_LIMIT_NODE" 2>/dev/null || got="?"
                 LIMIT_ERR=0
                 if [ "$LIMIT_RELEASED" = 0 ]; then
@@ -1685,12 +1916,20 @@ case "$MODE" in
         }
         echo 0 > "$CTL/cpu-cap.level"
         csay "watching every $CAP_EVERY s: case $CASE_F (policy=$CASE_POLICY), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; only battery level 3 asks for return"
+        if [ "$BOOT_PACE_ON" = 1 ]; then
+            csay "boot pace: capping CPU policies to $BOOT_PCT % of top for first $BOOT_PACE_SECS s (GPU uncapped; lifts to 100 % after boot)"
+            cap_write || exit 0
+        fi
         while :; do
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) csay "the session is over (state '$st'): the cap ends at level $LEVEL"; exit 0 ;; esac
             [ ! -e "$CTL/cpu-cap.off" ] || { csay "control/cpu-cap.off: the cap ends at level $LEVEL"; exit 0; }
             c="" b=""
-            OLD_BATTERY_LEVEL=$BATTERY_LEVEL OLD_CASE_LEVEL=$CASE_LEVEL
+            OLD_BATTERY_LEVEL=$BATTERY_LEVEL OLD_CASE_LEVEL=$CASE_LEVEL OLD_BOOT_PACE=$BOOT_PACE_ON
+            if [ "$BOOT_PACE_ON" = 1 ] && [ "$t" -ge "$BOOT_PACE_SECS" ]; then
+                BOOT_PACE_ON=0 BOOT_PCT=100
+                csay "boot pace: lifted after $t s (restoring CPU policies to 100 % of top)"
+            fi
             if [ "$CASE_POLICY" != off ]; then { read -r c < "$CASE_F"; } 2>/dev/null || c=""; fi
             { read -r b < "$CELL_F"; } 2>/dev/null || b=""
             case "${c#-}" in ''|*[!0-9]*) c="" ;; esac
@@ -1708,7 +1947,8 @@ case "$MODE" in
                     bad="" CELL=$b
                     cap_battery_step ;;
             esac
-            if [ "$BATTERY_LEVEL" != "$OLD_BATTERY_LEVEL" ] || [ "$CASE_LEVEL" != "$OLD_CASE_LEVEL" ]; then
+            if [ "$BATTERY_LEVEL" != "$OLD_BATTERY_LEVEL" ] || [ "$CASE_LEVEL" != "$OLD_CASE_LEVEL" ] ||
+                [ "$BOOT_PACE_ON" != "$OLD_BOOT_PACE" ]; then
                 cap_write || exit 0
             fi
             if [ "$BATTERY_LEVEL" = 3 ] && [ $asked = 0 ]; then
@@ -1782,7 +2022,7 @@ case "$MODE" in
         udc_put() {
             [ "$REPAIR" = 1 ] || return 0
             # Keep only a known errno label, never the shell's diagnostic.
-            if err=$(export LC_ALL=C; printf '%s\n' "$1" 2>&1 > "$UDC_FILE"); then return 0; fi
+            if err=$(export LC_ALL=C; echo "$1" 2>&1 > "$UDC_FILE"); then return 0; fi
             case "$err" in
                 *"No such device or address"*) bind_error=ENXIO ;;
                 *"No such device"*) bind_error=ENODEV ;;
@@ -2029,10 +2269,20 @@ case "$MODE" in
         echo 500 > /proc/$$/oom_score_adj 2>/dev/null
         ENG=$(cat /data/control/base/engine 2>/dev/null)
         [ "$ENG" = ikernel ] || ENG=xnu
+        # Only this session's read-only baseline can require the hardware
+        # check. Never inherit the flag from a caller on a named phone.
+        unset ONEIOS_REQUIRE_METAL
+        if [ -f /data/control/base/require-metal ]; then
+            [ "$ENG" = ikernel ] || die_inner "automatic profiles require iKernel"
+            export ONEIOS_REQUIRE_METAL=1
+        fi
         if [ "$ENG" = ikernel ]; then
             export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=ikernel ONEIOS_ENGINE=ikernel ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
                    ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
+            # The DRM-native boot splash reads only root-owned, bounded status files from the switch feeder.
+            export ONEIOS_BOOT_STATUS_DIR=/data/control/bootui
         else
+            unset ONEIOS_BOOT_STATUS_DIR
             export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=takeover ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
                    ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
         fi
@@ -2512,6 +2762,7 @@ esac
 # switch leaves One UI exactly as it was.
 if [ -n "$T" ]; then
     stage_checks
+    [ -z "$HOST_INFO" ] || echo "Host profile: $HOST_INFO"
     engine_pick
     [ "$MODE" != --check ] || native_root_check
     echo "TEST ROOT: stage checks passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image $I_VERSION $I_BUILD format $I_FORMAT); nothing was started"
@@ -2574,6 +2825,7 @@ fi
 
 # The stage first: without a runtime that has xnuhost, that one line is the answer.
 stage_checks
+[ -z "$HOST_INFO" ] || echo "Host profile: $HOST_INFO"
 # The Galaxy A56: OneiOS has a GPU path there only for iOS 16.5 (20F66, its galaxy-a56
 # host row: gpu=2d). Another image (iOS 27, 24A446) is warned, never refused (the
 # owner's 2026-11-16 rule). Untested on an A56.
@@ -2664,9 +2916,9 @@ set -- $(stat -f -c '%a %S' /data 2>/dev/null)
 [ "$APP" != 1 ] || [ "${ONEIOS_ACK_EXPERIMENTAL:-0}" = 1 ] || refuse "the experimental tick was not given"
 # The session mode ("THE SESSION MODE" above): hosted adds nothing here; takeover asks the staged xnuhost.
 session_mode_pick
-[ "$SMODE" = hosted ] || takeover_checks "$X"
+[ "$SMODE" = hosted ] || takeover_checks
 # The CPU clock ceiling (clocks-top=, "ONE UI'S CLOCK CAPS" above): the staged xnuhost's answer, in both modes.
-[ "$ENGINE" = gunyah ] || clocks_top_pick "$X"
+[ "$ENGINE" = gunyah ] || clocks_top_pick
 native_root_check
 
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"
@@ -2714,6 +2966,8 @@ B="$CTL/base"
 boot_id > "$B/boot_id"
 getenforce > "$B/selinux" 2>&1
 getprop > "$B/props"
+_base_csvc=$(composer_svc_find)
+[ -z "$_base_csvc" ] || echo "$_base_csvc" > "$B/composer"
 for n in vold keystore2 surfaceflinger servicemanager; do echo "$n $(pidof $n 2>/dev/null | tr ' ' ',')"; done > "$B/pids"
 case "$(settings get global wifi_on 2>/dev/null)" in 1|2) echo 1 ;; *) echo 0 ;; esac > "$B/wifi_on"
 awk '{ print $5 }' /proc/1/mountinfo | sort > "$B/mounts"
@@ -2745,6 +2999,9 @@ if [ "$SMODE" = takeover ]; then
 fi
 if [ "$ENGINE" = ikernel ]; then
     echo ikernel > "$B/engine" || refuse "could not make $B/engine (the runtime engine)"
+    if [ "$AUTOMATIC" = 1 ]; then
+        echo 1 > "$B/require-metal" || refuse "could not record the automatic profile's Metal requirement"
+    fi
 fi
 echo "Baseline: boot $(cat "$B/boot_id"), SELinux $(cat "$B/selinux"), $(tr '\n' ' ' < "$B/pids")wifi $(cat "$B/wifi_on")"
 

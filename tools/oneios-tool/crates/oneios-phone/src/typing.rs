@@ -17,25 +17,26 @@ const MAX_TEXT: usize = 128;
 const PANEL_PORT: u16 = 27042;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-pub(super) fn run(serial: Option<&str>, check: bool, local: bool) -> Result<()> {
+pub(super) fn run(serial: Option<&str>, check: bool, enter: bool, local: bool) -> Result<()> {
     if local {
-        return receive(check);
+        return receive(check, enter);
     }
     let adb = Adb::connect(serial)?;
     adb.need_root()?;
     let cmd = format!("{STAGE}/runtime/bin/oneios-tool phone inject text --local");
-    // Do the round trip before asking for input. Bind the next call to this same backboardd.
+    // Do the round trip before asking for input. Bind the next call to this same native display process.
     let ready = adb.shell(&adb.root_cmd(&format!("{cmd} --check")))?;
     if !ready.ok() {
         // Only expose known preflight failures. Never echo data from the receiving command.
         for reason in [
-            "iOS is returning",
+            "native guest is returning",
             "native session required",
             "no live native launchd",
-            "no native backboardd",
-            "wake iOS and focus a text field first",
+            "no native backboardd or WindowServer",
+            "ambiguous native display process",
+            "wake the native display and focus a text field first",
             "no live panel connection",
-            "panel connection does not belong to backboardd",
+            "panel connection does not belong to the native display process",
         ] {
             if ready.err.contains(reason) || ready.out.contains(reason) {
                 bail!("keyboard unavailable: {reason}");
@@ -43,18 +44,27 @@ pub(super) fn run(serial: Option<&str>, check: bool, local: bool) -> Result<()> 
         }
         bail!("keyboard unavailable. Check the installed phone tool, active native session and awake display");
     }
-    let session = ready.out.trim().strip_prefix("keyboard ").context("unexpected phone tool reply")?;
+    let response = ready.out.trim().strip_prefix("keyboard ").context("unexpected phone tool reply")?;
+    let mut fields = response.split_whitespace();
+    let guest = fields.next().context("missing native guest type")?;
+    ensure!(matches!(guest, "ios" | "macos"), "unsupported native guest type");
+    let session = fields.next().context("missing native session")?;
     ensure!(session.len() <= 48 && session.bytes().all(|c| c.is_ascii_digit() || c == b'-'), "invalid session");
+    ensure!(fields.next().is_none(), "unexpected phone tool reply");
     if check {
-        println!("Native iOS keyboard link ready. Field focus and keyboard layout are not visible to this tool.");
+        println!("Native {guest} keyboard link ready. Field focus and keyboard layout are not visible to this tool.");
         return Ok(());
     }
     let text = prompt::read()?;
     // -T is essential: a pseudo-terminal can echo and translate bytes. The remote
     // process reads a bounded frame, never a shell script. Discard all child output.
+    let mut receiver = cmd.clone();
+    if enter {
+        receiver.push_str(" --enter");
+    }
     let mut child = adb
         .adb()
-        .args(["shell", "-T", &adb.root_cmd(&cmd)])
+        .args(["shell", "-T", &adb.root_cmd(&receiver)])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -72,11 +82,33 @@ pub(super) fn run(serial: Option<&str>, check: bool, local: bool) -> Result<()> 
     Ok(())
 }
 
-// The HID client that opens the event service starts the panel link. On iPhone
-// this is backboardd, a child of the guest launchd, not launchd itself.
-fn live_session() -> Result<(u32, String)> {
+#[derive(Clone, Copy)]
+enum Guest {
+    Ios,
+    MacOs,
+}
+
+impl Guest {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::MacOs => "macos",
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Ios => 1,
+            Self::MacOs => 2,
+        }
+    }
+}
+
+// The display process that opens the framebuffer owns the guest end of the panel link:
+// backboardd for iOS, WindowServer for macOS.
+fn live_session() -> Result<(u32, String, Guest)> {
     let root = Path::new(STAGE).join("session");
-    ensure!(!root.join("return.request").try_exists()?, "iOS is returning");
+    ensure!(!root.join("return.request").try_exists()?, "native guest is returning");
     let host: u32 = fs::read_to_string(root.join("xnuhost.pid"))?.trim().parse()?;
     let args = fs::read(format!("/proc/{host}/cmdline"))?;
     ensure!(args.windows(b"--mode\0ikernel\0".len()).any(|w| w == b"--mode\0ikernel\0"), "native session required");
@@ -93,10 +125,17 @@ fn live_session() -> Result<(u32, String)> {
             })
     };
     let launchd = native_child(tree, host, |pid| child(pid, "launchd")).context("no live native launchd")?;
-    let board = native_child(tree, launchd, |pid| child(pid, "backboardd")).context("no native backboardd")?;
-    let stat = fs::read_to_string(format!("/proc/{board}/stat"))?;
+    let ios = native_child(tree, launchd, |pid| child(pid, "backboardd"));
+    let macos = native_child(tree, launchd, |pid| child(pid, "WindowServer"));
+    let (display, guest) = match (ios, macos) {
+        (Some(pid), None) => (pid, Guest::Ios),
+        (None, Some(pid)) => (pid, Guest::MacOs),
+        (None, None) => bail!("no native backboardd or WindowServer"),
+        (Some(_), Some(_)) => bail!("ambiguous native display process"),
+    };
+    let stat = fs::read_to_string(format!("/proc/{display}/stat"))?;
     let start = stat.split_whitespace().nth(21).context("missing start time")?.parse::<u64>()?;
-    Ok((board, format!("{host}-{launchd}-{board}-{start}")))
+    Ok((display, format!("{}-{host}-{launchd}-{display}-{start}", guest.code()), guest))
 }
 
 fn native_child(tree: &str, parent: u32, matches: impl Fn(u32) -> bool) -> Option<u32> {
@@ -132,7 +171,7 @@ fn panel(pid: u32) -> Result<TcpStream> {
     socket.read_exact(&mut header)?;
     ensure!(
         &header[..4] == b"IDPW" && header[4..8] == 1u32.to_le_bytes() && header[8..12] != 1u32.to_le_bytes(),
-        "wake iOS and focus a text field first"
+        "wake the native display and focus a text field first"
     );
     let inode = server_inode(&fs::read_to_string("/proc/net/tcp")?, socket.local_addr()?.port())
         .context("no live panel connection")?;
@@ -140,15 +179,15 @@ fn panel(pid: u32) -> Result<TcpStream> {
     let owned = fs::read_dir(format!("/proc/{pid}/fd"))?
         .flatten()
         .any(|fd| fs::read_link(fd.path()).is_ok_and(|p| p == Path::new(&link)));
-    ensure!(owned, "panel connection does not belong to backboardd");
+    ensure!(owned, "panel connection does not belong to the native display process");
     Ok(socket)
 }
 
-fn receive(check: bool) -> Result<()> {
-    let (pid, session) = live_session()?;
+fn receive(check: bool, enter: bool) -> Result<()> {
+    let (pid, session, guest) = live_session()?;
     if check {
         panel(pid)?;
-        println!("keyboard {session}");
+        println!("keyboard {} {session}", guest.label());
         return Ok(());
     }
     // Avoid stdio's shared read-ahead buffer for the private frame.
@@ -165,13 +204,25 @@ fn receive(check: bool) -> Result<()> {
     ensure!((1..=MAX_TEXT).contains(&n), "invalid length");
     let mut text = Zeroizing::new([0; MAX_TEXT]);
     input.read_exact(&mut text[..n])?;
-    let events = encode(&text[..n])?;
+    let mut events = encode(&text[..n])?;
+    if enter {
+        append_return(&mut events);
+    }
     drop(text);
     let mut socket = panel(pid)?;
-    ensure!(!Path::new(STAGE).join("session/return.request").try_exists()?, "iOS is returning");
+    ensure!(!Path::new(STAGE).join("session/return.request").try_exists()?, "native guest is returning");
     socket.write_all(&events)?;
     socket.shutdown(Shutdown::Write)?;
     Ok(())
+}
+
+fn append_return(events: &mut Vec<u8>) {
+    for down in [true, false] {
+        events.extend_from_slice(b"IDKY");
+        for word in [7u32, 40, u32::from(down), 0] {
+            events.extend_from_slice(&word.to_le_bytes());
+        }
+    }
 }
 
 // USB HID keyboard page (US layout). Both rows use the same usage indices.

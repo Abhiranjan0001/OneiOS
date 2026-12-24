@@ -49,7 +49,10 @@ reported ON despite a dark LED on the [base Galaxy S25](https://github.com/aksha
 and the [Galaxy Z Fold5](https://github.com/akshaynexus/OneiOS/issues/416).
 On the [Galaxy S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/468), the LED flashed briefly
 even though `sysfs-rear-flash` accepted repeated ON writes and the guest kept the torch on.
-On SM-S928, SM-S931, SM-F946 and SM-S948 (host-tested, not booted) the flashlight prefers the camera server's persistent
+On the Galaxy S23 Ultra (SM-S918B, iOS 27.3, 2026-12-22) `sysfs-qcom-switch` also reported ON with a dark LED: that phone
+has both the PM8550 `led:torch_N` nodes and an `s2mpb02` flash chip (`torch-sec1`). The contributor
+reported this from a v0.1.114-based build; visible LED operation via the helper is not confirmed.
+On SM-S918, SM-S928, SM-S931, SM-F946 and SM-S948 (host-tested, not booted) the flashlight prefers the camera server's persistent
 `oneios-camera` process. If that helper cannot list a rear camera, the bridge falls back to
 direct sysfs. The helper enumerates the cameras without starting capture. Role 0 lets it
 select the rear flash and use Samsung's HAL when idle or capture metadata while that
@@ -101,7 +104,7 @@ tests/host.sh               # the whole workspace; CI runs it
 |---|---|
 | `helper.rs` -> `bin/oneios-camera.rs` -> `oneios-camera` | the helper process: xnuhost is static, Android's camera libraries are shared, so (like `oneios-audio`) a small dynamic executable opens the camera. It holds a camera only between START and STOP |
 | `backend_ndk.rs` | Camera2 NDK (`ACameraManager`, `AImageReader`, YUV_420_888) through cameraserver; starts the process's binder threads (`android.rs`); a logical camera's hidden physical cameras (the telephotos) as physical streams; every callback counted and printed |
-| `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_hal/hidl_sensor.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`), and the pure-Rust HIDL `ISensorManager@1.0/default` stand-in (`hidl_sensor.rs`) over `/dev/hwbinder` |
+| `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_hal/hidl_sensor.rs`, `backend_hal/aidl_sensor.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`; a buffer the HAL gives back with another `bufferId` than ours, as the Galaxy S24 Exynos provider gives 0 for every one, goes back to its request by frame and `streamId`), the AIDL `ISensorManager/default` stand-in (no sensors, or, where the vendor ships `libIRTA.so` as the Galaxy S24 Exynos does, a gyroscope at rest whose `IEventQueue` accepts `enableSensor`, served by `oneios-camera --sensor-stand-in` for the whole session since the provider drops its queues when the service dies: `aidl_sensor.rs`, as its AWB task aborts the provider without one), and the pure-Rust HIDL `ISensorManager@1.0/default` stand-in (`hidl_sensor.rs`) over `/dev/hwbinder` |
 | `android.rs` | the platform symbols found with `dlsym` (`platform_symbol`), the binder thread pool (`binder_threads`) |
 | `core.rs` | one stream: the back end's picture converted to NV12 straight into the ring; the test back end (a moving picture) |
 | `ring.rs` | the frame ring: a memfd, 4 places of 1920x1080 NV12, a lock per place so a reader never takes a torn frame |

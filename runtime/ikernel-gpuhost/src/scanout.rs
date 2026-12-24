@@ -33,6 +33,8 @@ pub const ACQUIRE_FENCE: u32 = 1 << 0;
 pub const SHOWING: u32 = 1 << 0;
 pub const PQ: u32 = 2;
 pub const HLG: u32 = 4;
+/// READY flags bit 3: xnuhost rejected a non-linear modifier and requests linear (`0`) buffers.
+pub const REQUIRE_LINEAR: u32 = 1 << 3;
 pub const AB30: u32 = u32::from_le_bytes(*b"AB30");
 pub const RGB10A2: u32 = 0x2b; // AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM
 
@@ -465,6 +467,8 @@ struct State {
     generation: u64,
     showing: bool,
     hdr_caps: u32,
+    require_linear: bool,
+    on_linear_fallback: Option<Box<dyn FnOnce() + Send>>,
     checked: u64,
     over: bool,
     last_try: Option<Instant>,
@@ -474,12 +478,14 @@ struct State {
     held: BTreeMap<u32, Held>,
     seq: u32,
     refresh_mhz: u32,
+    live_refresh_mhz: u32,
     since: Option<Instant>,
     frames: u32,
     presented: u32,
     released: u32,
     dropped: u32,
     waited: u32,
+    state_observer: Option<Arc<dyn Fn(bool, u32) + Send + Sync>>,
 }
 
 /// The GPU host's end of the scanout link.
@@ -512,6 +518,8 @@ impl Scanout {
                 generation: 0,
                 showing: false,
                 hdr_caps: 0,
+                require_linear: false,
+                on_linear_fallback: None,
                 checked: 0,
                 over: false,
                 last_try: None,
@@ -519,12 +527,14 @@ impl Scanout {
                 held: BTreeMap::new(),
                 seq: 0,
                 refresh_mhz,
+                live_refresh_mhz: 0,
                 since: None,
                 frames: 0,
                 presented: 0,
                 released: 0,
                 dropped: 0,
                 waited: 0,
+                state_observer: None,
             }),
             image_released: Condvar::new(),
         })
@@ -532,6 +542,22 @@ impl Scanout {
 
     pub fn hdr_caps(&self) -> u32 {
         self.lock().hdr_caps
+    }
+
+    /// True once xnuhost signaled `READY` with `REQUIRE_LINEAR` after rejecting a non-linear modifier.
+    pub fn require_linear(&self) -> bool {
+        self.lock().require_linear
+    }
+
+    /// Registers a one-shot callback invoked on a helper thread when xnuhost requests linear fallback.
+    pub fn set_on_linear_fallback(&self, cb: Box<dyn FnOnce() + Send>) {
+        let mut s = self.lock();
+        if s.require_linear {
+            drop(s);
+            let _ = std::thread::Builder::new().name("scanout-linear".into()).spawn(cb);
+        } else {
+            s.on_linear_fallback = Some(cb);
+        }
     }
 
     /// Check one disposable allocation against both KMS states before making the swapchain.
@@ -585,6 +611,17 @@ impl Scanout {
     /// The panel's refresh as xnuhost last said it (millihertz), or the configured one.
     pub fn refresh_mhz(&self) -> u32 {
         self.lock().refresh_mhz
+    }
+
+    /// Registers a callback notified with `(showing, live_refresh_mhz)` whenever `READY` or a link disconnect updates
+    /// the live display state (`live_refresh_mhz` is 0 until a `READY` packet reports a nonzero rate or on disconnect).
+    pub fn set_state_observer(&self, observer: Arc<dyn Fn(bool, u32) + Send + Sync>) {
+        let initial = {
+            let mut s = self.lock();
+            s.state_observer = Some(Arc::clone(&observer));
+            (s.link.is_some() && s.showing, s.live_refresh_mhz)
+        };
+        observer(initial.0, initial.1);
     }
 
     /// A second's count, for the log: a present asked of the display.
@@ -839,14 +876,45 @@ impl Scanout {
                 }
                 s.showing = showing;
                 s.hdr_caps = p.flags & (PQ | HLG);
+                let mut linear_fallback_cb = None;
+                let linear_newly_requested = (p.flags & REQUIRE_LINEAR != 0) && !s.require_linear;
+                if linear_newly_requested {
+                    s.require_linear = true;
+                    linear_fallback_cb = s.on_linear_fallback.take();
+                }
                 if p.buffer != 0 {
                     s.checked = p.buffer;
                 }
-                if p.refresh_mhz != 0 {
+                let refresh_changed = if p.refresh_mhz != 0 {
                     s.refresh_mhz = p.refresh_mhz;
-                }
+                    let prev = s.live_refresh_mhz;
+                    s.live_refresh_mhz = p.refresh_mhz;
+                    prev != p.refresh_mhz
+                } else {
+                    false
+                };
+                let live_refresh = s.live_refresh_mhz;
+                let observer = s.state_observer.clone();
                 self.image_released.notify_all();
                 drop(s);
+                if let Some(obs) = observer {
+                    obs(showing, live_refresh);
+                }
+                if refresh_changed {
+                    let period_ns = crate::display_link::refresh_mhz_to_period_ns(live_refresh);
+                    if period_ns > 0 {
+                        (self.say)(&format!(
+                            "the scanout: live refresh {:.1} Hz ({period_ns} ns)",
+                            f64::from(live_refresh) / 1000.0
+                        ));
+                    }
+                }
+                if linear_newly_requested {
+                    (self.say)("the scanout: xnuhost requested linear buffers; switching to linear fallback");
+                    if let Some(cb) = linear_fallback_cb {
+                        let _ = std::thread::Builder::new().name("scanout-linear".into()).spawn(cb);
+                    }
+                }
                 if changed {
                     trace.flush(self.say);
                     (self.say)(if showing {
@@ -887,7 +955,7 @@ impl Scanout {
             }
         }
         unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
-        let held = {
+        let (held, observer) = {
             let mut s = self.lock();
             if s.generation != generation {
                 return;
@@ -897,10 +965,15 @@ impl Scanout {
             s.showing = false;
             s.hdr_caps = 0;
             s.checked = 0;
+            s.live_refresh_mhz = 0;
             s.sent.clear();
+            let observer = s.state_observer.clone();
             self.image_released.notify_all();
-            std::mem::take(&mut s.held)
+            (std::mem::take(&mut s.held), observer)
         };
+        if let Some(obs) = observer {
+            obs(false, 0);
+        }
         // Everything the connection held is back: xnuhost drops its framebuffers once they are off the glass.
         for (_, h) in held {
             h.image.release(-1);
@@ -1235,5 +1308,52 @@ mod tests {
         assert_eq!(rx.recv_timeout(WAIT), Ok(false));
         // xnuhost sees the end too.
         assert!(recv_packet(xnuhost.as_raw_fd()).is_none());
+    }
+
+    #[test]
+    fn state_observer_receives_ready_refresh_transitions_and_disconnect() {
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let xnuhost = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let config = Config {
+            address: Address::Fd(sv[0]),
+            width: 1440,
+            height: 3120,
+            refresh_mhz: 120_000,
+            images: 2,
+            modifier: None,
+        };
+        let scanout = Scanout::new(config, say);
+        let (tx, rx) = std::sync::mpsc::channel();
+        scanout.set_state_observer(Arc::new(move |showing, refresh_mhz| {
+            let _ = tx.send((showing, refresh_mhz));
+        }));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((false, 0)));
+
+        scanout.ensure_link();
+        let _ = recv_packet(xnuhost.as_raw_fd()).unwrap();
+
+        let mut ready = Packet::new(READY);
+        ready.flags = SHOWING;
+        ready.refresh_mhz = 60_000;
+        assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((true, 60_000)));
+
+        ready.refresh_mhz = 120_000;
+        assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((true, 120_000)));
+
+        // Panel off clears showing while keeping live refresh until disconnect.
+        ready.flags = 0;
+        ready.refresh_mhz = 0;
+        assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
+        assert_eq!(rx.recv_timeout(WAIT), Ok((false, 120_000)));
+
+        // Link close clears both showing and live refresh.
+        drop(xnuhost);
+        assert_eq!(rx.recv_timeout(WAIT), Ok((false, 0)));
     }
 }

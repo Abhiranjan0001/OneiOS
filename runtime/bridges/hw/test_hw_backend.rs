@@ -332,19 +332,21 @@ fn host_device() {
             ]
             && s25p.takeover
     );
-    // The Snapdragon S24 (SM-S921U, e1q) takes the S24 Ultra's SoC entry; the Exynos S24 (SM-S921B, e1s) its own row,
-    // on model, codename and SoC together: a renamed model, the S24 FE (r12s) and the S25 FE (r13s) are not matched.
     let p = phone(&tmp, "s24", "SM-S921U", "e1q", "pineapple", "SM8650", "QTI");
-    assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
+    assert_eq!(detect(&p, &empty), ("unknown", "unknown phone".to_owned()));
     let p = phone(&tmp, "s24x", "SM-S921B", "e1s", "erd9945", "s5e9945", "Samsung");
     assert_eq!(detect(&p, &empty), ("galaxy-s24-exynos", "matched by ro.product.model=SM-S921B".to_owned()));
-    let p = phone(&tmp, "s24x-renamed", "Galaxy S24", "e1s", "", "", "");
-    assert_ne!(detect(&p, &empty).0, "galaxy-s24-exynos");
-    for (tag, model, dev) in
-        [("s24fe", "SM-S721B", "r12s"), ("s25fe", "SM-S731B", "r13s"), ("s24plus", "SM-S926B", "e2s")]
-    {
-        let p = phone(&tmp, tag, model, dev, "erd9945", "s5e9945", "Samsung");
+    assert_eq!(host_choose("galaxy-s24-exynos", &p, &empty).unwrap().0.unwrap().name, "galaxy-s24-exynos");
+    for (tag, model, dev, soc) in [
+        ("s24x-renamed", "Galaxy S24", "e1s", ""),
+        ("s24x-wrong-soc", "SM-S921B", "e1s", "SM8650"),
+        ("s24fe", "SM-S721B", "r12s", "s5e9945"),
+        ("s25fe", "SM-S731B", "r13s", "s5e9945"),
+        ("s24plus", "SM-S926B", "e2s", "s5e9945"),
+    ] {
+        let p = phone(&tmp, tag, model, dev, "erd9945", soc, "Samsung");
         assert_ne!(detect(&p, &empty).0, "galaxy-s24-exynos", "{model}");
+        assert!(host_choose("galaxy-s24-exynos", &p, &empty).is_err());
     }
     let p = phone(&tmp, "platform", "", "", "SUN", "", "");
     let (got, why) = detect(&p, &empty);
@@ -499,8 +501,8 @@ fn host_device() {
     let (e, line) = host_tool(&mut hw).unwrap();
     assert!(
         e.is_none()
-            && line.contains("host: unknown phone (ro.product.model=Pixel 11 Pro ")
-            && line.contains("): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1")
+            && line.starts_with("host: automatic (untested)")
+            && hw.all == Backend::Treble
             && hw.one[Bridge::Haptics as usize] == Backend::Treble
             && hw.fallback == Some(true)
             && hw.one[Bridge::Backlight as usize] == Backend::Treble
@@ -510,7 +512,8 @@ fn host_device() {
     let (e, line) = host_tool(&mut hw_sam).unwrap();
     assert!(
         e.is_none()
-            && line.ends_with("): today's defaults")
+            && line.starts_with("host: automatic (untested)")
+            && hw_sam.all == Backend::Samsung
             && hw_sam.one[Bridge::Haptics as usize] == Backend::Unset
             && hw_sam.fallback.is_none()
     );
@@ -680,4 +683,203 @@ fn settings_choice_and_lines() {
     );
     settings.configure(&HwSettings::default());
     assert!(select(Bridge::Haptics, Backend::Unset) == Backend::Samsung && !hw_current().fallback_allowed());
+}
+
+#[test]
+fn automatic_profile_similar_base_and_hardware_facts() {
+    let tmp = TempDir::new("auto-profile");
+
+    // 1. Galaxy Z Fold8 Ultra (SM-F976B / q8q / SM8850 / canoe): dual panels, PAC, 12 GB, Samsung haptics=treble,
+    //    matches galaxy-fold7 by fold-family without inheriting unsafe table defaults.
+    let fold8_root = tmp.at("fold8");
+    tmp.put("fold8/dev/kgsl-3d0", "");
+    tmp.put("fold8/dev/udmabuf", "");
+    tmp.put("fold8/dev/dri/card0", "");
+    tmp.put("fold8/sys/class/drm/card0-DSI-1/status", "connected\n");
+    tmp.put("fold8/sys/class/drm/card0-DSI-1/modes", "2504x2256\n1920x1080\n");
+    tmp.put("fold8/sys/class/drm/card0-DSI-2/status", "connected\n");
+    tmp.put("fold8/sys/class/drm/card0-DSI-2/modes", "1080x2520\n");
+    tmp.put("fold8/sys/class/backlight/panel0-backlight/max_brightness", "13510\n");
+    tmp.put("fold8/sys/class/net/wlan0/phy80211/name", "phy0\n");
+    tmp.put("fold8/sys/class/input/event0/device/name", "gpio_keys\n");
+    tmp.put("fold8/sys/class/input/event5/device/name", "sec_touchscreen\n");
+    tmp.put("fold8/sys/class/input/event9/device/name", "sec_touchscreen2\n");
+    tmp.put("fold8/sys/class/input/event10/device/name", "sec_touchscreen\n"); // duplicate
+    tmp.put("fold8/proc/meminfo", "MemTotal:       11746000 kB\nMemAvailable:    8000000 kB\n");
+    tmp.put("fold8/proc/cpuinfo", "Features\t: fp asimd atomics lrcpc paca pacg\n");
+
+    let cards = treble::discover_drm_cards(&fold8_root);
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].connector, "card0-DSI-1");
+    assert_eq!(cards[1].connector, "card0-DSI-2");
+    assert_eq!(treble::discover_touch_names(&fold8_root), vec!["sec_touchscreen", "sec_touchscreen2"]);
+
+    let fold8_props = phone(&tmp, "fold8", "SM-F976B", "q8q", "canoe", "SM8850", "QTI");
+    let (entry, facts, _) = host_choose("auto", &fold8_props, &fold8_root).unwrap();
+    assert!(entry.is_none());
+    let profile = facts.automatic_profile(&fold8_root).expect("automatic profile");
+    assert_eq!(profile.form_factor, host_device::FormFactor::FoldBook);
+    assert_eq!(profile.base.map(|b| b.name), Some("galaxy-fold7"));
+    assert_eq!(profile.base_by, "fold-family");
+    assert_eq!(profile.gpu_probe, "kgsl-adreno");
+    assert!(profile.udmabuf);
+    assert_eq!(profile.panel, Some((2504, 2256)));
+    assert_eq!(profile.panels, vec!["DSI-1:2504x2256", "DSI-2:1080x2520"]);
+    assert_eq!(profile.backend, Backend::Samsung);
+    assert_eq!(profile.ram_mib, Some(11470));
+    assert_eq!(profile.cpu_isa.short_token(), Some("armv8.3+-pac"));
+    assert_eq!(profile.backlight.as_deref(), Some("panel0-backlight:13510"));
+    assert_eq!(profile.wifi.as_deref(), Some("wlan0"));
+    assert_eq!(profile.touch, vec!["sec_touchscreen", "sec_touchscreen2"]);
+    assert_eq!(profile.soc, "SM8850");
+    assert_eq!(profile.platform, "canoe");
+
+    let defs = profile.safe_config_defaults();
+    assert_eq!(
+        defs,
+        vec![
+            "hw-backend=samsung",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "panel-fallback=2504x2256",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ]
+    );
+    // Safe defaults never inherit unsafe/device-specific table keys.
+    for forbidden in
+        ["ipsw-profile=", "panel-rotate=", "boot-args-add=", "gpu=2d", "clocks-top=", "pen=", "session-mode="]
+    {
+        assert!(!defs.iter().any(|d| d.starts_with(forbidden)), "unexpected {forbidden} in {defs:?}");
+    }
+
+    let summary = profile.summary();
+    let full_host_info =
+        format!("host-info: device=automatic takeover=untested engine=ikernel metal=required {summary}");
+    assert!(full_host_info.len() < 400, "host-info too long ({} bytes): {full_host_info}", full_host_info.len());
+    for token in summary.split(' ') {
+        assert!(token.contains('='), "bad token {token}");
+        assert!(
+            token.bytes().all(
+                |b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'.' | b'_' | b':' | b',' | b'+' | b'/' | b'-')
+            ),
+            "unsafe chars in {token}"
+        );
+    }
+    for want in [
+        "form-factor=fold-book",
+        "base=galaxy-fold7",
+        "base-by=fold-family",
+        "gpu-probe=kgsl-adreno",
+        "udmabuf=yes",
+        "panel=2504x2256",
+        "backend=samsung",
+        "haptics=treble",
+        "ram-mib=11470",
+        "isa=armv8.3+-pac",
+        "soc=SM8850",
+        "platform=canoe",
+        "panels=DSI-1:2504x2256,DSI-2:1080x2520",
+        "backlight=panel0-backlight:13510",
+        "wifi=wlan0",
+        "touch=sec_touchscreen,sec_touchscreen2",
+    ] {
+        assert!(summary.contains(want), "missing {want} in {summary}");
+    }
+
+    // When DRM panel is absent on Fold8, panel-fallback falls back to galaxy-fold7's 1968x2184@120.
+    let empty_root = tmp.at("empty");
+    std::fs::create_dir_all(&empty_root).unwrap();
+    let fold8_nodrm = facts.automatic_profile(&empty_root).unwrap();
+    assert_eq!(fold8_nodrm.panel, None);
+    assert!(fold8_nodrm.safe_config_defaults().contains(&"panel-fallback=1968x2184@120".to_owned()));
+
+    // 2. Samsung Z Flip8 (SM-F776B / b8q): FoldFlip -> galaxy-flip7 by fold-family.
+    let flip8_props = phone(&tmp, "flip8", "SM-F776B", "b8q", "canoe", "SM8850", "QTI");
+    let (_, flip8_facts, _) = host_choose("auto", &flip8_props, &empty_root).unwrap();
+    let flip8 = flip8_facts.automatic_profile(&empty_root).unwrap();
+    assert_eq!(flip8.form_factor, host_device::FormFactor::FoldFlip);
+    assert_eq!(flip8.base.map(|b| b.name), Some("galaxy-flip7"));
+    assert_eq!(flip8.base_by, "fold-family");
+
+    // 3. Redmi 12C (2212ARNC4L / earth / mt6768, issue #480): Slab, no base, non-PAC armv8.1/8.2, Mali, no udmabuf.
+    let redmi_root = tmp.at("redmi12c");
+    tmp.put("redmi12c/dev/mali0", "");
+    tmp.put("redmi12c/dev/dri/card0", "");
+    tmp.put("redmi12c/sys/class/drm/card0-DSI-1/status", "connected\n");
+    tmp.put("redmi12c/sys/class/drm/card0-DSI-1/modes", "720x1650\n");
+    tmp.put("redmi12c/sys/class/leds/lcd-backlight/max_brightness", "255\n");
+    tmp.put("redmi12c/sys/class/net/wlan0/wireless/link", "1\n");
+    tmp.put("redmi12c/sys/class/input/event3/device/name", "Goodix Capacitive TouchScreen\n");
+    tmp.put("redmi12c/proc/meminfo", "MemTotal:        3840000 kB\n");
+    tmp.put("redmi12c/proc/cpuinfo", "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics\n");
+    let redmi_props = phone(&tmp, "redmi12c", "2212ARNC4L", "earth", "mt6768", "MT6768", "MediaTek");
+    let (_, redmi_facts, _) = host_choose("auto", &redmi_props, &redmi_root).unwrap();
+    let redmi = redmi_facts.automatic_profile(&redmi_root).unwrap();
+    assert_eq!(redmi.form_factor, host_device::FormFactor::Slab);
+    assert!(redmi.base.is_none() && redmi.base_by == "none");
+    assert_eq!(redmi.gpu_probe, "mali-proprietary");
+    assert!(!redmi.udmabuf);
+    assert_eq!(redmi.backend, Backend::Treble);
+    assert_eq!(redmi.ram_mib, Some(3750));
+    assert_eq!(redmi.cpu_isa.short_token(), Some("armv8.1/8.2-nopac"));
+    assert_eq!(redmi.backlight.as_deref(), Some("lcd-backlight:255"));
+    assert_eq!(redmi.wifi.as_deref(), Some("wlan0"));
+    assert_eq!(redmi.touch, vec!["GoodixCapacitiveTouchScr"]); // stripped spaces, capped at 24 chars
+    let redmi_summary = redmi.summary();
+    for want in [
+        "form-factor=slab",
+        "base=none",
+        "base-by=none",
+        "gpu-probe=mali-proprietary",
+        "udmabuf=no",
+        "panel=720x1650",
+        "backend=treble",
+        "haptics=treble",
+        "ram-mib=3750",
+        "isa=armv8.1/8.2-nopac",
+        "soc=MT6768",
+        "platform=mt6768",
+        "backlight=lcd-backlight:255",
+        "wifi=wlan0",
+    ] {
+        assert!(redmi_summary.contains(want), "missing {want} in {redmi_summary}");
+    }
+
+    // 4. Non-Samsung book foldable (2 panels with near-square inner) and flip foldable (tall + small square cover).
+    let book_root = tmp.at("pixel-fold");
+    tmp.put("pixel-fold/dev/dri/card0", "");
+    tmp.put("pixel-fold/sys/class/drm/card0-DSI-1/status", "connected\n");
+    tmp.put("pixel-fold/sys/class/drm/card0-DSI-1/modes", "2208x1840\n");
+    tmp.put("pixel-fold/sys/class/drm/card0-DSI-2/status", "connected\n");
+    tmp.put("pixel-fold/sys/class/drm/card0-DSI-2/modes", "1080x2092\n");
+    let pf_props = phone(&tmp, "pfold", "Pixel Fold 2", "comet", "zumapro", "Tensor G4", "Google");
+    let (_, pf_facts, _) = host_choose("auto", &pf_props, &book_root).unwrap();
+    let pf = pf_facts.automatic_profile(&book_root).unwrap();
+    assert_eq!(pf.form_factor, host_device::FormFactor::FoldBook);
+    assert_eq!(pf.base.map(|b| b.name), Some("galaxy-fold7"));
+    assert_eq!(pf.base_by, "form-factor");
+    assert_eq!(pf.soc, "Tensor-G4");
+
+    // Non-Samsung book foldable on SM8750 matches galaxy-fold7 by form-factor+soc.
+    let op_props = phone(&tmp, "opopen", "CPH2551", "OP5913L1", "sun", "SM8750", "QTI");
+    let (_, op_facts, _) = host_choose("auto", &op_props, &book_root).unwrap();
+    let op = op_facts.automatic_profile(&book_root).unwrap();
+    assert_eq!(op.form_factor, host_device::FormFactor::FoldBook);
+    assert_eq!(op.base.map(|b| b.name), Some("galaxy-fold7"));
+    assert_eq!(op.base_by, "form-factor+soc");
+
+    // Non-Samsung clamshell (1080x2640 inner + 720x748 outer cover) -> FoldFlip, galaxy-flip7 by form-factor.
+    let flip_root = tmp.at("razr");
+    tmp.put("razr/dev/dri/card0", "");
+    tmp.put("razr/sys/class/drm/card0-DSI-1/status", "connected\n");
+    tmp.put("razr/sys/class/drm/card0-DSI-1/modes", "1080x2640\n");
+    tmp.put("razr/sys/class/drm/card0-DSI-2/status", "connected\n");
+    tmp.put("razr/sys/class/drm/card0-DSI-2/modes", "720x748\n");
+    let razr_props = phone(&tmp, "razr", "motorola razr", "arcfox", "taro2", "SM7450", "QTI");
+    let (_, razr_facts, _) = host_choose("auto", &razr_props, &flip_root).unwrap();
+    let razr = razr_facts.automatic_profile(&flip_root).unwrap();
+    assert_eq!(razr.form_factor, host_device::FormFactor::FoldFlip);
+    assert_eq!(razr.base.map(|b| b.name), Some("galaxy-flip7"));
+    assert_eq!(razr.base_by, "form-factor");
 }

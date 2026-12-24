@@ -1,18 +1,23 @@
 # The Galaxy S24 Exynos (SM-S921B) port
 
-> Status (2026-12-21): **iKernel takeover runs on an SM-S921B** (iOS 27.3 `24C69`, the default, and 27.2.1 `24B156`;
-> engine=ikernel, runtime 0.1.100-0.1.111 with the changes of this record): Lock Screen and Home Screen at 120 Hz @3x,
-> touch, apps, and the return to One UI in place, over sessions of up to 30 minutes on one contributor's phone; the
-> owner's `bench/home.seq` and `bench/appspam.seq` measured below. Not working yet: the camera (below). Hosted XNU is not part of this record: the row keeps it 2D (`gpu=2d`), as the other Exynos rows.
-> The S24+ (SM-S926B, `e2s`, 1440x3120) and the S24 FE (SM-S721, `r12s`) on the same SoC have not run and are not
-> matched. Marks as in [s25.md](s25.md): [F] read on the phone, [I] inferred, [U] unknown.
+> Status (2026-12-23): **iKernel takeover runs on an SM-S921B** (iOS 27.3 `24C69`, the default, and 27.2.1 `24B156`;
+> engine=ikernel, runtime 0.1.100-0.1.114 with the changes of this record): Lock Screen and Home Screen at 120 Hz @3x,
+> touch, apps, the camera (section "Camera"), and the return to One UI in place, over sessions of up to 30 minutes on
+> one contributor's phone ([#437](https://github.com/akshaynexus/OneiOS/pull/437)); the owner's `bench/home.seq` and
+> `bench/appspam.seq` measured below. The record includes the row's proactive zram reclaim (section "Memory"); the
+> 55 C battery safeguard is unchanged. This tree, merged with current `main`, has not been phone-booted as a whole.
+> Hosted XNU is not part of this record: the row keeps it 2D (`gpu=2d`), as the other Exynos rows. The S24+
+> (SM-S926B, `e2s`, 1440x3120), the S24 FE (SM-S721, `r12s`) and the S25 FE on the same SoC have not run and are not
+> matched. Runtime and CLI detection require the exact model, codename and SoC; the OneOS app catalog UI uses
+> model-prefix and SoC checks for most devices, so a spoofed identity can still show the experimental card. Marks as
+> in [s25.md](s25.md): [F] read on the phone, [I] inferred, [U] unknown.
 
 ## The phone
 
 | | Galaxy S24 Exynos | Source |
 |---|---|---|
 | Model, codename | `SM-S921B`, `e1s` | [F] `ro.product.model`, `ro.product.device` |
-| SoC, platform | Exynos 2400, `ro.soc.model=s5e9945`, `ro.board.platform=erd9945` | [F] getprop. The S24 FE (`r12s`) and the S25 FE (`r13s`) report the same pair ([port-handoff/s25-fe.md](port-handoff/s25-fe.md)): the row matches by model or codename only |
+| SoC, platform | Exynos 2400, `ro.soc.model=s5e9945`, `ro.board.platform=erd9945` | [F] getprop. The S24 FE (`r12s`) and the S25 FE (`r13s`) report the same pair ([port-handoff/s25-fe.md](port-handoff/s25-fe.md)): the row requires the exact model, codename and SoC together |
 | GPU | Xclipse 940: `sgpu`, the amdgpu UAPI 3.42.0, device `0x73a0`, family 147, render node `/dev/dri/renderD128` (`card0`) | [F] `gpuctl`, sysfs |
 | Panel | `card1` (`exynos-drm`), connector `DSI-1`, 1080x2340, modes up to 120 Hz, DSC command mode; plane 59 primary on CRTC 184 | [F] `/sys/class/drm`, xnuhost's KMS lines |
 | One UI's composer | `vendor.hwcomposer-3` (stopped by the switch's takeover) | [F] `init.svc` |
@@ -72,9 +77,9 @@ whether a RAM-based rule should replace it.
 
 ## Not working, not tested
 
-- **Camera.** The camera helper lists the phone's 7 cameras through the Android HAL with system_server stopped
-  ([F] 13:18), but `cameracaptured`'s compute pipeline `H13FastPostDemosaicProc::postDemosaicProcStage_dotFix` is
-  refused by the GPU host (`status 1`). No preview or still verified.
+- **Camera** under hosted XNU: the helper lists the phone's 7 cameras with system_server stopped ([F] 13:18), but
+  `cameracaptured`'s compute pipeline `H13FastPostDemosaicProc::postDemosaicProcStage_dotFix` is refused by the GPU
+  host (`status 1`). Under iKernel preview and stills work (section "Camera").
 - **Start-up stalls** of several seconds in the first one to two minutes.
 - **Hosted XNU** with Xclipse 3D, the S24+, the S24 FE: not run with this tree.
 
@@ -111,3 +116,25 @@ SoC 63.4 C, battery 42 C.
 through `libexynos_sensor_interface.so` -> `ASensorManager` -> `libsensorndkbridge` -> the AIDL
 `android.frameworks.sensorservice.ISensorManager`, whose takeover stand-in has no sensors. A stand-in that offers a
 gyroscope is the next step; the provider's reconnect after `DEAD_OBJECT` then lists 0 cameras until it restarts.
+
+The stand-in now offers one (`runtime/bridges/camera/backend_hal/aidl_sensor.rs`), only where the vendor ships
+`/vendor/lib64/libIRTA.so`; elsewhere it still has no sensors. `getSensorList` and `getDefaultSensor(GYROSCOPE)` give
+the same `SensorInfo` (`libsensorndkbridge` matches the two field by field), `createEventQueue` gives a VINTF
+`IEventQueue` whose `enableSensor` / `disableSensor` answer OK, and readings at rest (0, 0, 0 rad/s) go to the queue's
+callback at the asked rate, 200 Hz at most. The stand-in runs in a process of its own,
+`oneios-camera --sensor-stand-in XNUHOST_PID`, started by the first helper and ended with xnuhost: when it lived in a
+helper that xnuhost recycled, `libsensorndkbridge` dropped its event queues with the dead service and `libIRTA`'s
+`DestroyGyro` aborted the provider on a freed queue (`FORTIFY: pthread_mutex_lock called on a destroyed mutex`).
+[F] 2026-12-21 and 2026-12-22 (runtime 0.1.111-0.1.114 with this change): `CreateGyro` and `Enable() Done` in the
+provider's log, the gyroscope on at 100 Hz, no provider crash in a session, front and rear opened and configured.
+
+With the provider alive the preview still stopped after one frame: the helper got frame 0's metadata but no picture,
+xnuhost recycled it after "no usable preview frame", and the provider logged "There's no frame..lastFrameNumber:8
+... frameQueueSize:0" every 33 ms, waiting for requests the helper no longer sent. [F] 2026-12-22 16:35, logging every
+`processCaptureResult`: the provider gives every buffer back with `bufferId` 0 instead of ours (its `streamId` is
+right), so the helper dropped them unfreed until its buffers ran out. A buffer whose id is not ours now goes back to
+its request by frame and stream (preview 0, still 1).
+[F] 2026-12-23 15:11 (runtime 0.1.114 with both changes): rear preview 1920x1080 at 30 fps half a second after the
+start, front likewise, autofocus on, a 4080x3060 still from the rear and a 4000x3000 still from the front, both
+saved in Photos sharp and correctly shown, no buffer error and no helper recycled. That build also waited 5 s for the
+first preview frame on SM-S921B (not part of these changes; the first frame came in 0.5 s).

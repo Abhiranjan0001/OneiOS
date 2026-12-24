@@ -9,7 +9,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::flags::FlagSet;
 use crate::plistx::{b, int, marshal_binary, s, unmarshal};
-use crate::util::{errorf, mkdir_all, quote, read_file, write_file, write_file_atomic, Error, Result};
+use crate::util::{errorf, mkdir_all, quote, read_file, write_file_atomic, Error, Result};
 
 pub const LOCALE_STAMP: &str = "private/var/idroid/locale.json";
 
@@ -27,6 +27,8 @@ pub struct LocaleSettings {
     pub bold_text: String,
     pub reduce_transparency: String,
     pub keyboards: Vec<String>,
+    /// Only a transition made by fwprep can be rolled back by a later locale.
+    pub uk_phone: bool,
 }
 
 const TEXT_SIZES: &[&str] = &[
@@ -139,11 +141,15 @@ impl LocaleSettings {
             bold_text: get_str("boldtext"),
             reduce_transparency: get_str("reducetransparency"),
             keyboards: get_strs("keyboards"),
+            uk_phone: obj.get("ukPhone").and_then(JsonValue::as_bool).unwrap_or(false),
         })
     }
 
     fn to_json(&self) -> Vec<u8> {
         let mut obj = JsonMap::new();
+        if self.uk_phone {
+            obj.insert("ukPhone".into(), JsonValue::Bool(true));
+        }
         for (k, v) in [
             ("locale", self.locale.as_str()),
             ("hour24", self.hour24.as_str()),
@@ -271,7 +277,79 @@ pub fn apply_locale(root: &Path, want: &LocaleSettings) -> Result<()> {
     if let Some(parent) = stamp.parent() {
         mkdir_all(parent, 0o755)?;
     }
-    write_file(&stamp, &stamp_after(&last, want).to_json(), 0o644)
+    let mut next = stamp_after(&last, want);
+    if !want.locale.is_empty() {
+        let uk = uk_locale(&want.locale);
+        if uk || last.uk_phone {
+            next.uk_phone = sync_sales_region(root, uk, &next)?;
+        }
+    }
+    write_file_atomic(&stamp, &next.to_json())
+}
+
+fn uk_locale(locale: &str) -> bool {
+    let base = locale.split('@').next().unwrap_or_default();
+    let mut parts = base.split(['-', '_']).skip(1);
+    let mut country = parts.next();
+    if country.is_some_and(|s| s.len() == 4) {
+        country = parts.next();
+    }
+    country.is_some_and(|s| s.eq_ignore_ascii_case("GB"))
+}
+
+/// Settings and the keyboard consult the sales region. Only change the
+/// legacy iPhone 14 stock pair, and only undo a change we previously owned.
+fn sync_sales_region(root: &Path, uk: bool, next: &LocaleSettings) -> Result<bool> {
+    use crate::registry::{default_fill, serialize_registry, v_str, Value as Reg, REGISTRY_DIR, REGISTRY_FILE};
+    let Some(dir) = crate::identity::real_dir(root, REGISTRY_DIR) else { return Ok(next.uk_phone) };
+    let path = dir.join(REGISTRY_FILE);
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() => (),
+        Ok(_) => return Ok(next.uk_phone),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(next.uk_phone),
+        Err(e) => return Err(crate::util::path_err("stat", &path)(e)),
+    }
+    let mut registry = crate::registry_migrate::read_registry(&path)?;
+    let Reg::Dict(tree) = &mut registry else { return Ok(false) };
+    let Some(Reg::Array(nodes)) = tree.get_mut("children") else { return Ok(false) };
+    for node in nodes {
+        let Reg::Dict(node) = node else { continue };
+        if node.get("name") != Some(&v_str("device-tree")) {
+            continue;
+        }
+        let Some(Reg::Dict(props)) = node.get_mut("props") else { return Ok(false) };
+        let stock = |key| Reg::Data(default_fill(key).expect("stock iPhone property"));
+        if props.get("model") != Some(&Reg::Data(format!("{}\0", crate::identity::PHONE_MODEL).into_bytes()))
+            || props.get("model-number") != Some(&stock("model-number"))
+        {
+            return Ok(false);
+        }
+        let original = (stock("region-info"), stock("regulatory-model-number"));
+        let british = (Reg::Data(b"B/A\0".to_vec()), Reg::Data(b"A2882\0".to_vec()));
+        let (from, to) = if uk { (original, british) } else { (british, original) };
+        let pair = (props.get("region-info"), props.get("regulatory-model-number"));
+        let at_target = pair == (Some(&to.0), Some(&to.1));
+        if uk && at_target {
+            return Ok(next.uk_phone);
+        }
+        if !at_target && pair != (Some(&from.0), Some(&from.1)) {
+            return Ok(false);
+        }
+
+        // Commit the preference change and ownership first. If clearing the
+        // cache fails, the next locale update can complete or undo the switch.
+        let mut pending = next.clone();
+        pending.uk_phone = true;
+        write_file_atomic(root.join(LOCALE_STAMP), &pending.to_json())?;
+        crate::identity::invalidate_mobilegestalt_cache(root)?;
+        if !at_target {
+            props.set("region-info", to.0);
+            props.set("regulatory-model-number", to.1);
+            write_file_atomic(path, &serialize_registry(&registry))?;
+        }
+        return Ok(uk);
+    }
+    Ok(false)
 }
 
 /// Sets `keys` in the dictionary plist at `path`, keeping its other keys.
@@ -361,6 +439,7 @@ pub fn locale_cmd(args: &[String]) -> Result<()> {
         bold_text: fl.get_str("boldtext"),
         reduce_transparency: fl.get_str("reducetransparency"),
         keyboards: split_csv(fl.get_str("keyboards")),
+        uk_phone: false,
     };
     apply_locale(Path::new(&root), &settings)
 }
@@ -374,6 +453,93 @@ mod tests {
 
     fn read_dict(path: &Path) -> Dictionary {
         unmarshal(&fs::read(path).unwrap()).unwrap().into_dictionary().unwrap()
+    }
+
+    #[test]
+    fn gb_region_checks_the_first_country_only() {
+        for name in ["en_GB", "cy-GB", "gd_Latn_GB", "en_gb@calendar=gregorian"] {
+            assert!(uk_locale(name));
+        }
+        for name in ["en", "GB", "en_US", "en_IE", "en_GBR", "en_US@rg=GB", "en-US-u-rg-gbzzzz"] {
+            assert!(!uk_locale(name));
+        }
+    }
+
+    #[test]
+    fn gb_region_belongs_only_to_the_stock_iphone_14_and_survives_a_registry_rebuild() {
+        use crate::registry::{kv, serialize_registry, v_str, VDict, Value as Reg, REGISTRY_DIR, REGISTRY_FILE};
+        let root = TempDir::new();
+        let path = root.join(REGISTRY_DIR).join(REGISTRY_FILE);
+        let cache = root.join(crate::identity::MOBILEGESTALT_CACHE_REL);
+        let stamp = root.join(LOCALE_STAMP);
+        let apply =
+            |name: &str| apply_locale(root.path(), &LocaleSettings { locale: name.into(), ..Default::default() });
+        let registry = |model, code, region, number| {
+            let data = |s: &str| Reg::Data(format!("{s}\0").into_bytes());
+            let props = Reg::Dict(VDict(vec![
+                kv("model", data(model)),
+                kv("model-number", data(code)),
+                kv("region-info", data(region)),
+                kv("regulatory-model-number", data(number)),
+                kv("other", Reg::U32(123)),
+            ]));
+            let tree = Reg::Dict(VDict(vec![kv("name", v_str("device-tree")), kv("props", props)]));
+            serialize_registry(&Reg::Dict(VDict(vec![kv("children", Reg::Array(vec![tree]))])))
+        };
+        let stock = registry("iPhone14,7", "MPUX3", "CH/A", "A2649");
+        let uk = registry("iPhone14,7", "MPUX3", "B/A", "A2882");
+        apply("en_GB").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        for _ in 0..2 {
+            fs::write(&path, &stock).unwrap();
+            fs::write(&cache, b"old").unwrap();
+            apply("en_GB").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), uk);
+            assert!(!cache.exists());
+            fs::write(&cache, b"rebuilt").unwrap();
+            apply("en_GB").unwrap();
+            apply("").unwrap();
+            assert_eq!(fs::read(&cache).unwrap(), b"rebuilt");
+        }
+        apply("en_US").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), stock);
+        assert!(!cache.exists());
+        apply("en_GB").unwrap();
+        fs::write(&path, &stock).unwrap();
+        fs::write(&cache, b"GB").unwrap();
+        apply("en_US").unwrap();
+        assert!(!cache.exists());
+
+        fs::create_dir_all(cache.join("block")).unwrap();
+        assert!(apply("en_GB").is_err());
+        assert_eq!(fs::read(&path).unwrap(), stock);
+        let pending = fs::read(&stamp).unwrap();
+        assert!(LocaleSettings::from_json(&pending).unwrap().uk_phone);
+        fs::remove_dir_all(&cache).unwrap();
+        apply("en_US").unwrap();
+        let prefs = root.join("private/var/mobile/Library/Preferences/.GlobalPreferences.plist");
+        assert_eq!(read_dict(&prefs)["AppleLocale"], s("en_US"));
+        fs::write(&stamp, pending).unwrap();
+        fs::write(&path, &uk).unwrap();
+        apply("en_GB").unwrap();
+        apply("en_US").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), stock);
+        for other in [
+            uk,
+            registry("iPhone18,2", "MPUX3", "CH/A", "A2649"),
+            registry("iPad14,1", "MPUX3", "CH/A", "A2649"),
+            registry("iPhone14,7", "OTHER", "CH/A", "A2649"),
+            registry("iPhone14,7", "MPUX3", "LL/A", "A2649"),
+            registry("iPhone14,7", "MPUX3", "CH/A", "A2884"),
+        ] {
+            fs::write(&path, &other).unwrap();
+            fs::write(&cache, b"keep").unwrap();
+            apply("cy_GB").unwrap();
+            apply("zh_CN").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), other);
+            assert_eq!(fs::read(&cache).unwrap(), b"keep");
+        }
     }
 
     #[test]

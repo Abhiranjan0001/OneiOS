@@ -758,6 +758,15 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
     } else {
         let _ = writeln!(out, "versions: no line (an xnuhost before v0.1.19, or a part of the log without one)");
     }
+    let hosts: Vec<&Rec> = log.recs.iter().filter(|r| host(r, "host: ")).collect();
+    if let Some(last) = hosts.last() {
+        let mut texts: Vec<&str> = hosts.iter().map(|r| r.text.as_str()).collect();
+        texts.sort_unstable();
+        texts.dedup();
+        let others =
+            if texts.len() > 1 { format!("; {} different ones in the log", texts.len()) } else { String::new() };
+        let _ = writeln!(out, "{} (line {}{})", last.text, last.line, others);
+    }
     if all_boots.is_empty() {
         return out;
     }
@@ -1041,5 +1050,22 @@ mod tests {
         ] {
             assert!(problem(line), "{line}");
         }
+    }
+
+    #[test]
+    fn report_surfaces_host_profile_line_below_versions() {
+        let raw = concat!(
+            "[   0.001] xnuhost I versions: runtime 0.1.114 (abc1234)\n",
+            "[   0.002] xnuhost I host: automatic (untested), engine=ikernel metal=required form-factor=fold-book base=galaxy-fold7 base-by=fold-family gpu-probe=kgsl-adreno udmabuf=yes panel=2504x2256 backend=samsung haptics=treble; defaults: hw-backend=samsung, hw-backend-haptics=treble; read: ro.product.model=SM-F976B\n",
+            "[   0.003] xnuhost I xnuhost: session ABI 1\n",
+        );
+        let log = crate::parse::parse("fold8.log", raw.as_bytes());
+        let out = super::report(&log, super::Window::default(), false);
+        let v_pos = out.find("versions: runtime 0.1.114").expect("versions line");
+        let h_pos = out
+            .find("host: automatic (untested), engine=ikernel metal=required form-factor=fold-book base=galaxy-fold7")
+            .expect("host line");
+        assert!(h_pos > v_pos, "{out}");
+        assert!(out.contains("(line 2)"), "{out}");
     }
 }

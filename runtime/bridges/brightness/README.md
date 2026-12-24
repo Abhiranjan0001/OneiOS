@@ -253,3 +253,21 @@ when there is no previous lit level. During AOD it ignores fade targets
 that would land on the off step. A dimmer level above that step still
 works. Explicit output limits and true Off still reach the floor.
 The `ONEIOS_AOD=0` override and the LCD fallback keep AOD disabled.
+While the guest is still in AOD, a rejected request keeps the panel at
+its floor. Late clock brightness messages cannot light the backlight
+or replace the saved wake level. Ordinary display Off retains the
+existing `ONEIOS_BRIGHTNESS_HOLD_OFF` behavior.
+
+On a short backlight range such as 1–127, the default 4096 slider
+ceiling itself rounds to Off. If the first distinct step is at most 1%
+of the configured range the bridge uses it for the default ceiling.
+This leaves the S23 and S24 Ultra ranges unchanged. An explicit
+`ONEIOS_AOD_DIM_LEVEL` still wins, even if it rounds to the floor.
+
+The known-model check accepts UTF-8 device names. If a prefix would
+end inside a character, the bridge skips that prefix and continues
+checking the panel. A model name outside the list still needs OLED or
+LTPO evidence such as a `vrr_lfd` node to enable AOD automatically.
+When reading panel names, `AMS` and `AMB` must identify a panel family
+(for example `AMS643YE01`). A vendor name such as `SAMSUNG` alone
+does not establish OLED support.

@@ -1,7 +1,7 @@
 #!/bin/sh
 # engine=gunyah in the switch's preflight, against a fake phone (no root, no phone, nothing started): the engine word is
 # taken, /dev/gunyah and the runtime's Gunyah session and the staged images are required, the Galaxy S25 (SM-S931B) is the tested phone and
-# every other phone is warned, and xnuhost's takeover checks are not asked. docs/gunyah.md section 5.
+# other named phones are warned, and profile detection alone runs before Gunyah. docs/gunyah.md section 5.
 set -eu
 
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
@@ -102,11 +102,13 @@ contains 'Gunyah data disk is invalid'
 printf x > "$G/data.img"
 
 # The Galaxy S25: the tested phone, no warning, and the app's takeover toggle does not reach xnuhost's checks.
+rm -f "$FIXTURE/xnuhost-asked"
 OUTPUT=$(check gunyah) || fail 'staged Galaxy S25 was refused'
 contains 'Engine: gunyah (from the app): the Galaxy S25, the phone it was tested on'
 contains 'MODE OK hosted'
 lacks 'WARNING'
-[ ! -e "$FIXTURE/xnuhost-asked" ] || fail "xnuhost's takeover checks ran for engine=gunyah"
+[ "$(cat "$FIXTURE/xnuhost-asked")" = "xnuhost was asked: --host-info" ] || fail "Gunyah should only ask for host identity once"
+lacks 'Session mode: Android takeover'
 
 # The Galaxy S25 Ultra and any other phone: allowed, with the not-tested warning.
 for m in SM-S938B SM-S936B SM-S948B; do

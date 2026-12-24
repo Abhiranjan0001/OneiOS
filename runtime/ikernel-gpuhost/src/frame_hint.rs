@@ -26,8 +26,9 @@
 //! sessions, or dies gives one line, and then nothing is tried again.
 //!
 //! This is an ordinary session. Try every thread first, even on devices that advertise a smaller limit for graphics
-//! pipeline sessions. After a refusal, try that count if smaller, then halve down to one. Prefer the thread reporting
-//! the frame, the window, the core translation and display threads, then the frame-critical vGPU threads (those that
+//! pipeline sessions. Check for exits before shrinking a refused roster (iDroid #4143), then try the advertised
+//! count if smaller and halve down to one. Prefer the thread reporting the frame, the window, the core translation
+//! and display threads, then the frame-critical vGPU threads (those that
 //! ran lately first, so that queues asleep since boot do not keep the lanes of the app in front out), then the host's
 //! other threads. The library's background workers and the threads of background queues are never in it: their tier is
 //! to stay slow.
@@ -97,6 +98,13 @@ enum VgpuRole {
 /// `rvg-*` are upstream's names, `rgfx-*` ours (patches/reims-vgpu/0007).
 fn classify(comm: &str) -> ThreadKind {
     let worker = |prefix: &str| comm.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+    // Matches `<prefix><digits>` so indexed workers like `rvg-views-0` are distinct from background siblings
+    // (`rvg-views-age`, `rvg-views-let-g`).
+    let indexed = |prefix: &str| {
+        comm.strip_prefix(prefix)
+            .map(|rest| rest.trim_end_matches('\n'))
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    };
     let any = |prefixes: &[&str]| prefixes.iter().any(|p| comm.starts_with(p));
     if comm == K_THREAD_NAME || any(&["rgfx-q-bg", "rgfx-lane-bg"]) {
         ThreadKind::Library
@@ -104,13 +112,24 @@ fn classify(comm: &str) -> ThreadKind {
         ThreadKind::Window
     } else if any(&["m2v-submit", "m2v-complete", "gpu-service", "display-link", "scanout-link"]) {
         ThreadKind::Frame
-    } else if any(&["rvg-control", "rvg-refresh", "rvg-ring0-", "rgfx-ctrl", "rgfx-vbl", "rgfx-ring0"]) {
+    } else if any(&[
+        "rvg-control",
+        "rvg-refresh",
+        "rvg-ring0-",
+        "reims-vgpu.rt-h",
+        "rgfx-ctrl",
+        "rgfx-vbl",
+        "rgfx-ring0",
+    ]) {
         ThreadKind::Vgpu(VgpuRole::Control)
     } else if worker("rvg-lane") || any(&["rgfx-lane-", "rgfx-q-ui"]) {
         ThreadKind::Vgpu(VgpuRole::Lane)
     } else if worker("rvg-queue") || any(&["rgfx-q-"]) {
         ThreadKind::Vgpu(VgpuRole::Queue)
-    } else if worker("rvg-helper") || any(&["rvg-surfaces-", "ImageReader-", "mali-event-hand"]) {
+    } else if worker("rvg-helper")
+        || indexed("rvg-views-")
+        || any(&["rvg-surfaces-", "rvg-into-pages-", "reims-vgpu.page", "ImageReader-", "mali-event-hand"])
+    {
         ThreadKind::Vgpu(VgpuRole::Other)
     } else if any(&["reims-vgpu", "rvg-", "rgfx-"]) {
         ThreadKind::Library
@@ -179,6 +198,8 @@ trait Service {
 trait Process {
     /// In order of their ids.
     fn threads(&mut self) -> Vec<Thread>;
+    /// The thread still belongs to this process after the scan.
+    fn host_alive(&mut self, tid: i32) -> bool;
     /// Any thread's; None once it is gone.
     fn thread(&mut self, tid: i32) -> Option<Thread>;
     /// Back to SCHED_OTHER.
@@ -204,6 +225,11 @@ impl Process for Proc {
             .collect();
         threads.sort_by_key(|t| t.tid);
         threads
+    }
+
+    fn host_alive(&mut self, tid: i32) -> bool {
+        // SAFETY: signal zero checks membership of our thread group without sending a signal.
+        tid > 0 && unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, 0) == 0 }
     }
 
     fn thread(&mut self, tid: i32) -> Option<Thread> {
@@ -672,8 +698,9 @@ impl Sessions {
 
     /// The order a session of fewer than all takes them in: the thread reporting the frame, the window, the core
     /// frame threads, the vGPU's, the host's others; within each, those in the session first. Of the vGPU's: those
-    /// that ran lately, most first; then the session's control and lane threads, then new ones, which have had no
-    /// time to run; then the session's sleeping others; then the rest. So a pause in the frames moves nothing.
+    /// that ran lately, most first; then held/fresh control and lane threads; then held/fresh support, staged-copy,
+    /// views, display-reader, and driver-event threads ahead of held sleeping queue threads; then the rest. So a
+    /// pause in the frames moves nothing while lazily spawned non-queue workers still beat sleeping queues (iDroid #4390).
     fn ranked(&self, candidates: &[Candidate]) -> Vec<i32> {
         let mut order = candidates.to_vec();
         order.sort_by_cached_key(|c| {
@@ -690,10 +717,14 @@ impl Sessions {
                         1
                     } else if c.fresh && front {
                         2
-                    } else if held {
+                    } else if held && role != VgpuRole::Queue {
                         3
-                    } else {
+                    } else if c.fresh && role != VgpuRole::Queue {
                         4
+                    } else if held {
+                        5
+                    } else {
+                        6
                     };
                     (3, band, if band == 0 { c.ticks } else { 0 }, role)
                 }
@@ -704,23 +735,32 @@ impl Sessions {
         order.iter().map(|c| c.tid).collect()
     }
 
-    /// A session of the first `count` of `want`. A refused change leaves the session there was.
+    /// Check membership only on a roster change, on the worker. Even the reporter can have exited
+    /// since it queued the frame. Fill its slot from the next live candidate before calling Binder.
     fn try_threads(&mut self, want: &[i32], count: usize) -> Result<(), String> {
-        let take = &want[..count.min(want.len())];
+        let take: Vec<_> = want.iter().copied().filter(|&tid| self.process.host_alive(tid)).take(count).collect();
+        if take.is_empty() || self.is_session(&take) {
+            return Ok(());
+        }
+        if !self.service.has_set_threads() {
+            if let Some(s) = self.session.take() {
+                self.service.close(s);
+            }
+        }
         match self.session {
-            Some(s) => self.service.set_threads(s, take)?,
+            Some(s) => self.service.set_threads(s, &take)?,
             None => {
                 let target = if self.target_ns != 0 { self.target_ns } else { K_SECOND_NS / 60 };
-                self.session = Some(self.service.create(take, target)?);
+                self.session = Some(self.service.create(&take, target)?);
                 self.target_ns = target;
             }
         }
-        self.tids = take.to_vec();
+        self.tids = take;
         self.tids.sort_unstable();
         self.refused = false;
         self.name_service();
-        if take.len() < want.len() {
-            self.log(&format!("the session takes {} of the {} threads", take.len(), want.len()));
+        if self.tids.len() < want.len() {
+            self.log(&format!("the session takes {} of the {} threads", self.tids.len(), want.len()));
         }
         Ok(())
     }
@@ -734,9 +774,12 @@ impl Sessions {
     }
 
     fn is_session(&self, tids: &[i32]) -> bool {
+        if self.session.is_none() || tids.len() != self.tids.len() {
+            return false;
+        }
         let mut sorted = tids.to_vec();
         sorted.sort_unstable();
-        self.session.is_some() && sorted == self.tids
+        sorted == self.tids
     }
 
     /// The first try: every thread, or the preferred 31 of more. Returns how many were handed over.
@@ -797,11 +840,10 @@ impl Sessions {
             let selected = &want[..n];
             let promoted = |tid: &i32| {
                 candidates.iter().any(|c| {
-                    let front = matches!(c.kind, ThreadKind::Vgpu(r) if r <= VgpuRole::Lane);
+                    let ThreadKind::Vgpu(role) = c.kind else { return false };
                     c.tid == *tid
                         && !self.held(c.tid)
-                        && matches!(c.kind, ThreadKind::Vgpu(_))
-                        && (c.ticks >= K_PROMOTE_TICKS || (c.fresh && front))
+                        && (c.ticks >= K_PROMOTE_TICKS || (c.fresh && role != VgpuRole::Queue))
                 })
             };
             if self.is_session(selected) || (!handoff && !selected.iter().any(promoted)) {
@@ -815,11 +857,6 @@ impl Sessions {
         }
         let rotated = same && self.session.is_some();
         let size = self.tids.len();
-        if !self.service.has_set_threads() {
-            if let Some(s) = self.session.take() {
-                self.service.close(s);
-            }
-        }
         let (mut n, tried) = if rotated { (size, self.try_threads(&want, size)) } else { self.try_all(&candidates) };
         let Err(mut why) = tried else { return next };
         // A thread that ended between the scan and the call is refused too: once more with those alive now.
@@ -972,8 +1009,7 @@ impl Sessions {
         Ok(())
     }
 
-    /// Asked for only when those threads or their rank change, whatever came of asking the last time. After a refusal
-    /// the advertised count if smaller, then halves down to one; refused down to one, the session there was stays.
+    /// Asked for only when those threads or their rank change, whatever came of asking the last time.
     fn update_guests(&mut self, now: i64) {
         self.refresh_guests(now);
         self.work.members(
@@ -984,37 +1020,56 @@ impl Sessions {
                 .collect(),
         );
     }
-    fn refresh_guests(&mut self, now: i64) {
-        self.guests_changed = false;
-        self.guests_at = now;
+
+    /// Apply the same realtime guard and close an empty session on either scan.
+    fn live_guests(&mut self) -> Option<Vec<i32>> {
         let raised = self.prune_guests();
         if !raised.is_empty() {
             self.end(&format!("a session made {} of iOS's threads realtime", raised.len()));
             raised.iter().for_each(|&tid| self.process.end_realtime(tid));
-            return;
+            return None;
         }
-        let ranked = self.ranked_guests();
-        if ranked == self.guest_asked {
-            return;
-        }
-        self.guest_asked = ranked.clone();
-        if ranked.is_empty() {
+        if self.guests.is_empty() {
             if let Some(s) = self.guest_session.take() {
                 self.service.close(s);
             }
+            self.guest_asked.clear();
             self.guest_tids.clear();
+            return None;
+        }
+        Some(self.ranked_guests())
+    }
+
+    fn refresh_guests(&mut self, now: i64) {
+        self.guests_changed = false;
+        self.guests_at = now;
+        let Some(ranked) = self.live_guests() else { return };
+        if ranked == self.guest_asked {
             return;
         }
-        let first = ranked.len().min(K_MAX_SESSION_THREADS);
+        let asked = ranked.len().min(K_MAX_SESSION_THREADS);
+        let Err(mut why) = self.try_guests(&ranked, asked) else {
+            self.guest_asked = ranked;
+            return;
+        };
+
+        // An app near the front may have exited during createSession or setThreads. Recheck once
+        // before treating the refusal as a size limit. Changes beyond the cap need no second call.
+        let Some(fresh) = self.live_guests() else { return };
+        self.guest_asked.clone_from(&fresh);
+        let first = fresh.len().min(K_MAX_SESSION_THREADS);
+        if fresh[..first] != ranked[..asked] {
+            let Err(err) = self.try_guests(&fresh, first) else { return };
+            why = err;
+        }
         let (mut n, cap) = (first, self.service.max_threads());
-        while let Err(why) = self.try_guests(&ranked, n) {
-            if n <= 1 {
-                if !std::mem::replace(&mut self.guest_refused, true) {
-                    self.log(&format!("iOS's {first} threads were refused ({why})"));
-                }
-                return;
-            }
+        while n > 1 {
             n = if cap != 0 && cap < n { cap } else { n.div_ceil(2) };
+            let Err(err) = self.try_guests(&fresh, n) else { return };
+            why = err;
+        }
+        if !std::mem::replace(&mut self.guest_refused, true) {
+            self.log(&format!("iOS's {first} threads were refused ({why})"));
         }
     }
 
@@ -1214,6 +1269,9 @@ mod tests {
         raised: Vec<i32>,
         put_back: Vec<i32>,
         scans: usize,
+        host_checks: usize,
+        exit_after_scan: Option<i32>,
+        on_refusal: Option<fn(&mut World)>,
         guest_reads: usize,
         made: Vec<Vec<i32>>,
         sets: Vec<(Session, Vec<i32>)>,
@@ -1239,6 +1297,15 @@ mod tests {
         fn limit(&mut self, cap: usize, most: usize) {
             (self.cap, self.refuse_above) = (cap, most);
         }
+        fn refuses(&mut self, count: usize) -> bool {
+            if count <= self.refuse_above {
+                return false;
+            }
+            if let Some(change) = self.on_refusal.take() {
+                change(self);
+            }
+            true
+        }
         fn asked(&self) -> Vec<usize> {
             self.made.iter().map(Vec::len).collect()
         }
@@ -1255,7 +1322,7 @@ mod tests {
             let mut w = self.0.borrow_mut();
             w.targets.push(target);
             w.made.push(tids.to_vec());
-            if tids.len() > w.refuse_above || w.unsupported {
+            if w.refuses(tids.len()) || w.unsupported {
                 return Err("error".into());
             }
             Ok(w.made.len())
@@ -1276,7 +1343,7 @@ mod tests {
         fn set_threads(&mut self, s: Session, tids: &[i32]) -> Result<(), String> {
             let mut w = self.0.borrow_mut();
             w.sets.push((s, tids.to_vec()));
-            if tids.len() > w.refuse_above {
+            if w.refuses(tids.len()) {
                 return Err("error".into());
             }
             Ok(())
@@ -1300,7 +1367,17 @@ mod tests {
             let mut w = self.0.borrow_mut();
             w.scans += 1;
             let raised = w.raised.clone();
-            w.threads.iter().cloned().map(|t| Thread { realtime: raised.contains(&t.tid), ..t }).collect()
+            let snapshot =
+                w.threads.iter().cloned().map(|t| Thread { realtime: raised.contains(&t.tid), ..t }).collect();
+            if let Some(tid) = w.exit_after_scan.take() {
+                w.threads.retain(|t| t.tid != tid);
+            }
+            snapshot
+        }
+        fn host_alive(&mut self, tid: i32) -> bool {
+            let mut w = self.0.borrow_mut();
+            w.host_checks += 1;
+            w.threads.iter().any(|t| t.tid == tid)
         }
         fn thread(&mut self, tid: i32) -> Option<Thread> {
             let mut w = self.0.borrow_mut();
@@ -1337,6 +1414,9 @@ mod tests {
                 raised: Vec::new(),
                 put_back: Vec::new(),
                 scans: 0,
+                host_checks: 0,
+                exit_after_scan: None,
+                on_refusal: None,
                 guest_reads: 0,
                 made: Vec::new(),
                 sets: Vec::new(),
@@ -1491,25 +1571,33 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_that_ended_during_the_scan_does_not_shrink_the_session() {
-        struct Ends(Fake);
-        impl Process for Ends {
-            fn threads(&mut self) -> Vec<Thread> {
-                let threads = self.0.threads();
-                let mut w = self.0 .0.borrow_mut();
-                if w.scans == 1 {
-                    w.threads.retain(|t| t.tid != 3);
-                    w.refuse_above = 3;
-                }
-                threads
-            }
-            fn thread(&mut self, tid: i32) -> Option<Thread> {
-                self.0.thread(tid)
-            }
-            fn end_realtime(&mut self, _: i32) {}
-        }
+    fn a_host_exit_after_the_scan_fills_the_slot_without_a_refusal_or_rescan() {
+        let mut r = Rig::hosts(1..=2, 1);
+        r.scan();
+        (10..=42).for_each(|tid| r.wm().set(tid, "rvg-queue-7", 0));
+        r.reporter = 42;
+        r.wm().exit_after_scan = Some(42);
+        r.scan();
+        assert_eq!((r.w().scans, r.w().sets.len()), (2, 1));
+        assert_eq!(r.last_set().len(), K_MAX_SESSION_THREADS);
+        assert!(!r.last_set().contains(&42));
+        let checked = r.w().host_checks;
+        assert_eq!(checked, 2 + K_MAX_SESSION_THREADS + 1);
+        r.scan();
+        assert_eq!(r.w().host_checks, checked, "stable membership needs no extra liveness checks");
+        r.wm().set_threads = false;
+        r.wm().set(43, "gpu-service", 0);
+        r.wm().exit_after_scan = Some(43);
+        r.scan();
+        assert!(r.w().closed.is_empty(), "keep the old session when only the newcomer exited");
+        assert_eq!(r.w().asked(), [2]);
+    }
+
+    #[test]
+    fn a_thread_that_ended_during_the_call_does_not_shrink_the_session() {
         let mut r = Rig::hosts(1..=4, 1);
-        r.hint.process = Box::new(Ends(Fake(r.w.clone())));
+        r.wm().refuse_above = 3;
+        r.wm().on_refusal = Some(|w| w.threads.retain(|t| t.tid != 3));
         r.frame(0, 5_000_000);
         assert_eq!(r.w().made, [vec![1, 2, 3, 4], vec![1, 2, 4]]);
         assert_eq!(logged("refused"), 0);
@@ -1553,6 +1641,7 @@ mod tests {
             ("rgfx-vbl", Vgpu(VgpuRole::Control)),
             ("rgfx-ring0", Vgpu(VgpuRole::Control)),
             ("rvg-ring0-2", Vgpu(VgpuRole::Control)),
+            ("reims-vgpu.rt-h", Vgpu(VgpuRole::Control)),
             ("rvg-lane-0x1000", Vgpu(VgpuRole::Lane)),
             ("rgfx-lane-ui", Vgpu(VgpuRole::Lane)),
             ("rgfx-lane-app", Vgpu(VgpuRole::Lane)),
@@ -1562,8 +1651,16 @@ mod tests {
             ("rgfx-q-app", Vgpu(VgpuRole::Queue)),
             ("rvg-helper", Vgpu(VgpuRole::Other)),
             ("rvg-surfaces-0", Vgpu(VgpuRole::Other)),
+            ("rvg-views-0", Vgpu(VgpuRole::Other)),
+            ("rvg-views-12", Vgpu(VgpuRole::Other)),
+            ("rvg-into-pages-", Vgpu(VgpuRole::Other)),
+            ("reims-vgpu.page", Vgpu(VgpuRole::Other)),
             ("ImageReader-117", Vgpu(VgpuRole::Other)),
             ("mali-event-hand", Vgpu(VgpuRole::Other)),
+            ("rvg-views-age", Library),
+            ("rvg-views-let-g", Library),
+            ("rvg-views-", Library),
+            ("rvg-views-0a", Library),
             ("rgfx-q-bg", Library),
             ("rgfx-lane-bg", Library),
             ("rvg-compile-0", Library),
@@ -1574,6 +1671,94 @@ mod tests {
         ] {
             assert_eq!(classify(comm), kind, "{comm}");
         }
+    }
+
+    #[test]
+    fn no_import_workers_and_fresh_other_outrank_sleeping_queues_under_31_cap() {
+        let mut r = Rig::new(
+            &[
+                (10, "display-link-rx"),
+                (11, "reims-vgpu.wind"),
+                (12, "m2v-submit"),
+                (13, "m2v-complete"),
+                (14, "gpu-service"),
+                (15, "display-link"),
+                (16, "rvg-control"),
+                (110, "ImageReader-117"),
+                (115, "mali-event-hand"),
+            ],
+            10,
+        );
+        (200..230).for_each(|t| r.wm().set(t, &format!("rvg-queue-{}", t - 200), 10));
+        r.frame(0, 5_000_000);
+        let first = r.w().made[0].clone();
+        assert_eq!(first.len(), 31);
+        assert!(first.contains(&221) && !first.contains(&222));
+
+        // Lazily spawned 0-tick no-import workers and replacement ImageReader outrank sleeping queues.
+        for (tid, comm, ticks) in [
+            (5001, "reims-vgpu.rt-h", 0),
+            (5002, "rvg-into-pages-", 0),
+            (5003, "reims-vgpu.page", 0),
+            (5004, "reims-vgpu.page", 0),
+            (5005, "rvg-views-0", 0),
+            (5006, "ImageReader-118", 0),
+            (5007, "rvg-views-age", 50),
+            (5008, "rvg-views-let-g", 50),
+        ] {
+            r.wm().set(tid, comm, ticks);
+        }
+        r.scan();
+        let after_spawn = r.last_set();
+        assert_eq!((r.w().sets.len(), after_spawn.len()), (1, 31));
+        assert!([16, 110, 115, 5001, 5002, 5003, 5004, 5005, 5006].iter().all(|t| after_spawn.contains(t)));
+        assert!(!after_spawn.contains(&5007) && !after_spawn.contains(&5008) && !after_spawn.contains(&221));
+
+        // Idle stability: 0-tick and 1-tick noise on evicted queues cause zero setThreads churn.
+        r.scan();
+        (215..230).for_each(|t| r.wm().run(t, 1));
+        r.scan();
+        assert_eq!(r.w().sets.len(), 1);
+
+        // Fresh foreground lanes evict remaining sleeping queues before held Control/Other workers.
+        r.wm().set(5101, "rvg-lane-0x1000", 0);
+        r.wm().set(5102, "rvg-lane-0x2000", 0);
+        r.scan();
+        let after_lanes = r.last_set();
+        assert_eq!(r.w().sets.len(), 2);
+        assert!([5001, 5002, 5003, 5005, 5006, 5101, 5102].iter().all(|t| after_lanes.contains(t)));
+
+        // Same-TID recycled 0-tick Other respawn promotes over sleeping queues without needing >= 2 ticks.
+        r.wm().set(229, "ImageReader-119", 0);
+        r.scan();
+        let after_recycle = r.last_set();
+        assert_eq!(r.w().sets.len(), 3);
+        assert!([229, 5001, 5002].iter().all(|t| after_recycle.contains(t)));
+
+        // When no sleeping queue remains under a tight cap, a fresh 0-tick Other does not displace held Other.
+        let mut tight = Rig::new(
+            &[
+                (10, "display-link-rx"),
+                (11, "reims-vgpu.wind"),
+                (12, "m2v-submit"),
+                (13, "m2v-complete"),
+                (14, "gpu-service"),
+                (15, "display-link"),
+                (16, "rvg-control"),
+                (110, "ImageReader-117"),
+            ],
+            10,
+        );
+        tight.wm().limit(8, 8);
+        tight.frame(0, 5_000_000);
+        assert_eq!(tight.w().made[0].len(), 8);
+        tight.wm().set(5003, "reims-vgpu.page", 0);
+        tight.scan();
+        assert_eq!(tight.hint.tids.len(), 8);
+        assert!(tight.hint.tids.contains(&16) && tight.hint.tids.contains(&110) && !tight.hint.tids.contains(&5003));
+        let sets_after = tight.w().sets.len();
+        tight.scan();
+        assert_eq!(tight.w().sets.len(), sets_after, "unadmitted Other must not churn at idle");
     }
 
     #[test]
@@ -1766,6 +1951,118 @@ mod tests {
     }
 
     #[test]
+    fn guest_exits_during_create_and_set_retry_all_survivors_before_the_size_limit() {
+        let mut r = Rig::hosts(101..=101, 101);
+        r.guest(400, "backboardd", true);
+        r.guest(500, "SpringBoard", false);
+        (501..=508).for_each(|tid| r.guest(tid, "app", false));
+        r.wm().limit(5, 9);
+        r.wm().on_refusal = Some(|w| w.guests.retain(|g| g.0 != 508));
+        r.scan();
+        assert_eq!(r.w().asked(), [1, 10, 9]);
+        assert_eq!(r.hint.guest_tids, [400, 500, 501, 502, 503, 504, 505, 506, 507]);
+        assert_eq!(r.w().targets, [6_000_000; 3]);
+
+        r.guest(508, "DyingApp", false);
+        r.guest(509, "LiveApp", false);
+        r.wm().limit(5, 10);
+        r.wm().on_refusal = Some(|w| w.guests.retain(|g| g.0 != 508));
+        r.frame(REFRESH, 5_000_000);
+        assert_eq!(r.w().sets.len(), 2);
+        assert_eq!(r.last_set(), [400, 500, 501, 502, 503, 504, 505, 506, 507, 509]);
+        r.guest(510, "BriefApp", false);
+        r.wm().on_refusal = Some(|w| w.guests.retain(|g| g.0 != 510));
+        r.frame(REFRESH, 5_000_000);
+        r.scan();
+        assert_eq!(r.w().sets.len(), 3, "survivors already hold the session");
+        assert_eq!(logged("refused"), 0);
+    }
+
+    #[test]
+    fn replacing_a_guest_session_rechecks_names_and_keeps_the_old_one_until_success() {
+        let mut r = Rig::hosts(101..=101, 101);
+        r.wm().set_threads = false;
+        r.guest(400, "backboardd", true);
+        r.guest(500, "SpringBoard", false);
+        r.guest(501, "First", false);
+        r.guest(502, "Second", false);
+        r.scan();
+
+        r.guest(503, "LiveApp", false);
+        r.guest(504, "Exiting", false);
+        r.wm().limit(2, 5);
+        r.wm().on_refusal = Some(|w| {
+            assert!(w.closed.is_empty());
+            w.guests.iter_mut().find(|g| g.0 == 504).unwrap().1 = "Reused";
+        });
+        r.frame(REFRESH, 5_000_000);
+        assert_eq!(r.w().asked(), [1, 4, 6, 5]);
+        assert_eq!(r.hint.guest_tids, [400, 500, 501, 502, 503]);
+        assert_eq!(r.w().closed, [2]);
+        assert!(r.w().sets.is_empty());
+        r.hint.close();
+        assert_eq!(r.w().closed, [2, 1, 4]);
+    }
+
+    #[test]
+    fn only_a_change_inside_the_31_requested_guest_ids_retries_at_full_size() {
+        for (exited, expected) in [(500, vec![1, 31, 5]), (539, vec![1, 31, 31, 5])] {
+            let mut r = Rig::hosts(101..=101, 101);
+            (500..=539).for_each(|tid| r.guest(tid, "app", false));
+            r.wm().limit(5, 5);
+            r.wm().on_refusal = Some(if exited == 500 {
+                |w| w.guests.retain(|g| g.0 != 500)
+            } else {
+                |w| w.guests.retain(|g| g.0 != 539)
+            });
+            r.scan();
+            assert_eq!(r.w().guest_reads, 40 * 3, "one add and two checks per guest");
+            r.scan();
+            assert_eq!(r.w().asked(), expected);
+            assert!(!r.hint.guest_asked.contains(&exited));
+            assert!(!r.hint.guest_tids.contains(&exited));
+        }
+    }
+
+    #[test]
+    fn losing_the_last_guest_on_a_refusal_closes_only_its_session() {
+        let mut r = Rig::hosts(1..=1, 1);
+        r.scan();
+        r.wm().refuse_above = 0;
+        r.guest(600, "SoleApp", false);
+        r.wm().on_refusal = Some(|w| w.guests.clear());
+        r.scan();
+        assert!(r.hint.guest_session.is_none() && r.w().closed.is_empty());
+        r.wm().refuse_above = 1;
+        r.guest(601, "Reopened", false);
+        r.scan();
+        let old = r.hint.guest_session.unwrap();
+        r.wm().set_threads = false;
+        r.guest(602, "NewApp", false);
+        r.wm().on_refusal = Some(|w| w.guests.clear());
+        r.scan();
+        assert_eq!(r.w().closed, [old]);
+        assert!(r.hint.guest_tids.is_empty() && r.hint.guest_asked.is_empty());
+        assert_eq!(r.hint.session, Some(1));
+        assert_eq!(logged("refused"), 0);
+    }
+
+    #[test]
+    fn the_retry_scan_also_stops_a_session_that_raised_a_guest_to_realtime() {
+        let mut r = Rig::hosts(1..=1, 1);
+        r.guest(500, "app", false);
+        r.scan();
+        r.guest(501, "new", false);
+        r.wm().refuse_above = 1;
+        r.wm().on_refusal = Some(|w| w.raised.push(500));
+        r.scan();
+        assert!(r.hint.off);
+        assert_eq!(r.w().put_back, [500]);
+        assert_eq!(r.w().closed, [1, 2]);
+        assert_eq!(r.w().sets.len(), 1);
+    }
+
+    #[test]
     fn a_small_session_of_ios_threads_follows_their_rank() {
         let mut r = Rig::hosts(101..=101, 101);
         r.wm().refuse_above = 1;
@@ -1822,12 +2119,17 @@ mod tests {
         assert_eq!(parse_stat("10 (nospace)S 1 1 1 0 -1 0 0 0 0 0 1 2"), None);
         // The policy, field 41.
         let policy = |p: &str| format!("1 (x) S {}{p} 0 0", "1 ".repeat(37));
-        assert_eq!(parse_stat(&policy("0")).unwrap().2, false);
-        assert_eq!(parse_stat(&policy("1")).unwrap().2, true);
+        assert!(!parse_stat(&policy("0")).unwrap().2);
+        assert!(parse_stat(&policy("1")).unwrap().2);
         let me = Proc.threads();
         // SAFETY: gettid has no precondition.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
         assert!(me.iter().any(|t| t.tid == tid && t.ticks.is_some() && !t.realtime));
+        assert!(Proc.host_alive(tid));
+        assert!(!Proc.host_alive(0));
+        // Outside the Linux PID range. Exercise the missing task paths without racing thread teardown.
+        assert!(!Proc.host_alive(i32::MAX));
+        assert!(read_thread("/proc/self/task", i32::MAX).is_none());
         assert_eq!(Proc.thread(tid).map(|t| t.tid), Some(tid));
         assert!(Proc.thread(-1).is_none());
     }

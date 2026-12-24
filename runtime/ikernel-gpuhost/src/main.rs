@@ -259,10 +259,24 @@ fn exit_on_sigterm() {
 const KGSL_DEVICE: &str = "/dev/kgsl-3d0";
 const KGSL_GPU_MODEL: &str = "/sys/class/kgsl/kgsl-3d0/gpu_model";
 
-/// Why `--driver DIR` is not used on this phone, or `None` when Turnip can drive its GPU. Turnip knows Adreno 6xx,
-/// 7xx and 8xx (A830 SM8750, A840 SM8850 included); a phone without KGSL (Exynos Xclipse, MediaTek or Tensor Mali,
-/// issue #279) or with an older Adreno keeps the device's own Vulkan driver instead of a session that cannot draw.
-fn turnip_unsupported(kgsl_present: bool, gpu_model: Option<&str>) -> Option<String> {
+/// Returns `true` when `driver_name` (from `IDROID_VULKAN_DRIVER_NAME`, defaulting to `libvulkan_freedreno.so` as in
+/// `vulkan_shim.c`) refers to Mesa Turnip. PanVK (`libvulkan_panfrost.so`) and other non-Turnip drivers return `false`
+/// so they are never rejected for lacking Qualcomm's `/dev/kgsl-3d0`.
+fn is_turnip_driver(driver_name: Option<&str>) -> bool {
+    let name = driver_name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("libvulkan_freedreno.so");
+    let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    base.contains("freedreno") || base.contains("turnip")
+}
+
+/// Why `--driver DIR` is not used on this phone, or `None` when the requested custom driver can run.
+/// Scoped strictly to Mesa Turnip (`libvulkan_freedreno.so` / `freedreno` / `turnip`): PanVK (`libvulkan_panfrost.so`)
+/// and other non-KGSL drivers are never rejected for lacking `/dev/kgsl-3d0`. Turnip knows Adreno 6xx, 7xx and 8xx
+/// (A830 SM8750, A840 SM8850 included); a phone without KGSL (Exynos Xclipse, MediaTek or Tensor Mali, issue #279) or
+/// with an older Adreno keeps the device's own Vulkan driver instead of a session that cannot draw.
+fn turnip_unsupported(driver_name: Option<&str>, kgsl_present: bool, gpu_model: Option<&str>) -> Option<String> {
+    if !is_turnip_driver(driver_name) {
+        return None;
+    }
     if !kgsl_present {
         return Some(format!("no {KGSL_DEVICE} (not a Qualcomm Adreno GPU)"));
     }
@@ -280,11 +294,34 @@ fn turnip_unsupported(kgsl_present: bool, gpu_model: Option<&str>) -> Option<Str
     }
 }
 
+/// True when an extension-filter override (`IDROID_VULKAN_HIDE_EXTENSIONS` or `IDROID_VULKAN_HIDE_FEEDBACK_LOOP=1`)
+/// is explicitly requested, so `libidroid_vulkan.so` is loaded even without `--driver` or `--adapt`.
+fn extension_filter_requested_in(hide_extensions: Option<&str>, hide_feedback_loop: Option<&str>) -> bool {
+    if let Some(list) = hide_extensions {
+        if list.bytes().any(|b| !matches!(b, b',' | b' ' | b'\t')) {
+            return true;
+        }
+    }
+    if let Some(feedback) = hide_feedback_loop {
+        if !feedback.is_empty() && feedback != "0" {
+            return true;
+        }
+    }
+    false
+}
+
+fn extension_filter_requested() -> bool {
+    let list = std::env::var("IDROID_VULKAN_HIDE_EXTENSIONS").ok();
+    let feedback = std::env::var("IDROID_VULKAN_HIDE_FEEDBACK_LOOP").ok();
+    extension_filter_requested_in(list.as_deref(), feedback.as_deref())
+}
+
 /// Clears what a failed `use_driver` set, so this process and its children load the device's own Vulkan driver.
 fn clear_driver_env() {
     unsafe {
         libc::unsetenv(c"IDROID_VULKAN_DRIVER_DIR".as_ptr());
         libc::unsetenv(c"IDROID_VULKAN_HOOK_DIR".as_ptr());
+        libc::unsetenv(c"IDROID_VULKAN_ADAPT".as_ptr());
         libc::unsetenv(c"LD_PRELOAD".as_ptr());
     }
 }
@@ -303,22 +340,32 @@ fn shim_paths(bin: &std::path::Path, exists: impl Fn(&std::path::Path) -> bool) 
     (shim.to_string_lossy().into_owned(), format!("{}/", hooks.display()))
 }
 
-/// `--driver DIR`: Vulkan through the driver in `DIR` (`libvulkan_freedreno.so`, Mesa's Turnip) in place of the
-/// device's own, by `libidroid_vulkan.so` beside this program.
-fn use_driver(dir: &str) -> bool {
+/// `--driver DIR`, `--adapt`, or extension filtering: loads `libidroid_vulkan.so` beside this program (matching
+/// upstream `gpu-host.cpp::use_driver`).
+fn use_driver(dir: Option<&str>, adapt: bool) -> bool {
     let Ok(exe) = std::fs::read_link("/proc/self/exe") else { return false };
     let Some(parent) = exe.parent() else { return false };
     let (shim, here) = shim_paths(parent, |p| p.is_file());
-    let mut driver = dir.to_string();
-    if driver.is_empty() || !driver.ends_with('/') {
-        driver.push('/');
-    }
-    let Ok(c_driver) = CString::new(driver.as_str()) else { return false };
-    let Ok(c_here) = CString::new(here.as_str()) else { return false };
     let Ok(c_shim) = CString::new(shim.as_str()) else { return false };
+    let mut driver = String::new();
+    if let Some(d) = dir {
+        driver.push_str(d);
+        if driver.is_empty() || !driver.ends_with('/') {
+            driver.push('/');
+        }
+        let Ok(c_driver) = CString::new(driver.as_str()) else { return false };
+        let Ok(c_here) = CString::new(here.as_str()) else { return false };
+        unsafe {
+            libc::setenv(c"IDROID_VULKAN_DRIVER_DIR".as_ptr(), c_driver.as_ptr(), 1);
+            libc::setenv(c"IDROID_VULKAN_HOOK_DIR".as_ptr(), c_here.as_ptr(), 1);
+        }
+    }
+    if adapt {
+        unsafe {
+            libc::setenv(c"IDROID_VULKAN_ADAPT".as_ptr(), c"1".as_ptr(), 1);
+        }
+    }
     unsafe {
-        libc::setenv(c"IDROID_VULKAN_DRIVER_DIR".as_ptr(), c_driver.as_ptr(), 1);
-        libc::setenv(c"IDROID_VULKAN_HOOK_DIR".as_ptr(), c_here.as_ptr(), 1);
         libc::setenv(c"LD_PRELOAD".as_ptr(), c_shim.as_ptr(), 1);
         if libc::dlopen(c_shim.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL).is_null() {
             let err = libc::dlerror();
@@ -327,11 +374,23 @@ fn use_driver(dir: &str) -> bool {
             } else {
                 CStr::from_ptr(err).to_string_lossy().into_owned()
             };
-            eprintln!("gpu-host: --driver: {msg}");
+            let label = if dir.is_some() {
+                "--driver"
+            } else if adapt {
+                "--adapt"
+            } else {
+                "extension filter"
+            };
+            eprintln!("gpu-host: {label}: {msg}");
             return false;
         }
     }
-    eprintln!("gpu-host: Vulkan through the driver in {driver}");
+    if dir.is_some() {
+        eprintln!("gpu-host: Vulkan through the driver in {driver}");
+    }
+    if adapt {
+        eprintln!("gpu-host: Vulkan through the 1.3 adapter");
+    }
     true
 }
 
@@ -348,14 +407,18 @@ enum DisplayMode {
 struct CliArgs {
     host: HostConfig,
     display: DisplayMode,
+    check_metal: bool,
     mode_width: u32,
     mode_height: u32,
     /// Degrees clockwise the guest's picture is turned on the panel (0, 90, 270).
     scanout_turn: u32,
+    /// Optional physical scanout-buffer mode, independent of the guest's logical display mode.
+    scanout_mode: Option<(u32, u32)>,
     scanout_images: usize,
     scanout_modifier: Option<u64>,
     surface_ram_mib: u64,
     driver: Option<String>,
+    adapt: bool,
     envs: Vec<(String, String)>,
     socket: String,
 }
@@ -400,15 +463,21 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
     let mut mode_width = 1170u32;
     let mut mode_height = 2532u32;
     let mut scanout_turn = 0u32;
+    let mut scanout_mode = None;
     let mut surface_ram_mib = 1024u64;
     let mut driver: Option<String> = None;
+    let mut adapt = false;
     let mut envs = Vec::new();
+    let mut check_metal = false;
 
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
         match args[i].as_str() {
             "-v" => {
                 host.verbose = true;
+            }
+            "--check-metal" => {
+                check_metal = true;
             }
             "--display" if i + 1 < args.len() => {
                 i += 1;
@@ -447,6 +516,13 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
                     _ => return Err(ParseError::Message("--scanout-turn takes 0, 90 or 270".into())),
                 };
             }
+            "--scanout-mode" if i + 1 < args.len() => {
+                i += 1;
+                let Some(mode) = parse_mode(&args[i]) else {
+                    return Err(ParseError::Message("--scanout-mode takes WxH with nonzero dimensions".into()));
+                };
+                scanout_mode = Some(mode);
+            }
             "--mode" if i + 1 < args.len() => {
                 let Some((w, h)) = parse_mode(&args[i + 1]) else {
                     break;
@@ -482,6 +558,9 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
                 i += 1;
                 driver = Some(args[i].clone());
             }
+            "--adapt" => {
+                adapt = true;
+            }
             "--no-batch" => {
                 host.batch = false;
             }
@@ -491,6 +570,31 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
             _ => break,
         }
         i += 1;
+    }
+
+    if check_metal {
+        if relay.is_some() || scanout_addr.is_some() {
+            return Err(ParseError::Message("--check-metal cannot be combined with --scanout or --display".into()));
+        }
+        if i != args.len() {
+            return Err(ParseError::Usage);
+        }
+        return Ok(CliArgs {
+            host,
+            display: DisplayMode::None,
+            check_metal: true,
+            mode_width,
+            mode_height,
+            scanout_turn,
+            scanout_mode: None,
+            scanout_images,
+            scanout_modifier,
+            surface_ram_mib: 0,
+            driver,
+            adapt,
+            envs,
+            socket: String::new(),
+        });
     }
 
     if args.len().saturating_sub(i) != 1 {
@@ -508,13 +612,16 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
     Ok(CliArgs {
         host,
         display,
+        check_metal: false,
         mode_width,
         mode_height,
         scanout_turn,
+        scanout_mode,
         scanout_images,
         scanout_modifier,
         surface_ram_mib,
         driver,
+        adapt,
         envs,
         socket: args[i].clone(),
     })
@@ -523,7 +630,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
 fn print_usage() {
     eprint!(
         "usage: gpu-host [-v] [--trace|--trace-draws] [--scanout SOCKET [--scanout-images N] [--scanout-modifier HEX] | --display RELAY]\n\
-         \x20               [--mode WxH] [--surface-ram MiB] [--no-batch] [--no-frame-hint] [--driver DIR] SOCKET\n\
+         \x20               [--mode WxH] [--surface-ram MiB] [--no-batch] [--no-frame-hint] [--scanout-mode WxH] [--driver DIR] [--adapt] SOCKET\n\
+         \x20      gpu-host --check-metal [--driver DIR] [--env NAME=VALUE]\n\
+         \x20 --check-metal          read-only preflight probe: open the hardware Vulkan/Reims Metal device without\n\
+         \x20                        scanout or socket, print any missing Vulkan requirements, and exit 0 if ready\n\
          \x20 SOCKET                 \"@name\" is a socket in the abstract namespace\n\
          \x20 --surface-ram N        the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n\
          \x20                        every surface is copied)\n\
@@ -538,6 +648,7 @@ fn print_usage() {
          \x20                        time from its swap to the window's picture is reported to (frame_hint.rs)\n\
          \x20 --driver DIR           Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n\
          \x20                        device's own, by libidroid_vulkan.so beside this program\n\
+         \x20 --adapt                show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n\
          \x20 --scanout SOCKET       the panel's pictures go to xnuhost as dma-bufs (PROTOCOL.md); SOCKET is a\n\
          \x20                        path, \"@name\" (default @oneios-scanout) or \"fd:N\"\n\
          \x20 --scanout-images N     dma-buf ring depth for --scanout (2 to 8, default 4)\n\
@@ -578,6 +689,50 @@ fn bind_listener(path: &str) -> Result<c_int, i32> {
     Ok(listener)
 }
 
+/// Ask the same Reims library that created the Metal device. A node or a
+/// different loader's enumeration cannot establish which GPU it actually used.
+fn require_hardware_metal(opened: Option<rvg::HardwareGpuOpenedFn>) -> Result<(), &'static str> {
+    let check = opened.ok_or("Metal requires an updated libreims_vgpu.so with hardware selection")?;
+    // SAFETY: a no-argument getter in the process-lifetime Reims DSO, after Host::start.
+    if unsafe { check() } {
+        Ok(())
+    } else {
+        Err("Metal requires a working hardware Vulkan device, none was opened")
+    }
+}
+
+unsafe extern "C" fn noop_interrupt(_ctx: *mut c_void, _vector: u32) {}
+
+/// Read-only hardware Metal preflight (`--check-metal`): loads `libreims_vgpu.so` with `ONEIOS_REQUIRE_METAL=1`
+/// and opens the Vulkan/Reims hardware device without creating any scanout window, surface RAM, or socket.
+/// Any missing Vulkan 1.3 extensions, features, or limits are reported to stderr by `libreims_vgpu.so`.
+fn run_check_metal() -> Result<(), String> {
+    // SAFETY: single-threaded before libreims_vgpu.so is loaded.
+    unsafe { libc::setenv(c"ONEIOS_REQUIRE_METAL".as_ptr(), c"1".as_ptr(), 1) };
+    let rvg = rvg::get().map_err(|e| format!("hardware Metal unavailable: {e}"))?;
+    let cb = rvg::RvgGraphicsCallbacks { raise_interrupt: Some(noop_interrupt), ..Default::default() };
+    let config = rvg::RvgGraphicsDeviceConfig {
+        callbacks: &cb,
+        guest_arch: gpuhost::wire::RVG_GUEST_ARCH_ARM64,
+        ..Default::default()
+    };
+    let mut device: *mut rvg::RvgGraphicsDevice = std::ptr::null_mut();
+    // SAFETY: config and cb live for the duration of graphics_device_create.
+    let status = unsafe { (rvg.graphics_device_create)(&config, &mut device) };
+    if status != gpuhost::wire::RVG_OK || device.is_null() {
+        return Err(format!(
+            "hardware Metal unavailable (status {status}): GPU does not meet Vulkan 1.3 / metal2vulkan requirements"
+        ));
+    }
+    require_hardware_metal(rvg.android_hardware_gpu_opened)
+        .map_err(|why| format!("hardware Metal unavailable: {why}"))?;
+    if let Some(quiesce) = rvg.quiesce_for_exit {
+        // SAFETY: quiesce flushes Reims state before exiting the short-lived probe process.
+        let _ = unsafe { quiesce(500) };
+    }
+    Ok(())
+}
+
 fn main() {
     exit_on_sigterm();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -593,24 +748,49 @@ fn main() {
         }
     };
 
+    let strict =
+        cli.check_metal || std::env::var_os("ONEIOS_REQUIRE_METAL").as_deref() == Some(std::ffi::OsStr::new("1"));
     for (k, v) in &cli.envs {
+        if strict && k == "ONEIOS_REQUIRE_METAL" {
+            continue;
+        }
         if let (Ok(ck), Ok(cv)) = (CString::new(k.as_str()), CString::new(v.as_str())) {
             unsafe { libc::setenv(ck.as_ptr(), cv.as_ptr(), 1) };
         }
     }
-    if let Some(ref driver) = cli.driver {
+    let mut active_driver = cli.driver.as_deref();
+    if let Some(driver) = active_driver {
+        let driver_name = std::env::var("IDROID_VULKAN_DRIVER_NAME").ok();
         let model = std::fs::read_to_string(KGSL_GPU_MODEL).ok();
         let kgsl = std::path::Path::new(KGSL_DEVICE).exists();
-        if let Some(why) = turnip_unsupported(kgsl, model.as_deref()) {
+        if let Some(why) = turnip_unsupported(driver_name.as_deref(), kgsl, model.as_deref()) {
             eprintln!("gpu-host: --driver {driver} not used: {why}; Vulkan through the device's own driver");
-        } else if !use_driver(driver) {
-            // A shim that does not load used to end the GPU host (and so the session's display); the device's own
-            // Vulkan driver still draws.
-            clear_driver_env();
-            eprintln!("gpu-host: --driver {driver} failed to load; Vulkan through the device's own driver");
+            active_driver = None;
         }
     }
+    if (active_driver.is_some() || cli.adapt || extension_filter_requested()) && !use_driver(active_driver, cli.adapt) {
+        // A shim that does not load used to end the GPU host (and so the session's display); the device's own
+        // Vulkan driver still draws.
+        clear_driver_env();
+        eprintln!("gpu-host: Vulkan shim failed to load; Vulkan through the device's own driver");
+    }
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+
+    if cli.check_metal {
+        match run_check_metal() {
+            Ok(()) => {
+                say("hardware Metal ready");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                // SAFETY: Reims was quiesced above; _exit avoids racing live Vulkan ICD/Reims threads on exit.
+                unsafe { libc::_exit(0) };
+            }
+            Err(why) => {
+                say(&why);
+                std::process::exit(1);
+            }
+        }
+    }
 
     let listener = match bind_listener(&cli.socket) {
         Ok(fd) => fd,
@@ -629,8 +809,14 @@ fn main() {
     threads::install();
 
     // The scanout's buffers are the panel's mode. Its sides are the guest's exchanged where the picture is turned.
-    let (panel_width, panel_height) =
-        if cli.scanout_turn == 0 { (cli.mode_width, cli.mode_height) } else { (cli.mode_height, cli.mode_width) };
+    let (panel_width, panel_height) = cli.scanout_mode.unwrap_or_else(|| {
+        if cli.scanout_turn == 0 {
+            (cli.mode_width, cli.mode_height)
+        } else {
+            (cli.mode_height, cli.mode_width)
+        }
+    });
+    let scanout = matches!(cli.display, DisplayMode::Scanout(_));
     let display: Option<Arc<DisplayOut>> = match cli.display {
         DisplayMode::None => None,
         DisplayMode::Relay(relay) => DisplayOut::start_relay(cli.mode_width, cli.mode_height, relay, say),
@@ -647,14 +833,36 @@ fn main() {
         ),
     };
 
+    if strict && (!scanout || display.as_ref().is_none_or(|d| d.window().is_null())) {
+        say("Metal requires a working scanout window");
+        std::process::exit(1);
+    }
     let diagnostic_display = display.as_ref().map(Arc::downgrade);
-    let host = Host::new(HostConfig { scanout_turn: cli.scanout_turn, ..cli.host }, say);
+    let host = Host::new(
+        HostConfig {
+            mode_width: cli.mode_width,
+            mode_height: cli.mode_height,
+            scanout_turn: cli.scanout_turn,
+            ..cli.host
+        },
+        say,
+    );
     let _ = LIVE_HOST.set(Arc::downgrade(&host));
     if HINTS_CLOSED.load(Ordering::Acquire) {
         host.close_frame_hint();
     }
     if !host.start(display, cli.surface_ram_mib << 20) {
+        if strict {
+            say("Metal startup failed, hardware Vulkan and the matching Reims runtime are required");
+        }
         std::process::exit(1);
+    }
+    if strict {
+        let opened = rvg::loaded().and_then(|r| r.android_hardware_gpu_opened);
+        if let Err(why) = require_hardware_metal(opened) {
+            say(why);
+            std::process::exit(1);
+        }
     }
     STARTED.store(true, Ordering::Release);
     #[cfg(target_os = "android")]
@@ -677,6 +885,9 @@ fn main() {
         }
     });
 
+    if strict {
+        say(&format!("hardware Metal ready on {}", cli.socket));
+    }
     say(&format!("listening on {}", cli.socket));
     let mut spawn_failed = false;
     loop {
@@ -708,6 +919,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal_requires_positive_confirmation_from_the_rendering_library() {
+        unsafe extern "C" fn hardware() -> bool {
+            true
+        }
+        unsafe extern "C" fn unopened() -> bool {
+            false
+        }
+        assert!(require_hardware_metal(None).is_err());
+        assert!(require_hardware_metal(Some(unopened)).is_err());
+        assert!(require_hardware_metal(Some(hardware)).is_ok());
+    }
 
     #[test]
     fn rejected_peer_job_closes_socket_without_running() {
@@ -750,17 +974,42 @@ mod tests {
     }
 
     #[test]
-    fn turnip_only_on_kgsl_adreno_6xx_and_newer() {
-        // S24 Ultra (A750), S25 (A830), S26 (A840): Turnip.
-        assert_eq!(turnip_unsupported(true, Some("Adreno750v2\n")), None);
-        assert_eq!(turnip_unsupported(true, Some("Adreno830v2")), None);
-        assert_eq!(turnip_unsupported(true, Some("Adreno840v1")), None);
+    fn turnip_only_on_kgsl_adreno_6xx_and_newer_while_panvk_is_allowed_without_kgsl() {
+        // S24 Ultra (A750), S25 (A830), S26 (A840): Turnip (default driver name or explicit freedreno).
+        assert_eq!(turnip_unsupported(None, true, Some("Adreno750v2\n")), None);
+        assert_eq!(turnip_unsupported(Some("libvulkan_freedreno.so"), true, Some("Adreno830v2")), None);
+        assert_eq!(turnip_unsupported(Some("libvulkan_freedreno.so"), true, Some("Adreno840v1")), None);
         // KGSL with an unreadable or unknown model keeps Turnip (it reports what it cannot drive itself).
-        assert_eq!(turnip_unsupported(true, None), None);
-        assert_eq!(turnip_unsupported(true, Some("")), None);
-        // Exynos Xclipse / Mali (no KGSL) and pre-A6xx Adreno: the device's own Vulkan driver.
-        assert!(turnip_unsupported(false, None).is_some());
-        assert!(turnip_unsupported(true, Some("Adreno540v2")).is_some());
+        assert_eq!(turnip_unsupported(None, true, None), None);
+        assert_eq!(turnip_unsupported(None, true, Some("")), None);
+        // Exynos Xclipse / Mali (no KGSL) and pre-A6xx Adreno: Turnip is rejected.
+        assert!(turnip_unsupported(None, false, None).is_some());
+        assert!(turnip_unsupported(Some("libvulkan_freedreno.so"), false, None).is_some());
+        assert!(turnip_unsupported(Some("/rt/lib/libvulkan_turnip.so"), false, None).is_some());
+        assert!(turnip_unsupported(None, true, Some("Adreno540v2")).is_some());
+        // PanVK (`libvulkan_panfrost.so`) and other non-Turnip drivers are NOT rejected for lacking /dev/kgsl-3d0.
+        assert_eq!(turnip_unsupported(Some("libvulkan_panfrost.so"), false, None), None);
+        assert_eq!(turnip_unsupported(Some("/data/lib/libvulkan_panfrost.so"), false, None), None);
+        assert_eq!(turnip_unsupported(Some("libvulkan_mali.so"), false, None), None);
+    }
+
+    #[test]
+    fn parses_adapt_flag_and_extension_filter_env() {
+        let cli = parse_args(&s(&["--scanout", "@oneios-scanout", "--adapt", "@oneios-ikernel-gpu"])).unwrap();
+        assert!(cli.adapt);
+        assert_eq!(cli.driver, None);
+
+        let cli_both = parse_args(&s(&["--driver", "/rt/lib", "--adapt", "@gpu"])).unwrap();
+        assert!(cli_both.adapt);
+        assert_eq!(cli_both.driver.as_deref(), Some("/rt/lib"));
+
+        let cli_default = parse_args(&s(&["@gpu"])).unwrap();
+        assert!(!cli_default.adapt);
+
+        assert!(!extension_filter_requested_in(None, None));
+        assert!(!extension_filter_requested_in(Some(" , \t "), Some("0")));
+        assert!(extension_filter_requested_in(Some("VK_KHR_foo"), None));
+        assert!(extension_filter_requested_in(None, Some("1")));
     }
 
     fn s(args: &[&str]) -> Vec<String> {
@@ -773,6 +1022,8 @@ mod tests {
             "--scanout",
             "@oneios-scanout",
             "--mode",
+            "2560x1182",
+            "--scanout-mode",
             "1440x3120",
             "--scanout-images",
             "6",
@@ -782,7 +1033,8 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(cli.display, DisplayMode::Scanout(scanout::Address::Abstract("oneios-scanout".into())));
-        assert_eq!((cli.mode_width, cli.mode_height), (1440, 3120));
+        assert_eq!((cli.mode_width, cli.mode_height), (2560, 1182));
+        assert_eq!(cli.scanout_mode, Some((1440, 3120)));
         assert_eq!(cli.scanout_images, 6);
         assert_eq!(cli.scanout_modifier, Some(0x0500_0000_0000_0001));
         assert_eq!(cli.surface_ram_mib, 1024);
@@ -853,5 +1105,19 @@ mod tests {
         assert!(matches!(parse_args(&s(&["--env", "NO_EQUALS", "@gpu"])), Err(ParseError::Message(_))));
         assert_eq!(parse_args(&s(&["--unknown", "@gpu"])), Err(ParseError::Usage));
         assert_eq!(parse_args(&s(&[])), Err(ParseError::Usage));
+        assert!(matches!(parse_args(&s(&["--check-metal", "--scanout", "@a"])), Err(ParseError::Message(_))));
+        assert!(matches!(parse_args(&s(&["--check-metal", "--display", "cmd"])), Err(ParseError::Message(_))));
+        assert_eq!(parse_args(&s(&["--check-metal", "@gpu"])), Err(ParseError::Usage));
+    }
+
+    #[test]
+    fn parses_check_metal_invocation() {
+        let cli = parse_args(&s(&["--check-metal", "--driver", "/rt/lib", "--env", "FOO=1"])).unwrap();
+        assert!(cli.check_metal);
+        assert_eq!(cli.display, DisplayMode::None);
+        assert_eq!(cli.surface_ram_mib, 0);
+        assert_eq!(cli.driver.as_deref(), Some("/rt/lib"));
+        assert_eq!(cli.envs, vec![("FOO".into(), "1".into())]);
+        assert!(cli.socket.is_empty());
     }
 }

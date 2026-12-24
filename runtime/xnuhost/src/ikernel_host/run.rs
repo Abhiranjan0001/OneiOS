@@ -12,22 +12,72 @@
 //!    the signalfd and the graceful timer (supervisor::wait).
 //! 6. The end, always: every descendant killed and reaped, the panel given back, the exit code (supervisor.rs).
 
+use std::ffi::CString;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use onebridges::hw::host_device::host_read;
 use xh_core::{loge, logi};
 
-use super::bridge::{Bridge, Paths, TorchMode};
+use super::bridge::{Bridge, Paths, ReturnHook, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
-use super::options::{self, Panel, RefreshSource, Resources, Settings};
+use super::gpu_warmup;
+use super::options::{self, GpuEngine, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
-use crate::config::Config;
+use crate::config::{Config, Encoder10, SessionMode};
 use crate::display;
 use crate::session::EXIT_SETUP;
 
+/// Probes `/dev/kgsl-3d0` via `IOCTL_KGSL_DEVICE_GETPROPERTY(KGSL_PROP_DEVICE_INFO)` and returns
+/// the raw hardware `chip_id` for `ikernel-gpu-engine=nativemetal` hardware gating.
+fn probe_kgsl_chip_id() -> Result<u32, String> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::fd::AsRawFd;
+
+    #[repr(C)]
+    struct KgslDeviceGetproperty {
+        kind: u32,
+        value: *mut c_void,
+        sizebytes: usize,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct KgslDevinfo {
+        device_id: u32,
+        chip_id: u32,
+        mmu_enabled: u32,
+        gmem_gpubaseaddr: libc::c_ulong,
+        gpu_id: u32,
+        gmem_sizebytes: usize,
+    }
+
+    const KGSL_IOC_TYPE: u8 = 0x09;
+    const KGSL_PROP_DEVICE_INFO: u32 = 0x01;
+    const IOCTL_KGSL_DEVICE_GETPROPERTY: u32 =
+        xh_core::ioctl::iowr(KGSL_IOC_TYPE, 0x02, size_of::<KgslDeviceGetproperty>());
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kgsl-3d0")
+        .map_err(|e| format!("open /dev/kgsl-3d0: {e}"))?;
+    let mut info = KgslDevinfo::default();
+    let mut prop = KgslDeviceGetproperty {
+        kind: KGSL_PROP_DEVICE_INFO,
+        value: (&raw mut info).cast::<c_void>(),
+        sizebytes: size_of::<KgslDevinfo>(),
+    };
+    // SAFETY: `file` is an open `/dev/kgsl-3d0` fd and `prop`/`info` match KGSL UAPI layouts.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), IOCTL_KGSL_DEVICE_GETPROPERTY as _, &mut prop) };
+    if rc != 0 {
+        return Err(format!("KGSL_PROP_DEVICE_INFO: {}", std::io::Error::last_os_error()));
+    }
+    Ok(info.chip_id)
+}
 /// How long the GPU host may take to listen before setup fails (ms).
 pub const GPU_HOST_START_MS: u64 = 15_000;
 /// The scanout link's socket (abstract namespace): xnuhost listens, the GPU host connects (PROTOCOL.md).
@@ -85,7 +135,15 @@ pub fn claim_all_cpus() -> Vec<usize> {
 ///
 /// `panel` is the guest's display. With `turn` (90 or 270 degrees clockwise) the GPU host draws it turned into a window
 /// of the panel's own KMS mode, whose sides are the other way round.
-pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>, frame_hint: bool) -> Vec<String> {
+pub fn gpu_host_argv(
+    path: &str,
+    panel: Panel,
+    turn: u32,
+    driver: Option<&str>,
+    frame_hint: bool,
+    scanout_mode: Option<(u32, u32)>,
+    adapt: bool,
+) -> Vec<String> {
     let mut argv = vec![
         path.to_owned(),
         "--scanout".into(),
@@ -100,9 +158,16 @@ pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>, 
         argv.push("--scanout-turn".into());
         argv.push(turn.to_string());
     }
+    if let Some((width, height)) = scanout_mode {
+        argv.push("--scanout-mode".into());
+        argv.push(format!("{width}x{height}"));
+    }
     if let Some(dir) = driver.filter(|d| !d.is_empty()) {
         argv.push("--driver".into());
         argv.push(dir.to_owned());
+    }
+    if adapt {
+        argv.push("--adapt".into());
     }
     argv.push(options::GPU_SOCKET.into());
     argv
@@ -117,11 +182,77 @@ fn guest_panel(mode: Panel, rotate: crate::config::PanelRotate) -> (Panel, u32) 
     }
 }
 
+/// Resolved guest display geometry, PPI, scanout turn, and touch rotation for an `ikernel` session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestDisplayPlan {
+    pub panel: Panel,
+    pub ppi: u32,
+    pub scanout_turn: u32,
+    pub touch_rotate: u32,
+}
+
+/// Resolves guest display size, PPI, GPU scanout turn, and touch rotation from the host KMS mode.
+///
+/// - [`GuestOs::Ios`]: identical to [`guest_panel`] (preserves Fold5 / S24 Ultra iOS behavior unchanged).
+/// - [`GuestOs::MacOs`]: on a portrait phone (`kms_w < kms_h`, e.g. S24 Ultra `1440x3120`), defaults to `turn = 270`
+///   (honoring explicit `panel-rotate=90|270`, or `0` for `panel-rotate=0|off`), caps default desktop width to
+///   `<= 2560` preserving physical aspect ratio aligned to 2 pixels (`3120x1440` -> `2560x1182`), and uses default PPI
+///   `416` for a 2x HiDPI `1280x591` logical desktop unless `ikernel-ppi` or `ikernel-panel` is explicitly set.
+pub fn guest_display_plan(
+    kms_w: u32,
+    kms_h: u32,
+    hz: u32,
+    panel_rotate: crate::config::PanelRotate,
+    guest_os: GuestOs,
+    ikernel_panel: Option<(u32, u32)>,
+    ikernel_ppi: Option<u32>,
+) -> GuestDisplayPlan {
+    match guest_os {
+        GuestOs::Ios => {
+            let (panel, turn) = guest_panel(Panel { width: kms_w, height: kms_h, hz }, panel_rotate);
+            GuestDisplayPlan {
+                panel,
+                ppi: ikernel_ppi.unwrap_or(options::DEFAULT_PPI),
+                scanout_turn: turn,
+                touch_rotate: 0,
+            }
+        }
+        GuestOs::MacOs => {
+            use crate::config::PanelRotate;
+            let turn = if kms_w < kms_h {
+                match panel_rotate {
+                    PanelRotate::Auto | PanelRotate::R270 => 270,
+                    PanelRotate::R90 => 90,
+                    PanelRotate::R0 => 0,
+                }
+            } else {
+                0
+            };
+            let (phys_w, phys_h) = if turn == 90 || turn == 270 { (kms_h, kms_w) } else { (kms_w, kms_h) };
+            let (width, height) = if let Some((w, h)) = ikernel_panel {
+                (w, h)
+            } else if phys_w > options::DEFAULT_MACOS_MAX_WIDTH {
+                let w = options::DEFAULT_MACOS_MAX_WIDTH;
+                let h = (((u64::from(phys_h) * u64::from(w) + u64::from(phys_w)) / (2 * u64::from(phys_w))) * 2) as u32;
+                (w, h.max(240))
+            } else {
+                ((phys_w & !1).max(320), (phys_h & !1).max(240))
+            };
+            GuestDisplayPlan {
+                panel: Panel { width, height, hz },
+                ppi: ikernel_ppi.unwrap_or(options::DEFAULT_MACOS_PPI),
+                scanout_turn: turn,
+                touch_rotate: turn,
+            }
+        }
+    }
+}
+
 /// Default `TU_DEBUG` for staged Mesa Turnip (`ikernel-gpu-driver`) on Adreno 750, matching hosted
 /// `userland/metal/rt/RtSwitches.inc` (disables concurrent binning while letting Turnip select GMEM/sysmem).
 pub const DEFAULT_TURNIP_TU_DEBUG: &str = "nocb";
 
-fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
+pub(super) fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
     let prefix = format!("{key}=");
     out.retain(|e| !e.starts_with(&prefix));
     out.push(format!("{prefix}{value}"));
@@ -307,6 +438,21 @@ fn baseband_enabled(config: &Config, env_requested: bool) -> bool {
         && (config.native_cellular_request() == Some(true) || env_requested)
 }
 
+fn baseband_disabled_reason(config: &Config, env_requested: bool) -> Option<&'static str> {
+    if baseband_enabled(config, env_requested) {
+        return None;
+    }
+    Some(if config.native_cellular == Some(false) {
+        "explicitly disabled by native-cellular=0"
+    } else if config.session_mode != crate::config::SessionMode::Takeover {
+        "requires session-mode=takeover"
+    } else if config.s26_ultra_cellular_profile() {
+        "opt-in on Galaxy S26 Ultra; set s26-cellular=1 and re-run sync-v54"
+    } else {
+        "opt-in in iKernel; set native-cellular=1 and re-run sync-v54"
+    })
+}
+
 fn s25_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
     enabled && !simulated && profile == "galaxy-s25-ultra" && crate::session::native_cellular_host(profile, facts)
 }
@@ -323,7 +469,7 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
     (config.sensors != crate::config::Sensors::Off).then(|| onebridges::sensors::Options {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
-        coalesce_motion: config.coalesce_motion(),
+        coalesce_motion: true,
         mag_cal: true,
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
@@ -352,10 +498,125 @@ fn follow_thread_with_exit(
     }
 }
 
+/// Sets `IKERNEL_SCANOUT_UBWC` when not already specified:
+/// - Preserves any explicit user `IKERNEL_SCANOUT_UBWC` environment variable.
+/// - On non-S24 Ultra devices (including Adreno 610v1 / Linux 4.14 Treble phones where `/dev/kgsl-3d0` exists),
+///   non-Adreno hosts (`!has_kgsl`), or DRM drivers without `DRM_CAP_ADDFB2_MODIFIERS`, defaults
+///   `IKERNEL_SCANOUT_UBWC=0` so gralloc allocates linear scanout buffers that KMS can scan out directly.
+/// - On S24 Ultra with KGSL, `DRM_CAP_ADDFB2_MODIFIERS`, staged Turnip, and `ikernel-scanout-ubwc=1`, preserves
+///   `IKERNEL_SCANOUT_UBWC=1` (unchanged).
+fn apply_scanout_ubwc_env(
+    gpu_env: &mut Vec<String>,
+    settings: &Settings,
+    s24_ultra: bool,
+    custom_driver: bool,
+    has_kgsl: bool,
+    addfb2_modifiers: bool,
+) {
+    if gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC=")) {
+        return;
+    }
+    if !s24_ultra || !has_kgsl || !addfb2_modifiers {
+        gpu_env.push("IKERNEL_SCANOUT_UBWC=0".into());
+    } else if custom_driver && settings.scanout_ubwc {
+        gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
+    }
+}
+
+// On the standalone GSI a hard reset re-enters this oneshot service from init.
+// Leave adbd up on the first attempt after an XPU reset. An explicit service
+// start in the same Linux boot may retry without consuming another slot try.
+fn hold_after_xpu_reset(cmdline: &str, boot_id: &str, session: &Path) -> std::io::Result<bool> {
+    if !cmdline.split_ascii_whitespace().any(|s| s.eq_ignore_ascii_case("androidboot.bootreason=TZ-xpu-uio")) {
+        return Ok(false);
+    }
+    let id = boot_id.trim();
+    let mark = session.join("treble-xpu-boot");
+    if !id.is_empty() && std::fs::read_to_string(&mark).as_deref().ok() == Some(id) {
+        return Ok(false);
+    }
+    std::fs::write(mark, id)?;
+    Ok(true)
+}
+
+// Keep the staged Vulkan driver and all Metal features. A610 has only one
+// CCU and no fast GMEM clear. Render directly in system memory instead of
+// binning and resolving the multi-attachment icon passes on this profile.
+fn turnip_render_path(
+    env: &mut Vec<String>,
+    profile: &str,
+    custom_driver: bool,
+    session: &Path,
+    boot_id: &str,
+    uncompressed: bool,
+) {
+    // An empty, boot-scoped directory is an atomic one-shot request. No
+    // config or Android property is changed, even if a GPU reset follows.
+    let id = boot_id.trim();
+    let valid =
+        !session.as_os_str().is_empty() && id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let take = |mode: &str| valid && std::fs::remove_dir(session.join(format!("turnip-{mode}-{id}"))).is_ok();
+    let sysmem = take("sysmem");
+    let auto = take("auto");
+    if custom_driver && profile == "xiaomi-mi-a3" && !env.iter().any(|v| v.starts_with("TU_DEBUG=")) {
+        // Consume both on a conflict and prefer the proven system-memory path.
+        let preset = match (sysmem, auto) {
+            (false, true) => "noubwc",
+            (true, _) => "sysmem,noubwc",
+            _ if uncompressed => "sysmem,noubwc",
+            _ => "nocb,sysmem",
+        };
+        env.push(format!("TU_DEBUG={preset}"));
+    }
+}
+
+fn phone_ui_env(env: &mut Vec<String>, profile: &str, settings: &Settings) {
+    let mi_a3 = profile == "xiaomi-mi-a3";
+    if mi_a3 || settings.was_set("ikernel-dynamic-island") {
+        let island = settings.was_set("ikernel-dynamic-island") && settings.dynamic_island;
+        set_env_var(env, "ONEIOS_PHONE_NOTCH", if island { "0" } else { "1" });
+    }
+    if mi_a3 {
+        set_env_var(env, "ONEIOS_UI_NICE_FLOOR", "1");
+    }
+}
+
 /// engine=ikernel: the whole session.
 pub fn main(config: &Config) -> i32 {
     let s = &config.ikernel;
+    if !config.host_line.is_empty() {
+        logi!("{}", config.host_line);
+    }
+    if let Some(warning) = config.takeover_untested_warning() {
+        logi!("{}", warning);
+    }
+    if !config.session.is_empty() && Path::new("/system/etc/init/oneios-treble.rc").is_file() {
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        match hold_after_xpu_reset(&cmdline, &id, Path::new(&config.session)) {
+            Ok(false) => {}
+            Ok(true) => {
+                loge!("ikernel: GSI held after TZ-xpu-uio reset; use phone gsi service start to retry");
+                return EXIT_SETUP;
+            }
+            Err(e) => {
+                loge!("ikernel: GSI held after TZ-xpu-uio reset: cannot record the boot: {}", e);
+                return EXIT_SETUP;
+            }
+        }
+    }
     // 1. what iOS gets, while this process has one thread
+    crate::session::memory::treble_oom_adj(config);
+    if let Some(h) = config.host {
+        onebridges::hw::host_env_apply(h.0);
+    }
+    onebridges::haptics::set_native_impacts(config.haptics_native_impacts);
+    let ten = match config.encoder_10bit {
+        Encoder10::Main10 => oneencoder::switches::TenBit::Main10,
+        Encoder10::EightBit => oneencoder::switches::TenBit::EightBit,
+        Encoder10::Nv12 => oneencoder::switches::TenBit::Nv12,
+    };
+    oneencoder::switches::set(ten, config.encoder_warmup);
     let cpus = claim_all_cpus();
     logi!("{}", Resources::of(s, cpus.len(), config.ram_session_reserve).line());
     let throttle = Throttle::read("");
@@ -381,29 +642,43 @@ pub fn main(config: &Config) -> i32 {
         loge!("ikernel: no ikernel at {} (ikernel-bin=)", s.bin);
         return EXIT_SETUP;
     }
-    let sapd = super::sapd::start(config);
+    let guest_os = options::detect_guest_os(Path::new(&s.root), s.os);
+    let is_macos = guest_os == GuestOs::MacOs;
+    let sapd = if is_macos { None } else { super::sapd::start(config) };
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
     configure_hw_backends(&config.hw);
-    // The host row's scanout switches (galaxy-s24-exynos): read from its env list here, not set_var (threads run).
-    if let Some(h) = config.host.as_ref() {
-        if h.0.env.contains(&"ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1") {
-            super::scanout_link::set_fb_width_from_pitch(true);
-            logi!("ikernel: scanout: {}: framebuffers as wide as their pitch", h.0.name);
-        }
-        if h.0.env.contains(&"ONEIOS_PROACTIVE_RECLAIM=1") {
-            super::s24_reclaim::start();
-        }
+    // The exact Exynos row alone requests a framebuffer width matching its padded linear stride.
+    let pitch_width =
+        !is_macos && config.host.as_ref().is_some_and(|h| h.0.env.contains(&"ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"));
+    super::scanout_link::set_fb_width_from_pitch(pitch_width);
+    if pitch_width {
+        logi!("ikernel: scanout: galaxy-s24-exynos: framebuffers as wide as their pitch");
+    }
+    // The 8 GB Exynos S24 row reclaims into zram for the session (docs/s24-exynos.md "Memory"); stopped at the end.
+    if config.host.as_ref().is_some_and(|h| h.0.env.contains(&"ONEIOS_PROACTIVE_RECLAIM=1")) {
+        super::s24_reclaim::start();
     }
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
-    let (panel, turn) = guest_panel(Panel { width, height, hz }, config.panel_rotate);
-    if turn != 0 {
+    start_boot_splash_monitor();
+    let explicit_ppi = s.was_set("ikernel-ppi").then_some(s.ppi);
+    let mut plan = guest_display_plan(width, height, hz, config.panel_rotate, guest_os, s.panel, explicit_ppi);
+    let panel = plan.panel;
+    if is_macos {
+        logi!(
+            "ikernel: guest OS macOS, desktop {}x{}@{}, scanout-turn {}",
+            panel.width,
+            panel.height,
+            plan.ppi,
+            plan.scanout_turn
+        );
+    } else if plan.scanout_turn != 0 {
         logi!(
             "ikernel: panel-rotate: iOS draws {}x{}, turned {} degrees clockwise onto the panel's {}x{}",
             panel.width,
             panel.height,
-            turn,
+            plan.scanout_turn,
             width,
             height
         );
@@ -413,14 +688,23 @@ pub fn main(config: &Config) -> i32 {
     let s25_ultra = onebridges::thermal::is_s25_ultra(&facts);
     let model = facts.model;
     let ultra = [("SM-S928", "Galaxy S24 Ultra"), ("SM-S938", "Galaxy S25 Ultra"), ("SM-S948", "Galaxy S26 Ultra")];
+    let s24_or_ultra = ultra.iter().any(|(prefix, _)| model.starts_with(*prefix));
+    let physical_mm = display::panel_physical_mm();
+    if !is_macos {
+        plan.ppi = s.effective_ppi(panel, physical_mm, s24_or_ultra);
+    }
     let device = ultra
         .iter()
         .find(|(prefix, _)| model.starts_with(*prefix))
         .map(|(_, name)| format!("{name} ({model})"))
         .unwrap_or_else(|| if model.is_empty() { config.host_device.clone() } else { model.clone() });
-    let session = Path::new(&config.session).to_owned();
-    let on_return = (!config.session.is_empty()).then(|| {
-        Box::new(move || control_link::request_session_return(&session)) as Box<dyn Fn() -> std::io::Result<()> + Send>
+    let return_hook = (!config.session.is_empty()).then(|| {
+        let session = Path::new(&config.session).to_owned();
+        ReturnHook(Arc::new(move || control_link::request_session_return(&session)))
+    });
+    let on_return = return_hook.as_ref().map(|hook| {
+        let cb = hook.0.clone();
+        Box::new(move || cb()) as Box<dyn Fn() -> std::io::Result<()> + Send>
     });
     let mut control = match ControlLink::start(
         Path::new(&s.root),
@@ -453,11 +737,18 @@ pub fn main(config: &Config) -> i32 {
     } else {
         String::new()
     };
-    let baseband_enabled = baseband_enabled(config, std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1"));
+    let env_baseband = std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1");
+    let baseband_enabled = !is_macos && baseband_enabled(config, env_baseband);
+    if !is_macos {
+        if let Some(reason) = baseband_disabled_reason(config, env_baseband) {
+            logi!("ikernel: baseband: disabled ({})", reason);
+        }
+    }
     let baseband_sim = std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1");
     // Recheck the physical phone. A forced profile, saved property dump or
     // inherited environment variable cannot enable cellular changes on the S24.
-    let s25_pdn = cfg!(target_os = "android")
+    let s25_pdn = !is_macos
+        && cfg!(target_os = "android")
         && baseband_enabled
         && !baseband_sim
         && config.wifi != crate::config::Wifi::Cell
@@ -467,75 +758,228 @@ pub fn main(config: &Config) -> i32 {
                 .is_ok_and(|physical| s25_pdn_allowed(host.0.name, &physical, baseband_enabled, baseband_sim))
         });
     // iOS's microphone (mic_link.rs): on by default; ONEIOS_IKERNEL_MIC=0 is the rollback (iOS then has no input).
-    let mic_dir =
-        if std::env::var("ONEIOS_IKERNEL_MIC").is_ok_and(|v| v == "0") { String::new() } else { root_parent.clone() };
+    let mic_dir = if is_macos || std::env::var("ONEIOS_IKERNEL_MIC").is_ok_and(|v| v == "0") {
+        String::new()
+    } else {
+        root_parent.clone()
+    };
     let mic_headroom_db = std::env::var("ONEIOS_IKERNEL_MIC_HEADROOM_DB")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|v| v.is_finite())
         .unwrap_or(super::mic_link::DEFAULT_HEADROOM_DB);
+    let touch_panel_height_mm = match super::touch::physical_panel_height_mm(&model) {
+        0 => physical_mm.map(|(_, h)| h).unwrap_or(0),
+        h => h,
+    };
     let paths = Paths {
         bin: format!("{}/bin", config.runtime),
         scratch: s.scratch.clone(),
         root_parent,
         battery_socket: s.battery_socket(),
-        torch_socket: s.torch_socket(),
+        torch_socket: if is_macos { String::new() } else { s.torch_socket() },
         torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
         s25_ultra,
+        takeover: config.session_mode == SessionMode::Takeover,
+        on_return: return_hook,
         touch_wake: super::touch::WakePolicy::for_host(
             config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),
             &model,
         ),
-        haptic_socket: s.haptic_socket(),
+        haptics: config.haptics,
+        haptic_socket: if is_macos { String::new() } else { s.haptic_socket() },
         mic_dir,
         mic_headroom_db,
-        camera_socket: s.camera_socket(),
+        camera_socket: if is_macos { String::new() } else { s.camera_socket() },
         bt_socket: s.bt_socket(),
         brightness_socket: s.brightness_socket(),
-        gnss_socket: s.gnss_socket(),
-        baseband_socket: s.baseband_socket(),
+        gnss_socket: if is_macos { String::new() } else { s.gnss_socket() },
+        baseband_socket: if is_macos { String::new() } else { s.baseband_socket() },
         baseband_enabled,
         baseband_sim,
         s25_pdn,
         codec_socket: s.codec_socket(),
-        carplay_enabled: s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1"),
-        carplay_socket: s.carplay_socket(),
-        avc_socket: s.avc_socket(),
+        carplay_enabled: !is_macos && (s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1")),
+        carplay_socket: if is_macos { String::new() } else { s.carplay_socket() },
+        avc_socket: if is_macos { String::new() } else { s.avc_socket() },
         carplay_encoder_sim: config.encoder == crate::config::Encoder::Sim,
         bt_sim: config.bluetooth == crate::config::Bluetooth::Sim,
         bt_disabled: config.bluetooth == crate::config::Bluetooth::Virtual,
-        pen_enabled: config.pen == crate::config::Pen::Auto,
+        pen_enabled: !is_macos && config.pen == crate::config::Pen::Auto,
         pen_rotate: config.pen_rotate.degrees(),
         pen_mirror: config.pen_mirror,
         panel_width: panel.width,
         panel_height: panel.height,
-        touch_panel_height_mm: super::touch::physical_panel_height_mm(&model),
-        touch_rim_mm: config.touch_rim_mm,
+        touch_panel_height_mm: if is_macos { 0 } else { touch_panel_height_mm },
+        touch_rim_mm: if is_macos { 0 } else { config.touch_rim_mm },
         thermal_level_file: s.thermal_level_file(),
         guest_thermal_level_file,
         thermal_cap_dwell_ms: config.thermal_cap_dwell_ms,
-        sensor_hub: sensor_hub_options(config),
+        sensor_hub: if is_macos { None } else { sensor_hub_options(config) },
         require_ssc_light: config.sensors == crate::config::Sensors::Ssc,
-        cell_iradio: config.session_mode == crate::config::SessionMode::Takeover
+        cell_iradio: !is_macos
+            && config.session_mode == SessionMode::Takeover
             && config.cell_iradio.unwrap_or_else(|| std::env::var("ONEIOS_CELL_IRADIO").is_ok_and(|v| v == "1")),
         scanout_socket: SCANOUT_SOCKET.to_owned(),
         panel_hz: panel.hz,
         gpu_level: config.gpu_level,
         gpu_anim_hold_ms: config.gpu_anim_hold_ms,
     };
+    let touch_wire_mode = match (guest_os, s.input) {
+        (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch { rotate_deg: config.touch_rotate },
+        (GuestOs::MacOs, InputModeSetting::Auto | InputModeSetting::Trackpad) => super::touch::TouchWireMode::Trackpad,
+        (GuestOs::MacOs, InputModeSetting::TouchMouse) => {
+            super::touch::TouchWireMode::TouchMouse { rotate_deg: plan.touch_rotate }
+        }
+    };
+    super::touch::set_wire_mode(touch_wire_mode);
     let bridge = Bridge::new_with_control(cpus.len(), paths, control.as_ref().map(ControlLink::reporter));
     bridge.start_devices();
-    let usb_mux = super::usb_mux::start(config);
-    let code = run_children(config, &policy, &signals, panel, turn, &bridge, sapd.is_some());
+    let mut hid = is_macos.then(|| super::hid::spawn(bridge.panel.clone())).flatten();
+    let usb_mux = if is_macos { None } else { super::usb_mux::start(config) };
+    let resolved_gpu = if s.gpu_engine == GpuEngine::NativeMetal {
+        let has_bundle = options::nativemetal_bundle_path(Path::new(&s.root), guest_os).is_file();
+        options::resolve_gpu_engine(s.gpu_engine, probe_kgsl_chip_id(), &facts.soc_model, &facts.platform, has_bundle)
+    } else {
+        options::ResolvedGpuEngine { engine: GpuEngine::Reims, chip_id: None, gpu_label: None, fallback_reason: None }
+    };
+    if let Some(reason) = &resolved_gpu.fallback_reason {
+        logi!("ikernel: gpu engine: nativemetal requested but unavailable ({}); falling back to reims", reason);
+    } else if resolved_gpu.engine == GpuEngine::NativeMetal {
+        logi!(
+            "ikernel: gpu engine: nativemetal ({}, chip_id=0x{:08x})",
+            resolved_gpu.gpu_label.unwrap_or("Adreno"),
+            resolved_gpu.chip_id.unwrap_or(0)
+        );
+    }
+    let code = run_children(
+        config,
+        &policy,
+        &signals,
+        ChildrenPlan {
+            guest_os,
+            display: plan,
+            scanout_mode: (width, height),
+            gpu_engine: resolved_gpu.engine,
+            sapd: sapd.is_some(),
+        },
+        &bridge,
+    );
     drop(usb_mux);
+    if let Some(h) = hid.as_mut() {
+        h.stop();
+    }
     bridge.stop();
+    super::touch::set_wire_mode(super::touch::TouchWireMode::default());
     if let Some(link) = control.as_mut() {
         link.stop();
     }
     display::close();
     super::s24_reclaim::stop();
     code
+}
+
+/// Watches the root-owned OneiOS switch status directory and updates the KMS boot frame until the guest presents its
+/// first DMA-BUF. The directory is fixed by the switcher; each read is no-follow and capped at 128 bytes.
+fn start_boot_splash_monitor() {
+    let Some(dir) = std::env::var_os("ONEIOS_BOOT_STATUS_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else { return };
+    if !dir.is_absolute() || !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != 0 {
+        return;
+    }
+    let _ = display::boot_splash_begin(1, 12, 0, "Starting iKernel");
+    let _ = std::thread::Builder::new().name("xh-ik-boot-status".into()).spawn(move || {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else { return };
+        if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != 0 {
+            return;
+        }
+        let Ok(path) = CString::new(dir.as_os_str().as_encoded_bytes()) else { return };
+        // SAFETY: path is a NUL-terminated absolute directory path; the fd is owned by this thread.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return;
+        }
+        // SAFETY: fd and path remain valid for the duration of this watcher.
+        let watch = unsafe {
+            libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB)
+        };
+        if watch < 0 {
+            // SAFETY: closes the inotify fd owned above.
+            unsafe { libc::close(fd) };
+            return;
+        }
+        if let Some((step, steps, fraction, status)) = read_boot_progress(&dir) {
+            let _ = display::boot_splash_update(step, steps, fraction, &status);
+        }
+        let mut buf = [0u8; 1024];
+        while display::boot_splash_active() {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // Bounded 1 s wait also notices guest takeover if the final progress rename races its first frame.
+            // SAFETY: pfd is a valid one-element poll array.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 1000) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            // SAFETY: buf is writable and fd is nonblocking; EAGAIN is harmless.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                continue;
+            }
+            if let Some((step, steps, fraction, status)) = read_boot_progress(&dir) {
+                let _ = display::boot_splash_update(step, steps, fraction, &status);
+            }
+        }
+        // SAFETY: closes the inotify fd owned above.
+        unsafe { libc::close(fd) };
+    });
+}
+
+fn read_boot_progress(dir: &Path) -> Option<(u32, u32, u32, String)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("progress");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != 0 || meta.len() > 128 {
+        return None;
+    }
+    let file =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).ok()?;
+    let mut text = String::new();
+    file.take(129).read_to_string(&mut text).ok()?;
+    let mut fields = text.split_whitespace();
+    let step = fields.next()?.parse::<u32>().ok()?;
+    let steps = fields.next()?.parse::<u32>().ok()?;
+    let fraction = fields.next()?.parse::<f32>().ok()?;
+    if fields.next().is_some() || steps == 0 || steps > 99 || step == 0 || step > steps || !fraction.is_finite() {
+        return None;
+    }
+    let overall = ((step.saturating_sub(1) as f32 + fraction.clamp(0.0, 1.0)) / steps as f32) * 1000.0;
+    let status_path = dir.join("status");
+    let status_meta = std::fs::symlink_metadata(&status_path).ok()?;
+    if !status_meta.is_file()
+        || status_meta.file_type().is_symlink()
+        || status_meta.uid() != 0
+        || status_meta.len() > 128
+    {
+        return None;
+    }
+    let status_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(status_path)
+        .ok()?;
+    let mut status = String::new();
+    status_file.take(129).read_to_string(&mut status).ok()?;
+    let status: String = status.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(36).collect();
+    Some((step, steps, overall as u32, status))
 }
 
 fn configure_hw_backends(hw: &onebridges::hw::HwSettings) {
@@ -562,8 +1006,10 @@ fn configure_hw_backends(hw: &onebridges::hw::HwSettings) {
     );
 }
 
-fn gpu_ready(pid: libc::pid_t, log: &mut childlog::Log) -> bool {
-    let ready = format!("gpu-host: listening on {}", options::GPU_SOCKET);
+fn gpu_ready(pid: libc::pid_t, log: &mut childlog::Log, require_metal: bool) -> bool {
+    // An older GPU host can listen without initializing a hardware device.
+    let marker = if require_metal { "hardware Metal ready" } else { "listening" };
+    let ready = format!("gpu-host: {marker} on {}", options::GPU_SOCKET);
     let result = childlog::wait_for(log, GPU_HOST_START_MS, &ready);
     if let Err(e) = &result {
         if e.kind() == std::io::ErrorKind::TimedOut {
@@ -609,75 +1055,139 @@ fn wire_panel_color_with(panel: &super::panel::Panel, apply: impl Fn(Option<[f32
     panel.set_on_color(Some(Box::new(apply)));
 }
 
+struct ChildrenPlan {
+    guest_os: GuestOs,
+    display: GuestDisplayPlan,
+    scanout_mode: (u32, u32),
+    gpu_engine: GpuEngine,
+    sapd: bool,
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
     signals: &std::os::fd::OwnedFd,
-    panel: Panel,
-    turn: u32,
+    children: ChildrenPlan,
     bridge: &Arc<Bridge>,
-    sapd: bool,
 ) -> i32 {
+    let ChildrenPlan { guest_os, display: plan, scanout_mode, gpu_engine, sapd } = children;
+    let panel = plan.panel;
+    let turn = plan.scanout_turn;
     let b = Arc::clone(bridge);
     let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
     let s = &config.ikernel;
     let env = env();
     bridge.panel.set_scanout_owner(super::scanout_link::drm_kms_owner());
     wire_panel_color(&bridge.panel);
-    // 4. the GPU host first: ikernel connects to it at its first Vulkan call
+    // 4. the GPU host first (Reims mode): ikernel connects to it at its first Vulkan call.
+    // Under opt-in NativeMetal (`ikernel-gpu-engine=nativemetal`), ikernel drives KGSL directly
+    // without spawning `ikernel-gpuhost`.
     bridge.panel.set_scanout_active(false);
+    if config.require_metal
+        && gpu_engine == GpuEngine::Reims
+        && (s.gpu_host().is_none() || !super::scanout_link::drm_listening())
+    {
+        loge!("ikernel: automatic profile requires hardware Metal and a live DRM scanout link");
+        return EXIT_SETUP;
+    }
     let mut gpu_pid: Option<libc::pid_t> = None;
-    if let Some(path) = s.gpu_host() {
-        let gpu_driver = s.gpu_driver();
-        let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"));
-        let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
-            std::path::Path::new(d).is_dir()
-        });
-        if bridge.is_s24_ultra() && gpu_driver.is_some() {
-            gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
-        }
-        queue_display_env(&mut gpu_env, s);
-        if bridge.is_s24_ultra()
-            && gpu_driver.is_some()
-            && s.scanout_ubwc
-            && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC="))
-        {
-            gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
-        }
-        logi!("ikernel: gpu host: {}", argv.join(" "));
-        // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
-        // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
-        let gpu_policy = policy.cfs_only();
-        match supervisor::spawn(&argv, &gpu_env, &gpu_policy) {
-            Ok(gpu) => {
-                gpu_pid = Some(gpu.pid);
-                let mut log = childlog::reader(gpu.log);
-                if !gpu_ready(gpu.pid, &mut log) {
+    let standalone = !config.session.is_empty() && Path::new("/system/etc/init/oneios-treble.rc").is_file();
+    if gpu_engine == GpuEngine::Reims {
+        if let Some(path) = s.gpu_host() {
+            let gpu_driver = s.gpu_driver();
+            let output_mode = (guest_os == GuestOs::MacOs).then_some(scanout_mode);
+            let argv =
+                gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"), output_mode, s.gpu_adapt);
+            let mut gpu_base = env.clone();
+            let profile = config.host.as_ref().map_or("", |h| h.0.name);
+            if profile == "xiaomi-mi-a3" && standalone {
+                let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+                turnip_render_path(
+                    &mut gpu_base,
+                    profile,
+                    gpu_driver.is_some(),
+                    Path::new(&config.session),
+                    &id,
+                    s.turnip_uncompressed,
+                );
+            }
+            let mut gpu_env = gpu_host_env_for_settings(&gpu_base, &config.runtime, gpu_driver.is_some(), s, &|d| {
+                std::path::Path::new(d).is_dir()
+            });
+            if config.require_metal {
+                set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
+            }
+            if !config.data.is_empty() {
+                gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
+            }
+            queue_display_env(&mut gpu_env, s);
+            let has_kgsl = Path::new("/dev/kgsl-3d0").exists();
+            let addfb2_modifiers = display::drm_addfb2_modifiers_supported();
+            apply_scanout_ubwc_env(
+                &mut gpu_env,
+                s,
+                bridge.is_s24_ultra(),
+                gpu_driver.is_some(),
+                has_kgsl,
+                addfb2_modifiers,
+            );
+            if let Some(tu) = gpu_env.iter().find(|v| v.starts_with("TU_DEBUG=")) {
+                logi!("ikernel: gpu host: {}", tu);
+            }
+            logi!("ikernel: gpu host: {}", argv.join(" "));
+            // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
+            // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
+            let gpu_policy = policy.cfs_only();
+            let warmup_request = gpu_warmup::prepare(&mut gpu_env);
+            match supervisor::spawn(&argv, &gpu_env, &gpu_policy) {
+                Ok(gpu) => {
+                    gpu_pid = Some(gpu.pid);
+                    let mut log = childlog::reader(gpu.log);
+                    if !gpu_ready(gpu.pid, &mut log, config.require_metal) {
+                        supervisor::kill_all();
+                        return EXIT_SETUP;
+                    }
+                    on_event(Event::GpuHost);
+                    bridge.panel.set_scanout_active(super::scanout_link::drm_listening());
+                    let panel_on_exit = bridge.panel.clone();
+                    follow_thread_with_exit(
+                        log,
+                        "gpu-host",
+                        on_event.clone(),
+                        Some(Box::new(move || panel_on_exit.set_scanout_active(false))),
+                    );
+                    if let Some(request) = warmup_request {
+                        request.wait();
+                    }
+                }
+                Err(e) => {
+                    loge!("ikernel: cannot start gpu-host {}: {}", path, e);
                     supervisor::kill_all();
                     return EXIT_SETUP;
                 }
-                on_event(Event::GpuHost);
-                bridge.panel.set_scanout_active(super::scanout_link::drm_listening());
-                let panel_on_exit = bridge.panel.clone();
-                follow_thread_with_exit(
-                    log,
-                    "gpu-host",
-                    on_event.clone(),
-                    Some(Box::new(move || panel_on_exit.set_scanout_active(false))),
-                );
-            }
-            Err(e) => {
-                loge!("ikernel: cannot start gpu-host {}: {}", path, e);
-                supervisor::kill_all();
-                return EXIT_SETUP;
             }
         }
     }
-    let argv = options::argv(s, panel);
+    let profile = config.host.as_ref().map_or("", |h| h.0.name);
+    let argv = options::argv_for_guest_display_with_engine(
+        s,
+        plan.panel,
+        plan.ppi,
+        guest_os,
+        plan.touch_rotate,
+        profile,
+        config.scale,
+        gpu_engine,
+    );
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
-    swap_pacing_env(&mut ik_env, s);
+    if gpu_engine == GpuEngine::Reims {
+        swap_pacing_env(&mut ik_env, s);
+    } else {
+        ik_env.retain(|e| !e.starts_with("IKERNEL_SWAP_PACING="));
+    }
     features_env(&mut ik_env, s);
+    phone_ui_env(&mut ik_env, profile, s);
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
@@ -731,6 +1241,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn xpu_recovery_holds_once_per_crashed_boot() {
+        let dir = std::env::temp_dir().join(format!("oneios-xpu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reason = "console=tty0 androidboot.bootreason=TZ-xpu-uio quiet";
+        assert!(!hold_after_xpu_reset("androidboot.bootreason=cold", "a", &dir).unwrap());
+        assert!(hold_after_xpu_reset(reason, "a\n", &dir).unwrap());
+        assert!(!hold_after_xpu_reset(reason, "a", &dir).unwrap());
+        assert!(hold_after_xpu_reset(reason, "b", &dir).unwrap());
+        std::fs::remove_file(dir.join("treble-xpu-boot")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn mi_a3_passes_native_phone_scale_separately_from_panel_ppi() {
+        let panel = Panel { width: 720, height: 1560, hz: 60 };
+        let mut s = options::Settings::default();
+        s.ppi = 283;
+        let args = options::argv_for_display(&s, panel, "xiaomi-mi-a3", 2);
+        assert!(args.windows(2).any(|p| p == ["--panel", "720x1560@283"]));
+        assert!(args.windows(2).any(|p| p == ["--phone-display", "720x1560@2"]));
+        assert_eq!(args.last(), Some(&s.program));
+        for (profile, scale) in [("galaxy-s24-ultra", 2), ("xiaomi-mi-a3", 3)] {
+            assert_eq!(options::argv_for_display(&s, panel, profile, scale), options::argv(&s, panel));
+        }
+    }
+
+    #[test]
+    fn sysmem_only_for_mi_a3_staged_turnip_without_override() {
+        let mut env = Vec::new();
+        let dir = std::env::temp_dir().join(format!("oneios-turnip-{}", std::process::id()));
+        let id = "10000000-0000-0000-0000-123456789abc";
+        turnip_render_path(&mut env, "galaxy-s24-ultra", true, &dir, id, true);
+        turnip_render_path(&mut env, "xiaomi-mi-a3", false, &dir, id, true);
+        assert!(env.is_empty());
+        std::fs::create_dir_all(dir.join(format!("turnip-sysmem-{id}"))).unwrap();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, &format!("{id}\n"), false);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc"]);
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, false);
+        assert_eq!(env, ["TU_DEBUG=nocb,sysmem"]);
+        let marker = dir.join(format!("turnip-auto-{id}"));
+        std::fs::create_dir(&marker).unwrap();
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, true);
+        assert_eq!(env, ["TU_DEBUG=noubwc"]);
+        assert!(!marker.exists());
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, true);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc"]);
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::create_dir(dir.join(format!("turnip-sysmem-{id}"))).unwrap();
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, false);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc"]);
+        std::fs::remove_dir(&dir).unwrap();
+        let mut explicit = vec!["TU_DEBUG=nocb".to_owned()];
+        turnip_render_path(&mut explicit, "xiaomi-mi-a3", true, &dir, id, true);
+        assert_eq!(explicit, ["TU_DEBUG=nocb"]);
+        let mut s = Settings::default();
+        env.clear();
+        phone_ui_env(&mut env, "galaxy-s24-ultra", &s);
+        assert!(env.is_empty());
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, s.turnip_uncompressed);
+        phone_ui_env(&mut env, "xiaomi-mi-a3", &s);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc", "ONEIOS_PHONE_NOTCH=1", "ONEIOS_UI_NICE_FLOOR=1"]);
+        s.set("ikernel-dynamic-island", "1").unwrap();
+        s.set("ikernel-turnip-uncompressed", "0").unwrap();
+        phone_ui_env(&mut env, "xiaomi-mi-a3", &s);
+        assert!(env.contains(&"ONEIOS_PHONE_NOTCH=0".to_owned()));
+        assert!(!s.turnip_uncompressed);
+    }
+
+    #[test]
     fn host_pdn_is_exclusive_to_a_matched_native_s25_ultra() {
         let mut facts = onebridges::hw::HostFacts {
             model: "SM-S938B".into(),
@@ -757,13 +1340,41 @@ mod tests {
         let mut config = Config::default();
         config.session_mode = SessionMode::Takeover;
         assert!(!baseband_enabled(&config, false));
+        assert_eq!(
+            baseband_disabled_reason(&config, false),
+            Some("opt-in in iKernel; set native-cellular=1 and re-run sync-v54")
+        );
         assert!(baseband_enabled(&config, true));
+        assert_eq!(baseband_disabled_reason(&config, true), None);
         config.native_cellular = Some(false);
         assert!(!baseband_enabled(&config, true));
+        assert_eq!(baseband_disabled_reason(&config, true), Some("explicitly disabled by native-cellular=0"));
         config.native_cellular = Some(true);
         assert!(baseband_enabled(&config, false));
+        assert_eq!(baseband_disabled_reason(&config, false), None);
         config.session_mode = SessionMode::Hosted;
         assert!(!baseband_enabled(&config, true));
+        assert_eq!(baseband_disabled_reason(&config, true), Some("requires session-mode=takeover"));
+    }
+
+    #[test]
+    fn baseband_disabled_reason_names_s26_cellular_on_s26_ultra() {
+        use crate::config::{Host, SessionMode};
+
+        let mut config = Config::default();
+        config.session_mode = SessionMode::Takeover;
+        config.host = onebridges::hw::host_find("galaxy-s26-ultra").map(Host);
+        assert!(!baseband_enabled(&config, false));
+        assert_eq!(
+            baseband_disabled_reason(&config, false),
+            Some("opt-in on Galaxy S26 Ultra; set s26-cellular=1 and re-run sync-v54")
+        );
+        config.s26_cellular = true;
+        assert!(baseband_enabled(&config, false));
+        assert_eq!(baseband_disabled_reason(&config, false), None);
+        config.native_cellular = Some(false);
+        assert!(!baseband_enabled(&config, false));
+        assert_eq!(baseband_disabled_reason(&config, false), Some("explicitly disabled by native-cellular=0"));
     }
 
     #[test]
@@ -808,12 +1419,24 @@ mod tests {
     }
 
     #[test]
+    fn automatic_profile_rejects_legacy_listener_without_hardware_confirmation() {
+        let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
+        let argv = ["/bin/sh", "-c", "echo 'gpu-host: listening on @oneios-ikernel-gpu' >&2"].map(String::from);
+        let child = supervisor::spawn(&argv, &[], &policy).unwrap();
+        assert!(!gpu_ready(child.pid, &mut childlog::reader(child.log), true));
+        // SAFETY: only this test's child, which exits unconditionally.
+        unsafe {
+            libc::waitpid(child.pid, std::ptr::null_mut(), 0);
+        }
+    }
+
+    #[test]
     fn gpu_exit_before_ready_blocks_guest_launch() {
         let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
         let argv = ["/bin/sh", "-c", "echo 'gpu-host: listening on @wrong'; echo 'no graphics device' >&2; exit 1"]
             .map(String::from);
         let child = supervisor::spawn(&argv, &[], &policy).unwrap();
-        assert!(!gpu_ready(child.pid, &mut childlog::reader(child.log)));
+        assert!(!gpu_ready(child.pid, &mut childlog::reader(child.log), false));
         // On kernels without pidfd support the child may still need reaping.
         // SAFETY: only this test's child, which exits unconditionally.
         unsafe {
@@ -837,27 +1460,115 @@ mod tests {
             assert_eq!(size(guest_panel(s24, *rotate)), (1440, 3120, 120, 0));
         }
         let (panel, turn) = guest_panel(fold, PanelRotate::R270);
-        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true).join(" ");
+        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true, None, false).join(" ");
         assert!(argv.contains("--mode 1812x2176 --scanout-turn 270 "), "{argv}");
+    }
+
+    #[test]
+    fn guest_display_plan_rotates_s24_ultra_for_macos_and_keeps_ios_unchanged() {
+        use crate::config::PanelRotate;
+
+        // S24 Ultra portrait 1440x3120 on macOS: landscape 270 deg -> 2560x1182@416, touch-rotate=270.
+        let s24_mac = guest_display_plan(1440, 3120, 120, PanelRotate::Auto, GuestOs::MacOs, None, None);
+        assert_eq!(
+            s24_mac,
+            GuestDisplayPlan {
+                panel: Panel { width: 2560, height: 1182, hz: 120 },
+                ppi: options::DEFAULT_MACOS_PPI,
+                scanout_turn: 270,
+                touch_rotate: 270,
+            }
+        );
+        let gpu_argv = gpu_host_argv(
+            "/rt/bin/ikernel-gpuhost",
+            s24_mac.panel,
+            s24_mac.scanout_turn,
+            None,
+            true,
+            Some((1440, 3120)),
+            false,
+        );
+        assert!(gpu_argv.join(" ").contains("--mode 2560x1182 --scanout-turn 270 "));
+
+        // Explicit panel-rotate=90 and panel-rotate=0 on macOS portrait panel.
+        let rot90 = guest_display_plan(1440, 3120, 120, PanelRotate::R90, GuestOs::MacOs, None, None);
+        assert_eq!(
+            (rot90.panel.width, rot90.panel.height, rot90.scanout_turn, rot90.touch_rotate),
+            (2560, 1182, 90, 90)
+        );
+        let rot0 = guest_display_plan(1440, 3120, 120, PanelRotate::R0, GuestOs::MacOs, None, None);
+        assert_eq!((rot0.panel.width, rot0.panel.height, rot0.scanout_turn, rot0.touch_rotate), (1440, 3120, 0, 0));
+
+        // Explicit ikernel-panel and ikernel-ppi overrides are honored verbatim.
+        let custom =
+            guest_display_plan(1440, 3120, 120, PanelRotate::Auto, GuestOs::MacOs, Some((1920, 1080)), Some(320));
+        assert_eq!(
+            custom,
+            GuestDisplayPlan {
+                panel: Panel { width: 1920, height: 1080, hz: 120 },
+                ppi: 320,
+                scanout_turn: 270,
+                touch_rotate: 270,
+            }
+        );
+
+        // Native landscape KMS panel does not rotate on macOS.
+        let landscape = guest_display_plan(2560, 1600, 60, PanelRotate::Auto, GuestOs::MacOs, None, None);
+        assert_eq!(
+            landscape,
+            GuestDisplayPlan {
+                panel: Panel { width: 2560, height: 1600, hz: 60 },
+                ppi: options::DEFAULT_MACOS_PPI,
+                scanout_turn: 0,
+                touch_rotate: 0,
+            }
+        );
+
+        // S24 Ultra iOS and Fold5 iOS stay completely unchanged.
+        let s24_ios = guest_display_plan(1440, 3120, 120, PanelRotate::Auto, GuestOs::Ios, None, None);
+        assert_eq!(
+            s24_ios,
+            GuestDisplayPlan {
+                panel: Panel { width: 1440, height: 3120, hz: 120 },
+                ppi: options::DEFAULT_PPI,
+                scanout_turn: 0,
+                touch_rotate: 0,
+            }
+        );
+        let fold_ios = guest_display_plan(2176, 1812, 120, PanelRotate::R270, GuestOs::Ios, None, None);
+        assert_eq!(
+            fold_ios,
+            GuestDisplayPlan {
+                panel: Panel { width: 1812, height: 2176, hz: 120 },
+                ppi: options::DEFAULT_PPI,
+                scanout_turn: 270,
+                touch_rotate: 0,
+            }
+        );
     }
 
     #[test]
     fn gpu_host_command_line() {
         let panel = Panel { width: 1440, height: 3120, hz: 120 };
-        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true);
+        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true, None, false);
         assert_eq!(
             a.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
         );
-        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), true);
+        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), true, None, false);
         assert_eq!(
             with_driver.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --driver /rt/lib @oneios-ikernel-gpu"
         );
-        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), false);
+        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), false, None, false);
         assert_eq!(
             no_hint.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint --driver /rt/lib @oneios-ikernel-gpu"
+        );
+        let with_adapt = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true, None, true);
+        assert_eq!(
+            with_adapt.join(" "),
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --adapt @oneios-ikernel-gpu"
         );
         // Feature switch wiring: frame-hint is on by default and disabled by -frame-hint.
         let mut s = Settings::default();
@@ -986,6 +1697,23 @@ mod tests {
             let mut env = vec!["IKERNEL_SWAP_PACING=1".into()];
             swap_pacing_env(&mut env, &off);
             assert!(env.is_empty());
+        }
+    }
+
+    #[test]
+    fn poster_pacing_is_never_injected_and_preserves_explicit_value() {
+        const KEY: &str = "REIMS_VGPU_POSTER_PACING=";
+        let base = vec!["PATH=/system/bin".to_owned()];
+        for custom_driver in [false, true] {
+            let default_env = gpu_host_env(&base, "/data/runtime", custom_driver, &|_| false);
+            assert!(!default_env.iter().any(|e| e.starts_with(KEY)));
+            for value in ["0", "1", "", "invalid"] {
+                let explicit = format!("{KEY}{value}");
+                let mut configured = base.clone();
+                configured.push(explicit.clone());
+                let env = gpu_host_env(&configured, "/data/runtime", custom_driver, &|_| false);
+                assert_eq!(env.iter().filter(|e| e.starts_with(KEY)).collect::<Vec<_>>(), vec![&explicit]);
+            }
         }
     }
 
@@ -1121,5 +1849,40 @@ mod tests {
         assert_eq!(prx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, 120));
         assert_eq!(panel2.color_matrix(), Some(warm));
         drop(server2);
+    }
+
+    #[test]
+    fn non_adreno_scanout_forces_linear_ubwc_zero_while_s24_ultra_keeps_ubwc_one() {
+        let s = Settings::default();
+
+        // Non-Adreno host (no /dev/kgsl-3d0): forces IKERNEL_SCANOUT_UBWC=0 so ScanoutWindow requests linear buffers.
+        let mut non_adreno_env = Vec::new();
+        apply_scanout_ubwc_env(&mut non_adreno_env, &s, false, false, false, true);
+        assert_eq!(non_adreno_env, ["IKERNEL_SCANOUT_UBWC=0"]);
+
+        // Non-S24 Adreno host (e.g. Mi A3 SM6125 Adreno 610v1 where /dev/kgsl-3d0 exists): defaults to linear 0.
+        let mut non_s24_adreno_env = Vec::new();
+        apply_scanout_ubwc_env(&mut non_s24_adreno_env, &s, false, true, true, true);
+        assert_eq!(non_s24_adreno_env, ["IKERNEL_SCANOUT_UBWC=0"]);
+
+        // DRM device without DRM_CAP_ADDFB2_MODIFIERS: defaults to linear 0 even on S24 Ultra.
+        let mut no_mod_cap_env = Vec::new();
+        apply_scanout_ubwc_env(&mut no_mod_cap_env, &s, true, true, true, false);
+        assert_eq!(no_mod_cap_env, ["IKERNEL_SCANOUT_UBWC=0"]);
+
+        // Explicit user env override is preserved on every host.
+        let mut explicit_env = vec!["IKERNEL_SCANOUT_UBWC=1".to_owned()];
+        apply_scanout_ubwc_env(&mut explicit_env, &s, false, false, false, false);
+        assert_eq!(explicit_env, ["IKERNEL_SCANOUT_UBWC=1"]);
+
+        // S24 Ultra with KGSL + DRM_CAP_ADDFB2_MODIFIERS + staged Turnip keeps IKERNEL_SCANOUT_UBWC=1.
+        let mut s24_env = Vec::new();
+        apply_scanout_ubwc_env(&mut s24_env, &s, true, true, true, true);
+        assert_eq!(s24_env, ["IKERNEL_SCANOUT_UBWC=1"]);
+
+        // S24 Ultra without custom driver and with modifiers keeps env unset (preserving prior S24 behavior).
+        let mut s24_stock_env = Vec::new();
+        apply_scanout_ubwc_env(&mut s24_stock_env, &s, true, false, true, true);
+        assert!(s24_stock_env.is_empty());
     }
 }

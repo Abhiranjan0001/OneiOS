@@ -199,6 +199,8 @@ use crate::g_exe_path;
 pub const kServiceClass: &CStr = c"IOAcceleratorES";
 /// The connect type of the bundle's own client on it ('RGFX'): the one whose calls are many.
 pub const kBundleClient: u32 = 0x52474658;
+/// The connect type of UniXNU/NativeMetal's `NativeAdrenoABI` v2 client ('AG').
+pub const kNativeAdrenoClient: u32 = crate::nativemetal::NATIVE_ADRENO_PLUGIN_OPEN_TYPE;
 
 // ---- shared events across processes (with a host) ------------------------------------------------
 //
@@ -633,7 +635,24 @@ fn published_queue(selector: u32, input: &[u64], output: &[u64]) -> bool {
 // All guest processes use the same listener. After it disappears, even releasing a single
 // client's resources can otherwise cause hundreds of socket/connect/close calls during return.
 static g_retry_at_ms: AtomicPtr<AtomicU64> = AtomicPtr::new(core::ptr::null_mut());
+// All clients write to the same log, including those started after the host died (#4309).
+static g_refusals: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
 const kRefusedRetryMs: u64 = 100;
+
+/// Repeated ECONNREFUSED logs can displace the crash from the previous boot's 64 KiB tail.
+/// Keep the first refusal and each doubling (1, 2, 4, 8, ...), returning `Some(count)` when
+/// this refusal should be logged (#4309).
+fn record_refusal(refusals: &AtomicU32) -> Option<u32> {
+    let count = refusals.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    count.is_power_of_two().then_some(count)
+}
+
+fn reset_refusals() {
+    // SAFETY: null, or use_host's shared arena word which lives for the session.
+    if let Some(refusals) = unsafe { g_refusals.load(Ordering::Acquire).as_ref() } {
+        refusals.store(0, Ordering::Relaxed);
+    }
+}
 
 /// None means another caller already saw the refusal. Only a new socket goes through here.
 /// Healthy callers dial in parallel without reading the clock. The retry reservation expires
@@ -672,15 +691,36 @@ fn dial(report_local_error: bool) -> c_int {
 }
 
 fn dial_with(report_local_error: bool, connect: impl FnOnce() -> Result<c_int, c_int>) -> c_int {
-    // SAFETY: use_host installs this zeroed arena word before forking. It lives for the session.
+    // SAFETY: use_host installs these zeroed arena words before forking. They live for the session.
     let Some(retry_at) = (unsafe { g_retry_at_ms.load(Ordering::Acquire).as_ref() }) else { return -1 };
+    let refusals = unsafe { g_refusals.load(Ordering::Acquire).as_ref() };
     let now_ms = || {
         let t = monotonic();
         t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
     };
     match dial_if_ready(retry_at, now_ms, connect) {
-        Some(Ok(fd)) => fd,
-        Some(Err(error)) if report_local_error || error == libc::ECONNREFUSED => {
+        Some(Ok(fd)) => {
+            if let Some(refusals) = refusals {
+                refusals.store(0, Ordering::Relaxed);
+            }
+            fd
+        }
+        Some(Err(libc::ECONNREFUSED)) => {
+            if let Some(refusals) = refusals {
+                if let Some(count) = record_refusal(refusals) {
+                    logf!(
+                        "ikernel: the GPU's host at %s is gone (errno %d), refusals so far: %u",
+                        host_cstr().as_ptr(),
+                        libc::ECONNREFUSED,
+                        count
+                    );
+                }
+            } else {
+                logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), libc::ECONNREFUSED);
+            }
+            -1
+        }
+        Some(Err(error)) if report_local_error => {
             logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), error);
             -1
         }
@@ -931,6 +971,7 @@ fn take_connection(prefer_wait: bool, generation: &mut u32, owner: &mut u64) -> 
                 close_fd(fd);
                 return -1;
             }
+            reset_refusals();
             *g!(g_client) = rp.client;
             *owner = rp.client;
             *g!(g_key) = rp.key;
@@ -966,6 +1007,7 @@ fn take_connection(prefer_wait: bool, generation: &mut u32, owner: &mut u64) -> 
     if region >= 0 {
         close_fd(region);
     }
+    reset_refusals();
     let _hold = g_conn_lock.hold();
     if *g!(g_generation) != gen || *g!(g_client) != client {
         close_fd(fd);
@@ -1365,12 +1407,39 @@ pub fn use_host(socket_path: &CStr) -> bool {
     if ok {
         copy_cstr(&mut g!(g_host)[..], path);
         g_retry_at_ms.store(shm::make::<AtomicU64>(1), Ordering::Release);
+        g_refusals.store(shm::make::<AtomicU32>(1), Ordering::Release);
         *g!(g_gone) = shm::make::<GonePorts>(1);
     } else {
         logf!("ikernel: --gpu %s: the host gave no device", socket_path.as_ptr());
         g!(g_host)[0] = 0;
     }
     ok
+}
+
+/// --gpu-engine nativemetal: direct KGSL backend for UniXNU/NativeMetal on Adreno 740/750.
+pub fn use_nativemetal() -> bool {
+    let Some(hw) = crate::nativemetal::init() else {
+        return false;
+    };
+    g_surface_rows.store(crate::nativemetal::ADRENO740_LINEAR_ROW_ALIGN, Ordering::Relaxed);
+    g_vendor_id.store(crate::nativemetal::ADRENO_VENDOR_ID, Ordering::Relaxed);
+    g_device_id.store(hw.chip_id, Ordering::Relaxed);
+    g_present.store(true, Ordering::Release);
+    true
+}
+
+/// Whether the opt-in UniXNU/NativeMetal direct KGSL engine is active instead of Reims.
+pub fn is_nativemetal() -> bool {
+    crate::nativemetal::active()
+}
+
+/// Human-readable GPU model string for IORegistry (`AGXAccelerator` / `RgfxAccelerator`).
+pub fn model_name() -> &'static [u8] {
+    if is_nativemetal() {
+        crate::nativemetal::model_name()
+    } else {
+        b"GPU"
+    }
 }
 
 /// Whether there is a device: the registry has the accelerator only then.
@@ -1541,7 +1610,10 @@ pub fn open(type_: u32) -> i32 {
     if !present() {
         return kIOReturnUnsupported;
     }
-    if type_ == kRgfxClient {
+    if type_ == kNativeAdrenoClient && is_nativemetal() {
+        return crate::nativemetal::open_client();
+    }
+    if type_ == kRgfxClient && !is_nativemetal() {
         let _hold = g_mem_lock.hold();
         g_opens.fetch_add(1, Ordering::AcqRel);
         return 0;
@@ -1554,6 +1626,10 @@ pub fn open(type_: u32) -> i32 {
 
 /// IOServiceClose of such a connection.
 pub fn close(type_: u32) {
+    if type_ == kNativeAdrenoClient && is_nativemetal() {
+        crate::nativemetal::close_client();
+        return;
+    }
     if type_ != kRgfxClient {
         return;
     }
@@ -1593,6 +1669,9 @@ pub fn close(type_: u32) {
 
 /// Forgets this process's context (exec: the address space is gone).
 pub fn reset() {
+    if is_nativemetal() {
+        crate::nativemetal::reset_process();
+    }
     let path = cbuf(&g!(g_exe_path)[..]).to_bytes();
     let app = is_frame_app_process(path);
     g_poster.store(is_wallpaper_producer(path), Ordering::Relaxed);
@@ -1617,6 +1696,9 @@ pub fn reset() {
 
 /// In a fork's child: the parent's client and context are not its own.
 pub fn reset_after_fork() {
+    if is_nativemetal() {
+        crate::nativemetal::reset_after_fork();
+    }
     g_compositor.store(false, Ordering::Relaxed);
     bump_frame_gen();
     // The parent's client is the parent's: its connections are only closed here, which ends
@@ -1700,6 +1782,13 @@ pub fn method(
         return kIOReturnUnsupported;
     }
 
+    if type_ == kNativeAdrenoClient && is_nativemetal() {
+        if !in_.is_empty() || !out.is_empty() {
+            return kIOReturnBadArgument;
+        }
+        return crate::nativemetal::call_method(struct_in, struct_out_max, struct_out);
+    }
+
     if type_ != kRgfxClient {
         // The IOGPU base's device client.
         if !in_.is_empty() || !out.is_empty() || !struct_in.is_empty() {
@@ -1713,8 +1802,9 @@ pub fn method(
         if selector == kIOGPUSelConfig && struct_out_max == kIOGPUConfigSize as u64 {
             // No memory of the GPU's own (0x10); the shared memory is the region's.
             struct_out.resize(kIOGPUConfigSize as usize, 0);
-            struct_out[kIOGPUConfigSharedMemory..kIOGPUConfigSharedMemory + 8]
-                .copy_from_slice(&g!(g_record).region_size.to_ne_bytes());
+            let shared =
+                if is_nativemetal() { crate::nativemetal::SURFACE_RAM_BYTES } else { g!(g_record).region_size };
+            struct_out[kIOGPUConfigSharedMemory..kIOGPUConfigSharedMemory + 8].copy_from_slice(&shared.to_ne_bytes());
             return 0;
         }
         return kIOReturnUnsupported;
@@ -2162,8 +2252,27 @@ pub fn release_spawn_surface_ram() {
     }
 }
 
+/// IOConnectMapMemory64 on a GPU user client (`NativeAdrenoABI` v2 BO CPU view).
+pub fn map_memory(type_: u32, mtype: u32) -> Result<(u64, u64), i32> {
+    if type_ == kNativeAdrenoClient && is_nativemetal() {
+        return crate::nativemetal::map_memory(mtype);
+    }
+    Err(kIOReturnUnsupported)
+}
+
+/// IOConnectUnmapMemory64 on a GPU user client (`NativeAdrenoABI` v2 BO CPU view).
+pub fn unmap_memory(type_: u32, mtype: u32) -> i32 {
+    if type_ == kNativeAdrenoClient && is_nativemetal() {
+        return crate::nativemetal::unmap_memory(mtype);
+    }
+    kIOReturnUnsupported
+}
+
 /// The surface RAM's file, open in this process, and its size: false where the host has none.
 pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
+    if is_nativemetal() {
+        return crate::nativemetal::surface_ram(fd, size);
+    }
     if host_empty() {
         return false;
     }
@@ -2259,6 +2368,9 @@ pub fn released_surfaces(ids: &[u64]) -> u64 {
 /// Surface `id` is gone from every process. False where the host still uses its pages, which
 /// then are no other surface's.
 pub fn surface_gone(id: u32) -> bool {
+    if is_nativemetal() {
+        return true;
+    }
     any_call(gpulink::kSurfaceGone, &[id as u64]) == 0
 }
 
@@ -2443,6 +2555,54 @@ mod tests {
         retry_at.store(100, Ordering::Relaxed);
         assert_eq!(dial_if_ready(&retry_at, || 100, local_error), Some(Err(libc::EMFILE)));
         assert_eq!(retry_at.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn refused_gpu_logging_preserves_crash_context_across_processes() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        let refusals_ptr = shm::make::<AtomicU32>(1);
+        // SAFETY: freshly allocated zeroed arena word valid for the lifetime of this test.
+        let refusals = unsafe { &*refusals_ptr };
+
+        // 1024 refusals emit logs only at powers of two (1, 2, 4, ..., 1024) -> 11 lines.
+        let mut logged = Vec::new();
+        for _ in 0..1024 {
+            if let Some(count) = record_refusal(refusals) {
+                logged.push(count);
+            }
+        }
+        assert_eq!(logged, vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]);
+
+        // A child process shares the same outage counter across fork().
+        // SAFETY: child only increments the shared atomic and exits via _exit.
+        unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                let mut child_logs = 0u32;
+                for _ in 0..1023 {
+                    if record_refusal(&*refusals_ptr).is_some() {
+                        child_logs += 1;
+                    }
+                }
+                libc::_exit(if child_logs == 0 { 0 } else { 1 });
+            }
+            assert!(pid > 0);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+        // Parent sees refusal 2048 including the child's 1023 refusals.
+        assert_eq!(record_refusal(refusals), Some(2048));
+
+        // Recovery clears the refusal counter so a second outage reports refusal 1 immediately.
+        let old_refusals = g_refusals.swap(refusals_ptr, Ordering::AcqRel);
+        let old_retry = g_retry_at_ms.swap(shm::make::<AtomicU64>(1), Ordering::AcqRel);
+        assert_eq!(dial_with(false, || Ok(99)), 99);
+        assert_eq!(refusals.load(Ordering::Relaxed), 0);
+        assert_eq!(record_refusal(refusals), Some(1));
+        g_refusals.store(old_refusals, Ordering::Release);
+        g_retry_at_ms.store(old_retry, Ordering::Release);
     }
 
     #[test]

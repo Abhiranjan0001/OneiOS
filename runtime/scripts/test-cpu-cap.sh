@@ -300,6 +300,75 @@ contains 'MODE OK takeover'
 touch "$FIXTURE/native-warning"
 OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover) || fail 'linker warning hid ready status'
 contains 'MODE OK takeover'
+
+# The automatic profile never takes a software-only route, even if an
+# older app asks to start hosted XNU or the Gunyah session explicitly.
+mkdir -p "$stage/config"
+cat > "$FIXTURE/bin/xnuhost" <<'HOST_INFO'
+#!/bin/sh
+cat "$ONEIOS_TEST_ROOT/host-info"
+HOST_INFO
+printf 'host-info: device=automatic takeover=untested engine=ikernel metal=required gpu-probe=drm-amdgpu panel=1080x2340 backend=samsung\n' > "$FIXTURE/host-info"
+if OUTPUT=$(mode_check hosted); then fail 'automatic profile passed without a GPU host'; fi
+contains 'require bin/ikernel-gpuhost'
+touch "$stage/runtime/bin/ikernel-gpuhost"
+chmod 700 "$stage/runtime/bin/ikernel-gpuhost"
+OUTPUT=$(mode_check hosted)
+contains 'MODE OK takeover'
+contains 'Host profile: host-info: device=automatic takeover=untested engine=ikernel metal=required'
+contains 'Display backend: drm (engine=ikernel'
+contains 'Warning: Android takeover is not tested'
+printf '%s\n' "$OUTPUT" | grep -Fx 'Automatic profile: iKernel with hardware Metal required' >/dev/null || fail 'missing app preflight acknowledgement'
+for other in xnu gunyah; do
+    if OUTPUT=$(ONEIOS_ENGINE=$other mode_check takeover); then fail "automatic profile accepted $other"; fi
+    contains 'require engine=ikernel'
+done
+for bad in ikernel-gpu-host=off ikernel-gpu-host=/wrong gpu=2d engine=xnu; do
+    echo "$bad" > "$stage/config/xnuhost.conf"
+    if OUTPUT=$(mode_check takeover); then fail "automatic profile accepted $bad"; fi
+    contains 'PREFLIGHT REFUSED: automatic profiles require'
+done
+printf 'ikernel-gpu-host=auto\ngpu=auto\n' > "$stage/config/xnuhost.conf"
+cat > "$stage/runtime/bin/ikernel-gpuhost" <<'GPU_CHECK'
+#!/bin/sh
+if [ "$1" != --check-metal ]; then
+    echo "unexpected args: $*" >&2
+    exit 2
+fi
+if [ -f "$ONEIOS_TEST_ROOT/metal-fail" ]; then
+    cat "$ONEIOS_TEST_ROOT/metal-fail" >&2
+    exit 1
+fi
+echo "reims-vgpu: hardware Metal via Vulkan on Test GPU" >&2
+echo "gpu-host: hardware Metal ready" >&2
+exit 0
+GPU_CHECK
+chmod 700 "$stage/runtime/bin/ikernel-gpuhost"
+OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover)
+contains 'Automatic profile: iKernel with hardware Metal required'
+contains 'Hardware Metal preflight: ok (hardware Metal via Vulkan on Test GPU)'
+contains 'Host profile: host-info: device=automatic'
+printf 'Mali-G57: Vulkan 1.1 is below 1.3 floor; missing VK_KHR_dynamic_rendering\ngpu-host: hardware Metal unavailable (status 1)\n' > "$FIXTURE/metal-fail"
+if OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail 'automatic profile passed despite failing --check-metal'; fi
+contains 'PREFLIGHT REFUSED: hardware Metal preflight failed:'
+contains 'Mali-G57: Vulkan 1.1 is below 1.3 floor'
+rm -f "$FIXTURE/metal-fail"
+rm "$stage/config/xnuhost.conf" "$stage/runtime/bin/ikernel-gpuhost"
+printf 'host-info: device=automatic takeover=untested (old runtime)\n' > "$FIXTURE/host-info"
+if OUTPUT=$(mode_check hosted); then fail 'automatic profile accepted a missing Metal requirement'; fi
+contains 'require a runtime with iKernel and hardware Metal enforcement'
+printf 'host-info: device=none takeover=untested (host-device=none: detection off; read: no property area)\n' > "$FIXTURE/host-info"
+if OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail 'automatic switch accepted host-device=none'; fi
+contains 'automatic profile detection is off (host-device=none in xnuhost.conf). Remove host-device=none or set host-device=auto'
+printf 'host-info: device=galaxy-s25-ultra takeover=yes (matched)\n' > "$FIXTURE/host-info"
+if OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail 'automatic switch accepted a changed identity'; fi
+contains 'the automatic profile was not detected'
+contains 'host-info: device=galaxy-s25-ultra'
+OUTPUT=$(mode_check hosted)
+contains 'MODE OK hosted'
+contains 'Host profile: host-info: device=galaxy-s25-ultra'
+echo 'automatic profile preflight test: pass (iKernel, DRM, Metal, conflicting engines, missing GPU host, host-device=none, named phone)'
+
 printf '%s\n' 'iKernel root needs preparation before takeover (local image)' 'unexpected second line' > "$FIXTURE/native-result"
 if OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover); then fail 'ambiguous preparation response passed'; fi
 contains 'PREFLIGHT REFUSED: iKernel root check returned an unexpected result'
@@ -354,15 +423,27 @@ pick_clocks ikernel 'host-info: device=galaxy-s26-ultra takeover=yes clocks-top=
 contains 'CPU clock ceiling: clocks-top=oneui'
 contains 'S26_SOC_POLICY=0'
 pick_clocks ikernel 'host-info: device=galaxy-s25-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S938B)' SM-S938B ||
-    fail 'S25 iKernel host-info failed'
+    fail 'S25 Ultra iKernel clocks-top=oneui host-info failed'
+contains 'CPU clock ceiling: clocks-top=oneui'
+contains 'S26_SOC_POLICY=0'
+pick_clocks ikernel 'host-info: device=galaxy-s25 takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S931B)' SM-S931B ||
+    fail 'S25 iKernel clocks-top=oneui host-info failed'
+contains 'CPU clock ceiling: clocks-top=oneui'
+contains 'S26_SOC_POLICY=0'
+pick_clocks ikernel 'host-info: device=galaxy-s24-ultra takeover=yes takeover-display=drm (matched by ro.product.model=SM-S928B)' SM-S928B ||
+    fail 'S24 Ultra iKernel clocks-top=hardware host-info failed'
 contains 'CPU clock ceiling: clocks-top=hardware'
+contains 'S26_SOC_POLICY=0'
+pick_clocks ikernel 'host-info: device=galaxy-s24-ultra takeover=yes clocks-top=oneui takeover-display=drm (matched by ro.product.model=SM-S928B)' SM-S928B ||
+    fail 'S24 Ultra iKernel explicit clocks-top=oneui host-info failed'
+contains 'CPU clock ceiling: clocks-top=oneui'
 contains 'S26_SOC_POLICY=0'
 pick_clocks hosted 'host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S948B)' SM-S948B ||
     fail 'hosted S26 host-info failed'
 contains 'CPU clock ceiling: clocks-top=oneui'
 contains 'S26_SOC_POLICY=0'
 cleanup
-echo 'S26 thermal test: pass (clock policy is scoped to SM-S948B iKernel)'
+echo 'S26 thermal test: pass (clocks-top=oneui respected under iKernel; S26_SOC_POLICY scoped to SM-S948B iKernel)'
 
 add_gpu_nodes() {
     mkdir -p "$FIXTURE/sys/kernel/gpu" "$FIXTURE/sys/class/kgsl/kgsl-3d0"
@@ -901,3 +982,109 @@ fi
 contains 'does not answer --host-info (a runtime from before the Android takeover)'
 cleanup
 echo 'takeover preflight test: pass (bad xnuhost.conf keys surface exact config error and boot-args-add hint; legacy runtimes still refused)'
+
+# Standalone macOS ikernel-root preflight:
+# (a) When engine=ikernel and ikernel-root points to an existing macOS root (SystemVersion.plist with <string>macOS</string>),
+#     stage_checks and --check succeed without hosted image/ or image.conf while still requiring bin/ikernel,
+#     bin/ikernel-gpuhost, and `ikernel --root ... --check-root`.
+# (b) Standard iOS S24 Ultra preflight still requires image/ and image.conf when no macOS root is configured.
+new_macos_stage_fixture() {
+    new_fixture 350 300
+    mkdir -p "$stage/runtime/bin" "$stage/config" "$stage/ikernel-macos-root/System/Library/CoreServices"
+    cp "$SWITCH" "$stage/oneios_switch.sh"
+    printf '#!/bin/sh\nexit 0\n' > "$stage/oneios_return.sh"
+    chmod 700 "$stage/oneios_switch.sh" "$stage/oneios_return.sh"
+    # Minimal 20-byte arm64 ELF header so stage_checks accepts bin/xnuhost without executing it.
+    printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\267\000' > "$stage/runtime/bin/xnuhost"
+    chmod 700 "$stage/runtime/bin/xnuhost"
+    cat > "$stage/runtime/bin/ikernel" <<'FAKE_IKERNEL'
+#!/bin/sh
+if [ "$1" = "--root" ] && [ "$3" = "--check-root" ]; then
+    [ ! -f "$ONEIOS_TEST_ROOT/macos-check-fail" ] || { echo "missing macOS dyld cache" >&2; exit 1; }
+    [ -f "$2/System/Library/CoreServices/SystemVersion.plist" ] || { echo "missing plist" >&2; exit 1; }
+    echo "check-root ok: $2"
+    exit 0
+fi
+exit 1
+FAKE_IKERNEL
+    printf '#!/bin/sh\nexit 0\n' > "$stage/runtime/bin/ikernel-gpuhost"
+    chmod 700 "$stage/runtime/bin/ikernel" "$stage/runtime/bin/ikernel-gpuhost"
+    cat > "$stage/runtime.conf" <<'RT_CONF'
+version=0.1.test
+session_abi=1
+xnuhost=bin/xnuhost
+image_formats=1
+RT_CONF
+    (cd "$stage/runtime" && sha256sum bin/xnuhost bin/ikernel bin/ikernel-gpuhost) > "$stage/runtime.sha256"
+    chmod 700 "$stage" "$stage/runtime" "$stage/runtime/bin" "$stage/runtime.conf" "$stage/runtime.sha256"
+    cat > "$stage/ikernel-macos-root/System/Library/CoreServices/SystemVersion.plist" <<'MAC_PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>ProductName</key><string>macOS</string>
+<key>ProductVersion</key><string>26.0</string>
+</dict></plist>
+MAC_PLIST
+    cat > "$FIXTURE/bin/xnuhost" <<'S24_INFO'
+#!/bin/sh
+echo 'host-info: device=galaxy-s24-ultra takeover=yes takeover-display=drm (matched)'
+S24_INFO
+    chmod 700 "$FIXTURE/bin/xnuhost"
+}
+
+new_macos_stage_fixture
+printf 'engine=ikernel\nikernel-root=/data/ikernel-macos-root\n' > "$stage/config/xnuhost.conf"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1) ||
+    fail 'standalone macOS ikernel-root preflight failed without hosted image/'
+contains 'iKernel macOS root ready'
+contains 'image macOS ikernel format ikernel-macos'
+contains 'TEST ROOT: stage checks passed'
+
+# Failing `ikernel --check-root` must refuse preflight cleanly.
+touch "$FIXTURE/macos-check-fail"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1); then
+    fail 'macOS ikernel-root passed despite failing ikernel --check-root'
+fi
+contains 'PREFLIGHT REFUSED: iKernel macOS root check failed: missing macOS dyld cache'
+rm -f "$FIXTURE/macos-check-fail"
+
+# Missing bin/ikernel-gpuhost must refuse standalone macOS preflight.
+rm -f "$stage/runtime/bin/ikernel-gpuhost"
+(cd "$stage/runtime" && sha256sum bin/xnuhost bin/ikernel) > "$stage/runtime.sha256"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1); then
+    fail 'macOS ikernel-root passed without bin/ikernel-gpuhost'
+fi
+contains 'lacks bin/ikernel-gpuhost'
+
+# Standard iOS S24 Ultra preflight (without macOS root) still requires hosted image/ and image.conf.
+printf 'engine=ikernel\n' > "$stage/config/xnuhost.conf"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1); then
+    fail 'iOS S24 Ultra preflight unexpectedly passed without hosted image/'
+fi
+contains 'PREFLIGHT REFUSED: no iOS image set is staged'
+cleanup
+echo 'macOS ikernel preflight test: pass (standalone macOS root skips hosted image/, validates gpuhost + --check-root; iOS preflight unchanged)'
+
+# 27. iKernel boot CPU pace caps policies to 62% during the initial boot window, then lifts back to 100%,
+#     and battery safeguard (60% at 55 C + return) still overrides it immediately.
+new_fixture 300 280
+printf '1\n' > "$stage/control/base/ikernel-boot-pace"
+printf '300 280\n300 280\n300 280\n' > "$FIXTURE/thermal-next"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_BOOT_CPU_CAP_SECS=4 "$TEST_SH" "$SWITCH" --cpu-cap 2>&1) ||
+    fail 'ikernel boot CPU pace run failed'
+contains 'boot pace: capping CPU policies to 62 % of top for first 4 s'
+contains 'policy0=1860000'
+contains 'boot pace: lifted after 4 s (restoring CPU policies to 100 % of top)'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+equals_file "$stage/control/cpu-cap.level" 0
+cleanup
+
+new_fixture 300 550
+printf '1\n' > "$stage/control/base/ikernel-boot-pace"
+printf '300 550\n' > "$FIXTURE/thermal-next"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_BOOT_CPU_CAP_SECS=10 "$TEST_SH" "$SWITCH" --cpu-cap 2>&1) ||
+    fail 'battery safeguard under ikernel boot pace failed'
+contains 'battery level 3: a return to One UI is asked'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
+[ -s "$stage/session/return.request" ] || fail 'battery safeguard did not request return under boot pace'
+cleanup
+echo 'ikernel boot CPU pace test: pass (62% during boot, lifts to 100% after boot, battery 55 C safeguard overrides)'

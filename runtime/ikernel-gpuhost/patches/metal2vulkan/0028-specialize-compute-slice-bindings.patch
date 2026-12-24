@@ -9,23 +9,14 @@ Validate each binding and select signed or mixed variants through the
 existing compute cache. Keep other failures and storage checks intact.
 Exercise slot 3 rebinds, readback, refusals and cache reuse.
 ---
- crates/metal2vulkan-runtime/src/encoder.rs    |  38 ++++-
- crates/metal2vulkan-runtime/src/kernel_map.rs |   2 +-
- crates/metal2vulkan-runtime/src/pipeline.rs   |  75 ++++++++-
- .../metal2vulkan-runtime/src/tests/compute.rs |   1 +
- .../src/tests/imageblock.rs                   | 144 ++++++++++++++++++
- .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
- 6 files changed, 252 insertions(+), 9 deletions(-)
-
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index af8a3f2..81f9476 100644
+index c9769c94e648a7dc389da1479161fa40171801a0..7b1275ab54c4abacbe7a7263cf30d1e1d0ac026c 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
-@@ -1450,11 +1450,45 @@ impl ComputeCommandEncoder {
-             let constants =
-                 storage_constants(&self.slots, interface, Bases::of(&self.core)) & !words;
-             let words = u64::from(words) | u64::from(constants) << 32;
--            self.facts.variant = match (first, words, chroma.any()) {
+@@ -1465,10 +1465,45 @@ impl ComputeCommandEncoder {
+             // the textures it reaches through handles, which the runtime does not make, the one
+             // without rows runs, and its slots keep the copies.
+             let mut rows = self.rows_slots(interface);
 +            // Even a formatless integer slice needs its view's signedness. Only ordinary
 +            // integer storage views qualify. The loop above checked their per-format access.
 +            // Reuse the base module for all-unsigned bindings when nothing else varies.
@@ -60,20 +51,21 @@ index af8a3f2..81f9476 100644
 +                signed |= numeric == SampledType::Sint;
 +                aliases.push((index, crate::pipeline::slice_type(numeric)));
 +            }
-+            self.facts.variant = match (first, words, chroma.any() || signed) {
-                 (None, 0, false) => None,
-                 (first, words, _) => {
-                     let aliases = Aliases {
--                        slots: [first.as_ref().map_or(Vec::new(), |_| aliases), Vec::new()],
-+                        slots: [aliases, Vec::new()],
-                     };
-                     match state.variant(aliases, words, chroma) {
-                         Some(variant) => {
+             let aliases = Aliases {
+-                slots: [first.as_ref().map_or(Vec::new(), |_| aliases), Vec::new()],
++                slots: [aliases, Vec::new()],
+             };
+-            let needed = |rows: u128| first.is_some() || words != 0 || chroma.any() || rows != 0;
++            let needed =
++                |rows: u128| first.is_some() || words != 0 || chroma.any() || signed || rows != 0;
+             let mut found = match needed(rows) {
+                 true => state.variant(aliases.clone(), words, chroma, rows != 0),
+                 false => None,
 diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
-index bd316f9..2b71876 100644
+index 49f397e46e292ccef656a6c33ce4a7ec620b900a..a839cb84d282c90227c0b73a82e21646a2b08192 100644
 --- a/crates/metal2vulkan-runtime/src/kernel_map.rs
 +++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
-@@ -31,7 +31,7 @@ pub(crate) const KERNEL_ENTRIES: usize = 1024;
+@@ -31,7 +31,7 @@ pub(crate) const KERNEL_ENTRIES: usize = 2048;
  /// functions keyed as a kernel is; neither key decodes a function), and a compute descriptor's
  /// `requiredThreadsPerThreadgroup`, which the state answers as its `maxTotalThreadsPerThreadgroup`
  /// and the translator's key leaves out (`None` for a render pipeline); for a compute state's
@@ -83,7 +75,7 @@ index bd316f9..2b71876 100644
  /// argument's alignment, bit `i` slot `i`, and the constant-space slots it reads through storage buffers where no uniform range holds
  /// what is bound there, bit `32 + i` of `words` slot `i` (`PipelineInner::variant`); for a render
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 7ce38f1..947eadc 100644
+index bb00e2b190a497b541b1c18923b701aa66aac8cf..d0d70be3f6824c1b57d21fae90bab663c89204a7 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
 @@ -77,7 +77,7 @@ use ash::vk;
@@ -95,7 +87,7 @@ index 7ce38f1..947eadc 100644
  };
  use metal2vulkan::library::{CompiledFunction, FunctionCompileKey};
  use metal2vulkan::metal::{BindingAccess, BindingType, TextureType, TextureUsage};
-@@ -820,6 +820,8 @@ pub(crate) struct Interface {
+@@ -824,6 +824,8 @@ pub(crate) struct Interface {
      /// `read_write` slot it reads), which takes no swizzle: a swizzled texture bound there is
      /// `Gap::SwizzledReadWrite`.
      pub(crate) storage_reads: Vec<u32>,
@@ -104,22 +96,22 @@ index 7ce38f1..947eadc 100644
      /// Whether the kernel is of OpenCL mode (`RuntimeFact::OpenClMode`), which reads each 1D image
      /// as the 2D texture Apple's OpenCL binds for it: a 1D or 1D array texture bound at any of its
      /// texture slots, which Apple's OpenCL never binds, is `Gap::OpenClLineTexture`.
-@@ -1260,11 +1262,9 @@ impl crate::Device {
+@@ -1288,11 +1290,9 @@ impl crate::Device {
          let compiled = match core.kernels.find(&key) {
              Some(compiled) => compiled,
              None => {
 -                let compiled = Arc::new(Compiled::of(
 -                    core,
 -                    descriptor,
--                    (&Aliases::default(), 0, Chroma::default()),
+-                    (&Aliases::default(), 0, Chroma::default(), false),
 -                )?);
 +                let compiled = Arc::new(with_slice_types(|aliases| {
-+                    Compiled::of(core, descriptor, (aliases, 0, Chroma::default()))
++                    Compiled::of(core, descriptor, (aliases, 0, Chroma::default(), false))
 +                })?);
                  core.kernels.keep(key.clone(), compiled, &core.counters)
              }
          };
-@@ -1283,6 +1283,49 @@ impl crate::Device {
+@@ -1311,6 +1311,49 @@ impl crate::Device {
      }
  }
 
@@ -169,7 +161,7 @@ index 7ce38f1..947eadc 100644
  /// The texture slots of `stage` that `mask` names, bit `i` slot `i`: those a content lowers for
  /// a 4:2:2 texture (`LoweringInputs::chroma_pairs`) or one held in two planes
  /// (`LoweringInputs::two_plane_slots`).
-@@ -1458,6 +1501,16 @@ impl Compiled {
+@@ -1488,6 +1531,16 @@ impl Compiled {
                      translator.compile_compute_pipeline(descriptor, &budget)
                  })
                  .map_err(Error::translation)?;
@@ -186,7 +178,7 @@ index 7ce38f1..947eadc 100644
                  // Only a non-observer's partial variant runs its grid in tiles. It has no
                  // emulated variant: the kernel keeps the variant it was compiled under. The
                  // translator links a compiled kernel only for its own profile
-@@ -1945,6 +1998,7 @@ pub(crate) fn interface(
+@@ -1996,6 +2049,7 @@ pub(crate) fn interface(
      let mut imageblock = None;
      let mut own = OwnMemory::Static(pipeline.metal_info.static_threadgroup_memory_length);
      let mut open_cl_mode = false;
@@ -194,7 +186,7 @@ index 7ce38f1..947eadc 100644
      for dependency in &pipeline.dependencies {
          match dependency.fact {
              RuntimeFact::LocalSizeConstraint { multiple } => multiples.push(multiple),
-@@ -1995,6 +2049,14 @@ pub(crate) fn interface(
+@@ -2046,6 +2100,14 @@ pub(crate) fn interface(
              // the device reads; OpenCL mode decides which textures a dispatch takes.
              RuntimeFact::CallStackDepth { .. } => {}
              RuntimeFact::OpenClMode => open_cl_mode = true,
@@ -209,16 +201,16 @@ index 7ce38f1..947eadc 100644
              // `RuntimeFact` is non-exhaustive: a fact this match does not name is one the encoder
              // does not supply, and the refusal names it.
              fact => {
-@@ -2259,6 +2321,7 @@ pub(crate) fn interface(
+@@ -2337,6 +2399,7 @@ pub(crate) fn interface(
          textures,
          usages,
          storage_reads,
 +        slice_slots,
          open_cl_mode,
          formatless,
-         numbered,
+         rows,
 diff --git a/crates/metal2vulkan-runtime/src/tests/compute.rs b/crates/metal2vulkan-runtime/src/tests/compute.rs
-index f0b62c3..2ebf181 100644
+index a9ae2e79e6eb46e9e8f96ab1a64a1dcb3c5b8f19..39023f06af5ff0331bbeeebcca4610291499c349 100644
 --- a/crates/metal2vulkan-runtime/src/tests/compute.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/compute.rs
 @@ -54,6 +54,7 @@ pub(crate) mod on_device {
@@ -228,9 +220,9 @@ index f0b62c3..2ebf181 100644
 +            slice_slots: 0,
              open_cl_mode: false,
              formatless: Vec::new(),
-             numbered: Vec::new(),
+             rows: 0,
 diff --git a/crates/metal2vulkan-runtime/src/tests/imageblock.rs b/crates/metal2vulkan-runtime/src/tests/imageblock.rs
-index 9daeaed..03e7c8e 100644
+index 9daeaed54d9b7412397c1695f61fd8b4f316fd8d..03e7c8e69e7e772d8181da3fe2abebdcb5a248aa 100644
 --- a/crates/metal2vulkan-runtime/src/tests/imageblock.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/imageblock.rs
 @@ -3,6 +3,58 @@
@@ -392,10 +384,10 @@ index 9daeaed..03e7c8e 100644
      /// cell at its position, then writes its right-hand neighbour's cell (wrapping at the
      /// imageblock's width) and the extent it reads.
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index e8233d5..9270bd6 100644
+index 60a8b910f77b8f7ea2fdc6df6c09543d9da7f0d2..149a36849323c5b89dd2b9e0d9bf143ee01c2eed 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -615,6 +615,7 @@ labels! {
+@@ -626,6 +626,7 @@ labels! {
      IdleQuietReserveBound = "idle_quiet_reserve_bound",
      IdleQuietSeenLate = "idle_quiet_seen_late",
      ImageReadsOutOfRange = "image_reads_out_of_range",

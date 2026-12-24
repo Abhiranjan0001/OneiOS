@@ -23,14 +23,17 @@
 //! Client to server, 20 bytes each but 'IDDM', 'IDCM' and 'IDPN':
 //!   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //!     f32 y (0..1 across the panel, origin top left);
+//!   Mac only: 'IDTP' uses the same fields for a trackpad. 'IDPT' sends the five-button
+//!     mask, absolute flag and two floats (absolute 0..1 or relative deltas).
 //!   when the touch changes and sensor samples that follow happened: u32 'IDTM', u64
 //!     nanoseconds of the host's monotonic clock (CLOCK_MONOTONIC, which Android's input
 //!     events are stamped with), u64 0. A screen gives a frame's samples all at once:
 //!     without their times iOS sees them bunched, and a finger's speed is taken from the
 //!     times. 0, and a client that never says: each happened when it arrived;
 //!   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
-//!   a wheel's turn: u32 'IDCR', f32 how far (a watch's Digital Crown: positive scrolls
-//!     down, in the units of a scroll event, about a point each), then zeros;
+//!   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device, in the units of
+//!     a scroll event, about a point each), f32 dx (horizontal scroll delta; 0 for 1-axis
+//!     callers), then zeros;
 //!   a sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //!     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //!     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
@@ -93,6 +96,8 @@ use crate::signals::create_host_thread;
 use crate::sys::{errno, set_errno};
 use crate::{battery, brightness, shm, torch};
 
+pub(crate) mod pointer;
+
 pub const kDefaultPort: c_int = 27042;
 /// --panel-port; 0: no socket.
 pub static g_port: AtomicI32 = AtomicI32::new(kDefaultPort);
@@ -122,6 +127,8 @@ pub mod input {
     pub const kDeviceMotion: Kind = 5;
     pub const kPen: Kind = 6;
     pub const kCompassMotion: Kind = 7;
+    pub const kTrackpad: Kind = 8;
+    pub const kPointer: Kind = 9;
 }
 
 #[repr(C)]
@@ -173,6 +180,8 @@ const NR_PIDFD_OPEN: c_long = 434;
 const kFrameMagic: u32 = 0x42464449; // 'IDFB'
 const kPowerMagic: u32 = 0x57504449; // 'IDPW'
 const kTouchMagic: u32 = 0x43544449; // 'IDTC'
+const kTrackpadMagic: u32 = 0x50544449; // 'IDTP'
+const kPointerMagic: u32 = 0x54504449; // 'IDPT'
 const kKeyMagic: u32 = 0x594b4449; // 'IDKY'
 const kWheelMagic: u32 = 0x52434449; // 'IDCR'
 const kTimeMagic: u32 = 0x4d544449; // 'IDTM'
@@ -287,9 +296,17 @@ unsafe fn write_all(fd: c_int, p: *const u8, mut n: usize) -> bool {
     true
 }
 
-unsafe fn read_all(fd: c_int, p: *mut u8, mut n: usize) -> bool {
+unsafe fn read_all(fd: c_int, p: *mut u8, mut n: usize, desktop: bool) -> bool {
     let mut b = p;
     while n > 0 {
+        if desktop {
+            if let Err(e) = pointer::before_read(fd) {
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+        }
         let r = libc::recv(fd, b.cast(), n, 0);
         if r < 0 && errno() == libc::EINTR {
             continue;
@@ -316,25 +333,17 @@ fn load_sink() -> Option<InputSink> {
 
 /// Reads the client's input until it closes the connection.
 extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
-    let client = arg.cast::<PanelClient>();
+    // SAFETY: serve_client owns the connection until this thread has joined.
+    unsafe { read_panel(arg.cast::<PanelClient>(), crate::identity::mac()) }
+}
+
+unsafe fn read_panel(client: *mut PanelClient, desktop: bool) -> *mut c_void {
     unsafe {
         let fd = (*client).fd;
         let mut pkt = [0u8; 20];
-        let mut have = 0usize;
+        let mut source = desktop.then(pointer::Source::default);
         let mut at = 0u64; // when the client's touches happened, as it last said
-        loop {
-            let r = libc::recv(fd, pkt.as_mut_ptr().add(have).cast(), pkt.len() - have, 0);
-            if r < 0 && errno() == libc::EINTR {
-                continue;
-            }
-            if r <= 0 {
-                break;
-            }
-            have += r as usize;
-            if have < pkt.len() {
-                continue;
-            }
-            have = 0;
+        while read_all(fd, pkt.as_mut_ptr(), pkt.len(), desktop) {
             let magic = u32::from_ne_bytes(pkt[0..4].try_into().unwrap());
             let w = [
                 u32::from_ne_bytes(pkt[4..8].try_into().unwrap()),
@@ -343,12 +352,23 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
                 u32::from_ne_bytes(pkt[16..20].try_into().unwrap()),
             ];
             let mut input = Input { source: fd, ..Input::default() };
-            if magic == kTouchMagic {
-                input.kind = input::kTouch;
+            if magic == kTouchMagic || (desktop && matches!(magic, kTrackpadMagic | kPointerMagic)) {
+                input.kind = match magic {
+                    kTrackpadMagic => input::kTrackpad,
+                    kPointerMagic => input::kPointer,
+                    _ => input::kTouch,
+                };
                 input.a = w[0];
                 input.b = w[1];
                 input.x = f32::from_bits(w[2]);
                 input.y = f32::from_bits(w[3]);
+                if desktop && (!input.x.is_finite() || !input.y.is_finite()) {
+                    continue;
+                }
+                if magic == kPointerMagic {
+                    input.a &= 31;
+                    input.b &= 1;
+                }
                 input.time_ns = at;
             } else if magic == kTimeMagic {
                 at = u64::from_ne_bytes(pkt[4..12].try_into().unwrap());
@@ -362,7 +382,7 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
                 input.time_ns = at;
             } else if magic == kDeviceMotionMagic {
                 let mut rest = [0u8; 28];
-                if !read_all(fd, rest.as_mut_ptr(), rest.len()) {
+                if !read_all(fd, rest.as_mut_ptr(), rest.len(), desktop) {
                     break;
                 }
                 input.kind = input::kDeviceMotion;
@@ -375,7 +395,7 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
                 input.time_ns = at;
             } else if magic == kCompassMotionMagic {
                 let mut rest = [0u8; 60];
-                if !read_all(fd, rest.as_mut_ptr(), rest.len()) {
+                if !read_all(fd, rest.as_mut_ptr(), rest.len(), desktop) {
                     break;
                 }
                 input.kind = input::kCompassMotion;
@@ -385,7 +405,7 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
                 input.time_ns = at;
             } else if magic == kPenMagic {
                 let mut rest = [0u8; 20];
-                if !read_all(fd, rest.as_mut_ptr(), rest.len()) {
+                if !read_all(fd, rest.as_mut_ptr(), rest.len(), desktop) {
                     break;
                 }
                 input.kind = input::kPen;
@@ -404,6 +424,8 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
             } else if magic == kWheelMagic {
                 input.kind = input::kWheel;
                 input.y = f32::from_bits(w[0]);
+                input.x = f32::from_bits(w[1]);
+                input.time_ns = at;
             } else if magic == kNoPicturesMagic {
                 libc::pthread_mutex_lock(g_lock.get());
                 (*client).host_shown = w[0] == 0;
@@ -418,14 +440,10 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
             } else {
                 break;
             }
-            if let Some(sink) = load_sink() {
-                sink(&input);
-            }
+            pointer::dispatch(&mut source, input);
         }
         let ended = Input { kind: input::kDisconnected, source: fd, ..Input::default() };
-        if let Some(sink) = load_sink() {
-            sink(&ended);
-        }
+        pointer::dispatch(&mut source, ended);
         libc::pthread_mutex_lock(g_lock.get());
         (*client).gone = true;
         libc::pthread_cond_broadcast(g_cond.get());
@@ -2085,6 +2103,92 @@ pub fn changed(shown_by_host: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_socket_keeps_relative_deltas_and_flushes_before_disconnect() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        static EVENTS: std::sync::Mutex<Vec<Input>> = std::sync::Mutex::new(Vec::new());
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut panel, reader) = UnixStream::pair().unwrap();
+        for (kind, a, b) in [
+            (kTimeMagic, 71, 0),
+            (kPointerMagic, 65, 0),
+            (kPointerMagic, 1, 0),
+            (kTrackpadMagic, 0, 0),
+            (kTrackpadMagic, 0, 1),
+            (kTrackpadMagic, 0, 1),
+        ] {
+            for word in [kind, a, b, 0.4f32.to_bits(), 0.6f32.to_bits()] {
+                panel.write_all(&word.to_ne_bytes()).unwrap();
+            }
+        }
+        drop(panel);
+        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false };
+        let old = g_sink.swap((|e: &Input| EVENTS.lock().unwrap().push(*e)) as InputSink as *mut (), Ordering::SeqCst);
+        // SAFETY: the test owns the reader and panel state for the whole call.
+        unsafe {
+            read_panel(&mut client, true);
+        }
+        g_sink.store(old, Ordering::SeqCst);
+        let got = EVENTS.lock().unwrap();
+        assert!(client.gone);
+        assert_eq!(
+            got.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [
+                input::kPointer,
+                input::kPointer,
+                input::kTrackpad,
+                input::kTrackpad,
+                input::kTrackpad,
+                input::kDisconnected
+            ]
+        );
+        assert_eq!((got[0].a, got[0].x, got[4].time_ns), (1, 0.4, 71));
+    }
+
+    #[test]
+    fn wheel_decodes_vertical_and_horizontal_deltas_and_keyboard_packets() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        static EVENTS: std::sync::Mutex<Vec<Input>> = std::sync::Mutex::new(Vec::new());
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        EVENTS.lock().unwrap().clear();
+        let (mut panel, reader) = UnixStream::pair().unwrap();
+        let packets: [[u32; 5]; 4] = [
+            // Timestamp
+            [kTimeMagic, 1234, 0, 0, 0],
+            // 1-axis IDCR (legacy callers leave w[1] = 0)
+            [kWheelMagic, (-2.5f32).to_bits(), 0, 0, 0],
+            // 2-axis IDCR (vertical dy + horizontal dx)
+            [kWheelMagic, 1.25f32.to_bits(), (-3.5f32).to_bits(), 0, 0],
+            // USB HID keyboard key press (page 0x07, usage 0x04 = 'a', down = 1)
+            [kKeyMagic, 0x07, 0x04, 1, 0],
+        ];
+        for words in packets {
+            for word in words {
+                panel.write_all(&word.to_ne_bytes()).unwrap();
+            }
+        }
+        drop(panel);
+        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false };
+        let old = g_sink.swap((|e: &Input| EVENTS.lock().unwrap().push(*e)) as InputSink as *mut (), Ordering::SeqCst);
+        // SAFETY: the test owns the reader and panel state for the whole call.
+        unsafe {
+            read_panel(&mut client, true);
+        }
+        g_sink.store(old, Ordering::SeqCst);
+        let got = EVENTS.lock().unwrap();
+        assert_eq!(
+            got.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [input::kWheel, input::kWheel, input::kKey, input::kDisconnected]
+        );
+        assert_eq!((got[0].y, got[0].x, got[0].time_ns), (-2.5, 0.0, 1234));
+        assert_eq!((got[1].y, got[1].x, got[1].time_ns), (1.25, -3.5, 1234));
+        assert_eq!((got[2].a, got[2].b), ((0x07 << 16) | 0x04, 1));
+    }
 
     #[test]
     fn a_compass_sample_and_a_rate_from_another_process() {

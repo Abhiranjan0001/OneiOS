@@ -65,7 +65,14 @@ fn host_cmd() -> i32 {
             }
         };
     println!("read: {}", hw::host_describe(&f));
-    println!("host: {} ({why})", e.map_or("none", |e| e.name));
+    if let Some(row) = e {
+        println!("host: {} ({why})", row.name);
+    } else if let Some(profile) = f.automatic_profile(&var("ONEIOS_HOST_ROOT")) {
+        println!("host: automatic (untested), {}", profile.summary());
+        println!("defaults: {}", profile.safe_config_defaults().join(", "));
+    } else {
+        println!("host: none ({why})");
+    }
     for t in hw::host_table() {
         let mut line = format!(
             "{} {:<17} {}; model",
@@ -130,7 +137,13 @@ fn treble_cmd() -> i32 {
         }
     };
     println!("read: {}", hw::host_describe(&f));
-    println!("host: {} ({why})", e.map_or("none", |e| e.name));
+    if let Some(row) = e {
+        println!("host: {} ({why})", row.name);
+    } else if let Some(profile) = f.automatic_profile(&root) {
+        println!("host: automatic (untested), {}", profile.summary());
+    } else {
+        println!("host: none ({why})");
+    }
     let profile = hw::treble::TrebleProfile::probe(&root, &f, e);
     print!("{}", profile.format_report());
     let root_path = if root.is_empty() { std::path::Path::new("/") } else { std::path::Path::new(&root) };

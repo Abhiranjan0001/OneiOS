@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! oneios-fwprep: a one-to-one port of iDroid's `tools/fwprep` (Go, tiann/iDroid 2340844, GPL-3.0-or-later).
+//! oneios-fwprep: a one-to-one port of iDroid's `tools/fwprep` (Go, tiann/iDroid b39c8ec7, GPL-3.0-or-later).
 //! Prepares the iOS/watchOS/iPadOS/macOS firmware root that ikernel boots from IPSW members.
 //! See `docs/port-handoff/fwprep.md` for the Go file -> Rust module map and status.
 
@@ -21,6 +21,7 @@ pub mod launchd;
 pub mod locale;
 pub mod localfd;
 pub mod localipsw;
+pub mod macnet;
 pub mod macos;
 pub mod registry;
 pub mod registry_migrate;
@@ -34,7 +35,7 @@ usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT
-       fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] DIR
+       fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]

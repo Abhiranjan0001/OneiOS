@@ -374,6 +374,19 @@ impl Heard {
         }
         false
     }
+    /// Whether at least `min_count` reports arrived and `pred` holds on the latest sample within 2 s.
+    /// Avoids racing the 10 ms background poller across two non-atomic fake-sysfs writes.
+    fn wait_for(&self, min_count: usize, mut pred: impl FnMut(Sample) -> bool) -> bool {
+        for _ in 0..400 {
+            let g = self.0.lock().unwrap();
+            if g.0 >= min_count && pred(g.1) {
+                return true;
+            }
+            drop(g);
+            sleep(Duration::from_millis(5));
+        }
+        false
+    }
 }
 
 fn ms(n: u64) {
@@ -403,9 +416,7 @@ fn session() {
     assert_eq!(heard.count(), 0);
     write_node(r0, "battery", "status", "Charging\n");
     write_node(r0, "usb", "online", "1\n");
-    assert!(heard.wait(1));
-    let last = heard.last();
-    assert!(last.plugged && last.charging && last.current_ma == 420);
+    assert!(heard.wait_for(1, |s| s.plugged && s.charging && s.current_ma == 420));
     let after_plug = heard.count();
     write_node(r0, "battery", "capacity", "74\n");
     assert!(heard.wait(after_plug + 1));
@@ -453,16 +464,12 @@ fn session_on_charger() {
 
     write_node(r0, "usb", "online", "0\n");
     write_node(r0, "battery", "status", "Discharging\n");
-    assert!(heard.wait(1));
-    let last = heard.last();
-    assert!(!last.plugged && !last.full && !last.charging);
+    assert!(heard.wait_for(1, |s| !s.plugged && !s.full && !s.charging));
 
     let n = heard.count();
     write_node(r0, "usb", "online", "1\n");
     write_node(r0, "battery", "status", "Charging\n");
-    assert!(heard.wait(n + 1));
-    let last = heard.last();
-    assert!(last.plugged && last.charging);
+    assert!(heard.wait_for(n + 1, |s| s.plugged && s.charging));
     let n = heard.count();
     ms(60);
     assert_eq!(heard.count(), n); // one report per change
@@ -543,4 +550,76 @@ fn treble_power_supply_discovery() {
     write_node(r0, "mtk-gauge", "status", "Discharging\n");
     let (_, _, raw) = read_raw_treble(&dir).unwrap();
     assert!(!raw.plugged);
+}
+
+#[test]
+fn treble_sysfs_fallback_works_even_with_fallback_disabled_while_samsung_stays_gated() {
+    let hw = crate::hw::settings_lock();
+
+    // 1. Non-Samsung Treble power_supply (mtk-gauge) works when AIDL IHealth is unavailable and hw-backend-fallback=0.
+    let mtk = Root::new("treble-open-mtk");
+    for (supply, name, text) in [
+        ("mtk-gauge", "type", "Battery\n"),
+        ("mtk-gauge", "capacity", "77\n"),
+        ("mtk-gauge", "status", "Charging\n"),
+        ("Mains", "type", "Mains\n"),
+        ("Mains", "online", "1\n"),
+    ] {
+        write_node(&mtk.0, supply, name, text);
+    }
+    let b = Battery::open(&Options {
+        dir: Some(mtk.s()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        ..Options::default()
+    })
+    .expect("Treble mtk-gauge sysfs must open even with hw-backend-fallback=0");
+    assert_eq!(b.backend(), crate::hw::Backend::Treble);
+    let sample = b.query().unwrap();
+    assert!(sample.percent == 77 && sample.plugged && sample.charging);
+    b.close();
+
+    // 2. Standard Linux Treble power_supply ("battery" with type=Battery) also opens with hw-backend-fallback=0.
+    let generic = Root::new("treble-open-generic");
+    for (supply, name, text) in
+        [("battery", "type", "Battery\n"), ("battery", "capacity", "64\n"), ("battery", "status", "Discharging\n")]
+    {
+        write_node(&generic.0, supply, name, text);
+    }
+    let b = Battery::open(&Options {
+        dir: Some(generic.s()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        ..Options::default()
+    })
+    .expect("Treble typed battery sysfs must open even with hw-backend-fallback=0");
+    assert_eq!(b.backend(), crate::hw::Backend::Treble);
+    assert_eq!(b.query().unwrap().percent, 64);
+    b.close();
+
+    // 3. Bare Samsung-only battery fixture (no `type`) stays gated by hw-backend-fallback.
+    let samsung_only = Root::new("treble-open-samsung-gated");
+    write_node(&samsung_only.0, "battery", "capacity", "55\n");
+    write_node(&samsung_only.0, "battery", "status", "Discharging\n");
+    assert!(Battery::open(&Options {
+        dir: Some(samsung_only.s()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        ..Options::default()
+    })
+    .is_none());
+
+    let mut s = crate::hw::HwSettings::default();
+    s.setting("hw-backend-fallback", "1").unwrap();
+    hw.configure(&s);
+    let b = Battery::open(&Options {
+        dir: Some(samsung_only.s()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        ..Options::default()
+    })
+    .expect("Samsung fallback opens when hw-backend-fallback=1");
+    assert_eq!(b.backend(), crate::hw::Backend::Samsung);
+    assert_eq!(b.query().unwrap().percent, 55);
+    b.close();
 }

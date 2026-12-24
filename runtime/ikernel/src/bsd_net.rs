@@ -20,6 +20,9 @@ use crate::sys::{dup3, errno, set_errno};
 use crate::trap::Sys;
 use crate::{bsd_if, kevent, lock, path, shm, vm};
 
+mod delegation;
+pub(crate) const NECP_OFFER_BYTES: usize = delegation::OFFER_BYTES;
+
 const INTERFACE_INDEX: u32 = bsd_if::IFINDEX_WIFI;
 const CELL_INTERFACE_INDEX: u32 = bsd_if::IFINDEX_CELL;
 const IP_OUT_IF: c_int = 0x25e0;
@@ -82,10 +85,7 @@ const DARWIN_AF_MULTIPATH: c_int = 39;
 static HAS_ROUTES: AtomicBool = AtomicBool::new(false);
 static INERT_CTL: [AtomicU64; INERT_BITS as usize / 64] = [const { AtomicU64::new(0) }; INERT_BITS as usize / 64];
 // Lock-free per-fd cache avoiding 2 getsockopt() syscalls on every sendto/sendmsg on inet sockets.
-static FD_TYPE_KNOWN: [AtomicU64; FD_CACHE_BITS as usize / 64] =
-    [const { AtomicU64::new(0) }; FD_CACHE_BITS as usize / 64];
-static FD_LOCAL_DGRAM: [AtomicU64; FD_CACHE_BITS as usize / 64] =
-    [const { AtomicU64::new(0) }; FD_CACHE_BITS as usize / 64];
+static FD_KIND: [AtomicU8; FD_CACHE_BITS as usize] = [const { AtomicU8::new(0) }; FD_CACHE_BITS as usize];
 static FD_IP_RECV_FLAGS: [AtomicU8; FD_CACHE_BITS as usize] = [const { AtomicU8::new(0) }; FD_CACHE_BITS as usize];
 static FD_IP_MC_IFINDEX: [AtomicU32; FD_CACHE_BITS as usize] = [const { AtomicU32::new(0) }; FD_CACHE_BITS as usize];
 static LO_PEERS: [AtomicU16; 65536] = [const { AtomicU16::new(0) }; 65536];
@@ -155,28 +155,68 @@ pub(crate) fn get_socket_int(fd: c_int, opt: c_int) -> Option<c_int> {
     (unsafe { getsockopt(fd, SOL_SOCKET, opt, ptr::from_mut(&mut value).cast(), &mut len) } == 0).then_some(value)
 }
 
-fn set_fd_local_dgram(fd: c_int, is_local_dgram: bool) {
-    if !(0..FD_CACHE_BITS).contains(&fd) {
-        return;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum SocketKind {
+    Other = 1,
+    Local,
+    LocalDatagram,
+    LoopbackUdp,
+    Ipv4Datagram,
+    Ipv6Datagram,
+}
+
+impl SocketKind {
+    fn new(domain: c_int, ty: c_int) -> Self {
+        match (domain, ty) {
+            (AF_UNIX, SOCK_DGRAM) => Self::LocalDatagram,
+            (AF_UNIX, _) => Self::Local,
+            (AF_INET, SOCK_DGRAM) => Self::Ipv4Datagram,
+            (AF_INET6, SOCK_DGRAM) => Self::Ipv6Datagram,
+            _ => Self::Other,
+        }
     }
-    let idx = (fd >> 6) as usize;
-    let bit = 1u64 << (fd & 63);
-    if is_local_dgram {
-        FD_LOCAL_DGRAM[idx].fetch_or(bit, Ordering::Relaxed);
-    } else {
-        FD_LOCAL_DGRAM[idx].fetch_and(!bit, Ordering::Relaxed);
+    fn local_datagram(self) -> bool {
+        matches!(self, Self::LocalDatagram | Self::LoopbackUdp)
     }
-    FD_TYPE_KNOWN[idx].fetch_or(bit, Ordering::Release);
+}
+
+fn cache_socket_kind(fd: c_int, kind: SocketKind) {
+    if let Some(slot) = FD_KIND.get(fd as usize) {
+        slot.store(kind as u8, Ordering::Release);
+    }
 }
 
 fn clear_fd_type_cache(fd: c_int) {
-    if !(0..FD_CACHE_BITS).contains(&fd) {
-        return;
+    if let Some(slot) = FD_KIND.get(fd as usize) {
+        slot.store(0, Ordering::Release);
     }
-    let idx = (fd >> 6) as usize;
-    let bit = 1u64 << (fd & 63);
-    FD_TYPE_KNOWN[idx].fetch_and(!bit, Ordering::Release);
-    FD_LOCAL_DGRAM[idx].fetch_and(!bit, Ordering::Relaxed);
+}
+
+fn socket_kind(fd: c_int) -> SocketKind {
+    if let Some(slot) = FD_KIND.get(fd as usize) {
+        let cached = slot.load(Ordering::Acquire);
+        const KINDS: [SocketKind; 6] = [
+            SocketKind::Other,
+            SocketKind::Local,
+            SocketKind::LocalDatagram,
+            SocketKind::LoopbackUdp,
+            SocketKind::Ipv4Datagram,
+            SocketKind::Ipv6Datagram,
+        ];
+        if let Some(&kind) = KINDS.get(cached.wrapping_sub(1) as usize) {
+            return kind;
+        }
+    }
+    // Descriptors received from other processes or duplicated outside open_socket.
+    let Some(domain) = get_socket_int(fd, SO_DOMAIN) else { return SocketKind::Other };
+    let Some(ty) = get_socket_int(fd, SO_TYPE) else { return SocketKind::Other };
+    let mut kind = SocketKind::new(domain, ty);
+    if kind == SocketKind::LocalDatagram && lo_bound_port(fd) >= 0 {
+        kind = SocketKind::LoopbackUdp;
+    }
+    cache_socket_kind(fd, kind);
+    kind
 }
 
 fn clear_fd_net_opts(fd: c_int) {
@@ -232,16 +272,7 @@ fn darwin_sockaddr_dl(darwin_ifindex: u32) -> [u8; 20] {
 // Darwin drops a local datagram with ENOBUFS when the receiver fills, even on a blocking socket.
 // Cached lock-free per fd so TCP/UDP sendto/sendmsg pays 0 extra syscalls on the hot path.
 fn local_dgram(fd: c_int) -> bool {
-    if (0..FD_CACHE_BITS).contains(&fd) {
-        let idx = (fd >> 6) as usize;
-        let bit = 1u64 << (fd & 63);
-        if FD_TYPE_KNOWN[idx].load(Ordering::Acquire) & bit != 0 {
-            return FD_LOCAL_DGRAM[idx].load(Ordering::Relaxed) & bit != 0;
-        }
-    }
-    let v = get_socket_int(fd, SO_DOMAIN) == Some(AF_UNIX) && get_socket_int(fd, SO_TYPE) == Some(SOCK_DGRAM);
-    set_fd_local_dgram(fd, v);
-    v
+    socket_kind(fd).local_datagram()
 }
 
 fn sent(dgram: bool, r: ssize_t) -> Sys {
@@ -497,13 +528,50 @@ fn lo_convert(fd: c_int, port: u32) -> c_int {
                 }
                 continue;
             }
-            set_fd_local_dgram(alias, true);
+            cache_socket_kind(alias, SocketKind::LoopbackUdp);
             clear_fd_net_opts(alias);
             kevent::fd_replaced(alias);
         }
         close(s);
         0
     }
+}
+
+/// Android 10 (API 29) and later deny ordinary app UIDs access to `/proc/net/route` and
+/// `/proc/net/ipv6_route` (iDroid #4310, commit `e38174f2`). Keep route-table probing for
+/// shell, root, and standalone Linux, and skip it cleanly when unreadable.
+pub(crate) fn proc_routes_allowed() -> bool {
+    let uid = unsafe { libc::getuid() };
+    let api = android_api_level();
+    if !proc_routes_allowed_for(api, uid) {
+        return false;
+    }
+    // SAFETY: plain access check on fixed procfs path.
+    unsafe { libc::access(c"/proc/net/route".as_ptr(), libc::R_OK) == 0 }
+}
+
+fn proc_routes_allowed_for(android_api: Option<c_int>, uid: u32) -> bool {
+    if let Some(api) = android_api {
+        let app_id = uid % 100_000; // Android's per-user UID range
+        if api >= 29 && (10_000..=19_999).contains(&app_id) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "android")]
+fn android_api_level() -> Option<c_int> {
+    extern "C" {
+        fn android_get_device_api_level() -> c_int;
+    }
+    // SAFETY: bionic API with no preconditions.
+    Some(unsafe { android_get_device_api_level() })
+}
+
+#[cfg(not(target_os = "android"))]
+fn android_api_level() -> Option<c_int> {
+    None
 }
 
 fn loopback(ss: &sockaddr_storage) -> bool {
@@ -851,11 +919,12 @@ pub fn net_fd_closed(fd: c_int) {
     crate::wifi::fd_closed(fd);
     clear_fd_type_cache(fd);
     clear_fd_net_opts(fd);
-    if !G_HAS_NECP.load(Ordering::SeqCst) {
+    if !G_HAS_NECP.load(Ordering::SeqCst) && !HAS_BUFFERS.load(Ordering::Acquire) {
         return;
     }
     let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
+        buffer_alias(fd, None);
         if fd == *G_ROUTE_SOURCE.get() {
             *G_ROUTE_SOURCE.get() = -1;
             start_route_watch();
@@ -873,11 +942,15 @@ pub fn net_fd_closed(fd: c_int) {
 }
 
 pub fn necp_duplicated(from: c_int, to: c_int, clofork: bool) {
-    if !G_HAS_NECP.load(Ordering::SeqCst) || from == to {
+    if from == to {
+        return;
+    }
+    if !G_HAS_NECP.load(Ordering::SeqCst) && !HAS_BUFFERS.load(Ordering::Acquire) {
         return;
     }
     let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
+        buffer_alias(from, Some(to));
         if let Some(desc) = necp_descriptor(from) {
             desc.fds.push(NecpFd { number: to, clofork });
         } else {
@@ -984,11 +1057,22 @@ pub fn necp_after_fork() {
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 pub fn necp_reset(how: NecpReset) {
-    if !G_HAS_NECP.load(Ordering::SeqCst) {
+    if !G_HAS_NECP.load(Ordering::SeqCst) && !HAS_BUFFERS.load(Ordering::Acquire) {
         return;
     }
     let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
+        if how == NecpReset::Exec {
+            let all = &mut *BUFFERS.get();
+            all.retain_mut(|s| {
+                s.fds.retain(|&fd| fcntl(fd, F_GETFD) & FD_CLOEXEC == 0 && s.cookie == socket_cookie(fd));
+                !s.fds.is_empty()
+            });
+            HAS_BUFFERS.store(!all.is_empty(), Ordering::Release);
+        }
+        if !G_HAS_NECP.load(Ordering::SeqCst) {
+            return;
+        }
         if *G_ROUTE_SOURCE.get() >= 0 {
             close(*G_ROUTE_SOURCE.get());
         }
@@ -1835,11 +1919,11 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 let ty = a[1] as c_int;
                 *out = host(socketpair(domain, ty, a[2] as c_int, pair.as_mut_ptr()));
                 if out.err == 0 {
-                    let is_ld = domain == AF_UNIX && ty == SOCK_DGRAM;
+                    let kind = SocketKind::new(domain, ty);
                     set_inert_ctl(pair[0], false);
                     set_inert_ctl(pair[1], false);
-                    set_fd_local_dgram(pair[0], is_ld);
-                    set_fd_local_dgram(pair[1], is_ld);
+                    cache_socket_kind(pair[0], kind);
+                    cache_socket_kind(pair[1], kind);
                     clear_fd_net_opts(pair[0]);
                     clear_fd_net_opts(pair[1]);
                     ptr::copy_nonoverlapping(pair.as_ptr().cast::<u8>(), gp(a[3]), size_of::<[c_int; 2]>());
@@ -2020,7 +2104,13 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 if r >= 0 && dst != 0 {
                     addr.write(gp(dst), gp(len));
                 }
-                *out = host(r as i64);
+                let res = host(r as i64);
+                *out = if is_recv && (a[3] & 2) == 0 {
+                    let plen = if dst != 0 { u64::from(gp::<u32>(len).read_unaligned()) } else { 0 };
+                    crate::bsd::transfer(fd, false, res, dst, plen)
+                } else {
+                    res
+                };
             }
             true
         }
@@ -2057,7 +2147,8 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 if e == 0 && r < 0 && a[4] == 0 && net_lo_reconnect(fd) {
                     r = send_once();
                 }
-                *out = if e != 0 { Sys::fail(e) } else { lo_sent(&addr, dgram, r, a[2] as usize) };
+                let res = if e != 0 { Sys::fail(e) } else { lo_sent(&addr, dgram, r, a[2] as usize) };
+                *out = crate::bsd::transfer(fd, true, res, a[4], a[5]);
             }
             true
         }
@@ -2067,7 +2158,8 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 *out = Sys::fail(d::EPERM_);
                 return true;
             }
-            *out = socket_message(fd, a[1], message_flags(a[2] as u32), recv);
+            let res = socket_message(fd, a[1], message_flags(a[2] as u32), recv);
+            *out = if recv && (a[2] & 2) != 0 { res } else { crate::bsd::transfer(fd, !recv, res, 0, 0) };
             true
         }
         B_recvmsg_x => {
@@ -2442,12 +2534,16 @@ enum HostInetCmsg {
 }
 
 unsafe fn control_bytes_to_host(
+    kind: SocketKind,
     guest: &[u8],
     stack: &mut [usize; CONTROL_STACK_WORDS],
     heap: &mut Vec<usize>,
 ) -> (c_int, *mut c_void, usize) {
     let p = guest.as_ptr();
     let len = guest.len();
+    if len < DARWIN_CMSG_HEADER {
+        return (d::EINVAL_, ptr::null_mut(), 0);
+    }
     let mut fds = [0 as c_int; MAX_PASSED_FDS];
     let mut nfds = 0usize;
     let mut inet_cmsgs: [Option<HostInetCmsg>; MAX_INET_CMSGS] = [None; MAX_INET_CMSGS];
@@ -2457,6 +2553,9 @@ unsafe fn control_bytes_to_host(
         let c = p.add(at).cast::<DarwinCmsg>().read_unaligned();
         let clen = c.len as usize;
         if clen < DARWIN_CMSG_HEADER || clen > len - at {
+            if matches!(kind, SocketKind::Ipv4Datagram | SocketKind::Ipv6Datagram) {
+                break;
+            }
             return (d::EINVAL_, ptr::null_mut(), 0);
         }
         let payload_len = clen - DARWIN_CMSG_HEADER;
@@ -2476,6 +2575,9 @@ unsafe fn control_bytes_to_host(
                     fds[nfds] = fd;
                     nfds += 1;
                 }
+            }
+            _ if matches!(kind, SocketKind::Local | SocketKind::LocalDatagram) => {
+                return (d::EINVAL_, ptr::null_mut(), 0);
             }
             (IPPROTO_IP, DARWIN_IP_PKTINFO) => {
                 if payload_len < size_of::<in_pktinfo>() || n_inet >= MAX_INET_CMSGS {
@@ -2510,6 +2612,12 @@ unsafe fn control_bytes_to_host(
                 inet_cmsgs[n_inet] = Some(HostInetCmsg::Ipv6Hoplimit(hl));
                 n_inet += 1;
             }
+            // Network.framework attaches SO_TRAFFIC_CLASS to each video packet.
+            // Linux schedules the datagram. An unknown IPv6 option on IPv6 is still an error.
+            _ if kind == SocketKind::Ipv6Datagram && c.level == IPPROTO_IPV6 => {
+                return (d::ENOPROTOOPT_, ptr::null_mut(), 0);
+            }
+            _ if matches!(kind, SocketKind::Ipv4Datagram | SocketKind::Ipv6Datagram) => {}
             _ => return (d::ENOTSUP_, ptr::null_mut(), 0),
         }
         at += darwin_cmsg_align(clen);
@@ -2582,16 +2690,20 @@ unsafe fn control_bytes_to_host(
 }
 
 unsafe fn control_to_host(
+    kind: SocketKind,
     addr: u64,
     len: u32,
     stack: &mut [usize; CONTROL_STACK_WORDS],
     heap: &mut Vec<usize>,
 ) -> (c_int, *mut c_void, usize) {
+    if len < DARWIN_CMSG_HEADER as u32 {
+        return (d::EINVAL_, ptr::null_mut(), 0);
+    }
     if !vm::range_in_guest(addr, u64::from(len)) {
         return (d::EFAULT_, ptr::null_mut(), 0);
     }
     let guest = core::slice::from_raw_parts(gp::<u8>(addr), len as usize);
-    control_bytes_to_host(guest, stack, heap)
+    control_bytes_to_host(kind, guest, stack, heap)
 }
 
 unsafe fn push_darwin_cmsg(
@@ -2842,9 +2954,11 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
         let mut control_stack;
         let mut control_heap = Vec::<usize>::new();
         if !receive {
-            if h.control != 0 && h.control_len != 0 {
+            let kind = socket_kind(fd);
+            if h.control != 0 && h.control_len != 0 && kind != SocketKind::LoopbackUdp {
                 control_stack = [0usize; CONTROL_STACK_WORDS];
-                let (e, cptr, clen) = control_to_host(h.control, h.control_len, &mut control_stack, &mut control_heap);
+                let (e, cptr, clen) =
+                    control_to_host(kind, h.control, h.control_len, &mut control_stack, &mut control_heap);
                 if e != 0 {
                     return Sys::fail(e);
                 }
@@ -2853,7 +2967,7 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
                     msg.msg_controllen = clen as _;
                 }
             }
-            let dgram = local_dgram(fd);
+            let dgram = kind.local_datagram();
             let sflags = flags | MSG_NOSIGNAL | if is_inert_ctl(fd) || dgram { MSG_DONTWAIT } else { 0 };
             let mut r = sendmsg(fd, &msg, sflags);
             if r < 0 && h.name == 0 && net_lo_reconnect(fd) {
@@ -3112,7 +3226,7 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
             return failed;
         }
         set_inert_ctl(fd, false);
-        set_fd_local_dgram(fd, false);
+        cache_socket_kind(fd, SocketKind::Other);
         clear_fd_net_opts(fd);
         kevent::socket_waiting(fd);
         return Sys::ok(fd as _);
@@ -3126,7 +3240,7 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
         let fd = unsafe { socket(if domain == 2 { AF_INET } else { AF_INET6 }, ty, protocol) };
         if fd >= 0 {
             set_inert_ctl(fd, false);
-            set_fd_local_dgram(fd, false);
+            cache_socket_kind(fd, SocketKind::new(if domain == 2 { AF_INET } else { AF_INET6 }, ty));
             clear_fd_net_opts(fd);
             // UDP/QUIC sockets lack Linux TCP buffer autotuning; raise small defaults for high-rate Wi-Fi 6/6E.
             // Do NOT set SO_RCVBUF/SO_SNDBUF on SOCK_STREAM here: that would lock out Linux TCP autotuning.
@@ -3167,7 +3281,7 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
         let fd = unsafe { socket(AF_UNIX, ty, 0) };
         if fd >= 0 {
             set_inert_ctl(fd, false);
-            set_fd_local_dgram(fd, ty == SOCK_DGRAM);
+            cache_socket_kind(fd, SocketKind::new(AF_UNIX, ty));
             clear_fd_net_opts(fd);
         }
         if fd >= 0 && ty != SOCK_DGRAM {
@@ -3184,14 +3298,14 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
     if domain == 32 && protocol == 1 {
         if let Some(fd) = crate::wifi::open_event_socket() {
             set_inert_ctl(fd, false);
-            set_fd_local_dgram(fd, false);
+            cache_socket_kind(fd, SocketKind::Other);
             clear_fd_net_opts(fd);
             return host(fd);
         }
         let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
         if fd >= 0 {
             set_inert_ctl(fd, false);
-            set_fd_local_dgram(fd, false);
+            cache_socket_kind(fd, SocketKind::Other);
             clear_fd_net_opts(fd);
         }
         return host(fd);
@@ -3212,7 +3326,7 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
         }
         set_inert_ctl(pair[0], true);
         kevent::socket_waiting(pair[0]);
-        set_fd_local_dgram(pair[0], true);
+        cache_socket_kind(pair[0], SocketKind::LocalDatagram);
         clear_fd_net_opts(pair[0]);
         return Sys::ok(pair[0] as u64);
     }
@@ -3384,7 +3498,7 @@ fn accept_socket(fd: c_int, dst: u64, len: u64) -> Sys {
             crate::usb_mux::publish(conn, false);
         }
         set_inert_ctl(conn, false);
-        set_fd_local_dgram(conn, false);
+        cache_socket_kind(conn, SocketKind::new(peer.storage.ss_family as c_int, SOCK_STREAM));
         clear_fd_net_opts(conn);
         tcp_endpoints::connected(conn);
         // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
@@ -4046,6 +4160,141 @@ fn tcp_drop_timeout(fd: c_int, a: &[u64], get: bool) -> Sys {
     Sys::ok(0)
 }
 
+// The guest negotiates against XNU's visible buffer sizes. The host still uses
+// TCP autotuning and the existing UDP receive floor. Linux cannot set SO_SNDLOWAT.
+pub(crate) const SB_MAX: c_int = 8 * 1024 * 1024;
+const DEFAULT_LOWAT: [c_int; 2] = [2048, 1];
+
+#[derive(Default)]
+struct SocketBuffers {
+    fds: Vec<c_int>,
+    cookie: Option<u64>,
+    size: [c_int; 2],
+    lowat: [c_int; 2],
+}
+
+// The NECP lock already serializes descriptor lifetime, dup and fork. Keep
+// entries only for sockets whose options have actually been set.
+static BUFFERS: Global<Vec<SocketBuffers>> = Global::new(Vec::new());
+static HAS_BUFFERS: AtomicBool = AtomicBool::new(false);
+
+// SAFETY: caller holds G_NECP_LOCK.
+unsafe fn buffer_alias(from: c_int, to: Option<c_int>) {
+    // SAFETY: all accesses require G_NECP_LOCK.
+    let all = unsafe { &mut *BUFFERS.get() };
+    if let Some(i) = all.iter().position(|s| s.fds.contains(&from)) {
+        let s = &mut all[i];
+        if let Some(to) = to {
+            if !s.fds.contains(&to) {
+                s.fds.push(to);
+            }
+        } else {
+            s.fds.retain(|&fd| fd != from);
+            if s.fds.is_empty() {
+                all.swap_remove(i);
+                HAS_BUFFERS.store(!all.is_empty(), Ordering::Release);
+            }
+        }
+    }
+}
+
+fn set_socket_int(fd: c_int, opt: c_int, value: c_int) -> Result<(), c_int> {
+    // SAFETY: value is a live integer for the duration of setsockopt.
+    if unsafe { setsockopt(fd, SOL_SOCKET, opt, ptr::from_ref(&value).cast(), size_of::<c_int>() as socklen_t) } < 0 {
+        Err(d::err(errno()))
+    } else {
+        Ok(())
+    }
+}
+
+fn socket_buffer_option(fd: c_int, a: &[u64], get: bool, domain: c_int) -> Sys {
+    use crate::bsd_sysctl::{copy_in, copy_out};
+    let which = usize::from(matches!(a[2] as c_int, 0x1002 | 0x1004));
+    let mark = a[2] as c_int >= 0x1003;
+    let opt = [SO_SNDBUF, SO_RCVBUF][which];
+    let mut value: c_int = 0;
+    let mut n: socklen_t = 0;
+    let mut host_size = None;
+    if get {
+        if a[3] != 0 && !copy_in(ptr::from_mut(&mut n).cast(), a[4], size_of::<socklen_t>()) {
+            return Sys::fail(d::EFAULT_);
+        }
+        n = n.min(size_of::<c_int>() as socklen_t);
+    } else {
+        if a[4] < size_of::<c_int>() as u64 {
+            return Sys::fail(d::EINVAL_);
+        }
+        if !copy_in(ptr::from_mut(&mut value).cast(), a[3], size_of::<c_int>()) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if value < 1 {
+            return Sys::fail(d::EINVAL_);
+        }
+        if !mark {
+            let stream = get_socket_int(fd, SO_TYPE) == Some(SOCK_STREAM);
+            host_size = if domain == AF_UNIX {
+                Some(value.min(SB_MAX))
+            } else {
+                socket_buffer_size(stream, value).filter(|&want| {
+                    !stream || !tcp_buffer_would_clip(opt, want, |path| std::fs::read_to_string(path).ok())
+                })
+            };
+            value = value.min(SB_MAX);
+        }
+    }
+    {
+        let _guard = lock::Hold::new(&G_NECP_LOCK);
+        // SAFETY: all accesses require G_NECP_LOCK.
+        let all = unsafe { &mut *BUFFERS.get() };
+        let cookie = socket_cookie(fd);
+        let mut fresh = SocketBuffers { cookie, lowat: DEFAULT_LOWAT, ..SocketBuffers::default() };
+        let existing =
+            all.iter_mut().find(|s| if let Some(id) = cookie { s.cookie == Some(id) } else { s.fds.contains(&fd) });
+        let is_new = existing.is_none();
+        let s = existing.unwrap_or(&mut fresh);
+        let buf = if s.size[which] > 0 {
+            s.size[which]
+        } else if let Some(size) = get_socket_int(fd, opt) {
+            size
+        } else {
+            return Sys::fail(d::err(errno()));
+        };
+        if get {
+            value = if mark { s.lowat[which].min(buf) } else { buf };
+        } else {
+            if let Some(want) = host_size {
+                if let Err(e) = set_socket_int(fd, opt, want) {
+                    return Sys::fail(e);
+                }
+            }
+            let lowat = if mark { value.min(buf) } else { s.lowat[which].min(value) };
+            if which == 1 && (mark || s.lowat[which] != lowat) {
+                if let Err(e) = set_socket_int(fd, SO_RCVLOWAT, lowat) {
+                    return Sys::fail(e);
+                }
+            }
+            s.lowat[which] = lowat;
+            if !mark {
+                s.size[which] = value;
+            }
+        }
+        if (!get || !is_new) && !s.fds.contains(&fd) {
+            s.fds.push(fd);
+        }
+        if !get && is_new {
+            all.push(fresh);
+            HAS_BUFFERS.store(true, Ordering::Release);
+        }
+    }
+    if get
+        && ((n != 0 && !copy_out(a[3], ptr::from_ref(&value).cast(), n as usize))
+            || !copy_out(a[4], ptr::from_ref(&n).cast(), size_of::<socklen_t>()))
+    {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
+}
+
 fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
     let mut level = a[1] as c_int;
     let mut opt = a[2] as c_int;
@@ -4102,10 +4351,7 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 }
                 DARWIN_SO_OOBINLINE => opt = SO_OOBINLINE,
                 0x200 => opt = SO_REUSEPORT,
-                0x1001 => opt = SO_SNDBUF,
-                0x1002 => opt = SO_RCVBUF,
-                0x1003 => opt = SO_SNDLOWAT,
-                0x1004 => opt = SO_RCVLOWAT,
+                0x1001..=0x1004 => return socket_buffer_option(fd, a, get, domain),
                 0x1005 => {
                     opt = SO_SNDTIMEO;
                     is_timeval = true;
@@ -4380,22 +4626,6 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             gp::<DarwinTimeval>(a[3]).write_unaligned(dtv);
             len_ptr.write_unaligned(size_of::<DarwinTimeval>() as socklen_t);
             return Sys::ok(0);
-        }
-        if !get && level == SOL_SOCKET && (opt == SO_RCVBUF || opt == SO_SNDBUF) && domain != AF_UNIX {
-            if a[4] < size_of::<c_int>() as u64 || !vm::range_in_guest(a[3], size_of::<c_int>() as u64) {
-                return Sys::fail(d::EINVAL_);
-            }
-            let asked = gp::<c_int>(a[3]).read_unaligned();
-            let stream = get_socket_int(fd, SO_TYPE) == Some(SOCK_STREAM);
-            return match socket_buffer_size(stream, asked) {
-                None => Sys::ok(0),
-                Some(want) if stream && tcp_buffer_would_clip(opt, want, |path| std::fs::read_to_string(path).ok()) => {
-                    Sys::ok(0)
-                }
-                Some(want) => {
-                    host(setsockopt(fd, level, opt, ptr::from_ref(&want).cast(), size_of::<c_int>() as socklen_t))
-                }
-            };
         }
         if u8_or_int {
             if !get {
@@ -4684,8 +4914,10 @@ struct NecpInner {
     flow_updates: bool,
     routes: NecpRoutes,
     dns_hash: u32,
+    noffered: usize,
     client: [NecpClient; 4096],
     flow: [NecpFlow; 16384],
+    parameters: [delegation::Parameters; 4096],
 }
 
 #[repr(C)]
@@ -4785,7 +5017,13 @@ impl Drop for NecpMapped {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: self.0 was returned by mmap(size_of::<NecpState>()).
-            unsafe { munmap(self.0.cast(), size_of::<NecpState>()) };
+            unsafe {
+                {
+                    let _hold = shm::Hold::new(&(*self.0).lock);
+                    (*self.0).inner.withdraw_all();
+                }
+                munmap(self.0.cast(), size_of::<NecpState>());
+            }
         }
     }
 }
@@ -4908,6 +5146,7 @@ fn necp_socket_uuid(fd: c_int, a: &[u64], get: bool, stream: bool) -> Sys {
             }
             let _hold = shm::Hold::new(&(*desc.state.0).lock);
             let state = &mut (*desc.state.0).inner;
+            state.withdraw_claimed(desc);
             if let Some(existing) = state.flow[..state.nflows].iter().find(|flow| flow.cookie == cookie) {
                 let id = existing.socket_id();
                 if !desc.sockets.iter().any(|alias| alias.cookie == cookie) {
@@ -5121,6 +5360,7 @@ unsafe fn refresh_route() {
             let state_ptr = desc.state.0;
             let _hold = shm::Hold::new(&(*state_ptr).lock);
             let state = &mut (*state_ptr).inner;
+            state.withdraw_claimed(desc);
             let old = state.routes;
             let old_dns = state.dns_hash;
             if old == routes && old_dns == dns_hash {
@@ -5420,6 +5660,7 @@ fn necp_interface(
 }
 
 fn necp_action(a: &[u64]) -> Sys {
+    use crate::bsd_sysctl::{copy_in, copy_out};
     let fd = a[0] as c_int;
     let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
@@ -5430,7 +5671,7 @@ fn necp_action(a: &[u64]) -> Sys {
         let id = gp::<u8>(a[2]);
         let buf = gp::<u8>(a[4]);
         let size = a[5] as usize;
-        if a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
+        if a[2] != 0 && a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
             return Sys::fail(d::EFAULT_);
         }
         if size != 0 && !vm::range_in_guest(a[4], a[5]) {
@@ -5438,7 +5679,7 @@ fn necp_action(a: &[u64]) -> Sys {
         }
         if a[1] == 9 {
             // COPY_INTERFACE
-            if a[3] != 4 || size < size_of::<NecpInterface>() {
+            if a[2] == 0 || a[3] != 4 || size < size_of::<NecpInterface>() {
                 return Sys::fail(d::EINVAL_);
             }
             let req_index = id.cast::<u32>().read_unaligned();
@@ -5491,16 +5732,23 @@ fn necp_action(a: &[u64]) -> Sys {
         if copy && a[2] != 0 && a[3] != 16 {
             return Sys::fail(d::ERANGE_);
         }
-        if !copy && a[3] != 16 {
+        if !copy && (a[2] == 0 || a[3] != 16) {
             return Sys::fail(d::EINVAL_);
         }
         let mut want = WILDCARD;
-        if a[2] != 0 {
-            ptr::copy_nonoverlapping(id, want.as_mut_ptr(), 16);
+        if a[2] != 0 && action != 1 && !copy_in(want.as_mut_ptr().cast(), a[2], want.len()) {
+            return Sys::fail(d::EFAULT_);
         }
-
+        if action == 19 {
+            if let Err(e) = delegation::claim(fd, want) {
+                return Sys::fail(e);
+            }
+            start_route_watch();
+            refresh_route();
+            return Sys::ok(0);
+        }
         if action == 1 {
-            if size == 0 {
+            if size == 0 || size > delegation::PARAMETERS_MAX {
                 return Sys::fail(d::EINVAL_);
             }
             start_route_watch(); // subscribe before sampling
@@ -5508,50 +5756,51 @@ fn necp_action(a: &[u64]) -> Sys {
         } else if copy && (action == 4 || *G_ROUTE_SOURCE.get() < 0) {
             refresh_route();
         }
+        // Route refresh may have visited the entire list. Reborrow this descriptor.
+        let Some(owner) = necp_descriptor(fd) else { return Sys::fail(d::EBADF_) };
         let _hold = shm::Hold::new(&(*state_ptr).lock);
         let state = &mut (*state_ptr).inner;
+        state.withdraw_claimed(owner);
         let mut result = Sys::ok(0);
         match action {
             1 => {
                 // ADD
-                let nclients = state.nclients.load(Ordering::SeqCst);
-                if nclients == state.client.len() {
-                    return Sys::fail(d::ENOMEM_);
-                }
-                let parameters = core::slice::from_raw_parts(buf, size);
-                let (scope, socket_wifi) = necp_policy(parameters);
-                let mut c = NecpClient { id: [0u8; 16], read: false, scope, socket_wifi, pid: getpid() };
-                if !fill_random(&mut c.id) {
+                if !fill_random(&mut want) {
                     return Sys::fail(d::EIO_);
                 }
-                c.id[9] &= !1;
-                ptr::copy_nonoverlapping(c.id.as_ptr(), id, 16);
-                state.client[nclients] = c;
-                state.nclients.store(nclients + 1, Ordering::SeqCst);
+                want[9] &= !1;
+                let mut params = [0u8; delegation::PARAMETERS_MAX];
+                if !copy_in(params.as_mut_ptr().cast(), a[4], size) {
+                    return Sys::fail(d::EFAULT_);
+                }
+                if let Err(e) = state.add_client(want, &params[..size]) {
+                    return Sys::fail(e);
+                }
+                if !copy_out(a[2], want.as_ptr().cast(), want.len()) {
+                    let _ = state.remove_client(want, &mut owner.sockets);
+                    return Sys::fail(d::EFAULT_);
+                }
             }
             2 => {
                 // REMOVE
-                let mut nf = 0;
-                for i in 0..state.nflows {
-                    if state.flow[i].client != want {
-                        state.flow[nf] = state.flow[i];
-                        nf += 1;
-                    } else if state.flow[i].cookie != 0 {
-                        owner.sockets.retain(|alias| alias.cookie != state.flow[i].cookie);
-                    }
+                if let Err(e) = state.remove_client(want, &mut owner.sockets) {
+                    return Sys::fail(e);
                 }
-                state.nflows = nf;
-                state.flow_updates = state.flow[..nf].iter().any(|f| f.updated);
-                let nclients = state.nclients.load(Ordering::SeqCst);
-                let mut nc = 0;
-                for i in 0..nclients {
-                    if state.client[i].id != want {
-                        state.client[nc] = state.client[i];
-                        nc += 1;
-                    }
-                }
-                state.nclients.store(nc, Ordering::SeqCst);
                 stop_unused_route_watch();
+            }
+            3 => {
+                // COPY_PARAMETERS does not consume a pending result.
+                if size == 0 || a[4] == 0 {
+                    return Sys::fail(d::EINVAL_);
+                }
+                let Some(params) = state.parameters_for(want) else { return Sys::fail(d::ENOENT_) };
+                if size < params.len() {
+                    return Sys::fail(d::EINVAL_);
+                }
+                if !copy_out(a[4], params.as_ptr().cast(), params.len()) {
+                    return Sys::fail(d::EFAULT_);
+                }
+                result = Sys::ok(params.len() as u64);
             }
             18 => {
                 // REMOVE_FLOW
@@ -5572,11 +5821,8 @@ fn necp_action(a: &[u64]) -> Sys {
                 if size == 0 || a[4] == 0 {
                     return Sys::fail(d::EINVAL_);
                 }
-                // refresh_route traverses the descriptor list. Borrow the
-                // current aliases after that walk, still under G_NECP_LOCK.
-                let Some(desc) = necp_descriptor(fd) else { return Sys::fail(d::EBADF_) };
                 result =
-                    necp_copy_result(state, &desc.sockets, action, want, core::slice::from_raw_parts_mut(buf, size));
+                    necp_copy_result(state, &owner.sockets, action, want, core::slice::from_raw_parts_mut(buf, size));
             }
             17 => {
                 // ADD_FLOW
@@ -5609,6 +5855,147 @@ mod tests {
 
     fn necp_scope(parameters: &[u8]) -> NecpScope {
         necp_policy(parameters).0
+    }
+
+    #[test]
+    fn airplay_traffic_class_and_unknown_controls_do_not_drop_udp_video() {
+        use std::os::fd::AsRawFd;
+        // SAFETY: header, iovec, byte and control buffers are disjoint ranges in this guest page.
+        with_guest_page(|page| unsafe {
+            let header = page.cast::<DarwinMsghdr>();
+            let iov = page.add(64).cast::<iovec>();
+            let control = page.add(128).cast::<DarwinCmsg>();
+            let byte = page.add(80);
+            byte.write(0x55);
+            iov.write(iovec { iov_base: byte.cast(), iov_len: 1 });
+            for addr in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+                let receiver = UdpSocket::bind((addr, 0)).unwrap();
+                receiver.set_nonblocking(true).unwrap();
+                let sender = UdpSocket::bind((addr, 0)).unwrap();
+                sender.connect(receiver.local_addr().unwrap()).unwrap();
+                let fd = sender.as_raw_fd();
+                clear_fd_type_cache(fd);
+                let send = |level, ty, clen, len, expect| {
+                    control.write(DarwinCmsg { len: clen, level, ty });
+                    control.add(1).cast::<i32>().write(700);
+                    header.write(DarwinMsghdr {
+                        name: 0,
+                        name_len: 0,
+                        iov,
+                        count: 1,
+                        control: control as u64,
+                        control_len: len,
+                        flags: 0,
+                    });
+                    assert_eq!(socket_message(fd, header as u64, 0, false), expect);
+                    let mut got = [0u8; 2];
+                    if expect.err == 0 {
+                        assert_eq!(receiver.recv(&mut got).unwrap(), 1);
+                        assert_eq!(got[0], 0x55);
+                    } else {
+                        assert_eq!(receiver.recv(&mut got).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+                    }
+                };
+                send(DARWIN_SOL_SOCKET, 0x1086, 16, 16, Sys::ok(1));
+                send(DARWIN_SOL_SOCKET, 0x1116, 16, 16, Sys::ok(1));
+                send(IPPROTO_IP, 200, 16, 16, Sys::ok(1));
+                send(IPPROTO_IPV6, 200, 16, 16, if addr.is_ipv6() { Sys::fail(d::ENOPROTOOPT_) } else { Sys::ok(1) });
+                send(DARWIN_SOL_SOCKET, 0x1086, 400, 16, Sys::ok(1));
+                send(DARWIN_SOL_SOCKET, 0x1086, 4, 16, Sys::ok(1));
+                send(DARWIN_SOL_SOCKET, 0x1086, 16, 8, Sys::fail(d::EINVAL_));
+                send(IPPROTO_IP, DARWIN_IP_PKTINFO, 16, 16, Sys::fail(d::EINVAL_));
+                net_fd_closed(fd);
+            }
+
+            let mut stack = [0; CONTROL_STACK_WORDS];
+            let mut heap = Vec::new();
+            control.write(DarwinCmsg { len: 16, level: DARWIN_SOL_SOCKET, ty: 0x1086 });
+            for kind in [SocketKind::LocalDatagram, SocketKind::Local] {
+                assert_eq!(control_to_host(kind, control as u64, 16, &mut stack, &mut heap).0, d::EINVAL_);
+            }
+            assert_eq!(control_to_host(SocketKind::Other, control as u64, 16, &mut stack, &mut heap).0, d::ENOTSUP_);
+        });
+    }
+
+    #[test]
+    fn airplay_socket_watermarks_survive_shrink_and_duplicate_and_govern_receive_readiness() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: value and length each have four bytes in a private guest page.
+        with_guest_page(|page| unsafe {
+            let value = page.cast::<i32>();
+            let len = value.add(1).cast::<u32>();
+            let set = |fd, opt, v| {
+                value.write(v);
+                socket_option(fd, &[fd as u64, 0xffff, opt, page as u64, 4], false)
+            };
+            let get = |fd, opt| {
+                len.write(4);
+                value.write(0);
+                assert_eq!(socket_option(fd, &[fd as u64, 0xffff, opt, page as u64, len as u64], true), Sys::ok(0));
+                assert_eq!(len.read(), 4);
+                value.read()
+            };
+
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let fd = udp.as_raw_fd();
+            assert_eq!(get(fd, 0x1003), 2048);
+            assert_eq!(get(fd, 0x1004), 1);
+            for (buf, low) in [(0x1001, 0x1003), (0x1002, 0x1004)] {
+                assert_eq!(set(fd, buf, i32::MAX), Sys::ok(0));
+                assert_eq!(get(fd, buf), SB_MAX);
+                assert_eq!(set(fd, buf, 50_000), Sys::ok(0));
+                assert_eq!(get(fd, buf), 50_000);
+                assert_eq!(set(fd, low, 1367), Sys::ok(0));
+                for opt in [buf, low] {
+                    for v in [0, -1] {
+                        assert_eq!(set(fd, opt, v), Sys::fail(d::EINVAL_));
+                    }
+                    assert_eq!(
+                        socket_option(fd, &[fd as u64, 0xffff, opt, page as u64, 2], false),
+                        Sys::fail(d::EINVAL_)
+                    );
+                }
+                assert_eq!(get(fd, low), 1367);
+                assert_eq!(set(fd, low, 1 << 20), Sys::ok(0));
+                assert_eq!(get(fd, low), 50_000);
+                assert_eq!(set(fd, buf, 10_000), Sys::ok(0));
+                assert_eq!(set(fd, buf, 50_000), Sys::ok(0));
+                assert_eq!(get(fd, low), 10_000);
+            }
+            let dup = udp.try_clone().unwrap();
+            let alias = dup.as_raw_fd();
+            necp_duplicated(fd, alias, false);
+            net_fd_closed(fd);
+            drop(udp);
+            assert_eq!(get(alias, 0x1003), 10_000);
+            assert_eq!(get(alias, 0x1004), 10_000);
+            net_fd_closed(alias);
+            drop(dup);
+
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (reader, _) = listener.accept().unwrap();
+            let fd = reader.as_raw_fd();
+            assert_eq!(get(fd, 0x1003), 2048);
+            assert_eq!(set(fd, 0x1004, 4096), Sys::ok(0));
+            assert_eq!(get_socket_int(fd, SO_RCVLOWAT), Some(4096));
+            writer.write_all(&[0; 3000]).unwrap();
+            let readable = || {
+                let mut event = pollfd { fd, events: POLLIN, revents: 0 };
+                poll(&mut event, 1, 0) == 1 && event.revents & POLLIN != 0
+            };
+            assert!(!readable());
+            assert_eq!(set(fd, 0x1002, 2048), Sys::ok(0));
+            assert_eq!(get_socket_int(fd, SO_RCVLOWAT), Some(2048));
+            assert!(readable());
+            assert_eq!(set(fd, 0x1002, 50_000), Sys::ok(0));
+            assert_eq!(get(fd, 0x1004), 2048);
+            assert!(readable());
+            net_fd_closed(fd);
+        });
     }
 
     #[test]
@@ -7662,7 +8049,8 @@ mod tests {
 
             let mut stack = [0usize; CONTROL_STACK_WORDS];
             let mut heap = Vec::new();
-            let (err, ptr_host, len_host) = control_bytes_to_host(&guest_in[..in_at], &mut stack, &mut heap);
+            let (err, ptr_host, len_host) =
+                control_bytes_to_host(SocketKind::Other, &guest_in[..in_at], &mut stack, &mut heap);
             assert_eq!(err, 0);
             assert!(!ptr_host.is_null());
 
@@ -7757,7 +8145,7 @@ mod tests {
             assert!(!trunc);
             assert_eq!(at6, 32 + 16);
 
-            let (err6, ptr6, len6) = control_bytes_to_host(&guest6_in[..at6], &mut stack, &mut heap);
+            let (err6, ptr6, len6) = control_bytes_to_host(SocketKind::Other, &guest6_in[..at6], &mut stack, &mut heap);
             assert_eq!(err6, 0);
             let mut msg6: msghdr = zeroed();
             msg6.msg_control = ptr6;
@@ -7801,7 +8189,8 @@ mod tests {
                 &pfds[0].to_ne_bytes(),
                 &mut trunc,
             );
-            let (e_scm, p_scm, l_scm) = control_bytes_to_host(&scm_in[..scm_at], &mut stack, &mut heap);
+            let (e_scm, p_scm, l_scm) =
+                control_bytes_to_host(SocketKind::Other, &scm_in[..scm_at], &mut stack, &mut heap);
             assert_eq!(e_scm, 0);
             let mut b = [0x42u8; 1];
             let mut iov = iovec { iov_base: b.as_mut_ptr().cast(), iov_len: 1 };
@@ -7842,10 +8231,13 @@ mod tests {
             let mut bad_type = [0u8; 16];
             let mut bad_at = 0usize;
             push_darwin_cmsg(bad_type.as_mut_ptr(), bad_type.len(), &mut bad_at, IPPROTO_IP, 99, &[0; 4], &mut trunc);
-            assert_eq!(control_bytes_to_host(&bad_type[..bad_at], &mut stack, &mut heap).0, d::ENOTSUP_);
+            assert_eq!(
+                control_bytes_to_host(SocketKind::Other, &bad_type[..bad_at], &mut stack, &mut heap).0,
+                d::ENOTSUP_
+            );
             let bad_len = DarwinCmsg { len: 4, level: IPPROTO_IP, ty: DARWIN_IP_PKTINFO };
             let bad_len_bytes = core::slice::from_raw_parts(ptr::from_ref(&bad_len).cast::<u8>(), DARWIN_CMSG_HEADER);
-            assert_eq!(control_bytes_to_host(bad_len_bytes, &mut stack, &mut heap).0, d::EINVAL_);
+            assert_eq!(control_bytes_to_host(SocketKind::Other, bad_len_bytes, &mut stack, &mut heap).0, d::EINVAL_);
         }
     }
 
@@ -8261,5 +8653,15 @@ mod tests {
         assert_eq!(out[1], u32::from_ne_bytes([1, 1, 1, 1]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proc_routes_skip_android_app_uids_on_api_29_and_newer() {
+        assert!(!proc_routes_allowed_for(Some(29), 10_234));
+        assert!(!proc_routes_allowed_for(Some(35), 110_234)); // secondary user app UID
+        assert!(proc_routes_allowed_for(Some(35), 0)); // root
+        assert!(proc_routes_allowed_for(Some(35), 2_000)); // adb shell
+        assert!(proc_routes_allowed_for(Some(28), 10_234)); // pre-Android 10
+        assert!(proc_routes_allowed_for(None, 10_234)); // standalone Linux
     }
 }

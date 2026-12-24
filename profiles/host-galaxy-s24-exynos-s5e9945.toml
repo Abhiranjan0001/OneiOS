@@ -7,9 +7,9 @@ name = "galaxy-s24-exynos"
 label = "Galaxy S24 Exynos (SM-S921B, s5e9945)"
 models = ["SM-S921B"]
 devices = ["e1s"]
-# Not matched by SoC or platform: the S24 FE (r12s) and the S25 FE (r13s) report s5e9945 / erd9945 too.
-socs = []
-platforms = []
+# Model, codename and SoC must all match; SoC or platform alone cannot select this profile.
+socs = ["s5e9945"]
+platforms = ["erd9945"]
 takeover = false
 
 [panel]

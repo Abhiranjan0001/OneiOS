@@ -1,12 +1,33 @@
 # Metal2Vulkan patch mapping
 
-The native GPU build uses [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec)
-with the 114 patches in [iDroid 225b97ce manifest order](https://github.com/tiann/iDroid/blob/225b97ce92c0cef265729273909509a414094b5b/gpu/patches/metal2vulkan/series).
+The native GPU build uses [Metal2Vulkan e57bd01c](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2)
+with the 92 patches in [iDroid 40914818 manifest order](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/patches/metal2vulkan/series).
 Every manifest entry applies in full. The builder then applies the individual
 [runtime overlays](../metal2vulkan) and [rendering overlays](../../../../userland/metal/ikernel-patches/metal2vulkan)
 in filename order within each directory. This directory records the migration only.
 
-## Replaced Android patches
+## iDroid 2ec513e1 update (December 21)
+
+The [rebase](https://github.com/tiann/iDroid/commit/41840062) moves part of the
+prior manifest into the base. The [inventory](../../../../docs/port-handoff/gpu-patches.md)
+records clean replay tree IDs. Numbers in the historical sections below belong to
+their respective older manifests.
+
+| OneiOS patch | Change at this pin |
+| --- | --- |
+| Runtime 0030, 0031, 0032, 0036 and Reims 0026 | Retired. Entries 88, 89 and 90 carry the scaled vertex fallback and test, PowerVR ordering and XR10 feedback. Reims 56 preserves the matching alpha plane. |
+| Runtime 0018, 0034 | Retire 0034. Upstream semantics have advanced past 2493. Keep 0018's render constant tables distinct at 2510 (iDroid b39c8ec7 takes 2509) and artifact format 642. |
+| Runtime 0000-1 through 0000-3, 0029 | Keep the Qualcomm, ARM, PanVK and Mali driver rows alongside the upstream PowerVR row. Cache the shader dump setting per device. |
+| Runtime 0004, 0015, 0033, 0035 | Preserve YCbCr alias ordering and two-plane fetch, input-capable targets and retry placement with the changed image usage rules. |
+| Runtime 0005, 0006, 0008, 0009 | Preserve post-submit scheduling, empty groups, device-loss checks, timestamp wrapping and queue priorities. |
+| Runtime 0012, 0017, 0019, 0021, 0026, 0028 | Adapt reflection ownership, cold compiles, pipeline bindings and tests, pointer phi inputs and typed storage images. |
+| Runtime 0037, 0040 | Entry 73 owns the subpass barrier flags. Keep the repeated indexed draw and the ordering checks. |
+| Runtime 0041, 0042 | Keep the S23 Ultra per-colour write masks. Check query splits with both initial feedback layouts and layouts selected by the first draw. |
+| Rendering 0001 through 0005 | Keep the dynamic blend flag, texture barrier, feedback setup, active pass protection and view rules with the new encoder state. |
+| Rendering 0006 | Keep aliasable and unified images in GENERAL through a clear. Entries 72 and 73 can change layout when a feedback draw arrives. Count direct and indirect reads separately. |
+| Rendering 0007, 0008 | Check XR10 alpha for both feedback and input attachments. Reset test submission history when the Vulkan loader reuses a device handle. |
+
+## Replaced Android patches at the original migration
 
 The old build adapted [iDroid 4bab8721](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
 to [Metal2Vulkan a8ff2532](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9)
@@ -25,7 +46,7 @@ prefix. The table pairs old file numbers with one-based manifest positions.
 | 0031, 0032, 0033, 0034 | 29, 30, 31, 32 | Timestamps, memoryless targets, array rebinding and render area |
 | 0037, 0040 | 34, 36 | Adreno subpass deferral and tile-image blends |
 
-## Retained OneiOS behavior
+## Retained OneiOS behavior at the original migration
 
 * Runtime 0000-1 and 0000-2 move the driver decisions from positions 21, 31, 34 and 47
   into Metal2Vulkan's driver table. Only Qualcomm's proprietary driver takes the

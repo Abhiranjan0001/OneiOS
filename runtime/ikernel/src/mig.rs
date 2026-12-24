@@ -13,7 +13,7 @@ use crate::gen::*;
 use crate::global::cbuf;
 use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_port, thread_terminate_port};
 use crate::trap::Ctx;
-use crate::{ipc, memobj, proc, qos, threads, trap, vm};
+use crate::{identity, ipc, memobj, proc, qos, threads, trap, vm};
 
 mod memory;
 mod processor;
@@ -564,6 +564,23 @@ thread_local! {
     static g_vm_read_buf: core::cell::UnsafeCell<Vec<u8>> = const { core::cell::UnsafeCell::new(Vec::new()) };
 }
 
+const kMaxRetainedReplyBuf: usize = 256 * 1024;
+
+/// Releases oversized thread-local MIG/IOKit reply buffers (> 256 KiB) after `kernel_send`
+/// has finished copying out any OOL payload, preventing permanent per-thread RSS retention.
+pub(crate) fn reclaim_oversized_reply_bufs() {
+    g_vm_read_buf.with(|cell| {
+        // SAFETY: called on the serving thread only after kernel_send has finished copying the reply.
+        let buf = unsafe { &mut *cell.get() };
+        if buf.capacity() > kMaxRetainedReplyBuf {
+            *buf = Vec::new();
+        } else {
+            buf.clear();
+        }
+    });
+    crate::iokit::reclaim_oversized_property_reply();
+}
+
 /// Builds the reply for a kernel-object request into out (capacity cap). Returns
 /// the MACH_MSG return code for the receive side (0 on success) and the reply size.
 pub fn serve(
@@ -593,7 +610,21 @@ pub fn serve(
             if cnt > 128 {
                 cnt = 128;
             }
-            let got = host_info(flavor, &mut buf, cnt);
+            let got = match (rq.id, flavor) {
+                (MIG_host_info, 2) | (MIG_host_statistics_from_user, 4) => {
+                    *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                    return 0;
+                }
+                (MIG_host_statistics_from_user | MIG_host_statistics64_from_user, 2)
+                | (MIG_host_statistics64_from_user, 4) => {
+                    let Some(got) = memory::host_vm(flavor == 4, &mut buf[..cnt as usize]) else {
+                        *n = r.simple(KERN_FAILURE, &[]);
+                        return 0;
+                    };
+                    got
+                }
+                _ => host_info(flavor, &mut buf, cnt),
+            };
             // reply: NDR, RetCode, count, data
             let mut payload = [0u8; 4 + 128 * 4];
             payload[..4].copy_from_slice(&got.to_ne_bytes());
@@ -631,7 +662,7 @@ pub fn serve(
             let which: i32 = arg(rq, 4);
             let mut kr = 0;
             if which == 3 {
-                name = ipc::kobject_port(Kobj::kIoMain, 0); // HOST_IO_MAIN_PORT
+                name = ipc::io_main_port(); // HOST_IO_MAIN_PORT (single boot-time port, iDroid #4295)
             } else {
                 kr = ipc::host_special_get(which, &mut name);
             }
@@ -810,8 +841,8 @@ pub fn serve(
             return 0;
         }
         MIG_host_get_io_main => {
-            // A new send right each time (names cached across fork would be stale).
-            let name = ipc::kobject_port(Kobj::kIoMain, 0);
+            // Single boot-time IOKit main port: a task that asks again gets its existing name + 1 ref (iDroid #4295).
+            let name = ipc::io_main_port();
             let disp = MACH_MSG_TYPE_MOVE_SEND;
             *n = r.ports(&[name], &[disp], 1, &[]);
             return 0;
@@ -919,8 +950,8 @@ pub fn serve(
             };
             return 0;
         }
-        MIG_mach_vm_region => {
-            *n = mach_vm_region(&mut r, rq);
+        MIG_mach_vm_region | MIG_mach_vm_region_recurse => {
+            *n = mach_vm_region(&mut r, kind, rq);
             return 0;
         }
         MIG_mach_vm_copy => {
@@ -980,12 +1011,19 @@ pub fn serve(
             }
             // SAFETY: this thread's own buffer; it is not touched again until the next mach_vm_read on this thread.
             let buf = unsafe { &mut *g_vm_read_buf.with(|b| b.get()) };
-            buf.clear();
+            if buf.capacity() > kMaxRetainedReplyBuf && (size as usize) <= kMaxRetainedReplyBuf {
+                *buf = Vec::new();
+            } else {
+                buf.clear();
+            }
             buf.resize(size as usize, 0);
             let l = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: size as usize };
             let rm = libc::iovec { iov_base: addr as *mut c_void, iov_len: size as usize };
             // SAFETY: process_vm_readv writes at most size bytes into buf.
             if unsafe { libc::process_vm_readv(hp, &l, 1, &rm, 1, 0) } != size as isize {
+                if buf.capacity() > kMaxRetainedReplyBuf {
+                    *buf = Vec::new();
+                }
                 *n = r.simple(1, &[]); // KERN_INVALID_ADDRESS
                 return 0;
             }
@@ -1165,9 +1203,14 @@ pub fn serve(
                 return 0;
             }
             let (flavor, want, get_default): (u32, u32, u32) = (arg(rq, 0), arg(rq, 4), arg(rq, 8));
-            let role =
-                (kind == Kobj::kTask).then(|| proc::task_role(ipc::pid_of_task(rq.kobj_data as c_int), None)).flatten();
-            let answer = role.and_then(|role| task_policy(flavor, want, get_default != 0, role));
+            let pid = ipc::pid_of_task(rq.kobj_data as c_int);
+            let role = (kind == Kobj::kTask).then(|| proc::task_role(pid, None)).flatten();
+            let sup = if flavor == 3 && get_default == 0 {
+                proc::task_suppression_of_pid(pid)
+            } else {
+                Some(Default::default())
+            };
+            let answer = role.zip(sup).and_then(|(role, sup)| task_policy(flavor, want, get_default != 0, role, sup));
             *n = match answer {
                 None => r.simple(KERN_INVALID_ARGUMENT, &[]),
                 Some((cnt, info)) => {
@@ -1181,27 +1224,128 @@ pub fn serve(
             return 0;
         }
         MIG_task_policy_set => {
-            // (flavor, count, policy_info[count]): the role is kept
+            // (flavor, count, policy_info[count]): role and suppression policy are kept
             let cnt: u32 = if rq.data_size >= 8 { arg(rq, 4) } else { 0 };
             if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size < 8 || cnt > 16 || rq.data_size != 8 + 4 * cnt {
                 *n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/, &[]);
                 return 0;
             }
             let flavor: u32 = arg(rq, 0);
+            let pid = ipc::pid_of_task(rq.kobj_data as c_int);
             let mut kr = KERN_SUCCESS;
             if flavor == 1 && cnt >= 1 && kind == Kobj::kTask {
-                // TASK_CATEGORY_POLICY: no task sets its own outside macOS
+                // TASK_CATEGORY_POLICY: XNU rejects a task setting its own category outside macOS.
                 let role: i32 = arg(rq, 8);
-                let pid = ipc::pid_of_task(rq.kobj_data as c_int);
-                if pid == proc::self_pid() || !(1..=7).contains(&role) {
+                if (!identity::mac() && pid == proc::self_pid()) || !(1..=7).contains(&role) {
                     kr = KERN_INVALID_ARGUMENT;
                 } else if matches!(role, 1 | 2 | 7) {
                     // FOREGROUND, BACKGROUND, DEFAULT: the roles any task may be given
                     proc::task_role(pid, Some(role));
                 }
             } else if flavor == 3 {
-                kr = KERN_INVALID_ARGUMENT; // TASK_SUPPRESSION_POLICY: XNU takes it on macOS only
+                // TASK_SUPPRESSION_POLICY: XNU rejects outside macOS (embedded) or with a short count.
+                if !identity::mac() || kind != Kobj::kTask || cnt < 16 {
+                    kr = KERN_INVALID_ARGUMENT;
+                } else {
+                    let valid_latency_qos = |t: i32| t == 0 || (0x00FF_0001u32..=0x00FF_0006u32).contains(&(t as u32));
+                    let valid_throughput_qos =
+                        |t: i32| t == 0 || (0x00FE_0001u32..=0x00FE_0006u32).contains(&(t as u32));
+                    let timer_throttle: i32 = arg(rq, 8 + 2 * 4);
+                    let throughput_qos: i32 = arg(rq, 8 + 6 * 4);
+                    if !valid_latency_qos(timer_throttle) || !valid_throughput_qos(throughput_qos) {
+                        kr = KERN_INVALID_ARGUMENT;
+                    } else {
+                        let sup = proc::TaskSuppressionPolicy {
+                            active: i32::from(arg::<i32>(rq, 8) != 0),
+                            lowpri_cpu: i32::from(arg::<i32>(rq, 8 + 4) != 0),
+                            timer_throttle,
+                            disk_throttle: i32::from(arg::<i32>(rq, 8 + 3 * 4) != 0),
+                            throughput_qos,
+                            suppressed_cpu: i32::from(arg::<i32>(rq, 8 + 7 * 4) != 0),
+                            background_sockets: i32::from(arg::<i32>(rq, 8 + 8 * 4) != 0),
+                        };
+                        if !proc::set_task_suppression_of_pid(pid, sup) {
+                            kr = KERN_INVALID_ARGUMENT;
+                        }
+                    }
+                }
             }
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
+        MIG_thread_policy if features::on(Feature::QosPolicy) => {
+            // (policy, baseCnt, base[baseCnt], set_limit) -> RetCode (used by pthread_setschedparam, iDroid #4428).
+            if kind != Kobj::kThread || rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size < 12 {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let policy: i32 = arg(rq, 0);
+            let count = arg::<u32>(rq, 4) as usize;
+            if count > qos::kPolicyBaseMax || (rq.data_size as usize) < 12 + 4 * count {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let mut base = [0i32; qos::kPolicyBaseMax];
+            for (i, w) in base[..count].iter_mut().enumerate() {
+                *w = arg(rq, 8 + 4 * i as u32);
+            }
+            let kr = match qos::decode_thread_policy(policy, &base[..count]) {
+                Ok(change) => {
+                    threads::change_thread_state(rq.remote, change);
+                    KERN_SUCCESS
+                }
+                Err(err) => err,
+            };
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
+        MIG_thread_set_policy if features::on(Feature::QosPolicy) => {
+            // (pset[port], policy, baseCnt, base[baseCnt], limitCnt, limit[limitCnt]) -> RetCode (iDroid #4428).
+            let dcnt = if rq.size >= 28 && !rq.body.is_null() {
+                // SAFETY: rq.body points to at least 4 bytes when rq.size >= 28.
+                unsafe { ptr::read_unaligned(rq.body.cast::<u32>()) }
+            } else {
+                0
+            };
+            if kind != Kobj::kThread
+                || rq.bits & MACH_MSGH_BITS_COMPLEX == 0
+                || dcnt != 1
+                || rq.nports != 1
+                || rq.ports[0] == 0
+                || rq.data_size < 12
+            {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let policy: i32 = arg(rq, 0);
+            let base_count = arg::<u32>(rq, 4) as usize;
+            if base_count > qos::kPolicyBaseMax || (rq.data_size as usize) < 12 + 4 * base_count {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let limit_off = 8 + 4 * base_count as u32;
+            let limit_count = arg::<u32>(rq, limit_off) as usize;
+            if limit_count > qos::kPolicyLimitMax
+                || (rq.data_size as usize) < (limit_off as usize) + 4 + 4 * limit_count
+            {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let mut base = [0i32; qos::kPolicyBaseMax];
+            let mut limit = [0i32; qos::kPolicyLimitMax];
+            for (i, w) in base[..base_count].iter_mut().enumerate() {
+                *w = arg(rq, 8 + 4 * i as u32);
+            }
+            for (i, w) in limit[..limit_count].iter_mut().enumerate() {
+                *w = arg(rq, limit_off + 4 + 4 * i as u32);
+            }
+            let kr = match qos::decode_thread_set_policy(policy, &base[..base_count], &limit[..limit_count]) {
+                Ok(change) => {
+                    threads::change_thread_state(rq.remote, change);
+                    KERN_SUCCESS
+                }
+                Err(err) => err,
+            };
             *n = r.simple(kr, &[]);
             return 0;
         }
@@ -1436,6 +1580,9 @@ fn vm_remap(kind: Kobj, rq: &Request, is_new: bool) -> Result<(u64, c_int, c_int
         memobj::remap(&mut addr, size, mask, flags, src, copy, want, &mut cur, &mut max)
     };
     if kr == 0 {
+        if target_task == here {
+            crate::isa_compat::note_copy(src, addr, size);
+        }
         Ok((addr, cur, max))
     } else {
         Err(kr)
@@ -1506,22 +1653,38 @@ fn next_region(want: u64, start: u64, end: u64) -> Option<(u64, u64, u64, c_int,
     if want >= end {
         return None;
     }
-    if let Some((lo, hi)) = crate::regions::find(want.max(start), 1, true) {
+    let at = want.max(start);
+    if let Some((lo, hi)) = crate::regions::find(at, 1, true) {
         return Some((lo.max(start), hi.min(end), 0, libc::PROT_READ | libc::PROT_WRITE, false));
     }
-    let region = memobj::guest_region(c"/proc/self/maps", want.max(start), |r| r.prot != libc::PROT_NONE)??;
-    (region.lo < end).then_some((region.lo.max(start), region.hi, region.offset, region.prot, region.shared))
+    let (mut lo, mut hi, off, prot, shared) = memobj::host_region_fast(at, start, end)?;
+    if lo > at {
+        if let Some((nlo, nhi)) = crate::regions::find(lo, 1, true) {
+            return Some((nlo.max(start), nhi.min(end), 0, libc::PROT_READ | libc::PROT_WRITE, false));
+        }
+    }
+    crate::regions::clip(lo.max(at), &mut lo, &mut hi);
+    (lo < hi && lo < end).then_some((lo.max(start), hi.min(end), off, prot, shared))
 }
 
 /// The MIG_mach_vm_region case of serve().
-fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
+fn mach_vm_region(r: &mut Reply, kind: Kobj, rq: &Request) -> u32 {
     // (address, flavor, infoCnt) -> address, size, info, object_name: the first mapped
     // region at or above address in the caller's space, from the host's map (a region
     // here is one host mapping; the PROT_NONE reservation counts as unmapped).
     let want: u64 = arg(rq, 0);
     let flavor: i32 = arg(rq, 8);
     let cnt: u32 = arg(rq, 12);
-    if rq.kobj_data as c_int != ipc::current_task() || (flavor != 9 && flavor != 10) {
+    let recurse = rq.id == MIG_mach_vm_region_recurse;
+    let top = !recurse && flavor == 12;
+    let valid = if recurse {
+        cnt >= 12
+    } else if top {
+        cnt >= 5
+    } else {
+        matches!(flavor, 9 | 10)
+    };
+    if kind != Kobj::kTask || rq.data_size < 16 || rq.kobj_data != ipc::current_task() as u64 || !valid {
         ilog!(kMissing, "mach_vm_region task %llu flavor %d", rq.kobj_data, flavor);
         return r.simple(KERN_INVALID_ARGUMENT, &[]);
     }
@@ -1530,9 +1693,35 @@ fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
     };
     let prot = memobj::logical_prot(lo, host_prot);
     let mut sp = ReplySpec::default();
+    let mode = if shared { 4u32 } else { 2 }; // SM_SHARED / SM_PRIVATE
+    if recurse {
+        // The host VMAs are leaves, with no nested submaps. Short callers
+        // omit all four per-page counters. Preserve the 64 MiB scan bound.
+        let words = if cnt < 16 { 12 } else { 16 };
+        let mut info = [0u32; 16];
+        info[..5].copy_from_slice(&[prot as u32, 7, 1, off as u32, (off >> 32) as u32]);
+        if words == 16 {
+            info[6] = memory::resident_pages(lo, hi, 64 << 20);
+        }
+        info[words - 5] = mode << 24;
+        sp.u64(lo);
+        sp.u64(hi - lo);
+        sp.u32(0);
+        sp.u32(words as u32);
+        sp.append(&bytes_of(&info)[..words * 4]);
+        return r.spec(&sp);
+    }
     sp.ports.push(0); // object_name: always null
     sp.u64(lo);
     sp.u64(hi - lo);
+    if top {
+        // VM_REGION_TOP_INFO has no Linux object ID or reference count.
+        let mut info = [0, 0, 0, 0, mode];
+        info[if shared { 3 } else { 2 }] = memory::resident_pages(lo, hi, u64::MAX);
+        sp.u32(5);
+        sp.append(bytes_of(&info));
+        return r.spec(&sp);
+    }
     // vm_region_basic_info_64 (packed, 36 bytes): protection, max_protection, inheritance,
     // shared, reserved, offset, behavior, user_wired_count. Flavor 10 is the 32-bit form.
     let mut words: u32 = if flavor == 9 { 9 } else { 8 };
@@ -1553,10 +1742,15 @@ fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
     r.spec(&sp)
 }
 
-/// task_policy_get's answer for a task of `role`: the words and how many, None for a flavor that cannot be read or a
-/// caller with less room. Only the role is ever set here: the QoS tiers and the suppression policy (which iOS lets
-/// nobody set) read as unset.
-fn task_policy(flavor: u32, want: u32, get_default: bool, role: i32) -> Option<(usize, [u32; 16])> {
+/// task_policy_get's answer for a task of `role` and `sup`: the words and how many, None for a flavor that cannot be
+/// read or a caller with less room.
+fn task_policy(
+    flavor: u32,
+    want: u32,
+    get_default: bool,
+    role: i32,
+    sup: proc::TaskSuppressionPolicy,
+) -> Option<(usize, [u32; 16])> {
     let mut info = [0u32; 16];
     let cnt = match flavor {
         1 => {
@@ -1564,7 +1758,19 @@ fn task_policy(flavor: u32, want: u32, get_default: bool, role: i32) -> Option<(
             info[0] = if get_default { 0 } else { role as u32 };
             1
         }
-        3 => 16,    // TASK_SUPPRESSION_POLICY
+        3 => {
+            // TASK_SUPPRESSION_POLICY (XNU osfmk/mach/task_policy_private.h, 16 words)
+            if !get_default {
+                info[0] = u32::from(sup.active != 0);
+                info[1] = u32::from(sup.lowpri_cpu != 0);
+                info[2] = sup.timer_throttle as u32;
+                info[3] = u32::from(sup.disk_throttle != 0);
+                info[6] = sup.throughput_qos as u32;
+                info[7] = u32::from(sup.suppressed_cpu != 0);
+                info[8] = u32::from(sup.background_sockets != 0);
+            }
+            16
+        }
         8 | 9 => 2, // TASK_BASE_QOS_POLICY, TASK_OVERRIDE_QOS_POLICY
         _ => return None,
     };
@@ -1575,14 +1781,188 @@ fn task_policy(flavor: u32, want: u32, get_default: bool, role: i32) -> Option<(
 mod tests {
     use super::*;
 
+    fn wire_reply(id: u32, kind: Kobj, kobj_data: u64, inputs: &[u32]) -> Vec<u32> {
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let rq = Request {
+            id,
+            kobj_data,
+            data: inputs.as_ptr().cast(),
+            data_size: core::mem::size_of_val(inputs) as u32,
+            ..Default::default()
+        };
+        let mut words = [0u32; 150];
+        let mut n = 0;
+        assert_eq!(
+            serve(
+                &mut ctx,
+                kind,
+                &rq,
+                words.as_mut_ptr().cast(),
+                core::mem::size_of_val(&words) as u32,
+                &mut n,
+                &mut 0
+            ),
+            0
+        );
+        assert_eq!(words[5], id + 100);
+        assert_eq!(words[1], n);
+        words[..n as usize / 4].to_vec()
+    }
+
+    #[test]
+    fn vm_statistics_are_versioned_on_the_wire() {
+        let call = |id, flavor, cap| wire_reply(id, Kobj::kHost, 0, &[flavor, cap]);
+        for (id, flavor, revisions) in [
+            (MIG_host_statistics_from_user, 2, [12, 14, 15]),
+            (MIG_host_statistics64_from_user, 2, [12, 14, 15]),
+            (MIG_host_statistics64_from_user, 4, [24, 38, 40]),
+        ] {
+            for cap in [
+                revisions[0] - 1,
+                revisions[0],
+                revisions[0] + 1,
+                revisions[1] - 1,
+                revisions[1],
+                revisions[2] - 1,
+                revisions[2],
+                128,
+            ] {
+                let reply = call(id, flavor, cap);
+                if let Some(count) = revisions.into_iter().rev().find(|&n| n <= cap) {
+                    assert_eq!(reply[8], KERN_SUCCESS as u32);
+                    assert_eq!(reply[9], count);
+                    assert_eq!(reply.len(), 10 + count as usize);
+                    assert!(reply[10..14].iter().any(|&v| v > 0));
+                } else {
+                    assert_eq!(reply[8], KERN_FAILURE as u32);
+                    assert_eq!(reply.len(), 9);
+                }
+            }
+        }
+        assert_eq!(call(MIG_host_info, 2, 15)[8], KERN_INVALID_ARGUMENT as u32);
+        assert_eq!(call(MIG_host_statistics_from_user, 4, 40)[8], KERN_INVALID_ARGUMENT as u32);
+    }
+
     #[test]
     fn a_task_policy_reads_the_role_and_unset_tiers() {
-        assert_eq!(task_policy(1, 1, false, 7), Some((1, [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
-        assert_eq!(task_policy(1, 4, true, 7), Some((1, [0; 16])), "the default is no role");
-        assert_eq!(task_policy(3, 16, false, 1), Some((16, [0; 16])));
-        assert_eq!(task_policy(3, 15, false, 1), None);
-        assert_eq!(task_policy(8, 2, false, 1), Some((2, [0; 16])));
-        assert_eq!(task_policy(10, 16, false, 1), None, "setter only");
+        let zero = proc::TaskSuppressionPolicy::default();
+        assert_eq!(task_policy(1, 1, false, 7, zero), Some((1, [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+        assert_eq!(task_policy(1, 4, true, 7, zero), Some((1, [0; 16])), "the default is no role");
+        assert_eq!(task_policy(3, 16, false, 1, zero), Some((16, [0; 16])));
+        assert_eq!(task_policy(3, 15, false, 1, zero), None);
+        assert_eq!(task_policy(8, 2, false, 1, zero), Some((2, [0; 16])));
+        assert_eq!(task_policy(10, 16, false, 1, zero), None, "setter only");
+        let sup = proc::TaskSuppressionPolicy {
+            active: 1,
+            lowpri_cpu: 1,
+            timer_throttle: 0x00FF_0003,
+            disk_throttle: 1,
+            throughput_qos: 0x00FE_0002,
+            suppressed_cpu: 1,
+            background_sockets: 1,
+        };
+        let (cnt, info) = task_policy(3, 16, false, 1, sup).unwrap();
+        assert_eq!(cnt, 16);
+        assert_eq!(info[0], 1);
+        assert_eq!(info[1], 1);
+        assert_eq!(info[2], 0x00FF_0003);
+        assert_eq!(info[3], 1);
+        assert_eq!(info[6], 0x00FE_0002);
+        assert_eq!(info[7], 1);
+        assert_eq!(info[8], 1);
+        assert_eq!(task_policy(3, 16, true, 1, sup), Some((16, [0; 16])));
+    }
+
+    #[test]
+    fn task_policy_set_supports_macos_self_category_and_suppression_round_trip() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let task = ipc::current_task() as u64;
+        // On non-macOS default identity, self-category and suppression policy are rejected.
+        if !identity::mac() {
+            assert_eq!(wire_reply(MIG_task_policy_set, Kobj::kTask, task, &[1, 1, 2])[8], KERN_INVALID_ARGUMENT as u32);
+            let mut req = [0u32; 18];
+            req[0] = 3;
+            req[1] = 16;
+            assert_eq!(wire_reply(MIG_task_policy_set, Kobj::kTask, task, &req)[8], KERN_INVALID_ARGUMENT as u32);
+        }
+        // Proc suppression state stores and retrieves cleanly for pid 1.
+        let sup = proc::TaskSuppressionPolicy {
+            active: 1,
+            lowpri_cpu: 1,
+            timer_throttle: 0x00FF_0002,
+            disk_throttle: 0,
+            throughput_qos: 0x00FE_0004,
+            suppressed_cpu: 1,
+            background_sockets: 1,
+        };
+        assert!(proc::set_task_suppression_of_pid(1, sup));
+        assert_eq!(proc::task_suppression_of_pid(1), Some(sup));
+        let reply = wire_reply(MIG_task_policy_get, Kobj::kTask, task, &[3, 16, 0]);
+        assert_eq!(reply[8], KERN_SUCCESS as u32);
+        assert_eq!(reply[9], 16);
+        assert_eq!(reply[10], 1);
+        assert_eq!(reply[11], 1);
+        assert_eq!(reply[12], 0x00FF_0002);
+        assert_eq!(reply[16], 0x00FE_0004);
+        assert_eq!(reply[17], 1);
+        assert_eq!(reply[18], 1);
+    }
+
+    #[test]
+    fn region_top_counts_guest_pages_and_reports_mapping_mode() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        ipc::init(1);
+        let task = ipc::current_task() as u64;
+        let page = vm::kPage;
+        for shared in [false, true] {
+            // SAFETY: the mapping uses a hint. Guard pages delimit the VMA.
+            unsafe {
+                let len = 5 * page;
+                let p = libc::mmap(
+                    vm::kAllocHint as *mut _,
+                    len as usize,
+                    libc::PROT_NONE,
+                    libc::MAP_ANONYMOUS | if shared { libc::MAP_SHARED } else { libc::MAP_PRIVATE },
+                    -1,
+                    0,
+                );
+                assert_ne!(p, libc::MAP_FAILED);
+                assert!(vm::range_in_guest(p as u64, len));
+                let lo = vm::round_up(p as u64) + page;
+                assert_eq!(libc::mprotect(lo as *mut _, (2 * page) as usize, 3), 0);
+                memobj::bump_maps_gen_all();
+                for off in [4096, 8192, 2 * page - 1] {
+                    ((lo + off) as *mut u8).write_volatile(1);
+                }
+                assert_eq!(memory::resident_pages(lo, lo + 2 * page, page), 1);
+                let request = |id, kind, t, n| wire_reply(id, kind, t, &[lo as u32, (lo >> 32) as u32, 12, n]);
+                let answer = request(MIG_mach_vm_region, Kobj::kTask, task, 16);
+                assert_eq!(answer.len(), 22);
+                assert_eq!(&answer[6..8], &[1, 0]);
+                let mode = if shared { 4 } else { 2 };
+                assert_eq!(&answer[16..], &[5, 0, 0, if shared { 0 } else { 2 }, if shared { 2 } else { 0 }, mode]);
+                for (kind, t, n) in [(Kobj::kTask, task, 4), (Kobj::kHost, task, 5), (Kobj::kTask, task + 1, 5)] {
+                    assert_eq!(request(MIG_mach_vm_region, kind, t, n)[8], KERN_INVALID_ARGUMENT as u32);
+                }
+                for n in [12, 16] {
+                    let reply = request(MIG_mach_vm_region_recurse, Kobj::kTask, task, n);
+                    assert_eq!(&reply[13..15], &[0, n]);
+                    assert_eq!(reply.len(), 15 + n as usize);
+                    assert_eq!(reply[15 + n as usize - 5], mode << 24);
+                    if n == 16 {
+                        assert_eq!(reply[15 + 6], 2);
+                    }
+                }
+                assert_eq!(libc::munmap(p, len as usize), 0);
+                memobj::bump_maps_gen_all();
+            }
+        }
     }
 
     #[test]
@@ -1895,10 +2275,14 @@ mod tests {
 
     #[test]
     fn a_new_remap_is_checked_before_it_maps() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
         let mut data = [0u8; 52];
         let ask = |kind, size, data: &[u8; 52]| {
             let rq = Request {
                 id: MIG_mach_vm_remap_new,
+                kobj_data: ipc::current_task() as u64,
                 bits: MACH_MSGH_BITS_COMPLEX,
                 size,
                 data: data.as_ptr(),
@@ -1912,7 +2296,7 @@ mod tests {
         assert_eq!(ask(Kobj::kHost, 100, &data), 16);
         // (the old call has no such flags to refuse, and the same layout up to the protections)
         data[24..28].copy_from_slice(&2u32.to_ne_bytes());
-        assert!(matches!(ask(Kobj::kTask, 100, &data), 16 | KERN_INVALID_ARGUMENT));
+        assert_eq!(ask(Kobj::kTask, 100, &data), KERN_INVALID_ARGUMENT);
     }
 
     #[test]
@@ -1975,5 +2359,21 @@ mod tests {
         assert_eq!(call_ti(Kobj::kThread, 0x1203, 3, 9).0, KERN_INVALID_ARGUMENT);
         assert_eq!(call_ti(Kobj::kThread, 0x1203, 99, 32).0, KERN_INVALID_ARGUMENT);
         assert_eq!(call_ti(Kobj::kTask, 0x1203, 3, 10).0, KERN_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn reclaim_oversized_reply_bufs_shrinks_large_tls_buffers() {
+        g_vm_read_buf.with(|cell| {
+            // SAFETY: test thread exclusively owns its TLS buffer.
+            let buf = unsafe { &mut *cell.get() };
+            buf.resize(512 * 1024, 0xAB);
+            assert!(buf.capacity() > kMaxRetainedReplyBuf);
+        });
+        reclaim_oversized_reply_bufs();
+        g_vm_read_buf.with(|cell| {
+            // SAFETY: test thread exclusively owns its TLS buffer.
+            let buf = unsafe { &*cell.get() };
+            assert_eq!(buf.capacity(), 0);
+        });
     }
 }

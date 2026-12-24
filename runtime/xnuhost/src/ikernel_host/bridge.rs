@@ -22,7 +22,7 @@ use onecamera::backend_hal::{
 use onecamera::link::Camera;
 use xh_core::{loge, logi};
 
-use crate::config::GpuLevel;
+use crate::config::{GpuLevel, Haptics};
 
 use super::baseband_link::BasebandServer;
 use super::brightness_link::BrightnessServer;
@@ -43,10 +43,20 @@ use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
-use super::thermal_link::{AlsCallback, Environment, ThermalAlsLink, ThermalConfig};
+use super::thermal_link::{AlsCallback, Environment, ReturnCallback, ThermalAlsLink, ThermalConfig};
 use super::touch::{Reader, WakePolicy};
 use super::unixlink::{self, Watch};
 use super::wire::{self, TorchRequest, TorchStatus};
+
+/// Cloneable/Debug wrapper around [`ReturnCallback`] so [`Paths`] remains `Clone + Debug`.
+#[derive(Clone)]
+pub struct ReturnHook(pub ReturnCallback);
+
+impl std::fmt::Debug for ReturnHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReturnHook(..)")
+    }
+}
 
 /// Where the bridge finds its helpers and ikernel's sockets.
 #[derive(Clone, Debug)]
@@ -63,7 +73,13 @@ pub struct Paths {
     pub torch_mode: TorchMode,
     pub s24_ultra: bool,
     pub s25_ultra: bool,
+    /// Session runs in Android takeover (`SessionMode::Takeover`), enabling the mandatory 55 °C battery safeguard.
+    pub takeover: bool,
+    /// Optional return callback for the mandatory 55 °C battery safeguard (standalone GSI falls back to SIGTERM).
+    pub on_return: Option<ReturnHook>,
     pub touch_wake: WakePolicy,
+    /// Haptics mode (`haptics=auto|sim|off`).
+    pub haptics: Haptics,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
     /// Where the microphone FIFOs go (`<parent of ikernel-root>`, `mic_link.rs`; empty: no microphone for iOS)
@@ -135,7 +151,10 @@ impl Default for Paths {
             torch_mode: TorchMode::SysfsFirst,
             s24_ultra: false,
             s25_ultra: false,
+            takeover: false,
+            on_return: None,
             touch_wake: WakePolicy::Disabled,
+            haptics: Haptics::Auto,
             haptic_socket: String::new(),
             mic_dir: String::new(),
             mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
@@ -233,6 +252,7 @@ impl Bridge {
     pub fn new_with_control(cpus: usize, paths: Paths, control: Option<ControlReporter>) -> Arc<Bridge> {
         let rates = Arc::new(Rates::default());
         let r = rates.clone();
+        let power_rates = rates.clone();
         let bright: Arc<Mutex<Option<Arc<Bright>>>> = Arc::new(Mutex::new(None));
         let br = bright.clone();
         let kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>> = Arc::new(Mutex::new(None));
@@ -252,38 +272,37 @@ impl Bridge {
                 }
             }),
             Box::new(move |on, hz| {
-                let mode = super::panel::classify_power(on, hz);
+                use super::panel::PowerMode;
+                let mut mode = super::panel::classify_power(on, hz);
+                if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    match mode {
+                        PowerMode::Off => {
+                            b.display_power(bright::DisplayPower::Off, Some("ikernel IDPW"));
+                            b.set_output_cap(None);
+                        }
+                        PowerMode::Aod => {
+                            // LCD and explicitly disabled AOD use the same host idle path as Off.
+                            let applied = b.display_power(bright::DisplayPower::Aod, Some("ikernel IDPW (AOD)"));
+                            if applied == bright::DisplayPower::Off {
+                                mode = PowerMode::Off;
+                            }
+                        }
+                        PowerMode::On => {
+                            b.display_power(bright::DisplayPower::On, Some("ikernel IDPW"));
+                            b.set_output_cap(None);
+                        }
+                    }
+                }
+                power_rates.display(mode);
                 if let Some(c) = &control_power {
-                    let is_aod = matches!(mode, super::panel::PowerMode::Aod);
-                    let is_off = matches!(mode, super::panel::PowerMode::Off);
+                    let is_aod = matches!(mode, PowerMode::Aod);
+                    let is_off = matches!(mode, PowerMode::Off);
                     c.report(|r| {
                         r.display.aod = Some(is_aod);
                         if is_off {
                             r.display.fps = None;
                         }
                     });
-                }
-                match mode {
-                    super::panel::PowerMode::Off => {
-                        ssc::display(false);
-                        if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display_power(bright::DisplayPower::Off, Some("ikernel IDPW"));
-                            b.set_output_cap(None);
-                        }
-                    }
-                    super::panel::PowerMode::Aod => {
-                        ssc::display(true);
-                        if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display_power(bright::DisplayPower::Aod, Some("ikernel IDPW (AOD)"));
-                        }
-                    }
-                    super::panel::PowerMode::On => {
-                        ssc::display(true);
-                        if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display_power(bright::DisplayPower::On, Some("ikernel IDPW"));
-                            b.set_output_cap(None);
-                        }
-                    }
                 }
                 if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     k.on_display_power(mode);
@@ -416,7 +435,7 @@ impl Bridge {
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
             Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
         if self.paths.pen_enabled {
-            let kg_pen = boost;
+            let kg_pen = boost.clone();
             let on_pen_touch = Box::new(move || {
                 if let Some(k) = &kg_pen {
                     k.on_touch();
@@ -487,6 +506,9 @@ impl Bridge {
         let tcfg = ThermalConfig {
             case_first: self.paths.s24_ultra && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
             s25_ultra: self.paths.s25_ultra,
+            takeover: self.paths.takeover,
+            battery_safeguard: true,
+            on_return: self.paths.on_return.as_ref().map(|h| h.0.clone()),
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
             guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())
                 .then(|| self.paths.guest_thermal_level_file.clone()),
@@ -495,6 +517,7 @@ impl Bridge {
             cap_dwell_ms: self.paths.thermal_cap_dwell_ms,
             bg_backoff: true,
             control: self.control.clone(),
+            kgsl: boost,
         };
         *self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(ThermalAlsLink::start_with_als_cb(self.environment.clone(), bright_arc.clone(), false, tcfg, on_als));
@@ -506,8 +529,14 @@ impl Bridge {
         self.environmental_mask.store(available, Ordering::Relaxed);
         *self.sensors.lock().unwrap_or_else(|e| e.into_inner()) = s;
         if !self.paths.haptic_socket.is_empty() {
-            *self.haptic.lock().unwrap_or_else(|e| e.into_inner()) =
-                HapticServer::start(self.paths.haptic_socket.clone());
+            *self.haptic.lock().unwrap_or_else(|e| e.into_inner()) = match self.paths.haptics {
+                Haptics::Off => {
+                    logi!("ikernel: haptics: off (haptics=off): iOS gets no actuator");
+                    None
+                }
+                Haptics::Sim => HapticServer::start_sim(self.paths.haptic_socket.clone()),
+                Haptics::Auto => HapticServer::start(self.paths.haptic_socket.clone()),
+            };
         }
         if !self.paths.camera_socket.is_empty() {
             let helper = format!("{}/oneios-camera", self.paths.bin);
@@ -554,7 +583,7 @@ impl Bridge {
                 self.brightness_link.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             );
             let haptics = state_of(
-                !self.paths.haptic_socket.is_empty(),
+                self.paths.haptics != Haptics::Off && !self.paths.haptic_socket.is_empty(),
                 self.haptic.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             );
             let dt2w = self.input.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.dt2w_enabled());
@@ -960,7 +989,8 @@ impl TorchMode {
         // The first writable Qualcomm switch can leave the rear LED dark (#308, #416).
         // On SM-S948 the rear_flash node accepts every ON but only lights briefly (#468).
         // Let the camera HAL own continuous torch mode and its brightness steps.
-        let prefer_helper = ["SM-S928", "SM-S931", "SM-F946", "SM-S948"].iter().any(|m| model.starts_with(m));
+        let prefer_helper =
+            ["SM-S918", "SM-S928", "SM-S931", "SM-F946", "SM-S948"].iter().any(|m| model.starts_with(m));
         if backend.eq_ignore_ascii_case("helper") {
             Self::HelperOnly
         } else if prefer_helper && !backend.eq_ignore_ascii_case("sysfs") {
@@ -1312,6 +1342,57 @@ mod tests {
     }
 
     #[test]
+    fn panel_power_and_sensor_requests_select_only_needed_aod_streams() {
+        use wire::{PanelMsg, Sensor};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge::new(2, Paths::default());
+        bridge.environment.publish(super::super::thermal_link::EnvironmentalSample::light_daylight(150_000));
+        bridge.panel.connect(listener.local_addr().unwrap());
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
+        let rate = |sensor, interval_us| PanelMsg::SensorRate { sensor, interval_us };
+        let power = |refresh_hz| PanelMsg::Power { on: refresh_hz != 0, refresh_hz };
+        let mut deliver = |messages: &[PanelMsg], expected| {
+            for msg in messages {
+                server.write_all(&msg.encode()).unwrap();
+            }
+            // An ALS re-subscription replays the most recent reading on this
+            // same connection, after all preceding control messages ran.
+            server.write_all(&rate(Sensor::AmbientLight, 100_000).encode()).unwrap();
+            let mut response = [0u8; 40];
+            server.read_exact(&mut response).unwrap();
+            assert!(matches!(wire::ClientMsg::decode(&response[20..]), Ok(Some((wire::ClientMsg::Sensor { .. }, 20)))));
+            assert_eq!(bridge.rates.active_motion(), expected);
+        };
+        let accel = ssc::MotionDemand { accel: true, ..Default::default() };
+        // S24 Ultra: DeviceMotion stops just before lock. Orientation stays subscribed.
+        deliver(
+            &[
+                rate(Sensor::Orientation, 1),
+                rate(Sensor::DeviceMotion, 16_667),
+                rate(Sensor::DeviceMotion, 0),
+                power(1),
+            ],
+            Some(accel),
+        );
+        deliver(&[rate(Sensor::CompassMotion, 20_000)], Some(ssc::MotionDemand::ALL));
+        deliver(
+            &[rate(Sensor::Gyro, 10_000), rate(Sensor::CompassMotion, 0)],
+            Some(ssc::MotionDemand { gyro: true, ..accel }),
+        );
+        deliver(&[rate(Sensor::Gyro, 0), rate(Sensor::Orientation, 0)], Some(ssc::MotionDemand::default()));
+        deliver(&[power(0), rate(Sensor::DeviceMotion, 50_000)], None);
+        assert!(!bridge.panel.is_on());
+        deliver(&[power(1)], Some(ssc::MotionDemand { gyro: true, ..accel }));
+        deliver(&[power(120), rate(Sensor::DeviceMotion, 0)], Some(ssc::MotionDemand::default()));
+        assert!(bridge.panel.is_on() && !bridge.panel.is_aod());
+        bridge.panel.close();
+    }
+
+    #[test]
     fn bridge_routes_ambient_light_idsr_to_environment_without_waking_motion_rates() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1423,12 +1504,12 @@ mod tests {
 
     #[test]
     fn torch_camera_preference_is_model_scoped_and_overridable() {
-        for model in ["SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B", "SM-S948B", "SM-S948U1"] {
+        for model in ["SM-S918B", "SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B", "SM-S948B", "SM-S948U1"] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::HelperFirst, "{model}");
             assert_eq!(TorchMode::select(model, "sysfs"), TorchMode::SysfsFirst);
             assert_eq!(TorchMode::select(model, "helper"), TorchMode::HelperOnly);
         }
-        for model in ["SM-S936B", "SM-S938U", "SM-S942U1", ""] {
+        for model in ["SM-S911B", "SM-S916B", "SM-S936B", "SM-S938U", "SM-S942U1", ""] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::SysfsFirst, "{model}");
             assert_eq!(TorchMode::select(model, "HELPER"), TorchMode::HelperOnly);
         }
@@ -1436,6 +1517,7 @@ mod tests {
 
     #[test]
     fn torch_hal_uses_acknowledged_steps_instead_of_writable_sysfs_nodes() {
+        check_torch_hal("SM-S918B", &["leds/led:torch_0/brightness", "leds/led:switch_0/brightness"]);
         check_torch_hal("SM-S931U", &["leds/led:torch_0/brightness", "leds/led:switch_0/brightness"]);
         check_torch_hal("SM-S948B", &["camera/flash/rear_flash"]);
     }

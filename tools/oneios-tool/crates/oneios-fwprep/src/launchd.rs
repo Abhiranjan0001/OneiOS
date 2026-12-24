@@ -13,9 +13,9 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v30\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v29\n";
-const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v30-noapp\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v32\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v31\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v32-noapp\n";
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
@@ -140,6 +140,9 @@ const STOREFRONT: &[&str] = &[
 fn native_on_demand_services() -> Vec<&'static str> {
     [DUETEXPERTD, MOBILEASSETD, WIFIP2PD, HEALTHD, PASSD, FINANCED]
         .into_iter()
+        // Repair missing definitions only. Keep any deliberate disable and
+        // every locally customized service, including avconferenced.
+        .chain(["com.apple.airplayd", "com.apple.avconferenced", "com.apple.replayd"])
         .chain(RESTORE_ONCE.iter().copied())
         .chain(STOREFRONT.iter().copied())
         .chain(SIRI_SERVICES.iter().copied())
@@ -150,8 +153,33 @@ const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
 const CALLSERVICESD: &str = "com.apple.telephonyutilities.callservicesd";
 const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD];
 
+// Crash-looping SEP/APFS daemons, Apple Intelligence daemons (no Apple Neural Engine on Android),
+// and auxiliary symptomsd telemetry helpers (core com.apple.symptomsd remains on demand for Storefront).
+// Also pruned from existing launchd.plist caches during v32 upgrades in restore_pruned_jobs.
+const PRUNE_V32_DISABLED_LABELS: &[&str] = &[
+    "com.apple.fairplayd.A2",
+    "com.apple.fairplayd.T2",
+    "com.apple.lskdd",
+    "com.apple.fileindexerd",
+    "com.apple.intelligenceflowd",
+    "com.apple.intelligencecontextd",
+    "com.apple.intelligenceplatformd",
+    "com.apple.intelligencetasksd",
+    "com.apple.callintelligenced",
+    "com.apple.fitnessintelligenced",
+    "com.apple.servicesintelligenced",
+    "com.apple.symptomsd-diag",
+    "com.apple.symptomsd-darwin",
+    "com.apple.symptomsd.distributed",
+    "com.apple.symptomsd.helper",
+];
+
 pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
-    // Absent IOWatchdog, NVMe panic dump, CoreDevice TCP pairing, Neural Engine, SEP PRNG reseed.
+    // Absent SEP DRM co-processor variants / Live Streaming Key Delivery (exits 92 in 1 s crash loop
+    // without SEP), IOWatchdog, NVMe panic dump, CoreDevice TCP pairing, Neural Engine, SEP PRNG reseed.
+    "com.apple.fairplayd.A2",
+    "com.apple.fairplayd.T2",
+    "com.apple.lskdd",
     "com.apple.watchdogd",
     "com.apple.DumpPanic",
     "com.apple.dt.remotepairingdeviced",
@@ -233,6 +261,14 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.contextstored",
     "com.apple.suggestd",
     "com.apple.visualintelligenced",
+    // Apple Intelligence daemons with no Apple Neural Engine on Android.
+    "com.apple.intelligenceflowd",
+    "com.apple.intelligencecontextd",
+    "com.apple.intelligenceplatformd",
+    "com.apple.intelligencetasksd",
+    "com.apple.callintelligenced",
+    "com.apple.fitnessintelligenced",
+    "com.apple.servicesintelligenced",
     "com.apple.spotlightknowledged",
     "com.apple.spotlightknowledged.updater",
     "com.apple.parsecd",
@@ -286,12 +322,19 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.remoted",
     "com.apple.centaurid",
     "com.apple.networkserviceproxy",
+    // Auxiliary symptomsd telemetry helpers (keep core com.apple.symptomsd intact for Storefront).
+    "com.apple.symptomsd-diag",
+    "com.apple.symptomsd-darwin",
+    "com.apple.symptomsd.distributed",
+    "com.apple.symptomsd.helper",
     "com.apple.pfd",
     "com.apple.mediaanalysisd",
     // Widgets / Spotlight / Accessibility / Background indexers.
     "com.apple.AccessibilityUIServer",
     "com.apple.accessibility.axassetsd",
     "com.apple.corespotlightservice",
+    // Aborts immediately with ENODEV (20+ crash loops during boot without Apple APFS/HFS volume fsctls).
+    "com.apple.fileindexerd",
     "com.apple.spotlight.IndexAgent",
     "com.apple.remoteappintentsd",
     "com.apple.contacts.postersyncd",
@@ -442,6 +485,10 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                     LAUNCHD_PRUNE_VERSION
                         | LAUNCHD_PRUNE_NOAPP_VERSION
                         | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v31-noapp\n"
+                        | b"p1-2-v30\n"
+                        | b"p1-2-v30-noapp\n"
+                        | b"p1-2-v29\n"
                         | b"p1-2-v29-noapp\n"
                         | b"p1-2-v28\n"
                         | b"p1-2-v27\n"
@@ -585,6 +632,13 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
             .and_then(Value::into_dictionary)
             .ok_or_else(|| errorf!("launchd.plist.orig has no LaunchDaemons"))?;
         let mut changed = adapt_space_attribution(jobs);
+        let before_v32 = jobs.len();
+        jobs.retain(|_, val| {
+            let Some(spec) = val.as_dictionary() else { return true };
+            let label = spec.get("Label").and_then(Value::as_string).unwrap_or_default();
+            !PRUNE_V32_DISABLED_LABELS.contains(&label)
+        });
+        changed |= jobs.len() != before_v32;
         let app_cryptex = has_app_cryptex(root);
         if !app_cryptex {
             let before_len = jobs.len();
@@ -896,11 +950,29 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
         return Err(Error::Usage);
     }
     let root = Path::new(&root);
+    crate::data::clear_set_aside(root);
     // macOS has its own offline launchd pruning (prune_mac_launchd) and no iOS guest daemons,
-    // so `fwprep job` refreshes macOS launchd pruning and shared-cache patches for older roots.
+    // so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, our Mac guest
+    // jobs (after cache repairs, which may re-prune launchd from .orig), display override,
+    // Ethernet IPv4/DNS, login background/hint, setuid modes, and default wallpaper.
     if is_mac(root) {
         crate::macos::refresh_mac_launchd(root)?;
-        return crate::cache::refresh_mac_cache_patches(root);
+        crate::cache::refresh_mac_cache_patches(root)?;
+        crate::macos::ensure_mac_guest_jobs(root)?;
+        crate::macos::ensure_mac_display_override(root)?;
+        if let Err(err) = crate::macos::enable_mac_apps(root) {
+            eprintln!("fwprep: cannot enable macOS Apps: {err}");
+        }
+        if let Err(err) = crate::macnet::sync_mac_ethernet(root) {
+            eprintln!("fwprep: cannot set macOS's Ethernet address: {err}");
+        }
+        if let Err(err) = crate::macos::refresh_mac_click_to_show_desktop(root) {
+            eprintln!("fwprep: cannot turn off click to show the desktop: {err}");
+        }
+        crate::macos::prefer_mac_login_jpeg(root)?;
+        crate::macos::refresh_mac_login_hint(root)?;
+        crate::macos::refresh_mac_setuid_modes(root)?;
+        return crate::macos::refresh_mac_default_wallpaper(root);
     }
     let watch = is_watch(root);
     if !watch && !island_fill.is_empty() {
@@ -912,6 +984,7 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
     prune_launchd_cache(root)?;
     crate::cache::refresh_watch_cache_patches(root)?;
     if !watch {
+        crate::data::seed_screen_recording(root);
         if let Err(err) = crate::data::seed_managed_global_prefs(root, false) {
             eprintln!("fwprep: cannot set managed global preferences: {err}");
         }
@@ -986,6 +1059,90 @@ mod tests {
     use crate::util::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, SystemTime};
+
+    const MEDIA_JOBS: [(&str, &str); 3] = [
+        ("com.apple.airplayd", "com.apple.airplay.discoverybroker"),
+        ("com.apple.avconferenced", "com.apple.videoconference.avconference"),
+        ("com.apple.replayd", "com.apple.replayd"),
+    ];
+
+    fn check_media_jobs(jobs: &Dictionary) {
+        for (label, listener) in MEDIA_JOBS {
+            let key = format!("/System/Library/LaunchDaemons/{label}.plist");
+            let job = jobs.get(&key).and_then(Value::as_dictionary).unwrap_or_else(|| panic!("missing {label}"));
+            assert!(job["MachServices"].as_dictionary().unwrap().contains_key(listener), "{label}");
+            assert!(!job.contains_key("RunAtLoad") && !job.contains_key("KeepAlive"), "{label}");
+        }
+    }
+
+    #[test]
+    fn media_listener_repair_preserves_local_jobs_and_overrides() {
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        let mut jobs = Dictionary::new();
+        for (label, service) in MEDIA_JOBS {
+            jobs.insert(
+                format!("/System/Library/LaunchDaemons/{label}.plist"),
+                dict([
+                    ("Label", s(label)),
+                    ("MachServices", dict([(service, b(true))])),
+                    ("RunAtLoad", b(true)),
+                    ("KeepAlive", b(true)),
+                ]),
+            );
+        }
+        let cache = xpc.join("launchd.plist");
+        write_plist(&cache, &dict([("LaunchDaemons", Value::Dictionary(jobs))])).unwrap();
+        prune_launchd_cache(root).unwrap();
+        let mut fresh = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = fresh.get_mut("LaunchDaemons").unwrap().as_dictionary_mut().unwrap();
+        check_media_jobs(jobs);
+        jobs.remove("/System/Library/LaunchDaemons/com.apple.airplayd.plist");
+        jobs.remove("/System/Library/LaunchDaemons/com.apple.replayd.plist");
+        let av = "/System/Library/LaunchDaemons/com.apple.avconferenced.plist";
+        jobs.get_mut(av).unwrap().as_dictionary_mut().unwrap().insert("UserName".into(), s("custom"));
+        write_launchd_doc(&cache, fresh).unwrap();
+        fs::write(xpc.join(".launchd.pruned"), b"p1-2-v30-noapp\n").unwrap();
+        let flags = db.join("disabled.plist");
+        write_plist(&flags, &dict([("com.apple.replayd", b(true))])).unwrap();
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        sync_ikernel_daemons(root, false).unwrap();
+        let migrated = parse_launchd_doc(&fs::read(cache).unwrap()).unwrap();
+        let jobs = migrated["LaunchDaemons"].as_dictionary().unwrap();
+        check_media_jobs(jobs);
+        assert_eq!(jobs[av].as_dictionary().unwrap()["UserName"], s("custom"));
+        assert_eq!(
+            unmarshal(&fs::read(flags).unwrap()).unwrap().as_dictionary().unwrap()["com.apple.replayd"],
+            b(true)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a private copy of the firmware launchd.plist"]
+    fn stock_iphone_has_mirroring_and_recording_listeners_after_job_refresh() {
+        let source = std::env::var_os("ONEIOS_TEST_LAUNCHD").expect("ONEIOS_TEST_LAUNCHD");
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let xpc = root.join("System/Library/xpc");
+        fs::create_dir_all(&xpc).unwrap();
+        let cache = xpc.join("launchd.plist");
+        fs::copy(source, &cache).unwrap();
+        for _ in 0..2 {
+            job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+            let current = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+            let jobs = current["LaunchDaemons"].as_dictionary().unwrap();
+            check_media_jobs(jobs);
+            for (label, service) in [(RAPPORTD, "com.apple.PairingManager"), (PASSD, "com.apple.passd.library")] {
+                let key = format!("/System/Library/LaunchDaemons/{label}.plist");
+                let job = jobs[&key].as_dictionary().unwrap();
+                assert!(job["MachServices"].as_dictionary().unwrap().contains_key(service));
+            }
+        }
+    }
 
     #[test]
     fn passbook_widget_keeps_stock_mach_services_on_fresh_and_existing_iphones() {
@@ -1891,6 +2048,17 @@ mod tests {
             write_xml_plist(root.join("System/Library/LaunchAgents").join(name), &agent_spec(label)).unwrap();
         }
 
+        // Simulate a legacy desktop-init.rb + backdrop agent left over from an older root so
+        // prepare_macos_data verifies their cleanup.
+        mkdir_all(root.join("Library/Application Support/iDroid"), 0o755).unwrap();
+        write_file(root.join("Library/Application Support/iDroid/desktop-init.rb"), b"#!/usr/bin/ruby\n", 0o755)
+            .unwrap();
+        write_xml_plist(
+            root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"),
+            &agent_spec("dev.idroid.macos.desktop"),
+        )
+        .unwrap();
+
         // Simulate Android Zygote's umask 0077.
         let _guard = UmaskGuard::set(0o077);
 
@@ -1904,14 +2072,19 @@ mod tests {
             ("private/var/db", 0o755),
             ("private/var/db/.AppleSetupDone", 0o644),
             ("Library/Preferences/com.apple.windowserver.plist", 0o644),
-            ("Library/Application Support/iDroid/desktop-init.rb", 0o755),
             ("private/var/db/dslocal/nodes/Default/users/darwin.plist", 0o600),
+            ("private/var/db/dslocal/nodes/Default/groups/admin.plist", 0o644),
         ] {
             let perm = fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o777;
             assert_eq!(perm, want, "{rel} mode = {perm:#o}, want {want:#o}");
         }
 
-        // Verify 8-bit framebuffer prefs.
+        // Legacy Ruby desktop backdrop script and agent must be removed (replaced by native WallpaperAgent).
+        assert!(!root.join("Library/Application Support/iDroid/desktop-init.rb").exists());
+        assert!(!root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
+        assert!(!root.join("Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
+
+        // Verify 8-bit framebuffer prefs (including S24 Ultra software cursor invariant).
         let ws_val =
             unmarshal(&fs::read(root.join("Library/Preferences/com.apple.windowserver.plist")).unwrap()).unwrap();
         let ws = ws_val.as_dictionary().unwrap();
@@ -1933,13 +2106,10 @@ mod tests {
         assert!(!other.contains_key("RunAtLoad"));
         assert!(!other.contains_key("KeepAlive"));
         assert!(!other.contains_key("LaunchEvents"));
-        let desktop = read_agent("dev.idroid.macos.desktop.plist");
-        assert!(desktop.contains_key("KeepAlive"));
-        assert!(!root.join("Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
 
         let cache_doc = unmarshal(&fs::read(root.join("System/Library/xpc/launchd.plist")).unwrap()).unwrap();
         let lds = cache_doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
-        assert!(lds.contains_key("/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"));
+        assert!(!lds.contains_key("/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"));
         assert!(!lds.contains_key("/System/Library/LaunchAgents/com.apple.Siri.plist"));
         let cached_finder =
             lds.get("/System/Library/LaunchAgents/com.apple.Finder.plist").and_then(Value::as_dictionary).unwrap();
@@ -1972,9 +2142,10 @@ mod tests {
     }
 
     // Verifies that `fwprep job` re-prunes an older macOS root from its .orig backup under
-    // Android's umask 0077, strips newly disabled daemons/agents (including daemon-side
-    // PowerUIAgent, airportd, replayd, and axassetsd), preserves the desktop backdrop agent,
-    // stamps .launchd.pruned, and skips subsequent runs once current.
+    // Android's umask 0077, strips newly disabled daemons/agents (PowerUIAgent, replayd, and
+    // axassetsd), keeps airportd enabled for the Android Wi-Fi bridge, removes the legacy
+    // Ruby desktop backdrop agent/script, stamps .launchd.pruned, and skips subsequent runs
+    // once current.
     #[test]
     fn test_refresh_mac_launchd_prunes_once() {
         use crate::macos::MAC_LAUNCHD_PRUNE_VERSION;
@@ -2062,7 +2233,6 @@ mod tests {
         let doc = unmarshal(&fs::read(&cache_path).unwrap()).unwrap();
         let lds = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
         for removed in [
-            "/System/Library/LaunchDaemons/com.apple.airportd.plist",
             "/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
             "/System/Library/LaunchAgents/com.apple.replayd.plist",
             "/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
@@ -2070,8 +2240,13 @@ mod tests {
             assert!(!lds.contains_key(removed), "expected {removed} pruned from launchd.plist");
         }
         assert!(lds.contains_key("/System/Library/LaunchDaemons/com.apple.WindowServer.plist"));
+        assert!(
+            lds.contains_key("/System/Library/LaunchDaemons/com.apple.airportd.plist"),
+            "airportd must remain enabled for macOS Wi-Fi"
+        );
         assert!(lds.contains_key("/System/Library/LaunchAgents/com.apple.Finder.plist"));
-        assert!(root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
+        assert!(!root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
+        assert!(!root.join("Library/Application Support/iDroid/desktop-init.rb").exists());
         assert!(!root.join("System/Library/LaunchAgents/com.apple.replayd.plist").exists());
 
         // Second run with matching stamp must be a no-op (overwrite launchd.plist with sentinel and ensure untouched).
@@ -2255,7 +2430,10 @@ mod tests {
         write_plist(&sb_path, &dict([("SBDontLockEver", b(true)), (crate::data::ISLAND_FILL_KEY, b(true))])).unwrap();
 
         // Omitting -island-fill leaves the key untouched and seeds managed global prefs.
+        let retired = root.join("private/var/mobile/dirs_cleaner");
+        fs::create_dir_all(retired.join("old/tmp")).unwrap();
         job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(fs::read_dir(retired).unwrap().count(), 0);
         let doc = unmarshal(&fs::read(&sb_path).unwrap()).unwrap().into_dictionary().unwrap();
         assert_eq!(doc.get("SBDontLockEver"), Some(&b(true)));
         assert_eq!(doc.get(crate::data::ISLAND_FILL_KEY), Some(&b(true)));
@@ -2266,6 +2444,8 @@ mod tests {
                 .unwrap();
         assert_eq!(gp.get(crate::data::DEEP_FRAMEBUFFER_KEY), Some(&b(false)));
         assert_eq!(gp.get(crate::data::ARKIT_PLANE_ML_KEY), Some(&b(false)));
+
+        assert!(root.join(crate::data::REPLAYKIT_PREFS).is_file());
 
         // -island-fill no removes only the island key.
         job_cmd(&["-root".into(), root.to_string_lossy().into_owned(), "-island-fill".into(), "no".into()]).unwrap();
@@ -2337,5 +2517,120 @@ mod tests {
             let kept = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
             assert_eq!(kept["LaunchDaemons"].as_dictionary().unwrap().get(KEY), Some(&local));
         }
+    }
+
+    #[test]
+    fn v32_crash_loop_and_apple_intelligence_daemons_are_disabled_while_core_features_stay() {
+        let expected_disabled = [
+            "com.apple.fileindexerd",
+            "com.apple.lskdd",
+            "com.apple.fairplayd.A2",
+            "com.apple.fairplayd.T2",
+            "com.apple.intelligenceflowd",
+            "com.apple.intelligencecontextd",
+            "com.apple.intelligenceplatformd",
+            "com.apple.intelligencetasksd",
+            "com.apple.callintelligenced",
+            "com.apple.fitnessintelligenced",
+            "com.apple.servicesintelligenced",
+            "com.apple.symptomsd-diag",
+            "com.apple.symptomsd-darwin",
+            "com.apple.symptomsd.distributed",
+            "com.apple.symptomsd.helper",
+        ];
+        for label in expected_disabled {
+            assert!(LAUNCHD_DISABLED_LABELS.contains(&label), "{label} missing from LAUNCHD_DISABLED_LABELS");
+            assert!(disabled_labels(false).contains(&label), "{label} missing from iPhone disabled_labels");
+            assert!(disabled_labels(true).contains(&label), "{label} missing from watch disabled_labels");
+        }
+        // Core user-facing features must remain enabled on demand / kept.
+        for kept in [
+            "com.apple.symptomsd",
+            "com.apple.appstored",
+            "com.apple.itunesstored",
+            "com.apple.passd",
+            "com.apple.financed",
+            "com.apple.assistantd",
+            "com.apple.corespeechd",
+            "com.apple.siriactionsd",
+            "com.apple.linkd",
+            "com.apple.duetexpertd",
+            "com.apple.mobileassetd",
+            "com.apple.wifip2pd",
+            "com.apple.sharingd",
+            "com.apple.PerfPowerServices",
+            "com.apple.intelligentroutingd",
+            "com.apple.SpringBoard",
+        ] {
+            assert!(!LAUNCHD_DISABLED_LABELS.contains(&kept), "{kept} must not be in LAUNCHD_DISABLED_LABELS");
+        }
+
+        // Fresh pruning strips all 15 newly disabled jobs while keeping com.apple.symptomsd and core jobs.
+        let mut stock = Dictionary::new();
+        for label in expected_disabled {
+            stock.insert(
+                format!("/System/Library/LaunchDaemons/{label}.plist"),
+                dict([("Label", s(label)), ("MachServices", dict([(label, b(true))])), ("RunAtLoad", b(true))]),
+            );
+        }
+        let symptoms_key = "/System/Library/LaunchDaemons/com.apple.symptomsd.plist";
+        stock.insert(
+            symptoms_key.into(),
+            dict([
+                ("Label", s("com.apple.symptomsd")),
+                ("MachServices", dict([("com.apple.usymptomsd", b(true))])),
+                ("RunAtLoad", b(true)),
+            ]),
+        );
+        let original = dict([("LaunchDaemons", Value::Dictionary(stock))]);
+        let mut fresh = original.as_dictionary().unwrap().clone();
+        prune_launchd_doc(&mut fresh);
+        let fresh_jobs = fresh["LaunchDaemons"].as_dictionary().unwrap();
+        for label in expected_disabled {
+            assert!(
+                !fresh_jobs.contains_key(&format!("/System/Library/LaunchDaemons/{label}.plist")),
+                "{label} survived fresh prune"
+            );
+        }
+        assert!(fresh_jobs.contains_key(symptoms_key), "core com.apple.symptomsd was pruned");
+
+        // Existing v31 root upgrades cleanly: strips all 15 jobs from launchd.plist, disables them in
+        // disabled.plist, preserves com.apple.symptomsd and local custom jobs, and bumps the stamp.
+        let dir = TempDir::new();
+        let root = dir.path();
+        let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        let cache = xpc.join("launchd.plist");
+        let mut v31_doc = original.as_dictionary().unwrap().clone();
+        let local = dict([("Label", s("com.example.local")), ("KeepAlive", b(true))]);
+        v31_doc
+            .get_mut("LaunchDaemons")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap()
+            .insert("local.plist".into(), local.clone());
+        write_plist(xpc.join("launchd.plist.orig"), &original).unwrap();
+        write_plist(&cache, &Value::Dictionary(v31_doc)).unwrap();
+        fs::write(xpc.join(".launchd.pruned"), b"p1-2-v31-noapp\n").unwrap();
+
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        let upgraded = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = upgraded["LaunchDaemons"].as_dictionary().unwrap();
+        for label in expected_disabled {
+            assert!(
+                !jobs.contains_key(&format!("/System/Library/LaunchDaemons/{label}.plist")),
+                "{label} survived v31 -> v32 upgrade"
+            );
+        }
+        assert!(jobs.contains_key(symptoms_key), "core com.apple.symptomsd missing after upgrade");
+        assert_eq!(jobs.get("local.plist"), Some(&local), "local custom job lost on upgrade");
+        assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), launchd_prune_stamp(root));
+        let disabled = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap().into_dictionary().unwrap();
+        for label in expected_disabled {
+            assert_eq!(disabled.get(label), Some(&b(true)), "{label} not disabled in disabled.plist");
+        }
+        assert!(!disabled.contains_key("com.apple.symptomsd"));
     }
 }

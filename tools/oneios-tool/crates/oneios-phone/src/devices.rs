@@ -111,10 +111,11 @@ fn device_note(name: &str) -> Option<&'static str> {
         "galaxy-s25-plus" => Some("On the Galaxy S25+ this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25-plus host row (1440x3120@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25+ here. A return that fails restarts the phone into One UI."),
         "galaxy-s25" => Some("On the Galaxy S25 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25 host row (1080x2340@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25 here. A return that fails restarts the phone into One UI."),
         "galaxy-flip6" => Some("Galaxy Z Flip6 is an experimental hosted profile (1080x2640@120 main-panel fallback). An iOS boot, main-panel touch and in-place return to One UI are not verified. The cover screen and takeover are not supported."),
-        "galaxy-s23" => Some("On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550 — the S23+ and S23 Ultra have no OneiOS host row yet); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI."),
+        "galaxy-s23" => Some("On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550; the S23+ and S23 Ultra use their own galaxy-s23-plus and galaxy-s23-ultra host rows); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI."),
+        "galaxy-s23-ultra" => Some("On the Galaxy S23 Ultra (SM-S918 / dm3q, SM8550, 1440x3088@120 fallback), a report on SM-S918U1 (issue #531) booted iOS 27.3 (24C69) in iKernel with Home Screen, display, touch, and hardware GPU acceleration verified at 120 Hz. Post-0.1.114 App Store stability and clean in-place return to One UI are still being confirmed, so this profile stays experimental. A return that fails restarts the phone into One UI."),
         "galaxy-s22-plus" => Some("The Snapdragon Galaxy S22+ (SM-S906 / g0q / SM8450) has an experimental hosted-only profile. Boot and graphics are unverified on hardware; takeover is not supported."),
         "galaxy-s26" | "galaxy-s26-exynos" => Some("On the Galaxy S26 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s26 / galaxy-s26-exynos host row (1080x2340@120 fallback); another fork reports a session and a return in place on the SC-51G, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S26 here. A return that fails restarts the phone into One UI."),
-        "galaxy-s24-exynos" => Some("On the Exynos Galaxy S24 (SM-S921B) this app makes iOS 27.2.1 (24B156) and starts it with engine=ikernel (iKernel takeover): a contributor's SM-S921B ran sessions of up to 30 minutes at 120 Hz with touch and returned to One UI in place each time (2026-12-20). Hosted XNU stays 2D. The camera is not working yet. A return that fails restarts the phone into One UI."),
+        "galaxy-s24-exynos" => Some("On the Exynos Galaxy S24 (SM-S921B) this app makes iOS 27.3 (24C69) or 27.2.1 (24B156) and starts it with engine=ikernel (iKernel takeover): a contributor's SM-S921B ran sessions of up to 30 minutes at 120 Hz with touch and the camera, reclaiming into zram during the session, and returned to One UI in place each time. Hosted XNU stays 2D. A return that fails restarts the phone into One UI."),
         "galaxy-a35" => Some("Experimental hosted-only Galaxy A35 5G (SM-A356B, Exynos 1380): iOS 16.5 (20F66), 2D display. A contributor reached the lock screen; touch and return to One UI still need verification."),
         "galaxy-a56" => Some("On the Galaxy A56 this app makes and starts iOS 16.5 (20F66), not iOS 27. iOS 16.5 reached the lock screen there only in another fork (Musicalista/OneiOS-A56), and touch did not work there; this app's A56 path has not run on an A56 yet. A return that fails restarts the phone into One UI."),
         "galaxy-s25-fe" => Some("Experimental hosted-only Galaxy S25 FE (SM-S731B / r13s, Exynos 2400 / s5e9945): iOS 27.2.1 (24B156), 2D display (720x1560 @2x, 60 Hz; 1080x2340@120 fallback). Boot, touch, hardware bridges, and in-place return to One UI are not yet verified on mainline; takeover and 3D acceleration are not supported. A return that fails restarts the phone into One UI."),
@@ -209,6 +210,19 @@ mod tests {
         assert_eq!(s23["takeover"], true);
         assert_eq!(s23["tested"], false);
         assert!(s23["note"].as_str().is_some_and(|n| n.contains("Galaxy S23")));
+        assert!(s23["note"].as_str().is_some_and(|n| !n.contains("have no OneiOS host row yet")));
+        let s23_ultra = devices
+            .iter()
+            .find(|d| d["name"] == "galaxy-s23-ultra")
+            .expect("the galaxy-s23-ultra host row is in the manifest");
+        assert_eq!(s23_ultra["models"], json!(["SM-S918"]));
+        assert_eq!(s23_ultra["devices"], json!(["dm3q"]));
+        assert_eq!(s23_ultra["socs"], json!(["SM8550"]));
+        assert_eq!(s23_ultra["platforms"], json!(["kalama"]));
+        assert_eq!(s23_ultra["takeover"], false);
+        assert_eq!(s23_ultra["tested"], false);
+        let note = s23_ultra["note"].as_str().expect("galaxy-s23-ultra note");
+        assert!(note.contains("SM-S918U1") && note.contains("24C69") && note.contains("120 Hz"));
         assert_eq!(v["images"].as_array().unwrap().len(), 4);
         assert_eq!(v["images"][0]["build"], "24C69");
     }

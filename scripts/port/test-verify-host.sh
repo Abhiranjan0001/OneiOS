@@ -61,6 +61,11 @@ phone SM-S911B dm1q SM8550 kalama kgsl;    expect 0 "profile ok (s23)" "the base
 phone SM-S911U dm1q SM8550 kalama kgsl;    expect 0 "profile ok (s23)" "a US S23 model passes"
 phone SM-S911B dm2q SM8550 kalama kgsl;    expect 2 "device=dm2q (expected dm1q)" "a base S23 model with the S23+'s codename is refused"
 phone SM-S911B dm1q SM8650 kalama kgsl;    expect 2 "soc=SM8650 (expected SM8550)" "an S23 model on an SM8650 is refused"
+# The Galaxy S23 Ultra (issue #531): SM-S918, dm3q, SM8550, kalama.
+phone SM-S918U1 dm3q SM8550 kalama kgsl;   expect 0 "profile ok (s23-ultra)" "the US unlocked S23 Ultra (SM-S918U1) passes"
+phone SM-S918B dm3q SM8550 kalama kgsl;    expect 0 "profile ok (s23-ultra)" "the global S23 Ultra (SM-S918B) passes"
+phone SM-S918U1 dm1q SM8550 kalama kgsl;   expect 2 "device=dm1q (expected dm3q)" "an S23 Ultra model with the base S23's codename is refused"
+phone SM-S918U1 dm3q SM8650 kalama kgsl;   expect 2 "soc=SM8650 (expected SM8550)" "an S23 Ultra model on an SM8650 is refused"
 # The Galaxy S22+ (docs/s22.md): SM-S906, g0q, SM8450, taro; kernel 5.10, no udmabuf.
 phone SM-S906U1 g0q SM8450 taro kgsl;      expect 0 "profile ok (s22-plus)" "the Galaxy S22+ (SM-S906U1) passes"
 phone SM-S906B g0s s5e9925 s5e9925 kgsl;  expect 2 "expected SM8450" "the Exynos Galaxy S22+ is refused"
@@ -78,6 +83,8 @@ phone SM-S921B e1s s5e9945 erd9945 amdgpu; expect 0 "profile ok (s24-exynos)" "t
 grep -qF "amdgpu render node: /dev/dri/renderD128" "$T/out" || fail "the Exynos S24's render node line"
 phone SM-S921B r12s s5e9945 erd9945 amdgpu; expect 2 "device=r12s (expected e1s)" "an S24 model with the S24 FE's codename is refused"
 phone SM-S921U e1q SM8650 pineapple kgsl;  expect 2 "unsupported model" "the Snapdragon S24 is not the Exynos row"
+phone SM-S921B e1s SM8650 pineapple kgsl; expect 2 "soc=SM8650 (expected s5e9945)" "an S24 model with the wrong SoC is refused"
+phone SM-S921B/DS e1s s5e9945 erd9945 amdgpu; expect 2 "unsupported model" "unverified model suffix is refused"
 phone SM-A566E a56x s5e8855 s5e8855 amdgpu; expect 0 "amdgpu render node: /dev/dri/renderD128" "the A56 passes, with its render node"
 grep -qF "profile ok (a56)" "$T/out" || fail "A56 profile line"
 phone SM-A566E a56x s5e8855 s5e8855 none;  expect 0 "amdgpu render node: none" "an A56 without the render node says so"

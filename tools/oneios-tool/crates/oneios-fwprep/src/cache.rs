@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use memmap2::MmapMut;
+use sha2::{Digest, Sha256};
 
 use crate::flags::FlagSet;
 use crate::util::{
@@ -27,6 +28,7 @@ const MOV_FROM_X18: u32 = 0xaa12_03e0;
 pub(crate) struct CodePatch {
     pub(crate) addr: u64,
     pub(crate) expect: &'static [u32],
+    pub(crate) sum: &'static str,
     pub(crate) words: &'static [u32],
 }
 
@@ -34,20 +36,35 @@ const fn branch(from: u64, to: u64) -> u32 {
     0x1400_0000 | (((to.wrapping_sub(from)) >> 2) as u32 & 0x03ff_ffff)
 }
 
+// cbz64 is `cbz xN, to` at from (to within ±1 MiB).
+const fn cbz64(from: u64, n: u32, to: u64) -> u32 {
+    0xb400_0000 | ((((to.wrapping_sub(from)) >> 2) as u32 & 0x7ffff) << 5) | (n & 0x1f)
+}
+
 // QuartzCore CPU fallback for watchOS 27.2 (24S118, Watch7,1). The words this
 // list replaces are kept beside the cache (RESTORE_FILE), and ikernel puts them back at load
 // where the GPU's host runs.
 const WATCH_CODE_PATCHES: &[CodePatch] = &[
-    CodePatch { addr: 0x183aca964, expect: &[0xd503_237f], words: &[branch(0x183aca964, 0x183db7730)] },
-    CodePatch { addr: 0x183e08b14, expect: &[], words: &[0xd280_0000, 0xd65f_03c0] },
+    CodePatch { addr: 0x183aca964, expect: &[0xd503_237f], sum: "", words: &[branch(0x183aca964, 0x183db7730)] },
+    CodePatch { addr: 0x183e08b14, expect: &[], sum: "", words: &[0xd280_0000, 0xd65f_03c0] },
     // NanoTimeKit: empty face gallery when no Metal device exists.
-    CodePatch { addr: 0x1c3c03cfc, expect: &[0xd503_237f], words: &[0xd65f_03c0] },
+    CodePatch { addr: 0x1c3c03cfc, expect: &[0xd503_237f], sum: "", words: &[0xd65f_03c0] },
 ];
 
-// macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc xzone KERN_NO_SPACE fallback.
-// Required with and without a GPU and never restored.
-pub(crate) const MAC_CODE_PATCHES: &[CodePatch] =
-    &[CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], words: &[0x5280_0008] }];
+// macOS 27.2.1 (26B131, MacBookAir10,1):
+// 1. libsystem_malloc xzone KERN_NO_SPACE fallback (required with and without a GPU, never restored).
+// 2. CoreUI metric-centred symbol glyphs: use the native-size rasterizer for small glyphs too
+//    (mov w26, #0) so IconServices does not cache transparent downsampled glyphs on the guest Metal path.
+pub(crate) const MAC_NATIVE_GLYPH_ADDR: u64 = 0x18f2_f57ec;
+pub(crate) const MAC_CODE_PATCHES: &[CodePatch] = &[
+    CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], sum: "", words: &[0x5280_0008] },
+    CodePatch {
+        addr: MAC_NATIVE_GLYPH_ADDR,
+        expect: &[],
+        sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0",
+        words: &[0x5280_001a],
+    },
+];
 
 // iOS 27.2.1 (24B156, iPhone18,2 / V54AP): shares QuartzCore's AccelServer::renderer and
 // CAMetalContextCreate addresses with iPhone14,7 and iPad14,1 (24B156) — restored in memory by ikernel's
@@ -57,12 +74,12 @@ pub(crate) const MAC_CODE_PATCHES: &[CodePatch] =
 pub const IPHONE18_2_24B156_CACHE_UUID: &str = "78b55cff20f43a3981afb6530b7e9789";
 pub(crate) const IPHONE18_2_24B156_CODE_PATCHES: &[CodePatch] = &[
     // QuartzCore CPU fallback when --gpu is absent (undone in memory by restore_metal_compositor()).
-    CodePatch { addr: 0x184301bb4, expect: &[0xd503_237f], words: &[branch(0x184301bb4, 0x1846713d8)] },
-    CodePatch { addr: 0x1846ba540, expect: &[0xd503_237f, 0xa9be_4ff4], words: &[0xd280_0000, 0xd65f_03c0] },
+    CodePatch { addr: 0x184301bb4, expect: &[0xd503_237f], sum: "", words: &[branch(0x184301bb4, 0x1846713d8)] },
+    CodePatch { addr: 0x1846ba540, expect: &[0xd503_237f, 0xa9be_4ff4], sum: "", words: &[0xd280_0000, 0xd65f_03c0] },
     // -[CADisplayMode preferredScale] @3x fixup: mov w9, #2 -> mov w9, #3
-    CodePatch { addr: 0x1_8439_d744, expect: &[0x5280_0049], words: &[0x5280_0069] },
+    CodePatch { addr: 0x1_8439_d744, expect: &[0x5280_0049], sum: "", words: &[0x5280_0069] },
     // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
-    CodePatch { addr: 0x1_8439_d758, expect: &[0x5280_0028, 0x9a88_9508], words: &[0x5280_0068, INSN_NOP] },
+    CodePatch { addr: 0x1_8439_d758, expect: &[0x5280_0028, 0x9a88_9508], sum: "", words: &[0x5280_0068, INSN_NOP] },
 ];
 
 const WATCH_CACHE_UUID: &str = "5d2c3c24243038ad87c8de1e45cab89c";
@@ -184,12 +201,11 @@ fn plain_mappings(b: &[u8]) -> Result<Vec<Mapping>> {
 }
 
 fn apply_slide_v5(b: &mut [u8], m: Mapping) -> Result<usize> {
-    let len = b.len() as u64;
-    if m.sfoff > len {
+    if !m.in_file(b) {
         return Err(errorf!("slide info out of range (mapping at {:#x})", m.addr));
     }
     let s_off = m.sfoff as usize;
-    let s_len = b.len() - s_off;
+    let s_len = m.sfsize;
     if s_len < 24 {
         return Err(errorf!("short slide info (mapping at {:#x})", m.addr));
     }
@@ -199,10 +215,15 @@ fn apply_slide_v5(b: &mut [u8], m: Mapping) -> Result<usize> {
     if version != 5 {
         return Err(errorf!("slide info v{version} not handled (mapping at {:#x})", m.addr));
     }
-    if u64::from(count) * 2 + 24 > s_len as u64 {
+    if page_size == 0 {
+        return Err(errorf!("slide info page size is zero (mapping at {:#x})", m.addr));
+    }
+    if u64::from(count) * 2 + 24 > s_len {
         return Err(errorf!("slide info page table out of range (mapping at {:#x})", m.addr));
     }
     let value_add = u64_le(b, s_off + 16);
+    // A malformed chain must never write through to the next mapping or slide table.
+    let end = m.foff + m.size;
     let mut fixed = 0usize;
     for page in 0..count {
         let start = u16_le(b, s_off + 24 + (page as usize) * 2);
@@ -215,7 +236,7 @@ fn apply_slide_v5(b: &mut [u8], m: Mapping) -> Result<usize> {
             return Err(errorf!("rebase chain out of range (mapping at {:#x})", m.addr));
         };
         loop {
-            if loc > len || len - loc < 8 {
+            if loc > end || end - loc < 8 {
                 return Err(errorf!("rebase chain out of range (mapping at {:#x})", m.addr));
             }
             let raw = u64_le(b, loc as usize);
@@ -282,6 +303,53 @@ const LDR_PRE_INDEX: u32 = 0xf840_0c00; // LDR Xt, [Xn, #imm9]!
 const LDAPR_MASK: u32 = 0x3fff_fc00;
 const LDAPR: u32 = 0x38bf_c000; // LDAPR{B,H} Wt/Xt, [Xn] (size in bits 31:30)
 const LDAR: u32 = 0x08df_fc00; // LDAR{B,H} Wt/Xt, [Xn]
+const BUCKET_LOAD: u32 = 0xa8ff_25b1; // LDP X17, X9, [X13], #-16
+const BUCKET_COMPARE: u32 = 0xeb01_013f; // CMP X9, X1
+const BUCKET_SIGN: u32 = 0xca01_014a; // EOR X10, X10, X1
+const BRANCH_COND_MASK: u32 = 0xff00_001f;
+const BRANCH_NE: u32 = 0x5400_0001; // B.NE label
+const CBZ_X9: u32 = 0xb400_0009; // CBZ X9, label
+
+// empty_slot_check is what the word at off becomes on a host without LSE2, or 0 where it stays.
+// A method cache's entry is 16 bytes (IMP + SEL). libobjc fills an empty entry with STP and
+// objc_msgSend reads it with LDP without a lock: without Armv8.4 LSE2 the two 8-byte halves can
+// tear, reading the new selector with IMP == 0. Replace the dead PAuth discriminator setup
+// (`eor x10, x10, x1`) with `cbz x17, miss`.
+fn empty_slot_check(b: &[u8], off: usize, start: usize, end: usize) -> u32 {
+    if u32_le(b, off) != BUCKET_SIGN
+        || off < start + 12
+        || u32_le(b, off - 12) != BUCKET_LOAD
+        || u32_le(b, off - 8) != BUCKET_COMPARE
+    {
+        return 0;
+    }
+    let target = |at: usize, w: u32| -> Option<usize> {
+        let delta = i64::from(((w << 8) as i32) >> 13) * 4; // imm19
+        usize::try_from((at as i64).checked_add(delta)?).ok()
+    };
+    let bne = u32_le(b, off - 4);
+    if bne & BRANCH_COND_MASK != BRANCH_NE {
+        return 0;
+    }
+    let Some(next) = target(off - 4, bne) else {
+        return 0;
+    };
+    if next < start || next + 4 > end {
+        return 0;
+    }
+    let cbz = u32_le(b, next);
+    if cbz & BRANCH_COND_MASK != CBZ_X9 {
+        return 0;
+    }
+    let Some(miss) = target(next, cbz) else {
+        return 0;
+    };
+    let rel = (miss as i64 - off as i64) >> 2;
+    if !(-(1 << 18)..(1 << 18)).contains(&rel) {
+        return 0;
+    }
+    cbz64(off as u64, 17, miss as u64)
+}
 
 // plain_ldapr is LDAPR's LDAR, or 0 where w is no LDAPR.
 fn plain_ldapr(w: u32) -> u32 {
@@ -435,6 +503,9 @@ fn rewrite_code(b: &mut [u8], m: Mapping, o: Options, tsd: &mut Vec<u64>) -> usi
                         if p == 0 && o.ldar {
                             p = plain_ldapr(w);
                         }
+                        if p == 0 && o.no_lse2 {
+                            p = empty_slot_check(b, off, from, sect_end);
+                        }
                         if p != 0 {
                             put_u32_le(b, off, p);
                             n += 1;
@@ -505,6 +576,12 @@ impl PatchContext {
                         let have = u32_le(b, off + i * 4);
                         if have != w {
                             return Err(errorf!("patch at {:#x}: found {have:#x}, not {w:#x}", p.addr));
+                        }
+                    }
+                    if !p.sum.is_empty() {
+                        let have = hex(&Sha256::digest(&b[off..off + p.words.len() * 4]));
+                        if have != p.sum {
+                            return Err(errorf!("patch at {:#x}: not the code it was made for", p.addr));
                         }
                     }
                     todo.push((p, off));
@@ -618,19 +695,28 @@ pub struct Options {
     pub ldar: bool,
     /// XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth.
     pub no_pauth: bool,
+    /// objc_msgSend checks for an entry read in halves: for a host without LSE2.
+    pub no_lse2: bool,
 }
 
 const AT_HWCAP: u64 = 16;
 const HWCAP_LRCPC: u64 = 1 << 15;
+const HWCAP_USCAT: u64 = 1 << 25;
 const HWCAP_PACA: u64 = 1 << 30;
+
+fn host_options_for(os: &str, arch: &str, hwcap: impl Fn(u64) -> bool) -> Options {
+    let linux = matches!(os, "linux" | "android");
+    let arm64 = arch == "aarch64";
+    Options {
+        ldar: linux && arm64 && !hwcap(HWCAP_LRCPC),
+        no_pauth: linux && arm64 && !hwcap(HWCAP_PACA),
+        no_lse2: linux && arm64 && !hwcap(HWCAP_USCAT),
+    }
+}
 
 /// HostOptions are the options for the machine fwprep runs on.
 pub fn host_options() -> Options {
-    let linux = cfg!(any(target_os = "linux", target_os = "android"));
-    Options {
-        ldar: cfg!(all(target_os = "linux", target_arch = "aarch64")) && !host_hw_cap(HWCAP_LRCPC),
-        no_pauth: linux && cfg!(target_arch = "aarch64") && !host_hw_cap(HWCAP_PACA),
-    }
+    host_options_for(std::env::consts::OS, std::env::consts::ARCH, host_hw_cap)
 }
 
 // host_hw_cap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
@@ -919,8 +1005,59 @@ pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
     write_file_atomic(stamp, WATCH_CACHE_PATCH_VERSION.as_bytes())
 }
 
-// mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
-const MAC_CACHE_PATCH_VERSION: &str = "mac-2\n";
+// mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
+// mac-3: display/cursor prefs; mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
+pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-5\n";
+
+/// Drops only the generated IconServices `store.index` files under `private/var/folders/??/*/C/com.apple.iconservices/`
+/// after upgrading CoreUI's native-size glyph fix. Leaves symlinks and unrelated icon caches untouched.
+pub fn clear_mac_icon_indexes(root: &Path) -> Result<()> {
+    let Some(folders) = crate::identity::real_dir(root, "private/var/folders") else {
+        return Ok(());
+    };
+    let mut first_err: Option<Error> = None;
+    let Ok(buckets) = fs::read_dir(&folders) else {
+        return Ok(());
+    };
+    for bucket in buckets.flatten() {
+        let bname = bucket.file_name();
+        let Some(bstr) = bname.to_str() else { continue };
+        if bstr.chars().count() != 2 {
+            continue;
+        }
+        let bpath = bucket.path();
+        if !bpath.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(subs) = fs::read_dir(&bpath) else { continue };
+        for sub in subs.flatten() {
+            let spath = sub.path();
+            if !spath.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let cdir = spath.join("C");
+            if !cdir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let icondir = cdir.join("com.apple.iconservices");
+            if !icondir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let index = icondir.join("store.index");
+            if index.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                if let Err(err) = remove(&index) {
+                    if !err.is_not_exist() && first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
 
 pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
     if !crate::launchd::is_mac(root) {
@@ -938,13 +1075,23 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
         return Ok(());
     };
     let stamp = root.join("System/Library/Caches/idroid/cache-patches.version");
-    if let Ok(b) = read_file(&stamp) {
-        if b == MAC_CACHE_PATCH_VERSION.as_bytes() {
-            return Ok(());
+    let previous = read_file(&stamp).unwrap_or_default();
+    if previous == MAC_CACHE_PATCH_VERSION.as_bytes() {
+        return Ok(());
+    }
+    let ctx = PatchContext::select_code_patches(&dir);
+    let has_glyph_fix = ctx.patches.iter().any(|p| p.addr == MAC_NATIVE_GLYPH_ADDR);
+    patch_cache_with(&dir, ctx)?;
+    // mac-4 already has the data repairs. The icon-only upgrade need not
+    // rewrite preferences or rebuild the launchd directories a second time.
+    if previous != b"mac-4\n" {
+        crate::macos::repair_macos_data(root)?;
+    }
+    if matches!(previous.as_slice(), b"" | b"mac-1\n" | b"mac-2\n" | b"mac-3\n" | b"mac-4\n") && has_glyph_fix {
+        if let Err(err) = clear_mac_icon_indexes(root) {
+            eprintln!("fwprep: cannot refresh macOS icon indexes: {err}");
         }
     }
-    patch_cache(&dir)?;
-    crate::macos::repair_macos_data(root)?;
     if let Some(parent) = stamp.parent() {
         mkdir_all(parent, 0o755)?;
     }
@@ -990,11 +1137,17 @@ pub fn cache_cmd(args: &[String]) -> Result<()> {
         o.no_pauth,
         "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)",
     );
+    fl.bool(
+        "nolse2",
+        o.no_lse2,
+        "guard objc_msgSend against torn 16-byte reads, for a device without LSE2 (the default on such a device)",
+    );
     fl.parse(args)?;
     let from = fl.get_str("from");
     let patch_only = fl.get_bool("patch-only");
     o.ldar = fl.get_bool("ldar");
     o.no_pauth = fl.get_bool("nopauth");
+    o.no_lse2 = fl.get_bool("nolse2");
     if fl.narg() != 1 || (!from.is_empty() && patch_only) {
         return Err(Error::Usage);
     }
@@ -1014,6 +1167,41 @@ mod tests {
     use super::*;
     use crate::util::testutil::TempDir;
     use crate::util::write_file;
+
+    #[test]
+    fn slide_v5_stays_inside_its_mapping_and_slide_table() {
+        // Both mappings and extra table bytes are inside the file. The first
+        // mapping must never treat any of those neighbouring bytes as its own.
+        let m = Mapping { foff: 32, size: 16, sfoff: 0, sfsize: 26, ..Mapping::default() };
+        let mut file = [0u8; 80];
+        put_u32_le(&mut file, 0, 5);
+        put_u32_le(&mut file, 4, 16);
+        put_u32_le(&mut file, 8, 1);
+        put_u64_le(&mut file, 16, 0x1000);
+        put_u64_le(&mut file, 32, (1 << 52) | 5);
+        put_u64_le(&mut file, 40, (1 << 63) | 12);
+        file[48..].fill(0xff);
+        let mut valid = file;
+        assert_eq!(apply_slide_v5(&mut valid, m).unwrap(), 2);
+        assert_eq!(u64_le(&valid, 32), 0x1005);
+        assert_eq!(u64_le(&valid, 40), 0x100c);
+        for (field, value) in [(4, 0), (8, 2), (24, 9), (24, 16)] {
+            let mut bad = file;
+            put_u32_le(&mut bad, field, value);
+            let before = bad;
+            assert!(apply_slide_v5(&mut bad, m).is_err());
+            assert_eq!(bad, before);
+        }
+        let mut jumped = file;
+        put_u64_le(&mut jumped, 32, 2 << 52);
+        assert!(apply_slide_v5(&mut jumped, m).is_err());
+        assert_eq!(jumped[48..], file[48..]);
+        let mut page = file;
+        put_u32_le(&mut page, 8, 2);
+        put_u32_le(&mut page, 24, u32::from(PAGE_ATTR_NO_REBASE));
+        assert!(apply_slide_v5(&mut page, Mapping { sfsize: 28, ..m }).is_err());
+        assert_eq!(page[32..], file[32..]);
+    }
 
     // Encodings from the assembler (clang -arch arm64e).
     const PAUTH_CASES: &[(&str, u32, u32)] = &[
@@ -1193,17 +1381,17 @@ mod tests {
 
         assert_eq!(rewrite_code(&mut b, m, Options::default(), &mut Vec::new()), 0);
         assert_eq!(read9(&b), unchanged);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }, &mut Vec::new()), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, ..Options::default() }, &mut Vec::new()), 0);
         assert_eq!(read9(&b), unchanged);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 1);
+        assert_eq!(rewrite_code(&mut b, m, Options { no_pauth: true, ..Options::default() }, &mut Vec::new()), 1);
         assert_eq!(read9(&b), stubs);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { no_pauth: true, ..Options::default() }, &mut Vec::new()), 0);
         assert_eq!(read9(&b), stubs);
     }
 
     #[test]
     fn test_rewrite_code_xpaci() {
-        for o in [Options::default(), Options { ldar: false, no_pauth: true }] {
+        for o in [Options::default(), Options { no_pauth: true, ..Options::default() }] {
             let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
             let foff = m.foff as usize;
             put_u32_le(&mut b, foff + 0x1000, 0xdac1_43f1); // xpaci x17
@@ -1220,7 +1408,7 @@ mod tests {
         let foff = m.foff as usize;
         put_u32_le(&mut b, foff + 0x2000, STUB_LOAD);
         put_u32_le(&mut b, foff + 0x2004, STUB_BRANCH);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 2);
+        assert_eq!(rewrite_code(&mut b, m, Options { no_pauth: true, ..Options::default() }, &mut Vec::new()), 2);
         assert_eq!(words(&b, &[foff + 0x2000, foff + 0x2004]), vec![STUB_LOAD, STUB_BRANCH]);
     }
 
@@ -1242,7 +1430,7 @@ mod tests {
 
     #[test]
     fn test_rewrite_code_ldar() {
-        for o in [Options::default(), Options { ldar: true, no_pauth: false }] {
+        for o in [Options::default(), Options { ldar: true, ..Options::default() }] {
             let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
             let foff = m.foff as usize;
             put_u32_le(&mut b, foff + 0x1004, 0xf8bf_c020); // ldapr x0, [x1]
@@ -1255,7 +1443,110 @@ mod tests {
     #[test]
     fn test_rewrite_pauth_keeps_corecrypto() {
         let (mut b, m) = pauth_image("/usr/lib/system/libcorecrypto.dylib");
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }, &mut Vec::new()), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, ..Options::default() }, &mut Vec::new()), 0);
+    }
+
+    #[test]
+    fn test_host_options() {
+        let cases: &[(&str, &str, &str, &[u64], Options)] = &[
+            (
+                "Android without RCpc, PAuth or LSE2",
+                "android",
+                "aarch64",
+                &[],
+                Options { ldar: true, no_pauth: true, no_lse2: true },
+            ),
+            ("Android with all", "android", "aarch64", &[HWCAP_LRCPC, HWCAP_PACA, HWCAP_USCAT], Options::default()),
+            (
+                "Android without RCpc",
+                "android",
+                "aarch64",
+                &[HWCAP_PACA, HWCAP_USCAT],
+                Options { ldar: true, no_pauth: false, no_lse2: false },
+            ),
+            (
+                "Android without PAuth",
+                "android",
+                "aarch64",
+                &[HWCAP_LRCPC, HWCAP_USCAT],
+                Options { ldar: false, no_pauth: true, no_lse2: false },
+            ),
+            (
+                "Android without LSE2",
+                "android",
+                "aarch64",
+                &[HWCAP_LRCPC, HWCAP_PACA],
+                Options { ldar: false, no_pauth: false, no_lse2: true },
+            ),
+            (
+                "Linux without RCpc, PAuth or LSE2",
+                "linux",
+                "aarch64",
+                &[],
+                Options { ldar: true, no_pauth: true, no_lse2: true },
+            ),
+            ("macOS keeps defaults", "macos", "aarch64", &[], Options::default()),
+            ("non-arm64 Android", "android", "x86_64", &[], Options::default()),
+        ];
+        for &(name, os, arch, bits, want) in cases {
+            let got = host_options_for(os, arch, |b| bits.contains(&b));
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_rewrite_method_lookup_empty_slot_check() {
+        let lookup: &[u32] = &[
+            0xa8ff_25b1, //    ldp  x17, x9, [x13], #-16
+            0xeb01_013f, //    cmp  x9, x1
+            0x5400_0081, //    b.ne 1f
+            0xca01_014a, // 2: eor  x10, x10, x1
+            0xca10_014a, //    eor  x10, x10, x16
+            0xd61f_0220, //    br   x17
+            0xb400_0089, // 1: cbz  x9, 3f
+            0xeb0a_01bf, //    cmp  x13, x10
+            0x54ff_ff02, //    b.hs to the ldp
+            0xd503_201f, //    nop
+            0xd503_201f, // 3: the miss
+        ];
+        const EOR: usize = 3;
+        const NEXT: usize = 6;
+        let with = |i: usize, w: u32| -> Vec<u32> {
+            let mut l = lookup.to_vec();
+            l[i] = w;
+            l
+        };
+        let run = |code: &[u32], o: Options| -> (Vec<u32>, usize) {
+            let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
+            let foff = m.foff as usize;
+            put_u64_le(&mut b, foff + 32 + 72 + 40, (code.len() * 4) as u64);
+            for (i, &w) in code.iter().enumerate() {
+                put_u32_le(&mut b, foff + 0x1000 + i * 4, w);
+            }
+            let n = rewrite_code(&mut b, m, o, &mut Vec::new());
+            assert_eq!(rewrite_code(&mut b, m, o, &mut Vec::new()), 0, "second pass must be idempotent");
+            let got = (0..code.len()).map(|i| u32_le(&b, foff + 0x1000 + i * 4)).collect();
+            (got, n)
+        };
+
+        let (got, n) = run(lookup, Options { no_lse2: true, ..Options::default() });
+        assert_eq!(n, 1);
+        assert_eq!(got, with(EOR, 0xb400_00f1)); // cbz x17, 3f
+
+        let unchanged_cases: &[(&str, Vec<u32>, Options)] = &[
+            ("a host with LSE2", lookup.to_vec(), Options { ldar: true, no_pauth: true, no_lse2: false }),
+            ("another load", with(0, 0xa940_2511), Options { no_lse2: true, ..Options::default() }),
+            ("another compare", with(1, 0xeb02_013f), Options { no_lse2: true, ..Options::default() }),
+            ("b.eq", with(2, 0x5400_0080), Options { no_lse2: true, ..Options::default() }),
+            ("b.ne out of the section", with(2, 0x5400_1001), Options { no_lse2: true, ..Options::default() }),
+            ("b.ne before the section", with(2, 0x54ff_f001), Options { no_lse2: true, ..Options::default() }),
+            ("no cbz x9 there", with(NEXT, 0xb400_008a), Options { no_lse2: true, ..Options::default() }),
+            ("the section's start", lookup[EOR..].to_vec(), Options { no_lse2: true, ..Options::default() }),
+        ];
+        for (name, code, o) in unchanged_cases {
+            let (got, n) = run(code, *o);
+            assert_eq!((n, &got), (0, code), "{name}");
+        }
     }
 
     #[test]
@@ -1332,8 +1623,13 @@ mod tests {
     #[test]
     fn test_apply_code_patches() {
         static TEST_PATCHES: &[CodePatch] = &[
-            CodePatch { addr: 0x10040, expect: &[0x1111_1111], words: &[0xaaaa_aaaa] },
-            CodePatch { addr: 0x20040, expect: &[0x2222_2222, 0x3333_3333], words: &[0xbbbb_bbbb, 0xcccc_cccc] },
+            CodePatch { addr: 0x10040, expect: &[0x1111_1111], sum: "", words: &[0xaaaa_aaaa] },
+            CodePatch {
+                addr: 0x20040,
+                expect: &[0x2222_2222, 0x3333_3333],
+                sum: "",
+                words: &[0xbbbb_bbbb, 0xcccc_cccc],
+            },
         ];
         let ctx_with = |uuid: &str| PatchContext {
             patches: TEST_PATCHES,
@@ -1622,5 +1918,79 @@ mod tests {
         assert_eq!(u32_le(&patched, 0x1758), 0x5280_0068);
         assert_eq!(u32_le(&patched, 0x175c), INSN_NOP);
         assert!(!dir.join(RESTORE_FILE).exists(), "preferredScale @3x patch must not be undone for GPU");
+    }
+
+    #[test]
+    fn test_mac5_coreui_glyph_patch_and_clear_icon_indexes() {
+        let _umask_lock = crate::util::testutil::lock_umask();
+        let tmp = TempDir::new();
+        let root = tmp.path();
+
+        // SystemVersion.plist identifying macOS
+        let cs = root.join("System/Library/CoreServices");
+        mkdir_all(&cs, 0o755).unwrap();
+        write_file(
+            cs.join("SystemVersion.plist"),
+            &crate::plistx::marshal_xml(&crate::plistx::dict([("ProductName", crate::plistx::s("macOS"))])).unwrap(),
+            0o644,
+        )
+        .unwrap();
+
+        // Create a macOS cache with MAC_CACHE_UUID and a mapping containing MAC_NATIVE_GLYPH_ADDR
+        // already patched (so sum verification passes without needing Apple's original bytes).
+        let dyld_dir = root.join("System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld");
+        mkdir_all(&dyld_dir, 0o755).unwrap();
+        let uuid_bytes = decode_hex(MAC_CACHE_UUID);
+        let mut b = vec![0u8; 0x3000];
+        b[..15].copy_from_slice(b"dyld_v1  arm64e");
+        b[0x58..0x58 + uuid_bytes.len()].copy_from_slice(&uuid_bytes);
+        const TBL: usize = 0x100;
+        put_u32_le(&mut b, 0x10, TBL as u32);
+        put_u32_le(&mut b, 0x14, 2);
+        // Mapping 0: libmalloc patch
+        put_u64_le(&mut b, TBL, 0x181e8c000);
+        put_u64_le(&mut b, TBL + 8, 0x1000);
+        put_u64_le(&mut b, TBL + 16, 0x1000);
+        put_u32_le(&mut b, 0x100c, 0x3955_6108);
+        // Mapping 1: CoreUI glyph patch (already at patched word 0x5280_001a)
+        put_u64_le(&mut b, TBL + 32, MAC_NATIVE_GLYPH_ADDR & !0xfff);
+        put_u64_le(&mut b, TBL + 40, 0x1000);
+        put_u64_le(&mut b, TBL + 48, 0x2000);
+        let glyph_off = 0x2000 + (MAC_NATIVE_GLYPH_ADDR & 0xfff) as usize;
+        put_u32_le(&mut b, glyph_off, 0x5280_001a);
+        write_file(dyld_dir.join("dyld_shared_cache_arm64e"), &b, 0o555).unwrap();
+        chmod(dyld_dir.join("dyld_shared_cache_arm64e"), 0o555).unwrap();
+
+        // Wrong word at MAC_NATIVE_GLYPH_ADDR must be rejected by the SHA-256 sum check.
+        let mut bad = b.clone();
+        put_u32_le(&mut bad, glyph_off, 0xdead_beef);
+        let ctx = PatchContext::select_code_patches(&dyld_dir);
+        assert!(ctx.apply_code_patches(&mut bad).is_err());
+
+        // Seed IconServices store.index + unrelated file + symlink to verify clear_mac_icon_indexes.
+        let icon_dir = root.join("private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.iconservices");
+        mkdir_all(&icon_dir, 0o755).unwrap();
+        let store_index = icon_dir.join("store.index");
+        let other_file = icon_dir.join("store.data");
+        write_file(&store_index, b"old-index", 0o644).unwrap();
+        write_file(&other_file, b"keep-data", 0o644).unwrap();
+        // Stamp at mac-4 so mac-5 upgrade skips repair_macos_data and clears store.index.
+        let stamp_path = root.join("System/Library/Caches/idroid/cache-patches.version");
+        mkdir_all(stamp_path.parent().unwrap(), 0o755).unwrap();
+        write_file(&stamp_path, b"mac-4\n", 0o644).unwrap();
+
+        refresh_mac_cache_patches(root).unwrap();
+
+        assert_eq!(read_file(&stamp_path).unwrap(), MAC_CACHE_PATCH_VERSION.as_bytes());
+        assert!(!store_index.exists(), "store.index must be cleared on mac-5 upgrade");
+        assert!(other_file.exists(), "unrelated icon store files must be preserved");
+        let after = read_file(dyld_dir.join("dyld_shared_cache_arm64e")).unwrap();
+        assert_eq!(u32_le(&after, 0x100c), 0x5280_0008);
+        assert_eq!(u32_le(&after, glyph_off), 0x5280_001a);
+
+        // Recreating store.index and re-running refresh is a no-op once stamped mac-5.
+        write_file(&store_index, b"rebuilt", 0o644).unwrap();
+        refresh_mac_cache_patches(root).unwrap();
+        assert_eq!(read_file(&store_index).unwrap(), b"rebuilt");
     }
 }

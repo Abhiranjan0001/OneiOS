@@ -4,6 +4,11 @@ For native [service staging](sapd.md), an overlay prepared with `--disable-sapd`
 keeps the service off even if OneOS has a separately downloaded kit beside the image.
 An explicit launchd opt-out also continues to take precedence.
 
+The [native registry refresh](port-handoff/fwprep.md) clears stale MobileGestalt
+answers for both the mobile account and the SystemGroup containers. It leaves
+regenerated caches on subsequent boots and preserves valid customised V54 services
+during the cache-only migration.
+
 Native V54 camera preparation and sync keep the microphone presets and stereo
 support for iDroidAudio's 48 kHz input. Its two channels contain the same mono
 samples. The profile therefore omits cinematic array processing for this input.
@@ -38,6 +43,13 @@ the gallery. The downloadable metadata stays in place.
 
 Owner: userland. Code: `userland/`. Date: 2026-11-11.
 
+The [December 21 iDroid guest sources](https://github.com/tiann/iDroid/tree/2ec513e1/guest)
+move encoder registration into the camera provider. OneiOS removes that constructor and
+its header when adapting the provider. The native VideoToolbox service already handles
+AVC and HEVC for Camera and screen capture. The separate Android panel's `camera.sock`
+and its `H264H7.videoencoder` plug-in have no peer here. The signed installer includes
+[the orientation retry](https://github.com/tiann/iDroid/commit/b40e40fc).
+
 **State: run on the real root and booted on the PC; nothing has run on the phone.** `oneios-tool build image` with
 the hook builds the image set of 24A446 from the real images, and the hosted kernel boots that set under
 qemu-aarch64 to launchd and about 120 processes. In that boot launchd applies the daemon policy (section 10 has
@@ -50,6 +62,33 @@ What this part does: it takes Apple's iOS 27.0.1 system for iPhone18,2 (24A446) 
 everything around it so that launchd, backboardd and SpringBoard come up under OneiOS's kernel on the
 Galaxy S24 Ultra: which daemons run, the preferences of the first boot, the iPhone identity and display the
 booter must present, where our own programs and the Metal plugin go, and how they are trusted.
+
+Stopped-root preparation reclaims the [previous boot's retired directories](port-handoff/fwprep.md#retired-boot-directories)
+that launchd moved aside. The current temporary directories remain in service.
+
+The [Mac Shortcuts agents](port-handoff/fwprep.md#mac-shortcuts) run on demand
+now that a sandboxed process cannot enumerate its compiled profile cache.
+The [Mac registry](port-handoff/fwprep.md#mac-volume-identifiers) uses
+36-character synthetic APFS volume UUIDs and repairs older generated values.
+
+The [legacy iPhone 14 GB locale](port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile)
+updates only the stock MPUX3 sales region. V54 keeps its configured identity.
+Separate [Mac defaults](port-handoff/fwprep.md#mac-desktop-preferences) open Finder at home,
+point Safari at its Cryptex and keep a wallpaper tap from moving the windows away.
+
+## Screen recording
+
+A stopped V54 refresh repairs missing stock `replayd`, `airplayd` and
+`avconferenced` Mach listeners [from the saved cache](port-handoff/fwprep.md#screen-service-repair).
+They remain available on demand. Customized jobs and explicit disables stay in place.
+
+The [ReplayKit update](https://github.com/tiann/iDroid/commit/2b1227b2)
+defaults SDR recordings to H.264. In
+`/private/var/preferences/FeatureFlags/Domain/ReplayKit.plist` it adds
+`recordingHEVC` with `Enabled` false only if that key is missing. An explicit
+true selects HEVC again. Camera recording and AirPlay negotiate their own codec.
+The update retains other settings and skips malformed files and symbolic links.
+[Host checks and phone validation steps](port-handoff/fwprep.md#replaykit-recording-on-updated-roots).
 
 ## 1. How to run it
 
@@ -645,6 +684,11 @@ xnuhost ... --set scale=2                              # one run, over the image
 | `/chosen display-scale`, `/product artwork-scale-factor`, `/chosen/xnuhost display-*`, boot argument `offline-legacy-unit-scale=N` | xnuhost (`docs/booter.md` 2.8) | MobileGestalt, the framebuffer driver |
 | `/chosen text-fixups` (scale 3, build 24A446, 24B156 or 24C69) | xnuhost | the kernel, for QuartzCore |
 
+The iKernel iOS launch now passes the hosted S24 Ultra logical layout explicitly as `--phone-display 1179x2556@3`
+(393x852 points). This sets iOS's backing scale independently of the physical KMS scanout mode, so the GPU can still
+scan out at 1440x3120 while the interface uses the same comfortable scale as the hosted engine. The macOS iKernel
+launch does not receive this iOS layout.
+
 Width and height are not a setting: xnuhost takes them from the panel, and the profile's `[display]` (1440x3120,
 120 Hz) is what it finds on this phone. An image built before this change has `main-screen-width=1320` in its
 seed's `identity.expect`: rebuild the image set, or `oneios-mg` reports the difference. `out/image/24A446` has
@@ -857,6 +901,17 @@ registration cache. On first install it adds the icon to compatible saved Home
 Screen layouts. Later updates leave the user's placement alone. During a firmware
 upgrade the same work runs against the migrated copy of Data. The original
 installation stays available for rollback. Host-tested only.
+
+When a first boot creates the Home Screen layout after guest preparation,
+`oneios-tool phone ikernel companion --allow-treble` reports the saved location
+and checks for the system bundle and a matching `OneiOS.app` bundle container.
+With iOS stopped, `--pin out/ikernel/guest` can add the verified system companion
+to a new last page. See [the reversible procedure](building.md#native-companion-icon).
+This leaves the app's signature, entitlements, installation type and registration
+unchanged. A visible icon or a container alone cannot establish a user install.
+The guest build uses system entitlements including `platform-application` and
+`com.apple.private.security.no-container`. A user install requires an appropriate
+user build and provisioning.
 
 | Helper | Job |
 |---|---|
@@ -1430,6 +1485,28 @@ financed retained their process IDs across an 84.7 second AOD cycle. Neither Boo
 watchdog kill recurred in the first four minutes. The log showed no NFC retry loop.
 This does not establish payment or account functionality.
 
+## Persistent icon recovery
+
+For persistent placeholders or the same icon on unrelated apps, return to One UI.
+Use matching host and staged Android tools. Run `oneios-tool phone ikernel rebuild-icons`
+once on a stopped, verified V54 root and switch normally. The command takes the
+preparation lock and moves the complete `com.apple.IconsCache` directory, index
+and bitmaps together, from
+`private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches`
+to `/data/local/tmp/oneios/icon-recovery/com.apple.IconsCache`. It refuses linked
+paths, a custom root, interrupted firmware selection and an existing backup.
+It leaves SpringBoard layouts, installed apps and GPU access untouched. Check
+the affected icons after the next unlocked launch and again after a restart.
+
+To roll back while stopped, run `oneios-tool phone ikernel rebuild-icons --restore`.
+If iOS has already built a replacement this exchanges the two directories, so
+the printed backup then holds the replacement. Keep that directory until the
+restored cache is verified. This adapts [iDroid #4126](https://github.com/tiann/iDroid/commit/2a991cbc)
+without its one-boot GPU restriction. A denied `iconservicesagent` device previously
+left OneiOS with missing icons. The Linux phone suite passed 288 tests, four
+ignored, including backup collision, atomic rollback, symlinks and unknown roots.
+Host tested only, no claim that every rendering issue is a stale cache.
+
 ## Ambient clock recovery
 
 Boot 29 on the S24 Ultra (24B156) recorded 38 PosterBoard assertions in ambient role setup.
@@ -1525,6 +1602,31 @@ The system Camera app still receives a processed still from the ISP and
 controls the encoded photo. This does not publish an Apple ProRAW format,
 implement an Apple sensor driver or enable Apple Neural Engine processing.
 
+### Native phone artwork
+
+The V54 firmware kit retains the original 3x product metadata on disk. In
+memory, the 720x1560 at 2x conventional-notch mode uses artwork subtype 2340
+and scale 2. The radius descriptor uses 75 pixels at scale 2. This keeps
+the native backing size and touch axes while supplying UIKit with a screen
+shape for the 360x780-point grid. The setting leaves the saved icon order
+and widget positions alone. See [the boot settings](booter.md).
+
+### Native GPS daemon selection
+
+On the Mi A3 GSI with iOS 27.3 (`24C69`), the Android GNSS HAL lookup failed.
+The stock `gpsd` tried to find Apple SPI hardware and asserted twice in
+`GnssHalCommSpi.cpp` about eleven seconds apart. When xnuhost supplies a nonempty
+`--gnss-socket` path, iKernel now runs the installed executable
+`/usr/libexec/ikernel-gpsd` for launchd's `/usr/libexec/gpsd` request even if
+the socket is absent. The stock file and launchd job stay intact. Without a
+configured path, automatic discovery still requires an existing socket.
+
+The [guest bridge](../userland/ikernel-gpsd/ikernel-gpsd.m) waits for a CoreGPS
+`START` request before opening [the GNSS device](hardware.md#native-gnss-availability).
+Host tests passed with `runtime/ikernel/test-host.sh --bin ikernel -- gnss`.
+On a phone, check for `ikernel-gpsd: listening on Mach service com.apple.gpsd`
+and no repeated SPI assertion. A listening daemon alone does not confirm a location fix.
+
 ### Native cellular call services
 
 On iPhone18,2 24B156, WirelessRadioManagerd retried roughly every 15 seconds
@@ -1557,7 +1659,6 @@ stock and prepared 24B156 launchd caches retain BackBoard's
 `com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)
 is in ikernel. It leaves CallKit listeners and cellular policy intact and
 requires no further launchd migration on an already synced root.
-
 ### DeviceConfiguration services
 
 The V54 iPhone launchd migration restores com.apple.deviceconfigurationd
@@ -1572,3 +1673,11 @@ its audio presets survive when the installed driver has the input FIFO.
 The wide camera gains supported 4:3 MultiCam formats. The profile clears
 unsupported vision data delivery in device and common settings.
 [Camera setup](building.md#6-on-the-phone) covers updating existing roots.
+
+### Native setup preferences after migration
+
+On a freshly prepared Mi A3 test root, the setup migrator left only the two-element
+`lastPrepareLaunchSentinel` value. For this specific state, stop the guest and run
+`oneios-tool phone ikernel repair-setup-seed --allow-treble`. The command backs up
+the original, keeps the sentinel and reapplies the installer defaults. It refuses a
+domain with additional keys. The backup path is printed on success.

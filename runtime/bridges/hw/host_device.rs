@@ -10,9 +10,8 @@
 //!     (bionic's property area; or a getprop dump given as a file: tests, a PC replaying a phone)
 //!   and as fallbacks /sys/devices/soc0/machine, /sys/devices/soc0/soc_id (logged only) and /proc/device-tree/compatible
 //!     (under a root folder that tests replace)
-//! and matches, in this order: a model prefix (ro.product.model), a codename (ro.product.device), the SoC (ro.soc.model,
-//! then soc0's machine), the platform (ro.board.platform), the device tree's compatible list. The first entry that
-//! matches wins. No match: no entry (today's defaults) and a line that says the phone is unknown and what was read.
+//! Match by model prefix and codename first. Unlisted phones with a full Android identity get an untested
+//! automatic profile. Only incomplete identities fall through to SoC, platform and device tree matches.
 //!
 //! Precedence (xnuhost's config; the ctl tools likewise): an explicit setting (the command line, the image set's
 //! xnuhost.conf, an environment variable that is set) > the entry's default > the built-in default.
@@ -71,6 +70,378 @@ pub struct HostFacts {
     pub props: bool,
 }
 
+/// Inferred physical form factor for an unlisted phone's automatic profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormFactor {
+    Slab,
+    FoldBook,
+    FoldFlip,
+}
+
+impl FormFactor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FormFactor::Slab => "slab",
+            FormFactor::FoldBook => "fold-book",
+            FormFactor::FoldFlip => "fold-flip",
+        }
+    }
+}
+
+/// Ephemeral defaults and non-personal hardware snapshot for an identified Android phone without a table row.
+/// A GPU node is evidence for probing, never evidence of a working 3D session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomaticProfile {
+    pub form_factor: FormFactor,
+    pub base: Option<&'static HostDevice>,
+    pub base_by: &'static str,
+    pub gpu_probe: &'static str,
+    pub udmabuf: bool,
+    pub panel: Option<(u32, u32)>,
+    pub primary_drm_card: Option<String>,
+    pub panels: Vec<String>,
+    pub backend: super::hw_backend::Backend,
+    pub ram_mib: Option<u32>,
+    pub cpu_isa: super::treble::CpuIsaInfo,
+    pub backlight: Option<String>,
+    pub wifi: Option<String>,
+    pub touch: Vec<String>,
+    pub soc: String,
+    pub platform: String,
+}
+
+/// Sanitizes an arbitrary hardware property/node name into a safe single-word `[A-Za-z0-9._-]` token.
+fn sanitize_token(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for b in raw.trim().bytes() {
+        if out.len() >= max_len {
+            break;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(char::from(b));
+            prev_dash = b == b'-';
+        } else if b.is_ascii_whitespace() && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn parse_panel_mode(mode: &str) -> Option<(u32, u32)> {
+    let s = mode.trim();
+    let w_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    if w_len == 0 {
+        return None;
+    }
+    let rest = s[w_len..].strip_prefix('x').or_else(|| s[w_len..].strip_prefix('X'))?;
+    let w = s[..w_len].parse::<u32>().ok()?;
+    let h_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if h_len == 0 {
+        return None;
+    }
+    let h_digits = &rest[..h_len];
+    let suffix = &rest[h_len..];
+    let h = if h_digits.len() > 4 {
+        let lower_suffix = suffix.to_ascii_lowercase();
+        let is_exynos_suffix =
+            lower_suffix.starts_with("hs") || lower_suffix.starts_with("cmd") || lower_suffix.starts_with("vi");
+        if !is_exynos_suffix {
+            return None;
+        }
+        let mut parsed = None;
+        for hz in ["144", "120", "90", "60"] {
+            if let Some(stripped) = h_digits.strip_suffix(hz) {
+                if (3..=4).contains(&stripped.len()) {
+                    if let Ok(val) = stripped.parse::<u32>() {
+                        if (240..=8192).contains(&val) {
+                            parsed = Some(val);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        parsed?
+    } else {
+        if !suffix.is_empty()
+            && !matches!(
+                suffix.as_bytes()[0].to_ascii_lowercase(),
+                b'x' | b'@' | b'p' | b'i' | b'c' | b'v' | b'h' | b'r' | b'_' | b'-' | b' '
+            )
+        {
+            return None;
+        }
+        h_digits.parse::<u32>().ok()?
+    };
+    ((240..=8192).contains(&w) && (240..=8192).contains(&h)).then_some((w, h))
+}
+
+fn is_near_square_inner(w: u32, h: u32) -> bool {
+    let lo = u64::from(w.min(h));
+    let hi = u64::from(w.max(h));
+    lo >= 1200 && lo * 100 >= hi * 72
+}
+
+fn matches_samsung_fold_codename(device: &str, lead: u8) -> bool {
+    let b = device.trim().as_bytes();
+    b.len() == 3
+        && b[0].eq_ignore_ascii_case(&lead)
+        && b[1].is_ascii_digit()
+        && matches!(b[2].to_ascii_lowercase(), b'q'..=b's')
+}
+
+fn is_samsung_host(facts: &HostFacts) -> bool {
+    facts.model.get(..3).is_some_and(|p| {
+        p.eq_ignore_ascii_case("SM-") || p.eq_ignore_ascii_case("SC-") || p.eq_ignore_ascii_case("SCG")
+    }) || facts.soc_manufacturer.eq_ignore_ascii_case("Samsung")
+}
+
+fn infer_form_factor(facts: &HostFacts, cards: &[super::treble::DrmCardInfo]) -> FormFactor {
+    if facts.model.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("SM-F9"))
+        || matches_samsung_fold_codename(&facts.device, b'q')
+    {
+        return FormFactor::FoldBook;
+    }
+    if facts.model.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("SM-F7"))
+        || matches_samsung_fold_codename(&facts.device, b'b')
+    {
+        return FormFactor::FoldFlip;
+    }
+    let parsed: Vec<(u32, u32)> = cards.iter().filter_map(|c| parse_panel_mode(&c.mode)).collect();
+    if cards.len() >= 2 {
+        if parsed.iter().any(|&(w, h)| is_near_square_inner(w, h)) {
+            return FormFactor::FoldBook;
+        }
+        return FormFactor::FoldFlip;
+    }
+    if let Some(&(w, h)) = parsed.first() {
+        if is_near_square_inner(w, h) {
+            return FormFactor::FoldBook;
+        }
+    }
+    FormFactor::Slab
+}
+
+fn table_form_factor(dev: &HostDevice) -> FormFactor {
+    if dev.name.starts_with("galaxy-fold") {
+        FormFactor::FoldBook
+    } else if dev.name.starts_with("galaxy-flip") {
+        FormFactor::FoldFlip
+    } else {
+        FormFactor::Slab
+    }
+}
+
+fn matches_soc_or_platform(dev: &HostDevice, facts: &HostFacts) -> bool {
+    let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
+    any_case(dev.socs, &facts.soc_model)
+        || any_case(dev.socs, &facts.machine)
+        || any_case(dev.platforms, &facts.platform)
+        || (!facts.compatible.is_empty()
+            && (dev.socs.iter().any(|n| compatible_has(&facts.compatible, n))
+                || dev.platforms.iter().any(|n| compatible_has(&facts.compatible, n))))
+}
+
+/// Picks the closest structural reference row from `TABLE` for an unlisted phone without copying any device-specific
+/// policy (`takeover`, `gpu=2d`, `clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or
+/// brightness caps).
+fn similar_base(facts: &HostFacts, form_factor: FormFactor) -> (Option<&'static HostDevice>, &'static str) {
+    // 1. Same form factor AND matching SoC/platform (newest matching foldable, flagship-first for slabs).
+    let exact_ff_soc = match form_factor {
+        FormFactor::FoldBook | FormFactor::FoldFlip => {
+            TABLE.iter().rev().find(|d| table_form_factor(d) == form_factor && matches_soc_or_platform(d, facts))
+        }
+        FormFactor::Slab => {
+            TABLE.iter().find(|d| table_form_factor(d) == FormFactor::Slab && matches_soc_or_platform(d, facts))
+        }
+    };
+    if let Some(dev) = exact_ff_soc {
+        return (Some(dev), "form-factor+soc");
+    }
+    // 2. Samsung foldables: newest Samsung foldable of the same form factor (e.g. Fold8 -> galaxy-fold7).
+    if matches!(form_factor, FormFactor::FoldBook | FormFactor::FoldFlip) && is_samsung_host(facts) {
+        if let Some(dev) =
+            TABLE.iter().rev().find(|d| table_form_factor(d) == form_factor && d.name.starts_with("galaxy-"))
+        {
+            return (Some(dev), "fold-family");
+        }
+    }
+    // 3. Same SoC/platform across the table (flagship rows appear first in TABLE).
+    if let Some(dev) = TABLE.iter().find(|d| matches_soc_or_platform(d, facts)) {
+        return (Some(dev), "soc");
+    }
+    // 4. Non-Samsung foldables: newest foldable of that form factor.
+    if matches!(form_factor, FormFactor::FoldBook | FormFactor::FoldFlip) {
+        if let Some(dev) = TABLE.iter().rev().find(|d| table_form_factor(d) == form_factor) {
+            return (Some(dev), "form-factor");
+        }
+    }
+    (None, "none")
+}
+
+impl AutomaticProfile {
+    /// Returns ONLY safe portable defaults for an automatic profile (never inheriting `takeover: true`, `gpu=2d`,
+    /// `clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps).
+    pub fn safe_config_defaults(&self) -> Vec<String> {
+        let mut out = vec![format!("hw-backend={}", self.backend.name())];
+        let non_card0 = self.primary_drm_card.as_deref().is_some_and(|p| p != "/dev/dri/card0");
+        if non_card0 || self.gpu_probe == "drm-amdgpu" {
+            out.push("hw-backend-display=treble".to_owned());
+        }
+        out.push("hw-backend-haptics=treble".to_owned());
+        out.push("hw-backend-fallback=1".to_owned());
+        if let Some((w, h)) = self.panel {
+            out.push(format!("panel-fallback={w}x{h}"));
+        } else if let Some(pf) =
+            self.base.and_then(|b| b.config.iter().find(|pair| pair.starts_with("panel-fallback=")))
+        {
+            out.push((*pf).to_owned());
+        }
+        if self.base.is_some_and(|b| b.config.contains(&"sensors-hz=20")) {
+            out.push("sensors-hz=20".to_owned());
+        }
+        if self.base.is_some_and(|b| b.config.contains(&"ram-session-reserve=2048M")) {
+            out.push("ram-session-reserve=2048M".to_owned());
+        }
+        out
+    }
+
+    /// Compact single-word `key=value` debug tokens for `xnuhost --host-info`, `xnuhost.log`, and tracker/issue reports.
+    /// Strictly non-personal and bounded to 323 bytes so the full `host-info:` line always fits within 400 bytes.
+    pub fn summary(&self) -> String {
+        const SUMMARY_BUDGET: usize = 323;
+        let panel = self.panel.map_or_else(|| "unknown".to_owned(), |(w, h)| format!("{w}x{h}"));
+        let base_name = self.base.map_or("none", |b| b.name);
+        let udmabuf = if self.udmabuf { "yes" } else { "no" };
+        let mut out = format!(
+            "form-factor={} base={} base-by={} gpu-probe={} udmabuf={} panel={} backend={} haptics=treble",
+            self.form_factor.as_str(),
+            base_name,
+            self.base_by,
+            self.gpu_probe,
+            udmabuf,
+            panel,
+            self.backend.name()
+        );
+        let mut push_opt = |token: String| -> bool {
+            if out.len() + 1 + token.len() <= SUMMARY_BUDGET {
+                out.push(' ');
+                out.push_str(&token);
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(mib) = self.ram_mib {
+            push_opt(format!("ram-mib={mib}"));
+        }
+        if let Some(isa) = self.cpu_isa.short_token() {
+            push_opt(format!("isa={isa}"));
+        }
+        if !self.soc.is_empty() {
+            push_opt(format!("soc={}", self.soc));
+        }
+        if !self.platform.is_empty() {
+            push_opt(format!("platform={}", self.platform));
+        }
+        if !self.panels.is_empty() {
+            let joined = self.panels.iter().take(2).cloned().collect::<Vec<_>>().join(",");
+            if !push_opt(format!("panels={joined}")) {
+                push_opt(format!("panels={}", self.panels[0]));
+            }
+        }
+        if let Some(ref bl) = self.backlight {
+            push_opt(format!("backlight={bl}"));
+        }
+        if let Some(ref wifi) = self.wifi {
+            push_opt(format!("wifi={wifi}"));
+        }
+        if !self.touch.is_empty() {
+            let joined = self.touch.iter().take(2).cloned().collect::<Vec<_>>().join(",");
+            if !push_opt(format!("touch={joined}")) {
+                push_opt(format!("touch={}", self.touch[0]));
+            }
+        }
+        out
+    }
+}
+
+impl HostFacts {
+    fn identified(&self) -> bool {
+        [&self.model, &self.device].iter().all(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown"))
+    }
+
+    /// Call only for the unmatched result of host_choose. host-device=none
+    /// clears the facts so it never probes /dev or sysfs here.
+    pub fn automatic_profile(&self, root: &str) -> Option<AutomaticProfile> {
+        use super::treble;
+        if !self.props || !self.identified() {
+            return None;
+        }
+        let gpu = treble::probe_gpu(root, &Default::default());
+        let cards = treble::discover_drm_cards(root);
+        let primary_drm_card = cards.first().map(|card| card.card_path.clone());
+        let panel = cards.first().and_then(|card| parse_panel_mode(&card.mode));
+        let panels: Vec<String> = cards
+            .iter()
+            .take(4)
+            .map(|card| {
+                let short_conn = card
+                    .connector
+                    .strip_prefix("card")
+                    .and_then(|rest| rest.split_once('-'))
+                    .map_or(card.connector.as_str(), |(_, tail)| tail);
+                let conn_tok = sanitize_token(short_conn, 16);
+                let mode_tok = sanitize_token(&card.mode, 16);
+                let mode_str = if mode_tok.is_empty() { "unknown" } else { mode_tok.as_str() };
+                format!("{conn_tok}:{mode_str}")
+            })
+            .collect();
+        let form_factor = infer_form_factor(self, &cards);
+        let (base, base_by) = similar_base(self, form_factor);
+        let cpu_isa = treble::probe_cpu_isa(root);
+        let touch = treble::discover_touch_names(root);
+        let meminfo_path = std::path::PathBuf::from(format!("{root}/proc/meminfo"));
+        let ram_mib = xh_core::fs::meminfo_value(&meminfo_path, "MemTotal")
+            .and_then(|bytes| u32::try_from(bytes >> 20).ok())
+            .filter(|&m| m > 0);
+        let backlight = treble::discover_backlight(root).and_then(|node| {
+            let name = node.brightness_path.parent()?.file_name()?.to_str()?;
+            let clean = sanitize_token(name, 24);
+            (!clean.is_empty()).then(|| format!("{clean}:{}", node.max_brightness))
+        });
+        let wifi = treble::discover_wifi_iface(root).map(|w| sanitize_token(&w, 16)).filter(|w| !w.is_empty());
+        let raw_soc = if !self.soc_model.is_empty() { &self.soc_model } else { &self.machine };
+        let soc = sanitize_token(raw_soc, 24);
+        let platform = sanitize_token(&self.platform, 24);
+        Some(AutomaticProfile {
+            form_factor,
+            base,
+            base_by,
+            // The hosted backend's "software-2d" means no familiar device
+            // node. iKernel may still find hardware via the system Vulkan ICD.
+            gpu_probe: if matches!(gpu.accel, treble::GpuAccel::Software2d) { "unknown" } else { gpu.accel.name() },
+            udmabuf: gpu.udmabuf,
+            panel,
+            primary_drm_card,
+            panels,
+            backend: treble::resolve_auto_backend(self, None),
+            ram_mib,
+            cpu_isa,
+            backlight,
+            wifi,
+            touch,
+            soc,
+            platform,
+        })
+    }
+}
+
 const NONE: &[&str] = &[];
 
 // ---- the table ------------------------------------------------------------------------------------------------------
@@ -82,11 +453,11 @@ const NONE: &[&str] = &[];
 //   - the home device (the S24 Ultra) defaults pen=auto, encoder=auto, session-mode=takeover, ONEIOS_CPU_FAST_FIRST=1,
 //     and ONEIOS_CPU_PIN_CORE_CTL=1 (Boot11 A/B-proved 2026-12-06);
 //   - takeover: true allows session-mode=takeover on S23/S24/S25/S26 Snapdragon Galaxy flagships (docs/booter.md 2.9d);
-//     explicit session-mode=hosted still opts out cleanly, and non-matching/unknown/Treble/Exynos rows keep hosted;
+//     automatic profiles require iKernel takeover and never receive a tested flag;
 //   - a value the docs mark unverified on that phone is not set (today's default is the conservative one) and is said
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
-// a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
+// A SoC or platform is a fallback only when the Android phone identity is incomplete.
 static TABLE: [HostDevice; 23] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
@@ -97,7 +468,7 @@ static TABLE: [HostDevice; 23] = [
     // ro.product.vendor.model=SM-S928U [F per the OneOS fork's public issue 128]): nothing here reads either, so it is
     // matched by its own ro.product.model. e3q and SM8650 on the U, U1, W, N and 0 [I] (one hardware family; only the B
     // has booted iOS). The Japanese ones (SC-52E, SCG26) are not SM-S928 and their codename is [U]: they
-    // get this entry by their SoC (SM8650, the SoC's entry), which has no defaults either.
+    // need the matching codename if the phone reports a full identity.
     // takeover: session-mode=takeover is allowed and default on S24 Ultra (docs/booter.md 2.9d; explicit
     // session-mode=hosted still overrides cleanly, and bench / --no-input runs stay hosted).
     // config (2026-11-28, updated 2026-12-11): full GPU/CPU ramping on usage while keeping thermals in check —
@@ -713,8 +1084,11 @@ static TABLE: [HostDevice; 23] = [
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
-    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550 / Adreno 740). Experimental profile-only entry (not phone-booted);
-    // QHD+ 1440x3088@120 panel and S Pen digitizer, takeover: false until phone-verified.
+    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550 / Adreno 740), profiles/host-galaxy-s23-ultra-sm8550.toml, issue #531.
+    // [F] SM-S918U1 (dm3q, Android 17 S918U1UEU8GZIF, kernel 5.15.197-android13, 1440x3088@120 Hz QHD+ panel, S Pen)
+    // booted iOS 27.3 (24C69) in iKernel (runtime 0.1.114) with Home Screen, display, touch, and hardware GPU
+    // acceleration verified at 120 Hz. Keep takeover: false until post-0.1.114 App Store stability and clean return
+    // to One UI are confirmed.
     HostDevice {
         name: "galaxy-s23-ultra",
         label: "Galaxy S23 Ultra (SM-S918, SM8550)",
@@ -1095,6 +1469,12 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     if let Some(e) = candidates().find(|e| any_case(e.devices, &f.device)) {
         return Some((e, format!("ro.product.device={}", f.device)));
     }
+    // A different phone with the same chip must not inherit a tested
+    // takeover, clocks, pen or thermal policy. Keep the board-only fallback
+    // for hosts without Android identity.
+    if f.identified() {
+        return None;
+    }
     for e in candidates() {
         for soc in e.socs {
             if !f.soc_model.is_empty() && soc.eq_ignore_ascii_case(&f.soc_model) {
@@ -1166,6 +1546,10 @@ pub fn host_choose(
     };
     let f = host_read(props_file, root).map_err(|_| format!("cannot read the property file {props_file}"))?;
     if let Some(e) = named {
+        // This experimental row uses device-specific display workarounds, so even a forced profile must match.
+        if e.name == "galaxy-s24-exynos" && host_match(&f).is_none_or(|(matched, _)| matched.name != e.name) {
+            return Err("galaxy-s24-exynos needs SM-S921B / e1s / s5e9945".to_owned());
+        }
         return Ok((Some(e), f, format!("host-device={} (forced)", e.name)));
     }
     Ok(match host_match(&f) {
@@ -1232,7 +1616,18 @@ pub fn host_tool(hw: &mut HwSettings) -> Result<(Option<&'static HostDevice>, St
                 }
                 haptics_default = true;
             }
-            if haptics_default {
+            if let Some(profile) = f.automatic_profile(&var("ONEIOS_HOST_ROOT")) {
+                if hw.all == super::hw_backend::Backend::Unset {
+                    hw.all = profile.backend;
+                }
+                if hw.one[super::hw_backend::Bridge::Display as usize] == super::hw_backend::Backend::Unset
+                    && (profile.primary_drm_card.as_deref().is_some_and(|p| p != "/dev/dri/card0")
+                        || profile.gpu_probe == "drm-amdgpu")
+                {
+                    hw.one[super::hw_backend::Bridge::Display as usize] = super::hw_backend::Backend::Treble;
+                }
+                format!("host: automatic (untested), {}; read: {}", profile.summary(), host_describe(&f))
+            } else if haptics_default {
                 format!(
                     "host: unknown phone ({}): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1",
                     host_describe(&f)
@@ -1332,6 +1727,20 @@ mod tests {
         }
         let s24 = host_match(&facts("SM-S921B", "e1s", "erd9945", "s5e9945")).map(|(r, _)| r.name);
         assert_eq!(s24, Some("galaxy-s24-exynos"));
+        for (model, device, soc) in [
+            ("SM-S921B", "e1s", ""),
+            ("SM-S921B", "e1s", "SM8650"),
+            ("SM-S921B", "r12s", "s5e9945"),
+            ("SM-S921B/DS", "e1s", "s5e9945"),
+            ("", "e1s", "s5e9945"),
+            ("SM-S926B", "e2s", "s5e9945"),
+            ("SM-S731B", "r13s", "s5e9945"),
+        ] {
+            assert_ne!(
+                host_match(&facts(model, device, "erd9945", soc)).map(|(r, _)| r.name),
+                Some("galaxy-s24-exynos")
+            );
+        }
         // SoC/machine/DT fallbacks alone must never pick galaxy-s25-fe.
         let dt_only = HostFacts { compatible: "samsung,s5e9945,samsung,erd9945".to_owned(), ..Default::default() };
         assert!(host_match(&dt_only).is_none());
@@ -1353,5 +1762,85 @@ mod tests {
         // Conflicting SoC with r13s codename must also not select galaxy-s25-fe.
         let mixed = host_match(&facts("SM-S731B", "r13s", "s5e8855", "s5e8855")).map(|(r, _)| r.name);
         assert_ne!(mixed, Some("galaxy-s25-fe"));
+    }
+
+    #[test]
+    fn s23_ultra_matches_and_keeps_takeover_off() {
+        let (row, why) = host_match(&facts("SM-S918U1", "dm3q", "kalama", "SM8550")).expect("S23 Ultra must match");
+        assert_eq!(row.name, "galaxy-s23-ultra");
+        assert_eq!(why, "ro.product.model=SM-S918U1");
+        assert!(!row.takeover);
+        assert!(row.config.contains(&"panel-fallback=1440x3088@120"));
+        assert!(row.config.contains(&"pen=auto"));
+    }
+
+    #[test]
+    fn parse_panel_mode_handles_real_android_drm_sysfs_modes() {
+        for (raw, want) in [
+            ("1080x2340", Some((1080, 2340))),
+            ("1440x3120", Some((1440, 3120))),
+            ("2504x2256", Some((2504, 2256))),
+            ("1080x2340x120xvi", Some((1080, 2340))),
+            ("1080x2340x120xcm", Some((1080, 2340))),
+            ("1848x2448x120xvi", Some((1848, 2448))),
+            ("1260x2800x60cmd", Some((1260, 2800))),
+            ("1280x2800x60cmd", Some((1280, 2800))),
+            ("1280x2772x120vid", Some((1280, 2772))),
+            ("1080x2340120hs", Some((1080, 2340))),
+            ("1080x240090hs", Some((1080, 2400))),
+            ("1080x2340@120hs", Some((1080, 2340))),
+            ("1080x234060hs", Some((1080, 2340))),
+            ("1080x2340144hs", Some((1080, 2340))),
+            ("1080x2340120cmd", Some((1080, 2340))),
+            ("1080x2340120vi", Some((1080, 2340))),
+            ("1920x1080p60", Some((1920, 1080))),
+            ("1920x1080i", Some((1920, 1080))),
+            ("1080x2340c60", Some((1080, 2340))),
+            ("1080x2340v120", Some((1080, 2340))),
+            ("  1080x2340x120xvi\n", Some((1080, 2340))),
+            // Out-of-range or malformed modes must still be rejected.
+            ("8193x10000", None),
+            ("1080x10000", None),
+            ("1080x2340120", None),
+            ("1080x234099hs", None),
+            ("100x200", None),
+            ("0x0", None),
+            ("", None),
+            ("1080x", None),
+            ("x2340", None),
+            ("1080x2340?bad", None),
+        ] {
+            assert_eq!(parse_panel_mode(raw), want, "mode {raw:?}");
+        }
+    }
+
+    #[test]
+    fn automatic_profile_emits_treble_display_on_exynos_or_non_card0() {
+        let base_profile = AutomaticProfile {
+            form_factor: FormFactor::Slab,
+            base: None,
+            base_by: "none",
+            gpu_probe: "kgsl-adreno",
+            udmabuf: true,
+            panel: Some((1080, 2340)),
+            primary_drm_card: Some("/dev/dri/card0".to_owned()),
+            panels: vec!["DSI-1:1080x2340".to_owned()],
+            backend: super::super::hw_backend::Backend::Samsung,
+            ram_mib: Some(8192),
+            cpu_isa: super::super::treble::CpuIsaInfo::default(),
+            backlight: None,
+            wifi: None,
+            touch: Vec::new(),
+            soc: "SM8650".to_owned(),
+            platform: "pineapple".to_owned(),
+        };
+        assert!(!base_profile.safe_config_defaults().contains(&"hw-backend-display=treble".to_owned()));
+
+        let non_card0 =
+            AutomaticProfile { primary_drm_card: Some("/dev/dri/card1".to_owned()), ..base_profile.clone() };
+        assert!(non_card0.safe_config_defaults().contains(&"hw-backend-display=treble".to_owned()));
+
+        let exynos_amdgpu = AutomaticProfile { gpu_probe: "drm-amdgpu", ..base_profile };
+        assert!(exynos_amdgpu.safe_config_defaults().contains(&"hw-backend-display=treble".to_owned()));
     }
 }
