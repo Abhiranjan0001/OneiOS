@@ -5,9 +5,9 @@
 //! files. The layouts are the ones apfs-fuse reads, and every compressed file of the 24A446 SystemOS and AppOS
 //! images comes out as apfs-fuse gives it (tools/oneios-tool/README.md "The APFS reader").
 //!
-//! Decoders, all libraries: `flate2` (zlib), `lzfse_rust` (LZFSE), `zbitmap` (LZBITMAP). A decmpfs LZVN stream
-//! is a bare LZVN payload; lzfse_rust decodes LZVN only as a `bvxn` block of an LZFSE stream, so the payload is
-//! given that block's 12-byte header and the stream's end mark: no LZVN decoder of our own.
+//! Decoders: `flate2` (zlib), `lzvn-core` (LZVN), `lzfse_rust` (LZFSE), and `zbitmap` (LZBITMAP). APFS LZVN
+//! chunks can have trailing padding after the end opcode, so use the length-tolerant raw decoder rather than
+//! wrapping them in an LZFSE stream (whose decoder rejects that padding).
 
 use std::io::Read;
 
@@ -57,27 +57,6 @@ fn lzfse_into(src: &[u8], out: &mut Vec<u8>, dec: &mut Option<lzfse_rust::LzfseD
     Ok(())
 }
 
-/// A bare LZVN payload, as one `bvxn` block of an LZFSE stream.
-fn lzvn_into(
-    src: &[u8],
-    want: usize,
-    out: &mut Vec<u8>,
-    dec: &mut Option<lzfse_rust::LzfseDecoder>,
-    stream: &mut Vec<u8>,
-) -> Result<(), String> {
-    stream.clear();
-    stream.reserve(src.len() + 16);
-    stream.extend_from_slice(b"bvxn");
-    stream.extend_from_slice(&(want as u32).to_le_bytes());
-    stream.extend_from_slice(&(src.len() as u32).to_le_bytes());
-    stream.extend_from_slice(src);
-    stream.extend_from_slice(b"bvx$");
-    dec.get_or_insert_with(lzfse_rust::LzfseDecoder::default)
-        .decode_bytes(stream, out)
-        .map_err(|e| format!("LZVN: {e}"))?;
-    Ok(())
-}
-
 /// Decode one piece (the inline data, or a chunk of the resource fork) of `want` plain bytes directly into `out`.
 fn piece_into(
     kind: u32,
@@ -85,7 +64,6 @@ fn piece_into(
     want: usize,
     out: &mut Vec<u8>,
     dec: &mut Option<lzfse_rust::LzfseDecoder>,
-    lzvn_buf: &mut Vec<u8>,
 ) -> Result<(), String> {
     let first = *src.first().ok_or("an empty piece")?;
     let base = out.len();
@@ -95,7 +73,7 @@ fn piece_into(
         4 if first & 0x0f == 0x0f => out.extend_from_slice(&src[1..]),
         3 | 4 => return Err(format!("zlib data starts with {first:#04x}")),
         7 | 8 if first == 0x06 => out.extend_from_slice(&src[1..]),
-        7 | 8 => lzvn_into(src, want, out, dec, lzvn_buf)?,
+        7 | 8 => out.extend_from_slice(&lzvn::decode(src, want).map_err(|e| format!("LZVN: {e}"))?),
         9 | 10 => out.extend_from_slice(&src[1..]),
         11 | 12 => lzfse_into(src, out, dec)?,
         13 | 14 if first == 0xff => out.extend_from_slice(&src[1..]),
@@ -134,13 +112,12 @@ pub fn decode(attr: &[u8], fork: impl FnOnce() -> Result<Vec<u8>, String>) -> Re
     let (kind, size) = header(attr).ok_or("the decmpfs attribute has no fpmc header")?;
     let size = usize::try_from(size).map_err(|_| "the plain size does not fit")?;
     let mut dec = None;
-    let mut lzvn_buf = Vec::new();
     if !in_resource_fork(kind) {
         if size == 0 {
             return Ok(Vec::new());
         }
         let mut out = Vec::with_capacity(size);
-        piece_into(kind, &attr[16..], size, &mut out, &mut dec, &mut lzvn_buf)?;
+        piece_into(kind, &attr[16..], size, &mut out, &mut dec)?;
         return Ok(out);
     }
     let fork = fork()?;
@@ -151,7 +128,7 @@ pub fn decode(attr: &[u8], fork: impl FnOnce() -> Result<Vec<u8>, String>) -> Re
         let (start, len) =
             chunk_place(kind, &fork, k).ok_or_else(|| format!("the resource fork has no chunk {k} of {chunks}"))?;
         let src = fork.get(start..start + len).ok_or_else(|| format!("chunk {k} is outside the resource fork"))?;
-        piece_into(kind, src, want, &mut out, &mut dec, &mut lzvn_buf).map_err(|e| format!("chunk {k}: {e}"))?;
+        piece_into(kind, src, want, &mut out, &mut dec).map_err(|e| format!("chunk {k}: {e}"))?;
     }
     Ok(out)
 }
@@ -161,13 +138,12 @@ pub fn verify(attr: &[u8], fork: Option<&[u8]>) -> Result<(), String> {
     let (kind, size) = header(attr).ok_or("the decmpfs attribute has no fpmc header")?;
     let size = usize::try_from(size).map_err(|_| "the plain size does not fit")?;
     let mut dec = None;
-    let mut lzvn_buf = Vec::new();
     let mut scratch = Vec::with_capacity(size.min(CHUNK));
     if !in_resource_fork(kind) {
         if size == 0 {
             return Ok(());
         }
-        return piece_into(kind, &attr[16..], size, &mut scratch, &mut dec, &mut lzvn_buf);
+        return piece_into(kind, &attr[16..], size, &mut scratch, &mut dec);
     }
     let fork = fork.ok_or_else(|| "no resource fork".to_string())?;
     let chunks = size.div_ceil(CHUNK);
@@ -177,7 +153,7 @@ pub fn verify(attr: &[u8], fork: Option<&[u8]>) -> Result<(), String> {
             chunk_place(kind, fork, k).ok_or_else(|| format!("the resource fork has no chunk {k} of {chunks}"))?;
         let src = fork.get(start..start + len).ok_or_else(|| format!("chunk {k} is outside the resource fork"))?;
         scratch.clear();
-        piece_into(kind, src, want, &mut scratch, &mut dec, &mut lzvn_buf).map_err(|e| format!("chunk {k}: {e}"))?;
+        piece_into(kind, src, want, &mut scratch, &mut dec).map_err(|e| format!("chunk {k}: {e}"))?;
     }
     Ok(())
 }

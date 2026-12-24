@@ -213,6 +213,10 @@ The fork's boot screen (z 2,000,000,000) ends when a helper in `control/display.
 posted` (or `layer up` after `session/ready`); the helper's layer (z 2,147,483,646, opaque) is above it. The
 helper does not re-create its layer at a display off or on: iOS's display off is a black frame on the same layer, so
 once the helper has posted, the boot screen shows through only when no helper runs.
+For `engine=ikernel` with `display=drm`, the switch instead initializes the same root-owned status files and xnuhost
+draws the boot progress directly through KMS. It updates from the feeder's bounded progress and status records until
+the first guest DMA-BUF flip succeeds. This path does not start the SurfaceControl renderer, whose composer is stopped
+for DRM takeover; hosted sessions keep the SurfaceControl behavior below.
 **Since 2026-11-15 both markers mean "iOS shows something"** (the fix of the black screen between the boot screen
 and the Apple logo, phone, main 3233fed): `session/ready` comes at the guest's first frame of its own that is not
 all black (below, "Ready signal"), and a helper started with `--session` posts nothing, so logs no `first frame

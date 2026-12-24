@@ -12,6 +12,8 @@
 //!    the signalfd and the graceful timer (supervisor::wait).
 //! 6. The end, always: every descendant killed and reaped, the panel given back, the exit code (supervisor.rs).
 
+use std::ffi::CString;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -139,6 +141,7 @@ pub fn gpu_host_argv(
     turn: u32,
     driver: Option<&str>,
     frame_hint: bool,
+    scanout_mode: Option<(u32, u32)>,
     adapt: bool,
 ) -> Vec<String> {
     let mut argv = vec![
@@ -154,6 +157,10 @@ pub fn gpu_host_argv(
     if turn != 0 {
         argv.push("--scanout-turn".into());
         argv.push(turn.to_string());
+    }
+    if let Some((width, height)) = scanout_mode {
+        argv.push("--scanout-mode".into());
+        argv.push(format!("{width}x{height}"));
     }
     if let Some(dir) = driver.filter(|d| !d.is_empty()) {
         argv.push("--driver".into());
@@ -651,6 +658,7 @@ pub fn main(config: &Config) -> i32 {
     }
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
+    start_boot_splash_monitor();
     let explicit_ppi = s.was_set("ikernel-ppi").then_some(s.ppi);
     let mut plan = guest_display_plan(width, height, hz, config.panel_rotate, guest_os, s.panel, explicit_ppi);
     let panel = plan.panel;
@@ -846,7 +854,13 @@ pub fn main(config: &Config) -> i32 {
         config,
         &policy,
         &signals,
-        ChildrenPlan { guest_os, display: plan, gpu_engine: resolved_gpu.engine, sapd: sapd.is_some() },
+        ChildrenPlan {
+            guest_os,
+            display: plan,
+            scanout_mode: (width, height),
+            gpu_engine: resolved_gpu.engine,
+            sapd: sapd.is_some(),
+        },
         &bridge,
     );
     drop(usb_mux);
@@ -860,6 +874,108 @@ pub fn main(config: &Config) -> i32 {
     }
     display::close();
     code
+}
+
+/// Watches the root-owned OneiOS switch status directory and updates the KMS boot frame until the guest presents its
+/// first DMA-BUF. The directory is fixed by the switcher; each read is no-follow and capped at 128 bytes.
+fn start_boot_splash_monitor() {
+    let Some(dir) = std::env::var_os("ONEIOS_BOOT_STATUS_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else { return };
+    if !dir.is_absolute() || !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != 0 {
+        return;
+    }
+    let _ = display::boot_splash_begin(1, 12, 0, "Starting iKernel");
+    let _ = std::thread::Builder::new().name("xh-ik-boot-status".into()).spawn(move || {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else { return };
+        if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != 0 {
+            return;
+        }
+        let Ok(path) = CString::new(dir.as_os_str().as_encoded_bytes()) else { return };
+        // SAFETY: path is a NUL-terminated absolute directory path; the fd is owned by this thread.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return;
+        }
+        // SAFETY: fd and path remain valid for the duration of this watcher.
+        let watch = unsafe {
+            libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB)
+        };
+        if watch < 0 {
+            // SAFETY: closes the inotify fd owned above.
+            unsafe { libc::close(fd) };
+            return;
+        }
+        if let Some((step, steps, fraction, status)) = read_boot_progress(&dir) {
+            let _ = display::boot_splash_update(step, steps, fraction, &status);
+        }
+        let mut buf = [0u8; 1024];
+        while display::boot_splash_active() {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // Bounded 1 s wait also notices guest takeover if the final progress rename races its first frame.
+            // SAFETY: pfd is a valid one-element poll array.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 1000) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            // SAFETY: buf is writable and fd is nonblocking; EAGAIN is harmless.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                continue;
+            }
+            if let Some((step, steps, fraction, status)) = read_boot_progress(&dir) {
+                let _ = display::boot_splash_update(step, steps, fraction, &status);
+            }
+        }
+        // SAFETY: closes the inotify fd owned above.
+        unsafe { libc::close(fd) };
+    });
+}
+
+fn read_boot_progress(dir: &Path) -> Option<(u32, u32, u32, String)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("progress");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != 0 || meta.len() > 128 {
+        return None;
+    }
+    let file =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).ok()?;
+    let mut text = String::new();
+    file.take(129).read_to_string(&mut text).ok()?;
+    let mut fields = text.split_whitespace();
+    let step = fields.next()?.parse::<u32>().ok()?;
+    let steps = fields.next()?.parse::<u32>().ok()?;
+    let fraction = fields.next()?.parse::<f32>().ok()?;
+    if fields.next().is_some() || steps == 0 || steps > 99 || step == 0 || step > steps || !fraction.is_finite() {
+        return None;
+    }
+    let overall = ((step.saturating_sub(1) as f32 + fraction.clamp(0.0, 1.0)) / steps as f32) * 1000.0;
+    let status_path = dir.join("status");
+    let status_meta = std::fs::symlink_metadata(&status_path).ok()?;
+    if !status_meta.is_file()
+        || status_meta.file_type().is_symlink()
+        || status_meta.uid() != 0
+        || status_meta.len() > 128
+    {
+        return None;
+    }
+    let status_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(status_path)
+        .ok()?;
+    let mut status = String::new();
+    status_file.take(129).read_to_string(&mut status).ok()?;
+    let status: String = status.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(36).collect();
+    Some((step, steps, overall as u32, status))
 }
 
 fn configure_hw_backends(hw: &onebridges::hw::HwSettings) {
@@ -938,6 +1054,7 @@ fn wire_panel_color_with(panel: &super::panel::Panel, apply: impl Fn(Option<[f32
 struct ChildrenPlan {
     guest_os: GuestOs,
     display: GuestDisplayPlan,
+    scanout_mode: (u32, u32),
     gpu_engine: GpuEngine,
     sapd: bool,
 }
@@ -949,7 +1066,7 @@ fn run_children(
     children: ChildrenPlan,
     bridge: &Arc<Bridge>,
 ) -> i32 {
-    let ChildrenPlan { guest_os, display: plan, gpu_engine, sapd } = children;
+    let ChildrenPlan { guest_os, display: plan, scanout_mode, gpu_engine, sapd } = children;
     let panel = plan.panel;
     let turn = plan.scanout_turn;
     let b = Arc::clone(bridge);
@@ -974,7 +1091,9 @@ fn run_children(
     if gpu_engine == GpuEngine::Reims {
         if let Some(path) = s.gpu_host() {
             let gpu_driver = s.gpu_driver();
-            let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"), s.gpu_adapt);
+            let output_mode = (guest_os == GuestOs::MacOs).then_some(scanout_mode);
+            let argv =
+                gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"), output_mode, s.gpu_adapt);
             let mut gpu_base = env.clone();
             let profile = config.host.as_ref().map_or("", |h| h.0.name);
             if profile == "xiaomi-mi-a3" && standalone {
@@ -1337,7 +1456,7 @@ mod tests {
             assert_eq!(size(guest_panel(s24, *rotate)), (1440, 3120, 120, 0));
         }
         let (panel, turn) = guest_panel(fold, PanelRotate::R270);
-        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true, false).join(" ");
+        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true, None, false).join(" ");
         assert!(argv.contains("--mode 1812x2176 --scanout-turn 270 "), "{argv}");
     }
 
@@ -1356,7 +1475,15 @@ mod tests {
                 touch_rotate: 270,
             }
         );
-        let gpu_argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", s24_mac.panel, s24_mac.scanout_turn, None, true, false);
+        let gpu_argv = gpu_host_argv(
+            "/rt/bin/ikernel-gpuhost",
+            s24_mac.panel,
+            s24_mac.scanout_turn,
+            None,
+            true,
+            Some((1440, 3120)),
+            false,
+        );
         assert!(gpu_argv.join(" ").contains("--mode 2560x1182 --scanout-turn 270 "));
 
         // Explicit panel-rotate=90 and panel-rotate=0 on macOS portrait panel.
@@ -1419,22 +1546,22 @@ mod tests {
     #[test]
     fn gpu_host_command_line() {
         let panel = Panel { width: 1440, height: 3120, hz: 120 };
-        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true, false);
+        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true, None, false);
         assert_eq!(
             a.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
         );
-        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), true, false);
+        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), true, None, false);
         assert_eq!(
             with_driver.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --driver /rt/lib @oneios-ikernel-gpu"
         );
-        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), false, false);
+        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), false, None, false);
         assert_eq!(
             no_hint.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint --driver /rt/lib @oneios-ikernel-gpu"
         );
-        let with_adapt = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true, true);
+        let with_adapt = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true, None, true);
         assert_eq!(
             with_adapt.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --adapt @oneios-ikernel-gpu"

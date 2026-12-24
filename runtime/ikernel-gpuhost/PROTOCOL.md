@@ -59,7 +59,7 @@ out of the buffer's native handle (its first fd) and sends it once.
 
 | Field | Value on the S24 Ultra (1440x3120 @ 120 Hz) |
 |---|---|
-| width, height | the panel's mode as the GPU host was given it (`--mode 1440x3120`) |
+| width, height | the allocated scanout-window mode: rotated guest mode by default, or `--scanout-mode WxH` when supplied |
 | fourcc | `DRM_FORMAT_ABGR8888` (`"AB24"`) for gralloc RGBA8 or `DRM_FORMAT_XBGR8888` (`"XB24"`) for RGBX8, or `DRM_FORMAT_ABGR2101010` (`"AB30"`) for negotiated direct-window RGB10A2. The receiver prefers the opaque XB24 alias of AB24 on the primary plane. |
 | stride | bytes per row (gralloc's stride in pixels x 4) |
 | offset | byte offset of the first pixel in the dma-buf (0 for Qualcomm's gralloc) |
@@ -219,8 +219,12 @@ a release fence).
 ## The GPU host's switches for it
 
 ```
-ikernel-gpuhost [-v] --scanout SOCKET [--mode WxH] [--scanout-images N] [--scanout-modifier HEX] GPU-SOCKET
+ikernel-gpuhost [-v] --scanout SOCKET [--mode WxH] [--scanout-mode WxH] [--scanout-images N] [--scanout-modifier HEX] GPU-SOCKET
 ```
+
+`--mode WxH` sets the guest's virtual display. `--scanout-mode WxH` independently sets the GPU window and DMA-BUF
+dimensions sent to xnuhost; it is used on macOS iKernel boots to render directly at the panel's KMS size and avoid
+requiring scaling support from the physical display pipes.
 
 `--display RELAY` (iDroid's Android app link) stays available; `--scanout` and `--display` are exclusive. The
 GPU host's log lines for the link start with `the scanout:`; once a second while frames flow:

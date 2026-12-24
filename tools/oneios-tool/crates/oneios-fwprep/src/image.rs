@@ -889,7 +889,6 @@ fn decmpfs_piece(
     out: &mut Vec<u8>,
     zlib: &mut Option<flate2::Decompress>,
     dec: &mut Option<lzfse_rust::LzfseDecoder>,
-    lzvn_buf: &mut Vec<u8>,
 ) -> Result<()> {
     let first = *src.first().ok_or_else(|| errorf!("decmpfs: empty piece"))?;
     let base = out.len();
@@ -902,16 +901,8 @@ fn decmpfs_piece(
         3 | 4 => return Err(errorf!("decmpfs: zlib data starts with {first:#04x}")),
         7 | 8 if first == 0x06 => out.extend_from_slice(&src[1..]),
         7 | 8 => {
-            lzvn_buf.clear();
-            lzvn_buf.reserve(src.len() + 16);
-            lzvn_buf.extend_from_slice(b"bvxn");
-            lzvn_buf.extend_from_slice(&(want as u32).to_le_bytes());
-            lzvn_buf.extend_from_slice(&(src.len() as u32).to_le_bytes());
-            lzvn_buf.extend_from_slice(src);
-            lzvn_buf.extend_from_slice(b"bvx$");
-            dec.get_or_insert_with(lzfse_rust::LzfseDecoder::default)
-                .decode_bytes(lzvn_buf, out)
-                .map_err(|e| errorf!("decmpfs LZVN: {e}"))?;
+            let decoded = lzvn::decode(src, want).map_err(|e| errorf!("decmpfs LZVN: {e}"))?;
+            out.extend_from_slice(&decoded);
         }
         9 | 10 => out.extend_from_slice(&src[1..]),
         11 | 12 => {
@@ -940,10 +931,9 @@ fn decmpfs_stream(attr: &[u8], fork: Option<&[u8]>, out: &mut impl Write, counte
     }
     let mut zlib = None;
     let mut dec = None;
-    let mut lzvn_buf = Vec::new();
     let mut scratch = Vec::with_capacity(size.min(DECMPFS_CHUNK) + 1);
     if !decmpfs_in_resource_fork(kind) {
-        decmpfs_piece(kind, &attr[16..], size, &mut scratch, &mut zlib, &mut dec, &mut lzvn_buf)?;
+        decmpfs_piece(kind, &attr[16..], size, &mut scratch, &mut zlib, &mut dec)?;
         out.write_all(&scratch).map_err(|e| Error::msg(errno_text(&e)))?;
         counter.fetch_add(scratch.len() as i64, Ordering::Relaxed);
         return Ok(());
@@ -956,7 +946,7 @@ fn decmpfs_stream(attr: &[u8], fork: Option<&[u8]>, out: &mut impl Write, counte
             decmpfs_chunk_place(kind, fork, k).ok_or_else(|| errorf!("decmpfs: missing chunk {k} of {chunks}"))?;
         let src = fork.get(start..start + len).ok_or_else(|| errorf!("decmpfs: chunk {k} out of range"))?;
         scratch.clear();
-        decmpfs_piece(kind, src, want, &mut scratch, &mut zlib, &mut dec, &mut lzvn_buf)?;
+        decmpfs_piece(kind, src, want, &mut scratch, &mut zlib, &mut dec)?;
         out.write_all(&scratch).map_err(|e| Error::msg(errno_text(&e)))?;
         counter.fetch_add(scratch.len() as i64, Ordering::Relaxed);
     }
