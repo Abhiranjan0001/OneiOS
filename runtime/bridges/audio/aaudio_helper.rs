@@ -91,6 +91,13 @@
 //! room for carried PCM on reopen. The fallback is logged; after it no open asks for MMAP again. An MMAP stream whose
 //! requestStart fails (a HAL without a route for it) is opened again on 3 at once, in the same way.
 //!
+//! The speaker's open off the receive loop (#551): it runs on an `audio-open` thread; the loop waits for it up to
+//! ONEIOS_AUDIO_OPEN_WAIT_MS (500), then goes on reading xnuhost (the newest 250 ms kept for the stream) and takes the
+//! stream when it returns. A NO_SERVICE, DISCONNECTED or TIMEOUT failure is tried again with a backoff (OpenRetry),
+//! only once servicemanager has media.audio_flinger and media.audio_policy; MMAP is skipped while media.aaudio is
+//! missing. Periods with no stream are counted (one line per 10 s). The `audio services:` line at the start says which
+//! services are registered.
+//!
 //! And a guard: every thread of the process is checked after each start and every 10 s, and one found SCHED_FIFO or
 //! SCHED_RR is set back to SCHED_OTHER (logged).
 //!
@@ -114,6 +121,7 @@
 #[path = "speaker_handoff.rs"]
 mod speaker_handoff;
 
+use super::backend::{RejectSummary, RejectTally};
 use super::idle::NativeIdle;
 use super::proto::{
     AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_NATIVE_LEVEL_PCM, AU_PCM, AU_PREPARE_INPUT, AU_PROBE, AU_START,
@@ -122,8 +130,8 @@ use super::proto::{
 use crate::proto::Wire;
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use xh_core::sys::{errno, strerror};
@@ -134,6 +142,88 @@ pub const AAUDIO_OK: i32 = 0;
 /// AAUDIO_ERROR_DISCONNECTED (aaudio/AAudio.h): route change, preemption, or HAL disconnect.
 /// A disconnected stream never recovers and must be closed and reopened.
 pub const AAUDIO_ERROR_DISCONNECTED: i32 = -899;
+/// AAUDIO_ERROR_TIMEOUT (aaudio/AAudio.h).
+pub const AAUDIO_ERROR_TIMEOUT: i32 = -885;
+/// AAUDIO_ERROR_NO_SERVICE (aaudio/AAudio.h): audioserver's services did not answer (#551: Android takeover on phones
+/// whose audioserver had not registered them yet).
+pub const AAUDIO_ERROR_NO_SERVICE: i32 = -881;
+
+/// An open that failed this way is tried again (#551): the services come up later, a route comes back.
+pub fn open_error_retryable(rc: i32) -> bool {
+    matches!(rc, AAUDIO_ERROR_NO_SERVICE | AAUDIO_ERROR_DISCONNECTED | AAUDIO_ERROR_TIMEOUT)
+}
+
+/// audioserver's services in servicemanager (AServiceManager_checkService: a lookup that never waits), #551.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioServices {
+    pub flinger: bool,
+    pub policy: bool,
+    /// AAudio's MMAP service (audioserver registers it only where MMAP is configured).
+    pub aaudio: bool,
+}
+
+/// The names, in [`AudioServices`]'s order.
+pub const AUDIO_SERVICE_NAMES: [&str; 3] = ["media.audio_flinger", "media.audio_policy", "media.aaudio"];
+
+impl AudioServices {
+    /// What any stream needs: AudioFlinger and the audio policy. A stream opened before they are registered waits
+    /// inside libaudioclient's lookups, then fails with AAUDIO_ERROR_NO_SERVICE (#551).
+    pub fn ready(&self) -> bool {
+        self.flinger && self.policy
+    }
+
+    /// "media.audio_flinger registered, media.audio_policy missing, media.aaudio missing"
+    pub fn line(&self) -> String {
+        let mut out = String::new();
+        for (name, there) in AUDIO_SERVICE_NAMES.iter().zip([self.flinger, self.policy, self.aaudio]) {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(name);
+            out.push_str(if there { " registered" } else { " missing" });
+        }
+        out
+    }
+}
+
+/// When the speaker's open is tried again after a retryable failure (#551): 0.5 s, then twice as long each time, at
+/// most 30 s; and while the services it needs are not registered, no open at all (it would only wait inside AAudio):
+/// a look every [`OpenRetry::SERVICES_S`] instead, and the open as soon as they are there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OpenRetry {
+    /// Failed opens so far.
+    pub failures: u32,
+    /// When the next try is due (CLOCK_MONOTONIC, s).
+    pub next_at: f64,
+}
+
+impl OpenRetry {
+    pub const FIRST_S: f64 = 0.5;
+    pub const MAX_S: f64 = 30.0;
+    pub const SERVICES_S: f64 = 1.0;
+
+    /// An open failed at `now`: the delay until the next try (s).
+    pub fn failed(&mut self, now: f64) -> f64 {
+        let delay = (Self::FIRST_S * f64::from(1u32 << self.failures.min(16))).min(Self::MAX_S);
+        self.failures += 1;
+        self.next_at = now + delay;
+        delay
+    }
+
+    /// Whether to open at `now`, given what servicemanager says (None: not known, the open goes ahead). A due try that
+    /// finds the services missing waits [`OpenRetry::SERVICES_S`] and looks again, without opening.
+    pub fn due(&mut self, now: f64, services: Option<AudioServices>) -> bool {
+        if now < self.next_at {
+            return false;
+        }
+        if services.is_some_and(|s| !s.ready()) {
+            self.next_at = now + Self::SERVICES_S;
+            return false;
+        }
+        true
+    }
+}
+
 pub const PERF_NONE: i32 = 10;
 pub const PERF_POWER_SAVING: i32 = 11;
 pub const PERF_LOW_LATENCY: i32 = 12;
@@ -231,6 +321,11 @@ pub trait AAudio: Send + Sync {
     /// initStreamVolume(STREAM_MUSIC, 0, steps), steps AudioService's (ro.config.media_vol_steps, else 15): (status,
     /// steps). Only when [`VolumeCalls::init`].
     fn init_volume(&self) -> (i32, i32);
+    /// Which of audioserver's services servicemanager has (a check that never waits); None: not known (the lookup is
+    /// missing), and the helper then opens as before.
+    fn audio_services(&self) -> Option<AudioServices> {
+        None
+    }
 }
 
 /// One AAudio stream; every call may come from any thread (AAudio's own rules).
@@ -310,6 +405,44 @@ struct MicOpen {
     open_ms: u64,
     start_ms: u64,
 }
+
+/// What a speaker open on its own thread gives back (#551).
+struct OpenDone {
+    stream: Option<Arc<dyn AStream>>,
+    /// AAudio's result when it failed (0: no result known).
+    rc: i32,
+    ms: u64,
+}
+
+/// The speaker's open off the receive loop and its retries (#551). `gen` moves at each START and STOP of the speaker:
+/// an open that returns for an older number is closed (or taken over when the same stream is wanted again).
+#[derive(Default)]
+struct OutOpen {
+    /// The open in flight on its thread.
+    rx: Option<mpsc::Receiver<OpenDone>>,
+    /// The number, rate, channels and prefill of the open in flight.
+    flight: (u64, u32, u32, bool),
+    /// When it began (CLOCK_MONOTONIC, s), and whether the receive loop already said it went on without it.
+    since: f64,
+    /// What the receive loop wants open: rate, channels, prefill, passthrough (None: nothing).
+    want: Option<(u32, u32, bool, bool)>,
+    gen: u64,
+    /// After a retryable failure: when to open again.
+    retry: Option<OpenRetry>,
+    /// The services were missing at the last due try (said once per change).
+    waiting_services: bool,
+}
+
+enum OutOpened {
+    Ready(Arc<dyn AStream>),
+    /// Still in AAudio: the receive loop takes it when it returns.
+    Pending,
+    Failed,
+}
+
+/// While the speaker's open is pending, the receive loop keeps the newest guest periods up to this long in the ring
+/// (what a socket of a blocked loop used to hold); older ones are dropped and counted (#551).
+const PENDING_HOLD_MS: u32 = 250;
 
 pub const fn frames_ms(f: u32) -> u32 {
     (f as u64 * 1000 / RATE as u64) as u32
@@ -449,6 +582,11 @@ pub struct Settings {
     /// the host table sets it: there a stream started underfilled took 480 of 576 frames and never moved FramesRead
     /// or gave a timestamp (YMGPwcca/OneiOS 7cf70ce7, 4dd7242c). Native MMAP also prefills at START.
     pub probe_prefill: bool,
+    /// ONEIOS_AUDIO_OPEN_WAIT_MS (default 500, 0..5000): how long the receive loop waits for the speaker's open (it runs
+    /// on its own thread) before it goes on reading xnuhost's periods and takes the stream when the open returns (#551:
+    /// an open that sat 30 s to minutes in AAudio with audioserver's services missing filled the socket, and xnuhost
+    /// rejected every period).
+    pub open_wait_ms: u32,
 }
 
 fn env_ms(name: &str, fallback: u32, low: u32, high: u32) -> u32 {
@@ -481,6 +619,7 @@ impl Settings {
             native_mic: std::env::var("ONEIOS_MODE").as_deref() == Ok("ikernel"),
             mic_linger_s: env_ms("ONEIOS_AUDIO_MIC_LINGER_S", 60, 0, 600),
             probe_prefill: env_ms("ONEIOS_AUDIO_PROBE_PREFILL", 0, 0, 1) == 1,
+            open_wait_ms: env_ms("ONEIOS_AUDIO_OPEN_WAIT_MS", 500, 0, 5000),
         }
     }
 }
@@ -913,6 +1052,12 @@ pub struct Helper {
     in_linger: AtomicBool,
     /// When the current linger began (CLOCK_MONOTONIC, s).
     in_linger_since: Mutex<f64>,
+    /// The speaker's open off the receive loop and its retries (#551). Only the receive loop changes it.
+    out_open: Mutex<OutOpen>,
+    /// The last AAudio result of a failed speaker open or start (0: none), for the retry's choice.
+    out_open_rc: AtomicI32,
+    /// Speaker periods that found no stream (its open pending or failed), counted: one line per 10 s (#551).
+    out_dropped: Mutex<RejectTally>,
 }
 
 impl Drop for Helper {
@@ -1231,6 +1376,9 @@ impl Helper {
             in_wanted: AtomicBool::new(false),
             in_linger: AtomicBool::new(false),
             in_linger_since: Mutex::new(0.0),
+            out_open: Mutex::new(OutOpen::default()),
+            out_open_rc: AtomicI32::new(0),
+            out_dropped: Mutex::new(RejectTally::new(10.0)),
         })
     }
 
@@ -1242,6 +1390,11 @@ impl Helper {
     /// Whether the speaker's and the microphone's streams are open.
     pub fn streams_open(&self) -> (bool, bool) {
         (locked(&self.out).is_some(), locked(&self.inp).is_some())
+    }
+
+    /// Speaker frames that found no stream and were dropped (#551).
+    pub fn out_dropped_frames(&self) -> u64 {
+        locked(&self.out_dropped).total_frames()
     }
 
     /// The output latency iOS was told (frames; 0: not known).
@@ -1447,6 +1600,9 @@ impl Helper {
         {
             Ok(s) => Some(s),
             Err(rc) => {
+                if output {
+                    self.out_open_rc.store(rc, Ordering::Relaxed);
+                }
                 eprintln!(
                     "oneios-audio: open {}: {}",
                     if output { "speaker" } else { "microphone" },
@@ -1537,6 +1693,13 @@ impl Helper {
         let mut asked;
         if self.mmap_dead.load(Ordering::Relaxed) {
             why = "an earlier MMAP stream did not start or its server took no frames".to_owned();
+        } else if s.perf_mode == PERF_LOW_LATENCY
+            && s.mmap_want != MmapWant::Off
+            && self.aaudio.audio_services().is_some_and(|sv| !sv.aaudio)
+        {
+            // #551: AAudio's MMAP open looks media.aaudio up first and waits for it; without it the open would only
+            // wait, then fall back to this same mixer track.
+            why = "media.aaudio not registered".to_owned();
         } else if s.perf_mode == PERF_LOW_LATENCY && s.mmap_want != MmapWant::Off {
             // Without AAudio_setMMapPolicy the system's aaudio.mmap_policy decides (2, AUTO, on the phone).
             let _ = self.mmap_policy(POLICY_AUTO);
@@ -1704,6 +1867,9 @@ impl Helper {
             m.start_ms += start_ms;
         }
         if rc != AAUDIO_OK {
+            if output {
+                self.out_open_rc.store(rc, Ordering::Relaxed);
+            }
             eprintln!(
                 "oneios-audio: start {}: {}",
                 if output { "speaker" } else { "microphone" },
@@ -2508,6 +2674,14 @@ impl Helper {
     }
 
     fn end_dir(&self, output: bool, keep_input: bool) {
+        if output {
+            // #551: a speaker open still inside AAudio is closed when it returns; no retry is left waiting.
+            let mut o = locked(&self.out_open);
+            o.gen += 1;
+            o.want = None;
+            o.retry = None;
+            o.waiting_services = false;
+        }
         // Some(s): the input ran s seconds after the guest's STOP (its "stopped" line was said at that STOP).
         let mut lingered: Option<f64> = None;
         let d = if output {
@@ -2679,7 +2853,23 @@ impl Helper {
 
     /// The guest's STOP keeps the speaker open for linger_s. Native playback can pause in place.
     fn pause_output(&self) {
-        if self.dir(true).is_none() || !self.ring().guest_on {
+        if self.dir(true).is_none() {
+            // #551: no stream yet. An open in flight is kept (its stream lingers as after this STOP); a retry that
+            // waits is dropped: nobody plays until the next START.
+            let mut o = locked(&self.out_open);
+            if o.want.is_some() {
+                if o.rx.is_none() {
+                    o.want = None;
+                    o.retry = None;
+                    o.waiting_services = false;
+                }
+                drop(o);
+                self.ring().guest_on = false;
+                *locked(&self.idle_since) = time::monotonic_s();
+            }
+            return;
+        }
+        if !self.ring().guest_on {
             return;
         }
         self.out_report("stopped by the guest");
@@ -2741,11 +2931,18 @@ impl Helper {
             self.in_want_channels.store(channels, Ordering::Relaxed);
             return self.start_mic(rate, channels);
         }
-        let Some(stream) = self.open_stream(rate, channels, start == Start::PrefillProbe, None) else {
-            return libc::EIO;
-        };
-        if output {
-            self.host_volume_full();
+        let prefill = start == Start::PrefillProbe;
+        match self.open_output(rate, channels, prefill, passthrough) {
+            OutOpened::Ready(stream) => self.install_output(stream, passthrough),
+            OutOpened::Pending => 0,
+            OutOpened::Failed => libc::EIO,
+        }
+    }
+
+    /// A speaker stream that opened: its writer on. 0 or an errno.
+    fn install_output(self: &Arc<Self>, stream: Arc<dyn AStream>, passthrough: bool) -> i32 {
+        self.host_volume_full();
+        {
             // On hosted MMAP a new stream starts 5 ms above its floor until the writer sees on-time periods.
             let mut r = self.ring();
             let up = if r.continuous && !passthrough && self.settings.target_env_ms == 0 { 5 } else { 0 };
@@ -2755,7 +2952,7 @@ impl Helper {
         }
         // what AAudio already holds (0 but for a prefilled stream, whose silence its timestamps count: without it
         // pipeline_frames would come out short by the buffer)
-        let written = if output { stream.frames_written().max(0) as u64 } else { 0 };
+        let written = stream.frames_written().max(0) as u64;
         let d = Arc::new(Dir {
             burst: usable_burst(stream.frames_per_burst()),
             channels: stream.channel_count() as u32,
@@ -2764,22 +2961,302 @@ impl Helper {
             frames: AtomicU64::new(written),
             started: Mutex::new(time::monotonic_s()),
         });
-        *locked(if output { &self.out } else { &self.inp }) = Some(Arc::clone(&d));
+        *locked(&self.out) = Some(Arc::clone(&d));
         let (me, dir) = (Arc::clone(self), Arc::clone(&d));
-        let spawned = if output {
-            xh_core::thread::spawn("audio-writer", move || me.writer(dir))
-        } else {
-            xh_core::thread::spawn("audio-reader", move || me.reader(dir))
-        };
-        match spawned {
-            Ok(t) => *locked(if output { &self.out_thread } else { &self.in_thread }) = Some(t),
+        match xh_core::thread::spawn("audio-writer", move || me.writer(dir)) {
+            Ok(t) => *locked(&self.out_thread) = Some(t),
             Err(_) => {
-                self.stop_dir(output);
+                self.stop_dir(true);
                 return libc::EAGAIN;
             }
         }
         demote_realtime();
         0
+    }
+
+    // ---- the speaker's open off the receive loop (#551) ------------------------------------------------------------
+    // Takeover on phones whose audioserver had not registered media.audio_policy / media.aaudio yet (Nubia, POCO F7,
+    // RMX5070; Android 13-17): AAudio's open sat 30 s to minutes in libaudioclient's service lookups, then failed with
+    // AAUDIO_ERROR_NO_SERVICE. It ran on this receive loop, so nothing read xnuhost's periods: its socket filled and
+    // xnuhost rejected every period (1,258,816 frames on the Nubia), and after the failure nothing opened the speaker
+    // again for the session. Now the open runs on its own thread; the loop waits for it up to open_wait_ms (a normal
+    // open returns well within it, and the stream is in place before the next packet, as before), then goes on and
+    // takes the stream when the open returns. A retryable failure (NO_SERVICE, DISCONNECTED, TIMEOUT) is tried again
+    // with a backoff (OpenRetry), and only once servicemanager has the services the open needs.
+
+    /// The speaker's open: on its own thread, waited for up to `open_wait_ms`.
+    fn open_output(self: &Arc<Self>, rate: u32, channels: u32, prefill: bool, passthrough: bool) -> OutOpened {
+        let rx = {
+            let mut o = locked(&self.out_open);
+            o.gen += 1;
+            o.want = Some((rate, channels, prefill, passthrough));
+            o.retry = None;
+            if o.rx.is_some() {
+                // An earlier open is still inside AAudio. The same stream wanted again: it is this START's when it
+                // returns; another one is opened then (out_landed). A second open beside it would only wait as well.
+                if (o.flight.1, o.flight.2, o.flight.3) == (rate, channels, prefill) {
+                    o.flight.0 = o.gen;
+                }
+                return OutOpened::Pending;
+            }
+            if !self.spawn_out_open(&mut o) {
+                // No thread: the open on this loop, as before #551.
+                drop(o);
+                return match self.open_stream(rate, channels, prefill, None) {
+                    Some(s) => {
+                        locked(&self.out_open).want = None;
+                        OutOpened::Ready(s)
+                    }
+                    None => {
+                        self.out_failed(self.out_open_rc.load(Ordering::Relaxed));
+                        OutOpened::Failed
+                    }
+                };
+            }
+            o.rx.take()
+        };
+        let Some(rx) = rx else { return OutOpened::Pending };
+        let wait = Duration::from_millis(u64::from(self.settings.open_wait_ms));
+        match rx.recv_timeout(wait) {
+            Ok(done) => {
+                locked(&self.out_open).want = None;
+                match done.stream {
+                    Some(s) => OutOpened::Ready(s),
+                    None => {
+                        self.out_failed(done.rc);
+                        OutOpened::Failed
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!(
+                    "oneios-audio: speaker: AAudio's open has not returned in {} ms: the receive loop goes on reading \
+                     xnuhost's periods (the newest {PENDING_HOLD_MS} ms kept) and takes the stream when it returns \
+                     (audio services: {})",
+                    self.settings.open_wait_ms,
+                    self.services_text()
+                );
+                locked(&self.out_open).rx = Some(rx);
+                OutOpened::Pending
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                locked(&self.out_open).want = None;
+                OutOpened::Failed
+            }
+        }
+    }
+
+    /// Starts `o.want`'s open on its own thread (its receiver in `o.rx`). False: no thread.
+    fn spawn_out_open(self: &Arc<Self>, o: &mut OutOpen) -> bool {
+        let Some((rate, channels, prefill, _)) = o.want else { return false };
+        let (tx, rx) = mpsc::channel();
+        let me = Arc::clone(self);
+        let spawned = xh_core::thread::spawn("audio-open", move || {
+            let t0 = time::monotonic_s();
+            me.out_open_rc.store(0, Ordering::Relaxed);
+            let stream = me.open_stream(rate, channels, prefill, None);
+            let rc = if stream.is_some() { 0 } else { me.out_open_rc.load(Ordering::Relaxed) };
+            let ms = ((time::monotonic_s() - t0) * 1000.0) as u64;
+            if let Err(mpsc::SendError(done)) = tx.send(OpenDone { stream, rc, ms }) {
+                // The helper is leaving: nobody takes it.
+                if let Some(s) = done.stream {
+                    s.close();
+                }
+            }
+        });
+        if spawned.is_err() {
+            return false;
+        }
+        o.rx = Some(rx);
+        o.flight = (o.gen, rate, channels, prefill);
+        o.since = time::monotonic_s();
+        true
+    }
+
+    /// A failed speaker open (`rc`: AAudio's result): tried again later when it can recover, else given up.
+    fn out_failed(&self, rc: i32) {
+        let mut o = locked(&self.out_open);
+        if !open_error_retryable(rc) || o.want.is_none() {
+            o.want = None;
+            o.retry = None;
+            return;
+        }
+        let now = time::monotonic_s();
+        let retry = o.retry.get_or_insert_with(OpenRetry::default);
+        let delay = retry.failed(now);
+        let failures = retry.failures;
+        drop(o);
+        eprintln!(
+            "oneios-audio: speaker: open failed ({}): tried again in {delay:.1} s once the audio services are \
+             registered (failure {failures}; audio services: {})",
+            self.aaudio.result_text(rc),
+            self.services_text()
+        );
+    }
+
+    /// The receive loop's look at the speaker's open (each pass; a lock and a try_recv when nothing is pending): an open
+    /// that returned is taken (or closed, when it is no longer wanted), a retry that is due is started.
+    fn poll_out_open(self: &Arc<Self>) {
+        let mut o = locked(&self.out_open);
+        if let Some(rx) = &o.rx {
+            let done = match rx.try_recv() {
+                Ok(done) => done,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => OpenDone { stream: None, rc: 0, ms: 0 },
+            };
+            o.rx = None;
+            let current = o.flight.0 == o.gen && o.want.is_some();
+            let passthrough = o.want.is_some_and(|w| w.3);
+            drop(o);
+            self.out_landed(done, current, passthrough);
+            return;
+        }
+        let Some(mut retry) = o.retry else { return };
+        if o.want.is_none() {
+            o.retry = None;
+            return;
+        }
+        let now = time::monotonic_s();
+        if now < retry.next_at {
+            return;
+        }
+        let services = self.aaudio.audio_services();
+        let due = retry.due(now, services);
+        o.retry = Some(retry);
+        let text = || services.map_or_else(|| "not known".to_owned(), |s| s.line());
+        if !due {
+            if !o.waiting_services {
+                o.waiting_services = true;
+                drop(o);
+                eprintln!("oneios-audio: speaker: waiting for the audio services before the next open ({})", text());
+            }
+            return;
+        }
+        o.waiting_services = false;
+        if self.spawn_out_open(&mut o) {
+            drop(o);
+            eprintln!(
+                "oneios-audio: speaker: opening again after {} failed open(s) (audio services: {})",
+                retry.failures,
+                text()
+            );
+        } else {
+            retry.failed(now);
+            o.retry = Some(retry);
+        }
+    }
+
+    /// An open that returned off the receive loop. `current`: still the one wanted.
+    fn out_landed(self: &Arc<Self>, done: OpenDone, current: bool, passthrough: bool) {
+        if !current {
+            if let Some(s) = done.stream {
+                s.close();
+            }
+            // A START for another stream came while it opened: that one now.
+            let mut o = locked(&self.out_open);
+            if o.want.is_some() && o.rx.is_none() {
+                self.spawn_out_open(&mut o);
+            }
+            return;
+        }
+        let Some(stream) = done.stream else {
+            eprintln!("oneios-audio: speaker: the open off the receive loop failed after {} ms", done.ms);
+            self.out_failed(done.rc);
+            if locked(&self.out_open).want.is_none() {
+                self.report(true, libc::EIO);
+            }
+            return;
+        };
+        {
+            let mut o = locked(&self.out_open);
+            o.want = None;
+            o.retry = None;
+            o.waiting_services = false;
+        }
+        let held = self.ring().count;
+        eprintln!(
+            "oneios-audio: speaker: opened off the receive loop in {} ms; {} ms of guest periods kept for it",
+            done.ms,
+            frames_ms(held)
+        );
+        if let Some(s) = locked(&self.out_dropped).flush(time::monotonic_s()) {
+            Self::dropped_line(&s, " (a stream again)");
+        }
+        let guest_on = self.ring().guest_on;
+        let rc = self.install_output(stream, passthrough);
+        if rc != 0 {
+            self.report(true, rc);
+        } else if !guest_on {
+            // The guest stopped while it opened: it lingers as after a STOP.
+            *locked(&self.idle_since) = time::monotonic_s();
+        }
+    }
+
+    /// Whether a speaker open is pending or waits for its retry.
+    fn out_pending(&self) -> bool {
+        let o = locked(&self.out_open);
+        o.rx.is_some() || o.want.is_some()
+    }
+
+    /// The services, for a log line.
+    fn services_text(&self) -> String {
+        self.aaudio.audio_services().map_or_else(|| "not known".to_owned(), |s| s.line())
+    }
+
+    /// A guest period while the speaker has no stream: kept in the ring (the newest PENDING_HOLD_MS) while its open is
+    /// pending, else dropped; what is dropped is counted, one line per 10 s.
+    fn out_without_stream(&self, pcm: &[i16], frames: u32) {
+        let now = time::monotonic_s();
+        let mut dropped = 0;
+        if self.out_pending() {
+            let mut r = self.ring();
+            r.stats.r#in += u64::from(frames);
+            if r.guest_on {
+                let capacity = r.capacity_frames();
+                let hold = ms_frames(PENDING_HOLD_MS).min(capacity);
+                let take = frames.min(hold);
+                // the oldest audio goes first
+                if r.count + take > hold {
+                    let drop_n = r.count + take - hold;
+                    r.head = (r.head + drop_n) % capacity;
+                    r.count -= drop_n;
+                    r.discontinuity = true;
+                    dropped += drop_n;
+                }
+                dropped += frames - take;
+                let samples = &pcm[2 * (frames - take) as usize..2 * frames as usize];
+                let at = 2 * ((r.head + r.count) % capacity) as usize;
+                let first = samples.len().min(r.ring.len() - at);
+                r.ring[at..at + first].copy_from_slice(&samples[..first]);
+                r.ring[..samples.len() - first].copy_from_slice(&samples[first..]);
+                r.count += take;
+            } else {
+                dropped = frames;
+            }
+        } else {
+            dropped = frames;
+        }
+        if dropped == 0 {
+            return;
+        }
+        let rc = self.out_open_rc.load(Ordering::Relaxed);
+        if let Some(s) = locked(&self.out_dropped).add(u64::from(dropped), rc, now) {
+            Self::dropped_line(&s, "");
+        }
+    }
+
+    fn dropped_line(s: &RejectSummary, tail: &str) {
+        if s.first {
+            eprintln!(
+                "oneios-audio: speaker: no stream (its open {}): guest periods dropped, counted (a line per 10 s)",
+                if s.error != 0 { "failed" } else { "is pending" }
+            );
+        } else {
+            eprintln!(
+                "oneios-audio: speaker: no stream: {} frames dropped in {} ms ({} in all, last open result {}){tail}",
+                s.frames, s.window_ms, s.total_frames, s.error
+            );
+        }
     }
 
     /// The guest's START of the microphone (fix-mic-open-thread, 2026-12-06): the stream is opened and started on the
@@ -3137,6 +3614,12 @@ impl Helper {
             s.linger_s,
             s.mic_linger_s
         );
+        // #551: whether audioserver's services are there (a stream opened without them waits, then NO_SERVICE).
+        eprintln!(
+            "oneios-audio: audio services: {} (system_server {})",
+            self.services_text(),
+            if system_server_up() { "running" } else { "stopped" }
+        );
         let mut packet = vec![0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
         let mut pcm_buf = Vec::with_capacity(AU_MAX_FRAMES as usize * 2);
         loop {
@@ -3146,6 +3629,8 @@ impl Helper {
                 eprintln!("oneios-audio: termination requested: closing audio streams");
                 break;
             }
+            // #551: a speaker open that returned off this loop, or a retry that is due.
+            self.poll_out_open();
             let reopen = self.ring().reopen;
             if reopen != Reopen::None {
                 let rc = self.restart_speaker(reopen);
@@ -3170,7 +3655,7 @@ impl Helper {
                 // Watch for a failed restart while the first packet waits, even on a mixer.
                 r.passthrough && (r.count != 0 || (r.continuous && (!r.consuming || !r.priming)))
             };
-            let poll_ms = if watch_output || self.dir(false).is_some() { 100 } else { 1000 };
+            let poll_ms = if watch_output || self.dir(false).is_some() || self.out_pending() { 100 } else { 1000 };
             let mut wait = libc::pollfd { fd: self.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
             let polled = unsafe { libc::poll(&mut wait, 1, poll_ms) };
@@ -3241,7 +3726,8 @@ impl Helper {
                     let native = h.kind == AU_NATIVE_LEVEL_PCM;
                     let frames = if native { available } else { available.min(h.value) };
                     if output && frames != 0 {
-                        if let Some(dir) = self.dir(true) {
+                        let dir = self.dir(true);
+                        {
                             let gain = if native {
                                 let level = f32::from_bits(h.value);
                                 let active = {
@@ -3269,7 +3755,11 @@ impl Helper {
                             } else {
                                 pcm_buf.extend(samples.map(|v| (f32::from(v) * gain) as i16));
                             }
-                            self.put_pcm(&dir, &pcm_buf, frames);
+                            match &dir {
+                                Some(dir) => self.put_pcm(dir, &pcm_buf, frames),
+                                // #551: its open pending (kept) or failed (counted)
+                                None => self.out_without_stream(&pcm_buf, frames),
+                            }
                         }
                     }
                 }
@@ -3288,6 +3778,9 @@ impl Helper {
                 }
                 _ => {}
             }
+        }
+        if let Some(s) = locked(&self.out_dropped).flush(time::monotonic_s()) {
+            Self::dropped_line(&s, "");
         }
         self.stop_dir(true);
         self.stop_dir(false);

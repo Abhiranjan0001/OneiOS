@@ -4238,6 +4238,56 @@ oneios-tool build_ikernel_guest` (the control, the conversions, unity gain at 0 
 **Phone proof (not booted):** both `opened` lines, `ikernel: mic: iOS started recording` in Voice Memos and with Siri,
 and a Voice Memos recording that plays back.
 
+### Takeover speaker: AAudio NO_SERVICE, periods rejected (issue #551; host-tested only, not phone-booted)
+
+**What the logs show** (#517 report 91 Nubia, #486 report 73, #503 report 82, #524 report 93; Android 13, 14, 16 and
+17, not the S928B, Pixel 9 Pro or A27, which show 0 rejected). After `ikernel: audio: first PCM` the helper's
+speaker open did not return: `ikernel: audio: speaker packet rejected (errno 11)` came 2.3 s later, and the link
+ended with `110528 frames queued, 1258816 rejected` (report 91, 134 s with no `open speaker` line at all). Where the
+open did return, it was `oneios-audio: open speaker: AAUDIO_ERROR_NO_SERVICE` about 30 s later (report 73), or
+`start speaker: AAUDIO_ERROR_DISCONNECTED` on MMAP and then `NO_SERVICE` on the mixer track (report 82). The
+microphone's prepare in the same sessions: `open microphone: AAUDIO_ERROR_NO_SERVICE` after 6-16 s. The cause in the
+code: `start_dir` opened the speaker on the helper's only receive loop, so for as long as AAudio waited nothing read
+xnuhost's periods, the socket filled and xnuhost's `write_native_with_gain` got `EAGAIN` for every period. After the
+failure, nothing opened the speaker again (xnuhost sends its native START once). That audioserver had not registered
+`media.audio_policy` / `media.aaudio` while system_server was stopped is a guess; the new startup line below says.
+
+**Fix (`runtime/bridges/audio/aaudio_helper.rs`, `oneios_audio.rs`, `backend.rs`;
+`runtime/xnuhost/src/ikernel_host/devices.rs`).**
+- The helper's `ready:` line is followed by `oneios-audio: audio services: media.audio_flinger registered|missing,
+  media.audio_policy ..., media.aaudio ... (system_server running|stopped)`. It is a
+  `AServiceManager_checkService` look (libbinder_ndk, looked up at run time; it never waits), once at the start and
+  at each retry. Without the symbol it says `not known` and the helper behaves as before.
+- The speaker's open runs on its own `audio-open` thread. The receive loop waits for it up to
+  `ONEIOS_AUDIO_OPEN_WAIT_MS` (default 500 ms, 0-5000). A normal open returns within that and the stream is in place
+  as before. A longer one: `speaker: AAudio's open has not returned in N ms: the receive loop goes on ...`; the loop
+  keeps reading xnuhost, keeps the newest 250 ms of periods in the ring for the stream and takes the stream when the
+  open returns (`speaker: opened off the receive loop in N ms`). A START or STOP meanwhile moves a number; an open
+  that returns for an old number is closed, or kept when the same stream is wanted again.
+- An open that fails with `AAUDIO_ERROR_NO_SERVICE`, `DISCONNECTED` or `TIMEOUT` is tried again: 0.5 s, doubling to
+  at most 30 s, and only once `media.audio_flinger` and `media.audio_policy` are registered (a look every 1 s until
+  then, no AAudio call that would wait again). Lines: `speaker: open failed (...): tried again in N s ...`,
+  `speaker: waiting for the audio services before the next open (...)`, `speaker: opening again after N failed
+  open(s)`. A guest STOP drops a waiting retry; the next START starts over. Other failures are given up as before.
+- With `media.aaudio` known missing, the speaker skips MMAP (`(media.aaudio not registered)` in its `speaker open`
+  line): AAudio's MMAP open would only wait for it, then fall back to the same mixer track.
+- Periods that find no stream are counted, not logged one by one: `speaker: no stream (its open is pending|failed)`
+  at the first, then `speaker: no stream: N frames dropped in N ms (N in all, last open result N)` at most every
+  10 s and when a stream is there again. xnuhost does the same (`RejectTally`): the first `ikernel: audio: speaker
+  packet rejected (errno N)` as before, then `ikernel: audio: N speaker frames in N packets rejected in N ms (errno
+  N, N in all)` at most every 10 s and once when packets are taken again. `audio link ended: ... rejected` is
+  unchanged.
+- The microphone's linger (`ONEIOS_AUDIO_MIC_LINGER_S`) and its own open thread are unchanged.
+
+**Tested (host):** `cargo test --locked -p onebridges --lib audio::` (the new
+`a_blocked_speaker_open_keeps_the_loop_reading_and_retries_once_the_services_appear`,
+`a_slow_open_is_taken_when_it_returns_and_a_final_failure_only_counts_periods`,
+`open_retry_backs_off_and_waits_for_the_audio_services`, `reject_tally_logs_the_first_then_one_summary_per_window`)
+and `cargo test --locked -p xnuhost --lib audio`. **Phone proof (not booted; stage `bin/oneios-audio` and
+`bin/xnuhost`):** on an affected takeover host, the `audio services:` line; with services missing, `waiting for the
+audio services` then `opening again` and `speaker open:` once they appear; `audio link ended` with few or no
+rejected frames. On the S24 Ultra the speaker's lines should be unchanged (its open returns within 500 ms).
+
 ### Missing, unknown
 
 - **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`

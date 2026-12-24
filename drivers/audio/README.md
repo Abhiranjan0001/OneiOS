@@ -158,3 +158,20 @@ Lines: `microphone stopped by the guest: ...` and `kept running for up to N s fo
 next START `started on the running stream in 0 ms (it ran N s since the last STOP: no open, no requestStart)`;
 at the end `kept running N s after the guest's STOP with no START: stopped and parked for reuse`. The helper's
 `ready:` line gives the value. Tests: `cargo test --locked -p onebridges --lib audio::test_audio_helper::mic_native_`.
+
+## Takeover speaker: the open off the helper's loop and its retries (#551; host-tested only)
+
+On Android 13-17 takeover hosts other than the S928B (#517, #486, #503, #524), the native speaker's AAudio open
+waited 30 s to minutes and then failed with `AAUDIO_ERROR_NO_SERVICE` (or `DISCONNECTED`, then `NO_SERVICE`). It
+ran on `oneios-audio`'s only receive loop, so the socket filled and xnuhost rejected every period
+(`110528 frames queued, 1258816 rejected` on the Nubia). Nothing opened the speaker again afterwards.
+
+Now the helper logs `oneios-audio: audio services: media.audio_flinger ..., media.audio_policy ..., media.aaudio ...`
+at its start (`AServiceManager_checkService`, which never waits). The speaker opens on its own `audio-open` thread.
+The loop waits up to `ONEIOS_AUDIO_OPEN_WAIT_MS` (default 500 ms), then goes on reading periods. It keeps the
+newest 250 ms for the stream and takes the stream when the open returns. A `NO_SERVICE`, `DISCONNECTED` or
+`TIMEOUT` failure is tried again after 0.5 s, doubling to 30 s, and only once `media.audio_flinger` and
+`media.audio_policy` are registered. MMAP is skipped while `media.aaudio` is missing. Periods without a stream,
+and xnuhost's rejected periods, are counted in one line per 10 s instead of one per packet. The microphone's
+linger (`ONEIOS_AUDIO_MIC_LINGER_S`) is unchanged. `docs/hardware.md` section 6, "Takeover speaker: AAudio
+NO_SERVICE, periods rejected", has the lines and the tests.
