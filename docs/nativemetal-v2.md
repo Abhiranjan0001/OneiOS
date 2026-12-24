@@ -926,3 +926,10 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
     faults, but took the same time (12 draws: 1.09 ms, was 1.11; 9 draws 0.88 ms) and gestures were within the
     spread (drags 48/81/87, flings 66/91/73). The pass is bound by its full-frame load and store, so 0047 stays opt-in.
     The remaining large cost is bandwidth: two full-frame linear load+store passes and the copy, about 3 ms a frame.
+  - What is left is a compressed (UBWC) framebuffer for backboardd, now possible because the panel copy, not the
+    display engine, reads it. Pieces, none started: iKernel answers `hw.unixnu_dpu_ubwc_scanout` (V2 then gives
+    backboardd's CAMetalLayer surfaces a UBWC4 companion, `NativeAdrenoMetalV2.mm` `geomUbwcScanoutEligible`); the
+    GPU host accepts `UBW4` metadata for that surface alone (it refuses all UBWC today, `native_adreno_link.rs`);
+    the copy reads a UBWC source (rotblit words with the flag buffer); the old present path and panel captures read
+    the companion. Rotating at scanout instead is unlikely: the DPU's inline rotation is documented for UBWC YUV only
+    (not checked on the tablet).
