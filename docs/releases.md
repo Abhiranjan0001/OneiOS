@@ -1260,8 +1260,12 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
 | a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` as selected (optionally run `apk-macos`) | the release `v<version>`, its tag made at the dispatched commit when missing |
 | a dispatch of `metal-plugin` (Actions; input `target`, default `iPhone18,2 24B156`) | the selected Metal plug-in on `xcode-27` | no release; a separate Actions artifact |
 
-- **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, and `refs_key` (the
-  pinned `virglrenderer` + `XnuPrelink` commits for reference caching). For a pull request or a branch push, it
+- **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, `refs_key` (the
+  pinned `virglrenderer` + `XnuPrelink` commits for reference caching), and `linux_runner` / `reims_runner` via
+  `.github/scripts/select-linux-runner.sh` (GitHub-hosted `ubuntu-24.04` by default, automatically spilling owner Linux
+  jobs onto the self-hosted ARC scale set `vars.ONEIOS_LINUX_IOS_RUNNER` when GitHub Actions concurrency is saturated
+  — `>= 12` active+queued jobs or `>= 4` queued jobs, tunable via `ONEIOS_GH_CONCURRENCY_THRESHOLD` /
+  `ONEIOS_GH_QUEUED_THRESHOLD` — or when `ONEIOS_PREFER_ARC=true`; external/fork PRs always stay on `ubuntu-24.04`). For a pull request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
   changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
   `N.N.N[-suffix]` and its commit on `main`. A tag whose GitHub release already exists (published from a build machine by

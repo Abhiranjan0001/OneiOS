@@ -58,6 +58,9 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       release: ${{ steps.plan.outputs.release }}
       publish: ${{ steps.plan.outputs.publish }}
@@ -70,6 +73,8 @@ jobs:
       guest_toolchain: ${{ steps.plan.outputs.guest_toolchain }}
       guest_reuse_required: ${{ steps.plan.outputs.guest_reuse_required }}
       guest_cache_parent_key: ${{ steps.plan.outputs.guest_cache_parent_key }}
+      linux_runner: ${{ steps.runners.outputs.linux_runner }}
+      reims_runner: ${{ steps.runners.outputs.reims_runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -185,14 +190,26 @@ jobs:
             echo "apk=$apk"
             echo "refs_key=$refs_key"
           } >> "$GITHUB_OUTPUT"
+      - name: Select GitHub-hosted runner or self-hosted ARC spillover
+        id: runners
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER_RUN: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner) }}
+          ARC_RUNNER: ${{ vars.ONEIOS_LINUX_IOS_RUNNER }}
+          PREFER_ARC: ${{ vars.ONEIOS_PREFER_ARC }}
+          GH_CONCURRENCY_THRESHOLD: ${{ vars.ONEIOS_GH_CONCURRENCY_THRESHOLD || '12' }}
+          GH_QUEUED_THRESHOLD: ${{ vars.ONEIOS_GH_QUEUED_THRESHOLD || '4' }}
+        run: bash .github/scripts/select-linux-runner.sh
 
   checks:
     needs: plan
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK (setup-build.sh's sdkmanager install becomes a restore after the first run)
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
@@ -208,6 +225,7 @@ jobs:
           restore-keys: |
             ci-cargo-${{ runner.os }}-rust-stable-
       - name: Cache the Rust toolchain (fresh key avoids the partial-install cache)
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -241,7 +259,7 @@ jobs:
     name: host-tests (${{ matrix.shard }})
     needs: plan
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -275,11 +293,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -368,7 +388,7 @@ jobs:
     # Preserve the required check; no shard can fail or be skipped on a runtime run.
     needs: [plan, host-test-shards]
     if: ${{ !cancelled() && needs.plan.outputs.runtime == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 5
     steps:
       - name: Require every host-test shard to succeed
@@ -379,7 +399,7 @@ jobs:
   reims-cache:
     needs: plan
     if: needs.plan.outputs.guest_cache_key != ''
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 5
     outputs:
       available: ${{ steps.forward.outcome == 'success' }}
@@ -430,7 +450,7 @@ jobs:
     # fails, cancel the queued macOS run and fall back immediately to Linux iOS cross-compilation.
     # Never schedule fork or non-owner PRs onto a self-hosted ARC runner.
     if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
-    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner)) && vars.ONEIOS_LINUX_IOS_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.plan.outputs.reims_runner }}
     timeout-minutes: 50
     permissions:
       contents: read
@@ -648,7 +668,7 @@ jobs:
   linux-tool:
     needs: plan
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 20
     env:
       CARGO_INCREMENTAL: '0'
@@ -659,6 +679,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -741,7 +762,7 @@ jobs:
   android-phone-tool:
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 25
     env:
       CARGO_INCREMENTAL: '0'
@@ -751,11 +772,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -852,7 +875,7 @@ jobs:
   package-tests:
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
@@ -862,11 +885,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -958,7 +983,7 @@ jobs:
   ikernel-android:
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: '0'
@@ -967,11 +992,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -1126,7 +1153,7 @@ jobs:
   hosted-runtime:
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
@@ -1135,11 +1162,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -1234,7 +1263,7 @@ jobs:
     # lib/gunyah with `build package --with-gunyah`. A main build keeps them in the cache, keyed by their inputs.
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 120
     env:
       CARGO_INCREMENTAL: '0'
@@ -1258,7 +1287,7 @@ jobs:
           path: out/gunyah/host
           key: ${{ steps.gunyah-key.outputs.key }}
       - name: Cache the pinned NDK
-        if: steps.gunyah-cache.outputs.cache-hit != 'true'
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04' && steps.gunyah-cache.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
@@ -1340,7 +1369,7 @@ jobs:
   runtime-package:
     needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims]
     if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 120
     env:
       GH_TOKEN: ${{ github.token }}
@@ -1351,6 +1380,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
@@ -1529,7 +1559,7 @@ jobs:
   runtime:
     needs: [plan, package-tests, runtime-package]
     if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 5
     steps:
       - name: Require package tests and verified runtime artifacts
@@ -1544,7 +1574,7 @@ jobs:
   apk-build:
     needs: plan
     if: needs.plan.outputs.apk == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -1686,7 +1716,7 @@ jobs:
   apk-script-tests:
     needs: plan
     if: needs.plan.outputs.apk == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1779,7 +1809,7 @@ jobs:
   apk:
     needs: [plan, apk-build, apk-script-tests]
     if: always() && needs.plan.outputs.apk == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 3
     outputs:
       file: ${{ needs.apk-build.outputs.file }}
