@@ -1352,26 +1352,49 @@ fn add_virtual_services_for(is_mac: bool) {
     };
     let svc = gpu::kServiceClass.to_bytes();
     let mut n = Node::default();
-    n.name = b"RgfxAccelerator".to_vec();
-    n.cls = n.name.clone();
-    n.chain = chain(&[
-        b"RgfxAccelerator",
-        b"IOGPU",
-        svc,
-        b"IOGraphicsAccelerator2",
-        b"IOAccelerator",
-        b"IOService",
-        b"IORegistryEntry",
-        b"OSObject",
-    ]);
-    n.props.dict = kvs(vec![
-        (b"IOClass", vstr(b"RgfxAccelerator")),
-        (b"IOProviderClass", vstr(b"IOResources")),
-        (b"IOMatchCategory", vstr(svc)),
-        (b"MetalPluginName", vstr(b"reims-graphics")),
-        (b"MetalPluginClassName", vstr(b"RgfxMetalDevice")),
-        (b"model", vstr(b"GPU")),
-    ]);
+    if gpu::is_nativemetal() {
+        n.name = b"AGXAccelerator".to_vec();
+        n.cls = n.name.clone();
+        n.chain = chain(&[
+            b"AGXAccelerator",
+            b"IOGPU",
+            svc,
+            b"IOGraphicsAccelerator2",
+            b"IOAccelerator",
+            b"IOService",
+            b"IORegistryEntry",
+            b"OSObject",
+        ]);
+        n.props.dict = kvs(vec![
+            (b"IOClass", vstr(b"AGXAccelerator")),
+            (b"IOProviderClass", vstr(b"IOResources")),
+            (b"IOMatchCategory", vstr(svc)),
+            (b"MetalPluginName", vstr(b"NativeAdrenoMetal")),
+            (b"MetalPluginClassName", vstr(b"NativeAdrenoMetalDevice")),
+            (b"model", vstr(gpu::model_name())),
+        ]);
+    } else {
+        n.name = b"RgfxAccelerator".to_vec();
+        n.cls = n.name.clone();
+        n.chain = chain(&[
+            b"RgfxAccelerator",
+            b"IOGPU",
+            svc,
+            b"IOGraphicsAccelerator2",
+            b"IOAccelerator",
+            b"IOService",
+            b"IORegistryEntry",
+            b"OSObject",
+        ]);
+        n.props.dict = kvs(vec![
+            (b"IOClass", vstr(b"RgfxAccelerator")),
+            (b"IOProviderClass", vstr(b"IOResources")),
+            (b"IOMatchCategory", vstr(svc)),
+            (b"MetalPluginName", vstr(b"reims-graphics")),
+            (b"MetalPluginClassName", vstr(b"RgfxMetalDevice")),
+            (b"model", vstr(b"GPU")),
+        ]);
+    }
     publish(n, gpu_parent);
 }
 
@@ -3416,7 +3439,8 @@ impl Connection {
     }
 
     fn gpu_bundle(&self) -> bool {
-        self.type_ == gpu::kBundleClient && conforms(&g_nodes()[self.node as usize], gpu::kServiceClass.to_bytes())
+        (self.type_ == gpu::kBundleClient || self.type_ == gpu::kNativeAdrenoClient)
+            && conforms(&g_nodes()[self.node as usize], gpu::kServiceClass.to_bytes())
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, ConnectionState> {
@@ -4294,7 +4318,7 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
         for old in &mut superseded {
             old.surface = None;
         }
-        let by_host = gpu::present();
+        let by_host = gpu::present() && !gpu::is_nativemetal();
         let here = swap.waits_here(by_host && crate::features::on(crate::features::Feature::QueuedPresent));
         let ready = swap.waits[..here].iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
         let result = show_swap(&mut swap, by_host, ready);
@@ -7586,6 +7610,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 }
                 return true;
             }
+            if c_type == gpu::kNativeAdrenoClient
+                && conforms(&g_nodes()[c_node as usize], gpu::kServiceClass.to_bytes())
+            {
+                match gpu::map_memory(c_type, mtype) {
+                    Ok((addr, size)) => {
+                        out.u64(addr);
+                        out.u64(size);
+                    }
+                    Err(err) => out.ret = err,
+                }
+                return true;
+            }
             if c_type == kHidFastPathClientType {
                 if mtype != 0 {
                     out.ret = kIOReturnUnsupported;
@@ -7728,6 +7764,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if handle != 0 {
                     let mtype = rd.u32();
                     let _ = crate::baseband::unmap_memory(handle, mtype);
+                }
+                if c.type_ == gpu::kNativeAdrenoClient
+                    && conforms(&g_nodes()[c.node as usize], gpu::kServiceClass.to_bytes())
+                {
+                    let mtype = rd.u32();
+                    let _ = gpu::unmap_memory(c.type_, mtype);
                 }
                 release_fast_path(&mut state);
             }
@@ -11134,6 +11176,96 @@ mod tests {
         assert_eq!(call(Kobj::kIoObject, parent2, 2800, &[]).payload, cstr(b"AppleARMPE"));
         assert_eq!(call(Kobj::kIoObject, accel2, 2879, &search_vendor.payload).ret, kIOReturnNotFound);
 
+        gpu::set_present_and_pci_ids_for_test(saved_present, saved_ids);
+        // SAFETY: no borrowed fixture objects remain.
+        unsafe { *g_iters.get() = old_iters };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn nativemetal_publishes_agx_accelerator_on_ioacceleratores() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        // SAFETY: serialized under REGISTRY_TEST_LOCK and shm::TEST_LOCK.
+        let old_iters = unsafe { g_iters.get().replace(ObjectList::new()) };
+        let (saved_present, saved_ids) =
+            gpu::set_present_and_pci_ids_for_test(true, Some((0x5143, crate::nativemetal::ADRENO750_CHIP_ID)));
+        let (saved_nm, saved_chip) =
+            crate::nativemetal::set_active_for_test(true, crate::nativemetal::ADRENO750_CHIP_ID);
+
+        let mut root = Node {
+            name: b"Root".to_vec(),
+            cls: b"IORegistryEntry".to_vec(),
+            id: 1,
+            planes: 1,
+            parent: -1,
+            children: vec![1],
+            ..Default::default()
+        };
+        root.chain = chain(&[b"IORegistryEntry", b"OSObject"]);
+        let platform = Node {
+            name: b"AppleARMPE".to_vec(),
+            cls: b"AppleARMPE".to_vec(),
+            chain: chain(&[b"AppleARMPE", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id: 2,
+            planes: 1,
+            parent: 0,
+            ..Default::default()
+        };
+        building_registry().g_nodes = vec![root, platform];
+        add_virtual_services();
+
+        let call = |kind, index, id, data: &[u8]| {
+            let req = Request {
+                id,
+                kobj_data: index,
+                data: data.as_ptr(),
+                data_size: data.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(kind, &req, &mut out));
+            out
+        };
+        let index = |reply: ReplySpec, kind| {
+            assert_eq!(reply.ret, 0);
+            let mut data = 0;
+            assert_eq!(ipc::kobject_of(reply.ports[0], Some(&mut data)), kind);
+            assert_eq!(ipc::port_deallocate(reply.ports[0]), 0);
+            data
+        };
+        let cstr = |s: &[u8]| {
+            let mut body = ReplySpec::default();
+            reply_cstr(&mut body, s);
+            body.payload
+        };
+
+        let iter = index(
+            call(
+                Kobj::kIoMain,
+                0,
+                2804,
+                &cstr(b"<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>"),
+            ),
+            Kobj::kIoIterator,
+        );
+        let accel = index(call(Kobj::kIoIterator, iter, 2802, &[]), Kobj::kIoObject);
+        assert_eq!(call(Kobj::kIoObject, accel, 2800, &[]).payload, cstr(b"AGXAccelerator"));
+        let node = &g_nodes()[accel as usize];
+        assert_eq!(node.props.get(b"MetalPluginName").map(|v| v.s.as_slice()), Some(b"NativeAdrenoMetal".as_slice()));
+        assert_eq!(
+            node.props.get(b"MetalPluginClassName").map(|v| v.s.as_slice()),
+            Some(b"NativeAdrenoMetalDevice".as_slice())
+        );
+        assert_eq!(node.props.get(b"model").map(|v| v.s.as_slice()), Some(b"Adreno 750".as_slice()));
+
+        crate::nativemetal::set_active_for_test(saved_nm, saved_chip);
         gpu::set_present_and_pci_ids_for_test(saved_present, saved_ids);
         // SAFETY: no borrowed fixture objects remain.
         unsafe { *g_iters.get() = old_iters };

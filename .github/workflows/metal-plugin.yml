@@ -93,9 +93,10 @@ jobs:
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/ci-ios-sdk
-          key: ci-ios-sdk-v1-${{ steps.toolchain.outputs.sdk_build }}
+          path: .ci-ios-sdk
+          key: ci-ios-sdk-v2-${{ steps.toolchain.outputs.sdk_build }}
           lookup-only: true
+          enableCrossOsArchive: true
       - name: Pack iPhoneOS SDK for private Actions Linux cross-compile cache
         id: ios-sdk-pack
         if: github.ref == 'refs/heads/main' && steps.ios-sdk-cache.outputs.cache-hit != 'true'
@@ -104,16 +105,36 @@ jobs:
           set -euo pipefail
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           sdk_real=$(cd "$sdk" && pwd -P)
-          mkdir -p "$RUNNER_TEMP/ci-ios-sdk"
-          COPYFILE_DISABLE=1 tar -C "$(dirname "$sdk_real")" -czf "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" "$(basename "$sdk_real")"
-          ls -lh "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz"
+          sdk_name=$(basename "$sdk_real")
+          stage="$RUNNER_TEMP/ios-sdk-stage"
+          rm -rf "$stage" .ci-ios-sdk
+          mkdir -p "$stage" .ci-ios-sdk
+          cp -R "$sdk_real" "$stage/$sdk_name"
+          macos_sdk=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)
+          if [ -n "$macos_sdk" ]; then
+            ca_dst="$stage/$sdk_name/System/Library/Frameworks/CoreAudio.framework/Headers"
+            ca_src="$macos_sdk/System/Library/Frameworks/CoreAudio.framework/Headers"
+            mkdir -p "$ca_dst"
+            for hdr in AudioServerPlugIn.h AudioHardwareBase.h; do
+              if [ ! -f "$ca_dst/$hdr" ] && [ -f "$ca_src/$hdr" ]; then
+                cp "$ca_src/$hdr" "$ca_dst/$hdr"
+              fi
+            done
+          fi
+          COPYFILE_DISABLE=1 tar -C "$stage" -czf .ci-ios-sdk/iPhoneOS.sdk.tar.gz "$sdk_name"
+          rm -rf "$stage"
+          ls -lh .ci-ios-sdk/iPhoneOS.sdk.tar.gz
       - name: Save iPhoneOS SDK to private Actions cache (never an artifact or release)
         if: github.ref == 'refs/heads/main' && steps.ios-sdk-cache.outputs.cache-hit != 'true' && steps.ios-sdk-pack.outcome == 'success'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/ci-ios-sdk
-          key: ci-ios-sdk-v1-${{ steps.toolchain.outputs.sdk_build }}
+          path: .ci-ios-sdk
+          key: ci-ios-sdk-v2-${{ steps.toolchain.outputs.sdk_build }}
+          enableCrossOsArchive: true
+      - name: Clean temporary iPhoneOS SDK cache directory
+        if: always() && github.ref == 'refs/heads/main'
+        run: rm -rf .ci-ios-sdk
       - name: Reuse compiled Cargo inputs for the Reims builder
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
