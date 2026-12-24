@@ -815,3 +815,12 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   has two framebuffers and no retire fence on its swaps, so SwapBegin's pacing keeps it from drawing ahead while a
   swap is queued. Patch 0043 can set CA's `CA_FORCE_TRIPLE_BUFFERED_LATENCY`, but CA kept two framebuffers and drags
   ran no faster (r0050), so it is opt-in.
+- Patch 0044: the heavy first pass of a CoreAnimation frame (6-8 full-screen draws without framebuffer fetch, 2.1-4.8 ms
+  in sysmem) gets the same timed GMEM promotion: 1.1-1.9 ms there (r0051, pass profiles). Frames 2.8-7.4 ms of GPU
+  time; drags still 78-80 fps. Since 0041 the compositor's GPU time per frame fell from 8-9 ms to 3-7 ms with drags
+  staying at about 80 fps, so the compositor's GPU cost is no longer what limits them.
+- What limits them now is the display path: iKernel's swap thread presents one frame at a time (wait for the frame's
+  GPU writes, then the host's copy into a scanout buffer and its reply), and with KGSL preemption off on this tablet
+  (`/sys/class/kgsl/kgsl-3d0/preemption` 0) the copy queues behind the compositor's next frame. The scanout window has
+  5-6 buffers, so the copy does not wait for a free one. Next: overlap the presents, or let the compositor's own
+  submission write the scanout buffer.
