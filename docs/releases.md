@@ -1,5 +1,9 @@
 # Releases
 
+## Unreleased
+
+- **App pin: OneOS [#42](https://github.com/akshaynexus/OneOS/pull/42) ([`89ae8d51`](https://github.com/akshaynexus/OneOS/commit/89ae8d51b8d0eb28aa3c08265294b39344fd1cf0)), with #41's iKernel GPU engine picker.** Update the kernel lists the staged runtime's `kernel/<build>/xnu.macho` from disk. A stale app cache said runtime 0.1.114 had no 24C69 kernel; that runtime ships `kernel/24C69/xnu.macho` and lists it under `kernels` ([#525](https://github.com/akshaynexus/OneiOS/issues/525), [#526](https://github.com/akshaynexus/OneiOS/issues/526), tracker reports 94, 95). Read-only status tasks no longer block iOS storage as "another task is in progress" ([#492](https://github.com/akshaynexus/OneiOS/issues/492), report 77). Not yet checked on those phones.
+
 ## v0.1.114
 
 Stop iOS and install **OneOS 0.5.221** (versionCode **350**, [app pin](https://github.com/akshaynexus/OneOS/commit/1fbb07d0dd8259af75e80d5b2b37a0cd7c051ce7)) together with **OneiOS runtime 0.1.114**. Keep your existing iKernel image and data. Named device profiles (including Galaxy S24 Ultra) keep their existing defaults unchanged.
