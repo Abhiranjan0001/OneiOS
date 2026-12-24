@@ -128,6 +128,16 @@ impl Options {
             self.metal_runtime.as_str()
         }
     }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.with_ikernel && self.resolved_metal_runtime() != "nativemetal" {
+            return Err(
+                "--with-ikernel requires UniXNU/NativeMetal (--metal-runtime nativemetal) so both Reims and NativeMetal are packaged; omit --metal-rt / --no-metal-rt"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 struct Plan {
@@ -797,6 +807,10 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
             return 1;
         }
     };
+    if let Err(error) = options.validate() {
+        eprintln!("build all: {error}");
+        return 2;
+    }
     if options.with_ikernel {
         if let Err(error) = crate::build_ikernel::check_rust_ports(&root) {
             eprintln!("build all: {error}");
@@ -972,6 +986,10 @@ mod tests {
         assert!(!rt_lanes.iter().any(|lane| lane.name == "ikernel"));
         let rt = rt_lanes.iter().find(|lane| lane.name == "runtime").unwrap();
         assert_eq!(rt.args, ["runtime", "--with-ikernel", "/repo/out/runtime/0.0.0-dev"]);
+
+        assert!(parse(&["--with-ikernel"]).unwrap().validate().is_ok());
+        assert!(parse(&["--with-ikernel", "--metal-rt"]).unwrap().validate().is_err());
+        assert!(parse(&["--with-ikernel", "--no-metal-rt"]).unwrap().validate().is_err());
     }
 
     #[test]
