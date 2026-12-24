@@ -6890,3 +6890,42 @@ streaming acknowledgement. Check telephoto stills separately.
   or `requestStart` is in flight on a native prepared mic (`self.in_gen != mine`), the opened stream is parked in
   `in_ready` (stopped back to `STOPPED` first if already started) so the next recording reuses it immediately without
   paying another 5 s open; the `opened and started` log line now reports `open <N> ms, start <M> ms`.
+
+### Native microphone kept running after STOP (#483 report 71, #484 report 72; host-tested only, not phone-booted)
+
+**What the 0.1.114 logs show.** Fold5 (report 72), front video: `ikernel: mic: iOS started recording` at
+132244.262, `microphone open: ... AudioRecord, preset voice recognition` printed at once (the prepared stream), then
+`opened and started in 5020 ms`. The second clip ended after 3.9 s with `0 frames to iOS`, and the start returned later
+(`opened and started in 5011 ms, after the guest's STOP: closed`). S26 Ultra (report 71): `opened and started in
+5033 ms`, then a 1.5 s recording with `0 frames to iOS`. The prepared open was instant on both phones. The 5 s is in
+`requestStart`, paid at every recording. The cause inside Android, with system_server stopped, is not proven. No
+logcat of a recording exists.
+
+**Fix (`runtime/bridges/audio/aaudio_helper.rs`).** A native `AU_STOP` keeps the started AudioRecord running for
+`ONEIOS_AUDIO_MIC_LINGER_S` (default 60 s, the same as the speaker's linger; `0` goes back to stop-and-park. It is read from xnuhost's environment, which the helper inherits; there is no `xnuhost.conf` key). The reader
+keeps reading at the hardware's pace and drops the periods. A START within the window turns sending back on with
+the new recording's number: no open, no `requestStart`. A `requestStart` that returns after the guest's STOP (the
+Fold5's 3.9 s clip) is kept running the same way, instead of stopped and paying 5 s again. The window is checked on
+every pass of the receive loop, so a playing speaker cannot keep it open. When it ends, the stream is stopped and
+parked as before. A disconnected lingering stream is closed, not reopened, and the way back closes it. The first
+recording of a session still waits for Android's start. The mic stays on for at most 60 s after a recording.
+
+**Lines:** `oneios-audio: microphone stopped by the guest: ...`, `microphone: kept running for up to N s for the next
+START`, `microphone: started on the running stream in 0 ms (it ran N s since the last STOP: no open, no
+requestStart)`, `microphone: opened and started in N ms (...), after the guest's STOP: kept running for up to N s`,
+and `microphone: kept running N s after the guest's STOP with no START: stopped and parked for reuse`.
+
+**Tested (host):** `cargo test --locked -p onebridges --lib audio::test_audio_helper::mic_`. New tests cover three
+cases. Three STOP/START cycles keep `in_opens == 1` and `requestStart == 1`, with no PCM sent while the stream
+lingers and the first period under 300 ms after START. A 1 s linger ends while the speaker sends a period every 5 ms,
+and the input is parked, not closed. A STOP during a gated `requestStart` leaves the started stream running for the
+next START. Earlier mic tests run with `ONEIOS_AUDIO_MIC_LINGER_S=0`, the old behaviour.
+
+**Phone proof (not booted; stage `bin/oneios-audio`):** record two front or rear videos about 10-40 s apart, or two
+Voice Memos. The second one shows `started on the running stream in 0 ms` and positive `frames to iOS` from its first
+second.
+
+**Not fixed here (needs an iOS log, `oneios-tool phone pull-log`):** Voice Memos stopping before it records
+(Fold5 and S26 Ultra; no `iOS started recording` line, the same as the open S24 Ultra case in "the microphone is
+there but iOS never records"); the S26 Ultra Magnifier crash (no guest fault for it in the xnuhost log). Rear video
+recording is covered by the camera preset fallback in #541 and the S26 rear viewfinder routing in #537.

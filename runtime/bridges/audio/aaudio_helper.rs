@@ -42,6 +42,10 @@
 //! Input: iKernel prepares one stopped shared AudioRecord at boot (mono PCM16, 48 kHz, VOICE_RECOGNITION).
 //! START and STOP gate actual capture. The reader sends 240-frame periods to xnuhost. A late open cannot
 //! start after cancellation. Hosted virtio-snd retains its own device compatibility policy.
+//! A STOP keeps the started native input running for ONEIOS_AUDIO_MIC_LINGER_S (60 s, 0: off), its periods read and
+//! dropped; a START within it only turns sending back on (#483, #484: `requestStart` of the stopped AudioRecord took
+//! 5.0-5.2 s each time on the Fold5 and the S26 Ultra with system_server stopped). A start that returns after the
+//! guest's STOP is kept running the same way. Then it is stopped and parked as before.
 //!
 //! Host speaker volume (fix-audio-volume, 2026-11-22; native iKernel takeover, 2026-12-21): both hosted virtio-snd
 //! (Speaker hardware volume control in guest) and native iKernel stereo PCM (IDVL gain applied once in xnuhost or on
@@ -435,6 +439,11 @@ pub struct Settings {
     pub mmap_want: MmapWant,
     /// The native microphone runs in its own helper. Hosted virtio-snd shares a helper with the speaker.
     pub native_mic: bool,
+    /// ONEIOS_AUDIO_MIC_LINGER_S (default 60, 0: off): the native microphone's STOP keeps the started AudioRecord
+    /// running this long, its periods read and dropped, so a START within it needs no `requestStart`. On the Fold5 and
+    /// the S26 Ultra (#483, #484, 0.1.114) `requestStart` of the prepared, stopped AudioRecord took 5.0-5.2 s each
+    /// time with system_server stopped: a 3.9 s clip got no sound and every video lost its first 5 s.
+    pub mic_linger_s: u32,
     /// ONEIOS_AUDIO_PROBE_PREFILL=1: the AU_PROBE speaker stream is filled with silence (non-blocking writes, its
     /// whole buffer) before requestStart. Off by default (the S24 Ultra's probe is unchanged); the S26 Ultra's row of
     /// the host table sets it: there a stream started underfilled took 480 of 576 frames and never moved FramesRead
@@ -470,6 +479,7 @@ impl Settings {
                 _ => MmapWant::Off,
             },
             native_mic: std::env::var("ONEIOS_MODE").as_deref() == Ok("ikernel"),
+            mic_linger_s: env_ms("ONEIOS_AUDIO_MIC_LINGER_S", 60, 0, 600),
             probe_prefill: env_ms("ONEIOS_AUDIO_PROBE_PREFILL", 0, 0, 1) == 1,
         }
     }
@@ -896,6 +906,13 @@ pub struct Helper {
     in_native: AtomicBool,
     in_recording: AtomicU8,
     in_ready: Mutex<Option<Arc<dyn AStream>>>,
+    /// Between the guest's START and STOP of the native microphone (changed under `inp`'s lock).
+    in_wanted: AtomicBool,
+    /// The native microphone's stream runs after the guest's STOP (`Settings::mic_linger_s`): the reader drops its
+    /// periods, and the next START only turns sending back on. Changed under `inp`'s lock.
+    in_linger: AtomicBool,
+    /// When the current linger began (CLOCK_MONOTONIC, s).
+    in_linger_since: Mutex<f64>,
 }
 
 impl Drop for Helper {
@@ -1211,6 +1228,9 @@ impl Helper {
             in_native: AtomicBool::new(false),
             in_recording: AtomicU8::new(0),
             in_ready: Mutex::new(None),
+            in_wanted: AtomicBool::new(false),
+            in_linger: AtomicBool::new(false),
+            in_linger_since: Mutex::new(0.0),
         })
     }
 
@@ -2381,7 +2401,6 @@ impl Helper {
     }
 
     fn reader(self: Arc<Helper>, d: Arc<Dir>) {
-        let recording = self.in_recording.load(Ordering::Acquire);
         let channels = d.channels.clamp(1, 8) as usize;
         let mut raw = [0i16; IN_PERIOD * 8];
         let mut mono = [0i16; IN_PERIOD];
@@ -2442,6 +2461,14 @@ impl Helper {
             if have < IN_PERIOD {
                 continue; // accumulate a complete 240-frame period so virtio-snd never zero-pads gaps
             }
+            if self.in_linger.load(Ordering::Acquire) {
+                // Kept running after the guest's STOP (mic_linger_s): read at the hardware's pace and dropped, so the
+                // AudioRecord stays started and holds no old input for the next recording.
+                have = 0;
+                continue;
+            }
+            // Each START numbers its recording; a stream kept running across recordings sends the current one.
+            let recording = self.in_recording.load(Ordering::Acquire);
             let peak = pcm_peak(&mono, self.in_peak.load(Ordering::Relaxed));
             self.in_peak.store(peak, Ordering::Relaxed);
             self.in_peak_frames.fetch_add(IN_PERIOD as u64, Ordering::Relaxed);
@@ -2481,6 +2508,8 @@ impl Helper {
     }
 
     fn end_dir(&self, output: bool, keep_input: bool) {
+        // Some(s): the input ran s seconds after the guest's STOP (its "stopped" line was said at that STOP).
+        let mut lingered: Option<f64> = None;
         let d = if output {
             self.dir(true)
         } else {
@@ -2490,20 +2519,32 @@ impl Helper {
             // go on reading xnuhost's speaker periods and its next START/STOP.
             let mut inp = locked(&self.inp);
             self.in_gen.fetch_add(1, Ordering::AcqRel);
+            self.in_wanted.store(false, Ordering::Release);
+            lingered = self.in_linger.swap(false, Ordering::AcqRel).then(|| time::monotonic_s() - self.linger_since());
             let d = inp.take();
             drop(inp);
             if d.is_none() {
-                if let Some(t) = locked(&self.in_thread).take() {
-                    if !t.is_finished() {
-                        eprintln!(
-                            "oneios-audio: microphone stopped while it opened: {}",
-                            if keep_input {
-                                "parked for reuse when AAudio's open returns"
-                            } else {
-                                "closed when AAudio's open returns"
-                            }
-                        );
+                let mut slot = locked(&self.in_thread);
+                if slot.as_ref().is_some_and(|t| !t.is_finished()) {
+                    let linger = keep_input && self.mic_linger_on();
+                    eprintln!(
+                        "oneios-audio: microphone stopped while it opened: {}",
+                        if linger {
+                            "kept running for the next START once AAudio's start returns"
+                        } else if keep_input {
+                            "parked for reuse when AAudio's open returns"
+                        } else {
+                            "closed when AAudio's open returns"
+                        }
+                    );
+                    // That thread may keep its started stream as the lingering input (mic_thread): its handle stays
+                    // here so the input's end joins its reader before closing the stream. Never joined while it
+                    // opens: only an input with a Dir in place is joined, and that thread puts the Dir in place.
+                    if !linger {
+                        slot.take();
                     }
+                } else {
+                    slot.take();
                 }
             }
             d
@@ -2530,24 +2571,110 @@ impl Helper {
             self.ring().reopen = Reopen::None;
             self.out_report("stopped");
             d.stream.request_stop();
-        } else {
-            let pk = self.in_peak.swap(0, Ordering::Relaxed);
-            let pf = self.in_peak_frames.swap(0, Ordering::Relaxed);
-            eprintln!(
-                "oneios-audio: microphone stopped: {:.1} s, {} frames, {} periods sent, {} lost, {} short; mic PCM peak {pk}/32768 in {pf} frames",
-                time::monotonic_s() - d.started(),
-                d.frames.load(Ordering::Relaxed),
-                self.in_sent.load(Ordering::Relaxed),
-                self.in_lost.load(Ordering::Relaxed),
-                self.in_short.load(Ordering::Relaxed)
-            );
+        } else if lingered.is_none() {
+            self.in_report("stopped", &d);
         }
-        if reusable && d.stream.input_stopped() {
+        let parked = reusable && d.stream.input_stopped();
+        if parked {
             *locked(&self.in_ready) = Some(d.stream.clone());
         } else {
             d.stream.close();
         }
+        if let Some(s) = lingered {
+            eprintln!(
+                "oneios-audio: microphone: kept running {s:.1} s after the guest's STOP with no START: {}",
+                if parked { "stopped and parked for reuse" } else { "closed" }
+            );
+        }
         *locked(if output { &self.out } else { &self.inp }) = None;
+    }
+
+    /// The microphone's report line ("stopped", "stopped by the guest") since its START.
+    fn in_report(&self, when: &str, d: &Dir) {
+        let pk = self.in_peak.swap(0, Ordering::Relaxed);
+        let pf = self.in_peak_frames.swap(0, Ordering::Relaxed);
+        eprintln!(
+            "oneios-audio: microphone {when}: {:.1} s, {} frames, {} periods sent, {} lost, {} short; mic PCM peak {pk}/32768 in {pf} frames",
+            time::monotonic_s() - d.started(),
+            d.frames.load(Ordering::Relaxed),
+            self.in_sent.load(Ordering::Relaxed),
+            self.in_lost.load(Ordering::Relaxed),
+            self.in_short.load(Ordering::Relaxed)
+        );
+    }
+
+    fn linger_since(&self) -> f64 {
+        *locked(&self.in_linger_since)
+    }
+
+    /// Whether the native microphone's stream is kept running after a STOP (tests read it).
+    pub fn mic_lingering(&self) -> bool {
+        self.in_linger.load(Ordering::Acquire)
+    }
+
+    fn mic_linger_on(&self) -> bool {
+        self.settings.mic_linger_s != 0 && self.native_input()
+    }
+
+    /// The guest's STOP of the native microphone with mic_linger_s set (#483, #484): the started stream keeps running
+    /// and the reader drops its periods, so the next START needs neither an open nor a `requestStart` (5 s each on the
+    /// Fold5 and the S26 Ultra with system_server stopped). False when there is no healthy running stream (an open or
+    /// start still in flight: `mic_thread` keeps that stream running when it returns).
+    fn linger_input(&self) -> bool {
+        let inp = locked(&self.inp);
+        self.in_wanted.store(false, Ordering::Release);
+        let Some(d) = inp.as_ref().filter(|d| d.run.load(Ordering::Acquire)).cloned() else {
+            return false;
+        };
+        if self.in_reopen.load(Ordering::Acquire) || self.in_linger.load(Ordering::Acquire) {
+            return false;
+        }
+        *locked(&self.in_linger_since) = time::monotonic_s();
+        self.in_linger.store(true, Ordering::Release);
+        drop(inp);
+        self.in_report("stopped by the guest", &d);
+        eprintln!(
+            "oneios-audio: microphone: kept running for up to {} s for the next START (periods dropped meanwhile)",
+            self.settings.mic_linger_s
+        );
+        true
+    }
+
+    /// The guest's START while the native microphone lingers: sending resumes on the running stream at once.
+    fn resume_lingering_input(&self) -> bool {
+        let inp = locked(&self.inp);
+        let Some(d) = inp.as_ref().filter(|d| d.run.load(Ordering::Acquire)).cloned() else {
+            return false;
+        };
+        if !self.in_linger.load(Ordering::Acquire) || self.in_reopen.load(Ordering::Acquire) {
+            return false;
+        }
+        let idle = time::monotonic_s() - self.linger_since();
+        self.in_sent.store(0, Ordering::Relaxed);
+        self.in_lost.store(0, Ordering::Relaxed);
+        self.in_short.store(0, Ordering::Relaxed);
+        self.in_peak.store(0, Ordering::Relaxed);
+        self.in_peak_frames.store(0, Ordering::Relaxed);
+        d.frames.store(0, Ordering::Relaxed);
+        *locked(&d.started) = time::monotonic_s();
+        self.in_wanted.store(true, Ordering::Release);
+        self.in_linger.store(false, Ordering::Release);
+        drop(inp);
+        eprintln!(
+            "oneios-audio: microphone: started on the running stream in 0 ms (it ran {idle:.1} s since the last STOP: \
+             no open, no requestStart)"
+        );
+        true
+    }
+
+    /// The receive loop's check: a lingering microphone past mic_linger_s is stopped and parked as a plain STOP does.
+    fn expire_input_linger(&self) {
+        if !self.in_linger.load(Ordering::Acquire) {
+            return;
+        }
+        if time::monotonic_s() - self.linger_since() >= f64::from(self.settings.mic_linger_s) {
+            self.end_dir(false, true);
+        }
     }
 
     /// The guest's STOP keeps the speaker open for linger_s. Native playback can pause in place.
@@ -2576,6 +2703,13 @@ impl Helper {
                     return 0;
                 }
             }
+        } else {
+            if let Start::Capture(recording) = start {
+                self.in_recording.store(recording, Ordering::Release);
+            }
+            if self.mic_linger_on() && rate == RATE && channels == 1 && self.resume_lingering_input() {
+                return 0;
+            }
         }
         self.stop_dir(output);
         if output {
@@ -2594,9 +2728,6 @@ impl Helper {
                 r.restart();
             }
         } else {
-            if let Start::Capture(recording) = start {
-                self.in_recording.store(recording, Ordering::Release);
-            }
             if self.native_input() && (rate != RATE || channels != 1) {
                 return libc::EINVAL;
             }
@@ -2657,7 +2788,11 @@ impl Helper {
     /// socket filled (31680 frames dropped) and xnuhost's STOP of the microphone found it full and was lost: the
     /// microphone then ran for 4500 s, its periods filling a socket nobody read, and Voice Memos got only silence.
     fn start_mic(self: &Arc<Helper>, rate: u32, channels: u32) -> i32 {
-        let mine = self.in_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let mine = {
+            let _inp = locked(&self.inp);
+            self.in_wanted.store(true, Ordering::Release);
+            self.in_gen.fetch_add(1, Ordering::AcqRel) + 1
+        };
         let me = Arc::clone(self);
         match xh_core::thread::spawn("audio-reader", move || me.mic_thread(mine, rate, channels)) {
             Ok(t) => {
@@ -2716,6 +2851,29 @@ impl Helper {
         });
         {
             let mut inp = locked(&self.inp);
+            // Exactly one STOP since this thread's START (a later START or STOP moves the number again, and its
+            // thread handle replaces this one's).
+            if self.in_gen.load(Ordering::Acquire) == mine + 1
+                && self.mic_linger_on()
+                && inp.is_none()
+                && !self.in_wanted.load(Ordering::Acquire)
+                && !self.in_reopen.load(Ordering::Acquire)
+            {
+                // The guest stopped while AAudio was still starting this stream (Fold5 #484: a 3.9 s clip, a 5 s
+                // requestStart), and no new START waits. The start is paid: keep it running for the next one.
+                *locked(&self.in_linger_since) = time::monotonic_s();
+                self.in_linger.store(true, Ordering::Release);
+                *inp = Some(Arc::clone(&d));
+                drop(inp);
+                drop(slot);
+                eprintln!(
+                    "oneios-audio: microphone: opened and started in {took_ms} ms (open {open_ms} ms, start \
+                     {start_ms} ms), after the guest's STOP: kept running for up to {} s for the next START",
+                    self.settings.mic_linger_s
+                );
+                self.reader(d);
+                return;
+            }
             if self.in_gen.load(Ordering::Acquire) != mine {
                 drop(inp);
                 if let Some(ready) = slot.as_mut() {
@@ -2852,6 +3010,11 @@ impl Helper {
         if self.dir(false).is_none() {
             return 0;
         }
+        if self.in_linger.load(Ordering::Acquire) {
+            // Nobody records: no reopen for a stream kept running after STOP. The next START opens a fresh one.
+            self.stop_dir(false);
+            return 0;
+        }
         self.in_reconnects_since_read.fetch_add(1, Ordering::Relaxed);
         let rate = self.in_want_rate.load(Ordering::Relaxed);
         let channels = self.in_want_channels.load(Ordering::Relaxed);
@@ -2966,12 +3129,13 @@ impl Helper {
         eprintln!(
             "oneios-audio: ready: performance mode {}, MMAP {mmap} (a blocking writer at SCHED_OTHER, uclamp.min {}: no \
              data callback, no realtime thread), AAudio buffer {buffer}, ring {} ms, target {target_text} (at most 80, \
-             down 5 ms per {} s without an underrun), linger {} s",
+             down 5 ms per {} s without an underrun), linger {} s, native microphone kept running {} s after a STOP",
             perf_name(s.perf_mode),
             s.uclamp_min,
             frames_ms(RING_FRAMES),
             s.target_decay_s,
-            s.linger_s
+            s.linger_s,
+            s.mic_linger_s
         );
         let mut packet = vec![0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
         let mut pcm_buf = Vec::with_capacity(AU_MAX_FRAMES as usize * 2);
@@ -2991,6 +3155,8 @@ impl Helper {
                 }
                 continue;
             }
+            // Checked on every pass, not only in a quiet second: the speaker's periods may never leave one.
+            self.expire_input_linger();
             if self.in_reopen.load(Ordering::Acquire) {
                 let rc = self.restart_mic();
                 if rc != 0 {
@@ -3064,6 +3230,8 @@ impl Helper {
                 AU_STOP => {
                     if output && s.linger_s != 0 {
                         self.pause_output();
+                    } else if !output && self.mic_linger_on() && self.linger_input() {
+                        // the started microphone keeps running for mic_linger_s (expire_input_linger ends it)
                     } else {
                         self.end_dir(output, !output && self.in_native.load(Ordering::Acquire));
                     }
