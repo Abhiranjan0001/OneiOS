@@ -451,7 +451,25 @@ jobs:
           DISPATCH_ID: ${{ github.run_id }}-${{ github.run_attempt }}
           XCODE27_ACQUIRE_TIMEOUT_S: '30'
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-        run: bash .github/scripts/reims-xcode-dispatch.sh
+          IOS_SDK_DIR_VAR: ${{ vars.ONEIOS_IOS_SDK_DIR }}
+          HAS_IOS_SDK_URL: ${{ secrets.ONEIOS_IOS_SDK_URL != '' }}
+        run: |
+          set -euo pipefail
+          linux_sdk=false
+          if [ "$HAS_IOS_SDK_URL" = true ]; then
+            linux_sdk=true
+          else
+            for root in "${IOS_SDK:-}" "${IOS_SDK_DIR_VAR:-}" \
+              "$HOME/.config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs"; do
+              [ -n "$root" ] && [ -d "$root" ] || continue
+              if [ -f "$root/usr/include/stdio.h" ] || \
+                 [ -n "$(find "$root" -maxdepth 6 -type d -name 'iPhoneOS*.sdk' -exec test -f '{}/usr/include/stdio.h' \; -print -quit 2>/dev/null)" ]; then
+                linux_sdk=true
+                break
+              fi
+            done
+          fi
+          LINUX_SDK_AVAILABLE="$linux_sdk" bash .github/scripts/reims-xcode-dispatch.sh
       - name: Download this run's Linux oneios-tool
         if: steps.xcode.outputs.used != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

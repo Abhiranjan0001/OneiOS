@@ -1275,8 +1275,9 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   builder uses Xcode to compile the native guest and signs the Mach-O ad hoc; the job checks `CFBundleExecutable`,
   arm64e and the wire marker, runs `codesign --verify` on a standalone copy, and forwards `ikernel-reims` and
   `ikernel-guest` (plus `guest_toolchain` for main cache seeding). The SDK stays on macOS.
-  If `xcode-27` does not acquire the job within 30 seconds (the queued run is cancelled immediately) or if the macOS
-  run fails, `reims` falls back directly on Linux (`vars.ONEIOS_LINUX_IOS_RUNNER` or `ubuntu-24.04`): it reuses
+  If `xcode-27` does not acquire the job within 30 seconds and a Linux iPhoneOS SDK is configured (the queued macOS
+  run is cancelled immediately), or if the macOS run fails, `reims` falls back directly on Linux (when no Linux SDK is
+  configured yet, it keeps waiting for `xcode-27` instead of cancelling only to fail on a missing SDK): it reuses
   `linux-tool`'s `oneios-tool`, caches Apple `ld64` + `libtapi` from `scripts/setup/ios-toolchain.sh --ld`, and
   cross-compiles and ad-hoc signs the same `arm64e` Reims bundle and V54 guest helpers using a configured Linux
   iPhoneOS SDK (`xtool` on a self-hosted Linux runner, `vars.ONEIOS_IOS_SDK_DIR`, or private

@@ -11,6 +11,7 @@ commit_sha=${COMMIT_SHA:?COMMIT_SHA is required}
 dispatch_ref=${DISPATCH_REF:-main}
 dispatch_id=${DISPATCH_ID:?DISPATCH_ID is required}
 is_fork_pr=${IS_FORK_PR:-false}
+linux_sdk_available=${LINUX_SDK_AVAILABLE:-false}
 expected_title="reims-xcode-27 (${dispatch_id})"
 
 emit_fallback() {
@@ -85,12 +86,18 @@ if [ "$acquired" != true ]; then
     run_id=$(gh api "repos/${repo}/actions/workflows/metal-plugin.yml/runs?event=workflow_dispatch&per_page=20" \
       --jq ".workflow_runs[] | select(.display_title == \"${expected_title}\") | .id" 2>/dev/null | head -n 1 || true)
   fi
-  cancel_run "$run_id"
-  emit_fallback "xcode-27 did not acquire the job within ${timeout_s}s${run_id:+ (cancelled run ${run_id})}"
+  if [ "$linux_sdk_available" = true ]; then
+    cancel_run "$run_id"
+    emit_fallback "xcode-27 did not acquire the job within ${timeout_s}s${run_id:+ (cancelled run ${run_id})}"
+  fi
+  if [ -z "$run_id" ]; then
+    emit_fallback "xcode-27 dispatch did not appear within ${timeout_s}s"
+  fi
+  echo "::notice::xcode-27 did not acquire run ${run_id} within ${timeout_s}s, but no Linux iPhoneOS SDK is configured (set ONEIOS_IOS_SDK_URL secret or ONEIOS_LINUX_IOS_RUNNER with xtool to enable the 30s Linux cross-compile fallback); continuing to wait for xcode-27."
+else
+  elapsed=$(($(date +%s) - start_ts))
+  echo "xcode-27 acquired run ${run_id} in ${elapsed}s; waiting for completion."
 fi
-
-elapsed=$(($(date +%s) - start_ts))
-echo "xcode-27 acquired run ${run_id} in ${elapsed}s; waiting for completion."
 gh run watch "$run_id" --repo "$repo" --compact >/dev/null 2>&1 || true
 
 conclusion=$(gh api "repos/${repo}/actions/runs/${run_id}" --jq '.conclusion // ""' 2>/dev/null || true)
