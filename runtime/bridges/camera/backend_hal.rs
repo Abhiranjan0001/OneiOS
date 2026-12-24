@@ -628,6 +628,8 @@ fn wait_fence(p: &mut impl Parcel) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Returned {
     pub id: i64,
+    /// The stream it belongs to, as the HAL says (0 preview, `STILL_STREAM`; -1 when the parcel did not say).
+    pub stream: i32,
     pub frame: u32,
     pub picture: bool,
     pub result: bool,
@@ -638,9 +640,10 @@ pub struct Returned {
 fn take_stream_buffer(p: &mut impl Parcel, frame: u32, with_picture: bool, done: &mut impl FnMut(Returned)) -> bool {
     let Some(end) = get_begin(p) else { return false };
     let mut id = 0;
+    let mut stream = -1;
     let mut status = 1;
     let ok = (|| {
-        p.read_i32()?; // streamId
+        stream = p.read_i32()?;
         id = p.read_i64()?;
         skip_parcelable(p).then_some(())?;
         status = p.read_i32()?;
@@ -650,7 +653,7 @@ fn take_stream_buffer(p: &mut impl Parcel, frame: u32, with_picture: bool, done:
     if ok {
         wait_fence(p);
     }
-    done(Returned { id, frame, picture: ok && with_picture && status == 0, result: with_picture });
+    done(Returned { id, stream, frame, picture: ok && with_picture && status == 0, result: with_picture });
     p.set_position(end)
 }
 
@@ -2061,13 +2064,21 @@ impl StartBackoff {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod aidl_sensor;
 pub(crate) mod hidl_sensor;
 
 #[cfg(target_os = "android")]
-pub use ffi::{restore_cameraserver, HalBackend};
+pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
 
 #[cfg(not(target_os = "android"))]
 pub fn restore_cameraserver() {}
+
+/// `oneios-camera --sensor-stand-in`: Android only.
+#[cfg(not(target_os = "android"))]
+pub fn sensor_stand_in_main(_watch: i32) -> i32 {
+    2
+}
 
 #[cfg(target_os = "android")]
 mod ffi;
@@ -2282,14 +2293,41 @@ pub(crate) mod tests {
         }
         let mut got = Vec::new();
         read_results(p.rewind(), &mut |r| got.push(r));
-        let r = |id, frame, picture| Returned { id, frame, picture, result: true };
+        let r = |id, frame, picture| Returned { id, stream: 0, frame, picture, result: true };
         assert_eq!(got, [r(1, 4, true), r(2, 4, false), r(3, 5, true)]);
         let mut p = Fake::default();
         p.write_i32(1);
         returned_buffer(&mut p, 2, 0);
         let mut got = Vec::new();
         read_returned(p.rewind(), &mut |r| got.push(r));
-        assert_eq!(got, [Returned { id: 2, frame: 0, picture: false, result: false }]);
+        assert_eq!(got, [Returned { id: 2, stream: 0, frame: 0, picture: false, result: false }]);
+    }
+
+    #[test]
+    fn a_result_buffer_keeps_its_stream_whatever_its_id() {
+        // The Galaxy S24 Exynos provider gives every buffer back with bufferId 0; its streamId is right, and the
+        // helper finds the request's own buffer by frame and stream.
+        let mut p = Fake::default();
+        p.write_i32(1);
+        let s = put_begin(&mut p);
+        p.write_i32(62);
+        p.write_i64(0);
+        put_metadata(&mut p, &[0; 6]);
+        p.write_i32(2);
+        for stream in [0, STILL_STREAM] {
+            let b = put_begin(&mut p);
+            p.write_i32(stream);
+            p.write_i64(0);
+            put_handle(&mut p, None);
+            p.write_i32(0);
+            put_handle(&mut p, None);
+            put_end(&mut p, b);
+        }
+        put_end(&mut p, s);
+        let mut got = Vec::new();
+        read_results(p.rewind(), &mut |r| got.push(r));
+        let r = |stream| Returned { id: 0, stream, frame: 62, picture: true, result: true };
+        assert_eq!(got, [r(0), r(STILL_STREAM)]);
     }
 
     #[test]
@@ -3114,7 +3152,7 @@ pub(crate) mod tests {
         assert_eq!(ae.exposure_ns, 12_500_000);
         assert_eq!(ae.iso, 400);
         assert!((ae.zoom_ratio - 2.0).abs() < 1e-6);
-        assert_eq!(got, [Returned { id: 1, frame: 35, picture: true, result: true }]);
+        assert_eq!(got, [Returned { id: 1, stream: 0, frame: 35, picture: true, result: true }]);
     }
 
     #[test]
@@ -3614,5 +3652,74 @@ pub(crate) mod tests {
         assert_eq!(still_fps_range(&[(30, 30), (15, 24)]), Some((15, 24)));
         assert_eq!(still_fps_range(&[]), None);
         assert_eq!(still_fps_range(&[(0, 30), (60, 30), (-1, 30)]), None);
+    }
+
+    #[test]
+    fn the_sensor_stand_in_lists_the_gyroscope_it_hands_out() {
+        use super::aidl_sensor::*;
+        let mut one = Fake::default();
+        put_gyroscope(&mut one);
+        let mut list = Fake::default();
+        put_sensor_list(&mut list);
+        // libsensorndkbridge matches getDefaultSensor's answer against the list's entries field by field
+        assert_eq!(&list.data[4..], &one.data[..]);
+        list.rewind();
+        assert_eq!(list.read_i32(), Some(1));
+        let end = get_begin(&mut list).unwrap();
+        assert_eq!(list.read_i32(), Some(GYRO_HANDLE));
+        assert_eq!(list.read_string().as_deref(), Some(GYRO_NAME));
+        assert_eq!(list.read_string().as_deref(), Some(GYRO_VENDOR));
+        assert_eq!(list.read_i32(), Some(1));
+        assert_eq!(list.read_i32(), Some(SENSOR_TYPE_GYROSCOPE));
+        assert_eq!(list.read_string().as_deref(), Some(GYRO_TYPE_STRING));
+        let f = |p: &mut Fake| p.read_i32().map(|v| f32::from_bits(v as u32));
+        assert_eq!(f(&mut list), Some(GYRO_MAX_RANGE));
+        assert_eq!(f(&mut list), Some(GYRO_RESOLUTION));
+        assert_eq!(f(&mut list), Some(GYRO_POWER_MA));
+        assert_eq!(list.read_i32(), Some(GYRO_MIN_DELAY_US));
+        assert_eq!((list.read_i32(), list.read_i32()), (Some(0), Some(0)));
+        assert_eq!(list.read_string().as_deref(), Some(""));
+        assert_eq!(list.read_i32(), Some(GYRO_MAX_DELAY_US));
+        assert_eq!(list.read_i32(), Some(GYRO_FLAGS));
+        assert_eq!(list.position(), end); // fifteen fields, nothing after them
+    }
+
+    #[test]
+    fn the_sensor_stand_in_sends_a_gyroscope_at_rest() {
+        use super::aidl_sensor::*;
+        let mut p = Fake::default();
+        put_gyro_event(&mut p, 123_456_789);
+        p.rewind();
+        let end = get_begin(&mut p).unwrap();
+        assert_eq!(p.read_i64(), Some(123_456_789));
+        assert_eq!(p.read_i32(), Some(GYRO_HANDLE));
+        assert_eq!(p.read_i32(), Some(SENSOR_TYPE_GYROSCOPE));
+        assert_eq!((p.read_i32(), p.read_i32()), (Some(1), Some(PAYLOAD_VEC3)));
+        let vec3_end = get_begin(&mut p).unwrap();
+        for _ in 0..3 {
+            assert_eq!(p.read_i32(), Some(0));
+        }
+        assert_eq!(p.read_i32(), Some(SENSOR_STATUS_ACCURACY_HIGH));
+        assert_eq!(p.position(), vec3_end);
+        assert_eq!(p.position(), end);
+        // 1 and size; timestamp, handle, type; the union (1, tag); Vec3 (1, size, x, y, z, status)
+        assert_eq!(end, 4 + 4 + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 3 * 4 + 4);
+    }
+
+    #[test]
+    fn the_sensor_stand_in_reads_enable_and_bounds_its_rate() {
+        use super::aidl_sensor::*;
+        use std::time::Duration;
+        let mut p = Fake::default();
+        p.write_i32(GYRO_HANDLE);
+        p.write_i32(2_500);
+        p.write_i64(0);
+        p.rewind();
+        assert_eq!(read_enable(&mut p), Some((GYRO_HANDLE, 2_500, 0)));
+        assert_eq!(read_enable(&mut p), None);
+        assert_eq!(event_period(0), Duration::from_millis(5));
+        assert_eq!(event_period(2_500), Duration::from_millis(5));
+        assert_eq!(event_period(20_000), Duration::from_millis(20));
+        assert_eq!(event_period(10_000_000), Duration::from_millis(200));
     }
 }
