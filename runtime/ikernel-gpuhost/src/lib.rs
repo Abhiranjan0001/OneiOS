@@ -14,6 +14,8 @@ pub mod native_adreno_kgsl;
 pub mod native_adreno_link;
 pub mod ndk;
 pub mod rgfx;
+pub mod rotblit;
+pub mod rotblit_words;
 pub mod rvg;
 pub mod scanout;
 pub mod scanout_window;

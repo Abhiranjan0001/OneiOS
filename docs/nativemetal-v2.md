@@ -851,3 +851,11 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
 - Stability soak on the 0045 build (2026-12-24, 8 minutes, 636 pulls and page swipes): backboardd and SpringBoard
   kept their pids, no GPU fault or hang, no crash, no failed submission, no GPU-write wait timed out, 37,528 frames
   to the panel; the pacing watchdog fired as on 0044.
+- Started (step 1 of 4): the GPU host's quarter-turn copy for the compositor's own context,
+  `runtime/ikernel-gpuhost/src/rotblit.rs`. Its 354 PM4 words are V2's emitter's own `NM_CMD_BLIT_COPY_TEXTURE`
+  with `NM_CMD_FLAG_COPY_ROTATE` (1600x2560 linear BGRA8 into 2560x1600), written to `src/rotblit_words.rs` by
+  `gen/rotblit_words.cpp`, which finds the places of the two addresses and the turn by varying them; the test
+  `rotblit_matches_emitter` (tests/rotblit.rs) rebuilds the generator against `external/UniXNU-NativeMetal` (or
+  `NATIVE_METAL_SRC`) and fails if the words differ. Host-tested only; nothing submits it yet. Next: import the
+  panel buffers into the compositor's KGSL context and submit the copy there at SwapEnd (step 2), iKernel's side
+  (step 3), boot (step 4).
