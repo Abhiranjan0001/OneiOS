@@ -18,14 +18,14 @@ use std::sync::Arc;
 use onebridges::hw::host_device::host_read;
 use xh_core::{loge, logi};
 
-use super::bridge::{Bridge, Paths, TorchMode};
+use super::bridge::{Bridge, Paths, ReturnHook, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
 use super::gpu_warmup;
 use super::options::{self, GpuEngine, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
-use crate::config::Config;
+use crate::config::{Config, Encoder10, SessionMode};
 use crate::display;
 use crate::session::EXIT_SETUP;
 
@@ -133,7 +133,14 @@ pub fn claim_all_cpus() -> Vec<usize> {
 ///
 /// `panel` is the guest's display. With `turn` (90 or 270 degrees clockwise) the GPU host draws it turned into a window
 /// of the panel's own KMS mode, whose sides are the other way round.
-pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>, frame_hint: bool) -> Vec<String> {
+pub fn gpu_host_argv(
+    path: &str,
+    panel: Panel,
+    turn: u32,
+    driver: Option<&str>,
+    frame_hint: bool,
+    adapt: bool,
+) -> Vec<String> {
     let mut argv = vec![
         path.to_owned(),
         "--scanout".into(),
@@ -151,6 +158,9 @@ pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>, 
     if let Some(dir) = driver.filter(|d| !d.is_empty()) {
         argv.push("--driver".into());
         argv.push(dir.to_owned());
+    }
+    if adapt {
+        argv.push("--adapt".into());
     }
     argv.push(options::GPU_SOCKET.into());
     argv
@@ -481,6 +491,89 @@ fn follow_thread_with_exit(
     }
 }
 
+/// Sets `IKERNEL_SCANOUT_UBWC` when not already specified:
+/// - Preserves any explicit user `IKERNEL_SCANOUT_UBWC` environment variable.
+/// - On non-S24 Ultra devices (including Adreno 610v1 / Linux 4.14 Treble phones where `/dev/kgsl-3d0` exists),
+///   non-Adreno hosts (`!has_kgsl`), or DRM drivers without `DRM_CAP_ADDFB2_MODIFIERS`, defaults
+///   `IKERNEL_SCANOUT_UBWC=0` so gralloc allocates linear scanout buffers that KMS can scan out directly.
+/// - On S24 Ultra with KGSL, `DRM_CAP_ADDFB2_MODIFIERS`, staged Turnip, and `ikernel-scanout-ubwc=1`, preserves
+///   `IKERNEL_SCANOUT_UBWC=1` (unchanged).
+fn apply_scanout_ubwc_env(
+    gpu_env: &mut Vec<String>,
+    settings: &Settings,
+    s24_ultra: bool,
+    custom_driver: bool,
+    has_kgsl: bool,
+    addfb2_modifiers: bool,
+) {
+    if gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC=")) {
+        return;
+    }
+    if !s24_ultra || !has_kgsl || !addfb2_modifiers {
+        gpu_env.push("IKERNEL_SCANOUT_UBWC=0".into());
+    } else if custom_driver && settings.scanout_ubwc {
+        gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
+    }
+}
+
+// On the standalone GSI a hard reset re-enters this oneshot service from init.
+// Leave adbd up on the first attempt after an XPU reset. An explicit service
+// start in the same Linux boot may retry without consuming another slot try.
+fn hold_after_xpu_reset(cmdline: &str, boot_id: &str, session: &Path) -> std::io::Result<bool> {
+    if !cmdline.split_ascii_whitespace().any(|s| s.eq_ignore_ascii_case("androidboot.bootreason=TZ-xpu-uio")) {
+        return Ok(false);
+    }
+    let id = boot_id.trim();
+    let mark = session.join("treble-xpu-boot");
+    if !id.is_empty() && std::fs::read_to_string(&mark).as_deref().ok() == Some(id) {
+        return Ok(false);
+    }
+    std::fs::write(mark, id)?;
+    Ok(true)
+}
+
+// Keep the staged Vulkan driver and all Metal features. A610 has only one
+// CCU and no fast GMEM clear. Render directly in system memory instead of
+// binning and resolving the multi-attachment icon passes on this profile.
+fn turnip_render_path(
+    env: &mut Vec<String>,
+    profile: &str,
+    custom_driver: bool,
+    session: &Path,
+    boot_id: &str,
+    uncompressed: bool,
+) {
+    // An empty, boot-scoped directory is an atomic one-shot request. No
+    // config or Android property is changed, even if a GPU reset follows.
+    let id = boot_id.trim();
+    let valid =
+        !session.as_os_str().is_empty() && id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let take = |mode: &str| valid && std::fs::remove_dir(session.join(format!("turnip-{mode}-{id}"))).is_ok();
+    let sysmem = take("sysmem");
+    let auto = take("auto");
+    if custom_driver && profile == "xiaomi-mi-a3" && !env.iter().any(|v| v.starts_with("TU_DEBUG=")) {
+        // Consume both on a conflict and prefer the proven system-memory path.
+        let preset = match (sysmem, auto) {
+            (false, true) => "noubwc",
+            (true, _) => "sysmem,noubwc",
+            _ if uncompressed => "sysmem,noubwc",
+            _ => "nocb,sysmem",
+        };
+        env.push(format!("TU_DEBUG={preset}"));
+    }
+}
+
+fn phone_ui_env(env: &mut Vec<String>, profile: &str, settings: &Settings) {
+    let mi_a3 = profile == "xiaomi-mi-a3";
+    if mi_a3 || settings.was_set("ikernel-dynamic-island") {
+        let island = settings.was_set("ikernel-dynamic-island") && settings.dynamic_island;
+        set_env_var(env, "ONEIOS_PHONE_NOTCH", if island { "0" } else { "1" });
+    }
+    if mi_a3 {
+        set_env_var(env, "ONEIOS_UI_NICE_FLOOR", "1");
+    }
+}
+
 /// engine=ikernel: the whole session.
 pub fn main(config: &Config) -> i32 {
     let s = &config.ikernel;
@@ -490,7 +583,33 @@ pub fn main(config: &Config) -> i32 {
     if let Some(warning) = config.takeover_untested_warning() {
         logi!("{}", warning);
     }
+    if !config.session.is_empty() && Path::new("/system/etc/init/oneios-treble.rc").is_file() {
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        match hold_after_xpu_reset(&cmdline, &id, Path::new(&config.session)) {
+            Ok(false) => {}
+            Ok(true) => {
+                loge!("ikernel: GSI held after TZ-xpu-uio reset; use phone gsi service start to retry");
+                return EXIT_SETUP;
+            }
+            Err(e) => {
+                loge!("ikernel: GSI held after TZ-xpu-uio reset: cannot record the boot: {}", e);
+                return EXIT_SETUP;
+            }
+        }
+    }
     // 1. what iOS gets, while this process has one thread
+    crate::session::memory::treble_oom_adj(config);
+    if let Some(h) = config.host {
+        onebridges::hw::host_env_apply(h.0);
+    }
+    onebridges::haptics::set_native_impacts(config.haptics_native_impacts);
+    let ten = match config.encoder_10bit {
+        Encoder10::Main10 => oneencoder::switches::TenBit::Main10,
+        Encoder10::EightBit => oneencoder::switches::TenBit::EightBit,
+        Encoder10::Nv12 => oneencoder::switches::TenBit::Nv12,
+    };
+    oneencoder::switches::set(ten, config.encoder_warmup);
     let cpus = claim_all_cpus();
     logi!("{}", Resources::of(s, cpus.len(), config.ram_session_reserve).line());
     let throttle = Throttle::read("");
@@ -533,7 +652,7 @@ pub fn main(config: &Config) -> i32 {
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let explicit_ppi = s.was_set("ikernel-ppi").then_some(s.ppi);
-    let plan = guest_display_plan(width, height, hz, config.panel_rotate, guest_os, s.panel, explicit_ppi);
+    let mut plan = guest_display_plan(width, height, hz, config.panel_rotate, guest_os, s.panel, explicit_ppi);
     let panel = plan.panel;
     if is_macos {
         logi!(
@@ -558,14 +677,23 @@ pub fn main(config: &Config) -> i32 {
     let s25_ultra = onebridges::thermal::is_s25_ultra(&facts);
     let model = facts.model;
     let ultra = [("SM-S928", "Galaxy S24 Ultra"), ("SM-S938", "Galaxy S25 Ultra"), ("SM-S948", "Galaxy S26 Ultra")];
+    let s24_or_ultra = ultra.iter().any(|(prefix, _)| model.starts_with(*prefix));
+    let physical_mm = display::panel_physical_mm();
+    if !is_macos {
+        plan.ppi = s.effective_ppi(panel, physical_mm, s24_or_ultra);
+    }
     let device = ultra
         .iter()
         .find(|(prefix, _)| model.starts_with(*prefix))
         .map(|(_, name)| format!("{name} ({model})"))
         .unwrap_or_else(|| if model.is_empty() { config.host_device.clone() } else { model.clone() });
-    let session = Path::new(&config.session).to_owned();
-    let on_return = (!config.session.is_empty()).then(|| {
-        Box::new(move || control_link::request_session_return(&session)) as Box<dyn Fn() -> std::io::Result<()> + Send>
+    let return_hook = (!config.session.is_empty()).then(|| {
+        let session = Path::new(&config.session).to_owned();
+        ReturnHook(Arc::new(move || control_link::request_session_return(&session)))
+    });
+    let on_return = return_hook.as_ref().map(|hook| {
+        let cb = hook.0.clone();
+        Box::new(move || cb()) as Box<dyn Fn() -> std::io::Result<()> + Send>
     });
     let mut control = match ControlLink::start(
         Path::new(&s.root),
@@ -629,6 +757,10 @@ pub fn main(config: &Config) -> i32 {
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|v| v.is_finite())
         .unwrap_or(super::mic_link::DEFAULT_HEADROOM_DB);
+    let touch_panel_height_mm = match super::touch::physical_panel_height_mm(&model) {
+        0 => physical_mm.map(|(_, h)| h).unwrap_or(0),
+        h => h,
+    };
     let paths = Paths {
         bin: format!("{}/bin", config.runtime),
         scratch: s.scratch.clone(),
@@ -638,10 +770,13 @@ pub fn main(config: &Config) -> i32 {
         torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
         s25_ultra,
+        takeover: config.session_mode == SessionMode::Takeover,
+        on_return: return_hook,
         touch_wake: super::touch::WakePolicy::for_host(
             config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),
             &model,
         ),
+        haptics: config.haptics,
         haptic_socket: if is_macos { String::new() } else { s.haptic_socket() },
         mic_dir,
         mic_headroom_db,
@@ -665,7 +800,7 @@ pub fn main(config: &Config) -> i32 {
         pen_mirror: config.pen_mirror,
         panel_width: panel.width,
         panel_height: panel.height,
-        touch_panel_height_mm: if is_macos { 0 } else { super::touch::physical_panel_height_mm(&model) },
+        touch_panel_height_mm: if is_macos { 0 } else { touch_panel_height_mm },
         touch_rim_mm: if is_macos { 0 } else { config.touch_rim_mm },
         thermal_level_file: s.thermal_level_file(),
         guest_thermal_level_file,
@@ -673,7 +808,7 @@ pub fn main(config: &Config) -> i32 {
         sensor_hub: if is_macos { None } else { sensor_hub_options(config) },
         require_ssc_light: config.sensors == crate::config::Sensors::Ssc,
         cell_iradio: !is_macos
-            && config.session_mode == crate::config::SessionMode::Takeover
+            && config.session_mode == SessionMode::Takeover
             && config.cell_iradio.unwrap_or_else(|| std::env::var("ONEIOS_CELL_IRADIO").is_ok_and(|v| v == "1")),
         scanout_socket: SCANOUT_SOCKET.to_owned(),
         panel_hz: panel.hz,
@@ -835,26 +970,46 @@ fn run_children(
         return EXIT_SETUP;
     }
     let mut gpu_pid: Option<libc::pid_t> = None;
+    let standalone = !config.session.is_empty() && Path::new("/system/etc/init/oneios-treble.rc").is_file();
     if gpu_engine == GpuEngine::Reims {
         if let Some(path) = s.gpu_host() {
             let gpu_driver = s.gpu_driver();
-            let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"));
-            let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
+            let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"), s.gpu_adapt);
+            let mut gpu_base = env.clone();
+            let profile = config.host.as_ref().map_or("", |h| h.0.name);
+            if profile == "xiaomi-mi-a3" && standalone {
+                let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+                turnip_render_path(
+                    &mut gpu_base,
+                    profile,
+                    gpu_driver.is_some(),
+                    Path::new(&config.session),
+                    &id,
+                    s.turnip_uncompressed,
+                );
+            }
+            let mut gpu_env = gpu_host_env_for_settings(&gpu_base, &config.runtime, gpu_driver.is_some(), s, &|d| {
                 std::path::Path::new(d).is_dir()
             });
             if config.require_metal {
                 set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
             }
-            if gpu_driver.is_some() {
+            if !config.data.is_empty() {
                 gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
             }
             queue_display_env(&mut gpu_env, s);
-            if bridge.is_s24_ultra()
-                && gpu_driver.is_some()
-                && s.scanout_ubwc
-                && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC="))
-            {
-                gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
+            let has_kgsl = Path::new("/dev/kgsl-3d0").exists();
+            let addfb2_modifiers = display::drm_addfb2_modifiers_supported();
+            apply_scanout_ubwc_env(
+                &mut gpu_env,
+                s,
+                bridge.is_s24_ultra(),
+                gpu_driver.is_some(),
+                has_kgsl,
+                addfb2_modifiers,
+            );
+            if let Some(tu) = gpu_env.iter().find(|v| v.starts_with("TU_DEBUG=")) {
+                logi!("ikernel: gpu host: {}", tu);
             }
             logi!("ikernel: gpu host: {}", argv.join(" "));
             // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
@@ -890,7 +1045,17 @@ fn run_children(
             }
         }
     }
-    let argv = options::argv_for_guest_with_engine(s, plan.panel, plan.ppi, guest_os, plan.touch_rotate, gpu_engine);
+    let profile = config.host.as_ref().map_or("", |h| h.0.name);
+    let argv = options::argv_for_guest_display_with_engine(
+        s,
+        plan.panel,
+        plan.ppi,
+        guest_os,
+        plan.touch_rotate,
+        profile,
+        config.scale,
+        gpu_engine,
+    );
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     if gpu_engine == GpuEngine::Reims {
@@ -899,6 +1064,7 @@ fn run_children(
         ik_env.retain(|e| !e.starts_with("IKERNEL_SWAP_PACING="));
     }
     features_env(&mut ik_env, s);
+    phone_ui_env(&mut ik_env, profile, s);
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
@@ -950,6 +1116,79 @@ fn run_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xpu_recovery_holds_once_per_crashed_boot() {
+        let dir = std::env::temp_dir().join(format!("oneios-xpu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reason = "console=tty0 androidboot.bootreason=TZ-xpu-uio quiet";
+        assert!(!hold_after_xpu_reset("androidboot.bootreason=cold", "a", &dir).unwrap());
+        assert!(hold_after_xpu_reset(reason, "a\n", &dir).unwrap());
+        assert!(!hold_after_xpu_reset(reason, "a", &dir).unwrap());
+        assert!(hold_after_xpu_reset(reason, "b", &dir).unwrap());
+        std::fs::remove_file(dir.join("treble-xpu-boot")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn mi_a3_passes_native_phone_scale_separately_from_panel_ppi() {
+        let panel = Panel { width: 720, height: 1560, hz: 60 };
+        let mut s = options::Settings::default();
+        s.ppi = 283;
+        let args = options::argv_for_display(&s, panel, "xiaomi-mi-a3", 2);
+        assert!(args.windows(2).any(|p| p == ["--panel", "720x1560@283"]));
+        assert!(args.windows(2).any(|p| p == ["--phone-display", "720x1560@2"]));
+        assert_eq!(args.last(), Some(&s.program));
+        for (profile, scale) in [("galaxy-s24-ultra", 2), ("xiaomi-mi-a3", 3)] {
+            assert_eq!(options::argv_for_display(&s, panel, profile, scale), options::argv(&s, panel));
+        }
+    }
+
+    #[test]
+    fn sysmem_only_for_mi_a3_staged_turnip_without_override() {
+        let mut env = Vec::new();
+        let dir = std::env::temp_dir().join(format!("oneios-turnip-{}", std::process::id()));
+        let id = "10000000-0000-0000-0000-123456789abc";
+        turnip_render_path(&mut env, "galaxy-s24-ultra", true, &dir, id, true);
+        turnip_render_path(&mut env, "xiaomi-mi-a3", false, &dir, id, true);
+        assert!(env.is_empty());
+        std::fs::create_dir_all(dir.join(format!("turnip-sysmem-{id}"))).unwrap();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, &format!("{id}\n"), false);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc"]);
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, false);
+        assert_eq!(env, ["TU_DEBUG=nocb,sysmem"]);
+        let marker = dir.join(format!("turnip-auto-{id}"));
+        std::fs::create_dir(&marker).unwrap();
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, true);
+        assert_eq!(env, ["TU_DEBUG=noubwc"]);
+        assert!(!marker.exists());
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, true);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc"]);
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::create_dir(dir.join(format!("turnip-sysmem-{id}"))).unwrap();
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, false);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc"]);
+        std::fs::remove_dir(&dir).unwrap();
+        let mut explicit = vec!["TU_DEBUG=nocb".to_owned()];
+        turnip_render_path(&mut explicit, "xiaomi-mi-a3", true, &dir, id, true);
+        assert_eq!(explicit, ["TU_DEBUG=nocb"]);
+        let mut s = Settings::default();
+        env.clear();
+        phone_ui_env(&mut env, "galaxy-s24-ultra", &s);
+        assert!(env.is_empty());
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, s.turnip_uncompressed);
+        phone_ui_env(&mut env, "xiaomi-mi-a3", &s);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc", "ONEIOS_PHONE_NOTCH=1", "ONEIOS_UI_NICE_FLOOR=1"]);
+        s.set("ikernel-dynamic-island", "1").unwrap();
+        s.set("ikernel-turnip-uncompressed", "0").unwrap();
+        phone_ui_env(&mut env, "xiaomi-mi-a3", &s);
+        assert!(env.contains(&"ONEIOS_PHONE_NOTCH=0".to_owned()));
+        assert!(!s.turnip_uncompressed);
+    }
 
     #[test]
     fn host_pdn_is_exclusive_to_a_matched_native_s25_ultra() {
@@ -1098,7 +1337,7 @@ mod tests {
             assert_eq!(size(guest_panel(s24, *rotate)), (1440, 3120, 120, 0));
         }
         let (panel, turn) = guest_panel(fold, PanelRotate::R270);
-        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true).join(" ");
+        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true, false).join(" ");
         assert!(argv.contains("--mode 1812x2176 --scanout-turn 270 "), "{argv}");
     }
 
@@ -1117,7 +1356,7 @@ mod tests {
                 touch_rotate: 270,
             }
         );
-        let gpu_argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", s24_mac.panel, s24_mac.scanout_turn, None, true);
+        let gpu_argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", s24_mac.panel, s24_mac.scanout_turn, None, true, false);
         assert!(gpu_argv.join(" ").contains("--mode 2560x1182 --scanout-turn 270 "));
 
         // Explicit panel-rotate=90 and panel-rotate=0 on macOS portrait panel.
@@ -1180,20 +1419,25 @@ mod tests {
     #[test]
     fn gpu_host_command_line() {
         let panel = Panel { width: 1440, height: 3120, hz: 120 };
-        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true);
+        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true, false);
         assert_eq!(
             a.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
         );
-        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), true);
+        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), true, false);
         assert_eq!(
             with_driver.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --driver /rt/lib @oneios-ikernel-gpu"
         );
-        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), false);
+        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), false, false);
         assert_eq!(
             no_hint.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint --driver /rt/lib @oneios-ikernel-gpu"
+        );
+        let with_adapt = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true, true);
+        assert_eq!(
+            with_adapt.join(" "),
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --adapt @oneios-ikernel-gpu"
         );
         // Feature switch wiring: frame-hint is on by default and disabled by -frame-hint.
         let mut s = Settings::default();
@@ -1474,5 +1718,40 @@ mod tests {
         assert_eq!(prx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, 120));
         assert_eq!(panel2.color_matrix(), Some(warm));
         drop(server2);
+    }
+
+    #[test]
+    fn non_adreno_scanout_forces_linear_ubwc_zero_while_s24_ultra_keeps_ubwc_one() {
+        let s = Settings::default();
+
+        // Non-Adreno host (no /dev/kgsl-3d0): forces IKERNEL_SCANOUT_UBWC=0 so ScanoutWindow requests linear buffers.
+        let mut non_adreno_env = Vec::new();
+        apply_scanout_ubwc_env(&mut non_adreno_env, &s, false, false, false, true);
+        assert_eq!(non_adreno_env, ["IKERNEL_SCANOUT_UBWC=0"]);
+
+        // Non-S24 Adreno host (e.g. Mi A3 SM6125 Adreno 610v1 where /dev/kgsl-3d0 exists): defaults to linear 0.
+        let mut non_s24_adreno_env = Vec::new();
+        apply_scanout_ubwc_env(&mut non_s24_adreno_env, &s, false, true, true, true);
+        assert_eq!(non_s24_adreno_env, ["IKERNEL_SCANOUT_UBWC=0"]);
+
+        // DRM device without DRM_CAP_ADDFB2_MODIFIERS: defaults to linear 0 even on S24 Ultra.
+        let mut no_mod_cap_env = Vec::new();
+        apply_scanout_ubwc_env(&mut no_mod_cap_env, &s, true, true, true, false);
+        assert_eq!(no_mod_cap_env, ["IKERNEL_SCANOUT_UBWC=0"]);
+
+        // Explicit user env override is preserved on every host.
+        let mut explicit_env = vec!["IKERNEL_SCANOUT_UBWC=1".to_owned()];
+        apply_scanout_ubwc_env(&mut explicit_env, &s, false, false, false, false);
+        assert_eq!(explicit_env, ["IKERNEL_SCANOUT_UBWC=1"]);
+
+        // S24 Ultra with KGSL + DRM_CAP_ADDFB2_MODIFIERS + staged Turnip keeps IKERNEL_SCANOUT_UBWC=1.
+        let mut s24_env = Vec::new();
+        apply_scanout_ubwc_env(&mut s24_env, &s, true, true, true, true);
+        assert_eq!(s24_env, ["IKERNEL_SCANOUT_UBWC=1"]);
+
+        // S24 Ultra without custom driver and with modifiers keeps env unset (preserving prior S24 behavior).
+        let mut s24_stock_env = Vec::new();
+        apply_scanout_ubwc_env(&mut s24_stock_env, &s, true, false, true, true);
+        assert!(s24_stock_env.is_empty());
     }
 }

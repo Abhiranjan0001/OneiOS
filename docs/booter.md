@@ -2789,6 +2789,68 @@ the bundle under the pinned package directory and mounts it read-only at the cor
 views when the session ends. Runtime attachments use Linux `open_tree`, `mount_setattr`, and
 `move_mount` so the view is read-only before it becomes visible. See [Jailbreak support](jailbreak.md).
 
+On older ARM hosts iKernel follows iDroid's `AT_HWCAP` checks and first-trap instruction
+replacement. The native SIGILL handler also uses the register-only A13 implementation
+in `runtime/xnuhost/src/arm64_emu_a13.rs` for missing SIMD operations, including half-precision
+vector comparisons and indexed multiplies. Hosted memory and system instructions stay in
+`arm64_emu_a13_host.rs`. Native execution needs no CPU model list or per-build instruction table.
+When `HWCAP_FPHP` is missing, the same page rewriter replaces half-to-integer and half-to-half
+register moves with ARMv8.0 lane-zero moves. The reverse integer-to-half direction still uses
+the emulator to mask the high bits. The startup line `isa_compat:` lists the detected gaps.
+
+In a standalone GSI, the first service launch after an `androidboot.bootreason=TZ-xpu-uio`
+reset records the Linux boot ID in `session/treble-xpu-boot` and returns before GPU startup.
+This leaves ADB available for recovery. A subsequent `oneios-tool phone gsi service start`
+in the same Linux boot can start the updated runtime. The guard never changes slot metadata.
+
+The optional `--turnip-sysmem-once` start creates an empty `session/turnip-sysmem-<boot-id>`
+directory. The GPU launcher removes it atomically before choosing the Mi A3 Turnip preset.
+Only the current Linux boot ID matches. An explicit driver environment still wins.
+The alternative `--turnip-auto-once` uses `session/turnip-auto-<boot-id>`
+to select uncompressed automatic tiling for one start. The GPU launcher
+consumes both markers on a conflict and keeps the system-memory preset.
+
+On the Mi A3's native 720x1560 mode at 2x, the supervisor passes both
+`--panel 720x1560@283` (measured physical density, overridable with `ikernel-ppi`)
+and `--phone-display 720x1560@2` (UIKit backing scale). The Rust iDroid port accepts
+360 and 406 point widths and even-point heights through 21:9. At launch the scale
+feeds the device tree's `/chosen/display-scale` and a changed mode invalidates the
+generated MobileGestalt display cache. Panel resolution and touch axes stay unchanged.
+
+The iOS framebuffer shim also publishes `IOMFBDisplayRefresh` at 60 Hz.
+As in iDroid, minimum and maximum are both 400,000 Mach ticks at 24 MHz and
+the two variable-step fields are zero. This describes the fixed display mode.
+Use the scanout and KMS measurements to check actual frame delivery. Higher
+refresh modes retain the previous APT timing.
+
+The Mi A3 profile defaults to a conventional notch. iKernel omits
+`island-notch-location` from the in-memory product node. For a 720x1560
+conventional notch at 2x, the product node also describes the 360x780-point
+artwork grid and a 75-pixel corner radius. The `-notch-2340` marker replaces
+`-notch` for this geometry and refreshes the cached traits once on upgrade.
+`ikernel-dynamic-island=1` keeps the firmware's original product traits.
+The Mi A3 Treble GSI selects `sysmem,noubwc` on staged Turnip. Use
+`ikernel-turnip-uncompressed=0` for the previous `nocb,sysmem` path.
+
+On this phone, default QoS in SpringBoard and backboardd retains CFS nice -8.
+Utility and background QoS still lower priority. Each image selects its scheduling
+tier at exec and children inherit it until exec. On kernels rejecting the clamp
+ABI with E2BIG, xnuhost stops repeating the UI thread scan. The thermal limits,
+KGSL floor control, realtime policy and Android fallback are unchanged.
+
+On phone boots a host thread in launchd handles threshold-based memory-object
+collection for all guest processes. A shared futex coalesces requests while
+the worker checks mappings. This keeps a scan of every guest process's maps
+out of ordinary shared-buffer allocations. Entry generation and port checks
+still guard reclamation. Exhaustion still triggers an immediate synchronous
+scan, and startup falls back to inline collection if thread creation fails.
+
+The loader reserves nearby atomic and RCpc2 stubs after mapping every Mach-O segment.
+It serializes publication with page replacement and fork so a child inherits both the branch
+and its target. Only equivalent loader rewrites survive shared-cache reuse. Guest writes
+still force a remap. The commpage uses the cached `hw.ncpu` count so forked launchers do
+not reenter bionic stdio to open `/sys/devices/system/cpu/possible`.
+
 On the Galaxy S26 Ultra, the native control link accepts an optional string `request_id` in
 `privacy_display.request` and echoes it in `privacy_display.response.json` on success or error
 for a decoded request. The [companion app](../userland/OneiOSApp/README.md) uses that ID to

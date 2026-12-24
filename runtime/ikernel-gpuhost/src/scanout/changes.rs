@@ -55,7 +55,7 @@ fn mapping_size(l: Layout) -> Result<usize, String> {
         || l.offset != 0
         || l.width == 0
         || l.height < 4
-        || l.stride % 4 != 0
+        || !l.stride.is_multiple_of(4)
         || l.width > l.stride / 4
     {
         return Err("requires linear AB24 or XB24".into());

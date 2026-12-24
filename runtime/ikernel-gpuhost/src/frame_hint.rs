@@ -2119,8 +2119,8 @@ mod tests {
         assert_eq!(parse_stat("10 (nospace)S 1 1 1 0 -1 0 0 0 0 0 1 2"), None);
         // The policy, field 41.
         let policy = |p: &str| format!("1 (x) S {}{p} 0 0", "1 ".repeat(37));
-        assert_eq!(parse_stat(&policy("0")).unwrap().2, false);
-        assert_eq!(parse_stat(&policy("1")).unwrap().2, true);
+        assert!(!parse_stat(&policy("0")).unwrap().2);
+        assert!(parse_stat(&policy("1")).unwrap().2);
         let me = Proc.threads();
         // SAFETY: gettid has no precondition.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
