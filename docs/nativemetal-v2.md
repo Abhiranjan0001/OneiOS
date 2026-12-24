@@ -1157,3 +1157,8 @@ trail.
   every 8 ms for about 260 ms, then 17, 31, 42 ms as it slows: iOS lowers the rate for slow or still content (as
   ProMotion does), and the panel at rest at the end of a drag draws every 25-42 ms. Those are not hitches; the "after
   lift" means (88-105 fps) count them.
+- Repeat run of the same build (p47-repeat, 2026-12-25, nothing restaged): boot, unlock and both gesture sets with
+  no error (`cannot`/`EBUSY`: 0). With the finger on the glass, Notification Centre drags 120/117/117 fps portrait
+  and 109/118/117 landscape, with 0 frames over 17 ms in five of the six; flings 111-120. The first drag of each
+  set is the slow one (portrait: 141 ms to the first frame; landscape: 3 frames over 17 ms), the later ones are not.
+  SpringBoard's main thread read `0-4,6-7`: the prime core is in its mask.
