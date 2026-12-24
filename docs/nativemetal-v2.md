@@ -800,3 +800,9 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   fling 68-96 fps (was 68-71); the panel picture the same (mean diff 0.55 against r0042). Keeping every such pass in
   GMEM instead (`NM_DISABLE_PRE_VSC_FB_GUARD=1`) was no faster: each full-screen GMEM pass costs about 0.8 ms to load
   and store the linear framebuffer, so only the slow ones are worth moving.
+- Patch 0042: 0041 also moved light passes to GMEM (6-tile GMEM passes cost about 0.8 ms each to load and store the
+  framebuffer; the same passes cost 0.03-0.36 ms in sysmem) because they share the heavy pass's signature (most of
+  CoreAnimation's fetching passes use one blend shader). The signature now holds the pass's order in the batch.
+  Booted (r0048): frames 3.9-7.0 ms of GPU time (three profiles; 0041 5.6-9.3); a warm 2 s drag 85 fps (0041 79-81),
+  a fling 85-97 fps (0041 68-96). The first drag after a pause stays at 40 fps; a CPU frequency floor (mid 1.8 GHz,
+  prime 2.1 GHz, set by hand) made it 45, so the CPU clock is not its cause.
