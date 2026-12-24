@@ -869,3 +869,11 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   the flip a KGSL timestamp sync_file (`timestamp_fence`). Any refusal answers an error and shows nothing, so the
   caller shows the frame the old way. Method 22 is for iKernel only: iKernel must not forward it from iOS clients
   (step 3). 152 GPU host lib tests (7 new: ring, refusals, release fences, the frame's context).
+- Step 3 (iKernel side, host-tested only): at backboardd's SwapEnd, on CoreAnimation's thread before its next
+  frame is submitted, iKernel asks the GPU host for the panel copy (`native_adreno::panel_copy`: the framebuffer's
+  BO handle in the client that last wrote it, that write's fence) when the swap's surface is the 1600x2560
+  8-bit framebuffer. On success the swap thread waits for the copy's fence instead of the frame's, skips the host's
+  present, and gives the swap's retire events at once (the surface is free and the panel has the frame). On any
+  refusal the swap goes the old way; an "unsupported" answer turns it off for the process. iKernel refuses
+  method 22 from iOS's clients, tunnelled or not. Off switch: `IKERNEL_PANEL_COPY=0` (both iKernel and the GPU
+  host read it). 717 iKernel host tests (1 new).

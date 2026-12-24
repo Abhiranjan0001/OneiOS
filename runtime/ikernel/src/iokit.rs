@@ -3812,6 +3812,12 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
             if g_display_tagged.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(surface.id) {
                 iosurface::set_flag(surface.id, kDisplaySurfaceKey);
             }
+            if swap.panel_copied {
+                // On the panel by the host's flip once the copy is done, and the surface is free again.
+                result.on_host = true;
+                result.copied = true;
+                return result;
+            }
         }
         let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
         let period_ns = frame_hint_period_ns(brightness::display_power_mode(), hz);
@@ -3889,6 +3895,10 @@ struct Swap {
     // The NativeAdreno client and fence of the last submission that may write the surface, as of SwapEnd: the swap
     // thread waits for it before the host copies the surface, so the V2 compositor need not wait on its own thread.
     gpu_write: Option<(u64, u64)>,
+    // The GPU host copied the surface to the panel at SwapEnd, on the compositor's own KGSL context, and flips it
+    // when that copy is done (native_adreno::panel_copy): `gpu_write` is then the copy's fence, and the host's
+    // present is not needed.
+    panel_copied: bool,
 }
 impl Swap {
     /// `resolve(port, is_signal, value)` names the event a port of the record stands for (0: none,
@@ -4573,6 +4583,19 @@ fn swap_end(mut swap: Swap) {
     }
     if program_name() == b"backboardd\0" {
         crate::brightness::note_compositor_active();
+        // The copy to the panel goes on the GPU right behind this frame and before the compositor's next one: on
+        // another context it would run behind that whole next frame (KGSL here cannot preempt).
+        // The host's copy is for the Tab S9's 1600x2560 8-bit framebuffer only; it checks the buffer again.
+        let fits = |l: &iosurface::Props| {
+            (l.width, l.height, l.bytes_per_row, l.bytes_per_element, l.offset) == (1600, 2560, 6400, 4, 0)
+        };
+        let copyable = swap.surface.as_ref().filter(|s| fits(&s.layout) && swap.gpu_write.is_some());
+        if let Some(surface) = copyable.filter(|_| gpu::present()) {
+            if let Some(copy) = crate::native_adreno::panel_copy(surface.id, swap.queued_ns) {
+                swap.gpu_write = Some(copy);
+                swap.panel_copied = true;
+            }
+        }
     }
     let mut hold = swaps_lock();
     let n = &mut hold.note;

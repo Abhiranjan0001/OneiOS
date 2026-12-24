@@ -459,6 +459,47 @@ pub fn last_write(surface: u32) -> Option<(u64, u64)> {
     LAST_WRITES.lock().unwrap_or_else(PoisonError::into_inner).get(&surface).copied()
 }
 
+/// The GPU host's Method 22, for iKernel's own use at a swap (refused from iOS's clients in [`method`]).
+const PANEL_COPY: u32 = 22;
+const UNSUPPORTED: i32 = 0xe000_02c7_u32 as i32;
+/// Off once the host answered it has no panel copy (or `IKERNEL_PANEL_COPY=0`).
+static PANEL_COPY_OFF: AtomicBool = AtomicBool::new(false);
+
+/// At SwapEnd, on the compositor's thread before its next frame is submitted: has the GPU host copy `surface` (an
+/// iOS display framebuffer the V2 compositor drew) to the panel on the KGSL context of its last write, right behind
+/// that frame. Returns the client and the copy's fence: the surface may be drawn again once it retired, and the
+/// panel shows the frame by then. `None`: shown the old way (no write of NativeAdreno's, no panel copy on the host,
+/// no free panel buffer, the display off).
+pub fn panel_copy(surface: u32, swap_ns: u64) -> Option<(u64, u64)> {
+    if PANEL_COPY_OFF.load(Ordering::Relaxed) {
+        return None;
+    }
+    if std::env::var_os("IKERNEL_PANEL_COPY").as_deref() == Some("0".as_ref()) {
+        PANEL_COPY_OFF.store(true, Ordering::Relaxed);
+        return None;
+    }
+    let (id, after) = last_write(surface)?;
+    let mut state = clients();
+    let c = state.clients.get_mut(&id)?;
+    let handle = c.imports.iter().find_map(|(&h, s)| (s.pixels.surface() == Some(surface)).then_some(h))?;
+    let mut body = [0u8; 24];
+    body[..8].copy_from_slice(&handle.to_le_bytes());
+    body[8..16].copy_from_slice(&after.to_le_bytes());
+    body[16..].copy_from_slice(&swap_ns.to_le_bytes());
+    match c.call(gpulink::kMethod, PANEL_COPY, &body, 8, false) {
+        Ok((_, out, _)) => {
+            let fence = u64::from_le_bytes(out.get(..8)?.try_into().ok()?);
+            (fence != 0).then_some((id, fence))
+        }
+        Err(UNSUPPORTED) => {
+            PANEL_COPY_OFF.store(true, Ordering::Relaxed);
+            logf!("ikernel: the GPU host has no panel copy: frames go to the panel the old way");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// Waits up to `timeout_ns` for client `id`'s `fence` (from [`last_write`]). True once it retired, or when the client
 /// is gone (its work then went with it).
 pub fn wait_write(id: u64, fence: u64, timeout_ns: u64) -> bool {
@@ -634,6 +675,10 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
         return Err(BAD_ARGUMENT);
     }
     let (selector, input) = untunnel(selector, input)?;
+    if selector == PANEL_COPY {
+        // iKernel's own, at a swap: an app must not put its buffers on the panel.
+        return Err(BAD_ARGUMENT);
+    }
     if selector == BO_IMPORT {
         return import_surface(id, input, out_max);
     }
@@ -860,6 +905,15 @@ pub fn unmap_memory(id: u64, token: u32, addr: u64) -> Result<(), i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ios_clients_cannot_put_buffers_on_the_panel() {
+        assert_eq!(method(1, PANEL_COPY, &[0u8; 24], 8), Err(BAD_ARGUMENT));
+        let mut tunneled = Vec::from(TUNNEL_MAGIC.to_le_bytes());
+        tunneled.extend_from_slice(&PANEL_COPY.to_le_bytes());
+        tunneled.extend_from_slice(&[0u8; 24]);
+        assert_eq!(method(1, 5, &tunneled, 8), Err(BAD_ARGUMENT));
+    }
 
     #[test]
     fn app_lists_name_application_programs() {
