@@ -200,6 +200,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           WORKFLOW: release
+          RUNTIME: ${{ steps.plan.outputs.runtime }}
+          APK: ${{ steps.plan.outputs.apk }}
           OWNER_RUN: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner) }}
           ARC_RUNNER: ${{ vars.ONEIOS_LINUX_IOS_RUNNER }}
           PREFER_ARC: ${{ vars.ONEIOS_PREFER_ARC }}
@@ -593,7 +595,7 @@ jobs:
           set -euo pipefail
           . scripts/ios/clang-linux.sh
           cc=
-          for cand in "${IOS_CLANG:-}" clang-21 clang-20 clang-19 /usr/bin/clang clang; do
+          for cand in "${IOS_CLANG:-}" clang-23 clang-22 clang-21 clang-20 /usr/bin/clang clang; do
             [ -n "$cand" ] || continue
             if command -v "$cand" >/dev/null 2>&1 && ios_clang_supports_guest "$cand"; then
               cc=$(command -v "$cand")
@@ -602,7 +604,13 @@ jobs:
           done
           need_pkgs=()
           if [ -z "$cc" ]; then
-            need_pkgs+=(clang-19)
+            if [ ! -f /etc/apt/sources.list.d/llvm-23.list ]; then
+              curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+                | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
+              echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+                | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+            fi
+            need_pkgs+=(clang-23)
           fi
           if [ ! -x "${IOS_LD:-out/ios-toolchain/cctools/bin/ld}" ]; then
             need_pkgs+=(clang lld cmake ninja-build patchelf libssl-dev uuid-dev libxml2-dev libblocksruntime-dev pkg-config autoconf automake libtool zstd)
@@ -612,7 +620,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends "${need_pkgs[@]}"
           fi
           if [ -z "$cc" ]; then
-            for cand in clang-21 clang-20 clang-19 /usr/bin/clang clang; do
+            for cand in clang-23 clang-22 clang-21 clang-20 /usr/bin/clang clang; do
               if command -v "$cand" >/dev/null 2>&1 && ios_clang_supports_guest "$cand"; then
                 cc=$(command -v "$cand")
                 break

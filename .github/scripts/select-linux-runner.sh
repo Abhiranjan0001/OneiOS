@@ -10,6 +10,8 @@ owner_run=${OWNER_RUN:-false}
 arc_runner=${ARC_RUNNER:-}
 prefer_arc=${PREFER_ARC:-false}
 workflow=${WORKFLOW:-release}
+has_runtime=${RUNTIME:-true}
+has_apk=${APK:-false}
 # GitHub-hosted concurrency budget (default 18 out of 20 slots, leaving 2 slots
 # of headroom for fast plan/release/gunyah-host gates).
 gh_budget=${GH_CONCURRENCY_LIMIT:-${GH_CONCURRENCY_THRESHOLD:-18}}
@@ -88,10 +90,24 @@ if [ "$owner_run" = true ] && [ -n "$arc_runner" ]; then
     else
       # Allocate GitHub-hosted slots to fast/shard jobs first and spill heavy
       # Android/Reims builds onto ARC in parallel once GitHub slots fill.
+      # Account for apk-script-tests (5+5 shards) when APK jobs are enabled.
+      shard_cost=0
+      linux_cost=0
+      if [ "$has_runtime" = true ]; then
+        shard_cost=$((shard_cost + 3))
+        linux_cost=$((linux_cost + 2))
+      fi
+      if [ "$has_apk" = true ]; then
+        shard_cost=$((shard_cost + 5))
+        linux_cost=$((linux_cost + 1))
+      fi
+      [ "$shard_cost" -gt 0 ] || shard_cost=1
+      [ "$linux_cost" -gt 0 ] || linux_cost=1
+
       alloc_runner fast_runner 2
-      alloc_runner shard_a_runner 3
-      alloc_runner shard_b_runner 3
-      alloc_runner linux_runner 3
+      alloc_runner shard_a_runner "$shard_cost"
+      alloc_runner shard_b_runner "$shard_cost"
+      alloc_runner linux_runner "$linux_cost"
       alloc_runner heavy_runner 3
 
       sdk_caches=$(gh api "repos/${repo}/actions/caches?key=ci-ios-sdk-v1-&per_page=1" --jq '.total_count // 0' 2>/dev/null || echo 0)
