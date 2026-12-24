@@ -1,0 +1,39 @@
+From 2c2bae575d5cd1fc1c55c56d9dd98c43507edee8 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 22:32:29 +0530
+Subject: [PATCH] metal: the A2D turn 3 is TURN_B for turned landscape passes
+
+Booted on the Tab S9: TURN_A drew the landscape Home Screen upside down (pulls-p32-direct), TURN_B upright
+(pulls-p33-direct-swap). NM_V2_ROT_DIRECT_SWAP=1 still swaps.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 4daaed6..88d5c24 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -39009,7 +39009,7 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
+ // surface under it, with the pipeline's vertex position turned a quarter (and the fragment position turned back)
+ // and the viewport and scissor turned; the shadow is brought up to date from the surface only when a blit reads it.
+ // No full-screen turned copy per sampling pass and none at the end of the frame (the Tab S9 in landscape:
+-// 7-13 copies a frame, 5-10 ms of GPU). TURN_A for the A2D turn 3 and TURN_B for 1; NM_V2_ROT_DIRECT_SWAP=1 swaps.
++// 7-13 copies a frame, 5-10 ms of GPU). TURN_B for the A2D turn 3 and TURN_A for 1; NM_V2_ROT_DIRECT_SWAP=1 swaps.
+ static BOOL nm_v2_rot_direct_on(void) {
+     static const BOOL on = []() -> BOOL {
+         const char *e = getenv("NM_V2_ROT_DIRECT");
+@@ -39024,8 +39024,9 @@ static uint8_t nm_v2_rot_turn_for(uint32_t rotate) {
+         const char *e = getenv("NM_V2_ROT_DIRECT_SWAP");
+         return e && e[0] == '1';
+     }();
+-    if (rotate == 3u) return swap ? 2u : 1u;
+-    if (rotate == 1u) return swap ? 1u : 2u;
++    // Booted on the Tab S9 (pulls-p32-direct, p33-direct-swap): the A2D turn 3 is TURN_B; TURN_A drew it upside down.
++    if (rotate == 3u) return swap ? 1u : 2u;
++    if (rotate == 1u) return swap ? 2u : 1u;
+     return 0u;
+ }
+ 
+-- 
+2.56.1.windows.2
+

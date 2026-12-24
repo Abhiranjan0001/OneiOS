@@ -206,6 +206,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    a quarter and the fragment position turned back (`NM_AIR_FLAG_ROT_TURN_A` / `_B`), viewport and scissor are turned,
    depth and stencil get portrait twins, and the shadow is refreshed from the surface only before a blit reads it.
    `NM_V2_ROT_DIRECT_SWAP=1` swaps the turns.
+54. `0054-rot-direct-render-area.patch`: a turned landscape pass takes its render area (`renderTargetWidth/Height`)
+   turned too; left landscape, the pass covered only 1600x1600 and the rest of the screen was never drawn.
+55. `0055-rot-direct-turn-b.patch`: the A2D turn 3 maps to `TURN_B` (booted: `TURN_A` drew landscape upside down).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

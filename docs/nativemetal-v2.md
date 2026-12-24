@@ -1062,3 +1062,9 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   fps, flings 45/60/53.
 - Patch 0053 (`NM_V2_ROT_DIRECT=1`, off by default): landscape passes drawn turned straight into the portrait panel
   surface, so no shadow copies. Not built or booted yet.
+- Booted 0053 (pulls-p32-direct, `NM_V2_ROT_DIRECT=1`): passes drawn turned into the panel and 64+ turned pipelines
+  made; landscape drags 113 fps, flings 100-117 (against 27-45 and 45-60 with the shadow copies). The landscape
+  Home Screen came out upside down. With `NM_V2_ROT_DIRECT_SWAP=1` (pulls-p33-direct-swap) it is upright (drags
+  103-104, flings 102-110), but only the left 1600 columns were drawn: the pass kept CoreAnimation's landscape render
+  area (`renderTargetWidth/Height`), so it covered 1600x1600. Patch 0054 turns the render area, 0055 makes TURN_B the
+  default. Still opt-in.
