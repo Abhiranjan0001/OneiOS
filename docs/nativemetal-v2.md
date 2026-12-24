@@ -1100,3 +1100,13 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   runtime/ikernel 717 passed.
 - The gesture scripts' touch injector spins between moves and took a whole core, often the prime one: pinned to the
   little cores (`taskset 7`), warm portrait drags read 114-116 fps (were 93-103 on the same session), flings 107-116.
+- With the counter on (pulls-p38-ipcids): SpringBoard queues about 5000 messages a second to backboardd (id 40002)
+  in the slow second and in the fast ones alike, so its commits keep coming; backboardd's render loop is what runs
+  slow. Its timer-woken thread fires 36 times in the first second of a long swipe and 146 in the third (simpleperf
+  `sched:sched_wakeup` over one 4 s swipe), and frames come 9 or 15 refreshes apart (75 or 125 ms) until it switches.
+  iKernel's timers are not the cause: mk_timer and kevent timers fire at their deadlines (leeway is ignored). It is
+  CoreAnimation's own rate choice after a pause.
+- `ikernel-vsync=0` (no `CA_DISABLE_APT=1`; pulls-p39-novsync): every gesture is held at 60 Hz (drags 53-60 fps) and
+  the slow first second is still there (60-104 ms frames, then 16 ms). `CA_DISABLE_APT=1` stays. What is left is how a
+  real iPad raises its rate at a touch: its digitizer reaches backboardd through MultitouchSupport, while iKernel posts
+  IOHID digitizer events directly; the touch-driven raise to the top rate may hang on the first path. Not fixed yet.
