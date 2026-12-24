@@ -873,6 +873,12 @@ impl SurfaceValues {
         Self(Value { t: T::kDict, ..Default::default() })
     }
 
+    /// `{key: true}`, as IOSurfaceSetValue(surface, key, kCFBooleanTrue) would send it.
+    pub(crate) fn flag(key: &[u8]) -> Self {
+        let value = Value { t: T::kBool, b: true, ..Default::default() };
+        Self(Value { t: T::kDict, dict: vec![(key.to_vec(), value)], ..Default::default() })
+    }
+
     pub(crate) fn merge(&mut self, updates: Self) {
         for (key, value) in updates.0.dict {
             set_prop(&mut self.0, &key, value);
@@ -3797,6 +3803,16 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
                 if held { c"shown from its pages by the host's GPU".as_ptr() } else { c"refused by the host".as_ptr() }
             );
         }
+        if let Some((client, fence)) = swap.gpu_write.take() {
+            let waited = frames_now_ns();
+            let done = crate::native_adreno::wait_write(client, fence, u64::from(kSwapWaitMs) * 1_000_000);
+            note_gpu_write_wait(frames_now_ns().saturating_sub(waited), done);
+            // This present waits for the surface's writes, so tell the V2 compositor it need not (its capture sync
+            // after each frame drawn into the surface). Only a surface whose writes this present can see is tagged.
+            if g_display_tagged.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(surface.id) {
+                iosurface::set_flag(surface.id, kDisplaySurfaceKey);
+            }
+        }
         let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
         let period_ns = frame_hint_period_ns(brightness::display_power_mode(), hz);
         let start = frames_now_ns();
@@ -3870,6 +3886,9 @@ struct Swap {
     not_ports: u32,
     queued_ns: u64, // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
     blank: bool,    // no swap: the panel is turned off, and shows no surface
+    // The NativeAdreno client and fence of the last submission that may write the surface, as of SwapEnd: the swap
+    // thread waits for it before the host copies the surface, so the V2 compositor need not wait on its own thread.
+    gpu_write: Option<(u64, u64)>,
 }
 impl Swap {
     /// `resolve(port, is_signal, value)` names the event a port of the record stands for (0: none,
@@ -3948,6 +3967,25 @@ struct SwapNote {
 // Each swap is counted at dispatch. Outcomes are counted when the worker finishes or the swap is skipped.
 static g_swap_parsed: AtomicU64 = AtomicU64::new(0);
 
+/// The IOSurface value iKernel sets on a surface the host's display shows from its pages (iosurface::set_flag). The V2
+/// compositor reads it to skip its own wait for the GPU after drawing into the surface; the swap waits instead.
+const kDisplaySurfaceKey: &[u8] = b"OneiOSDisplayFramebuffer";
+// Swap-thread waits for the last NativeAdreno submission that may write the swapped surface: count, timed out, and the
+// total and longest wait, reported (and the total and longest reset) with the framebuffer line.
+static g_swap_gpu_waits: AtomicU64 = AtomicU64::new(0);
+static g_swap_gpu_wait_timeouts: AtomicU64 = AtomicU64::new(0);
+static g_swap_gpu_wait_ns: AtomicU64 = AtomicU64::new(0);
+static g_swap_gpu_wait_max_ns: AtomicU64 = AtomicU64::new(0);
+// Surfaces tagged with kDisplaySurfaceKey by this process (each once; a surface keeps its values until freed).
+static g_display_tagged: Mutex<std::collections::BTreeSet<u32>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn note_gpu_write_wait(ns: u64, done: bool) {
+    g_swap_gpu_waits.fetch_add(1, Ordering::Relaxed);
+    g_swap_gpu_wait_timeouts.fetch_add(u64::from(!done), Ordering::Relaxed);
+    g_swap_gpu_wait_ns.fetch_add(ns, Ordering::Relaxed);
+    g_swap_gpu_wait_max_ns.fetch_max(ns, Ordering::Relaxed);
+}
+
 fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: SwapResult) {
     let mut hold = swaps_lock();
     if hold.pace && result.gpu_attempted {
@@ -3976,7 +4014,7 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     drop(hold);
     let fourcc = layout.pixel_format.to_be_bytes().map(|c| if c.is_ascii_graphic() { c } else { b'.' });
     logf!(
-        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapBegin %llu paced %llu timed out, SwapEnd %llu >12.5ms, %llu max-us",
+        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapBegin %llu paced %llu timed out, SwapEnd %llu >12.5ms, %llu max-us, GPU write waits %llu (%llu timed out) %llu us total %llu max-us",
         parsed as c_ulonglong,
         swap.id,
         surface_id,
@@ -3998,7 +4036,11 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
         n.paced as c_ulonglong,
         n.timeouts as c_ulonglong,
         n.late as c_ulonglong,
-        (n.longest_ns / 1000) as c_ulonglong
+        (n.longest_ns / 1000) as c_ulonglong,
+        g_swap_gpu_waits.load(Ordering::Relaxed) as c_ulonglong,
+        g_swap_gpu_wait_timeouts.load(Ordering::Relaxed) as c_ulonglong,
+        (g_swap_gpu_wait_ns.swap(0, Ordering::Relaxed) / 1000) as c_ulonglong,
+        (g_swap_gpu_wait_max_ns.swap(0, Ordering::Relaxed) / 1000) as c_ulonglong
     );
 }
 
@@ -4511,6 +4553,7 @@ fn swap_event_signal(e: &SwapEvent) {
 
 fn swap_end(mut swap: Swap) {
     swap.queued_ns = frames_now_ns();
+    swap.gpu_write = swap.surface.as_ref().and_then(|s| crate::native_adreno::last_write(s.id));
     g_swap_parsed.fetch_add(1, Ordering::Relaxed);
     if !panel_is_on() {
         // Screen is locked / powered off: do not present onto a blanked panel (avoids lock/unlock
@@ -8959,6 +9002,21 @@ mod tests {
     use super::*;
 
     pub(super) static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_display_flag_parses_back_as_the_guests_setter_sends_it() {
+        let blob = SurfaceValues::flag(kDisplaySurfaceKey).store().unwrap();
+        let mut values = SurfaceValues::parse(&blob).expect("the flag blob parses as an IOSurfaceSetValue payload");
+        let got = values.get(kDisplaySurfaceKey).expect("the key is there");
+        let mut existing = SurfaceValues::empty();
+        existing.merge(SurfaceValues::parse(&blob).unwrap());
+        assert_eq!(existing.get(kDisplaySurfaceKey), Some(got.clone()));
+        values.remove(kDisplaySurfaceKey);
+        assert!(values.get(kDisplaySurfaceKey).is_none());
+        let mut v = Value::default();
+        assert!(BinParser::new(&got).parse(&mut v), "the stored value parses");
+        assert!(matches!(v.t, T::kBool) && v.b, "the value is true");
+    }
 
     // Called by the isolated IOSurface fork fixture while its state page is live.
     pub(crate) fn check_surface_output(id: u32, expected: &[u8]) {

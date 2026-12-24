@@ -50,6 +50,10 @@ static ACTIVE_IMAGE: AtomicBool = AtomicBool::new(false);
 static MARKERS: AtomicU32 = AtomicU32::new(0);
 static FIRST_SURFACE_WRITE: AtomicBool = AtomicBool::new(false);
 static SURFACE_EVENTS: AtomicU32 = AtomicU32::new(0);
+/// For each surface a client mapped writable, that client and the fence of its last submission that may write it. The
+/// display waits for that fence on its swap thread before the host copies the surface (iokit.rs), so the V2 compositor
+/// need not wait for the GPU on its own thread before SwapEnd.
+static LAST_WRITES: Mutex<BTreeMap<u32, (u64, u64)>> = Mutex::new(BTreeMap::new());
 pub(crate) const VIRTGPU_ENV: &CStr = c"TU_DARWIN_VIRTGPU=0";
 pub(crate) const LINEAR_ENV: &CStr = c"TU_DEBUG=noubwc,nocb";
 
@@ -450,6 +454,23 @@ fn hand_to_reims(writers: Vec<u32>, result: &mut Result<(), i32>) {
 /// from other threads go on. Then the surfaces of submissions up to the fence are handed to Reims, before the guest
 /// learns the fence retired: CoreAnimation's swap waits for the events V2 signals after this, so a frame is handed
 /// over before it can be presented.
+/// The client and fence of the last submission that may write `surface` (see [`LAST_WRITES`]).
+pub fn last_write(surface: u32) -> Option<(u64, u64)> {
+    LAST_WRITES.lock().unwrap_or_else(PoisonError::into_inner).get(&surface).copied()
+}
+
+/// Waits up to `timeout_ns` for client `id`'s `fence` (from [`last_write`]). True once it retired, or when the client
+/// is gone (its work then went with it).
+pub fn wait_write(id: u64, fence: u64, timeout_ns: u64) -> bool {
+    let mut input = [0u8; 16];
+    input[..8].copy_from_slice(&fence.to_le_bytes());
+    input[8..].copy_from_slice(&timeout_ns.to_le_bytes());
+    match wait_fence(id, &input) {
+        Ok(_) | Err(NOT_OPEN) => true,
+        Err(_) => false,
+    }
+}
+
 fn wait_fence(id: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
     let fence = u64::from_le_bytes(input.get(..8).ok_or(BAD_ARGUMENT)?.try_into().unwrap());
     if input.len() != 16 {
@@ -477,6 +498,7 @@ fn hand_off_through(id: u64, fence: u64, retired: u64) -> Result<(), i32> {
 }
 
 pub fn close(id: u64) {
+    LAST_WRITES.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, &mut (client, _)| client != id);
     if let Some(c) = clients().clients.remove(&id) {
         let c = c.drain();
         for (_, (addr, bytes)) in c.mappings {
@@ -664,6 +686,17 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
             report_surface_event(1 << 6, c"no mapped surface on rejected submission", status);
         }
     })?;
+    if matches!(selector, 5 | 19 | 21) {
+        let fence = output.get(..8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+        if fence != 0 {
+            let mut last = LAST_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+            for (&surface, &permissions) in &surfaces {
+                if permissions & 2 != 0 {
+                    last.insert(surface, (id, fence));
+                }
+            }
+        }
+    }
     let mut writers: Vec<u32> =
         surfaces.into_iter().filter_map(|(surface, permissions)| (permissions & 2 != 0).then_some(surface)).collect();
     iosurface::retain_reims_held(&mut writers);

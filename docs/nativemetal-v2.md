@@ -751,3 +751,26 @@ Apple GPUs store a turned texture: after the turn its backdrop capture ran over 
 - `CA_DISABLE_DISPLAY_ROTATION=1` does nothing here: the display has no `IOMFBSupportsRotation` (iOS's log: not
   found), so there is no display rotation to turn off. `CA_DISABLE_BACKDROP_CACHE=1,CA_DISABLE_TILE_SHADERS=1`: no
   change.
+
+### Toward 120 fps: the compositor no longer waits for the GPU after each frame (2026-12-24, host-tested)
+
+The panel and iOS already run at 120 Hz (KMS 2560x1600@120, `IOMFBDisplayRefresh` 120 Hz, backboardd with
+`CA_DISABLE_APT=1`), but V2 showed 32-38 fps during Control Centre and Notification Centre pulls (r0029-r0041: 38.4
+fps mean, a fifth of the panel's frame gaps 34-100 ms). The scripted swipes send touch at 120 Hz, so the input was not
+the limit.
+
+V2's CPU profiler (0039: `COMMIT_PHASE`, `COMMIT_WAIT`) on backboardd during the pulls: commit took 8-9 ms a frame, of
+which the submit itself 0.9 ms; no segment, idle or tail fence waits. The rest was the window server's capture sync:
+after a write into a linear IOSurface that is not a compressed swapchain surface, commit waits for the GPU to finish
+(`nm_v2_is_ws_linear_iosurface_write`, written for screen captures handed to another process). On this port the panel's
+framebuffers are linear BGRA, so every frame took it, and backboardd's main thread idled through each GPU frame.
+
+Fix (patch 0040 and iKernel):
+- iKernel's NativeAdreno client remembers, per surface, the fence of the last submission that may write it
+  (`native_adreno::last_write`). SwapEnd notes it for the swapped surface; the swap thread waits for it before the
+  host copies the surface to the panel, off the compositor's thread. The framebuffer line counts the waits
+  (`GPU write waits N (T timed out) U us total M max-us`).
+- The first time such a wait covers a surface, iKernel sets its IOSurface value `OneiOSDisplayFramebuffer`, and V2
+  skips the capture sync for it. Captures and other surfaces keep the wait. `NM_V2_DISPLAY_CAPTURE_SYNC=1` restores it.
+
+Host tests: runtime/ikernel 716 passed (new: the flag's blob parses back as IOSurfaceSetValue's). Not booted yet.

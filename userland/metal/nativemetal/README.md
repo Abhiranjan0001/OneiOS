@@ -149,6 +149,11 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    `/tmp/nm_cpuprof_dump_<pid>.txt`) also times, per frame, the split segments commit waits on and its device-idle waits
    and the fence waits at the end of commit (`COMMIT_WAIT` line), and the time in each phase of commit (`COMMIT_PHASE`).
    Costs nothing unless triggered.
+40. `0040-display-no-capture-sync.patch`: the window server's capture sync (wait for the GPU in commit after a write into a
+   linear IOSurface) is skipped for a surface iKernel tagged `OneiOSDisplayFramebuffer`: iKernel's swap thread waits for
+   this process's last submission writing it before the host copies it to the panel (runtime/ikernel `iokit.rs`
+   `swap_end`/`present`, `native_adreno.rs` `last_write`). `NM_V2_DISPLAY_CAPTURE_SYNC=1` keeps the wait. Needs the
+   iKernel of the same commit; with an older iKernel no surface is tagged and nothing changes.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

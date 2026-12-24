@@ -1,0 +1,71 @@
+From 851568ef435bb8fb61ee02a214f7507f580787dc Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 12:19:58 +0530
+Subject: [PATCH] v2: no capture sync for a surface iKernel tagged
+ OneiOSDisplayFramebuffer (its swap waits for the writes;
+ NM_V2_DISPLAY_CAPTURE_SYNC=1 keeps it)
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 32 +++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index c2f8f7e..9835e7d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10211,6 +10211,9 @@ static void nm_v2_register_spi_protocols(void);
+     uint64_t _smallSliceAllocSize;
+     NMV2IoSurfaceRoot *_iosurfaceRoot; // Live refcounted direct IOSurface root BO holder
+     NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
++    // 1 once the surface carries OneiOSDisplayFramebuffer (set by iKernel when the display first shows it): the
++    // swap then waits for this process's writes into it, so the window server's capture sync is not needed.
++    std::atomic<uint8_t> _nmDisplayFramebuffer;
+     NMV2IoSurfaceShadowRoot *_plane1ShadowRoot;    // #510: non-nil when bi-planar plane 1 is shadow BO
+     BOOL _ownsShadowRootRef; // YES only on top-level wrapper; NO on child views (parent keeps root alive)
+     NMV2PhysRange _physRange;        // #510: physical IOSurface/noCopy range of plane 0
+@@ -12841,6 +12844,34 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture
+     }
+ }
+ 
++// OneiOS: a surface the panel shows (IOSurface value OneiOSDisplayFramebuffer, set by iKernel when its display first
++// shows it from its pages) needs no capture sync: iKernel's swap waits for this process's last submission writing it
++// before the host copies it to the panel, on its own thread. Waiting here as well kept the compositor's main thread
++// idle for the whole GPU frame after each frame it drew (about 5 ms of a 8.3 ms 120 Hz frame on the Tab S9).
++// NM_V2_DISPLAY_CAPTURE_SYNC=1 keeps the wait. A yes is kept on the texture; a no is asked again (a framebuffer is
++// tagged after its first swap).
++static inline BOOL nm_v2_is_display_framebuffer(__unsafe_unretained NMV2Texture *base) {
++    static const bool sKeepSync = []() {
++        const char *e = getenv("NM_V2_DISPLAY_CAPTURE_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    if (sKeepSync) return NO;
++    if (base->_nmDisplayFramebuffer.load(std::memory_order_relaxed) != 0u) return YES;
++    CFTypeRef v = IOSurfaceCopyValue(base->_iosurface, CFSTR("OneiOSDisplayFramebuffer"));
++    if (!v) return NO;
++    const BOOL yes = (CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v));
++    CFRelease(v);
++    if (yes) {
++        base->_nmDisplayFramebuffer.store(1u, std::memory_order_relaxed);
++        static std::atomic<uint32_t> sLogs{0};
++        if (sLogs.fetch_add(1u, std::memory_order_relaxed) < 4u) {
++            nm_v2_oslog_err("display framebuffer IOSurface %u: no capture sync, the swap waits for its writes",
++                            (unsigned)IOSurfaceGetID(base->_iosurface));
++        }
++    }
++    return yes;
++}
++
+ // WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit,
+ // CGDisplayCreateImage) over IPC after commit/scheduled without waiting for GPU completion,
+ // relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
+@@ -12859,6 +12890,7 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
+     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
+     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
+     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
++    if (nm_v2_is_display_framebuffer(base)) return NO;
+     return YES;
+ }
+ 
+-- 
+2.56.1.windows.2
+

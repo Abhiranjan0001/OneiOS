@@ -1258,6 +1258,17 @@ fn apply_bulk_attachments(id: u32, src: Option<&[u8]>, size: usize, mask: u64) -
     0
 }
 
+/// Sets `key` to true among surface `id`'s values, as the guest's IOSurfaceSetValue would (the compositor reads it with
+/// IOSurfaceCopyValue). False when the surface is gone or its values are full.
+pub fn set_flag(id: u32, key: &[u8]) -> bool {
+    let Some(payload) = SurfaceValues::flag(key).store() else { return false };
+    let mut input = Vec::with_capacity(12 + payload.len());
+    input.extend_from_slice(&id.to_le_bytes());
+    input.extend_from_slice(&[0; 8]);
+    input.extend_from_slice(&payload);
+    keyed_attachments(9, &input, &mut Vec::new()) == 0
+}
+
 // IOSurfaceValueArgs is id, padding, flags, followed by the binary value or a key.
 // Pin the mapping while publishing the state words, in the same lock order as fork.
 fn keyed_attachments(selector: u32, input: &[u8], out: &mut Vec<u8>) -> i32 {
