@@ -6569,6 +6569,15 @@ an S25 Ultra test. The S24 Ultra keeps its existing modem path.
 
 The SM-S948B can explicitly request the existing native modem bridge under the [cellular experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). The bridge and earlier sound, calls, and data limitations on untested hardware are unchanged.
 
+### Base S26 mobile data in iKernel Takeover
+
+The base S26 (`galaxy-s26` row, `cell-iradio=1`) without the native modem bridge now
+brings up the host's own data bearer through `rild`'s `IRadio` client, gives the
+`rmnet_data*` interface its address and has the takeover uplink route iOS's traffic
+over it ([cellular.md](cellular.md#base-galaxy-s26-mobile-data-in-ikernel-takeover),
+report 68 / issue #474). Host-tested only; `ONEIOS_CELL_DATA=0` or `cell-iradio=0`
+turns it off.
+
 ### Native IOMobileFramebuffer frame timing
 
 The native 24B156 display bridge reports the swap ID and Mach handoff time through

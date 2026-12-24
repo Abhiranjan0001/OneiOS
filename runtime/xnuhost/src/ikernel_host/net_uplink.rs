@@ -206,6 +206,22 @@ pub struct RestorePlan {
     pub resolv_conf: String,
     pub uplink_state: String,
 }
+/// Tells the uplink's worker that the cellular bearer changed (one command, no polling). Weak: a notifier kept by
+/// the cellular link never keeps a stopped control alive, and after the stop it does nothing.
+#[derive(Clone)]
+pub struct CellNotifier(Weak<Ctl>);
+
+impl CellNotifier {
+    /// The bearer is up (or changed) with these IPv4 resolvers: replan routes, DNS and the guest's files.
+    pub fn bearer_changed(&self, dns: Vec<Ipv4Addr>) {
+        if let Some(ctl) = self.0.upgrade() {
+            if !ctl.stop.load(Ordering::Acquire) {
+                ctl.enqueue(Cmd::Cell(dns));
+            }
+        }
+    }
+}
+
 /// Active `ikernel` takeover network uplink handle. Stops and restores host state on [`NetUplink::stop`] or `Drop`.
 ///
 /// It starts unassociated and serves iOS's live Wi-Fi control (power, scan, join, leave and the IEEE 802.11
@@ -383,6 +399,11 @@ impl NetUplink {
 
     pub fn uplink_state_path(&self) -> &str {
         &self.uplink_state
+    }
+
+    /// A handle `cell_link.rs` tells when the session's own cellular bearer comes up (None without the control).
+    pub fn cell_notifier(&self) -> Option<CellNotifier> {
+        self.control.as_ref().map(|c| CellNotifier(Arc::downgrade(&c.ctl)))
     }
 
     /// Cleanly restores every route, `ip rule`, power-save setting, sysctl, and supplicant handle so One UI
@@ -1260,7 +1281,7 @@ fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn run_ip(args: &[String]) -> bool {
+pub(super) fn run_ip(args: &[String]) -> bool {
     Command::new("ip")
         .env("PATH", "/system/bin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin")
         .args(args)
@@ -2837,6 +2858,9 @@ trait Radio: Send {
     fn link_lost(&mut self);
     /// Read the current AP too, since an ordinary roam can change bands.
     fn sample(&mut self) -> (bool, NlLinkInfo);
+    /// The session's own cellular bearer came up (`cell_link.rs`): its resolvers, then the plan again with the
+    /// cellular link as it is now (the start found none).
+    fn cell_changed(&mut self, _dns: Vec<Ipv4Addr>) {}
     /// The way back to One UI: restores everything this session changed.
     fn teardown(&mut self);
 }
@@ -2848,6 +2872,8 @@ enum Cmd {
     Join(JoinRequest),
     Disconnect,
     Sup(u64, SupEvent),
+    /// The cellular bearer changed ([`CellNotifier`]).
+    Cell(Vec<Ipv4Addr>),
 }
 
 impl Cmd {
@@ -3332,6 +3358,7 @@ impl Worker {
             }
             Cmd::Join(req) => self.join(req),
             Cmd::Disconnect => self.disconnect(),
+            Cmd::Cell(dns) => self.radio.cell_changed(dns),
             Cmd::Sup(selection, ev) => {
                 if selection != self.radio.selection() {
                     return;
@@ -4339,6 +4366,29 @@ impl Radio for RealRadio {
         (carrier, info)
     }
 
+    fn cell_changed(&mut self, dns: Vec<Ipv4Addr>) {
+        if self.torn_down {
+            return;
+        }
+        // The bearer's own resolvers replace the Android properties captured at the start (none then).
+        if !dns.is_empty() {
+            self.extra_dns = dns;
+        }
+        self.replan(self.plan.wifi.clone());
+        if let Some(cell) = &self.plan.cell {
+            logi!(
+                "ikernel: net uplink: cell=[{} {}/{}] primary={} dns={}",
+                cell.ifname,
+                cell.ip,
+                cell.prefix,
+                self.plan.primary_ifname.as_deref().unwrap_or("none"),
+                self.plan.dns.len()
+            );
+        } else {
+            logi!("ikernel: net uplink: cellular bearer reported, but no cellular interface carries an IPv4 address");
+        }
+    }
+
     fn teardown(&mut self) {
         if std::mem::replace(&mut self.torn_down, true) {
             return;
@@ -5192,6 +5242,24 @@ mod tests {
             assert_eq!(live.assoc_result, expected);
             assert_eq!(live.ipv4.is_some(), expected == ASSOC_OK);
         }
+    }
+
+    #[test]
+    fn cell_notifier_queues_one_replan_and_is_inert_after_the_stop() {
+        // Report 68: the uplink started with cell=[down]; the IRadio link's bearer must reach the worker afterwards.
+        let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+        let notifier = CellNotifier(Arc::downgrade(&ctl));
+        notifier.bearer_changed(vec![Ipv4Addr::new(10, 177, 0, 34)]);
+        {
+            let q = ctl.queue.lock().unwrap();
+            assert_eq!(q.len(), 1);
+            assert!(matches!(q.front(), Some(Cmd::Cell(dns)) if dns == &[Ipv4Addr::new(10, 177, 0, 34)]));
+        }
+        ctl.stop.store(true, Ordering::Release);
+        notifier.bearer_changed(Vec::new());
+        assert_eq!(ctl.queue.lock().unwrap().len(), 1, "no command after the stop");
+        drop(ctl);
+        notifier.bearer_changed(Vec::new()); // the control is gone: nothing, no panic
     }
 
     #[test]
