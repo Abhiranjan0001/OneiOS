@@ -1,0 +1,108 @@
+From db0228f671109bcc9199d15aca0bb9ac3efce358 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 14:21:46 +0530
+Subject: [PATCH] pm4-a740: keep a promoted heavy LINEAR pass in GMEM through
+ the post-planning high-tile demotions
+
+Patch 0044's timed promotion set GMEM before tile planning, but the A740 high-tile demotions after planning
+(a740_high_tile_color_demote: over 1 tile where 1x prefers SYSMEM; base_high_tile_demote: over 4 tiles and 4 draws)
+moved every promoted pass straight back to SYSMEM, so the promotion only ever probed. The pass's promotion now
+exempts it from both. Host test: case 7 of the R6 high-tile test (1600x2560 LINEAR LOAD+STORE, with and without
+FB fetch: probe in SYSMEM, same signature across batches, GMEM once promoted, SYSMEM when cooled down).
+---
+ cpp/pm4-a740/src/emitter.cpp         |  7 ++++-
+ cpp/pm4-a740/tests/pm4_a740_test.cpp | 39 ++++++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 59ec90d..9610466 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4005,6 +4005,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     const PassFacts facts = inspect_pass(ci, hdr.command_count, false);
+                     const uint32_t gmem_end_ci = facts.end;
+                     uint64_t pending_fb_probe_sig = 0ULL;
++                    // A heavy LINEAR pass without FB fetch the timed probe found slow in SYSMEM (A740): it stays in
++                    // GMEM through the high-tile demotions after tile planning too.
++                    bool a740_linear_heavy_promoted = false;
+                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
+                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
+                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
+@@ -4474,6 +4477,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         if (sig == 0ULL) sig = 1ULL;
+                                         if (fb_adapt_has_sig(t_fb_adapt.promote_sigs, t_fb_adapt.promote_count, sig)) {
+                                             a740_linear_heavy_keep_gmem = true;
++                                            a740_linear_heavy_promoted = true;
+                                         } else {
+                                             pending_fb_probe_sig = sig;
+                                         }
+@@ -6139,6 +6143,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
+                         const bool a740_high_tile_color_demote =
+                             limits.chip_id == NM_ADRENO740_CHIP_ID &&
++                            !a740_linear_heavy_promoted &&
+                             !post_a740_gmem_clear_ubwc &&
+                             !a740_vsc_promote_ok &&
+                             !preferGmem1x &&
+@@ -6150,7 +6155,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             !post_has_transient_color &&
+                             !post_has_memoryless_ds;
+                         const bool base_high_tile_demote =
+-                            !post_a740_gmem_clear_ubwc &&
++                            !post_a740_gmem_clear_ubwc && !a740_linear_heavy_promoted &&
+                             (all_persistent_tiled63_1x ||
+                              (!preferGmem1x && !vsc_eligible_base &&
+                               (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 6099eb0..66577ab 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -13390,6 +13390,45 @@ static void test_r6_a740_high_tile_demote_and_pass_emit_stats() {
+         auto st_big = run_case(3048u, 2032u, 1u, NM_LAYOUT_UBWC_4, false, false, true, 6u, false, 0, 0, 0, 0, NM_ADRENO740_CHIP_ID);
+         assert(st_big.sysmem_emitted == 1u && st_big.gmem_emitted == 0u && st_big.a740_high_tile_demoted == 0u);
+     }
++    // 7. Timed GMEM promotion of heavy LINEAR passes on A740 (patches 0041, 0042, 0044), the iOS framebuffer case
++    //    (1600x2560 BGRA LINEAR, LOAD+STORE): the first batch runs in SYSMEM with one timing probe; once the probe's
++    //    signature is promoted the same pass runs in GMEM; the signature is the same from batch to batch.
++    //    On iOS the A740 prefers SYSMEM for 1x passes (the host build only with a runtime LRZ tracker); set it here.
++    nm_pm4_a740_set_a740_prefer_sysmem_1x_override(1);
++    for (const bool fb_fetch : {true, false}) {
++        const uint64_t probe_va = 0x00000001A9000000ULL;
++        nm_pm4_a740_linear_fb_adapt_arm(nullptr, 0u, nullptr, 0u, probe_va, 64u);
++        auto st_probe = run_case(1600u, 2560u, 1u, NM_LAYOUT_LINEAR, false, false, fb_fetch, 6u, false, 0, 0, 0, 0,
++                                 NM_ADRENO740_CHIP_ID, NM_LOAD_ACTION_LOAD);
++        NmPm4LinearFbProbeEntry probes[4]{};
++        uint32_t saw = 0u;
++        const uint32_t n = nm_pm4_a740_linear_fb_adapt_take(probes, 4u, &saw);
++        assert(saw != 0u && n == 1u && probes[0].sig != 0ULL && probes[0].end_slot > probes[0].start_slot);
++        assert(st_probe.sysmem_emitted == 1u && st_probe.gmem_emitted == 0u);
++
++        // Same pass, next batch, not yet promoted: the same signature again.
++        nm_pm4_a740_linear_fb_adapt_arm(nullptr, 0u, nullptr, 0u, probe_va, 64u);
++        (void)run_case(1600u, 2560u, 1u, NM_LAYOUT_LINEAR, false, false, fb_fetch, 6u, false, 0, 0, 0, 0,
++                       NM_ADRENO740_CHIP_ID, NM_LOAD_ACTION_LOAD);
++        NmPm4LinearFbProbeEntry again[4]{};
++        assert(nm_pm4_a740_linear_fb_adapt_take(again, 4u, &saw) == 1u && again[0].sig == probes[0].sig);
++
++        // Promoted: GMEM and no probe.
++        const uint64_t promote = probes[0].sig;
++        nm_pm4_a740_linear_fb_adapt_arm(&promote, 1u, nullptr, 0u, probe_va, 64u);
++        auto st_gmem = run_case(1600u, 2560u, 1u, NM_LAYOUT_LINEAR, false, false, fb_fetch, 6u, false, 0, 0, 0, 0,
++                                NM_ADRENO740_CHIP_ID, NM_LOAD_ACTION_LOAD);
++        assert(nm_pm4_a740_linear_fb_adapt_take(again, 4u, &saw) == 0u && saw != 0u);
++        assert(st_gmem.gmem_emitted == 1u && st_gmem.sysmem_emitted == 0u);
++
++        // Cooled down (the probe found it fast in SYSMEM): SYSMEM and no probe.
++        nm_pm4_a740_linear_fb_adapt_arm(nullptr, 0u, &promote, 1u, probe_va, 64u);
++        auto st_cool = run_case(1600u, 2560u, 1u, NM_LAYOUT_LINEAR, false, false, fb_fetch, 6u, false, 0, 0, 0, 0,
++                                NM_ADRENO740_CHIP_ID, NM_LOAD_ACTION_LOAD);
++        assert(nm_pm4_a740_linear_fb_adapt_take(again, 4u, &saw) == 0u);
++        assert(st_cool.sysmem_emitted == 1u && st_cool.gmem_emitted == 0u);
++    }
++    nm_pm4_a740_set_a740_prefer_sysmem_1x_override(-1);
+     std::printf("PASS: R6 A740 high-tile pre-VSC SYSMEM demote + post-emitter pass stats\n");
+ }
+ 
+-- 
+2.56.1.windows.2
+

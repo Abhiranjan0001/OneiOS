@@ -816,11 +816,21 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   swap is queued. Patch 0043 can set CA's `CA_FORCE_TRIPLE_BUFFERED_LATENCY`, but CA kept two framebuffers and drags
   ran no faster (r0050), so it is opt-in.
 - Patch 0044: the heavy first pass of a CoreAnimation frame (6-8 full-screen draws without framebuffer fetch, 2.1-4.8 ms
-  in sysmem) gets the same timed GMEM promotion: 1.1-1.9 ms there (r0051, pass profiles). Frames 2.8-7.4 ms of GPU
-  time; drags still 78-80 fps. Since 0041 the compositor's GPU time per frame fell from 8-9 ms to 3-7 ms with drags
-  staying at about 80 fps, so the compositor's GPU cost is no longer what limits them.
+  in sysmem) was meant to get the same timed GMEM promotion. Frames 2.8-7.4 ms of GPU time; drags still 78-80 fps
+  (r0051). Since 0041 the compositor's GPU time per frame fell from 8-9 ms to 3-7 ms with drags staying at about
+  80 fps, so the compositor's GPU cost is no longer what limits them.
+- Patch 0045: the host test written for 0041-0044 showed that 0044 never took effect. The A740 high-tile demotions
+  after tile planning sent each promoted pass back to sysmem, so the 1.1-1.9 ms GMEM times r0051's profiles showed
+  for that pass came from another path, not from 0044. A promoted pass is now exempt from those demotions. Host
+  test: `pm4_a740_test` (all cases, ASan/UBSan clean), with a new case for the A740 timed promotion.
 - What limits them now is the display path: iKernel's swap thread presents one frame at a time (wait for the frame's
   GPU writes, then the host's copy into a scanout buffer and its reply), and with KGSL preemption off on this tablet
   (`/sys/class/kgsl/kgsl-3d0/preemption` 0) the copy queues behind the compositor's next frame. The scanout window has
   5-6 buffers, so the copy does not wait for a free one. Next: overlap the presents, or let the compositor's own
   submission write the scanout buffer.
+- KGSL preemption cannot be turned on: the kernel takes a write of 1 to `/sys/class/kgsl/kgsl-3d0/preemption` but
+  keeps 0 (tested 2026-12-24, restored), so no GPU priority can let the host's copy pass the compositor's frame.
+- Stability soak on the 0044 build (2026-12-24, 8 minutes, 570 Notification Centre and Control Centre pulls and page
+  swipes): backboardd and SpringBoard kept their pids, no GPU fault or hang in the kernel log, no crash, no failed
+  submission, no GPU-write wait timed out, 36,748 frames to the panel. SwapBegin's pacing watchdog (two vblanks)
+  fired 0-4 times a second: the swap thread held a swap past 16.7 ms, which is the slow present above.

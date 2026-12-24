@@ -172,6 +172,11 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    the framebuffer (one linear load+store color attachment, 2M pixels or more, 2-12 tiles, 2-32 draws, no scissor or
    indirect draw), which the early A740 sysmem rule sent to sysmem untimed: CoreAnimation's first pass of a frame
    layers 6-8 full-screen draws and took 2.1-2.3 ms there. Same switch as 0041.
+45. `0045-pm4-a740-promoted-linear-pass-stays-gmem.patch`: 0044's promotion takes effect. The A740 high-tile
+   demotions after tile planning moved every promoted pass back to sysmem, so 0044 only ever timed the pass; a
+   promoted pass is now exempt from them. Adds the host test of the A740 timed promotion (with and without
+   framebuffer fetch: probed in sysmem, the same signature from batch to batch, GMEM once promoted, sysmem once
+   cooled down).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
