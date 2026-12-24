@@ -899,3 +899,13 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
 - Soak of the fourth boot, 8 minutes: 107 rounds, the same processes throughout, no GPU faults, 0 failed submits, 0
   GPU-write timeouts, 38,870 frames to the panel (0045 the old way: 106 rounds, 37,528); the pacing watchdog fired
   211 times (0-4/s, as before).
+- Where the rest of the way to 120 Hz is, measured on the fourth boot's binaries:
+  - A/B with `NATIVE_METAL_DISABLE_A740_LINEAR_FB_GMEM=1` (0044's promotion off): drags 42/73/67 fps, flings
+    51/86/66, against 46/80/93 and 66/61/83 with it on. The promotion stays.
+  - iKernel's frame log (`ikernel-log=frames`, one boot): quiet stretches swap every 8-9 ms and show each frame
+    6-8 ms later (120 Hz); the heavy middle of a drag swaps every 11-14 ms with each frame shown 21-26 ms later,
+    two frames queued behind the GPU. CoreAnimation is held by the frames ahead of it, not by its own CPU work.
+  - During a drag the GPU runs at its highest step (719 MHz; floor 550 MHz) and is 71-77% busy. The heaviest
+    backboardd passes: the promoted linear GMEM pass (29 draws, 6 tiles, the 16 MiB framebuffer loaded and stored:
+    2.07 ms) and an FB-fetch SYSMEM pass (15 draws, 0.88 ms); SpringBoard's frames, the widget renderers and the
+    panel copy share the same GPU. Next: less GPU work a frame in those passes.
