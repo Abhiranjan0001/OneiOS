@@ -1169,3 +1169,9 @@ trail.
   for a CPU: the worst wake-to-run delay was 6 ms for backboardd's busiest thread and 5-15 ms (once or twice per
   drag) for SpringBoard's main thread, which ran 57-72% of one core through the drag. The frames over 17 ms are
   work inside those threads, not the scheduler.
+- The GPU host gives held buffers back with one retired-timestamp read per context on each submit, instead of one
+  read per held buffer and context (each of which also walked the whole fence table), frees what has retired oldest
+  first, and waits, oldest first, only for what must go (an address about to be mapped again, or past 256 MiB held).
+  p48-trace had caught the GPU host's main thread running 23 ms inside one 47 ms frame; this is per-submit work on
+  that thread. Host tests: 170 pass (`rotblit` fails the same way without the change: the WSL V2 header lacks
+  `NM_CMD_FLAG_COPY_ROTATE_SHIFT`). Not booted yet.

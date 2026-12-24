@@ -686,9 +686,9 @@ impl RealKgslBackend {
         }
         let contexts = &self.contexts;
         let retired = |p: &PendingFree| {
-            p.waits.iter().all(|&(c, ts)| {
-                !contexts.contains(&c) || observed.get(&c).is_some_and(|&o| timestamp_reached(o, ts))
-            })
+            p.waits
+                .iter()
+                .all(|&(c, ts)| !contexts.contains(&c) || observed.get(&c).is_some_and(|&o| timestamp_reached(o, ts)))
         };
         let (done, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_frees).into_iter().partition(retired);
         self.pending_frees = held;
