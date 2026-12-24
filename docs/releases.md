@@ -1263,11 +1263,12 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
 - **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, `refs_key` (the
   pinned `virglrenderer` + `XnuPrelink` commits for reference caching), and the per-pool runner split (`fast_runner`,
   `shard_a_runner`, `shard_b_runner`, `linux_runner`, `heavy_runner`, `reims_runner`) via
-  `.github/scripts/select-linux-runner.sh`. GitHub-hosted `ubuntu-24.04` slots are filled first (up to
-  `ONEIOS_GH_CONCURRENCY_LIMIT`, default `18`, or until `ONEIOS_GH_QUEUED_THRESHOLD`, default `4`, GitHub-hosted jobs
-  are queued), and any remaining owner Linux job pools in the same run spill onto the self-hosted ARC scale set
-  `vars.ONEIOS_LINUX_IOS_RUNNER` so GitHub-hosted and ARC run in parallel (`ONEIOS_PREFER_ARC=true` routes all owner
-  pools except Docker-requiring `gunyah-host` to ARC; external/fork PRs always stay 100% on `ubuntu-24.04`). For a pull
+  `.github/scripts/select-linux-runner.sh`. GitHub-hosted `ubuntu-24.04` slots are used first while open headroom
+  exists (below `ONEIOS_GH_CONCURRENCY_LIMIT`, default `16`, and `ONEIOS_GH_QUEUED_THRESHOLD`, default `4`); once
+  GitHub is busy, pools are balanced proportionally across GitHub-hosted (`ONEIOS_GH_CAPACITY`, default `20`) and the
+  self-hosted ARC scale set (`vars.ONEIOS_LINUX_IOS_RUNNER`, `ONEIOS_ARC_CAPACITY`, default `8`) so neither pool sits
+  idle while the other builds a backlog (`ONEIOS_PREFER_ARC=true` routes all owner pools except Docker-requiring
+  `gunyah-host` to ARC; external/fork PRs always stay 100% on `ubuntu-24.04`). For a pull
   request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
   changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be

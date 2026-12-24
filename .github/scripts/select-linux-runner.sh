@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Split Linux CI concurrency across GitHub-hosted ubuntu-24.04 (used first up to
-# GitHub Actions concurrency headroom) and the self-hosted ARC Runner Scale Set
-# (vars.ONEIOS_LINUX_IOS_RUNNER) for overflow jobs within the same run.
+# Split Linux CI concurrency across GitHub-hosted ubuntu-24.04 (used first while
+# GitHub has open headroom) and the self-hosted ARC Runner Scale Set
+# (vars.ONEIOS_LINUX_IOS_RUNNER) using capacity-proportional queue balancing
+# (default 20 GitHub-hosted vs 8 ARC -> ~71% GitHub / ~29% ARC) once busy so
+# neither pool sits idle while the other builds a backlog.
 # External and fork PRs always stay 100% on GitHub-hosted ubuntu-24.04.
 set -euo pipefail
 
@@ -12,9 +14,12 @@ prefer_arc=${PREFER_ARC:-false}
 workflow=${WORKFLOW:-release}
 has_runtime=${RUNTIME:-true}
 has_apk=${APK:-false}
-# GitHub-hosted concurrency budget (default 18 out of 20 slots, leaving 2 slots
-# of headroom for fast plan/release/gunyah-host gates).
-gh_budget=${GH_CONCURRENCY_LIMIT:-${GH_CONCURRENCY_THRESHOLD:-18}}
+# Pool capacities and spill threshold:
+# - Use GitHub-hosted first while gh_active + cost <= gh_spill and gh_queued < queued_threshold.
+# - Once GitHub is busy/full, balance proportionally between gh_capacity and arc_capacity.
+gh_capacity=${GH_CAPACITY:-20}
+arc_capacity=${ARC_CAPACITY:-8}
+gh_spill=${GH_SPILL_THRESHOLD:-${GH_CONCURRENCY_LIMIT:-${GH_CONCURRENCY_THRESHOLD:-16}}}
 queued_threshold=${GH_QUEUED_THRESHOLD:-4}
 
 fast_runner=ubuntu-24.04
@@ -24,16 +29,24 @@ linux_runner=ubuntu-24.04
 heavy_runner=ubuntu-24.04
 reims_runner=ubuntu-24.04
 
-gh_slots=$gh_budget
+gh_active=0
+gh_queued=0
+arc_active=0
 
 alloc_runner() {
   local out_var=$1
   local cost=$2
-  if [ "$gh_slots" -ge "$cost" ]; then
-    gh_slots=$((gh_slots - cost))
+  if [ "$gh_queued" -lt "$queued_threshold" ] && [ $((gh_active + cost)) -le "$gh_spill" ]; then
+    gh_active=$((gh_active + cost))
     printf -v "$out_var" '%s' 'ubuntu-24.04'
-  else
+    return
+  fi
+  if [ "$arc_capacity" -gt 0 ] && [ $(((arc_active + cost) * gh_capacity)) -le $(((gh_active + cost) * arc_capacity)) ]; then
+    arc_active=$((arc_active + cost))
     printf -v "$out_var" '%s' "$arc_runner"
+  else
+    gh_active=$((gh_active + cost))
+    printf -v "$out_var" '%s' 'ubuntu-24.04'
   fi
 }
 
@@ -47,9 +60,6 @@ if [ "$owner_run" = true ] && [ -n "$arc_runner" ]; then
     reims_runner=$arc_runner
     echo "ONEIOS_PREFER_ARC=true: routing owner Linux jobs to ${arc_runner}."
   else
-    gh_active=0
-    gh_queued=0
-    arc_active=0
     run_ids=$(
       {
         gh api "repos/${repo}/actions/runs?status=in_progress&per_page=30" --jq '.workflow_runs[].id' 2>/dev/null || true
@@ -73,24 +83,12 @@ if [ "$owner_run" = true ] && [ -n "$arc_runner" ]; then
       arc_active=$((arc_active + ${r:-0}))
     done
 
-    if [ "$gh_queued" -ge "$queued_threshold" ]; then
-      gh_slots=0
-    else
-      gh_slots=$((gh_budget - gh_active))
-      if [ "$gh_slots" -lt 0 ]; then
-        gh_slots=0
-      fi
-    fi
-
-    echo "Runner load: gh_active=${gh_active}/${gh_budget}, gh_queued=${gh_queued} (threshold=${queued_threshold}), arc_active=${arc_active}, gh_slots_free=${gh_slots}"
+    echo "Runner load: gh_active=${gh_active}/${gh_capacity} (spill=${gh_spill}, queued=${gh_queued}/${queued_threshold}), arc_active=${arc_active}/${arc_capacity}"
 
     if [ "$workflow" = gunyah ]; then
       alloc_runner linux_runner 2
       alloc_runner heavy_runner 1
     else
-      # Allocate GitHub-hosted slots to fast/shard jobs first and spill heavy
-      # Android/Reims builds onto ARC in parallel once GitHub slots fill.
-      # Account for apk-script-tests (5+5 shards) when APK jobs are enabled.
       shard_cost=0
       linux_cost=0
       if [ "$has_runtime" = true ]; then
@@ -122,7 +120,7 @@ if [ "$owner_run" = true ] && [ -n "$arc_runner" ]; then
     if [ "$fast_runner" = "$arc_runner" ] || [ "$shard_a_runner" = "$arc_runner" ] || \
        [ "$shard_b_runner" = "$arc_runner" ] || [ "$linux_runner" = "$arc_runner" ] || \
        [ "$heavy_runner" = "$arc_runner" ] || [ "$reims_runner" = "$arc_runner" ]; then
-      echo "::notice::Splitting owner Linux concurrency across GitHub-hosted and ARC (${arc_runner}): fast=${fast_runner} shard_a=${shard_a_runner} shard_b=${shard_b_runner} linux=${linux_runner} heavy=${heavy_runner} reims=${reims_runner}."
+      echo "::notice::Splitting owner Linux concurrency across GitHub-hosted (${gh_active}/${gh_capacity}) and ARC (${arc_active}/${arc_capacity}): fast=${fast_runner} shard_a=${shard_a_runner} shard_b=${shard_b_runner} linux=${linux_runner} heavy=${heavy_runner} reims=${reims_runner}."
     fi
   fi
 fi

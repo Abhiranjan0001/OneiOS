@@ -205,7 +205,9 @@ jobs:
           OWNER_RUN: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner) }}
           ARC_RUNNER: ${{ vars.ONEIOS_LINUX_IOS_RUNNER }}
           PREFER_ARC: ${{ vars.ONEIOS_PREFER_ARC }}
-          GH_CONCURRENCY_LIMIT: ${{ vars.ONEIOS_GH_CONCURRENCY_LIMIT || vars.ONEIOS_GH_CONCURRENCY_THRESHOLD || '18' }}
+          GH_CAPACITY: ${{ vars.ONEIOS_GH_CAPACITY || '20' }}
+          ARC_CAPACITY: ${{ vars.ONEIOS_ARC_CAPACITY || '8' }}
+          GH_SPILL_THRESHOLD: ${{ vars.ONEIOS_GH_CONCURRENCY_LIMIT || vars.ONEIOS_GH_CONCURRENCY_THRESHOLD || '16' }}
           GH_QUEUED_THRESHOLD: ${{ vars.ONEIOS_GH_QUEUED_THRESHOLD || '4' }}
         run: bash .github/scripts/select-linux-runner.sh
 
@@ -1668,7 +1670,7 @@ jobs:
       # Android's /system/bin/sh is mksh, and it counts in 32 bits. The script tests (TestShell, OneiosScriptTest)
       # run under it too when it is installed.
       - name: mksh for the script tests
-        run: sudo apt-get install -y --no-install-recommends mksh || echo "::warning::mksh could not be installed; the script tests run under dash only"
+        run: command -v mksh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mksh; } || echo "::warning::mksh could not be installed; the script tests run under dash only"
       # The iOSOnAnd tracker key (report:write): without it the APK only offers "copy and open GitHub" and no report
       # or opt-in telemetry reaches the tracker (oneios-tool release refuses a keyless APK; CI warns).
       - name: Tracker key
@@ -1801,9 +1803,14 @@ jobs:
       - name: Shell test tools
         run: |
           set -euo pipefail
-          sudo apt-get install -y --no-install-recommends mksh
+          need=()
+          command -v mksh >/dev/null || need+=(mksh)
           if [ ! -x /usr/bin/busybox ] && [ ! -x /bin/busybox ]; then
-            sudo apt-get install -y --no-install-recommends busybox
+            need+=(busybox)
+          fi
+          if [ "${#need[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "${need[@]}"
           fi
           command -v dash
           command -v mksh

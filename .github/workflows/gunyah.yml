@@ -73,7 +73,9 @@ jobs:
           OWNER_RUN: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner) }}
           ARC_RUNNER: ${{ vars.ONEIOS_LINUX_IOS_RUNNER }}
           PREFER_ARC: ${{ vars.ONEIOS_PREFER_ARC }}
-          GH_CONCURRENCY_LIMIT: ${{ vars.ONEIOS_GH_CONCURRENCY_LIMIT || vars.ONEIOS_GH_CONCURRENCY_THRESHOLD || '18' }}
+          GH_CAPACITY: ${{ vars.ONEIOS_GH_CAPACITY || '20' }}
+          ARC_CAPACITY: ${{ vars.ONEIOS_ARC_CAPACITY || '8' }}
+          GH_SPILL_THRESHOLD: ${{ vars.ONEIOS_GH_CONCURRENCY_LIMIT || vars.ONEIOS_GH_CONCURRENCY_THRESHOLD || '16' }}
           GH_QUEUED_THRESHOLD: ${{ vars.ONEIOS_GH_QUEUED_THRESHOLD || '4' }}
         run: bash .github/scripts/select-linux-runner.sh
   overlay:
