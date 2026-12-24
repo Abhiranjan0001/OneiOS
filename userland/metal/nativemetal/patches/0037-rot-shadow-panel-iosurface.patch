@@ -1,0 +1,50 @@
+From 9b4e5b8764cc9264171e25c96378a2b59ab8d6a7 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 09:30:31 +0530
+Subject: [PATCH] v2: a landscape shadow reports the panel surface as its
+ iosurface
+
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 8f57064..a8fa8d2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12323,6 +12323,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ // Metal's texture rotation over a display surface (patch 0025): the turn a texture was made with, and a command
+ // buffer's rotated targets drawn into (copied turned onto their surface at commit).
+ static char kNmV2RotationKey;
++// The panel IOSurface under a landscape shadow (nm_v2_rotated_texture): what the shadow reports as its `iosurface`.
++static char kNmV2RotSurfaceKey;
+ static char kNmV2RotPendingKey;
+ 
+ @interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
+@@ -14639,7 +14641,14 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
+     if (_parentTexture) return [_parentTexture _effectiveIoSurface];
+     return nullptr;
+ }
+-- (IOSurfaceRef)iosurface { return _iosurface; }
++- (IOSurfaceRef)iosurface {
++    // A landscape shadow answers with the panel surface CoreAnimation made it over (1600x2560, the turned
++    // texture's physical surface, as on Apple GPUs and under Reims), not its own 2560x1600 one: CoreAnimation sizes
++    // its rotated backdrop captures from it. V2 itself uses _iosurface.
++    id panel = objc_getAssociatedObject(self, &kNmV2RotSurfaceKey);
++    if (panel) return (__bridge IOSurfaceRef)panel;
++    return _iosurface;
++}
+ - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
+ - (NSUInteger)bufferOffset { return _bufferOffset; }
+ - (NSUInteger)bufferBytesPerRow { return _iosurfaceShadowRoot ? _iosurfaceShadowRoot->_origBpr : (_isBufferShadow ? _bufShadowOrigBpr : _bytesPerRow); }
+@@ -38730,6 +38739,7 @@ static id<MTLTexture> nm_v2_rotated_texture(id<MTLDevice> device, MTLTextureDesc
+         return nil;
+     }
+     objc_setAssociatedObject(shadow, &kNmV2RotationKey, @(rot), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    objc_setAssociatedObject(shadow, &kNmV2RotSurfaceKey, (__bridge id)iosurface, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ 
+     NMV2RotatedTarget *t = [NMV2RotatedTarget new];
+     t->_surface = (NMV2Texture *)surfaceTex;
+-- 
+2.56.1.windows.2
+
