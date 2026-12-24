@@ -212,6 +212,10 @@ no command yet (say so, and add the command).
 
 ## Several agents and helpers
 
+- **Link the PRs and issues you work on in T3 Code (2026-12-25).** When working in T3 Code, link every PR you create,
+  push to, review-fix or merge into, and every issue you take on, to the thread (`link_pull_request(s)`, `link_issue`).
+  Once a linked PR is merged or closed, or a linked issue is closed, unlink it from the thread
+  (`unlink_pull_request(s)`, `unlink_issue`) so the thread shows only the open work.
 - **Parallelize multi-part work on the same worktree/branch (2026-11-30).** Once the work is figured out and involves
   more than one independent part, split it across parallel subagents working on the **same worktree and branch** (with
   disjoint file/module ownership so edits do not collide) instead of doing parts sequentially one by one or creating
