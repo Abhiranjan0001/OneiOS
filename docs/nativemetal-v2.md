@@ -722,3 +722,17 @@ mips and a 210x1040 RGBA16F, then landscape-shaped ones such as 1104x124 and 234
 
 The return to One UI did not stall in these rounds: return.log shows it done in about 65 s; adb comes back over USB
 only once the tablet wakes, which is what looked like a stall when it dozed during the return.
+
+More rounds on the tablet (2026-12-24), same measure:
+
+- The shadow's layout is not the cause: a private linear shadow (land-tiled, `lay=0`) and a TILE6_3 one (land-tiled2,
+  `NATIVE_METAL_DISABLE_TILED_MIPS=0`, `lay=3`) leave the glass at 25.8. The switch was dropped.
+- V2's riskier shader folds are not the cause: eight `NM_AIR_*` fold switches off at once (land-folds): 25.8.
+- The surface the shadow reports is not the cause: answering `iosurface` with the 1600x2560 panel surface, as Reims
+  does (land-panelsurf, a built patch): 25.8. Dropped.
+- The square corners are the widgets' blurred backdrop drawn without their rounded mask.
+- The large glass widget under the calendar shows horizontal bands on Reims too (pulls-land-reimscomp `home.png`):
+  not a V2 fault.
+- Next: `CA_DISABLE_DISPLAY_ROTATION=1` (CoreAnimation turns the picture itself, as it does upside-down, which is
+  correct on V2, so V2 gets no rotated texture). Round land-nodisprot booted and drew portrait correctly; adb dropped
+  at 09:58 before the landscape capture, so there is no landscape result yet.
