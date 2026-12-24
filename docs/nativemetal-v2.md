@@ -1081,3 +1081,22 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   default session: landscape Notification Centre drags 52/101/101 fps, flings 112/102/108; portrait drags 61/103/93,
   flings 106/105/110. The scanout's whole-session mean (44.9 fps) counts the idle Home Screen's one frame a second,
   so it is no measure of speed; the in-gesture numbers are. The mode stays opt-in.
+
+### The slow first second of a gesture (2026-12-24, the Tab S9)
+
+- Any gesture after a pause of 2 s or more (Notification Centre, Control Centre, Home Screen pages) runs its first
+  second at one frame every 62-128 ms, then snaps to 8 ms (pulls-p37-frames, `ikernel-log=frames`:
+  `frames: 14 swaps in 1005 ms ... 51+9 30+3 86+9 86+3 64+2 ...`). The gap is before SwapEnd (iOS's side); the
+  glass follows in 2-12 ms. Ruled out on the tablet: the touch events (getevent: one every 8 ms from the start; iKernel's
+  `touches:` line: 122 moves a second, longest gap 12.7 ms), the GPU clock (719 MHz throughout), the CPU (clocks at the
+  top within 0.5 s, SpringBoard's main thread on the prime core with `uclamp.min` 896), timer slack (1 ns on every
+  SpringBoard and backboardd thread).
+- In that second the system is mostly idle (51% idle, backboardd under 6% of the CPU), SpringBoard's main thread is
+  off the CPU 72% of the time in a futex under iKernel's Mach IPC, and it wakes one backboardd thread about 1150 times
+  (simpleperf `sched:sched_wakeup`): many synchronous messages to backboardd for each frame.
+- A lasting tool for that: with `ikernel-log=frames` each process names, once a second, the Mach messages it queued
+  when they were 500 or more, its busiest five by message id and receiving pid
+  (`ipc: PATH queued N messages in MS ms; busiest (id to pid x count): ...`; `ipc.rs` `sent_note`). Host-tested:
+  runtime/ikernel 717 passed.
+- The gesture scripts' touch injector spins between moves and took a whole core, often the prime one: pinned to the
+  little cores (`taskset 7`), warm portrait drags read 114-116 fps (were 93-103 on the same session), flings 107-116.

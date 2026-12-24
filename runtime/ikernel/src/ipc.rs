@@ -8,7 +8,7 @@
 //! peek(name, size, None).
 
 use core::cell::{Cell, UnsafeCell};
-use core::ffi::{c_char, c_int, c_long, c_void};
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::mem::{offset_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
@@ -1576,6 +1576,66 @@ fn destroy_msg(m: *mut Msg) {
     }
 }
 
+/// The `frames` log's message count (a lasting tool): the Mach messages this process queued over the last second, by
+/// message id and receiving process, the busiest five named once a second when there were at least 500. A synchronous
+/// call a program makes over and over within one frame shows here. Called under g->lock, which serializes every thread
+/// of this process, so the table needs no lock of its own.
+struct SentIds {
+    since_ns: u64,
+    total: u32,
+    other: u32,                 // messages whose (id, receiver) found no free slot
+    ids: [(u32, i32, u32); 32], // (message id, receiving pid, count); count 0: free
+}
+static g_sent: Global<SentIds> = Global::new(SentIds { since_ns: 0, total: 0, other: 0, ids: [(0, 0, 0); 32] });
+
+fn sent_note(msg_id: u32, recv_task: c_int) {
+    let recv_pid = if (0..kMaxTasks).contains(&recv_task) {
+        // SAFETY: the caller holds g->lock; the task index is in range.
+        unsafe { (*task_ptr(recv_task)).pid }
+    } else {
+        -1
+    };
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let now = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+    // SAFETY: the caller holds g->lock (see above).
+    let s = unsafe { &mut *g_sent.get() };
+    if s.since_ns == 0 {
+        s.since_ns = now;
+    }
+    match s.ids.iter().position(|e| e.2 != 0 && e.0 == msg_id && e.1 == recv_pid) {
+        Some(i) => s.ids[i].2 += 1,
+        None => match s.ids.iter().position(|e| e.2 == 0) {
+            Some(i) => s.ids[i] = (msg_id, recv_pid, 1),
+            None => s.other += 1,
+        },
+    }
+    s.total += 1;
+    if now.saturating_sub(s.since_ns) < 1_000_000_000 {
+        return;
+    }
+    if s.total >= 500 {
+        s.ids.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        let t = |i: usize| s.ids[i];
+        // SAFETY: g_exe_path is written by exec before any thread of this image runs; it is NUL-terminated.
+        let exe = unsafe { (*crate::g_exe_path.get()).as_ptr() };
+        logf!(
+            "ikernel: ipc: %s queued %u messages in %llu ms; busiest (id to pid x count): %u>%d x%u, %u>%d x%u, %u>%d x%u, %u>%d x%u, %u>%d x%u; %u in no slot",
+            exe,
+            s.total as c_uint,
+            (now.saturating_sub(s.since_ns) / 1_000_000) as libc::c_ulonglong,
+            t(0).0 as c_uint, t(0).1 as c_int, t(0).2 as c_uint,
+            t(1).0 as c_uint, t(1).1 as c_int, t(1).2 as c_uint,
+            t(2).0 as c_uint, t(2).1 as c_int, t(2).2 as c_uint,
+            t(3).0 as c_uint, t(3).1 as c_int, t(3).2 as c_uint,
+            t(4).0 as c_uint, t(4).1 as c_int, t(4).2 as c_uint,
+            s.other as c_uint
+        );
+    }
+    *s = SentIds { since_ns: now, total: 0, other: 0, ids: [(0, 0, 0); 32] };
+}
+
 fn enqueue(id: u32, m: *mut Msg) {
     let p = port_ptr(id);
     // SAFETY: caller holds g->lock.
@@ -1608,6 +1668,9 @@ fn enqueue(id: u32, m: *mut Msg) {
         p_nsets,
         p_count
     );
+    if log_on(Log::kFrames) {
+        sent_note(m_id, p_recv_task);
+    }
     if log_on(Log::kTrap) && !m_body.is_null() && m_body_len != 0 {
         // Readable strings in the message (XPC keys and values, service names).
         let mut out = [0u8; 4200];
