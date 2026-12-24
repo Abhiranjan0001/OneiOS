@@ -17,6 +17,7 @@ use crate::native_adreno::{
     self, AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, Access, Ib, ScopedImport,
     SharedStatus, Submit, MAP_FLAG_REQUIRE_UNCACHED, PAGE_BYTES, STATUS_PAGE_MAGIC, STATUS_PAGE_VERSION,
 };
+use crate::{rotblit, rotblit_words};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BackendStatus {
@@ -60,6 +61,11 @@ pub trait KgslBackend {
     fn create_queue(&mut self) -> io::Result<u64>;
     fn close_queue(&mut self, backend_queue: u64) -> io::Result<()>;
     fn submit_ibs(&mut self, backend_queue: u64, ibs: &[Ib], wait_fence: u64) -> io::Result<u64>;
+    /// Submit PM4 `words` the host wrote (the panel copy, panel_copy.rs) on `backend_queue`, from memory of the
+    /// backend's own outside the client's addresses; the fence like [`Self::submit_ibs`]'s.
+    fn submit_words(&mut self, _backend_queue: u64, _words: &[u32]) -> io::Result<u64> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "host IBs not supported by backend"))
+    }
     fn wait_fence(&mut self, fence: u64, timeout_ns: u64) -> io::Result<bool>;
     /// How to wait for `fence` without `&mut self`; `Locked` where only [`Self::wait_fence`] can.
     fn fence_waiter(&self, _fence: u64) -> io::Result<FenceWaiter> {
@@ -173,6 +179,8 @@ pub struct NativeAdrenoSession<B: KgslBackend> {
     shared_status: SharedStatus,
     stats: SessionStats,
     stats_since: Instant,
+    /// Panel buffers (panel_copy.rs) imported into this session's GPU addresses: buffer id -> GPU address.
+    panel_imports: BTreeMap<u64, u64>,
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -213,6 +221,7 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
             shared_status,
             stats: SessionStats::default(),
             stats_since: Instant::now(),
+            panel_imports: BTreeMap::new(),
         }
     }
 
@@ -406,6 +415,47 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         result
     }
 
+    /// The panel copy (panel_copy.rs): the quarter-turn copy of client buffer `src` (an iOS display framebuffer the
+    /// client mapped) into the panel buffer at GPU address `dst`, on the KGSL context of `after` (the last
+    /// submission that wrote `src`), so the GPU runs it right behind that frame and before the client's next one.
+    /// Returns the copy's fence and a sync_file that signals with it.
+    pub fn panel_copy(&mut self, src: u64, after: u64, dst: u64, turn: rotblit::Turn) -> io::Result<(u64, OwnedFd)> {
+        let entry = self.bos.get(&src).ok_or_else(|| not_found("panel copy of an unknown BO"))?;
+        let src_iova = entry.mapped_iova.ok_or_else(|| invalid("panel copy of an unmapped BO"))?;
+        let frame_bytes = u64::from(rotblit_words::SRC_STRIDE) * u64::from(rotblit_words::SRC_HEIGHT);
+        if entry.bytes < frame_bytes || after > self.last_fence {
+            return Err(invalid("panel copy of a buffer too small or after an unissued fence"));
+        }
+        // The frame's own context; once that frame retired any context will do, so the default queue's.
+        let queue = match (after != 0).then(|| self.backend.fence_waiter(after)) {
+            Some(Ok(FenceWaiter::Kgsl { context_id, .. })) => u64::from(context_id),
+            _ => *self.queues.get(&0).ok_or_else(|| not_found("no default queue"))?,
+        };
+        let submitted = self.backend.submit_words(queue, &rotblit::words(src_iova, dst, turn));
+        let fence = self.count_submit(submitted)?;
+        self.last_fence = self.last_fence.max(fence);
+        let FenceWaiter::Kgsl { fd, context_id, timestamp } = self.backend.fence_waiter(fence)? else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "the panel copy's fence is no KGSL timestamp"));
+        };
+        if fd < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        // SAFETY: the backend keeps its KGSL fd open for as long as it lives, past this call.
+        let sync =
+            crate::native_adreno_kgsl::timestamp_fence(unsafe { BorrowedFd::borrow_raw(fd) }, context_id, timestamp)?;
+        Ok((fence, sync))
+    }
+
+    /// The GPU address of panel buffer `id` (panel_copy.rs) in this session, importing its `dmabuf` the first time.
+    pub fn panel_buffer(&mut self, id: u64, dmabuf: RawFd) -> io::Result<u64> {
+        if let Some(&gpuaddr) = self.panel_imports.get(&id) {
+            return Ok(gpuaddr);
+        }
+        let (_, gpuaddr) = self.backend.import_dmabuf_fd(dmabuf, AbiBoImport::default())?;
+        self.panel_imports.insert(id, gpuaddr);
+        Ok(gpuaddr)
+    }
+
     /// A Method 6 wait the guest asked for; counted in the summary's fence waits.
     pub fn wait_fence(&mut self, req: AbiWaitFence) -> io::Result<bool> {
         let start = Instant::now();
@@ -573,6 +623,10 @@ mod tests {
         freed: Vec<u64>,
         closed_queues: Vec<u64>,
         submitted: Vec<(u64, usize, u64)>,
+        /// Where set, every issued fence is a KGSL timestamp on this context (fd -1: no sync_file can be made).
+        frame_ctx: Option<u32>,
+        /// What submit_words was given: (queue, words).
+        words: Vec<(u64, Vec<u32>)>,
     }
 
     impl Default for MockKgsl {
@@ -584,6 +638,8 @@ mod tests {
                 freed: Vec::new(),
                 closed_queues: Vec::new(),
                 submitted: Vec::new(),
+                frame_ctx: None,
+                words: Vec::new(),
             }
         }
     }
@@ -653,11 +709,21 @@ mod tests {
             Ok(f)
         }
 
+        fn submit_words(&mut self, backend_queue: u64, words: &[u32]) -> io::Result<u64> {
+            let f = self.next_fence;
+            self.next_fence += 1;
+            self.words.push((backend_queue, words.to_vec()));
+            Ok(f)
+        }
+
         fn wait_fence(&mut self, _fence: u64, _timeout_ns: u64) -> io::Result<bool> {
             Ok(true)
         }
 
         fn fence_waiter(&self, fence: u64) -> io::Result<FenceWaiter> {
+            if let (Some(context_id), true) = (self.frame_ctx, fence < self.next_fence) {
+                return Ok(FenceWaiter::Kgsl { fd: -1, context_id, timestamp: fence as u32 });
+            }
             Ok(if fence < self.next_fence { FenceWaiter::Retired } else { FenceWaiter::Locked })
         }
 
@@ -681,6 +747,65 @@ mod tests {
         buf[8..12].copy_from_slice(&offset_pages.to_le_bytes());
         buf[12..16].copy_from_slice(&pages_and_flags.to_le_bytes());
         buf[16..24].copy_from_slice(&cpu_tag.to_le_bytes());
+    }
+
+    /// A session with a mapped 1600x2560 framebuffer at 0x1_0000_0000 and one frame (fence 1) that wrote it.
+    fn session_with_a_frame(frame_ctx: Option<u32>) -> (NativeAdrenoSession<MockKgsl>, u64, u64) {
+        let mut s = NativeAdrenoSession::new(MockKgsl { frame_ctx, ..MockKgsl::default() }, 9);
+        let bytes = u64::from(rotblit_words::SRC_STRIDE) * u64::from(rotblit_words::SRC_HEIGHT);
+        let fb = s.bo_import(AbiBoImport { address: 0x2000_0000, bytes }).unwrap();
+        let map =
+            AbiBoMap { handle: fb, iova: 0x1_0000_0000, permissions: 3, writeback: 0, shareability: 2, reserved: 0 };
+        s.bo_map(map).unwrap();
+        let ib = s.bo_alloc(AbiBoAlloc { bytes: 8192, align_log2: 12, contiguous: 0 }).unwrap();
+        let ib_map =
+            AbiBoMap { handle: ib, iova: 0x1_1000_0000, permissions: 1, writeback: 0, shareability: 2, reserved: 0 };
+        s.bo_map(ib_map).unwrap();
+        let mut m5 = vec![0u8; SUBMIT_SCOPED_BYTES];
+        m5[0..4].copy_from_slice(&1u32.to_le_bytes());
+        m5[4..8].copy_from_slice(&(SCOPED_IMPORTS_FLAG | 1).to_le_bytes());
+        write_ib(&mut m5[32..56], ib, 0x1_1000_0000, 64);
+        // The frame writes the framebuffer (a scoped import), as V2's frames do.
+        write_ib(&mut m5[56..80], fb, 0x1_0000_0000, SCOPED_IMPORT_READ_WRITE);
+        let frame = s.submit_method_5(&m5).unwrap();
+        (s, fb, frame)
+    }
+
+    #[test]
+    fn the_panel_copy_runs_on_the_frames_own_context_with_its_addresses() {
+        let (mut s, fb, frame) = session_with_a_frame(Some(7));
+        let dst = s.panel_buffer(42, -1).unwrap();
+        assert_eq!(s.panel_buffer(42, -1).unwrap(), dst, "a panel buffer is imported once");
+        // The mock's fence has no KGSL fd behind it, so no sync_file: the copy was submitted all the same.
+        assert!(s.panel_copy(fb, frame, dst, rotblit::Turn::Quarter).is_err());
+        let (queue, words) = s.backend().words.last().unwrap().clone();
+        assert_eq!(queue, 7, "on the context of the frame it copies");
+        assert_eq!(words, rotblit::words(0x1_0000_0000, dst, rotblit::Turn::Quarter));
+        assert!(s.last_fence > frame);
+    }
+
+    #[test]
+    fn a_panel_copy_after_a_retired_frame_goes_to_the_default_queue() {
+        let (mut s, fb, frame) = session_with_a_frame(None);
+        let default = *s.queues.get(&0).unwrap();
+        let _ = s.panel_copy(fb, frame, 0x1_0002_0000, rotblit::Turn::ThreeQuarters);
+        assert_eq!(s.backend().words.last().unwrap().0, default);
+    }
+
+    #[test]
+    fn the_panel_copy_refuses_unknown_unmapped_small_buffers_and_future_fences() {
+        let (mut s, fb, frame) = session_with_a_frame(Some(7));
+        let turn = rotblit::Turn::Quarter;
+        assert_eq!(s.panel_copy(999, frame, 0x1_0002_0000, turn).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let unmapped = s.bo_import(AbiBoImport { address: 0x3000_0000, bytes: 1 << 24 }).unwrap();
+        assert_eq!(s.panel_copy(unmapped, frame, 0x1_0002_0000, turn).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let small = s.bo_import(AbiBoImport { address: 0x4000_0000, bytes: 4096 }).unwrap();
+        let map =
+            AbiBoMap { handle: small, iova: 0x1_2000_0000, permissions: 3, writeback: 0, shareability: 2, reserved: 0 };
+        s.bo_map(map).unwrap();
+        assert_eq!(s.panel_copy(small, frame, 0x1_0002_0000, turn).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(s.panel_copy(fb, frame + 100, 0x1_0002_0000, turn).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(s.backend().words.is_empty(), "nothing was submitted for a refused copy");
     }
 
     #[test]

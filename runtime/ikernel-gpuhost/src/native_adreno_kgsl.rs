@@ -330,6 +330,59 @@ fn get_property<T: Default>(fd: &OwnedFd, kind: u32) -> io::Result<T> {
 }
 
 /// Real `/dev/kgsl-3d0` backend for [`NativeAdrenoSession`](crate::native_adreno_backend::NativeAdrenoSession).
+/// A KGSL allocation the host writes PM4 into (the panel copy): mapped write-combined at a GPU address KGSL picks,
+/// outside the client's own (SVM) addresses, and the fence of its last submission.
+struct HostIb {
+    id: u32,
+    gpuaddr: u64,
+    ptr: *mut c_void,
+    bytes: usize,
+    fence: u64,
+}
+
+/// Host IBs per backend: a frame's copy is submitted every swap and retires within a frame, so a slot comes round
+/// again only after three more swaps.
+const HOST_IBS: usize = 4;
+const HOST_IB_BYTES: usize = 4096;
+/// How long a host IB slot may still be on the GPU when its turn comes round (a stalled GPU: refuse the copy).
+const HOST_IB_WAIT_NS: u64 = 100_000_000;
+
+fn alloc_host_ib(fd: &OwnedFd) -> io::Result<HostIb> {
+    let mut alloc = KgslGpumemAllocId {
+        id: 0,
+        flags: KGSL_CACHEMODE_WRITECOMBINE,
+        size: HOST_IB_BYTES,
+        mmapsize: 0,
+        gpuaddr: 0,
+        pad: [0; 2],
+    };
+    kgsl_ioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &mut alloc)?;
+    // SAFETY: a KGSL fd and the offset of the allocation just made; the kernel picks the address.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            alloc.mmapsize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            (i64::from(alloc.id)) << 12,
+        )
+    };
+    if ptr == libc::MAP_FAILED || alloc.mmapsize < HOST_IB_BYTES || alloc.gpuaddr == 0 {
+        let err = if ptr == libc::MAP_FAILED {
+            io::Error::last_os_error()
+        } else {
+            // SAFETY: the mapping above succeeded.
+            unsafe { libc::munmap(ptr, alloc.mmapsize) };
+            io::Error::other("KGSL gave a host IB no usable mapping")
+        };
+        let mut free = KgslGpumemFreeId { id: alloc.id, pad: 0 };
+        let _ = kgsl_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
+        return Err(err);
+    }
+    Ok(HostIb { id: alloc.id, gpuaddr: alloc.gpuaddr as u64, ptr, bytes: alloc.mmapsize, fence: 0 })
+}
+
 pub struct RealKgslBackend {
     fd: OwnedFd,
     info: AbiDeviceInfo,
@@ -345,7 +398,12 @@ pub struct RealKgslBackend {
     faults: u64,
     fault_epoch: u32,
     faulted_submit: bool,
+    host_ibs: Vec<HostIb>,
+    next_host_ib: usize,
 }
+
+// SAFETY: the host IBs' mappings are this backend's alone, used through &mut self.
+unsafe impl Send for HostIb {}
 
 impl RealKgslBackend {
     /// Open `/dev/kgsl-3d0`, query device properties, and create the default draw context.
@@ -407,6 +465,8 @@ impl RealKgslBackend {
             faults: 0,
             fault_epoch: 0,
             faulted_submit: false,
+            host_ibs: Vec::new(),
+            next_host_ib: 0,
         };
         Ok((backend, u64::from(default_ctx)))
     }
@@ -1168,6 +1228,31 @@ impl KgslBackend for RealKgslBackend {
         Ok(fence)
     }
 
+    fn submit_words(&mut self, backend_queue: u64, words: &[u32]) -> io::Result<u64> {
+        let bytes = std::mem::size_of_val(words);
+        if words.is_empty() || bytes > HOST_IB_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "host IB too large"));
+        }
+        while self.host_ibs.len() < HOST_IBS {
+            let ib = alloc_host_ib(&self.fd)?;
+            self.host_ibs.push(ib);
+        }
+        let at = self.next_host_ib % HOST_IBS;
+        let last = self.host_ibs[at].fence;
+        if last != 0 && !self.wait_fence(last, HOST_IB_WAIT_NS)? {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        let ib = &self.host_ibs[at];
+        // SAFETY: `ptr` maps `ib.bytes` >= HOST_IB_BYTES >= `bytes` of this backend's own allocation, which the
+        // GPU no longer reads (its last submission retired above).
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), ib.ptr.cast::<u32>(), words.len()) };
+        let iova = ib.gpuaddr;
+        let fence = self.submit_ibs(backend_queue, &[Ib { handle: 0, iova, bytes: bytes as u64 }], 0)?;
+        self.host_ibs[at].fence = fence;
+        self.next_host_ib += 1;
+        Ok(fence)
+    }
+
     fn wait_fence(&mut self, fence: u64, timeout_ns: u64) -> io::Result<bool> {
         match self.fence_waiter(fence)? {
             FenceWaiter::Kgsl { fd, context_id, timestamp } => {
@@ -1244,6 +1329,12 @@ impl Drop for RealKgslBackend {
         for ctx_id in std::mem::take(&mut self.contexts) {
             let mut destroy = KgslDrawctxtDestroy { drawctxt_id: ctx_id };
             let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &mut destroy);
+        }
+        for ib in std::mem::take(&mut self.host_ibs) {
+            // SAFETY: the mapping alloc_host_ib made; the contexts that could read it are gone.
+            unsafe { libc::munmap(ib.ptr, ib.bytes) };
+            let mut free = KgslGpumemFreeId { id: ib.id, pad: 0 };
+            let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
         }
         let bo_ids: Vec<KgslBo> = std::mem::take(&mut self.bos).into_values().collect();
         for bo in bo_ids {
