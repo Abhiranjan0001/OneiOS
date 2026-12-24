@@ -65,7 +65,8 @@ const BUNDLE_CORE_CPP: [&str; 27] = [
     "RgfxVideoH265",
 ];
 const ADRENOTOOLS_HOOKS: [&str; 4] = ["main_hook", "hook_impl", "file_redirect_hook", "gsl_alloc_hook"];
-const DEFAULT_PARTS: [GpuPart; 5] = [GpuPart::Lib, GpuPart::Host, GpuPart::Record, GpuPart::Driver, GpuPart::Bundle];
+const DEFAULT_PARTS: [GpuPart; 6] =
+    [GpuPart::Lib, GpuPart::Host, GpuPart::Record, GpuPart::Driver, GpuPart::Bundle, GpuPart::NativeMetal];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SourcePin {
@@ -1435,6 +1436,35 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     Ok(vec![out_bin, out_plist, wire_marker])
 }
 
+/// Build UniXNU/NativeMetal (`NativeAdrenoMetal.bundle` + `NativeAdrenoMetal.build.json`) for
+/// mandatory inclusion beside Reims (`reims-graphics.bundle`) in iKernel builds and packages.
+fn build_nativemetal(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    job::step("UniXNU/NativeMetal bundle (24B156)");
+    let nm_out = ctx.out.join("gpu/nativemetal");
+    fs::create_dir_all(&nm_out).map_err(|e| format!("{}: {e}", nm_out.display()))?;
+    let exe = std::env::current_exe().map_err(|e| format!("locate oneios-tool: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(["build", "--progress", "off", "guest", "metal", "--build", "24B156", "--out"])
+        .arg(&nm_out)
+        .current_dir(&ctx.root)
+        .env("JOBS", ctx.jobs.to_string());
+    logged(&mut cmd, &ctx.cache.join("logs/gpu-nativemetal.log"), "build guest metal (UniXNU/NativeMetal)", |_| {})?;
+
+    let src_bundle = nm_out.join("NativeAdrenoMetal.bundle");
+    let src_record = nm_out.join("NativeAdrenoMetal.build.json");
+    let guest_bundle = ctx.out.join("guest/System/Library/Extensions/NativeAdrenoMetal.bundle");
+    for (rel, mode) in [("NativeAdrenoMetal", 0o755u32), ("Info.plist", 0o644), ("oneios-target", 0o644)] {
+        copy_into_place(&src_bundle.join(rel), &guest_bundle.join(rel), mode)?;
+    }
+    Ok(vec![
+        src_bundle.join("NativeAdrenoMetal"),
+        src_bundle.join("Info.plist"),
+        src_bundle.join("oneios-target"),
+        src_record,
+        guest_bundle.join("NativeAdrenoMetal"),
+    ])
+}
+
 /// Resolve the GPU sub-steps to run and which `gpu/sources.lock` entries they require.
 pub(crate) fn resolve_parts(requested: &[GpuPart]) -> (Vec<GpuPart>, Vec<&'static str>) {
     let parts: Vec<GpuPart> = if requested.is_empty() { DEFAULT_PARTS.to_vec() } else { requested.to_vec() };
@@ -1479,9 +1509,16 @@ fn gpu_source_pins(idroid_src: &Path) -> Result<BTreeMap<String, (SourcePin, Vec
 }
 
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    let (parts, needed_sources) = resolve_parts(&ctx.gpu_parts);
+    let mut outputs = Vec::new();
+    if needed_sources.is_empty() {
+        if parts.contains(&GpuPart::NativeMetal) {
+            outputs.extend(build_nativemetal(ctx)?);
+        }
+        return Ok(outputs);
+    }
     let idroid_src = ctx.source()?;
     let mut pins = gpu_source_pins(&idroid_src)?;
-    let (parts, needed_sources) = resolve_parts(&ctx.gpu_parts);
     let src_root = gpu_src_dir(ctx);
     fs::create_dir_all(&src_root).map_err(|e| format!("{}: {e}", src_root.display()))?;
 
@@ -1493,7 +1530,6 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         dirs.insert(pin.name.clone(), dir);
     }
 
-    let mut outputs = Vec::new();
     if parts.contains(&GpuPart::Sources) && parts.len() == 1 {
         outputs.extend(dirs.into_values());
         return Ok(outputs);
@@ -1520,6 +1556,9 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     }
     if parts.contains(&GpuPart::BundleMac) {
         outputs.extend(build_bundle_mac(ctx, &dirs["reims-vgpu"])?);
+    }
+    if parts.contains(&GpuPart::NativeMetal) {
+        outputs.extend(build_nativemetal(ctx)?);
     }
     Ok(outputs)
 }

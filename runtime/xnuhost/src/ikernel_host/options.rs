@@ -129,6 +129,129 @@ pub enum RefreshSource {
     Legacy,
 }
 
+/// Which Metal GPU engine `ikernel` uses (`ikernel-gpu-engine=reims|nativemetal`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuEngine {
+    /// Default: Metal2Vulkan + Reims runtime (`reims-graphics.bundle` + `ikernel-gpuhost`).
+    #[default]
+    Reims,
+    /// Opt-in: UniXNU/NativeMetal (`NativeAdrenoMetal.bundle` -> direct KGSL) on Adreno 740/750.
+    NativeMetal,
+}
+
+impl GpuEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reims => "reims",
+            Self::NativeMetal => "nativemetal",
+        }
+    }
+}
+
+/// Adreno 740 (`0x43050a01`, SM8550) and Adreno 750 (`0x43051401`, SM8650) chip IDs supported by
+/// UniXNU/NativeMetal (`NativeAdrenoMetalV2` + `pm4-a740`).
+pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
+pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
+
+/// Normalize a raw KGSL `devinfo.chip_id` to a supported UniXNU/NativeMetal canonical chip ID.
+/// Returns `Some((canonical_chip_id, label))` for Adreno 740 (`0x43050a__`) and Adreno 750
+/// (`0x430514__`), and `None` for any other GPU (e.g. Adreno 830/840/730/610 or non-Adreno).
+pub fn nativemetal_supported_chip(raw_chip_id: u32) -> Option<(u32, &'static str)> {
+    match raw_chip_id & 0xFFFF_FF00 {
+        0x4305_0A00 => Some((ADRENO740_CHIP_ID, "Adreno 740")),
+        0x4305_1400 => Some((ADRENO750_CHIP_ID, "Adreno 750")),
+        _ => None,
+    }
+}
+
+/// Whether a host device's SoC/platform metadata matches a Qualcomm family with Adreno 740/750
+/// (`SM8550` / `kalama` or `SM8650` / `pineapple`). Used alongside the live `/dev/kgsl-3d0` probe
+/// to give clear diagnostics when `ikernel-gpu-engine=nativemetal` is requested on unsupported models.
+pub fn nativemetal_supported_soc(soc: &str, platform: &str) -> bool {
+    let soc_ok = soc.eq_ignore_ascii_case("SM8550")
+        || soc.eq_ignore_ascii_case("SM8650")
+        || soc.eq_ignore_ascii_case("QCS8550")
+        || soc.eq_ignore_ascii_case("QCM8550");
+    let plat_ok = platform.eq_ignore_ascii_case("kalama") || platform.eq_ignore_ascii_case("pineapple");
+    soc_ok || plat_ok
+}
+
+/// Guest bundle binary path for `NativeAdrenoMetal.bundle` inside an `ikernel` root.
+pub fn nativemetal_bundle_path(root: &std::path::Path, guest_os: GuestOs) -> std::path::PathBuf {
+    match guest_os {
+        GuestOs::Ios => root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+        GuestOs::MacOs => {
+            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal")
+        }
+    }
+}
+
+/// Effective GPU engine resolution outcome for `xnuhost --mode ikernel`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedGpuEngine {
+    pub engine: GpuEngine,
+    pub chip_id: Option<u32>,
+    pub gpu_label: Option<&'static str>,
+    pub fallback_reason: Option<String>,
+}
+
+/// Resolve the effective `ikernel` GPU engine, keeping `Reims` as the default and falling back
+/// cleanly from `NativeMetal` to `Reims` whenever the GPU/model is unsupported or the guest
+/// `NativeAdrenoMetal.bundle` is missing.
+pub fn resolve_gpu_engine(
+    requested: GpuEngine,
+    kgsl_chip_id: Result<u32, String>,
+    soc: &str,
+    platform: &str,
+    has_bundle: bool,
+) -> ResolvedGpuEngine {
+    if requested == GpuEngine::Reims {
+        return ResolvedGpuEngine { engine: GpuEngine::Reims, chip_id: None, gpu_label: None, fallback_reason: None };
+    }
+    let (chip_id, label) = match kgsl_chip_id {
+        Ok(raw) => match nativemetal_supported_chip(raw) {
+            Some(found) => found,
+            None => {
+                return ResolvedGpuEngine {
+                    engine: GpuEngine::Reims,
+                    chip_id: Some(raw),
+                    gpu_label: None,
+                    fallback_reason: Some(format!(
+                        "unsupported KGSL chip_id 0x{raw:08x} (UniXNU/NativeMetal supports Adreno 740/750 on SM8550/SM8650 only)"
+                    )),
+                };
+            }
+        },
+        Err(err) => {
+            let soc_hint = if !nativemetal_supported_soc(soc, platform) && (!soc.is_empty() || !platform.is_empty()) {
+                format!("; host SoC '{soc}'/platform '{platform}' is not SM8550/SM8650")
+            } else {
+                String::new()
+            };
+            return ResolvedGpuEngine {
+                engine: GpuEngine::Reims,
+                chip_id: None,
+                gpu_label: None,
+                fallback_reason: Some(format!("KGSL probe failed ({err}){soc_hint}")),
+            };
+        }
+    };
+    if !has_bundle {
+        return ResolvedGpuEngine {
+            engine: GpuEngine::Reims,
+            chip_id: Some(chip_id),
+            gpu_label: Some(label),
+            fallback_reason: Some("UniXNU/NativeMetal bundle is not installed in the iKernel root".to_owned()),
+        };
+    }
+    ResolvedGpuEngine {
+        engine: GpuEngine::NativeMetal,
+        chip_id: Some(chip_id),
+        gpu_label: Some(label),
+        fallback_reason: None,
+    }
+}
+
 /// The `ikernel-*` keys of xnuhost.conf (docs/booter.md "ikernel mode").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -147,6 +270,9 @@ pub struct Settings {
     /// (auto = `<runtime>/lib` or `<runtime>/lib/ikernel-gpu` when `libvulkan_freedreno.so` and
     /// `libidroid_vulkan.so` are staged)
     pub gpu_driver: String,
+    /// ikernel-gpu-engine=reims|nativemetal (reims): Metal GPU engine for `ikernel` (`reims` = default
+    /// metal2vulkan + Reims runtime; `nativemetal` = opt-in UniXNU/NativeMetal on Adreno 740/750)
+    pub gpu_engine: GpuEngine,
     /// ikernel-panel-port=N: the panel link's TCP port on 127.0.0.1 (the audio link is N + 1)
     pub panel_port: u16,
     /// ikernel-ppi=N: the panel density iOS is told
@@ -196,6 +322,7 @@ const KEYS: &[&str] = &[
     "ikernel-program",
     "ikernel-gpu-host",
     "ikernel-gpu-driver",
+    "ikernel-gpu-engine",
     "ikernel-panel-port",
     "ikernel-ppi",
     "ikernel-realtime",
@@ -228,6 +355,7 @@ impl Default for Settings {
             program: DEFAULT_PROGRAM.to_owned(),
             gpu_host: "auto".to_owned(),
             gpu_driver: "auto".to_owned(),
+            gpu_engine: GpuEngine::Reims,
             panel_port: DEFAULT_PANEL_PORT,
             ppi: DEFAULT_PPI,
             realtime: true,
@@ -312,6 +440,13 @@ impl Settings {
                 }
                 self.gpu_driver = path(value)?;
             }
+            "ikernel-gpu-engine" => {
+                self.gpu_engine = match value {
+                    "reims" => GpuEngine::Reims,
+                    "nativemetal" => GpuEngine::NativeMetal,
+                    _ => return Err(KeyError::Bad),
+                };
+            }
             "ikernel-panel-port" => {
                 // the audio link takes the next port
                 self.panel_port = value.parse().ok().filter(|p| (1024..65535).contains(p)).ok_or(KeyError::Bad)?;
@@ -395,6 +530,7 @@ impl Settings {
                 "ikernel-program" => self.program.clone_from(&lower.program),
                 "ikernel-gpu-host" => self.gpu_host.clone_from(&lower.gpu_host),
                 "ikernel-gpu-driver" => self.gpu_driver.clone_from(&lower.gpu_driver),
+                "ikernel-gpu-engine" => self.gpu_engine = lower.gpu_engine,
                 "ikernel-panel-port" => self.panel_port = lower.panel_port,
                 "ikernel-ppi" => self.ppi = lower.ppi,
                 "ikernel-realtime" => self.realtime = lower.realtime,
@@ -564,6 +700,20 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
 /// [`GuestOs::MacOs`] passes `--panel WxH@PPI`, `--touch-rotate DEG` (when non-zero), macOS `--guest-env` rendering
 /// flags, and omits iOS-only sockets (`torch`, `gnss`, `baseband`, `carplay`, `avc`) and jailbreak switches.
 pub fn argv_for_guest(s: &Settings, panel: Panel, ppi: u32, guest_os: GuestOs, touch_rotate: u32) -> Vec<String> {
+    argv_for_guest_with_engine(s, panel, ppi, guest_os, touch_rotate, GpuEngine::Reims)
+}
+
+/// Guest-OS- and GPU-engine-aware `ikernel` command line:
+/// - [`GpuEngine::Reims`]: passes `--gpu @oneios-ikernel-gpu` when a GPU host is active (default).
+/// - [`GpuEngine::NativeMetal`]: passes `--gpu-engine nativemetal` (direct KGSL `NativeAdrenoMetalV2`, no Reims host).
+pub fn argv_for_guest_with_engine(
+    s: &Settings,
+    panel: Panel,
+    ppi: u32,
+    guest_os: GuestOs,
+    touch_rotate: u32,
+    gpu_engine: GpuEngine,
+) -> Vec<String> {
     let mut a = vec![
         s.bin.clone(),
         "--root".into(),
@@ -627,9 +777,19 @@ pub fn argv_for_guest(s: &Settings, panel: Panel, ppi: u32, guest_os: GuestOs, t
             }
         }
     }
-    if s.gpu_host().is_some() {
-        a.push("--gpu".into());
-        a.push(GPU_SOCKET.into());
+    match gpu_engine {
+        GpuEngine::NativeMetal => {
+            a.push("--gpu-engine".into());
+            a.push("nativemetal".into());
+            a.push("--guest-env".into());
+            a.push("NATIVE_ADRENO_METAL_FORCE_PUBLISH=1".into());
+        }
+        GpuEngine::Reims => {
+            if s.gpu_host().is_some() {
+                a.push("--gpu".into());
+                a.push(GPU_SOCKET.into());
+            }
+        }
     }
     if !s.log.is_empty() {
         a.push("--log".into());
@@ -817,6 +977,78 @@ mod tests {
             r.line(),
             "ikernel: cpus=8 ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=512MiB realtime=on"
         );
+    }
+
+    #[test]
+    fn gpu_engine_defaults_to_reims_and_gates_nativemetal_on_supported_adreno() {
+        // Default is always Reims.
+        let mut s = Settings::default();
+        assert_eq!(s.gpu_engine, GpuEngine::Reims);
+        assert_eq!(s.set("ikernel-gpu-engine", "invalid"), Err(KeyError::Bad));
+        assert_eq!(s.gpu_engine, GpuEngine::Reims);
+        s.set("ikernel-gpu-engine", "nativemetal").unwrap();
+        assert_eq!(s.gpu_engine, GpuEngine::NativeMetal);
+
+        // Merge precedence: higher layer wins over lower layer.
+        let mut lower = Settings::default();
+        lower.set("ikernel-gpu-engine", "reims").unwrap();
+        s.merge_under(&lower);
+        assert_eq!(s.gpu_engine, GpuEngine::NativeMetal);
+
+        // Reims requested -> stays Reims without probing.
+        let reims = resolve_gpu_engine(GpuEngine::Reims, Err("no kgsl".into()), "SM8650", "pineapple", false);
+        assert_eq!(reims.engine, GpuEngine::Reims);
+        assert!(reims.fallback_reason.is_none());
+
+        // Adreno 740 (SM8550) and Adreno 750 (SM8650) with bundle -> NativeMetal.
+        let a740 = resolve_gpu_engine(GpuEngine::NativeMetal, Ok(0x4305_0A00), "SM8550", "kalama", true);
+        assert_eq!(a740.engine, GpuEngine::NativeMetal);
+        assert_eq!(a740.chip_id, Some(ADRENO740_CHIP_ID));
+        assert_eq!(a740.gpu_label, Some("Adreno 740"));
+        assert!(a740.fallback_reason.is_none());
+
+        let a750 = resolve_gpu_engine(GpuEngine::NativeMetal, Ok(0x4305_1401), "SM8650", "pineapple", true);
+        assert_eq!(a750.engine, GpuEngine::NativeMetal);
+        assert_eq!(a750.chip_id, Some(ADRENO750_CHIP_ID));
+        assert_eq!(a750.gpu_label, Some("Adreno 750"));
+        assert!(a750.fallback_reason.is_none());
+
+        // Supported GPU but missing bundle -> falls back to Reims with clear reason.
+        let no_bundle = resolve_gpu_engine(GpuEngine::NativeMetal, Ok(0x4305_1401), "SM8650", "pineapple", false);
+        assert_eq!(no_bundle.engine, GpuEngine::Reims);
+        assert!(no_bundle.fallback_reason.as_deref().is_some_and(|r| r.contains("not installed")));
+
+        // Unsupported GPU (Adreno 830 / SM8750, Adreno 840 / SM8850, Adreno 730) -> falls back to Reims.
+        for bad_chip in [0x4405_0001u32, 0x4405_0A01, 0x0703_0001, 0x0601_0000] {
+            let res = resolve_gpu_engine(GpuEngine::NativeMetal, Ok(bad_chip), "SM8750", "sun", true);
+            assert_eq!(res.engine, GpuEngine::Reims, "chip 0x{bad_chip:08x} must fall back");
+            assert!(res.fallback_reason.as_deref().is_some_and(|r| r.contains("unsupported KGSL chip_id")));
+        }
+
+        // Missing /dev/kgsl-3d0 (e.g. Exynos Xclipse) -> falls back to Reims with SoC hint.
+        let exynos = resolve_gpu_engine(
+            GpuEngine::NativeMetal,
+            Err("open /dev/kgsl-3d0: ENOENT".into()),
+            "s5e9945",
+            "erd9945",
+            true,
+        );
+        assert_eq!(exynos.engine, GpuEngine::Reims);
+        assert!(exynos.fallback_reason.as_deref().is_some_and(|r| r.contains("not SM8550/SM8650")));
+
+        // argv_for_guest_with_engine switches cleanly between --gpu and --gpu-engine nativemetal.
+        s.resolve("/rt", "/data/image", "/data", &|p| p == "/rt/bin/ikernel-gpuhost");
+        let nm_argv = argv_for_guest_with_engine(
+            &s,
+            Panel { width: 1440, height: 3120, hz: 120 },
+            505,
+            GuestOs::Ios,
+            0,
+            GpuEngine::NativeMetal,
+        );
+        assert!(!nm_argv.iter().any(|a| a == "--gpu"));
+        assert!(nm_argv.windows(2).any(|w| w == ["--gpu-engine", "nativemetal"]));
+        assert!(nm_argv.windows(2).any(|w| w == ["--guest-env", "NATIVE_ADRENO_METAL_FORCE_PUBLISH=1"]));
     }
 
     #[test]

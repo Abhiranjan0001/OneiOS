@@ -100,7 +100,7 @@ and Apple Intelligence daemons (`p1-2-v32`), and time-weighted `soc_avg_c` in
 | iOS process loading, Darwin ABI, Mach services, VM and threads | The separate Rust ikernel |
 | Device-specific Android HAL and hardware access | Existing Rust code in `runtime/bridges/` and the hardware-facing pieces extracted from `xnuhost` |
 | Session supervision, thermal guards and recovery to One UI | OneiOS, preserving `oneos/interface.md` |
-| GPU command processing and display | Reuse Metal/Turnip and OneiOS's hardware path where compatible; verify ownership and synchronization before enabling direct scanout |
+| GPU command processing and display | Default: Metal2Vulkan + Reims (`reims-graphics.bundle` + `ikernel-gpuhost`, `ikernel-gpu-engine=reims`); opt-in on Adreno 740/750 (SM8550/SM8650): `UniXNU/NativeMetal` direct KGSL `0x4147` backend inside `ikernel` (`ikernel-gpu-engine=nativemetal`, falls back to `reims` when unsupported or absent; host-tested only) |
 
 The driver service must not depend on a running XNU, guest vCPUs, or hosted
 guest memory. Start with small, typed control messages and explicit resource

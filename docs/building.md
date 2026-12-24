@@ -582,7 +582,7 @@ oneios-tool build ikernel all --skip gpu                         # standard targ
 oneios-tool build ikernel fwprep                                 # Rust oneios-fwprep -> bin/fwprep (Android) + host/fwprep
 oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
-oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac]
+oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac,native-metal]
 oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS SDK host) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
 ```
@@ -593,7 +593,7 @@ oneios-tool build ikernel ref [--src DIR]                        # C++ reference
 | `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
 | `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
 | `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench` with `--guest-parts`, plus macOS-host-only `audio-mac,dns-mac,mac-input`. Omitting the option selects the eleven iOS parts. Linux uses the xtool SDK and embeds source for six Metal tests. | Signed guest files under `guest/` (iOS) and `guest-mac/` (macOS) in root layout, benchmark pair under `bench/` |
-| `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on a macOS host) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, optional `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
+| `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` plus mandatory `UniXNU/NativeMetal` (`native-metal`, built via `build guest metal --build 24B156`, sharing `out/nativemetal`; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on a macOS host) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, `guest/System/Library/Extensions/NativeAdrenoMetal.bundle`, optional `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
 On Linux, `metaltri`, `metalsurf`, `metalfetch`, `metalblur`, `metalroute` and `metalxr` carry the pinned
@@ -635,8 +635,12 @@ before changing a cached checkout. See the [GPU patch inventory](port-handoff/gp
 and [guest compatibility](port-handoff/idroid-guest-c5efe1f5.md).
 
 Passing `--with-ikernel` (or `WITH_IKERNEL=1`) to `build runtime`, `build package`, or `build all` stages both Rust executables,
-the matching Reims host and shader compiler, Turnip, the Vulkan shim and all four hooks, and the signed
-`reims-graphics.bundle` and notices. It builds the GPU parts `lib,driver,bundle` when `IKERNEL_DIR` is unset.
+the matching Reims host and shader compiler, Turnip, the Vulkan shim and all four hooks, the signed
+`reims-graphics.bundle`, and the mandatory verified `UniXNU/NativeMetal` bundle (`lib/guest/NativeAdrenoMetal.bundle`
+and `NativeAdrenoMetal.build.json`) and notices so users can switch freely between `ikernel-gpu-engine=reims` (default)
+and `nativemetal` in the Switches UI. It builds `lib,driver,bundle` (plus `native-metal` when `METAL_DIR` does not
+already supply `UniXNU/NativeMetal`) when `IKERNEL_DIR` is unset. `build all --with-ikernel` requires the default
+`--metal-runtime nativemetal` (reusing the single `guest` lane build without building `UniXNU/NativeMetal` twice).
 An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebuilt runtime. Staging checks the
 ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
 The native runtime also carries the signed V54 DNS, audio, camera, GPS, Ultra layout
