@@ -1084,6 +1084,17 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
 
 ### The slow first second of a gesture (2026-12-24, the Tab S9)
 
+**Resolved (2026-12-25): not a fault; the bench measured from the wrong moment.** An injected touch (`touch.sh` over
+adb) reaches the panel 1-1.4 s after the command starts, and the benches counted from the command. Before the touch,
+the Home Screen draws every 75-125 ms on its own: a widget animating (WidgetRenderer commits to backboardd at that
+rate; a real iPad does the same). With the touch events and the KMS commit times on the same clock (both
+CLOCK_MONOTONIC), the first frame follows touch-down by 30-75 ms (172 ms for a Notification Centre pull),
+and a page swipe or fling after a 5 s pause runs at 116-118 fps from its start. The earlier drag figures in this file
+(the first drag of each set at 52-77 fps) carry the same error: up to a second of idle widget frames counted as the
+gesture. The bench (`gaps.sh`) now takes its window from the touch events themselves (getevent): from the first
+event to the last, then the animation after the lift until the first gap of 100 ms. The notes below are kept for the
+trail.
+
 - Any gesture after a pause of 2 s or more (Notification Centre, Control Centre, Home Screen pages) runs its first
   second at one frame every 62-128 ms, then snaps to 8 ms (pulls-p37-frames, `ikernel-log=frames`:
   `frames: 14 swaps in 1005 ms ... 51+9 30+3 86+9 86+3 64+2 ...`). The gap is before SwapEnd (iOS's side); the
@@ -1116,3 +1127,16 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   `CA_PRINT_FRAME_RATE_ARBITRATION=1` (p43) prints to backboardd's stderr, which a session does not keep. In the slow
   second backboardd submits GPU work only every 54-93 ms and the GPU host answers its waits in 0.5-2 ms (14 ms at
   most), so the GPU path keeps up: the render loop itself waits.
+- The Notification Centre drag, measured from the touch (p43b, three runs each): portrait 105/112/112 fps, landscape
+  97/111/111 fps, 3-10 frames over 17 ms a drag. A scheduler trace of a warm drag: SpringBoard's main thread is the
+  busiest thread (64-72% of a CPU in each 100 ms, about 6 ms a frame), and it ran only on cpus 3, 4 and 6, never the
+  prime cpu7 (its mask read `0-4,6`). iKernel's home cores (`home_cores.rs`) take the slow cores out of that thread's
+  mask for at most 80 ms after a touch and then give its own mask back; the kernel cuts a new mask to the cores active
+  at that moment, and Qualcomm's core control parks idle big cores. The give-back falls at the compositor's first
+  frame of a touch, just after an idle spell, so the parked cores were lost for the rest of the session. Fix: the
+  give-back reads the mask back, and while cores of its own mask are missing the watcher retries once a second (only
+  while the mask is still the give-back's: a change by anybody else stands), logging
+  `home-cores: SpringBoard's cores are whole again ...` when it takes. Host-tested (718 iKernel tests); not booted
+  yet (the tablet was at 23%, under the battery safeguard).
+- Turning the UI uclamp boost off (`IKERNEL_UI_UCLAMP=0`, p44) is worse: a paused page swipe 94 fps (116 with it), a
+  paused Notification Centre pull 93 (102), drags 102-107. The boost stays.

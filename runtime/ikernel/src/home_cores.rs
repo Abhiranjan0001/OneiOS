@@ -178,6 +178,11 @@ struct Placement {
     placed: Option<libc::cpu_set_t>,
     /// SpringBoard is what this process runs (an exec can leave the watcher behind).
     enabled: bool,
+    /// The cores came back fewer than `own`. The kernel cuts a new affinity to the cores active at that moment, and
+    /// core control (Qualcomm core_ctl) parks idle big cores, the prime among them. The give-back falls just after an
+    /// idle spell (the compositor's first frame of a touch), so without a retry the thread kept, for the rest of the
+    /// session, only the cores awake then (the Tab S9: 0-4,6, never the prime cpu7, during the busiest gestures).
+    short: bool,
 }
 
 impl Placement {
@@ -213,8 +218,40 @@ impl Placement {
             return;
         }
         self.placed = None;
+        self.short = !outside && affinity(self.main).is_some_and(|now| missing(&self.own, &now));
+    }
+
+    /// Gives back the cores a give-back lost, once they are active again. Only while the thread's affinity is still
+    /// what the give-back left (a subset of `own`): a change made since by anybody else stands.
+    fn widen(&mut self) {
+        if !self.short || self.placed.is_some() {
+            return;
+        }
+        let Some(now) = affinity(self.main) else {
+            self.short = false;
+            return;
+        };
+        if !missing(&self.own, &now) || missing(&now, &self.own) {
+            self.short = false;
+            return;
+        }
+        if set_affinity(self.main, &self.own) {
+            self.short = affinity(self.main).is_some_and(|after| missing(&self.own, &after));
+            if !self.short {
+                logf!("home-cores: SpringBoard's cores are whole again after a give-back met parked cores");
+            }
+        }
     }
 }
+
+/// A core of `want` that `have` lacks.
+fn missing(want: &libc::cpu_set_t, have: &libc::cpu_set_t) -> bool {
+    // SAFETY: plain bits.
+    (0..libc::CPU_SETSIZE as usize).any(|c| unsafe { libc::CPU_ISSET(c, want) && !libc::CPU_ISSET(c, have) })
+}
+
+/// How often the watcher retries a short give-back while no touch is on.
+const kWidenRetryNs: i64 = 1_000_000_000;
 
 /// A process-local lock serializes image replacement, fork and the transient touch watcher.
 pub struct Placements {
@@ -289,7 +326,8 @@ impl Placements {
             programs::apply(&mut self.image, policy.select(path));
         }
         if selected {
-            self.home = affinity(tid).map(|own| Placement { main: tid, own, placed: None, enabled: true });
+            self.home =
+                affinity(tid).map(|own| Placement { main: tid, own, placed: None, enabled: true, short: false });
         }
     }
 }
@@ -344,7 +382,12 @@ extern "C" fn watch_main(_: *mut c_void) -> *mut c_void {
 fn watch_once(until: &AtomicU32, fast: &libc::cpu_set_t) {
     let end = until.load(Ordering::SeqCst);
     if end == 0 {
-        shm::wait(until, 0, -1, None);
+        // A short give-back is retried once a second until the parked cores are back; otherwise sleep until a touch.
+        let short = placement().home.as_mut().is_some_and(|p| {
+            p.widen();
+            p.short
+        });
+        shm::wait(until, 0, if short { kWidenRetryNs } else { -1 }, None);
         return;
     }
     if let Some(p) = placement().home.as_mut() {
@@ -403,6 +446,20 @@ mod tests {
     }
 
     #[test]
+    fn a_short_give_back_is_seen_and_a_changed_mask_stands() {
+        assert!(missing(&set(&[0, 1, 2, 3, 4, 5, 6, 7]), &set(&[0, 1, 2, 3, 4, 6])), "parked 5 and 7 were cut");
+        assert!(!missing(&set(&[0, 1, 2, 3]), &set(&[0, 1, 2, 3])));
+        assert!(!missing(&set(&[0, 1]), &set(&[0, 1, 2])), "a wider mask lacks nothing");
+        // SAFETY: gettid has no precondition.
+        let tid = unsafe { libc::gettid() };
+        let own = affinity(tid).unwrap();
+        let mut p = Placement { main: tid, own, placed: None, enabled: true, short: true };
+        p.widen();
+        assert!(!p.short, "the whole mask is already there: nothing to retry");
+        assert!(affinity(tid).is_some_and(|now| same(&now, &own)));
+    }
+
+    #[test]
     fn a_request_is_bounded_across_the_wrap() {
         assert_eq!(remaining(0, 5), 0);
         assert_eq!(remaining(10, u32::MAX - 9), 20);
@@ -421,7 +478,7 @@ mod tests {
         if cpus.len() < 3 {
             return;
         }
-        let mut p = Placement { main: tid, own, placed: None, enabled: true };
+        let mut p = Placement { main: tid, own, placed: None, enabled: true, short: false };
         p.place(&set(&cpus[1..]));
         assert!(same(&affinity(tid).unwrap(), &set(&cpus[1..])));
         p.restore();
