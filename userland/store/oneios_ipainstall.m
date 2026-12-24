@@ -2,6 +2,7 @@
 // LSApplicationWorkspace wrapper for installing, uninstalling, and listing iOS user apps.
 
 #import <Foundation/Foundation.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include "oneios_ipainstall.h"
@@ -22,14 +23,30 @@
 - (NSString *)shortVersionString;
 - (NSString *)bundleVersion;
 - (NSURL *)bundleURL;
+- (NSURL *)containerURL;
+- (NSString *)bundleExecutable;
+- (NSString *)vendorName;
+- (NSString *)teamID;
+- (BOOL)isDeletable;
+- (NSDictionary *)groupContainerURLs;
+- (NSArray *)plugInKitPlugins;
+- (NSSet *)claimedURLSchemes;
+@end
+
+@protocol OneiOSLSPlugInKitProxy <NSObject>
+@optional
+- (NSString *)bundleIdentifier;
+- (NSURL *)dataContainerURL;
 @end
 
 @protocol OneiOSLSApplicationWorkspace <NSObject>
 @optional
 + (id<OneiOSLSApplicationWorkspace>)defaultWorkspace;
 - (BOOL)installApplication:(NSURL *)path withOptions:(NSDictionary *)options error:(NSError **)error;
+- (BOOL)_LSPrivateRebuildApplicationDatabasesForSystemApps:(BOOL)system internal:(BOOL)internal user:(BOOL)user;
 - (BOOL)uninstallApplication:(NSString *)identifier withOptions:(NSDictionary *)options error:(NSError **)error;
 - (BOOL)uninstallApplication:(NSString *)identifier withOptions:(NSDictionary *)options;
+- (BOOL)unregisterApplication:(NSURL *)url;
 - (NSArray<id<OneiOSLSApplicationProxy>> *)allInstalledApplications;
 - (NSArray<id<OneiOSLSApplicationProxy>> *)allApplications;
 @end
@@ -104,6 +121,58 @@ static id<OneiOSLSApplicationWorkspace> get_workspace(char *err_buf, size_t err_
         return nil;
     }
     return ws;
+}
+
+int oneios_iparegister_apps(size_t count, char *const paths[], char *err_buf, size_t err_cap) {
+    @autoreleasepool {
+        NSMutableDictionary<NSString *, NSString *> *pending = [NSMutableDictionary dictionary];
+        for (size_t i = 0; i < count; ++i) {
+            NSString *source = [[NSString stringWithUTF8String:paths[i]] stringByResolvingSymlinksInPath];
+            NSString *parent = source.stringByDeletingLastPathComponent;
+            BOOL package = [parent isEqualToString:@"/var/jb/Applications"] ||
+                           [parent isEqualToString:@"/private/var/jb/Applications"];
+            if (![source.pathExtension isEqualToString:@"app"]) {
+                set_err(err_buf, err_cap, "expected an .app bundle: %s", paths[i]);
+                return -1;
+            }
+            NSString *infoPath = [source stringByAppendingPathComponent:@"Info.plist"];
+            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+            NSString *identifier = info[@"CFBundleIdentifier"];
+            if (![identifier isKindOfClass:[NSString class]] || identifier.length == 0) {
+                set_err(err_buf, err_cap, "missing CFBundleIdentifier in %s", infoPath.UTF8String);
+                return -1;
+            }
+            // Package apps are mounted read-only at /Applications before registration,
+            // so verify them there; every other bundle verifies at its own path, like
+            // the original uicache's registerApplicationDictionary: does.
+            NSString *path = package ? [@"/Applications" stringByAppendingPathComponent:source.lastPathComponent] : source;
+            pending[path] = identifier;
+        }
+
+        id<OneiOSLSApplicationWorkspace> ws = get_workspace(err_buf, err_cap);
+        if (!ws) return -1;
+        if (![ws respondsToSelector:@selector(_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:)] ||
+            ![ws respondsToSelector:@selector(allApplications)]) {
+            set_err(err_buf, err_cap, "LaunchServices rescan or app listing unavailable");
+            return -1;
+        }
+        if (![ws _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:YES user:YES]) {
+            set_err(err_buf, err_cap, "LaunchServices rejected the application rescan");
+            return -1;
+        }
+        for (id<OneiOSLSApplicationProxy> app in [ws allApplications]) {
+            if (![app respondsToSelector:@selector(bundleURL)]) continue;
+            NSString *path = [app bundleURL].path.stringByResolvingSymlinksInPath;
+            if (!path) continue;
+            NSString *found = [app respondsToSelector:@selector(applicationIdentifier)] ? [app applicationIdentifier] : nil;
+            if ([found isEqualToString:pending[path]]) [pending removeObjectForKey:path];
+        }
+        NSString *missing = pending.allKeys.firstObject;
+        if (!missing) return 0;
+        set_err(err_buf, err_cap, "LaunchServices did not list %s at %s after rescan",
+                pending[missing].UTF8String, missing.UTF8String);
+        return -1;
+    }
 }
 
 int oneios_ipainstall_app(const char *app_bundle_path,
@@ -338,6 +407,187 @@ char *oneios_ipalist_user_apps_json(char *err_buf, size_t err_cap) {
         }
         memcpy(res, jsonData.bytes, jsonData.length);
         res[jsonData.length] = '\0';
+        return res;
+    }
+}
+
+int oneios_ipaunregister_app_path(const char *path_or_bundle_id, char *err_buf, size_t err_cap) {
+    if (!path_or_bundle_id || path_or_bundle_id[0] == '\0') {
+        set_err(err_buf, err_cap, "empty path or bundle identifier");
+        return -1;
+    }
+
+    @autoreleasepool {
+        id<OneiOSLSApplicationWorkspace> ws = get_workspace(err_buf, err_cap);
+        if (!ws) {
+            return -1;
+        }
+        if (![ws respondsToSelector:@selector(unregisterApplication:)]) {
+            set_err(err_buf, err_cap, "LSApplicationWorkspace missing unregisterApplication:");
+            return -1;
+        }
+
+        NSString *path = [NSString stringWithUTF8String:path_or_bundle_id];
+        // Like uicache -u: a path that no longer exists is resolved through its bundle id.
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+            Class proxyCls = NSClassFromString(@"LSApplicationProxy");
+            if (proxyCls && [proxyCls respondsToSelector:@selector(applicationProxyForIdentifier:)]) {
+                id proxy = ((id (*)(id, SEL, id))objc_msgSend)(proxyCls,
+                                                               @selector(applicationProxyForIdentifier:),
+                                                               path);
+                NSURL *bundleURL = [proxy respondsToSelector:@selector(bundleURL)] ? [proxy bundleURL] : nil;
+                if ([bundleURL isKindOfClass:[NSURL class]]) {
+                    path = [bundleURL path];
+                }
+            }
+        }
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+            set_err(err_buf, err_cap, "no app bundle or registered app for %s", path_or_bundle_id);
+            return -1;
+        }
+        if (![ws unregisterApplication:[NSURL fileURLWithPath:path]]) {
+            set_err(err_buf, err_cap, "unregisterApplication(%s) returned NO", path.UTF8String);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+static NSString *proxy_string(id app, SEL selector) {
+    if (![app respondsToSelector:selector]) {
+        return nil;
+    }
+    id value = ((id (*)(id, SEL))objc_msgSend)(app, selector);
+    return [value isKindOfClass:[NSString class]] ? value : nil;
+}
+
+char *oneios_ipalist_apps_text(char *err_buf, size_t err_cap) {
+    @autoreleasepool {
+        id<OneiOSLSApplicationWorkspace> ws = get_workspace(err_buf, err_cap);
+        if (!ws) {
+            return NULL;
+        }
+        if (![ws respondsToSelector:@selector(allApplications)]) {
+            set_err(err_buf, err_cap, "LSApplicationWorkspace missing allApplications selector");
+            return NULL;
+        }
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        for (id<OneiOSLSApplicationProxy> app in [ws allApplications]) {
+            NSString *bundleId = proxy_string(app, @selector(bundleIdentifier));
+            if (!bundleId) {
+                continue;
+            }
+            NSURL *url = [app respondsToSelector:@selector(bundleURL)] ? [app bundleURL] : nil;
+            NSString *path = ([url isKindOfClass:[NSURL class]] && url.path) ? url.path : @"";
+            [lines addObject:[NSString stringWithFormat:@"%@ : %@", bundleId, path]];
+        }
+        [lines sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) { return [a compare:b]; }];
+        NSString *text = [lines componentsJoinedByString:@"\n"];
+        if (text.length > 0) {
+            text = [text stringByAppendingString:@"\n"];
+        }
+        NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) {
+            set_err(err_buf, err_cap, "out of memory");
+            return NULL;
+        }
+        char *res = (char *)malloc(data.length + 1U);
+        if (!res) {
+            set_err(err_buf, err_cap, "out of memory");
+            return NULL;
+        }
+        memcpy(res, data.bytes, data.length);
+        res[data.length] = '\0';
+        return res;
+    }
+}
+
+char *oneios_ipainfo_app(const char *bundle_id, char *err_buf, size_t err_cap) {
+    if (!bundle_id || bundle_id[0] == '\0') {
+        set_err(err_buf, err_cap, "empty bundle identifier");
+        return NULL;
+    }
+
+    @autoreleasepool {
+        Class proxyCls = NSClassFromString(@"LSApplicationProxy");
+        if (!proxyCls || ![proxyCls respondsToSelector:@selector(applicationProxyForIdentifier:)]) {
+            set_err(err_buf, err_cap, "LSApplicationProxy unavailable");
+            return NULL;
+        }
+        id app = ((id (*)(id, SEL, id))objc_msgSend)(proxyCls,
+                                                     @selector(applicationProxyForIdentifier:),
+                                                     [NSString stringWithUTF8String:bundle_id]);
+        if (!app) {
+            set_err(err_buf, err_cap, "%s is not a registered bundle id", bundle_id);
+            return NULL;
+        }
+
+        NSMutableString *out = [NSMutableString string];
+        NSString *name = proxy_string(app, @selector(localizedName));
+        if (!name) {
+            name = proxy_string(app, @selector(itemName));
+        }
+        [out appendFormat:@"Name: %@\n", name ?: @"(null)"];
+        [out appendFormat:@"Bundle Identifier: %@\n", proxy_string(app, @selector(bundleIdentifier)) ?: [NSString stringWithUTF8String:bundle_id]];
+        [out appendFormat:@"Executable Name: %@\n", proxy_string(app, @selector(bundleExecutable)) ?: @"(null)"];
+        NSURL *bundleURL = [app respondsToSelector:@selector(bundleURL)] ? [app bundleURL] : nil;
+        [out appendFormat:@"Path: %@\n", ([bundleURL isKindOfClass:[NSURL class]] && bundleURL.path) ? bundleURL.path : @"(null)"];
+        NSURL *containerURL = [app respondsToSelector:@selector(containerURL)] ? [app containerURL] : nil;
+        [out appendFormat:@"Container Path: %@\n",
+                          ([containerURL isKindOfClass:[NSURL class]] && containerURL.path) ? containerURL.path : @"(null)"];
+        [out appendFormat:@"Vendor Name: %@\n", proxy_string(app, @selector(vendorName)) ?: @"(null)"];
+        [out appendFormat:@"Team ID: %@\n", proxy_string(app, @selector(teamID)) ?: @"(null)"];
+        [out appendFormat:@"Type: %@\n", proxy_string(app, @selector(applicationType)) ?: @"(null)"];
+        BOOL deletable = [app respondsToSelector:@selector(isDeletable)] ? [app isDeletable] : NO;
+        [out appendFormat:@"Removable: %@\n", deletable ? @"true" : @"false"];
+
+        if ([app respondsToSelector:@selector(groupContainerURLs)]) {
+            NSDictionary *groups = [app groupContainerURLs];
+            if ([groups isKindOfClass:[NSDictionary class]]) {
+                NSArray *keys = [groups.allKeys sortedArrayUsingSelector:@selector(compare:)];
+                for (NSString *key in keys) {
+                    NSURL *url = groups[key];
+                    if ([url isKindOfClass:[NSURL class]]) {
+                        [out appendFormat:@"Group Container: %@ -> %@\n", key, url.path ?: @"(null)"];
+                    }
+                }
+            }
+        }
+        if ([app respondsToSelector:@selector(plugInKitPlugins)]) {
+            NSArray *plugins = [app plugInKitPlugins];
+            if ([plugins isKindOfClass:[NSArray class]]) {
+                for (id<OneiOSLSPlugInKitProxy> plugin in plugins) {
+                    NSString *pluginId = plugin ? proxy_string(plugin, @selector(bundleIdentifier)) : nil;
+                    NSURL *pluginURL = plugin && [plugin respondsToSelector:@selector(dataContainerURL)] ? [plugin dataContainerURL] : nil;
+                    if (pluginId && [pluginURL isKindOfClass:[NSURL class]]) {
+                        [out appendFormat:@"App Plugin Container: %@ -> %@\n", pluginId, pluginURL.path ?: @"(null)"];
+                    }
+                }
+            }
+        }
+        if ([app respondsToSelector:@selector(claimedURLSchemes)]) {
+            NSSet *schemes = [app claimedURLSchemes];
+            if ([schemes isKindOfClass:[NSSet class]]) {
+                for (NSString *scheme in [schemes.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
+                    if ([scheme isKindOfClass:[NSString class]]) {
+                        [out appendFormat:@"URL Scheme: %@\n", scheme];
+                    }
+                }
+            }
+        }
+
+        NSData *data = [out dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) {
+            set_err(err_buf, err_cap, "out of memory");
+            return NULL;
+        }
+        char *res = (char *)malloc(data.length + 1U);
+        if (!res) {
+            set_err(err_buf, err_cap, "out of memory");
+            return NULL;
+        }
+        memcpy(res, data.bytes, data.length);
+        res[data.length] = '\0';
         return res;
     }
 }

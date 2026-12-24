@@ -685,7 +685,8 @@ xnuhost ... --set scale=2                              # one run, over the image
 | `/chosen text-fixups` (scale 3, build 24A446, 24B156 or 24C69) | xnuhost | the kernel, for QuartzCore |
 
 The iKernel iOS launch now passes the hosted S24 Ultra logical layout explicitly as `--phone-display 1179x2556@3`
-(393x852 points). This sets iOS's backing scale independently of the physical KMS scanout mode, so the GPU can still
+(393x852 points). `phone ikernel sync-v54` applies the matching 24B156 `CADisplayMode preferredScale` patch.
+The flag sets iOS's backing scale independently of the physical KMS scanout mode, so the GPU can still
 scan out at 1440x3120 while the interface uses the same comfortable scale as the hosted engine. The macOS iKernel
 launch does not receive this iOS layout.
 
