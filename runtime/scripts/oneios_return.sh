@@ -251,7 +251,11 @@ shmem_restore() {
     [ -f "$SHMEM_EN" ] || { rm -f "$BASE/shmem_enabled"; return 0; }
     shmem_now=$(shmem_mode)
     if [ "$shmem_now" != "$shmem_old" ]; then
-        if ! printf '%s\n' "$shmem_old" 2>/dev/null > "$SHMEM_EN" || [ "$(shmem_mode)" != "$shmem_old" ]; then
+        # Use the shell builtin echo (single write() syscall) instead of /system/bin/printf (Toybox issues two
+        # writes, "%s" then "\n", and Linux sysfs returns EINVAL on the trailing newline after the mode already
+        # changed; issue #503). Trust the readback to confirm whether the write took effect.
+        echo "$shmem_old" 2>/dev/null > "$SHMEM_EN" || true
+        if [ "$(shmem_mode)" != "$shmem_old" ]; then
             "$1" "shmem_enabled is $(shmem_mode), was $shmem_old at the switch, and the write back failed"
             return 0
         fi
@@ -1094,18 +1098,85 @@ fi
 # the old display state is trusted: the composer is restarted, surfaceflinger
 # with it, and the boot animation covers One UI's start. Each must come back,
 # or the phone reboots.
-COMPOSER_SVC=""
-for c in vendor.qti.hardware.display.composer vendor.hwcomposer-3; do
-    [ -n "$(getprop init.svc.$c)" ] && { COMPOSER_SVC=$c; break; }
-done
-[ -n "$COMPOSER_SVC" ] || COMPOSER_SVC=$(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer')
+composer_from_props() {
+    awk -F'\\]: \\[' '
+        $1 ~ /^\[init\.svc\./ {
+            name = $1; sub(/^\[init\.svc\./, "", name)
+            state = $2; sub(/\][[:space:]]*$/, "", state)
+            if (name ~ /(hwcomposer|display\.composer|graphics\.composer|composer-hal|composer-3|composer3)/) {
+                if (state == "running") { found = 1; print name; exit }
+                if (fallback == "" && (state == "stopped" || state == "restarting")) fallback = name
+            }
+        }
+        END { if (!found && fallback != "") print fallback }
+    ' 2>/dev/null
+}
+composer_rc_find() {
+    set --
+    for _rf in "$T"/vendor/etc/init/*.rc "$T"/odm/etc/init/*.rc; do
+        [ -f "$_rf" ] && set -- "$@" "$_rf"
+    done
+    [ $# -gt 0 ] || return 0
+    awk '
+        FNR == 1 { svc = "" }
+        $1 ~ /^#/ { next }
+        $1 == "service" {
+            svc = $2
+            if ($0 ~ /android\.hardware\.graphics\.composer/ && svc ~ /^[A-Za-z0-9._:-]+$/ && !seen[svc]++) print svc
+            next
+        }
+        $1 == "on" || $1 == "import" { svc = ""; next }
+        svc != "" && $0 ~ /android\.hardware\.graphics\.composer/ && svc ~ /^[A-Za-z0-9._:-]+$/ && !seen[svc]++ { print svc }
+    ' "$@" 2>/dev/null
+}
+composer_svc_find() {
+    if [ -f "$BASE/composer" ]; then
+        _c=$(head -n 1 "$BASE/composer" 2>/dev/null | tr -d ' \t\r\n')
+        case "$_c" in
+            ''|*[!A-Za-z0-9._:-]*) ;;
+            *) echo "$_c"; return 0 ;;
+        esac
+    fi
+    for _c in vendor.qti.hardware.display.composer \
+              vendor.qti.hardware.display.composer-service \
+              vendor.hwcomposer-3 \
+              vendor.hwcomposer-3-0 \
+              vendor.composer-hal-3-0 \
+              vendor.composer-3-0; do
+        [ -n "$(getprop "init.svc.$_c")" ] && { echo "$_c"; return 0; }
+    done
+    if [ -f "$BASE/props" ]; then
+        _c=$(composer_from_props < "$BASE/props")
+        [ -n "$_c" ] && { echo "$_c"; return 0; }
+    fi
+    _c=$(getprop | composer_from_props)
+    [ -n "$_c" ] && { echo "$_c"; return 0; }
+    _first=""
+    for _c in $(composer_rc_find); do
+        [ -n "$_first" ] || _first=$_c
+        if [ -n "$(getprop "init.svc.$_c")" ] || base_has "init.svc.$_c"; then
+            echo "$_c"
+            return 0
+        fi
+    done
+    [ -n "$_first" ] && echo "$_first"
+}
+COMPOSER_SVC=$(composer_svc_find)
 [ -n "$COMPOSER_SVC" ] || failsafe "no display composer service found"
-C_OLD=$(getprop "init.svc_debug_pid.$COMPOSER_SVC")
+C_STATE=$(getprop "init.svc.$COMPOSER_SVC")
+C_OLD=""
+if [ "$C_STATE" = running ]; then
+    C_OLD=$(getprop "init.svc_debug_pid.$COMPOSER_SVC")
+fi
 SF_OLD=$(pidof surfaceflinger 2>/dev/null)
-setprop ctl.restart "$COMPOSER_SVC"
-# The new composer, not the old one on its way out: init's pid for the
-# service has changed (a second's wait where init publishes none).
-[ -n "$C_OLD" ] || sleep 1
+if [ "$C_STATE" = running ]; then
+    setprop ctl.restart "$COMPOSER_SVC"
+    # The new composer, not the old one on its way out: init's pid for the
+    # service has changed (a second's wait where init publishes none).
+    [ -n "$C_OLD" ] || sleep 1
+else
+    setprop ctl.start "$COMPOSER_SVC"
+fi
 n=0
 while [ $n -lt 20 ]; do
     if [ "$(getprop "init.svc.$COMPOSER_SVC")" = running ]; then
@@ -1145,16 +1216,50 @@ done
 wait_found SurfaceFlinger 10 || failsafe "One UI's surfaceflinger did not register"
 setprop service.bootanim.exit 0
 setprop ctl.start bootanim
-say "display: composer $COMPOSER_SVC restarted (was $C_OLD), surfaceflinger $sf (was ${SF_OLD:-not running}; ${SF_BASE:-?} at the switch), boot animation started"
+say "display: composer $COMPOSER_SVC restarted (was ${C_OLD:-$C_STATE}), surfaceflinger $sf (was ${SF_OLD:-not running}; ${SF_BASE:-?} at the switch), boot animation started"
 
 # Audio and the rest of zygote's onrestart list, which a start after a stop
 # skips. They served One UI's old framework all session (and the guest's
 # bridges, where one of them plays through audioserver): Android restarts them
 # with every framework restart. AudioService waits for the policy service
-# with no timeout.
-setprop ctl.stop audioserver
-setprop ctl.start audioserver
-wait_found media.audio_policy 20 || failsafe "One UI's audioserver did not register"
+# with no timeout. On non-Samsung Android 16/17 ROMs, audioserver waits for
+# system_server's activity service before registering media.audio_policy /
+# media.audio_flinger (#534, #510, #524): cleanly restart audioserver via
+# ctl.restart (preserving HAL onrestart hooks) and verify a fresh running PID
+# before zygote; if media.audio_policy is not registered within 10 s while
+# audioserver is running, defer the binder registration check until Gate C.
+AUD_WAS=$(getprop init.svc.audioserver)
+AUD_OLD=""
+if [ "$AUD_WAS" = running ]; then
+    AUD_OLD=$(getprop init.svc_debug_pid.audioserver)
+    [ -n "$AUD_OLD" ] || AUD_OLD=$(pidof audioserver 2>/dev/null)
+    setprop ctl.restart audioserver
+    [ -n "$AUD_OLD" ] || sleep 1
+else
+    setprop ctl.start audioserver
+fi
+n=0; AUD_NOW=""
+while [ $n -lt 20 ]; do
+    if [ "$(getprop init.svc.audioserver)" = running ]; then
+        AUD_NOW=$(getprop init.svc_debug_pid.audioserver)
+        [ -n "$AUD_NOW" ] || AUD_NOW=$(pidof audioserver 2>/dev/null)
+        if [ -z "$AUD_OLD" ] || { [ -n "$AUD_NOW" ] && [ "$AUD_NOW" != "$AUD_OLD" ]; }; then
+            break
+        fi
+    fi
+    sleep 0.5; n=$((n + 1))
+done
+[ $n -lt 20 ] && [ "$(getprop init.svc.audioserver)" = running ] ||
+    failsafe "One UI's audioserver did not restart (pid '${AUD_NOW}', was '${AUD_OLD}', state '$(getprop init.svc.audioserver)')"
+AUDIO_DEFERRED=0
+if ! wait_found media.audio_policy 10; then
+    if [ "$(getprop init.svc.audioserver)" = running ]; then
+        AUDIO_DEFERRED=1
+        say "audio: media.audio_policy not yet registered after 10 s with audioserver running (pid ${AUD_NOW:-?}); deferring audio binder check until system_server starts"
+    else
+        failsafe "One UI's audioserver did not register (init.svc.audioserver '$(getprop init.svc.audioserver)')"
+    fi
+fi
 setprop ctl.restart cameraserver
 for svc in media mediaextractor mediametrics; do setprop ctl.start $svc; done
 setprop ctl.restart wificond
@@ -1162,15 +1267,25 @@ setprop ctl.restart wificond
 for svc in perfmond media.tuner; do
     [ "$(base_prop init.svc.$svc)" = running ] && setprop ctl.restart $svc
 done
-say "audioserver, cameraserver, media and wificond restarted"
+say "audioserver (pid ${AUD_NOW:-?}, was ${AUD_OLD:-$AUD_WAS}), cameraserver, media and wificond restarted"
 
 # Everything One UI's framework waits for, with nothing of the session left.
 left=$(session_left)
 [ -z "$left" ] || failsafe "processes of the session appeared again: $left"
-for name in vold SurfaceFlinger media.audio_policy media.audio_flinger installd; do
+if [ "$AUDIO_DEFERRED" = 1 ]; then
+    [ "$(getprop init.svc.audioserver)" = running ] || failsafe "One UI's audioserver stopped before zygote started ($(getprop init.svc.audioserver))"
+    gate_b_svcs="vold SurfaceFlinger installd"
+else
+    gate_b_svcs="vold SurfaceFlinger media.audio_policy media.audio_flinger installd"
+fi
+for name in $gate_b_svcs; do
     wait_found "$name" 5 || failsafe "$name is not registered"
 done
-say "Gate B: display, audio and One UI's services up, SELinux $(getenforce 2>/dev/null)"
+if [ "$AUDIO_DEFERRED" = 1 ]; then
+    say "Gate B: display and One UI's services up (audio binder check deferred to Gate C), SELinux $(getenforce 2>/dev/null)"
+else
+    say "Gate B: display, audio and One UI's services up, SELinux $(getenforce 2>/dev/null)"
+fi
 
 step "[4/5] Starting One UI in place" 45
 # The USB gadget and adbd as One UI left them, before its UsbDeviceManager starts.
@@ -1218,7 +1333,9 @@ while [ $n -lt 20 ] && [ "$(getprop init.svc.zygote)" != running ]; do sleep 0.5
 [ "$(getprop init.svc.zygote)" = running ] || failsafe "One UI's zygote did not start ($(getprop init.svc.zygote))"
 say "One UI's zygote started"
 
-step "[5/5] Gate C: One UI's system_server" 290
+gate_c_lim=290
+[ "$AUDIO_DEFERRED" = 1 ] && gate_c_lim=330
+step "[5/5] Gate C: One UI's system_server" "$gate_c_lim"
 # By the clock, not by counting rounds: one round's "am" alone takes a second.
 t0=$(now); t=0; ss=""
 while [ $t -lt 60 ]; do
@@ -1231,6 +1348,11 @@ done
 say "One UI's system_server $ss"
 # system_server feeds Samsung's software watchdog again from here.
 true > "$CTL/feeder.off"
+if [ "$AUDIO_DEFERRED" = 1 ]; then
+    wait_found media.audio_policy 30 || failsafe "One UI's media.audio_policy did not register after system_server started"
+    wait_found media.audio_flinger 10 || failsafe "One UI's media.audio_flinger did not register after system_server started"
+    say "Gate C: deferred audio services registered (media.audio_policy, media.audio_flinger)"
+fi
 t0=$(now); up=0
 while :; do
     sleep 2; t=$(($(now) - t0))

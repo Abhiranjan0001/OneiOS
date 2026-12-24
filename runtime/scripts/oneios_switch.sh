@@ -1012,11 +1012,54 @@ display_back_pick() {
     DISPLAY_EXPLICIT=0
     [ -z "$v" ] || { DISPLAY_BACK=$v DISPLAY_EXPLICIT=1; }
 }
-composer_svc_find() {
-    for c in vendor.qti.hardware.display.composer vendor.hwcomposer-3; do
-        [ -n "$(getprop init.svc.$c)" ] && { echo "$c"; return 0; }
+composer_rc_find() {
+    set --
+    for _rf in "$T"/vendor/etc/init/*.rc "$T"/odm/etc/init/*.rc; do
+        [ -f "$_rf" ] && set -- "$@" "$_rf"
     done
-    getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer'
+    [ $# -gt 0 ] || return 0
+    awk '
+        FNR == 1 { svc = "" }
+        $1 ~ /^#/ { next }
+        $1 == "service" {
+            svc = $2
+            if ($0 ~ /android\.hardware\.graphics\.composer/ && svc ~ /^[A-Za-z0-9._:-]+$/ && !seen[svc]++) print svc
+            next
+        }
+        $1 == "on" || $1 == "import" { svc = ""; next }
+        svc != "" && $0 ~ /android\.hardware\.graphics\.composer/ && svc ~ /^[A-Za-z0-9._:-]+$/ && !seen[svc]++ { print svc }
+    ' "$@" 2>/dev/null
+}
+composer_svc_find() {
+    for _c in vendor.qti.hardware.display.composer \
+              vendor.qti.hardware.display.composer-service \
+              vendor.hwcomposer-3 \
+              vendor.hwcomposer-3-0 \
+              vendor.composer-hal-3-0 \
+              vendor.composer-3-0; do
+        [ -n "$(getprop "init.svc.$_c")" ] && { echo "$_c"; return 0; }
+    done
+    _c=$(getprop | awk -F'\\]: \\[' '
+        $1 ~ /^\[init\.svc\./ {
+            name = $1; sub(/^\[init\.svc\./, "", name)
+            state = $2; sub(/\][[:space:]]*$/, "", state)
+            if (name ~ /(hwcomposer|display\.composer|graphics\.composer|composer-hal|composer-3|composer3)/) {
+                if (state == "running") { found = 1; print name; exit }
+                if (fallback == "" && (state == "stopped" || state == "restarting")) fallback = name
+            }
+        }
+        END { if (!found && fallback != "") print fallback }
+    ' 2>/dev/null)
+    [ -n "$_c" ] && { echo "$_c"; return 0; }
+    _first=""
+    for _c in $(composer_rc_find); do
+        [ -n "$_first" ] || _first=$_c
+        if [ -n "$(getprop "init.svc.$_c")" ]; then
+            echo "$_c"
+            return 0
+        fi
+    done
+    [ -n "$_first" ] && echo "$_first"
 }
 # TSTOPS: the names, in order (empty for none); TSTOPS_FROM: where they come from. Refuses a word it does not know.
 takeover_stops_pick() {
@@ -1067,7 +1110,10 @@ takeover_stops() {
     if [ "$SMODE" = takeover ] && [ "$DISPLAY_BACK" = drm ]; then
         stops="${stops:+$stops }surfaceflinger"
         _csvc=$(composer_svc_find)
-        [ -z "$_csvc" ] || stops="$stops $_csvc"
+        if [ -n "$_csvc" ]; then
+            echo "$_csvc" > "$CTL/base/composer"
+            stops="$stops $_csvc"
+        fi
     fi
     [ -n "$stops" ] || { echo "Android takeover: no service of Android stopped (takeover-stops=none)"; return 0; }
     before=$(mem_avail)
@@ -1835,7 +1881,7 @@ case "$MODE" in
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) return 1 ;; esac
             [ ! -e "$CTL/cpu-cap.off" ] || return 1
-            if printf '%s\n' -1 2>/dev/null > "$T$CPUFREQ_MAX_LIMIT_NODE"; then
+            if echo -1 2>/dev/null > "$T$CPUFREQ_MAX_LIMIT_NODE"; then
                 read -r got < "$T$CPUFREQ_MAX_LIMIT_NODE" 2>/dev/null || got="?"
                 LIMIT_ERR=0
                 if [ "$LIMIT_RELEASED" = 0 ]; then
@@ -1957,7 +2003,7 @@ case "$MODE" in
         udc_put() {
             [ "$REPAIR" = 1 ] || return 0
             # Keep only a known errno label, never the shell's diagnostic.
-            if err=$(export LC_ALL=C; printf '%s\n' "$1" 2>&1 > "$UDC_FILE"); then return 0; fi
+            if err=$(export LC_ALL=C; echo "$1" 2>&1 > "$UDC_FILE"); then return 0; fi
             case "$err" in
                 *"No such device or address"*) bind_error=ENXIO ;;
                 *"No such device"*) bind_error=ENODEV ;;
@@ -2898,6 +2944,8 @@ B="$CTL/base"
 boot_id > "$B/boot_id"
 getenforce > "$B/selinux" 2>&1
 getprop > "$B/props"
+_base_csvc=$(composer_svc_find)
+[ -z "$_base_csvc" ] || echo "$_base_csvc" > "$B/composer"
 for n in vold keystore2 surfaceflinger servicemanager; do echo "$n $(pidof $n 2>/dev/null | tr ' ' ',')"; done > "$B/pids"
 case "$(settings get global wifi_on 2>/dev/null)" in 1|2) echo 1 ;; *) echo 0 ;; esac > "$B/wifi_on"
 awk '{ print $5 }' /proc/1/mountinfo | sort > "$B/mounts"
