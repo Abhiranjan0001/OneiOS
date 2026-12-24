@@ -134,6 +134,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 33. `0033-air-unsigned-saturating.patch`: `llvm.usub.sat` and `llvm.uadd.sat` (the camera's `imbMapReduction`).
 34. `0034-tex-layout-diag-log.patch`: `NATIVE_METAL_LOG_TEX_LAYOUT` lines go through the diag log, so with
    `NATIVE_METAL_DIAG_LOG` set they reach a file a daemon such as backboardd can write (its stderr goes nowhere).
+35. `0035-tex-layout-unified-log.patch`: with `NATIVE_METAL_LOG_TEX_LAYOUT=1`, textures 1024 px or more on a side
+   also go to the unified log (`nm-tex-lay`, each distinct shape once, up to 512 shapes a process), read back by
+   `oneios-tool phone pull-log`.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
