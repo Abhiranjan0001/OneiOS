@@ -1,0 +1,40 @@
+From 81b3302774a09fdee64ca48668e6bb0422ff9d19 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 18:18:36 +0530
+Subject: [PATCH] pm4-a740: a turned copy may write the compressed iPadOS
+ framebuffer (NM_V2_PANEL_UBWC=1)
+
+Landscape frames reach backboardd's framebuffer through the A2D-turned copy out of the landscape shadow (patch
+0025). With the framebuffer compressed in place (0048) the LINEAR-only rule refused that copy and the panel kept
+the last portrait frame. Allowed for UBWC 4 targets under the same switch.
+---
+ cpp/pm4-a740/src/emitter.cpp | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 71c64ec..148b810 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -10094,10 +10094,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32) & 0xFFFFu);
+                 const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48) & 0xFFFFu);
+                 // Quarter turns on the A2D engine (Metal's texture rotation over a display surface): the
+-                // destination is height x width for odd turns and must be LINEAR.
++                // destination is height x width for odd turns and LINEAR, or UBWC 4 when it is the iPadOS compositor's
++                // framebuffer compressed in place for the OneiOS panel copy (NM_V2_PANEL_UBWC=1: its landscape frames
++                // reach it through this copy).
+                 const uint32_t copy_rot = (static_cast<uint32_t>(cmd.flags) & NM_CMD_FLAG_COPY_ROTATE_MASK) >>
+                                           NM_CMD_FLAG_COPY_ROTATE_SHIFT;
+-                if (copy_rot != 0u && dst_layout != NM_LAYOUT_LINEAR) {
++                static const bool sTurnIntoUbwc = []() {
++                    const char *e = getenv("NM_V2_PANEL_UBWC");
++                    return e && e[0] == '1';
++                }();
++                if (copy_rot != 0u && dst_layout != NM_LAYOUT_LINEAR &&
++                    !(sTurnIntoUbwc && dst_layout == NM_LAYOUT_UBWC_4)) {
+                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                 }
+                 const enum a6xx_rotation a2d_rotate = static_cast<enum a6xx_rotation>(copy_rot);
+-- 
+2.56.1.windows.2
+

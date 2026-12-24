@@ -188,6 +188,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    `hw.unixnu_dpu_ubwc_scanout` 2, backboardd's 1600x2560 BGRA framebuffer is drawn compressed (UBWC 4) in place
    when its surface has room for the flags (iKernel sizes it so), as WindowServer's swapchain is; no DPU slot is
    confirmed, as the GPU host's panel copy, not the display, reads it. Opt-in while measured.
+49. `0049-pm4-a740-turned-copy-into-compressed-framebuffer.patch`: with `NM_V2_PANEL_UBWC=1`, the A2D-turned copy
+   that brings landscape frames out of the shadow (0025) may write a UBWC 4 target; 0048's compressed framebuffer
+   otherwise froze the panel on the last portrait frame in landscape (pulls-p12-ubwc).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

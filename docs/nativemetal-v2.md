@@ -945,3 +945,8 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
     a panel ring runs and copies it with the emitter's compressed-source words (`rotblit_words::WORDS_UBWC`, flags at
     the surface, pixels at +81,920). With the copy off the old present path would read compressed bytes, so the
     switch is only for boots with the copy on.
+  - Booted (iKernel 6184085724bb, GPU host 19f27c8e4b32, V2 0048), same build off then on (pulls-p13-off,
+    pulls-p14-ubwc): drags 47/82/87 -> 47/85/90 fps, flings 73/60/87 -> 93/113/89, the compositor's fence wait 2.95
+    -> 2.22 ms a submit, the panel copy 0.95 -> 0.66 ms; panel captures correct in portrait. In landscape the panel
+    kept the last portrait frame (pulls-p12-ubwc): the turned copy out of the landscape shadow refused a UBWC target.
+    Patch 0049 allows it under the same switch.
