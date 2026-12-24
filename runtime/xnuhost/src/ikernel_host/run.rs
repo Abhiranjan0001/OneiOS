@@ -1355,7 +1355,7 @@ mod tests {
                 touch_rotate: 270,
             }
         );
-        let gpu_argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", s24_mac.panel, s24_mac.scanout_turn, None, true);
+        let gpu_argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", s24_mac.panel, s24_mac.scanout_turn, None, true, false);
         assert!(gpu_argv.join(" ").contains("--mode 2560x1182 --scanout-turn 270 "));
 
         // Explicit panel-rotate=90 and panel-rotate=0 on macOS portrait panel.

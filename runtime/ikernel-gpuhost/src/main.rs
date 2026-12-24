@@ -580,6 +580,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
             scanout_modifier,
             surface_ram_mib: 0,
             driver,
+            adapt,
             envs,
             socket: String::new(),
         });

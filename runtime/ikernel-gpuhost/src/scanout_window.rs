@@ -605,8 +605,7 @@ unsafe impl Sync for ScanoutWindow {}
 impl ScanoutWindow {
     pub fn new(
         ndk: &'static Ndk,
-        width: u32,
-        height: u32,
+        size: (u32, u32),
         images: usize,
         scanout: Arc<Scanout>,
         modifier: Option<u64>,
@@ -620,22 +619,12 @@ impl ScanoutWindow {
         {
             return Err("libnativewindow.so lacks AHardwareBuffer direct window symbols".into());
         }
-        Ok(Self::with_allocator(
-            Box::new(GrallocAllocator { ndk }),
-            width,
-            height,
-            images,
-            scanout,
-            modifier,
-            last_swap_ns,
-            say,
-        ))
+        Ok(Self::with_allocator(Box::new(GrallocAllocator { ndk }), size, images, scanout, modifier, last_swap_ns, say))
     }
 
     fn with_allocator(
         allocator: Box<dyn SlotAllocator>,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         images: usize,
         scanout: Arc<Scanout>,
         modifier: Option<u64>,
@@ -1188,8 +1177,7 @@ mod tests {
         let freed = Arc::new(AtomicUsize::new(0));
         let win = ScanoutWindow::with_allocator(
             Box::new(FakeAllocator { next_id: AtomicU64::new(1), freed: freed.clone() }),
-            720,
-            1560,
+            (720, 1560),
             2,
             scanout.clone(),
             None,
@@ -1314,8 +1302,7 @@ mod tests {
         let freed = Arc::new(AtomicUsize::new(0));
         let win = ScanoutWindow::with_allocator(
             Box::new(FakeAllocator { next_id: AtomicU64::new(1), freed: freed.clone() }),
-            1440,
-            3120,
+            (1440, 3120),
             4,
             scanout.clone(),
             None,
@@ -1426,8 +1413,7 @@ mod tests {
         let freed = Arc::new(AtomicUsize::new(0));
         let win = ScanoutWindow::with_allocator(
             Box::new(FakeAllocator { next_id: AtomicU64::new(1), freed }),
-            1440,
-            3120,
+            (1440, 3120),
             2,
             scanout.clone(),
             None,
@@ -1497,8 +1483,7 @@ mod tests {
         let freed = Arc::new(AtomicUsize::new(0));
         let win = ScanoutWindow::with_allocator(
             Box::new(FakeAllocator { next_id: AtomicU64::new(1), freed: freed.clone() }),
-            1440,
-            3120,
+            (1440, 3120),
             4,
             scanout.clone(),
             None,

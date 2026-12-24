@@ -664,8 +664,7 @@ impl DisplayOut {
         // `SurfaceFlinger` while SurfaceFlinger is stopped in OneiOS takeover mode.
         if let Ok(direct_win) = ScanoutWindow::new(
             ndk,
-            width,
-            height,
+            (width, height),
             images as usize,
             scanout.clone(),
             modifier,
@@ -834,8 +833,7 @@ impl DisplayOut {
         let Some(replace) = rvg::loaded().and_then(|r| r.android_replace_native_window) else { return };
         let Ok(next_win) = ScanoutWindow::new(
             self.ndk,
-            self.width,
-            self.height,
+            (self.width, self.height),
             scanout.images(),
             scanout.clone(),
             Some(scanout::DRM_FORMAT_MOD_LINEAR),

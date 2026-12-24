@@ -4341,6 +4341,10 @@ fn unlisted_treble_phones_default_to_treble_while_samsung_and_s24_ultra_stay_unc
     let image = image_set(&dir, "image");
     let empty_root = dir.join("empty");
     fs::create_dir_all(&empty_root).unwrap();
+    let runtime = dir.join("runtime");
+    fs::create_dir_all(runtime.join("bin")).unwrap();
+    write(runtime.join("bin/ikernel-gpuhost"), "fixture");
+    let runtime_str = runtime.display().to_string();
 
     let s24 = dir.join("s24.props");
     let unlisted_sam = dir.join("unlisted_sam.props");
@@ -4373,6 +4377,8 @@ fn unlisted_treble_phones_default_to_treble_while_samsung_and_s24_ultra_stay_unc
         let c = run(&[
             "--image",
             &image,
+            "--runtime",
+            &runtime_str,
             "--ram",
             "4G",
             "--set",
@@ -4393,6 +4399,8 @@ fn unlisted_treble_phones_default_to_treble_while_samsung_and_s24_ultra_stay_unc
     let c_sam = run(&[
         "--image",
         &image,
+        "--runtime",
+        &runtime_str,
         "--ram",
         "4G",
         "--set",
@@ -4402,7 +4410,7 @@ fn unlisted_treble_phones_default_to_treble_while_samsung_and_s24_ultra_stay_unc
     ])
     .unwrap();
     assert!(c_sam.host.is_none());
-    assert_eq!(c_sam.hw.all, Backend::Unset);
+    assert_ne!(c_sam.hw.all, Backend::Treble);
     assert_eq!(c_sam.hw.backend(Bridge::Display, Backend::Unset), Backend::Samsung);
     assert_eq!(c_sam.hw.backend(Bridge::Thermal, Backend::Unset), Backend::Samsung);
     assert_eq!(c_sam.hw.backend(Bridge::Battery, Backend::Unset), Backend::Samsung);

@@ -1870,8 +1870,8 @@ mod tests {
         }
 
         fn set_uclamp_bounds(&self, tid: i32, util_min: u32, util_max: u32) -> Result<(), i32> {
-            if self.0.fail_eperm {
-                return Err(libc::EPERM);
+            if let Some(err) = self.0.fail_errno {
+                return Err(err);
             }
             self.0.set_calls.lock().unwrap().push((tid, util_max));
             let mut guard = self.0.threads.lock().unwrap();
@@ -2017,6 +2017,9 @@ mod tests {
             }
             fn set_uclamp_max(&self, tid: i32, max: u32) -> Result<(), i32> {
                 self.inner.set_uclamp_max(tid, max)
+            }
+            fn set_uclamp_bounds(&self, tid: i32, util_min: u32, util_max: u32) -> Result<(), i32> {
+                self.inner.set_uclamp_bounds(tid, util_min, util_max)
             }
         }
         let ops = FakeBgOps::new(
@@ -2435,6 +2438,7 @@ mod tests {
                     util_min: 768,
                     util_max: 1024,
                     proc_comm: "backboardd".into(),
+                    thread_comm: String::new(),
                 },
                 // GPU host unbounded.
                 BgThreadSched {
@@ -2444,9 +2448,18 @@ mod tests {
                     util_min: 0,
                     util_max: 1024,
                     proc_comm: "ikernel-gpuhost".into(),
+                    thread_comm: String::new(),
                 },
                 // Background daemon already under a stricter cap (320 < 614).
-                BgThreadSched { tid: 12, policy: 0, nice: 0, util_min: 0, util_max: 320, proc_comm: "searchd".into() },
+                BgThreadSched {
+                    tid: 12,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 320,
+                    proc_comm: "searchd".into(),
+                    thread_comm: String::new(),
+                },
             ],
             false,
         );
@@ -2514,6 +2527,7 @@ mod tests {
             util_min: 512,
             util_max: 1024,
             proc_comm: "MobileSafari".into(),
+            thread_comm: String::new(),
         });
         assert!(sg.observe(&state_with(290, 400, 510)));
         assert!(sg.is_latched());

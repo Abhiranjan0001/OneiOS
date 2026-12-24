@@ -1265,6 +1265,19 @@ mod tests {
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
             fs::write(bundle.join(name), b"guest").unwrap();
         }
+        // The verified UniXNU/NativeMetal bundle the guest payload requires for each build.
+        for (dir, build) in [("runtime/lib/guest", "24B156"), ("runtime/lib/guest/24C69", "24C69")] {
+            let nm = stage.join(dir).join("NativeAdrenoMetal.bundle");
+            fs::create_dir_all(&nm).unwrap();
+            fs::write(nm.join("Info.plist"), b"plist").unwrap();
+            fs::write(nm.join("NativeAdrenoMetal"), b"macho").unwrap();
+            fs::write(nm.join("oneios-target"), format!("iPhone18,2 {build}\n")).unwrap();
+            fs::write(
+                stage.join(dir).join("NativeAdrenoMetal.build.json"),
+                br#"{"sources":{"UniXNU-NativeMetal":"24d15979","mesa-unixnu":"85fda3b3"}}"#,
+            )
+            .unwrap();
+        }
     }
 
     #[test]

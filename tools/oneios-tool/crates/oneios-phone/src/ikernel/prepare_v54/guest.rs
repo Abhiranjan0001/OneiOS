@@ -1099,8 +1099,13 @@ mod tests {
         parent_dirs(&tmp, STAMP).unwrap();
         fs::write(tmp.join(AIRPLAY_PREFS), b"merged").unwrap();
         fs::write(tmp.join(STAMP), b"installed").unwrap();
-        let mut payload =
-            Payload { files: Vec::new(), stamp: "installed".into(), camera_zoom: false, nativemetal: false, synthesized_sums: false };
+        let mut payload = Payload {
+            files: Vec::new(),
+            stamp: "installed".into(),
+            camera_zoom: false,
+            nativemetal: false,
+            synthesized_sums: false,
+        };
         assert!(!payload.current(&root).unwrap());
         publish(work, &root, &[(AIRPLAY_PREFS, 0o600), (STAMP, 0o600)]).unwrap();
         assert_eq!(fs::read(root.join(AIRPLAY_PREFS)).unwrap(), b"merged");
