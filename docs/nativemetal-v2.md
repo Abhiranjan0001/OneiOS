@@ -933,3 +933,9 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
     the copy reads a UBWC source (rotblit words with the flag buffer); the old present path and panel captures read
     the companion. Rotating at scanout instead is unlikely: the DPU's inline rotation is documented for UBWC YUV only
     (not checked on the tablet).
+    The A740 UBWC4 layout of backboardd's 1600x2560 BGRA8 framebuffer (`nm_a740_compute_ubwc4_layout`, host-run):
+    pitch 6400 (the linear pitch), flags first (81,920 bytes, flag pitch 128), pixels at +81,920, 16,465,920 bytes in
+    all, 80 KiB over the linear 16,384,000. So iKernel can allocate those surfaces 80 KiB larger and V2 compresses
+    them in place (its `fitsInPlace` branch, today gated on a WindowServer DPU check that iOS never passes), with no
+    companion surface; every linear reader of the surface (the old present path, the panel captures) must then go
+    through the copy.
