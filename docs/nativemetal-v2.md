@@ -778,3 +778,15 @@ Host tests: runtime/ikernel 716 passed (new: the flag's blob parses back as IOSu
 writes (4.8k waits, 0 timed out, at most 8-18 ms); the panel capture matches the build before (mean diff 0.47). Pulls
 39.8 fps mean (was 38.4): the compositor now idles between frames (backboardd 16%, SpringBoard 34% of a core), so the
 remaining gaps come from what feeds it, not from V2.
+
+What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
+- The panel's frame gaps over a gesture (a lasting script reads the gpu-host's `the scanout: KMS us` intervals over the
+  gesture): a 2 s Notification Centre drag 65-68 fps, a fling 68-71 fps, once warm (the first drag after a boot 35).
+  Light frames (the Home Screen settling) run at 120 Hz: iKernel's `--log frames` (`ikernel-log=frames`) shows them
+  `8+4` (8 ms apart, on the glass 4 ms after SwapEnd).
+- The GPU is the limit: `gpu_busy_percentage` 80-93 % at the 719 MHz top clock during pulls (3-6 % idle). Heavy
+  frames reach the glass 20-35 ms after SwapEnd and queue behind each other (`<` in the frames line); the host's
+  present (its copy of the framebuffer, on the same GPU) waits behind the compositor's next frame.
+- GMEM instead of sysmem for 1x passes (`NATIVE_METAL_PREFER_SYSMEM_1X=0`): no change (drag 64-80, fling 67-71 fps;
+  sysmem 65-68 and 68-71), the picture the same (mean diff 0.35). The default stays.
+- Next: which passes of a compositor frame cost the GPU time (a per-pass GPU timer in V2).
