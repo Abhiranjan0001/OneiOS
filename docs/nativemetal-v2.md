@@ -909,3 +909,6 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
     backboardd passes: the promoted linear GMEM pass (29 draws, 6 tiles, the 16 MiB framebuffer loaded and stored:
     2.07 ms) and an FB-fetch SYSMEM pass (15 draws, 0.88 ms); SpringBoard's frames, the widget renderers and the
     panel copy share the same GPU. Next: less GPU work a frame in those passes.
+  - A/B with `NATIVE_METAL_A740_VSC_PROMOTE=1`: drags 46/76/77 fps, flings 72/65/74; no gain, no GPU faults; it
+    stays off. The panel copy now times itself on the GPU (the always-on counter around its words, read back when
+    its host IB comes round again): `panel copy: N copies, GPU X us each, longest Y us` every 1200 copies.

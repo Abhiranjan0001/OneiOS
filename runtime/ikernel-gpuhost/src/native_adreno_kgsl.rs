@@ -332,6 +332,42 @@ fn get_property<T: Default>(fd: &OwnedFd, kind: u32) -> io::Result<T> {
 /// Real `/dev/kgsl-3d0` backend for [`NativeAdrenoSession`](crate::native_adreno_backend::NativeAdrenoSession).
 /// A KGSL allocation the host writes PM4 into (the panel copy): mapped write-combined at a GPU address KGSL picks,
 /// outside the client's own (SVM) addresses, and the fence of its last submission.
+/// Where in a host IB the GPU writes the always-on counter before and after its words (two u64): the panel copy's
+/// own GPU time, logged as `panel copy: ...` (a lasting line, every [`COPY_REPORT_EVERY`] copies).
+const HOST_IB_TS_AT: usize = 3072;
+const COPY_REPORT_EVERY: u64 = 1200;
+const CP_WAIT_FOR_IDLE: u32 = 0x26;
+const CP_REG_TO_MEM: u32 = 0x3e;
+/// REG_A6XX_CP_ALWAYS_ON_COUNTER, 19.2 MHz on the A7xx (as V2's NM-PROF reads it).
+const CP_ALWAYS_ON_COUNTER: u32 = 0x980;
+
+fn pm4_odd_parity(v: u32) -> u32 {
+    let mut v = v ^ (v >> 16);
+    v ^= v >> 8;
+    v ^= v >> 4;
+    (!0x6996u32 >> (v & 0xf)) & 1
+}
+
+/// A type-7 PM4 packet header (Mesa's pm4_pkt7_hdr).
+fn pkt7(opcode: u32, count: u32) -> u32 {
+    0x7000_0000 | count | pm4_odd_parity(count) << 15 | (opcode & 0x7f) << 16 | pm4_odd_parity(opcode) << 23
+}
+
+/// Wait for idle, then the always-on counter's 64 bits to `va`.
+fn timestamp_to(va: u64) -> [u32; 5] {
+    let reg_to_mem = CP_ALWAYS_ON_COUNTER | 2 << 18 | 1 << 30;
+    [pkt7(CP_WAIT_FOR_IDLE, 0), pkt7(CP_REG_TO_MEM, 3), reg_to_mem, va as u32, (va >> 32) as u32]
+}
+
+/// `words` between two timestamps written to `ts_va` and `ts_va + 8`.
+fn timed_words(words: &[u32], ts_va: u64) -> Vec<u32> {
+    let mut out = Vec::with_capacity(words.len() + 10);
+    out.extend_from_slice(&timestamp_to(ts_va));
+    out.extend_from_slice(words);
+    out.extend_from_slice(&timestamp_to(ts_va + 8));
+    out
+}
+
 struct HostIb {
     id: u32,
     gpuaddr: u64,
@@ -399,11 +435,33 @@ pub struct RealKgslBackend {
     fault_epoch: u32,
     faulted_submit: bool,
     host_ibs: Vec<HostIb>,
+    /// The panel copies' GPU time since the last `panel copy:` line: (copies, ticks, longest).
+    copy_ticks: (u64, u64, u64),
     next_host_ib: usize,
 }
 
 // SAFETY: the host IBs' mappings are this backend's alone, used through &mut self.
 unsafe impl Send for HostIb {}
+
+impl RealKgslBackend {
+    /// Counts one panel copy's GPU time (always-on counter ticks, 19.2 MHz) and logs the mean and the longest every
+    /// [`COPY_REPORT_EVERY`] copies.
+    fn note_copy_ticks(&mut self, ticks: u64) {
+        let (n, sum, max) = &mut self.copy_ticks;
+        *n += 1;
+        *sum += ticks;
+        *max = (*max).max(ticks);
+        if *n >= COPY_REPORT_EVERY {
+            crate::host::say(&format!(
+                "panel copy: {} copies, GPU {} us each, longest {} us",
+                *n,
+                *sum * 10 / 192 / *n,
+                *max * 10 / 192
+            ));
+            self.copy_ticks = (0, 0, 0);
+        }
+    }
+}
 
 impl RealKgslBackend {
     /// Open `/dev/kgsl-3d0`, query device properties, and create the default draw context.
@@ -466,6 +524,7 @@ impl RealKgslBackend {
             fault_epoch: 0,
             faulted_submit: false,
             host_ibs: Vec::new(),
+            copy_ticks: (0, 0, 0),
             next_host_ib: 0,
         };
         Ok((backend, u64::from(default_ctx)))
@@ -1229,8 +1288,7 @@ impl KgslBackend for RealKgslBackend {
     }
 
     fn submit_words(&mut self, backend_queue: u64, words: &[u32]) -> io::Result<u64> {
-        let bytes = std::mem::size_of_val(words);
-        if words.is_empty() || bytes > HOST_IB_BYTES {
+        if words.is_empty() || std::mem::size_of_val(words) + 40 > HOST_IB_TS_AT {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "host IB too large"));
         }
         while self.host_ibs.len() < HOST_IBS {
@@ -1242,11 +1300,25 @@ impl KgslBackend for RealKgslBackend {
         if last != 0 && !self.wait_fence(last, HOST_IB_WAIT_NS)? {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
-        let ib = &self.host_ibs[at];
-        // SAFETY: `ptr` maps `ib.bytes` >= HOST_IB_BYTES >= `bytes` of this backend's own allocation, which the
-        // GPU no longer reads (its last submission retired above).
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), ib.ptr.cast::<u32>(), words.len()) };
-        let iova = ib.gpuaddr;
+        let (ptr, gpuaddr) = (self.host_ibs[at].ptr, self.host_ibs[at].gpuaddr);
+        // SAFETY: the two counters at HOST_IB_TS_AT (< HOST_IB_BYTES - 16) of this backend's own mapping, which the
+        // GPU wrote when the slot's last submission ran (retired above); zeroed for the next.
+        let (start, end) = unsafe {
+            let ts = ptr.cast::<u8>().add(HOST_IB_TS_AT).cast::<u64>();
+            let seen = (ts.read_volatile(), ts.add(1).read_volatile());
+            ts.write_volatile(0);
+            ts.add(1).write_volatile(0);
+            seen
+        };
+        if start != 0 && end > start {
+            self.note_copy_ticks(end - start);
+        }
+        let words = timed_words(words, gpuaddr + HOST_IB_TS_AT as u64);
+        let bytes = std::mem::size_of_val(words.as_slice());
+        // SAFETY: `ptr` maps `ib.bytes` >= HOST_IB_BYTES > HOST_IB_TS_AT >= `bytes` of this backend's own
+        // allocation, which the GPU no longer reads (its last submission retired above).
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast::<u32>(), words.len()) };
+        let iova = gpuaddr;
         let fence = self.submit_ibs(backend_queue, &[Ib { handle: 0, iova, bytes: bytes as u64 }], 0)?;
         self.host_ibs[at].fence = fence;
         self.next_host_ib += 1;
@@ -1352,6 +1424,22 @@ impl Drop for RealKgslBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_copy_is_timed_with_the_packets_v2_emits() {
+        // Words V2's A740 emitter wrote in the copy (rotblit_words.rs): CP_WAIT_FOR_IDLE and a 1-word CP_EVENT_WRITE.
+        assert_eq!(pkt7(0x26, 0), 0x7026_8000);
+        assert_eq!(pkt7(0x46, 1), 0x7046_0001);
+        assert!(crate::rotblit_words::WORDS.contains(&pkt7(0x26, 0)));
+        let words = timed_words(&[0xdead_beef], 0x1_2345_6000);
+        assert_eq!(words.len(), 11);
+        assert_eq!(words[0], 0x7026_8000);
+        assert_eq!(words[2], 0x980 | 2 << 18 | 1 << 30);
+        assert_eq!((words[3], words[4]), (0x2345_6000, 1));
+        assert_eq!(words[5], 0xdead_beef);
+        assert_eq!((words[9], words[10]), (0x2345_6008, 1));
+        assert!(std::mem::size_of_val(crate::rotblit_words::WORDS.as_slice()) + 40 <= HOST_IB_TS_AT);
+    }
 
     #[test]
     fn surface_import_keeps_a_shared_offset_and_checks_its_range() {
