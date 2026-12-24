@@ -300,6 +300,12 @@ pub fn wait_timestamp(fd: RawFd, context_id: u32, timestamp: u32, timeout_ns: u6
     }
 }
 
+/// The last timestamp `context_id` has retired (one `IOCTL_KGSL_READTIMESTAMP`, no wait).
+fn read_retired_timestamp(fd: &OwnedFd, context_id: u32) -> io::Result<u32> {
+    let mut read = KgslReadTimestamp { context_id, kind: KGSL_TIMESTAMP_RETIRED, timestamp: 0 };
+    raw_kgsl_ioctl(fd.as_fd(), IOCTL_KGSL_READTIMESTAMP, &mut read).map(|()| read.timestamp)
+}
+
 /// `struct kgsl_timestamp_event` (msm_kgsl.h): ask KGSL for an event when `context_id` retires `timestamp`.
 #[repr(C)]
 struct KgslTimestampEvent {
@@ -664,21 +670,51 @@ impl RealKgslBackend {
 
     /// Frees the held buffers whose GPU work has retired. Waits (as a free used to) only for a buffer whose GPU
     /// address `reuse` would map again, or for all of them past [`PENDING_FREE_BYTES`].
+    ///
+    /// Runs on every submit, so it reads each context's retired timestamp once (not once per held buffer and context,
+    /// each read also walking the fence table), frees what has retired oldest first, and only then waits, oldest
+    /// first, for what must still go.
     fn reap_frees(&mut self, reuse: Option<(u64, u64)>) -> io::Result<()> {
+        let ctxs: BTreeSet<u32> = self.pending_frees.iter().flat_map(|p| p.waits.iter().map(|&(c, _)| c)).collect();
+        let mut observed = BTreeMap::new();
+        for ctx in ctxs {
+            if self.contexts.contains(&ctx) {
+                let obs = read_retired_timestamp(&self.fd, ctx)?;
+                self.record_retirement(ctx, obs);
+                observed.insert(ctx, obs);
+            }
+        }
+        let contexts = &self.contexts;
+        let retired = |p: &PendingFree| {
+            p.waits.iter().all(|&(c, ts)| {
+                !contexts.contains(&c) || observed.get(&c).is_some_and(|&o| timestamp_reached(o, ts))
+            })
+        };
+        let (done, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_frees).into_iter().partition(retired);
+        self.pending_frees = held;
+        let mut result = Ok(());
+        for p in done {
+            let freed = self.finish_free(p);
+            if result.is_ok() {
+                result = freed;
+            }
+        }
+        result?;
         let mut i = 0;
         while i < self.pending_frees.len() {
             let p = &self.pending_frees[i];
             let must = self.pending_bytes > PENDING_FREE_BYTES
                 || reuse.zip(p.gpuaddr).is_some_and(|((at, n), g)| overlaps(at, n, g, p.bytes as u64));
-            let waits = p.waits.clone();
-            if self.waits_retired(&waits, if must { IDLE_WAIT_NS } else { 0 })? {
-                let p = self.pending_frees.swap_remove(i);
-                self.finish_free(p)?;
-            } else if must {
-                return Err(io::Error::from_raw_os_error(libc::EBUSY));
-            } else {
+            if !must {
                 i += 1;
+                continue;
             }
+            let waits = p.waits.clone();
+            if !self.waits_retired(&waits, IDLE_WAIT_NS)? {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
+            let p = self.pending_frees.remove(i);
+            self.finish_free(p)?;
         }
         Ok(())
     }
