@@ -1,0 +1,59 @@
+From 1dfa362fe60c6789a73e5a1bed26bdc2942149b0 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 08:14:14 +0530
+Subject: [PATCH] v2: NATIVE_METAL_LOG_DISPATCH logs distinct compute
+ dispatches to the unified log
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 35 +++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2930c4d..8f57064 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -33226,6 +33226,41 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         }
+         return;
+     }
++    // NATIVE_METAL_LOG_DISPATCH=1: each distinct (kernel, grid, threadgroup, non-uniform size) once a process to the
++    // unified log (`nm-dispatch`, up to 512), so `oneios-tool phone pull-log` shows which kernels a daemon runs and how.
++    static const BOOL sLogDispatch = []() -> BOOL {
++        const char *e = getenv("NATIVE_METAL_LOG_DISPATCH");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    if (__builtin_expect(sLogDispatch, 0)) {
++        NSString *fnName = _pipeline->_function ? _pipeline->_function->_name : nil;
++        uint64_t h = 1469598103934665603ULL ^ (uint64_t)fnName.hash;
++        const uint64_t parts[9] = {threadgroupsPerGrid.width, threadgroupsPerGrid.height, threadgroupsPerGrid.depth,
++                                   threadsPerThreadgroup.width, threadsPerThreadgroup.height,
++                                   threadsPerThreadgroup.depth, nonUniformThreads.width, nonUniformThreads.height,
++                                   indirectBuf ? 1u : 0u};
++        for (uint64_t p : parts) h = (h ^ p) * 1099511628211ULL;
++        static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
++        static uint64_t sSeen[512];
++        static uint32_t sCount = 0;
++        BOOL fresh = NO;
++        os_unfair_lock_lock(&sLock);
++        BOOL seen = NO;
++        for (uint32_t i = 0; i < sCount && !seen; ++i) seen = (sSeen[i] == h);
++        if (!seen && sCount < 512u) {
++            sSeen[sCount++] = h;
++            fresh = YES;
++        }
++        os_unfair_lock_unlock(&sLock);
++        if (fresh) {
++            os_log(nm_v2_os_log(), "nm-dispatch fn=%{public}s grid=(%lu,%lu,%lu) tpg=(%lu,%lu,%lu) threads=(%lu,%lu) "
++                   "indirect=%d", fnName ? fnName.UTF8String : "<unnamed>", (unsigned long)threadgroupsPerGrid.width,
++                   (unsigned long)threadgroupsPerGrid.height, (unsigned long)threadgroupsPerGrid.depth,
++                   (unsigned long)threadsPerThreadgroup.width, (unsigned long)threadsPerThreadgroup.height,
++                   (unsigned long)threadsPerThreadgroup.depth, (unsigned long)nonUniformThreads.width,
++                   (unsigned long)nonUniformThreads.height, indirectBuf ? 1 : 0);
++        }
++    }
+     // A threadgroup with no threads in a dimension runs nothing; one over A740's local size (1024 x 1024 x 64,
+     // 1024 threads) is undefined in Metal. Either way drop this dispatch alone: handing it on fails the whole
+     // command buffer in the emitter, and with it every draw encoded beside it. Name the first few.
+-- 
+2.56.1.windows.2
+

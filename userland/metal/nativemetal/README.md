@@ -137,6 +137,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 35. `0035-tex-layout-unified-log.patch`: with `NATIVE_METAL_LOG_TEX_LAYOUT=1`, textures 1024 px or more on a side
    also go to the unified log (`nm-tex-lay`, each distinct shape once, up to 512 shapes a process), read back by
    `oneios-tool phone pull-log`.
+36. `0036-dispatch-log.patch`: `NATIVE_METAL_LOG_DISPATCH=1` logs each distinct compute dispatch (kernel, grid,
+   threadgroup, non-uniform size) once a process to the unified log (`nm-dispatch`, up to 512).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
