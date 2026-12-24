@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onebridges::brightness::{self, AlsSample, Bright, FULL as BRIGHT_FULL};
@@ -317,6 +317,13 @@ fn remove_non_symlink(path: &str) {
 /// `SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MAX (0x40)`.
 /// Touches only `util_max`, leaving `policy`, `nice`, and `util_min` untouched.
 const UCLAMP_MAX_ONLY: u64 = 0x08 | 0x10 | 0x40;
+/// `SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX`.
+/// Required when lowering `util_max` below a thread's current `util_min` (otherwise Linux rejects with `EINVAL`).
+const UCLAMP_MIN_AND_MAX: u64 = 0x08 | 0x10 | 0x20 | 0x40;
+/// Mandatory Android takeover battery safeguard threshold: `55.0 °C` in tenths of a degree C.
+pub const BATTERY_SAFEGUARD_DECI_C: i32 = 550;
+/// Latched 60% CPU utilization ceiling (`round(0.60 * 1024) = 614`) held across session threads until return.
+pub const BATTERY_SAFEGUARD_UCLAMP_MAX: u32 = 614;
 /// Minimum spacing between descendant refreshes while sustained thermal pressure stays at the same level.
 const BG_BACKOFF_REFRESH_NS: u64 = 30_000_000_000;
 // A native SM-S938 trace went from 60.2 to 103.8 C in one five-second
@@ -472,6 +479,9 @@ impl S25SocBackoff {
     }
 }
 
+/// Callback invoked once to request a safe return to Android/One UI (e.g. `control_link::request_session_return`).
+pub type ReturnCallback = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BgThreadSched {
     tid: i32,
@@ -487,6 +497,7 @@ trait BgSchedOps: Send + Sync {
     fn threads(&self) -> Vec<BgThreadSched>;
     fn read(&self, tid: i32) -> Option<BgThreadSched>;
     fn set_uclamp_max(&self, tid: i32, util_max: u32) -> Result<(), i32>;
+    fn set_uclamp_bounds(&self, tid: i32, util_min: u32, util_max: u32) -> Result<(), i32>;
 }
 
 #[repr(C)]
@@ -617,6 +628,151 @@ impl BgSchedOps for KernelBgSched {
             }
         }
     }
+
+    fn set_uclamp_bounds(&self, tid: i32, util_min: u32, util_max: u32) -> Result<(), i32> {
+        loop {
+            if crate::task::sched_setattr_uclamp(tid, UCLAMP_MIN_AND_MAX, util_min, util_max) == 0 {
+                return Ok(());
+            }
+            let e = xh_core::sys::errno();
+            if e != libc::EINTR {
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Reads the battery temperature (deci-°C) from vendor-neutral Treble `power_supply` sysfs when
+/// `onebridges::thermal` reports `UNKNOWN` (e.g., thermal HAL omitted `BATTERY`).
+fn read_treble_battery_temp_deci(root: &str) -> i32 {
+    let ps_dir = Path::new(root).join("sys/class/power_supply");
+    let Some(bat) = onebridges::hw::treble::discover_power_supplies(&ps_dir).battery else {
+        return UNKNOWN;
+    };
+    let path = ps_dir.join(bat).join("temp");
+    let Ok(bytes) = xh_core::fs::read_bytes(&path, 31) else {
+        return UNKNOWN;
+    };
+    let Ok(v) = String::from_utf8_lossy(&bytes).trim().parse::<i32>() else {
+        return UNKNOWN;
+    };
+    if (-400..=2000).contains(&v) {
+        v
+    } else {
+        UNKNOWN
+    }
+}
+
+/// Mandatory Android takeover battery safeguard (default ON on every device):
+/// whenever battery temperature reaches `>= 55.0 °C` (`550` deci-°C), requests return to One UI
+/// (falling back to `SIGTERM` self in standalone GSI without a session file) and latches a 60%
+/// CPU ceiling (`uclamp.max = 614`, preserving any stricter existing cap) on all session threads
+/// until return, even when the case is cool or another cap is already active.
+struct BatterySafeguard {
+    ops: Box<dyn BgSchedOps>,
+    latched: Arc<AtomicBool>,
+    return_requested: AtomicBool,
+    on_return: Option<ReturnCallback>,
+    fallback_temp: Box<dyn Fn() -> i32 + Send + Sync>,
+    self_term: Box<dyn Fn() + Send + Sync>,
+}
+
+impl BatterySafeguard {
+    fn new_live(latched: Arc<AtomicBool>, on_return: Option<ReturnCallback>) -> Option<Self> {
+        if std::env::var_os("ONEIOS_BATTERY_SAFEGUARD").is_some_and(|v| v == "0") {
+            logi!("ikernel: thermal: battery safeguard: off (explicit ONEIOS_BATTERY_SAFEGUARD=0)");
+            return None;
+        }
+        // SAFETY: getpid has no preconditions.
+        let root = unsafe { libc::getpid() };
+        Some(Self {
+            ops: Box::new(KernelBgSched { root }),
+            latched,
+            return_requested: AtomicBool::new(false),
+            on_return,
+            fallback_temp: Box::new(|| read_treble_battery_temp_deci("/")),
+            self_term: Box::new(|| {
+                // SAFETY: sending SIGTERM to self triggers the supervisor signalfd clean return path.
+                unsafe {
+                    libc::kill(libc::getpid(), libc::SIGTERM);
+                }
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_ops(
+        ops: Box<dyn BgSchedOps>,
+        latched: Arc<AtomicBool>,
+        on_return: Option<ReturnCallback>,
+        fallback_temp: Box<dyn Fn() -> i32 + Send + Sync>,
+        self_term: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self { ops, latched, return_requested: AtomicBool::new(false), on_return, fallback_temp, self_term }
+    }
+
+    fn is_latched(&self) -> bool {
+        self.latched.load(Ordering::Acquire)
+    }
+
+    fn effective_battery_temp(&self, state: &ThermalState) -> i32 {
+        if state.raw.battery != UNKNOWN {
+            state.raw.battery
+        } else {
+            (self.fallback_temp)()
+        }
+    }
+
+    /// Evaluates one thermal sample. Once triggered (`battery >= 55.0 °C`), the return request is sent
+    /// once and the 60% CPU ceiling stays latched for the remainder of the session even if battery
+    /// temperature fluctuates below 55.0 °C or case temperature is cool.
+    fn observe(&self, state: &ThermalState) -> bool {
+        let batt = self.effective_battery_temp(state);
+        if !self.is_latched() {
+            if batt == UNKNOWN || batt < BATTERY_SAFEGUARD_DECI_C {
+                return false;
+            }
+            self.latched.store(true, Ordering::Release);
+            loge!(
+                "ikernel: thermal: BATTERY SAFEGUARD: battery {} >= 55.0 C (case {}, SoC {}): requesting return to \
+                 One UI and latching 60% CPU ceiling (uclamp.max {})",
+                format_deci(batt),
+                format_deci(state.raw.skin),
+                format_deci(state.raw.soc),
+                BATTERY_SAFEGUARD_UCLAMP_MAX
+            );
+            if !self.return_requested.swap(true, Ordering::AcqRel) {
+                match &self.on_return {
+                    Some(cb) => {
+                        if let Err(e) = cb() {
+                            loge!("ikernel: thermal: battery safeguard return request failed ({e}); sending SIGTERM");
+                            (self.self_term)();
+                        }
+                    }
+                    None => (self.self_term)(),
+                }
+            }
+        }
+        self.enforce_latched();
+        true
+    }
+
+    /// Clamps every session descendant thread to at most `BATTERY_SAFEGUARD_UCLAMP_MAX` (614 = 60%),
+    /// preserving any stricter ceiling already active on a thread and lowering `util_min <= target`
+    /// atomically so Linux never rejects the clamp with `EINVAL`.
+    fn enforce_latched(&self) -> usize {
+        let mut clamped = 0usize;
+        for t in self.ops.threads() {
+            let target = BATTERY_SAFEGUARD_UCLAMP_MAX.min(t.util_max);
+            let target_min = t.util_min.min(target);
+            if (t.util_max > target || t.util_min > target)
+                && self.ops.set_uclamp_bounds(t.tid, target_min, target).is_ok()
+            {
+                clamped += 1;
+            }
+        }
+        clamped
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -660,11 +816,12 @@ impl Default for BgBackoffState {
 /// `NOMINAL`/`LIGHT` and complete restoration on cooldown or session exit.
 struct BgThermalBackoff {
     ops: Box<dyn BgSchedOps>,
+    battery_latched: Arc<AtomicBool>,
     st: Mutex<BgBackoffState>,
 }
 
 impl BgThermalBackoff {
-    fn new_live() -> Option<Self> {
+    fn new_live(battery_latched: Arc<AtomicBool>) -> Option<Self> {
         if std::env::var_os("ONEIOS_THERMAL_BG_CAP").is_some_and(|v| v == "0") {
             logi!("ikernel: thermal: bg backoff: off (ONEIOS_THERMAL_BG_CAP=0)");
             return None;
@@ -679,19 +836,36 @@ impl BgThermalBackoff {
                 BOOT_BG_PACE_WINDOW_NS / 1_000_000_000
             );
         }
-        Some(Self::with_ops_and_boot_cap(Box::new(KernelBgSched { root }), boot_cap))
+        Some(Self::with_ops_and_boot_cap_and_latch(Box::new(KernelBgSched { root }), boot_cap, battery_latched))
     }
 
     #[cfg(test)]
     fn with_ops(ops: Box<dyn BgSchedOps>) -> Self {
-        Self::with_ops_and_boot_cap(ops, None)
+        Self::with_ops_and_boot_cap_and_latch(ops, None, Arc::new(AtomicBool::new(false)))
     }
 
+    #[cfg(test)]
     fn with_ops_and_boot_cap(ops: Box<dyn BgSchedOps>, boot_init_cap: Option<u32>) -> Self {
-        Self { ops, st: Mutex::new(BgBackoffState { boot_init_cap, ..BgBackoffState::default() }) }
+        Self::with_ops_and_boot_cap_and_latch(ops, boot_init_cap, Arc::new(AtomicBool::new(false)))
+    }
+
+    #[cfg(test)]
+    fn with_ops_and_latch(ops: Box<dyn BgSchedOps>, battery_latched: Arc<AtomicBool>) -> Self {
+        Self::with_ops_and_boot_cap_and_latch(ops, None, battery_latched)
+    }
+
+    fn with_ops_and_boot_cap_and_latch(
+        ops: Box<dyn BgSchedOps>,
+        boot_init_cap: Option<u32>,
+        battery_latched: Arc<AtomicBool>,
+    ) -> Self {
+        Self { ops, battery_latched, st: Mutex::new(BgBackoffState { boot_init_cap, ..BgBackoffState::default() }) }
     }
 
     fn lift_boot_cap_locked(&self, st: &mut BgBackoffState) -> usize {
+        if self.battery_latched.load(Ordering::Acquire) {
+            return 0;
+        }
         let Some(boot_cap) = st.boot_init_cap else { return 0 };
         let mut lifted = 0usize;
         for t in self.ops.threads() {
@@ -711,25 +885,36 @@ impl BgThermalBackoff {
         lifted
     }
 
-    fn restore_locked(&self, st: &mut BgBackoffState) -> usize {
+    fn restore_locked(&self, st: &mut BgBackoffState, final_stop: bool) -> usize {
         let was_active = st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty();
         let boot_cap = st.boot_init_cap;
+        let latched = !final_stop && self.battery_latched.load(Ordering::Acquire);
         let mut restored = 0usize;
         for (tid, cap) in std::mem::take(&mut st.applied) {
-            let target = if boot_cap.is_some_and(|b| cap.before == b) { UCLAMP_MAX_UNBOUNDED } else { cap.before };
+            let base = if boot_cap.is_some_and(|b| cap.before == b) { UCLAMP_MAX_UNBOUNDED } else { cap.before };
+            // While the 55 C battery safeguard is latched, never lift any thread above the 60% ceiling.
+            let target = if latched { base.min(BATTERY_SAFEGUARD_UCLAMP_MAX) } else { base };
             // Only restore threads whose uclamp.max is still the ceiling we applied.
-            if self.ops.read(tid).is_some_and(|t| t.util_max == cap.applied)
-                && self.ops.set_uclamp_max(tid, target).is_ok()
-            {
-                restored += 1;
+            if self.ops.read(tid).is_some_and(|t| t.util_max == cap.applied) {
+                let ok = if target < UCLAMP_MAX_UNBOUNDED {
+                    self.ops
+                        .read(tid)
+                        .is_some_and(|t| self.ops.set_uclamp_bounds(tid, t.util_min.min(target), target).is_ok())
+                } else {
+                    self.ops.set_uclamp_max(tid, target).is_ok()
+                };
+                if ok {
+                    restored += 1;
+                }
             }
         }
-        st.active_ceiling = UCLAMP_MAX_UNBOUNDED;
+        st.active_ceiling = if latched { BATTERY_SAFEGUARD_UCLAMP_MAX } else { UCLAMP_MAX_UNBOUNDED };
+        st.active_bg_only = false;
         st.last_scan_ns = 0;
         if was_active {
             logi!("ikernel: thermal: bg backoff off (restored {} thread(s) to previous uclamp.max)", restored);
         }
-        if !st.boot_cap_lifted && boot_cap.is_some() {
+        if !latched && !st.boot_cap_lifted && boot_cap.is_some() {
             let lifted = self.lift_boot_cap_locked(st);
             st.boot_cap_lifted = true;
             if lifted > 0 {
@@ -749,9 +934,11 @@ impl BgThermalBackoff {
         if st.disabled {
             return;
         }
-        // Once the initial boot window ends, lift the inherited boot uclamp.max (480 -> 1024) on all descendants
-        // so foreground/UI/GPU/apps run 100% unbounded, plus one follow-up sweep 2 s later for any mid-lift forks.
-        if !in_boot && st.boot_init_cap.is_some() {
+        let latched = self.battery_latched.load(Ordering::Acquire);
+        // Once the initial boot window ends (and battery safeguard is not latched), lift the inherited boot
+        // uclamp.max (480 -> 1024) on all descendants so foreground/UI/GPU/apps run 100% unbounded, plus one
+        // follow-up sweep 2 s later for any mid-lift forks.
+        if !latched && !in_boot && st.boot_init_cap.is_some() {
             if !st.boot_cap_lifted {
                 let lifted = self.lift_boot_cap_locked(&mut st);
                 st.boot_cap_lifted = true;
@@ -768,28 +955,30 @@ impl BgThermalBackoff {
                 }
             }
         }
+        let ceiling = if latched { ceiling.min(BATTERY_SAFEGUARD_UCLAMP_MAX) } else { ceiling };
         if ceiling >= UCLAMP_MAX_UNBOUNDED {
             if st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty() {
-                let was_active = st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty();
-                let boot_cap = st.boot_init_cap;
-                let mut restored = 0usize;
-                for (tid, cap) in std::mem::take(&mut st.applied) {
-                    let target = if !in_boot && boot_cap.is_some_and(|b| cap.before == b) {
-                        UCLAMP_MAX_UNBOUNDED
-                    } else {
-                        cap.before
-                    };
-                    if self.ops.read(tid).is_some_and(|t| t.util_max == cap.applied)
-                        && self.ops.set_uclamp_max(tid, target).is_ok()
-                    {
-                        restored += 1;
+                if in_boot {
+                    let was_active = st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty();
+                    let mut restored = 0usize;
+                    for (tid, cap) in std::mem::take(&mut st.applied) {
+                        if self.ops.read(tid).is_some_and(|t| t.util_max == cap.applied)
+                            && self.ops.set_uclamp_max(tid, cap.before).is_ok()
+                        {
+                            restored += 1;
+                        }
                     }
-                }
-                st.active_ceiling = UCLAMP_MAX_UNBOUNDED;
-                st.active_bg_only = false;
-                st.last_scan_ns = 0;
-                if was_active {
-                    logi!("ikernel: thermal: bg backoff off (restored {} thread(s) to previous uclamp.max)", restored);
+                    st.active_ceiling = UCLAMP_MAX_UNBOUNDED;
+                    st.active_bg_only = false;
+                    st.last_scan_ns = 0;
+                    if was_active {
+                        logi!(
+                            "ikernel: thermal: bg backoff off (restored {} thread(s) to previous uclamp.max)",
+                            restored
+                        );
+                    }
+                } else {
+                    self.restore_locked(&mut st, false);
                 }
             }
             return;
@@ -824,9 +1013,17 @@ impl BgThermalBackoff {
                     in_boot,
                 )
             };
-            let target = if eligible { ceiling.min(before) } else { before };
+            let mut target = if eligible { ceiling.min(before) } else { before };
+            if latched {
+                target = target.min(BATTERY_SAFEGUARD_UCLAMP_MAX);
+            }
             if t.util_max != target {
-                match self.ops.set_uclamp_max(t.tid, target) {
+                let res = if latched && t.util_min > target {
+                    self.ops.set_uclamp_bounds(t.tid, target, target)
+                } else {
+                    self.ops.set_uclamp_max(t.tid, target)
+                };
+                match res {
                     Ok(()) => {}
                     Err(e @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP | libc::EINVAL)) => {
                         loge!("ikernel: thermal: bg backoff disabled (sched_setattr uclamp.max errno {})", e);
@@ -834,7 +1031,7 @@ impl BgThermalBackoff {
                         for (tid, cap) in prev_applied {
                             st.applied.entry(tid).or_insert(cap);
                         }
-                        self.restore_locked(&mut st);
+                        self.restore_locked(&mut st, false);
                         st.disabled = true;
                         return;
                     }
@@ -868,7 +1065,7 @@ impl BgThermalBackoff {
 
     fn restore(&self) -> usize {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
-        self.restore_locked(&mut st)
+        self.restore_locked(&mut st, true)
     }
 }
 
@@ -998,12 +1195,18 @@ fn bg_worker(bg: BgThermalBackoff, s25_ultra: bool, proactive: bool) -> (onebrid
 }
 
 /// Configuration for [`ThermalAlsLink`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ThermalConfig {
     /// Use the surface and cell sensors for the guest enclosure alert on SM-S928.
     pub case_first: bool,
     /// Model or board identifies a Galaxy S25 Ultra.
     pub s25_ultra: bool,
+    /// Session runs in Android takeover (`SessionMode::Takeover`), enabling the mandatory 55 °C battery safeguard.
+    pub takeover: bool,
+    /// Mandatory 55 °C battery safeguard in Android takeover (default ON; never disabled in device defaults).
+    pub battery_safeguard: bool,
+    /// Optional return callback invoked when the 55 °C battery safeguard triggers (standalone GSI falls back to SIGTERM).
+    pub on_return: Option<ReturnCallback>,
     /// Optional status file (e.g. `<scratch>/thermal.level`) updated with Apple's thermal pressure level (`0..50`).
     pub pressure_file: Option<String>,
     /// Optional guest-visible mirror inside `<ikernel-root>` (e.g. `private/var/oneios/run/thermal.level`).
@@ -1024,11 +1227,33 @@ pub struct ThermalConfig {
     pub kgsl: Option<Arc<KgslBoost>>,
 }
 
+impl std::fmt::Debug for ThermalConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThermalConfig")
+            .field("case_first", &self.case_first)
+            .field("s25_ultra", &self.s25_ultra)
+            .field("takeover", &self.takeover)
+            .field("battery_safeguard", &self.battery_safeguard)
+            .field("on_return", &self.on_return.is_some())
+            .field("pressure_file", &self.pressure_file)
+            .field("guest_pressure_file", &self.guest_pressure_file)
+            .field("emit_als_wire", &self.emit_als_wire)
+            .field("auto_brightness", &self.auto_brightness)
+            .field("cap_dwell_ms", &self.cap_dwell_ms)
+            .field("bg_backoff", &self.bg_backoff)
+            .field("control", &self.control)
+            .finish()
+    }
+}
+
 impl Default for ThermalConfig {
     fn default() -> Self {
         Self {
             case_first: false,
             s25_ultra: false,
+            takeover: false,
+            battery_safeguard: true,
+            on_return: None,
             pressure_file: None,
             guest_pressure_file: None,
             emit_als_wire: true,
@@ -1158,6 +1383,12 @@ impl ThermalAlsLink {
         let level = Arc::new(AtomicU32::new(NOMINAL));
         let last_millilux = Arc::new(AtomicU32::new(0));
         let mut bg_backoff = None;
+        let battery_latched = Arc::new(AtomicBool::new(false));
+        let safeguard = if cfg.takeover && cfg.battery_safeguard && thermal.is_some() {
+            BatterySafeguard::new_live(battery_latched.clone(), cfg.on_return.clone()).map(Arc::new)
+        } else {
+            None
+        };
 
         if let Some(t) = &thermal {
             let init = t.get();
@@ -1172,7 +1403,7 @@ impl ThermalAlsLink {
             }
             let mut bg_cb = None;
             let mut fast_bg_cb = None;
-            if let Some(bg) = cfg.bg_backoff.then(BgThermalBackoff::new_live).flatten() {
+            if let Some(bg) = cfg.bg_backoff.then(|| BgThermalBackoff::new_live(battery_latched.clone())).flatten() {
                 let fast = cfg.fast_soc();
                 let (sample, task) = bg_worker(bg, cfg.s25_ultra, fast);
                 bg_backoff = Some(task);
@@ -1183,6 +1414,9 @@ impl ThermalAlsLink {
                     bg_cb = Some(sample);
                 }
             }
+            if let Some(sg) = &safeguard {
+                sg.observe(&init);
+            }
             logi!("ikernel: {}", format_snapshot(&init));
             if let Some(kgsl) = &cfg.kgsl {
                 push_kgsl_thermal(kgsl, &init);
@@ -1191,12 +1425,16 @@ impl ThermalAlsLink {
                 publish_control(control, &init, init_lvl);
             }
 
-            if fast_bg_cb.is_some() || cfg.kgsl.is_some() || cfg.control.is_some() {
+            if fast_bg_cb.is_some() || safeguard.is_some() || cfg.kgsl.is_some() || cfg.control.is_some() {
+                let sg_sample = safeguard.clone();
                 let kgsl_sample = cfg.kgsl.clone();
                 let control_sample = cfg.control.clone();
                 t.on_sample(Some(Arc::new(move |st: &ThermalState| {
                     if let Some(bg) = &fast_bg_cb {
                         bg(st);
+                    }
+                    if let Some(sg) = &sg_sample {
+                        sg.observe(st);
                     }
                     if let Some(kgsl) = &kgsl_sample {
                         push_kgsl_thermal(kgsl, st);
@@ -1211,6 +1449,7 @@ impl ThermalAlsLink {
             let file_cb = cfg.pressure_file.clone();
             let guest_file_cb = cfg.guest_pressure_file.clone();
             let control_cb = cfg.control.clone();
+            let sg_report = safeguard.clone();
             t.on_report(Some(Arc::new(move |st: &ThermalState| {
                 let lvl = pressure_level(st, case_first);
                 let prev = level_cb.swap(lvl, Ordering::Relaxed);
@@ -1231,6 +1470,9 @@ impl ThermalAlsLink {
                 }
                 if let Some(bg) = &bg_cb {
                     bg(st);
+                }
+                if let Some(sg) = &sg_report {
+                    sg.observe(st);
                 }
                 if let Some(control) = &control_cb {
                     publish_control(control, st, lvl);
@@ -1443,6 +1685,7 @@ mod tests {
                 bg_backoff: false,
                 control: None,
                 kgsl: None,
+                ..ThermalConfig::default()
             },
         );
 
@@ -1625,6 +1868,18 @@ mod tests {
             t.util_max = util_max;
             Ok(())
         }
+
+        fn set_uclamp_bounds(&self, tid: i32, util_min: u32, util_max: u32) -> Result<(), i32> {
+            if let Some(err) = self.0.fail_errno {
+                return Err(err);
+            }
+            self.0.set_calls.lock().unwrap().push((tid, util_max));
+            let mut guard = self.0.threads.lock().unwrap();
+            let t = guard.iter_mut().find(|t| t.tid == tid).ok_or(libc::ESRCH)?;
+            t.util_min = util_min;
+            t.util_max = util_max;
+            Ok(())
+        }
     }
 
     #[test]
@@ -1762,6 +2017,9 @@ mod tests {
             }
             fn set_uclamp_max(&self, tid: i32, max: u32) -> Result<(), i32> {
                 self.inner.set_uclamp_max(tid, max)
+            }
+            fn set_uclamp_bounds(&self, tid: i32, util_min: u32, util_max: u32) -> Result<(), i32> {
+                self.inner.set_uclamp_bounds(tid, util_min, util_max)
             }
         }
         let ops = FakeBgOps::new(
@@ -2161,5 +2419,143 @@ mod tests {
         observe(550, 52);
         assert_eq!(ops.util_max_of(504), 1024);
         assert_eq!(ops.util_max_of(505), 1024);
+    }
+
+    #[test]
+    fn battery_safeguard_55c_default_return_and_latched_60pct_cap() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Default ThermalConfig keeps battery_safeguard enabled.
+        assert!(ThermalConfig::default().battery_safeguard);
+
+        let ops = FakeBgOps::new(
+            vec![
+                // Foreground compositor boosted with uclamp.min = 768 (above 614) and unbounded max.
+                BgThreadSched {
+                    tid: 10,
+                    policy: 0,
+                    nice: -8,
+                    util_min: 768,
+                    util_max: 1024,
+                    proc_comm: "backboardd".into(),
+                    thread_comm: String::new(),
+                },
+                // GPU host unbounded.
+                BgThreadSched {
+                    tid: 11,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "ikernel-gpuhost".into(),
+                    thread_comm: String::new(),
+                },
+                // Background daemon already under a stricter cap (320 < 614).
+                BgThreadSched {
+                    tid: 12,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 320,
+                    proc_comm: "searchd".into(),
+                    thread_comm: String::new(),
+                },
+            ],
+            false,
+        );
+
+        let latched = Arc::new(AtomicBool::new(false));
+        let returns = Arc::new(AtomicUsize::new(0));
+        let terms = Arc::new(AtomicUsize::new(0));
+        let ret_cb: ReturnCallback = {
+            let returns = returns.clone();
+            Arc::new(move || {
+                returns.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+        };
+        let term_cb = {
+            let terms = terms.clone();
+            Box::new(move || {
+                terms.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+
+        let backoff = BgThermalBackoff::with_ops_and_latch(Box::new(SharedBgOps(ops.clone())), latched.clone());
+        let sg = BatterySafeguard::with_ops(
+            Box::new(SharedBgOps(ops.clone())),
+            latched.clone(),
+            Some(ret_cb),
+            Box::new(|| UNKNOWN),
+            term_cb,
+        );
+
+        let state_with = |skin: i32, soc: i32, battery: i32| ThermalState {
+            raw: Raw { skin, soc, battery, ..Raw::default() },
+            ..ThermalState::default()
+        };
+
+        // (c) Below 55.0 C (54.9 C) does not trigger return or latch the 60% ceiling.
+        assert!(!sg.observe(&state_with(300, 450, 549)));
+        assert!(!sg.is_latched());
+        assert_eq!(returns.load(Ordering::Relaxed), 0);
+        assert_eq!(terms.load(Ordering::Relaxed), 0);
+        assert_eq!(ops.util_max_of(10), 1024);
+        assert_eq!(ops.util_max_of(11), 1024);
+        assert_eq!(ops.util_max_of(12), 320);
+
+        // (a) Battery >= 55.0 C triggers return and latches 60% cap (614) even when case is cool (30.0 C)
+        // and another stricter cap (320 on tid 12) is already active.
+        assert!(sg.observe(&state_with(300, 450, BATTERY_SAFEGUARD_DECI_C)));
+        assert!(sg.is_latched());
+        assert_eq!(returns.load(Ordering::Relaxed), 1);
+        assert_eq!(terms.load(Ordering::Relaxed), 0);
+        assert_eq!(ops.util_max_of(10), BATTERY_SAFEGUARD_UCLAMP_MAX);
+        assert_eq!(
+            ops.threads.lock().unwrap().iter().find(|t| t.tid == 10).unwrap().util_min,
+            BATTERY_SAFEGUARD_UCLAMP_MAX
+        );
+        assert_eq!(ops.util_max_of(11), BATTERY_SAFEGUARD_UCLAMP_MAX);
+        assert_eq!(ops.util_max_of(12), 320, "existing stricter cap must never be loosened");
+
+        // (b) Latch holds even if battery temp fluctuates below 55.0 C, newly spawned threads are clamped,
+        // BgThermalBackoff cooldown cannot lift threads above 614, and return is requested only once.
+        ops.threads.lock().unwrap().push(BgThreadSched {
+            tid: 13,
+            policy: 0,
+            nice: -4,
+            util_min: 512,
+            util_max: 1024,
+            proc_comm: "MobileSafari".into(),
+            thread_comm: String::new(),
+        });
+        assert!(sg.observe(&state_with(290, 400, 510)));
+        assert!(sg.is_latched());
+        assert_eq!(returns.load(Ordering::Relaxed), 1, "return request is one-shot");
+        assert_eq!(ops.util_max_of(13), BATTERY_SAFEGUARD_UCLAMP_MAX);
+
+        // Even when BgThermalBackoff sees NOMINAL cooldown, latched 60% ceiling holds.
+        backoff.update(NOMINAL, 50_000_000_000);
+        assert_eq!(ops.util_max_of(10), BATTERY_SAFEGUARD_UCLAMP_MAX);
+        assert_eq!(ops.util_max_of(11), BATTERY_SAFEGUARD_UCLAMP_MAX);
+        assert_eq!(ops.util_max_of(12), 320);
+
+        // Standalone GSI without a session return hook falls back to SIGTERM self and still reads Treble battery temp.
+        let gsi_terms = Arc::new(AtomicUsize::new(0));
+        let gsi_sg = BatterySafeguard::with_ops(
+            Box::new(SharedBgOps(ops.clone())),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Box::new(|| 560),
+            {
+                let gsi_terms = gsi_terms.clone();
+                Box::new(move || {
+                    gsi_terms.fetch_add(1, Ordering::Relaxed);
+                })
+            },
+        );
+        assert!(gsi_sg.observe(&state_with(310, 450, UNKNOWN)));
+        assert!(gsi_sg.is_latched());
+        assert_eq!(gsi_terms.load(Ordering::Relaxed), 1);
     }
 }
