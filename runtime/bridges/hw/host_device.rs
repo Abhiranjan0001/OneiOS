@@ -1036,8 +1036,11 @@ static TABLE: [HostDevice; 23] = [
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
-    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550 / Adreno 740). Experimental profile-only entry (not phone-booted);
-    // QHD+ 1440x3088@120 panel and S Pen digitizer, takeover: false until phone-verified.
+    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550 / Adreno 740), profiles/host-galaxy-s23-ultra-sm8550.toml, issue #531.
+    // [F] SM-S918U1 (dm3q, Android 17 S918U1UEU8GZIF, kernel 5.15.197-android13, 1440x3088@120 Hz QHD+ panel, S Pen)
+    // booted iOS 27.3 (24C69) in iKernel (runtime 0.1.114) with Home Screen, display, touch, and hardware GPU
+    // acceleration verified at 120 Hz. Keep takeover: false until post-0.1.114 App Store stability and clean return
+    // to One UI are confirmed.
     HostDevice {
         name: "galaxy-s23-ultra",
         label: "Galaxy S23 Ultra (SM-S918, SM8550)",
@@ -1705,5 +1708,15 @@ mod tests {
         // Conflicting SoC with r13s codename must also not select galaxy-s25-fe.
         let mixed = host_match(&facts("SM-S731B", "r13s", "s5e8855", "s5e8855")).map(|(r, _)| r.name);
         assert_ne!(mixed, Some("galaxy-s25-fe"));
+    }
+
+    #[test]
+    fn s23_ultra_matches_and_keeps_takeover_off() {
+        let (row, why) = host_match(&facts("SM-S918U1", "dm3q", "kalama", "SM8550")).expect("S23 Ultra must match");
+        assert_eq!(row.name, "galaxy-s23-ultra");
+        assert_eq!(why, "ro.product.model=SM-S918U1");
+        assert!(!row.takeover);
+        assert!(row.config.contains(&"panel-fallback=1440x3088@120"));
+        assert!(row.config.contains(&"pen=auto"));
     }
 }

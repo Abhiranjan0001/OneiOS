@@ -111,7 +111,8 @@ fn device_note(name: &str) -> Option<&'static str> {
         "galaxy-s25-plus" => Some("On the Galaxy S25+ this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25-plus host row (1440x3120@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25+ here. A return that fails restarts the phone into One UI."),
         "galaxy-s25" => Some("On the Galaxy S25 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25 host row (1080x2340@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25 here. A return that fails restarts the phone into One UI."),
         "galaxy-flip6" => Some("Galaxy Z Flip6 is an experimental hosted profile (1080x2640@120 main-panel fallback). An iOS boot, main-panel touch and in-place return to One UI are not verified. The cover screen and takeover are not supported."),
-        "galaxy-s23" => Some("On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550 — the S23+ and S23 Ultra have no OneiOS host row yet); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI."),
+        "galaxy-s23" => Some("On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550; the S23+ and S23 Ultra use their own galaxy-s23-plus and galaxy-s23-ultra host rows); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI."),
+        "galaxy-s23-ultra" => Some("On the Galaxy S23 Ultra (SM-S918 / dm3q, SM8550, 1440x3088@120 fallback), a report on SM-S918U1 (issue #531) booted iOS 27.3 (24C69) in iKernel with Home Screen, display, touch, and hardware GPU acceleration verified at 120 Hz. Post-0.1.114 App Store stability and clean in-place return to One UI are still being confirmed, so this profile stays experimental. A return that fails restarts the phone into One UI."),
         "galaxy-s22-plus" => Some("The Snapdragon Galaxy S22+ (SM-S906 / g0q / SM8450) has an experimental hosted-only profile. Boot and graphics are unverified on hardware; takeover is not supported."),
         "galaxy-s26" | "galaxy-s26-exynos" => Some("On the Galaxy S26 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s26 / galaxy-s26-exynos host row (1080x2340@120 fallback); another fork reports a session and a return in place on the SC-51G, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S26 here. A return that fails restarts the phone into One UI."),
         "galaxy-s24-exynos" => Some("Experimental iKernel profile for SM-S921B (e1s / s5e9945), offering iOS 27.3 (24C69) and 27.2.1 (24B156). A contributor reported Home Screen, touch and in-place return on prior builds including a separate memory-reclaim experiment; this compatibility-only branch has not been phone-tested. Camera remains unverified; hosted XNU stays 2D. A return that fails restarts the phone into One UI."),
@@ -209,6 +210,19 @@ mod tests {
         assert_eq!(s23["takeover"], true);
         assert_eq!(s23["tested"], false);
         assert!(s23["note"].as_str().is_some_and(|n| n.contains("Galaxy S23")));
+        assert!(s23["note"].as_str().is_some_and(|n| !n.contains("have no OneiOS host row yet")));
+        let s23_ultra = devices
+            .iter()
+            .find(|d| d["name"] == "galaxy-s23-ultra")
+            .expect("the galaxy-s23-ultra host row is in the manifest");
+        assert_eq!(s23_ultra["models"], json!(["SM-S918"]));
+        assert_eq!(s23_ultra["devices"], json!(["dm3q"]));
+        assert_eq!(s23_ultra["socs"], json!(["SM8550"]));
+        assert_eq!(s23_ultra["platforms"], json!(["kalama"]));
+        assert_eq!(s23_ultra["takeover"], false);
+        assert_eq!(s23_ultra["tested"], false);
+        let note = s23_ultra["note"].as_str().expect("galaxy-s23-ultra note");
+        assert!(note.contains("SM-S918U1") && note.contains("24C69") && note.contains("120 Hz"));
         assert_eq!(v["images"].as_array().unwrap().len(), 4);
         assert_eq!(v["images"][0]["build"], "24C69");
     }
