@@ -1384,6 +1384,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
+    /// `telemetry.json` carries the process-wide pen button state (`pen_link` statics). Tests that change it or
+    /// assert that telemetry stays byte-identical hold this lock so parallel test threads cannot race.
+    static PEN_BUTTON_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn pen_button_state() -> std::sync::MutexGuard<'static, ()> {
+        PEN_BUTTON_STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn sha256_vectors() {
         assert_eq!(sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -1595,6 +1603,7 @@ mod tests {
 
     #[test]
     fn pen_button_request_sets_mapping_and_publishes_it() {
+        let _pen = pen_button_state();
         let fixture = Fixture::new();
         let _link = fixture.start(None);
 
@@ -2030,6 +2039,7 @@ mod tests {
 
     #[test]
     fn control_link_skips_duplicate_thermal_reads_and_unchanged_telemetry_writes() {
+        let _pen = pen_button_state();
         let fixture = Fixture::new();
         let tz0 = fixture.0.join("sys/class/thermal/thermal_zone0");
         fs::create_dir_all(&tz0).unwrap();
