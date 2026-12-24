@@ -1072,3 +1072,6 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   (Home Screen, widgets, dock), and landscape Control Centre draws its glass right (`panel-rot-cc`). Landscape
   Notification Centre drags 63/114/110 fps, flings 112/114/111 (27-45 and 45-60 with the copies); portrait on the same
   boot drags 77/108/111, flings 115/110/106. Patch 0056 makes it the default; `NM_V2_ROT_DIRECT=0` is the off switch.
+- Booted the default (pulls-p35-default, V2 0056, no switch): the landscape panel capture is right; landscape
+  drags 65/104/99 fps, flings 99/110/104; portrait drags 53/95/94, flings 106/108/106 (cold, right after the boot;
+  the first gesture of each set is the slow one, as before).
