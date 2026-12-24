@@ -1,0 +1,203 @@
+From dde901854430049aa0ac162fda1f583c5e549c70 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 21:45:56 +0530
+Subject: [PATCH] metal: measure how much of the landscape shadow each turned
+ copy needs
+
+Each render encoder drawing into a landscape shadow keeps the box its draws can touch (the attachment clipped by the
+viewport and the scissor); a cleared pass counts whole. Each copy takes the box drawn since the last one, and every
+240 copies the mean share of the screen is logged. The copies stay whole: this decides whether copying only that box
+is worth it.
+---
+ .../NativeAdrenoMetalV2.mm                    | 126 ++++++++++++++++++
+ 1 file changed, 126 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index df5fe3a..f6aeb1b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12380,6 +12380,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ // buffer's rotated targets drawn into (copied turned onto their surface at commit).
+ static char kNmV2RotationKey;
+ static char kNmV2RotPendingKey;
++static char kNmV2RotDirtyKey;
+ 
+ @interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
+ @public
+@@ -12488,6 +12489,11 @@ struct NMV2SingleSampleResolveCopy {
+     // for the full command-buffer lifetime; `__unsafe_unretained` avoids 476 ARC store/release
+     // operations per render pass (inspired by ios-on-switch-lmao RenderEncoder slimming).
+     __unsafe_unretained NMV2Texture *_colorAttachments[8];
++    // Landscape shadows only (nm_v2_rot_note_draw): 0 not looked at yet, 1 no shadow attached, 2 a shadow is attachment
++    // `_rotShadowSlot`; the box its draws can touch, [x0,x1) x [y0,y1), is merged into the command buffer's at endEncoding.
++    uint8_t _rotState;
++    uint8_t _rotShadowSlot;
++    uint32_t _rotX0, _rotY0, _rotX1, _rotY1;
+     __unsafe_unretained NMV2Texture *_resolveAttachments[8];
+     __unsafe_unretained NMV2Texture *_depthAttachment;
+     __unsafe_unretained NMV2Texture *_stencilAttachment;
+@@ -34753,6 +34759,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ @end
+ 
++static void nm_v2_rot_note_draw(NMV2RenderCommandEncoder *enc);
++static void nm_v2_rot_end_encoder(NMV2RenderCommandEncoder *enc);
++
+ @implementation NMV2RenderCommandEncoder
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+@@ -35872,6 +35881,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+     NM_CPUPROF_SCOPE(kNmProfDraw);
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
++    if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_relaxed) != 0u, 0)) nm_v2_rot_note_draw(self);
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
+     if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED
+@@ -37364,6 +37374,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             } else if (_pendingIndexedUniform.buf_id && ![self _flushPendingIndexedDraws]) {
+                 return;
+             }
++            if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_relaxed) != 0u, 0)) nm_v2_rot_note_draw(self);
+             NmV2DrawIndexedItem &item = _slots->pendingIndexedDraws[_pendingIndexedDrawCount++];
+             item.primitive_type = pt;
+             item.index_count = (uint32_t)indexCount;
+@@ -37797,6 +37808,7 @@ regularIndexed:
+     if (_pendingIndexedDrawCount > 0u) {
+         (void)[self _flushPendingIndexedDraws];
+     }
++    if (_rotState == 2) nm_v2_rot_end_encoder(self);
+     if (_slots) {
+         if (_ownsSlots) {
+             delete _slots;
+@@ -38915,6 +38927,119 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
+         }
+         [pending addObjectsFromArray:hits];
+     }
++    // A pass that clears its shadow (or leaves it undefined) draws it whole.
++    for (NSUInteger i = 0; i < 8; ++i) {
++        id<MTLTexture> tex = desc.colorAttachments[i].texture;
++        if (![hits containsObject:tex] || desc.colorAttachments[i].loadAction == MTLLoadActionLoad) continue;
++        nm_v2_rot_dirty_merge((NMV2CommandBuffer *)cb, tex, 0, 0, (uint32_t)tex.width, (uint32_t)tex.height);
++    }
++}
++
++// The box a command buffer drew into a landscape shadow since its last copy: kNmV2RotDirtyKey maps the shadow
++// (NSValue of its pointer) to an NSData of four uint32_t, [x0,x1) x [y0,y1) in the shadow's pixels. A shadow with no
++// entry counts as drawn whole. Measured with each copy (nm_v2_rot_dirty_take); the copy itself is still whole.
++static void nm_v2_rot_dirty_merge(NMV2CommandBuffer *cb, id<MTLTexture> shadow, uint32_t x0, uint32_t y0, uint32_t x1,
++                                  uint32_t y1) {
++    if (!cb || !shadow || x1 <= x0 || y1 <= y0) return;
++    @synchronized(cb) {
++        NSMutableDictionary *d = objc_getAssociatedObject(cb, &kNmV2RotDirtyKey);
++        if (!d) {
++            d = [NSMutableDictionary dictionary];
++            objc_setAssociatedObject(cb, &kNmV2RotDirtyKey, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        }
++        NSValue *k = [NSValue valueWithPointer:(__bridge const void *)shadow];
++        uint32_t box[4] = {x0, y0, x1, y1};
++        NSData *old = d[k];
++        if (old.length == sizeof(box)) {
++            const uint32_t *o = (const uint32_t *)old.bytes;
++            box[0] = std::min(box[0], o[0]);
++            box[1] = std::min(box[1], o[1]);
++            box[2] = std::max(box[2], o[2]);
++            box[3] = std::max(box[3], o[3]);
++        }
++        d[k] = [NSData dataWithBytes:box length:sizeof(box)];
++    }
++}
++
++// Takes (and clears) the box drawn into `shadow` since its last copy; NO when there is none (drawn whole).
++static BOOL nm_v2_rot_dirty_take(NMV2CommandBuffer *cb, id<MTLTexture> shadow, uint32_t box[4]) {
++    @synchronized(cb) {
++        NSMutableDictionary *d = objc_getAssociatedObject(cb, &kNmV2RotDirtyKey);
++        NSValue *k = [NSValue valueWithPointer:(__bridge const void *)shadow];
++        NSData *v = d[k];
++        if (v.length != 4 * sizeof(uint32_t)) return NO;
++        memcpy(box, v.bytes, 4 * sizeof(uint32_t));
++        [d removeObjectForKey:k];
++        return YES;
++    }
++}
++
++// A draw of `enc`: when a landscape shadow is one of its attachments, the box the draw can touch (the attachment
++// clipped by the viewport and the scissor) joins the encoder's.
++static void nm_v2_rot_note_draw(NMV2RenderCommandEncoder *enc) {
++    if (enc->_rotState == 1) return;
++    if (enc->_rotState == 0) {
++        enc->_rotState = 1;
++        std::lock_guard<std::mutex> lock(g_nm_v2_rot_mu);
++        for (uint8_t i = 0; i < 8; ++i) {
++            id<MTLTexture> a = enc->_colorAttachments[i];
++            if (!a || ![g_nm_v2_rot_targets objectForKey:a]) continue;
++            enc->_rotState = 2;
++            enc->_rotShadowSlot = i;
++            enc->_rotX0 = enc->_rotY0 = UINT32_MAX;
++            enc->_rotX1 = enc->_rotY1 = 0;
++            break;
++        }
++        if (enc->_rotState != 2) return;
++    }
++    NMV2Texture *t = enc->_colorAttachments[enc->_rotShadowSlot];
++    if (!t || !enc->_slots) return;
++    double bx0 = 0, by0 = 0, bx1 = (double)t->_desc.width, by1 = (double)t->_desc.height;
++    if (enc->_viewportCount == 1u) {
++        const MTLViewport &v = enc->_slots->viewports[0];
++        bx0 = std::max(bx0, std::floor(std::min(v.originX, v.originX + v.width)));
++        bx1 = std::min(bx1, std::ceil(std::max(v.originX, v.originX + v.width)));
++        by0 = std::max(by0, std::floor(std::min(v.originY, v.originY + v.height)));
++        by1 = std::min(by1, std::ceil(std::max(v.originY, v.originY + v.height)));
++    }
++    if (enc->_scissorCount == 1u) {
++        const MTLScissorRect &s = enc->_slots->scissors[0];
++        bx0 = std::max(bx0, (double)s.x);
++        by0 = std::max(by0, (double)s.y);
++        bx1 = std::min(bx1, (double)(s.x + s.width));
++        by1 = std::min(by1, (double)(s.y + s.height));
++    }
++    if (bx1 <= bx0 || by1 <= by0) return;
++    enc->_rotX0 = std::min(enc->_rotX0, (uint32_t)bx0);
++    enc->_rotY0 = std::min(enc->_rotY0, (uint32_t)by0);
++    enc->_rotX1 = std::max(enc->_rotX1, (uint32_t)bx1);
++    enc->_rotY1 = std::max(enc->_rotY1, (uint32_t)by1);
++}
++
++static void nm_v2_rot_end_encoder(NMV2RenderCommandEncoder *enc) {
++    if (enc->_rotState != 2 || enc->_rotX1 <= enc->_rotX0) return;
++    nm_v2_rot_dirty_merge(enc->_cmdBuf, enc->_colorAttachments[enc->_rotShadowSlot], enc->_rotX0, enc->_rotY0,
++                          enc->_rotX1, enc->_rotY1);
++}
++
++// Each copy's share of the shadow drawn since the last one; every 240 copies the mean is logged (the measure for a
++// copy of that box alone).
++static void nm_v2_rot_dirty_measure(NMV2CommandBuffer *cb, id<MTLTexture> shadow, uint32_t w, uint32_t h) {
++    static std::atomic<uint64_t> copies{0}, whole{0}, permille{0};
++    uint32_t box[4];
++    uint64_t pm = 1000;
++    if (nm_v2_rot_dirty_take(cb, shadow, box) && w && h) {
++        pm = (uint64_t)(std::min(box[2], w) - std::min(box[0], w)) * (std::min(box[3], h) - std::min(box[1], h)) * 1000u /
++             ((uint64_t)w * h);
++    }
++    if (pm >= 1000) whole.fetch_add(1, std::memory_order_relaxed);
++    permille.fetch_add(pm, std::memory_order_relaxed);
++    const uint64_t n = copies.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (n % 240u == 0u) {
++        nm_v2_oslog_err("rotated shadow: %llu copies, %llu.%llu%% of the screen drawn between copies on average, %llu whole",
++                        (unsigned long long)n, (unsigned long long)(permille.load() / n / 10),
++                        (unsigned long long)(permille.load() / n % 10), (unsigned long long)whole.load());
++    }
+ }
+ 
+ // Copies one landscape shadow into the panel surface under it (turned back to the panel's layout) in `cb`.
+@@ -38929,6 +39054,7 @@ static BOOL nm_v2_rotated_copy_one(NMV2CommandBuffer *cb, id<MTLTexture> shadowO
+     if (!t) return YES;
+     NMV2Texture *s = (NMV2Texture *)shadowObj;
+     NMV2Texture *d = t->_surface;
++    nm_v2_rot_dirty_measure(cb, shadowObj, (uint32_t)s->_desc.width, (uint32_t)s->_desc.height);
+     std::vector<NMV2CmdPhysAccess> acc;
+     nm_v2_append_texture_accesses(acc, s, NO);
+     nm_v2_append_texture_accesses(acc, d, YES);
+-- 
+2.56.1.windows.2
+

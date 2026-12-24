@@ -198,6 +198,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    draw that samples it (placed just before that pass), not before every pass that does not draw into it: CoreAnimation
    begins about a dozen such passes a frame in landscape, and those full-screen turned copies took 9-10 ms of the GPU's
    14-15 per frame. The old behaviour is `NM_V2_ROT_SYNC_EAGER=1`.
+52. `0052-rot-copy-dirty-measure.patch`: each turned copy of a landscape shadow measures the box drawn into it since the
+   last copy (the draws' attachment clipped by viewport and scissor; a cleared pass counts whole), and every 240 copies
+   the mean share of the screen is logged (`rotated shadow: N copies, ...`). The copies stay whole.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
