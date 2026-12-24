@@ -142,6 +142,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 37. `0037-ios-gmem-1x.patch`: on iOS the A740's single-sample passes may use GMEM by default (the SYSMEM preference
    was on): backboardd's GPU time over the same Tab S9 round fell from 190-195 ms to 132 ms with frames and
    screenshots unchanged. `NATIVE_METAL_PREFER_SYSMEM_1X=1` brings the preference back.
+38. `0038-rot-shadow-tiled.patch`: with `NM_V2_ROT_SHADOW_TILED=1` the landscape shadow is a private TILE6_3 texture
+   (never UBWC) instead of a linear IOSurface texture; the rotation log line names the shadow's layout (`lay=`).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
