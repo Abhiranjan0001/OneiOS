@@ -1281,10 +1281,11 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   If `xcode-27` does not acquire the job within 30 seconds and a Linux iPhoneOS SDK is available (from the private
   `ci-ios-sdk-v1-*` Actions cache, `xtool` on a self-hosted Linux runner, `vars.ONEIOS_IOS_SDK_DIR`, or private
   `secrets.ONEIOS_IOS_SDK_URL`), the queued macOS run is cancelled immediately and `reims` falls back directly on Linux
-  (if no SDK is cached or configured yet, it waits for `xcode-27` once to seed the cache). On Linux it reuses
-  `linux-tool`'s `oneios-tool`, caches Apple `ld64` + `libtapi` from `scripts/setup/ios-toolchain.sh --ld`, and
-  cross-compiles and ad-hoc signs the same `arm64e` Reims bundle and V54 guest helpers, verifying `arm64e` Mach-O
-  linkage via `oneios-tool ios macho-check --sdk`.
+  (if no SDK is cached or configured yet, it waits for `xcode-27` once to seed the cache). Fork and non-owner PRs never
+  schedule onto a self-hosted `ONEIOS_LINUX_IOS_RUNNER` (they stay on GitHub-hosted `ubuntu-24.04`). On Linux it reuses
+  `linux-tool`'s `oneios-tool`, uses a preinstalled `IOS_LD` or caches Apple `ld64` + `libtapi` from
+  `scripts/setup/ios-toolchain.sh --ld`, and cross-compiles and ad-hoc signs the same `arm64e` Reims bundle and V54
+  guest helpers, verifying `arm64e` Mach-O linkage via `oneios-tool ios macho-check --sdk`.
   Ubuntu verifies those hashes after download and again in the unpacked runtime. The native packager restricts the
   five guest paths and verifies the Mach-O types, ad hoc signing identities and service markers. The pinned hosted
   seed excludes Reims.

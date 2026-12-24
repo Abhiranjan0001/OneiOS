@@ -428,8 +428,9 @@ jobs:
     needs: [plan, reims-cache, linux-tool]
     # Try xcode-27 first with a 30s runner-acquisition timeout; if not acquired in 30s or if it
     # fails, cancel the queued macOS run and fall back immediately to Linux iOS cross-compilation.
+    # Never schedule fork or non-owner PRs onto a self-hosted ARC runner.
     if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
-    runs-on: ${{ vars.ONEIOS_LINUX_IOS_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner)) && vars.ONEIOS_LINUX_IOS_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 50
     permissions:
       contents: read
@@ -572,7 +573,7 @@ jobs:
           if [ -z "$cc" ]; then
             need_pkgs+=(clang-19)
           fi
-          if [ ! -x out/ios-toolchain/cctools/bin/ld ]; then
+          if [ ! -x "${IOS_LD:-out/ios-toolchain/cctools/bin/ld}" ]; then
             need_pkgs+=(clang lld cmake ninja-build patchelf libssl-dev uuid-dev libxml2-dev libblocksruntime-dev pkg-config autoconf automake libtool zstd)
           fi
           if [ "${#need_pkgs[@]}" -gt 0 ]; then
@@ -591,7 +592,12 @@ jobs:
           printf 'IOS_CLANG=%s\n' "$cc" >> "$GITHUB_ENV"
       - name: Build Apple ld64 with libtapi for Linux on cache miss
         if: steps.xcode.outputs.used != 'true' && steps.ld64-cache.outputs.cache-hit != 'true'
-        run: scripts/setup/ios-toolchain.sh --ld
+        run: |
+          if [ -x "${IOS_LD:-out/ios-toolchain/cctools/bin/ld}" ]; then
+            echo "Using preinstalled iOS ld64: ${IOS_LD:-out/ios-toolchain/cctools/bin/ld}"
+          else
+            scripts/setup/ios-toolchain.sh --ld
+          fi
       - name: Cross-compile and verify the signed arm64e Reims guest on Linux
         if: steps.xcode.outputs.used != 'true'
         run: |
