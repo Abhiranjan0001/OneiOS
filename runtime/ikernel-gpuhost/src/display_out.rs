@@ -372,6 +372,9 @@ impl DisplayOut {
                     lock: Mutex::new(ScanoutState { reader: std::ptr::null_mut(), failures: 0, dmabuf_failures: 0 }),
                 },
             });
+            if std::env::var_os("IKERNEL_PANEL_COPY").as_deref() != Some("0".as_ref()) {
+                crate::panel_copy::install(ndk, scanout.clone(), width, height, say);
+            }
             scanout.ensure_link();
             return Some(out);
         }

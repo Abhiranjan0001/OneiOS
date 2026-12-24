@@ -34,6 +34,10 @@ pub const METHOD_NOTE: u32 = 18;
 pub const METHOD_SUBMIT_MANIFEST: u32 = 19;
 pub const METHOD_GET_SURFACE_GEN: u32 = 20;
 pub const METHOD_SUBMIT_MANIFEST_FLEX: u32 = 21;
+/// Host-only (iKernel at a swap, never a client): the quarter-turn copy of a display framebuffer to the panel on
+/// the frame's own KGSL context (panel_copy.rs). In: framebuffer handle, its last write fence, swap time (ns),
+/// 24 bytes; out: the copy's fence, 8 bytes.
+pub const METHOD_PANEL_COPY: u32 = 22;
 
 pub const MAX_SUBMIT_BUFFERS: u32 = 128;
 pub const MAX_SCOPED_BUFFERS: u32 = 160;

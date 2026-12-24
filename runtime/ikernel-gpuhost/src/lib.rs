@@ -13,6 +13,7 @@ pub mod native_adreno_backend;
 pub mod native_adreno_kgsl;
 pub mod native_adreno_link;
 pub mod ndk;
+pub mod panel_copy;
 pub mod rgfx;
 pub mod rotblit;
 pub mod rotblit_words;

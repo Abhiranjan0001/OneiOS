@@ -859,3 +859,13 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   `NATIVE_METAL_SRC`) and fails if the words differ. Host-tested only; nothing submits it yet. Next: import the
   panel buffers into the compositor's KGSL context and submit the copy there at SwapEnd (step 2), iKernel's side
   (step 3), boot (step 4).
+- Step 2 (GPU host side, host-tested only): `runtime/ikernel-gpuhost/src/panel_copy.rs` keeps three linear
+  2560x1600 RGBA8 panel buffers (gralloc, the scanout's allocator), made next to the scanout
+  (`IKERNEL_PANEL_COPY=0` makes none; `IKERNEL_PANEL_COPY_TURN=3` turns the other way). Method 22
+  (`METHOD_PANEL_COPY`: framebuffer handle, its last write fence, swap time; out: the copy's fence) takes a free
+  panel buffer (at most 20 ms, and after its display release fence), imports it into the session once
+  (`NativeAdrenoSession::panel_buffer`), and submits the copy on the KGSL context of the frame's last write
+  (`panel_copy`, `KgslBackend::submit_words`: a ring of four host IBs outside the client's addresses), then hands
+  the flip a KGSL timestamp sync_file (`timestamp_fence`). Any refusal answers an error and shows nothing, so the
+  caller shows the frame the old way. Method 22 is for iKernel only: iKernel must not forward it from iOS clients
+  (step 3). 152 GPU host lib tests (7 new: ring, refusals, release fences, the frame's context).

@@ -189,18 +189,26 @@ struct AllocSpec {
     count: usize,
 }
 
-struct BufferSlot {
-    ahb: *mut AHardwareBuffer,
+pub(crate) struct BufferSlot {
+    pub(crate) ahb: *mut AHardwareBuffer,
     anwb: *mut c_void,
-    dmabuf: RawFd,
-    layout: Layout,
+    pub(crate) dmabuf: RawFd,
+    pub(crate) layout: Layout,
     in_use: bool,
 }
 
 unsafe impl Send for BufferSlot {}
 
+impl BufferSlot {
+    /// A slot with no AHardwareBuffer behind it, for other modules' host tests.
+    #[cfg(test)]
+    pub(crate) fn fake(dmabuf: RawFd, layout: Layout) -> Self {
+        BufferSlot { ahb: std::ptr::null_mut(), anwb: std::ptr::null_mut(), dmabuf, layout, in_use: false }
+    }
+}
+
 /// Allocates and frees hardware buffer slots (real `AHardwareBuffer` on Android, injectable mock in host tests).
-trait SlotAllocator: Send + Sync {
+pub(crate) trait SlotAllocator: Send + Sync {
     fn alloc_slot(
         &self,
         width: u32,
@@ -212,8 +220,8 @@ trait SlotAllocator: Send + Sync {
     fn free_slot(&self, slot: BufferSlot);
 }
 
-struct GrallocAllocator {
-    ndk: &'static Ndk,
+pub(crate) struct GrallocAllocator {
+    pub(crate) ndk: &'static Ndk,
 }
 
 impl SlotAllocator for GrallocAllocator {

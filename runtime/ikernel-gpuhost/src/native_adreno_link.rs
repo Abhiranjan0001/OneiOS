@@ -19,8 +19,9 @@ use crate::gpulink;
 use crate::native_adreno::{
     AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, METHOD_BO_ALLOC, METHOD_BO_CPU_MAP,
     METHOD_BO_CPU_UNMAP, METHOD_BO_FREE, METHOD_BO_IMPORT, METHOD_BO_MAP, METHOD_CLOSE_QUEUE, METHOD_CREATE_QUEUE,
-    METHOD_GET_DEVICE_INFO, METHOD_GET_METADATA, METHOD_GET_STATUS, METHOD_GET_TIMESTAMP, METHOD_NOTE, METHOD_QUERY,
-    METHOD_SET_METADATA, METHOD_SET_PRIORITY, METHOD_SUBMIT, METHOD_SUBMIT_MANIFEST_FLEX, METHOD_WAIT_FENCE,
+    METHOD_GET_DEVICE_INFO, METHOD_GET_METADATA, METHOD_GET_STATUS, METHOD_GET_TIMESTAMP, METHOD_NOTE,
+    METHOD_PANEL_COPY, METHOD_QUERY, METHOD_SET_METADATA, METHOD_SET_PRIORITY, METHOD_SUBMIT,
+    METHOD_SUBMIT_MANIFEST_FLEX, METHOD_WAIT_FENCE,
 };
 use crate::native_adreno_backend::{KgslBackend, NativeAdrenoSession};
 use crate::native_adreno_kgsl::recv_fd_msg;
@@ -206,6 +207,7 @@ fn dispatch_method<B: KgslBackend>(
         METHOD_SUBMIT | METHOD_SUBMIT_MANIFEST_FLEX => (None, 8),
         METHOD_SET_PRIORITY => (Some(8), 0),
         METHOD_NOTE => (Some(NOTE_BYTES), 0),
+        METHOD_PANEL_COPY => (Some(24), 8),
         // 19 (SUBMIT_MANIFEST) and 20 (GET_SURFACE_GEN) stay unsupported: clients fall back to 5 and 21 on this reply.
         _ => return K_IO_RETURN_UNSUPPORTED,
     };
@@ -415,6 +417,17 @@ fn dispatch_method<B: KgslBackend>(
             match session.wait_fence(req) {
                 Ok(true) => K_IO_RETURN_SUCCESS,
                 Ok(false) => K_IO_RETURN_TIMEOUT,
+                Err(e) => io_err_to_ioret(&e),
+            }
+        }
+        METHOD_PANEL_COPY => {
+            let Some(ring) = crate::panel_copy::get() else { return K_IO_RETURN_UNSUPPORTED };
+            let (src, after, swap_ns) = (le_u64(struct_in, 0), le_u64(struct_in, 8), le_u64(struct_in, 16));
+            match ring.copy_and_show(session, src, after, swap_ns) {
+                Ok(fence) => {
+                    struct_out.extend_from_slice(&fence.to_le_bytes());
+                    K_IO_RETURN_SUCCESS
+                }
                 Err(e) => io_err_to_ioret(&e),
             }
         }
@@ -870,6 +883,21 @@ mod tests {
         // NativeMetal V2 falls back from 19 to 5 on exactly this reply.
         assert_eq!(call(19, &[0u8; 8], &mut session, &mut connection), K_IO_RETURN_UNSUPPORTED);
         assert_eq!(call(20, &[0u8; 8], &mut session, &mut connection), K_IO_RETURN_UNSUPPORTED);
+        // The panel copy: 24 bytes in; with no panel ring in a host test it is unsupported, so iKernel shows the
+        // frame the old way.
+        assert_eq!(call(METHOD_PANEL_COPY, &[0u8; 16], &mut session, &mut connection), K_IO_RETURN_BAD_ARGUMENT);
+        let rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: METHOD_PANEL_COPY,
+            client: 1,
+            key: 7,
+            struct_in_size: 24,
+            struct_out_max: 8,
+            ..Default::default()
+        };
+        let rp = dispatch_request(&mut session, &mut connection, 1, 7, &rq, &[0u8; 24], None, &mut out);
+        assert_eq!(rp.result, K_IO_RETURN_UNSUPPORTED);
     }
 
     #[test]
