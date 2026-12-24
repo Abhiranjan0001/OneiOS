@@ -1030,3 +1030,5 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   backboardd compressed it in place.
 - Fix: iKernel sizes a surface for the compressed layout only in backboardd, the display framebuffers' creator
   (`native_adreno::panel_ubwc_here`, set at each exec). Host-tested: runtime/ikernel 717 passed.
+- Booted (pulls-p27-shotfix, iKernel 2d5607fd5859, default settings): the portrait screenshot is correct and the panel
+  copy stays compressed (656-671 us). Gestures right after the boot: in-gesture drags 59/94/102 fps, flings 110/110 fps.
