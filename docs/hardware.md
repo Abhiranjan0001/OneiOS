@@ -5941,6 +5941,27 @@ the stand-in encoder (below).
   2 s after each command; now the helper backend's receive thread wakes it with each coded unit (`Session::wakes`;
   50 ms guard), and `media: 30 s: worker woken N: by data ..., by the timeout N; 1 ms looks N` says its wake-ups
   (fix/codec-irq, not booted). `runtime/bridges/encoder/README.md` has each.
+- **A hung helper, then a retry flood (issue #551, reports 73 and 93; fixed 2026-12-25, host-tested only, not
+  booted) [F]:** in takeover on a POCO F7 and an RMX5070, `AMediaCodec_createCodecByName` for HEVC 96x96 (P010)
+  waited in `__arm64_sys_nanosleep` until the helper was killed, twice; after `the helper hung 2 times: no more
+  helpers this session` the iKernel codec link still asked the backend at every guest open and logged
+  `codec: the mediacodec-helper encoder refused HEVC 96x96` each time (137 lines in 5.6 s, 110 in 30 s). Now
+  `Backend::open_checked` says why an open was refused (`Refusal::Config`, `Hung`, `Busy`, `Off`). The codec link
+  (`runtime/xnuhost/src/ikernel_host/codec_link.rs`) remembers a configuration (codec, input format, size; 64 at
+  most) that was refused or hung in. It answers the same open at once, without the backend: a hung one with
+  `kVTCouldNotFindVideoEncoderErr`, a refused one with `kVTVideoEncoderMalfunctionErr` as before. After the
+  give-up it answers every encoder open at once with `kVTCouldNotFindVideoEncoderErr`. Each refusal is one line
+  (`codec: the mediacodec-helper encoder refused HEVC 96x96 (P010) (hung in the open)...: the same open is answered
+  at once now, the repeats counted`). The repeats are one line at the 60 s report and at the link's end:
+  `codec: N encoder opens answered at once from this session's refusals (M in all; ...)`. A busy refusal (a killed
+  helper not gone yet) is not remembered. The nanosleep is most likely libbinder's `getService`, which waits up to
+  5 s in 1 s steps for a service that is not registered (a guess). The helper now asks servicemanager once at its
+  start, with `AServiceManager_checkService` (never waits), for `media.resource_manager`, `media.player`,
+  `media.metrics` and `android.hardware.media.c2.IComponentStore/software`. It logs
+  `encoder: helper: media services: media.resource_manager=up|MISSING, ...` (an error line when one is missing) and
+  sends them in its HELLO. A refusal line then adds `not registered when the helper started: ...`, and says when
+  media.resource_manager is the one missing. Phone proof to look for: one `refused` line per configuration, the
+  `answered at once` count, and the `media services:` line.
 - **The stand-in encoder [F]:** for a host with no MediaCodec (the PC). It writes a real stream that decodes to the
   frame it was given: HEVC with every coding unit I_PCM (the frame's samples, raw, at the PCM bit depth that fits the
   guest's buffer, dithered), H.264 as I_PCM or a grey picture. xnuhost runs it in its own process with
