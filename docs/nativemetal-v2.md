@@ -1110,3 +1110,9 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   the slow first second is still there (60-104 ms frames, then 16 ms). `CA_DISABLE_APT=1` stays. What is left is how a
   real iPad raises its rate at a touch: its digitizer reaches backboardd through MultitouchSupport, while iKernel posts
   IOHID digitizer events directly; the touch-driven raise to the top rate may hang on the first path. Not fixed yet.
+- CoreAnimation's own switches, given to iOS's programs through `ikernel-native-metal-env` (a boot each, the 5 s
+  pause test): `CA_DISABLE_DISPLAY_IDLE=1` (p40), `CA_FORCE_120HZ=1` with `CA_VELOCITY_FRAME_RATE_UNCONSTRAINED=1`
+  (p41), `CA_NO_FENCING=1` (p42): the first second after a pause is the same in each (62-129 ms frames, then 8 ms).
+  `CA_PRINT_FRAME_RATE_ARBITRATION=1` (p43) prints to backboardd's stderr, which a session does not keep. In the slow
+  second backboardd submits GPU work only every 54-93 ms and the GPU host answers its waits in 0.5-2 ms (14 ms at
+  most), so the GPU path keeps up: the render loop itself waits.
