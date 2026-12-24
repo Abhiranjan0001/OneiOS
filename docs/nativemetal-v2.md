@@ -1205,3 +1205,10 @@ trail.
   submits with no client command buffer: those are the host's own panel copies (`panel_copy`, one quarter-turn
   copy per frame, counted by `count_submit`), not empty client calls. The slow frames are not in the GPU path: the
   V2 add-on and the GPU host are a few percent of the compositor's time.
+- Who wakes whom over the warm landscape drag of p48-trace (5 s, about 600 frames): per frame the frame path is
+  backboardd's render thread -> the GPU host's per-client worker (`native-adreno-w`) -> the display process's
+  `panel-copy-conn` (the panel ring's take and flip) -> the worker -> backboardd, about one wake per hop per frame
+  (707, 684, 572, 364 wakes), plus SpringBoard's main thread -> backboardd (735, Core Animation commits). iKernel's
+  Mach wakes are already batched after the lock and skipped with no waiter (`ipc.rs` `WakeBatch`). At a few
+  microseconds per wake this is about 1-2% of a core and well under a millisecond of latency per frame: not where
+  the slow frames come from, so iKernel's messaging is left as it is.
