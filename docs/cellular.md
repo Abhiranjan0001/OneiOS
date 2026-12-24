@@ -142,9 +142,17 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   (PCI control), `kind=2 iface=4` or `5` (QMUX), `client #… opens qmux1` or `qmux2` and nonzero
   QMUX TX and RX. Network registration, the absence of the cellular warning, LTE bars and call
   audio each need separate device evidence.
-- The Rust iKernel modem bridge runs only in Takeover. `native-cellular=0` disables it even when the
-  `ONEIOS_IKERNEL_BASEBAND=1` debug override is present. With the session setting unset, the existing debug
-  override can still request the bridge for testing.
+- The Rust iKernel modem bridge runs only in Takeover and is opt-in by default (S24 Ultra defaults are unchanged).
+  Both `native-cellular` and `s26-cellular` are exposed in the Switches catalog (`Cellular` group, `line: false`) so
+  users can opt in from the OneOS Switches UI (`native-cellular=1` on S24 Ultra / S25 Ultra / S26, or
+  `s26-cellular=1` on Galaxy S26 Ultra SM-S948B) and then re-run `sync-v54` / `prepare-v54` so `CommCenter` and
+  cellular launchd jobs are restored. `native-cellular=0` disables the bridge even when `s26-cellular=1` or the
+  `ONEIOS_IKERNEL_BASEBAND=1` debug override is present. With the session setting unset, the existing debug override can
+  still request the bridge for testing. When disabled in iKernel, startup logs one line explaining why
+  (`ikernel: baseband: disabled (<reason>)`), and `OneiOS.app` displays `Off (opt-in)` instead of `Disabled` while
+  keeping the `telemetry.json` wire value `"disabled"` unchanged. These Switches, `sync-v54`, log, and UI updates are
+  host-tested only (not phone-booted). Note: Serial Number `N/A` in Settings > General > About (reported alongside
+  cellular in issue #530) was already fixed on `main` in commit `3d066a8b`.
 - **24B156 SpringBoard & CoreTelephony symbol audit [F, 2026-12-06]:** concise selector summary from `24B156`:
   - `STTelephonyStateProvider` (SystemStatusServer / SpringBoard status bar): **still present and intact** in `24B156`
     with `subscriptionInfoForSlot:`, `isSIMPresentForSlot:`, `isDualSIMEnabled`, `isCellularRadioCapabilityActive`,
@@ -339,8 +347,10 @@ Two separate things blocked the native radio on iOS 27.2.1 (24B156); neither is 
 
 Adapted from [BlueOutside’s S26 Ultra baseband bring-up](https://github.com/BlueOutside/OneiOS-S26U/commit/8d61213ec801843d4fb48c3345998dba81678fc6). This experiment is specific to the physical
 SM-S948B / m3q / SM8850 on Android 17, exclusive Takeover, iOS 24B156 and a matching rebuilt baseband kernel.
-The session setting `s26-cellular=1` requests it; the default is off and `native-cellular=0` always wins.
-For other devices the existing cellular defaults and options are unchanged.
+The session setting `s26-cellular=1` (also exposed in OneOS -> Switches -> Cellular) requests it; the default is off
+and `native-cellular=0` always wins. In iKernel mode, `sync-v54` / `prepare-v54` honors `s26-cellular=1` when restoring
+`CommCenter` and cellular daemons (with explicit `native-cellular=0` still winning), so re-run `sync-v54` after
+enabling it. For other devices the existing cellular defaults and options are unchanged.
 `wifi=cell` selects the separate existing data path and cannot run alongside this native bridge.
 
 The guest gets one baseband descriptor, with the additional scalar fields and version expected for this candidate,
