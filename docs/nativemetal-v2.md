@@ -1149,3 +1149,11 @@ trail.
   and the host mapping both need the range), for all of them past 256 MiB held, and at a drain. Host-tested (157
   ikernel-gpuhost tests, `a_free_holds_for_the_latest_work_of_each_context`,
   `a_held_buffer_blocks_only_a_mapping_over_its_range`); not booted yet.
+- Booted both fixes (p46-cores-free, 2026-12-25: iKernel a48f36c03fe9 from ea0569bb, V2 addon 0056). SpringBoard's
+  main thread reads `Cpus_allowed_list: 0-7` in the session (it read `0-4,6` before); no error from the held frees
+  (`cannot`/`EBUSY`: 0) through the home, Control Centre and Notification Centre screenshots and both gesture sets.
+  With the finger on the glass (`gaps.sh` now splits at the lift): Notification Centre drags 113/117/116 fps portrait
+  and 113/116/116 landscape with 0-2 frames over 17 ms, flings 113-120. After the lift the settle animation draws
+  every 8 ms for about 260 ms, then 17, 31, 42 ms as it slows: iOS lowers the rate for slow or still content (as
+  ProMotion does), and the panel at rest at the end of a drag draws every 25-42 ms. Those are not hitches; the "after
+  lift" means (88-105 fps) count them.
