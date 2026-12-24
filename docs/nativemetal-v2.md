@@ -1189,3 +1189,11 @@ trail.
   the whole scan 27-46 ms) and the GPU floor is set on touch-down. What is left is iPadOS recognising the pan
   (the scripted finger moves about 0.9 px per ms) and its first frame of work; a guess until a slower and a faster
   scripted pull are compared. 0 errors, 0 host refusals.
+- Named the p50 profiles (SpringBoard and backboardd over a landscape Notification Centre drag): simpleperf's
+  `dso,symbol` lines of the dyld cache subcaches turned into cache addresses (each subcache maps at its file offset:
+  `.01` at 0x180400000, `.03` at 0x188400000, `.38` at 0x228400000) and named with `oneios-tool sym --slide 0`
+  (the index in `out/dsc-index` matches the tablet's cache, UUID 432560b2...). The busiest SpringBoard entry is one
+  ImageIO routine (about 6% of samples, return addresses inside one loop), then libobjc (retain/release, message
+  sends); backboardd's are CoreGraphics and ImageIO code with no public name. These were call-graph recordings, so
+  the figures include callees; a self-time profile is next. None of the named time is in our GPU host or iKernel
+  code (`/data/runtime/bin/ikernel` 0.2%, the kernel about 3%).
