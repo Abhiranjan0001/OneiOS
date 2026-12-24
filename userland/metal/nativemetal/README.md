@@ -139,9 +139,6 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    `oneios-tool phone pull-log`.
 36. `0036-dispatch-log.patch`: `NATIVE_METAL_LOG_DISPATCH=1` logs each distinct compute dispatch (kernel, grid,
    threadgroup, non-uniform size) once a process to the unified log (`nm-dispatch`, up to 512).
-37. `0037-rot-shadow-panel-iosurface.patch`: a landscape shadow answers `iosurface` with the 1600x2560 panel surface
-   CoreAnimation made the turned texture over (as Apple GPUs and Reims do), not its own 2560x1600 one; V2 itself
-   keeps using the shadow's surface.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
