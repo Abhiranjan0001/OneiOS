@@ -1232,8 +1232,7 @@ the hosted Metal plug-in for a selected target.
 ```
 plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
        ├── host-test-shards ubuntu-24.04 tool/iKernel tests, ELF and host scripts, runtime units/lint/ARM64 → host-tests
-       ├── reims        xcode-27       signed arm64e guest for the runtime job (falls back to reims-linux when xcode-27 fails/cancels)
-       ├── reims-linux  ubuntu-24.04   Linux iOS cross-compile fallback when xcode-27 is unavailable (uses ONEIOS_LINUX_IOS_RUNNER or ONEIOS_IOS_SDK_URL)
+       ├── reims        ubuntu/xcode   tries xcode-27 (30s acquire timeout), else falls back to Linux iOS cross-compile
        ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
        ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
        ├── apk-script-tests ubuntu-24.04 all StageScriptTest and OneiosScriptTest cases across ten lanes
@@ -1271,22 +1270,21 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   git (`check-tracked-files.sh`); key runtime, kernel, Metal, and release invariants (`.github/scripts/check-invariants.sh`);
   `bash -n` and `shellcheck -S error`; and `cargo fmt --all --check` across `runtime`, `tools/oneios-tool`,
   `tools/oneios-gui`, and `tools/sapd`.
-- **reims** calls `metal-plugin` with `reims_only: true`. The Rust builder uses Xcode to compile the native guest
-  and signs the Mach-O ad hoc. The job checks `CFBundleExecutable`, arm64e and the wire marker. It runs
-  `codesign --verify` on a standalone copy because the guest uses an embedded executable signature without a
-  macOS bundle resource seal. It then uploads only the original executable, plist, wire marker and
-  SHA-256 list as `ikernel-reims` for one day. The SDK stays on macOS. Ubuntu verifies those hashes after download
-  and again in the unpacked runtime. The same job publishes the audio driver and plist, ISP provider,
-  DNS and GPS executables as `ikernel-guest`. Their SHA-256 list is checked at both points too.
-  The native packager restricts the five guest paths and verifies the Mach-O types,
-  ad hoc signing identities and service markers. The pinned hosted seed excludes Reims.
-- **reims-linux** runs automatically when `reims` (`xcode-27`) fails or is cancelled/unavailable and no verified main
-  guest cache hit applies. It reuses `linux-tool`'s `oneios-tool`, caches Apple `ld64` + `libtapi` from
-  `scripts/setup/ios-toolchain.sh --ld`, and cross-compiles and ad-hoc signs the same `arm64e` Reims bundle and
-  V54 guest helpers on Linux (`vars.ONEIOS_LINUX_IOS_RUNNER` or `ubuntu-24.04`) using a configured Linux iPhoneOS SDK
-  (`xtool` on a self-hosted Linux runner, `vars.ONEIOS_IOS_SDK_DIR`, or private `secrets.ONEIOS_IOS_SDK_URL` with
-  optional `secrets.ONEIOS_IOS_SDK_SHA256`), verifying `arm64e` Mach-O linkage via `oneios-tool ios macho-check --sdk`.
-  It never copies Apple's SDK off macOS or commits SDK files to git or releases.
+- **reims** dispatches `metal-plugin` (`reims_only: true`) on `xcode-27` via `.github/scripts/reims-xcode-dispatch.sh`
+  with a 30-second runner-acquisition timeout. If `xcode-27` acquires the job within 30 seconds and succeeds, the Rust
+  builder uses Xcode to compile the native guest and signs the Mach-O ad hoc; the job checks `CFBundleExecutable`,
+  arm64e and the wire marker, runs `codesign --verify` on a standalone copy, and forwards `ikernel-reims` and
+  `ikernel-guest` (plus `guest_toolchain` for main cache seeding). The SDK stays on macOS.
+  If `xcode-27` does not acquire the job within 30 seconds (the queued run is cancelled immediately) or if the macOS
+  run fails, `reims` falls back directly on Linux (`vars.ONEIOS_LINUX_IOS_RUNNER` or `ubuntu-24.04`): it reuses
+  `linux-tool`'s `oneios-tool`, caches Apple `ld64` + `libtapi` from `scripts/setup/ios-toolchain.sh --ld`, and
+  cross-compiles and ad-hoc signs the same `arm64e` Reims bundle and V54 guest helpers using a configured Linux
+  iPhoneOS SDK (`xtool` on a self-hosted Linux runner, `vars.ONEIOS_IOS_SDK_DIR`, or private
+  `secrets.ONEIOS_IOS_SDK_URL` with optional `secrets.ONEIOS_IOS_SDK_SHA256`), verifying `arm64e` Mach-O linkage via
+  `oneios-tool ios macho-check --sdk`. It never copies Apple's SDK off macOS or commits SDK files to git or releases.
+  Ubuntu verifies those hashes after download and again in the unpacked runtime. The native packager restricts the
+  five guest paths and verifies the Mach-O types, ad hoc signing identities and service markers. The pinned hosted
+  seed excludes Reims.
 - **metal-plugin** on manual dispatch uses `xcode-27`. It fetches the pinned public sources, builds
   `NativeAdrenoMetal.bundle` and its `.gpuaddon` sidecar for the selected target, and uploads the bundle, build record,
   check report and build log as a separate artifact. It has no guest image-set input, so it accepts the absence of the

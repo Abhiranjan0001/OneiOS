@@ -9,6 +9,7 @@
 # oneios-target must be the guest's (the image set's build id), or `oneios-tool image tweaks` will not
 # place it; the GPU addon is the same bundle as a kernelkc.gpuaddon sidecar (oneios-tool phone addon).
 name: metal-plugin
+run-name: ${{ (inputs.reims_only == true || inputs.reims_only == 'true') && format('reims-xcode-27 ({0})', inputs.dispatch_id || inputs.commit_sha || github.sha) || format('metal-plugin ({0})', inputs.target || 'iPhone18,2 24B156') }}
 on:
   workflow_call:
     outputs:
@@ -19,6 +20,16 @@ on:
         description: Build only the native iKernel guest bundle for the runtime job
         type: boolean
         default: false
+      commit_sha:
+        description: Exact commit SHA in this repository to build (defaults to caller SHA)
+        required: false
+        type: string
+        default: ''
+      dispatch_id:
+        description: Optional correlation tag
+        required: false
+        type: string
+        default: ''
       target:
         description: 'The guest to build for: "<product> <build>" (userland/metal/hooks/<product>-<build>.json)'
         required: false
@@ -26,21 +37,38 @@ on:
         default: 'iPhone18,2 24B156'
   workflow_dispatch:
     inputs:
+      reims_only:
+        description: Build only the native iKernel guest bundle for the runtime job
+        type: boolean
+        default: false
+      commit_sha:
+        description: Exact commit SHA in this repository to build (defaults to dispatched ref)
+        required: false
+        type: string
+        default: ''
+      dispatch_id:
+        description: Caller correlation tag used by release.yml for 30s acquisition timeout tracking
+        required: false
+        type: string
+        default: ''
       target:
         description: 'The guest to build for: "<product> <build>" (userland/metal/hooks/<product>-<build>.json)'
-        required: true
+        required: false
+        type: string
         default: 'iPhone18,2 24B156'
 permissions:
   contents: read
 jobs:
   reims:
-    if: inputs.reims_only
+    if: ${{ inputs.reims_only == true || inputs.reims_only == 'true' }}
     runs-on: xcode-27
     timeout-minutes: 45
     outputs:
       guest_toolchain: ${{ steps.toolchain.outputs.guest_toolchain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
       - name: Select Xcode and Rust for the Reims build
         id: toolchain
         run: |
@@ -56,6 +84,7 @@ jobs:
           rust_build=$(rustc +stable --version | awk '{ print substr($3, 2) }')
           [[ $rust_build =~ ^[0-9a-f]{9}$ ]]
           echo "guest_toolchain=$xcode_build-$sdk_build-$rust_build" >> "$GITHUB_OUTPUT"
+          echo "GUEST_TOOLCHAIN=$xcode_build-$sdk_build-$rust_build" >> "$GITHUB_ENV"
           echo "REIMS_TOOLCHAIN_KEY=$xcode_build-$sdk_build" >> "$GITHUB_ENV"
       - name: Reuse compiled Cargo inputs for the Reims builder
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -96,6 +125,7 @@ jobs:
           cp -p "$bundle/reims-graphics" "$standalone"
           codesign --verify "$standalone"
           shasum -a 256 "$bundle/reims-graphics" "$bundle/Info.plist" "$bundle/wire-version-3" > reims.sha256
+          printf '%s\n' "$GUEST_TOOLCHAIN" > guest-toolchain.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ikernel-reims
@@ -106,6 +136,7 @@ jobs:
             out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/Info.plist
             out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/wire-version-3
             out/ikernel/guest/System/Library/Extensions/reims.sha256
+            out/ikernel/guest/System/Library/Extensions/guest-toolchain.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ikernel-guest
@@ -125,7 +156,7 @@ jobs:
             out/ikernel/guest/usr/local/lib/liboneios-ultra-island.dylib
 
   build:
-    if: ${{ !inputs.reims_only }}
+    if: ${{ inputs.reims_only != true && inputs.reims_only != 'true' }}
     # xcode-27 is the image that carries the toolchain and SDK this plug-in is built for (iOS 27, arm64e); the
     # generic macos-15 label only has Xcode 26 and its queue was starved ("The job was not acquired by Runner of
     # type hosted even after multiple attempts"), so two runs in a row built nothing at all.
