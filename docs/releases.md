@@ -1295,7 +1295,9 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   The target must have a checked-in hooks file before any toolchain fetch; a successful run verifies the target marker,
   arm64e binaries, Mach-O check, build record and sidecar, and uploads a SHA-256 manifest. Missing build outputs fail the
   job. It does not publish a release or feed the runtime job.
-- A repository-owner PR with equivalent guest inputs can assemble the runtime on Linux using verified signed guest outputs from main. It still runs the full package and runtime checks. Fork PRs and releases retain fresh guest builds.
+- A repository-owner PR with equivalent guest inputs reuses verified signed guest outputs from main on Linux when the
+  cache is populated, and falls back to `reims` on a cache miss instead of failing immediately. It still runs the full
+  package and runtime checks. Fork PRs and releases retain fresh guest builds.
 - See [CI compile caches](ci-cache.md) for the package target paths, cache keys, and timing checks.
 - **host-tests** is the existing verdict check. On a runtime run, all six `host-test-shards` jobs must succeed;
   a failed or skipped matrix does not pass the gate. The shards run the same focused tools and native iKernel tests,

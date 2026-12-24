@@ -420,17 +420,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Reject missing or invalid guest artifacts on the Linux-only lane
+      - name: Note missing or invalid main guest cache before falling back to reims
         if: always() && needs.plan.outputs.guest_reuse_required == 'true' && steps.forward.outcome != 'success'
-        run: |
-          echo "::error::No verified exact main guest cache. Runtime coverage is still required."
-          exit 1
+        run: echo "::notice::No verified exact main guest cache yet; falling back to reims."
 
   reims:
     needs: [plan, reims-cache, linux-tool]
     # Try xcode-27 first with a 30s runner-acquisition timeout; if not acquired in 30s or if it
     # fails, cancel the queued macOS run and fall back immediately to Linux iOS cross-compilation.
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.plan.outputs.guest_reuse_required != 'true' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
     runs-on: ${{ vars.ONEIOS_LINUX_IOS_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 50
     permissions:
