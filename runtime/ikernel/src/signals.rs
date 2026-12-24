@@ -2814,8 +2814,6 @@ pub extern "C" fn idroid_fast_svc_dispatch(th: *mut ThreadHost, uc: *mut ucontex
     call_leave(th, uc);
 }
 
-/// Called by entry.S's idroid_signal_entry (SA_SIGINFO|SA_ONSTACK handler) with the host's TPIDR_EL0 and x18.
-#[no_mangle]
 /// Puts the interrupted code's errno back when a host signal handler returns. The handler can run between an
 /// iKernel system call and its errno read (system calls themselves are emulated inside the SIGSYS handler), and its
 /// fault paths wait on futexes (`vm::write_held`, `memobj::on_remote_fault`) that leave EAGAIN or ETIMEDOUT behind:
@@ -2834,6 +2832,8 @@ impl Drop for KeepErrno {
     }
 }
 
+/// Called by entry.S's idroid_signal_entry (SA_SIGINFO|SA_ONSTACK handler) with the host's TPIDR_EL0 and x18.
+#[no_mangle]
 pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, ctx: *mut c_void) {
     let _errno = KeepErrno::new();
     let uc = ctx as *mut ucontext_t;
