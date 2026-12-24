@@ -1,0 +1,55 @@
+From 6c3a605f8e6075f385b792ab3f9b44483a9906b0 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 13:26:55 +0530
+Subject: [PATCH] pm4-a740: tell a frame's FB-fetch passes apart in the A740
+ GMEM promotion
+
+CoreAnimation draws most FB-fetch passes of a frame with the same blend
+shader, so size + shader + mask let one heavy pass (4.6 ms in SYSMEM)
+promote the frame's light ones (0.03-0.36 ms in SYSMEM, 0.8-1.0 ms in
+6-tile GMEM) too. On A740 the candidate's order in the batch is part of
+the signature.
+---
+ cpp/pm4-a740/src/emitter.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 489b971..bd83ac2 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -264,6 +264,8 @@ struct LinearFbAdaptState {
+     int32_t open_probe_idx = -1;
+     NmPm4LinearFbProbeEntry probes[16]{};
+     uint32_t probe_count = 0u;
++    // A740: the candidate's position in the batch, part of its signature (see the candidate rule).
++    uint32_t candidate_ordinal = 0u;
+ };
+ 
+ thread_local LinearFbAdaptState t_fb_adapt;
+@@ -5726,6 +5728,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 mix64((static_cast<uint64_t>(rp.render_width) << 32u) | rp.render_height);
+                                 mix64(key_fs);
+                                 mix64(gmem_fb_fetch_mask);
++                                // A740: CoreAnimation draws most of a frame's FB-fetch passes with
++                                // the same blend shader, so size + shader + mask alone let one heavy
++                                // pass (4.6 ms in SYSMEM) pull the frame's light ones (0.03-0.36 ms
++                                // in SYSMEM, 0.8-1.0 ms in 6-tile GMEM) into GMEM with it. Their
++                                // order in the batch tells them apart and stays the same frame to
++                                // frame.
++                                if (limits.chip_id == NM_ADRENO740_CHIP_ID) {
++                                    mix64(0x9e3779b97f4a7c15ULL + t_fb_adapt.candidate_ordinal++);
++                                }
+                                 if (sig == 0ULL) sig = 1ULL;
+                                 if (fb_adapt_has_sig(t_fb_adapt.promote_sigs, t_fb_adapt.promote_count, sig)) {
+                                     a750_linear_heavy_fb_keep_gmem = true;
+@@ -11487,6 +11498,7 @@ void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t prom
+     st.saw_candidate = 0u;
+     st.open_probe_idx = -1;
+     st.probe_count = 0u;
++    st.candidate_ordinal = 0u;
+ }
+ 
+ uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, uint32_t max_probes,
+-- 
+2.56.1.windows.2
+

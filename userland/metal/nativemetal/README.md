@@ -159,6 +159,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    without the A750 rule that the pass have a framebuffer-fetch barrier: on A740 sysmem fetching draws run with the
    single-primitive flush, and CoreAnimation's 1600x2560 glass passes took 1.0-4.6 ms there against 0.8-1.9 ms in
    6-tile GMEM. `NATIVE_METAL_DISABLE_A740_LINEAR_FB_GMEM=1` turns it off.
+42. `0042-a740-linear-fb-adapt-per-pass.patch`: on A740 the promotion's pass signature also holds the candidate's order
+   in the batch. CoreAnimation draws most framebuffer-fetch passes of a frame with the same blend shader, so with 0041
+   alone one heavy pass (4.6 ms in sysmem) moved the frame's light ones (0.03-0.36 ms in sysmem, 0.8-1.0 ms in 6-tile
+   GMEM) to GMEM too.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
