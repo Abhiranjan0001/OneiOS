@@ -52,9 +52,11 @@ pub fn install(ndk: &'static Ndk, scanout: Arc<Scanout>, width: u32, height: u32
         say(&format!("the panel copy: no copy for a {width}x{height} panel"));
         return;
     }
+    // Three quarters: the panel capture of the third boot showed a quarter turn put the dock on the other side from
+    // the old present's (the picture upside down).
     let turn = match std::env::var("IKERNEL_PANEL_COPY_TURN").as_deref() {
-        Ok("3") => Turn::ThreeQuarters,
-        _ => Turn::Quarter,
+        Ok("1") => Turn::Quarter,
+        _ => Turn::ThreeQuarters,
     };
     match PanelCopy::new(Box::new(GrallocAllocator { ndk }), scanout, turn) {
         Ok(ring) => {

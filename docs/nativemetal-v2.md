@@ -861,7 +861,7 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   (step 3), boot (step 4).
 - Step 2 (GPU host side, host-tested only): `runtime/ikernel-gpuhost/src/panel_copy.rs` keeps three linear
   2560x1600 RGBA8 panel buffers (gralloc, the scanout's allocator), made next to the scanout
-  (`IKERNEL_PANEL_COPY=0` makes none; `IKERNEL_PANEL_COPY_TURN=3` turns the other way). Method 22
+  (`IKERNEL_PANEL_COPY=0` makes none; `IKERNEL_PANEL_COPY_TURN=1` turns the other way). Method 22
   (`METHOD_PANEL_COPY`: framebuffer handle, its last write fence, swap time; out: the copy's fence) takes a free
   panel buffer (at most 20 ms, and after its display release fence), imports it into the session once
   (`NativeAdrenoSession::panel_buffer`), and submits the copy on the KGSL context of the frame's last write
@@ -888,3 +888,7 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   processes only (the peer's /proc exe must match): a worker takes a free buffer (its dma-buf comes as SCM_RIGHTS,
   already past its release fence), copies on its own KGSL context, and sends the copy's sync_file with the flip;
   buffers a gone worker held are given back. 153 GPU host lib tests (1 new: the socket round trip).
+- Third boot (GPU host 804b132e933d): the copy ran (backboardd's worker: two submissions a frame, none failed, no
+  timeouts). Drags 47/82/80 fps, flings 53/62/78; gaps of 9 ms or less 39-71% of frames (27-38% before). The panel
+  capture showed the colours right but the picture upside down (the dock on the other side from the old present's),
+  so the default turn is now three quarters (`IKERNEL_PANEL_COPY_TURN=1`: the other way).
