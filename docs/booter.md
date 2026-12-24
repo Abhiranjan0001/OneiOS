@@ -2319,7 +2319,9 @@ and any change that would break one goes on the board first:
   opt-out via `session-mode=hosted`) grabs the native touchscreen `sec_touchscreen` alone (2.9d); a key device is never
   grabbed in any mode;
 - no thread in a realtime class or above nice -10 (affinity and uclamp only);
-- nothing leaves the mount namespace or the session's cgroup; no change to `oom_score_adj`; no signal to a
+- nothing leaves the mount namespace or the session's cgroup; no change to `oom_score_adj` (one
+  exception, engine=ikernel: iOS's process tree is raised to 800, never lowered, so the OOM killer takes it before
+  the GPU host, 2.10 step 4); no signal to a
   process that is not xnuhost's own (the factory kills only its own process group);
 - nothing under `/sys/power`, no `reboot(2)`, no `sys.powerctl`: a guest's "back to One UI" is `XH_HALT_RETURN`;
 - nothing that needs a clean exit: every helper is a child inside the cgroup and dies with it.
@@ -2904,7 +2906,11 @@ machine runs):
    writes stdout and stderr to a pipe that a thread copies into `xnuhost.log` (`ikernel: started, pid N`, then
    the child's lines). Each child gets `PR_SET_PDEATHSIG` SIGKILL and
    the realtime limits (`RLIMIT_RTPRIO` 40 or 0, `RLIMIT_RTTIME` 200 ms / 1 s, `RLIMIT_NICE` -8, `CAP_SYS_NICE`
-   dropped). Same namespace, cgroup, OOM score as xnuhost.
+   dropped). Same namespace and cgroup as xnuhost. The GPU host keeps xnuhost's OOM score (`oom_score_adj` 500);
+   ikernel, and so every iOS process, starts at `oom_score_adj` 800 or higher (`ikernel-features` `guest-oom-first`,
+   on by default, `-guest-oom-first` off; only ever raised, #551): when the host runs out of memory the kernel's OOM
+   killer takes an iOS process, which iOS survives as a jetsam kill, before the GPU host, whose end ends the session.
+   xnuhost logs `ikernel: OOM order: iOS's processes oom_score_adj at least 800, ...` at the start.
 5. The main thread is the return guard: SCHED_FIFO 50 (`SCHED_RESET_ON_FORK`) when the band is granted, else CFS, and
    blocks in one poll on the signalfd and a timerfd.
 6. When launchd exits, xnuhost returns 0 for a clean exit and 4 otherwise. The first stop signal sends SIGTERM
@@ -2912,9 +2918,13 @@ machine runs):
    In an accelerated session, losing the GPU host while launchd is running also ends the session, even if the host
    exits with status 0. Software frames cannot restore the guest's Metal connections. The supervisor logs
    `ikernel: gpu-host (pid N) ended (signal 9): returning to One UI` for a SIGKILL, stops the bridges and returns
-   exit 4 through the normal One UI recovery path. A requested stop or launchd exit in the same batch takes
-   precedence. Sessions started without a GPU host are unaffected. After the wait, xnuhost kills and reaps remaining
-   descendants, logs `ikernel: end: N process(es) killed, exit C` and releases the panel.
+   exit 4 through the normal One UI recovery path. For a SIGKILL end of the GPU host or launchd it reads the kernel's
+   log (`/dev/kmsg`) once and logs who sent it: `ikernel: gpu-host (pid N) SIGKILL: by the kernel's OOM killer: Out
+   of memory: Killed process N ...` or `... SIGKILL: no OOM-killer line names it in the kernel's log, so not the
+   kernel's OOM killer ...`, with the host's MemAvailable, swap and `full` memory pressure (#551; `killer.rs`).
+   A requested stop or launchd exit in the same batch takes precedence. Sessions started without a GPU host are
+   unaffected. After the wait, xnuhost kills and reaps remaining descendants, logs
+   `ikernel: end: N process(es) killed, exit C` and releases the panel.
 
    Android GPU hosts also register a memory PSI trigger (100 ms of some stalls over two seconds).
    On a notification the worker rechecks MemAvailable. Below 12% of MemTotal, the first iKernel jetsam
@@ -3503,6 +3513,7 @@ waits for an A/B boot: none of them was booted on a phone yet. xnuhost passes th
 | `tsd-reads` | The shared cache's reads of the thread pointer take it from iKernel's own thread record through a stub, not from x18, which some callers use as a scratch register. Which instructions are reads is in `idroid-tsd-ADDRESS` beside the cache, written by `oneios-fwprep` when it prepares the cache; a root installed before has no index, and there libSystem and the Objective-C runtime are searched instead | #3605 |
 | `export-remap` | Memory that `mach_vm_remap` gives a second address moves into a file that a memory entry can name later. Without it such memory stays in a memory file of the process, and an entry made of it separates the two addresses | #2977 |
 | `frame-hint` | Performance hint sessions for the GPU host's and iOS's frame threads (compositor render/swap threads, SpringBoard and app main threads) against three quarters of the refresh period, via Android's `performance_hint` service or directly through the vendor's `IPower/default` HAL when `system_server` is stopped. Sessions close on `SIGHUP` when return to One UI starts and on `SIGTERM`. Without it `xnuhost` passes `--no-frame-hint` to `ikernel-gpuhost` and iKernel sends no `FRAME_THREAD` | #3081, #3623 |
+| `guest-oom-first` | ikernel, and so every iOS process, starts at `oom_score_adj` 800 (only ever raised); the GPU host and xnuhost keep the session's 500. When the host runs out of memory the kernel's OOM killer takes an iOS process (survived as a jetsam kill) before the GPU host, whose end ends the session (S23 Ultra, #527, #531, #551). Host-tested only | OneiOS |
 
 During continuous contact with a confirmed interactive GPU floor, the
 native KGSL watchdog skips redundant `touch_wake` writes when both input

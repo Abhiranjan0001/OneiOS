@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! The children of this mode and their end: ikernel (which becomes launchd, and every iOS process descends from it)
-//! and the GPU host. They are ordinary children: same mount namespace, same cgroup, the OOM score and nice they
-//! inherit, never realtime beyond the band (realtime.rs). xnuhost is their child subreaper, so an iOS process whose
+//! and the GPU host. They are ordinary children: same mount namespace, same cgroup, the nice they inherit and the OOM
+//! score they inherit (iOS's tree raised to [`GUEST_OOM_SCORE_ADJ`], never lowered), never realtime beyond the band
+//! (realtime.rs). xnuhost is their child subreaper, so an iOS process whose
 //! parent dies stays under xnuhost and is reaped and killed with the session.
 //!
 //! The wait is one blocking poll on a signalfd (SIGCHLD and the stop signals) and a timerfd (the graceful deadline):
@@ -140,9 +141,93 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+/// The `oom_score_adj` floor of iOS's processes (ikernel, which becomes launchd, and everything it forks inherits it)
+/// with `ikernel-features` `guest-oom-first` (on by default; #551). xnuhost and the GPU host keep the 500 the session's
+/// inner shell gives them. When the host runs out of memory the kernel's OOM killer ends the process with the highest
+/// rss + adj * RAM / 1000: with every process at 500 that was the GPU host, which holds iOS's GPU memory, and its end
+/// ends the whole session (S23 Ultra, #527 and #531: `gpu-host ... ended (signal 9)`, no lmkd kill, 11.9 GB swap free).
+/// 300 above it (a third of RAM ahead) the OOM killer takes an iOS process first, which iOS survives as a jetsam kill.
+/// Only ever raised: never lower than what the child inherited (CLAUDE.md: no OOM score of ours goes down).
+pub const GUEST_OOM_SCORE_ADJ: i32 = 800;
+
+/// The `oom_score_adj` to write for a child that inherited `current`, for the floor `floor`: None when it is already
+/// there or above (nothing is ever lowered). Pure: the child calls it between fork and exec.
+pub fn raised_oom_score_adj(current: i32, floor: i32) -> Option<i32> {
+    let floor = floor.min(1000);
+    (current < floor).then_some(floor)
+}
+
+/// `value` as decimal ASCII into `buf` without allocating (async-signal-safe), the bytes written returned.
+fn fmt_i32(value: i32, buf: &mut [u8; 12]) -> &[u8] {
+    let mut n = i64::from(value).unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
+}
+
+/// Parses `/proc/self/oom_score_adj`'s text ("-1000\n") without allocating.
+fn parse_i32(text: &[u8]) -> Option<i32> {
+    let (neg, digits) = match text.first() {
+        Some(b'-') => (true, &text[1..]),
+        _ => (false, text),
+    };
+    let mut v: i32 = 0;
+    let mut any = false;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        v = v.checked_mul(10)?.checked_add(i32::from(b - b'0'))?;
+        any = true;
+    }
+    any.then_some(if neg { -v } else { v })
+}
+
+/// In the child before exec: raise this process's `oom_score_adj` to `floor` (async-signal-safe: open, read, write).
+///
+/// # Safety
+/// Only in a freshly forked child before exec.
+unsafe fn raise_oom_score_adj_in_child(floor: i32) {
+    const PATH: &[u8] = b"/proc/self/oom_score_adj\0";
+    // SAFETY: a NUL-terminated path; the descriptor is ours and closed below.
+    let fd = unsafe { libc::open(PATH.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return;
+    }
+    let mut text = [0u8; 16];
+    // SAFETY: reads into our stack buffer.
+    let n = unsafe { libc::read(fd, text.as_mut_ptr().cast(), text.len()) };
+    let current = if n > 0 { parse_i32(&text[..n as usize]) } else { None };
+    if let Some(value) = current.and_then(|c| raised_oom_score_adj(c, floor)) {
+        let mut buf = [0u8; 12];
+        let out = fmt_i32(value, &mut buf);
+        // SAFETY: writes our stack buffer to our descriptor (procfs takes the value at offset 0 or any).
+        unsafe { libc::write(fd, out.as_ptr().cast(), out.len()) };
+    }
+    // SAFETY: our descriptor.
+    unsafe { libc::close(fd) };
+}
+
 /// Starts `argv` (argv[0] is the path) with `env`, stdout and stderr to a pipe of ours, stdin /dev/null, the realtime
 /// policy's limits, a death signal when xnuhost ends, and the signal mask cleared (xnuhost blocks the stop signals).
 pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Child> {
+    spawn_ranked(argv, env, policy, None)
+}
+
+/// [`spawn`], and the child's `oom_score_adj` raised to `oom_floor` before exec when it is lower
+/// ([`GUEST_OOM_SCORE_ADJ`] for ikernel, None: inherited as it is).
+pub fn spawn_ranked(argv: &[String], env: &[String], policy: &Policy, oom_floor: Option<i32>) -> io::Result<Child> {
     if argv.is_empty() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -177,6 +262,9 @@ pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Chi
                 libc::_exit(127); // xnuhost ended between fork and here
             }
             apply_child_tuning(cpu_mask.as_ref(), boot_uclamp_max);
+            if let Some(floor) = oom_floor {
+                raise_oom_score_adj_in_child(floor);
+            }
             if realtime::apply_in_child(&policy).is_err() {
                 libc::_exit(126);
             }
@@ -512,6 +600,51 @@ mod tests {
         assert_eq!(state.on_signal(3000), StopAction::Graceful);
         assert_eq!(state.after_reap(10, Some(11), [gpu]), None);
         assert_eq!(state.after_reap(10, Some(11), [(10, libc::SIGTERM)]), Some(End::Stopped));
+    }
+
+    #[test]
+    fn the_guest_oom_floor_only_ever_raises() {
+        assert_eq!(raised_oom_score_adj(500, GUEST_OOM_SCORE_ADJ), Some(800), "the session's 500 goes up");
+        assert_eq!(raised_oom_score_adj(-1000, GUEST_OOM_SCORE_ADJ), Some(800));
+        assert_eq!(raised_oom_score_adj(800, GUEST_OOM_SCORE_ADJ), None);
+        assert_eq!(raised_oom_score_adj(900, GUEST_OOM_SCORE_ADJ), None, "never lowered");
+        assert_eq!(raised_oom_score_adj(0, 5000), Some(1000), "the kernel's maximum");
+        assert!(GUEST_OOM_SCORE_ADJ > 500, "iOS ahead of the GPU host's inherited 500 (#551)");
+        for v in [0, 7, 500, -1000, 1000, i32::MIN + 1, i32::MAX] {
+            let mut buf = [0u8; 12];
+            assert_eq!(parse_i32(fmt_i32(v, &mut buf)), Some(v));
+        }
+        assert_eq!(parse_i32(b"-1000\n"), Some(-1000));
+        assert_eq!(parse_i32(b"\n"), None);
+    }
+
+    /// #551: the GPU host was the OOM killer's pick (every process at 500, it holds iOS's GPU memory). ikernel's tree
+    /// starts above it; the GPU host's spawn (no floor) keeps what it inherits.
+    #[test]
+    fn ikernels_tree_starts_above_the_gpu_host_in_the_oom_order() {
+        let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
+        let argv = ["/bin/sh", "-c", "cat /proc/self/oom_score_adj"].map(String::from);
+        let read_all = |child: Child| {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 64];
+            loop {
+                // SAFETY: reads from our pipe fd.
+                let n = unsafe { libc::read(child.log.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n as usize]);
+            }
+            // SAFETY: reaps our child.
+            unsafe { libc::waitpid(child.pid, std::ptr::null_mut(), 0) };
+            parse_i32(&out).expect("oom_score_adj")
+        };
+        let mine = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap().trim().parse::<i32>().unwrap();
+        let env = ["PATH=/bin:/usr/bin".to_owned()];
+        let guest = read_all(spawn_ranked(&argv, &env, &policy, Some(GUEST_OOM_SCORE_ADJ)).expect("spawn"));
+        assert_eq!(guest, mine.max(GUEST_OOM_SCORE_ADJ));
+        let gpu = read_all(spawn(&argv, &env, &policy).expect("spawn"));
+        assert_eq!(gpu, mine, "the GPU host keeps the inherited score");
     }
 
     #[test]

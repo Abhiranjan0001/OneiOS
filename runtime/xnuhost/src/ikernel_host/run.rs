@@ -361,11 +361,16 @@ fn queue_display_env(env: &mut Vec<String>, settings: &Settings) {
 }
 
 /// What ikernel took over from iDroid is on, on every phone; `ikernel-features=-NAME` is the way to switch one off.
+/// xnuhost's own words of `ikernel-features`, kept out of what ikernel reads (it has no such feature).
+const XNUHOST_FEATURES: &[&str] = &["guest-oom-first"];
+
 fn features_env(env: &mut Vec<String>, settings: &Settings) {
-    if settings.features.is_empty() {
+    let ours = |w: &&str| XNUHOST_FEATURES.contains(&w.trim().trim_start_matches('-'));
+    let list = settings.features.split(',').filter(|w| !w.trim().is_empty() && !ours(w)).collect::<Vec<_>>().join(",");
+    if list.is_empty() {
         env.retain(|e| !e.starts_with("IKERNEL_FEATURES="));
     } else {
-        set_env_var(env, "IKERNEL_FEATURES", &settings.features);
+        set_env_var(env, "IKERNEL_FEATURES", &list);
     }
 }
 
@@ -909,7 +914,14 @@ fn run_children(
     if bridge.pen_stylus_active() {
         set_env_var(&mut ik_env, "IDROID_PEN", "1");
     }
-    let ik = match supervisor::spawn(&argv, &ik_env, policy) {
+    // iOS's tree goes ahead of the GPU host and xnuhost in the OOM killer's order (#551; supervisor.rs).
+    let oom_floor = s.feature_on("guest-oom-first").then_some(supervisor::GUEST_OOM_SCORE_ADJ);
+    logi!(
+        "ikernel: OOM order: iOS's processes oom_score_adj {}, the GPU host and xnuhost as inherited (guest-oom-first {})",
+        oom_floor.map_or_else(|| "as inherited".to_owned(), |f| format!("at least {f}")),
+        if oom_floor.is_some() { "on" } else { "off" }
+    );
+    let ik = match supervisor::spawn_ranked(&argv, &ik_env, policy, oom_floor) {
         Ok(c) => c,
         Err(e) => {
             loge!("ikernel: cannot start {}: {}", s.bin, e);
@@ -937,10 +949,14 @@ fn run_children(
         }
     };
     match end {
-        End::Exited(status) => logi!("ikernel: launchd ended ({})", supervisor::status_text(status)),
+        End::Exited(status) => {
+            logi!("ikernel: launchd ended ({})", supervisor::status_text(status));
+            super::killer::log_if_killed("launchd", ik.pid, status);
+        }
         End::GpuHostExited { pid, status } => {
             // The panel's software frames cannot restore the guest's Metal connections.
             loge!("ikernel: gpu-host (pid {pid}) ended ({}): returning to One UI", supervisor::status_text(status));
+            super::killer::log_if_killed("gpu-host", pid, status);
             bridge.stop();
         }
         End::Stopped => {}
@@ -1285,6 +1301,15 @@ mod tests {
         s.set("ikernel-features", "-port-limit").unwrap();
         features_env(&mut env, &s);
         assert_eq!(env, ["IKERNEL_FEATURES=-port-limit"]);
+        // #551: guest-oom-first is xnuhost's (the OOM order), on by default, never passed to ikernel.
+        assert!(s.feature_on("guest-oom-first"));
+        s.set("ikernel-features", "-guest-oom-first,-port-limit").unwrap();
+        assert!(!s.feature_on("guest-oom-first"));
+        features_env(&mut env, &s);
+        assert_eq!(env, ["IKERNEL_FEATURES=-port-limit"]);
+        s.set("ikernel-features", "-guest-oom-first").unwrap();
+        features_env(&mut env, &s);
+        assert!(env.is_empty());
     }
 
     #[test]

@@ -164,6 +164,9 @@ pub const IKERNEL_FEATURES: &[&str] = &[
     "-tsd-reads",
     "frame-hint",
     "-frame-hint",
+    // xnuhost's own (not passed to ikernel): iOS's process tree ahead of the GPU host in the OOM killer's order (#551).
+    "guest-oom-first",
+    "-guest-oom-first",
 ];
 
 /// The switches, in the order of xnuhost's `switches:` line (takeover-stops, which the line does not have, after
