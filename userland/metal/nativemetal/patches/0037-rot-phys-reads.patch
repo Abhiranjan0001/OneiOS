@@ -1,0 +1,150 @@
+From 8c00df1a5ccd6673b48cc03d08813be9637b652c Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 10:37:55 +0530
+Subject: [PATCH] v2: NM_V2_ROT_PHYS_READS gives compute reads of a landscape
+ shadow the panel surface
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 96 ++++++++++++++-----
+ 1 file changed, 71 insertions(+), 25 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 8f57064..bd25986 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -24243,6 +24243,8 @@ static void nm_v2_two_plane_refresh(void);
+ static void nm_v2_two_plane_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *desc);
+ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *desc);
+ static void nm_v2_rotated_flush(id<MTLCommandBuffer> cb);
++static NMV2Texture *nm_v2_rotated_phys_for_read(NMV2CommandBuffer *cb, id<MTLTexture> tex);
++static std::atomic<uint32_t> g_nm_v2_rot_count{0};
+ 
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+@@ -32935,6 +32937,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
+         nm_v2_try_promote_ws_ubwc_texture(t, (uint64_t)(uintptr_t)_cmdBuf, "cs");
+     }
++    if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_relaxed) != 0u, 0)) {
++        // A compute read of a landscape shadow sees the panel surface, laid out as the panel is (portrait), as a
++        // turned texture reads on Apple GPUs (NM_V2_ROT_PHYS_READS=1).
++        NMV2Texture *phys = nm_v2_rotated_phys_for_read(_cmdBuf, texture);
++        if (phys) {
++            t = phys;
++            _computePipelineDirty = YES;
++        }
++    }
+     if (_boundTextures[index] == t) return;
+     _boundTextures[index] = t;
+     if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);
+@@ -38672,7 +38683,6 @@ static std::atomic<uint32_t> g_nm_v2_two_plane_refresh_logs{0};
+ 
+ static std::mutex g_nm_v2_rot_mu;
+ static NSMapTable<id<MTLTexture>, NMV2RotatedTarget *> *g_nm_v2_rot_targets;
+-static std::atomic<uint32_t> g_nm_v2_rot_count{0};
+ 
+ static NSUInteger nm_v2_desc_rotation(MTLTextureDescriptor *desc) {
+     if (![desc respondsToSelector:@selector(rotation)]) return 0;
+@@ -38776,6 +38786,36 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
+     }
+ }
+ 
++// Copies one landscape shadow into the panel surface under it (turned back to the panel's layout) in `cb`.
++static BOOL nm_v2_rotated_copy_one(NMV2CommandBuffer *cb, id<MTLTexture> shadowObj) {
++    NMV2RotatedTarget *t = nil;
++    {
++        std::lock_guard<std::mutex> lock(g_nm_v2_rot_mu);
++        t = [g_nm_v2_rot_targets objectForKey:shadowObj];
++    }
++    if (!t) return YES;
++    NMV2Texture *s = (NMV2Texture *)shadowObj;
++    NMV2Texture *d = t->_surface;
++    std::vector<NMV2CmdPhysAccess> acc;
++    nm_v2_append_texture_accesses(acc, s, NO);
++    nm_v2_append_texture_accesses(acc, d, YES);
++    if (![cb _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return NO;
++    [cb->_retainedObjects addObject:s];
++    [cb->_retainedObjects addObject:d];
++    const int32_t rc = nm_v2_batch_blit_copy_texture_rotated(
++        cb->_batch, s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
++        d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
++        (uint32_t)s->_desc.width, (uint32_t)s->_desc.height, t->_rotate);
++    if (rc != NM_V2_OK) {
++        NMV2_LOCK(cb) {
++            cb->_error = nm_make_error(rc, @"nm_v2_batch_blit_copy_texture_rotated failed");
++        }
++        return NO;
++    }
++    cb->_hasGpuCommands = YES;
++    return YES;
++}
++
+ static void nm_v2_rotated_flush(id<MTLCommandBuffer> cbObj) {
+     if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_acquire) == 0u, 1)) return;
+     NSArray *shadows = nil;
+@@ -38788,32 +38828,38 @@ static void nm_v2_rotated_flush(id<MTLCommandBuffer> cbObj) {
+     NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+     if (!cb->_batch) return;
+     for (id<MTLTexture> shadowObj in shadows) {
+-        NMV2RotatedTarget *t = nil;
+-        {
+-            std::lock_guard<std::mutex> lock(g_nm_v2_rot_mu);
+-            t = [g_nm_v2_rot_targets objectForKey:shadowObj];
+-        }
+-        if (!t) continue;
+-        NMV2Texture *s = (NMV2Texture *)shadowObj;
+-        NMV2Texture *d = t->_surface;
+-        std::vector<NMV2CmdPhysAccess> acc;
+-        nm_v2_append_texture_accesses(acc, s, NO);
+-        nm_v2_append_texture_accesses(acc, d, YES);
+-        if (![cb _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+-        [cb->_retainedObjects addObject:s];
+-        [cb->_retainedObjects addObject:d];
+-        const int32_t rc = nm_v2_batch_blit_copy_texture_rotated(
+-            cb->_batch, s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
+-            d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
+-            (uint32_t)s->_desc.width, (uint32_t)s->_desc.height, t->_rotate);
+-        if (rc != NM_V2_OK) {
+-            NMV2_LOCK(cb) {
+-                cb->_error = nm_make_error(rc, @"nm_v2_batch_blit_copy_texture_rotated failed");
+-            }
+-            return;
++        if (!nm_v2_rotated_copy_one(cb, shadowObj)) return;
++    }
++}
++
++// NM_V2_ROT_PHYS_READS=1: the texture a compute read of a landscape shadow takes, the panel surface under it, brought
++// up to date first if this command buffer drew into the shadow since its last copy; nil for any other texture.
++static NMV2Texture *nm_v2_rotated_phys_for_read(NMV2CommandBuffer *cb, id<MTLTexture> tex) {
++    static const BOOL sOn = []() -> BOOL {
++        const char *e = getenv("NM_V2_ROT_PHYS_READS");
++        return (e && e[0] == '1') ? YES : NO;
++    }();
++    if (!sOn || !cb || !tex) return nil;
++    NMV2RotatedTarget *t = nil;
++    {
++        std::lock_guard<std::mutex> lock(g_nm_v2_rot_mu);
++        t = [g_nm_v2_rot_targets objectForKey:tex];
++    }
++    if (!t) return nil;
++    BOOL copy = NO;
++    @synchronized(cb) {
++        NSMutableSet *pending = objc_getAssociatedObject(cb, &kNmV2RotPendingKey);
++        if ([pending containsObject:tex]) {
++            [pending removeObject:tex];
++            copy = YES;
+         }
+-        cb->_hasGpuCommands = YES;
+     }
++    if (copy && cb->_batch && !nm_v2_rotated_copy_one(cb, tex)) return nil;
++    static std::atomic<uint32_t> logged{0};
++    if (logged.fetch_add(1u, std::memory_order_relaxed) < 4u) {
++        nm_v2_oslog_err("rotated shadow: compute read takes the panel surface (copied=%d)", (int)copy);
++    }
++    return t->_surface;
+ }
+ 
+ static std::mutex g_nm_v2_two_plane_mu;
+-- 
+2.56.1.windows.2
+
