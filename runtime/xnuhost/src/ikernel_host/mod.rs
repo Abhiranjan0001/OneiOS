@@ -34,6 +34,7 @@ pub mod panel;
 pub mod pen_link;
 pub mod realtime;
 pub mod run;
+mod s24_reclaim;
 mod sapd;
 pub mod scanout_link;
 pub mod sensors;

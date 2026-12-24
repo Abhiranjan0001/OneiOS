@@ -3824,4 +3824,4 @@ gralloc gives with 64-pixel-aligned rows (stride 4352 for 1080). The DPP then re
 bytes a row whatever its pitch, so the `galaxy-s24-exynos` row's `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1` makes the
 framebuffer as wide as the pitch (1088) and lets the plane's 1080-wide source rectangle crop the padding. Before the
 modeset the row also turns off the CRTC and the planes One UI's composer left on it. Phone-booted on an SM-S921B:
-a clean picture at 120 Hz on contributor builds that also included a separate memory experiment. This compatibility-only integration is not yet phone-tested.
+a clean picture at 120 Hz.

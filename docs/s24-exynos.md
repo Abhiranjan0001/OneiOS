@@ -1,6 +1,16 @@
 # The Galaxy S24 Exynos (SM-S921B) port
 
-> Status (2026-12-21, contributor evidence from [#437](https://github.com/akshaynexus/OneiOS/pull/437)): iKernel reached the Home Screen, touch, apps and returned to One UI on an SM-S921B using earlier builds with a separate memory-reclaim experiment. This compatibility-only integration has not been phone-booted. The 55 C battery safeguard and zero-swap defaults are unchanged. Hosted XNU stays 2D; S24+, S24 FE and S25 FE are not matched. The current OneOS app catalog UI uses model-prefix and SoC checks for most devices, so a spoofed identity can still show the experimental card. Runtime and CLI detection require the exact model, codename and SoC, and forcing this runtime profile does not bypass the check. No app submodule change is included.
+> Status (2026-12-23): **iKernel takeover runs on an SM-S921B** (iOS 27.3 `24C69`, the default, and 27.2.1 `24B156`;
+> engine=ikernel, runtime 0.1.100-0.1.114 with the changes of this record): Lock Screen and Home Screen at 120 Hz @3x,
+> touch, apps, the camera (section "Camera"), and the return to One UI in place, over sessions of up to 30 minutes on
+> one contributor's phone ([#437](https://github.com/akshaynexus/OneiOS/pull/437)); the owner's `bench/home.seq` and
+> `bench/appspam.seq` measured below. The record includes the row's proactive zram reclaim (section "Memory"); the
+> 55 C battery safeguard is unchanged. This tree, merged with current `main`, has not been phone-booted as a whole.
+> Hosted XNU is not part of this record: the row keeps it 2D (`gpu=2d`), as the other Exynos rows. The S24+
+> (SM-S926B, `e2s`, 1440x3120), the S24 FE (SM-S721, `r12s`) and the S25 FE on the same SoC have not run and are not
+> matched. Runtime and CLI detection require the exact model, codename and SoC; the OneOS app catalog UI uses
+> model-prefix and SoC checks for most devices, so a spoofed identity can still show the experimental card. Marks as
+> in [s25.md](s25.md): [F] read on the phone, [I] inferred, [U] unknown.
 
 ## The phone
 
@@ -50,9 +60,15 @@ GPU and kernel memory), then 371 jetsam kills in five minutes (poster and widget
 relaunched), two runningboardd mass kills of about a hundred processes each (SpringBoard too), host CPU 90-97 %
 (mostly system time), 1-10 frames a second and stalls up to 22 s, the case at 47 C, and the zram 97 % free.
 
-The contributor separately experimented with proactive zram reclaim on the 8 GB phone and reported fewer jetsam kills and better memory availability. That experiment changes the zero-swap policy and is **not included** in this compatibility integration; reported stability and performance numbers below are historical experiment results, not predictions for this branch.
+`ONEIOS_PROACTIVE_RECLAIM=1` (`runtime/xnuhost/src/ikernel_host/s24_reclaim.rs`) raises `vm.swappiness` to 200
+for the session and, below 18 % available until 22 %, writes 128 MiB (256 below 14 %) to the root cgroup's
+`memory.reclaim` every 1.5 s, never with 1 GiB of swap or less free. It writes the swappiness it found back when
+xnuhost ends; the return restores One UI's either way. With it (sessions of 13:18, 13:48 and 14:32): no jetsam
+shedding (25 widget kills in 30 minutes), 20-33 % available, zram holding 2.5 GB in 660 MB, host CPU 15-45 %, the
+case at 38-46 C. This goes against the zero-swap default on purpose, for this row only; it is the owner's call
+whether a RAM-based rule should replace it.
 
-## Historical measurements with the memory experiment (iKernel, 24B156, runtime 0.1.104, 120 Hz @3x)
+## Measured (iKernel, 24B156, runtime 0.1.104, 120 Hz @3x)
 
 | Session | Frames | Stalls | Host CPU | Case |
 |---|---|---|---|---|
@@ -69,9 +85,13 @@ The contributor separately experimented with proactive zram reclaim on the 8 GB 
 
 ## Running it
 
-This row is experimental, not a verified supported takeover. It offers 24C69 and 24B156 to the iKernel path while hosted XNU remains 2D. Before a maintainer marks it tested, a volunteer must verify a responsive Home Screen, scanout with the exact model, stable return, and memory behavior on the compatibility-only tree. Existing thermal and memory policy remains unchanged.
+Make the 27.3 (`24C69`) image in the OneOS app (27.2.1 `24B156` also runs), choose iKernel ("Try iKernel"), then
+Switch. The row needs no setting; `engine=ikernel` is the app's choice (`config/xnuhost.conf`). Proof lines in
+`xnuhost.log`: `display: Exynos: CRTC 184 and its planes off before the modeset`, `ikernel: scanout: imported buffer
+... (1088x2340 stride 4352 ...)`, `ikernel: reclaim: vm.swappiness 0 -> 200 for the session`, and the
+`gpu-host: the scanout: N frames to the panel` lines.
 
-## Historical benchmarks with the memory experiment (2026-12-21, iOS 27.3 24C69, runtime 0.1.111, on battery)
+## Benchmarks (2026-12-21, iOS 27.3 24C69, runtime 0.1.111, on battery)
 
 [F] `bench/home.seq` (swipes) and `bench/appspam.seq` (app open/close), five passes each, 20 s idle around them,
 played on the phone by writing the touches into `sec_touchscreen` (iKernel never grabs it). Frames are xnuhost's

@@ -656,6 +656,10 @@ pub fn main(config: &Config) -> i32 {
     if pitch_width {
         logi!("ikernel: scanout: galaxy-s24-exynos: framebuffers as wide as their pitch");
     }
+    // The 8 GB Exynos S24 row reclaims into zram for the session (docs/s24-exynos.md "Memory"); stopped at the end.
+    if config.host.as_ref().is_some_and(|h| h.0.env.contains(&"ONEIOS_PROACTIVE_RECLAIM=1")) {
+        super::s24_reclaim::start();
+    }
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     start_boot_splash_monitor();
@@ -873,6 +877,7 @@ pub fn main(config: &Config) -> i32 {
         link.stop();
     }
     display::close();
+    super::s24_reclaim::stop();
     code
 }
 
