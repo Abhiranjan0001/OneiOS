@@ -1181,3 +1181,11 @@ trail.
   p47 (120/117/117, 109/118/117) within run-to-run spread: the change costs nothing and its gain does not show at
   this resolution. The first portrait drag after the Notification Centre pull again waited 115 ms for its first frame
   (p47: 141 ms, p46: 3 ms), the later ones 0-1 ms. SoC 57.6 C.
+- Still-screen gestures (p50, 2026-12-25, same build as p49): each Notification Centre flick and drag started after
+  4 s of a still screen. First frame 11-75 ms after touch-down (flicks 75/11/29, drags 38/66/44), then drags at
+  111-113 fps with the finger down. The 115-141 ms first frames of p47/p49 came from the same still-screen start, and
+  the 0-1 ms ones from gestures that began while the previous close animation was still drawing. CPU and GPU boosts
+  are not the wait: the CPU boost reaches the display threads 0.2 ms into each burst (`first-display-us=193-226`,
+  the whole scan 27-46 ms) and the GPU floor is set on touch-down. What is left is iPadOS recognising the pan
+  (the scripted finger moves about 0.9 px per ms) and its first frame of work; a guess until a slower and a faster
+  scripted pull are compared. 0 errors, 0 host refusals.
