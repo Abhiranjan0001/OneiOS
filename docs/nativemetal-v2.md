@@ -892,3 +892,10 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   timeouts). Drags 47/82/80 fps, flings 53/62/78; gaps of 9 ms or less 39-71% of frames (27-38% before). The panel
   capture showed the colours right but the picture upside down (the dock on the other side from the old present's),
   so the default turn is now three quarters (`IKERNEL_PANEL_COPY_TURN=1`: the other way).
+- Fourth boot (iKernel 67c9c9d3583c, GPU host 2331ac1ca844): the panel capture matches the old present's turn and
+  colours. Drags 46/80/93 fps, flings 66/61/83 (0045 the old way: 47/71/79 and 60/52/78); gaps of 9 ms or less
+  54-66% after the first (cold) drag, 27-38% before. backboardd's worker: 1678 submissions in 10 s, half of them the
+  copies, 0 failed.
+- Soak of the fourth boot, 8 minutes: 107 rounds, the same processes throughout, no GPU faults, 0 failed submits, 0
+  GPU-write timeouts, 38,870 frames to the panel (0045 the old way: 106 rounds, 37,528); the pacing watchdog fired
+  211 times (0-4/s, as before).
