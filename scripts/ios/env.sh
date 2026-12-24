@@ -15,7 +15,8 @@
 #                (scripts/setup/ios-toolchain.sh --ld); the kernel's ld64 in out/toolchain cannot link user space.
 #   IOS_MIN      the deployment target. Default 27.0.
 #   IOS_TARGET   the clang target. Default arm64e-apple-ios$IOS_MIN.
-#   IOS_CLANG    the clang to run (clang++ is "${IOS_CLANG}++"). Default on macOS: Xcode's (xcrun --find clang).
+#   IOS_CLANG    the clang to run (clang++ is derived as clang++-<ver> for versioned clang-<ver>, else "${IOS_CLANG}++",
+#                or overridden via IOS_CLANGXX). Default on macOS: Xcode's (xcrun --find clang).
 #                On Linux: a compatible /usr/bin/clang, then a compatible clang on PATH.
 # Also: IOS_SDK_VERSION, IOS_LD_VERSION (ld64's version; Xcode's ld-prime has none: empty), IOS_CCTOOLS (the folder
 # of the linker's sibling tools: strip, codesign_allocate), IOS_DIR (this folder), IOS_REPO, IOS_HOST (Darwin|Linux).

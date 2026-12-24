@@ -108,13 +108,10 @@ if [ "$owner_run" = true ] && [ -n "$arc_runner" ]; then
       alloc_runner linux_runner "$linux_cost"
       alloc_runner heavy_runner 3
 
-      sdk_caches=$(gh api "repos/${repo}/actions/caches?key=ci-ios-sdk-v1-&per_page=1" --jq '.total_count // 0' 2>/dev/null || echo 0)
-      if [ "${sdk_caches:-0}" -ge 1 ]; then
-        alloc_runner reims_runner 1
-      else
-        reims_runner=$arc_runner
-        echo "No ci-ios-sdk-v1-* Actions cache yet; routing owner reims job to ${arc_runner} for 30s Linux fallback readiness."
-      fi
+      # Owner reims tries xcode-27 for 30s and falls back to Linux cross-compile;
+      # ARC has clang-23, prebuilt ld64+libtapi, and the complete iOS SDK locally.
+      reims_runner=$arc_runner
+      arc_active=$((arc_active + 1))
     fi
 
     if [ "$fast_runner" = "$arc_runner" ] || [ "$shard_a_runner" = "$arc_runner" ] || \
