@@ -1,0 +1,277 @@
+From f4e348c11d80c3e58d1c1dfef25d333ca4b42dc2 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 21:32:20 +0530
+Subject: [PATCH] metal: copy the landscape shadow to the panel only before a
+ pass that samples it
+
+In landscape CoreAnimation begins about a dozen passes a frame that do not draw into its target (the blurs' own),
+and the shadow was copied to the panel before each: a dozen full-screen turned copies, 9-10 ms of the GPU's 14-15 per
+frame. The copy now waits for a draw that samples the shadow and goes just before that draw's pass
+(blit_copy_texture_rotated_before_open_pass); the copy at the end of the command buffer is unchanged. The old
+behaviour is NM_V2_ROT_SYNC_EAGER=1.
+---
+ .../NativeAdrenoMetalV2.mm                    | 57 +++++++++++++++----
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |  5 ++
+ rust/metal-plan/src/batch_builder.rs          | 56 ++++++++++++++++++
+ rust/native-metal-v2-ffi/src/lib.rs           | 39 +++++++++++++
+ 4 files changed, 146 insertions(+), 11 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 95359fd..df5fe3a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -24330,7 +24330,8 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
+ static void nm_v2_rotated_flush(id<MTLCommandBuffer> cb);
+ static NMV2Texture *nm_v2_rotated_phys_for_read(NMV2CommandBuffer *cb, id<MTLTexture> tex);
+ static void nm_v2_rotated_sync_before_pass(NMV2CommandBuffer *cb, MTLRenderPassDescriptor *desc);
+-static NMV2Texture *nm_v2_rotated_phys_for_fragment(id<MTLTexture> tex, NMV2Texture *const attachments[8]);
++static NMV2Texture *nm_v2_rotated_phys_for_fragment(NMV2CommandBuffer *cb, id<MTLTexture> tex,
++                                                     NMV2Texture *const attachments[8]);
+ static std::atomic<uint32_t> g_nm_v2_rot_count{0};
+ 
+ @implementation NMV2CommandBuffer
+@@ -35783,7 +35784,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_relaxed) != 0u, 0)) {
+         // A draw sampling a landscape shadow it does not draw into reads the panel surface (portrait), as a compute
+         // read does (nm_v2_rotated_phys_for_read); the pass began after the panel was brought up to date.
+-        NMV2Texture *phys = nm_v2_rotated_phys_for_fragment(texture, _colorAttachments);
++        NMV2Texture *phys = nm_v2_rotated_phys_for_fragment(_cmdBuf, texture, _colorAttachments);
+         if (phys) t = phys;
+     }
+     if (_slots->fragmentTextures[index] == t) return;
+@@ -38917,7 +38918,9 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
+ }
+ 
+ // Copies one landscape shadow into the panel surface under it (turned back to the panel's layout) in `cb`.
+-static BOOL nm_v2_rotated_copy_one(NMV2CommandBuffer *cb, id<MTLTexture> shadowObj) {
++// With `beforePass`, the copy goes just before the open render pass (a draw in it samples the shadow) and its accesses
++// are recorded without splitting the command buffer, as the pass's own are.
++static BOOL nm_v2_rotated_copy_one(NMV2CommandBuffer *cb, id<MTLTexture> shadowObj, BOOL beforePass = NO) {
+     NMV2RotatedTarget *t = nil;
+     {
+         std::lock_guard<std::mutex> lock(g_nm_v2_rot_mu);
+@@ -38929,13 +38932,23 @@ static BOOL nm_v2_rotated_copy_one(NMV2CommandBuffer *cb, id<MTLTexture> shadowO
+     std::vector<NMV2CmdPhysAccess> acc;
+     nm_v2_append_texture_accesses(acc, s, NO);
+     nm_v2_append_texture_accesses(acc, d, YES);
+-    if (![cb _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return NO;
++    if (![cb _recordCommandAccesses:acc allowSplit:!beforePass outDidSplit:nullptr]) return NO;
+     [cb->_retainedObjects addObject:s];
+     [cb->_retainedObjects addObject:d];
+-    const int32_t rc = nm_v2_batch_blit_copy_texture_rotated(
+-        cb->_batch, s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
+-        d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
+-        (uint32_t)s->_desc.width, (uint32_t)s->_desc.height, t->_rotate);
++    int32_t rc = NM_V2_ERR_INVALID_ARG;
++    if (beforePass) {
++        rc = nm_v2_batch_blit_copy_texture_rotated_before_pass(
++            cb->_batch, s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
++            d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
++            (uint32_t)s->_desc.width, (uint32_t)s->_desc.height, t->_rotate);
++    }
++    // Not before a pass, or none open in the plan yet (it begins with its first command): at the end, which is before it.
++    if (rc == NM_V2_ERR_INVALID_ARG) {
++        rc = nm_v2_batch_blit_copy_texture_rotated(
++            cb->_batch, s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
++            d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
++            (uint32_t)s->_desc.width, (uint32_t)s->_desc.height, t->_rotate);
++    }
+     if (rc != NM_V2_OK) {
+         NMV2_LOCK(cb) {
+             cb->_error = nm_make_error(rc, @"nm_v2_batch_blit_copy_texture_rotated failed");
+@@ -38995,8 +39008,17 @@ static NMV2Texture *nm_v2_rotated_phys_for_read(NMV2CommandBuffer *cb, id<MTLTex
+ // Before a render pass that does not draw into a landscape shadow this command buffer drew into since its last copy:
+ // the copy to the panel is made first, so a draw of the pass sampling the shadow reads the panel surface up to date
+ // (nm_v2_rotated_phys_for_fragment). Off with NM_V2_ROT_PHYS_READS=0. The first 8 such copies are logged.
++// Only with NM_V2_ROT_SYNC_EAGER=1: by default the copy waits for a draw that samples the shadow (in
++// nm_v2_rotated_phys_for_fragment, which places it before that draw's pass). In landscape CoreAnimation begins a dozen
++// passes a frame that do not draw into its target (the blurs' own), and copying before each made a dozen full-screen
++// turned copies a frame: 9-10 ms of the GPU's 14-15 (the Tab S9, 2026-12-24).
+ static void nm_v2_rotated_sync_before_pass(NMV2CommandBuffer *cb, MTLRenderPassDescriptor *desc) {
+     if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_acquire) == 0u, 1)) return;
++    static const BOOL sEager = []() -> BOOL {
++        const char *e = getenv("NM_V2_ROT_SYNC_EAGER");
++        return e && e[0] == '1';
++    }();
++    if (!sEager) return;
+     const char *env = getenv("NM_V2_ROT_PHYS_READS");
+     if ((env && env[0] == '0') || !cb || !cb->_batch || !desc) return;
+     NSMutableArray<id<MTLTexture>> *sync = nil;
+@@ -39022,8 +39044,10 @@ static void nm_v2_rotated_sync_before_pass(NMV2CommandBuffer *cb, MTLRenderPassD
+ }
+ 
+ // The texture a draw sampling `tex` takes: the panel surface when `tex` is a landscape shadow the pass does not draw
+-// into (its attachments), nil otherwise. The first 8 are logged.
+-static NMV2Texture *nm_v2_rotated_phys_for_fragment(id<MTLTexture> tex, NMV2Texture *const attachments[8]) {
++// into (its attachments), nil otherwise. When `cb` drew into the shadow since its last copy, the copy is made first,
++// just before this pass. The first 8 are logged.
++static NMV2Texture *nm_v2_rotated_phys_for_fragment(NMV2CommandBuffer *cb, id<MTLTexture> tex,
++                                                     NMV2Texture *const attachments[8]) {
+     const char *env = getenv("NM_V2_ROT_PHYS_READS");
+     if ((env && env[0] == '0') || !tex) return nil;
+     NMV2RotatedTarget *t = nil;
+@@ -39035,9 +39059,20 @@ static NMV2Texture *nm_v2_rotated_phys_for_fragment(id<MTLTexture> tex, NMV2Text
+     for (NSUInteger i = 0; i < 8; ++i) {
+         if ((id<MTLTexture>)attachments[i] == tex) return nil;
+     }
++    BOOL copy = NO;
++    if (cb) {
++        @synchronized(cb) {
++            NSMutableSet *pending = objc_getAssociatedObject(cb, &kNmV2RotPendingKey);
++            if ([pending containsObject:tex]) {
++                [pending removeObject:tex];
++                copy = YES;
++            }
++        }
++    }
++    if (copy && cb->_batch && !nm_v2_rotated_copy_one(cb, tex, YES)) return nil;
+     static std::atomic<uint32_t> logged{0};
+     if (logged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+-        nm_v2_oslog_err("rotated shadow: a draw samples it; it reads the panel surface");
++        nm_v2_oslog_err("rotated shadow: a draw samples it; it reads the panel surface (copied=%d)", (int)copy);
+     }
+     return t->_surface;
+ }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 764f153..a592093 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -234,6 +234,11 @@ int32_t nm_v2_batch_blit_copy_texture_rotated(NmV2CommandBatch *batch, uint64_t
+                                               uint16_t src_kind, uint16_t src_flags, uint64_t dst_id,
+                                               uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
+                                               uint32_t width, uint32_t height, uint32_t rotate);
++/* The same copy placed just before the open render pass (a draw in it samples the destination). */
++int32_t nm_v2_batch_blit_copy_texture_rotated_before_pass(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen,
++                                                          uint16_t src_kind, uint16_t src_flags, uint64_t dst_id,
++                                                          uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
++                                                          uint32_t width, uint32_t height, uint32_t rotate);
+ int32_t nm_v2_batch_bind_compute_pipeline(NmV2CommandBatch *batch, uint64_t shader_id,
+                                           uint32_t shader_gen, uint16_t shader_kind,
+                                           uint16_t shader_flags, uint64_t shader_offset,
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 2abb8f9..8bd27b5 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3153,6 +3153,48 @@ impl CommandPlan {
+         });
+     }
+ 
++    /// [`Self::blit_copy_texture_rotated`] placed just before the open render pass (the `BeginPass` of
++    /// `active_pass_id`), for a copy the pass found it needs only once it was recorded: a draw in it samples the
++    /// destination. Returns false, recording nothing, when no pass is open.
++    pub fn blit_copy_texture_rotated_before_open_pass(
++        &mut self,
++        src: NmResourceToken,
++        dst: NmResourceToken,
++        width: u32,
++        height: u32,
++        rotate: u8,
++    ) -> bool {
++        let pid = self.active_pass_id;
++        if pid == 0 {
++            return false;
++        }
++        let Some(at) = self
++            .ops
++            .iter()
++            .rposition(|op| matches!(op, PlannedOp::BeginPass { pass_id, .. } if *pass_id == pid))
++        else {
++            return false;
++        };
++        self.explicit_leases.add(src, ACCESS_READ);
++        self.explicit_leases.add(dst, ACCESS_WRITE);
++        self.ops.insert(
++            at,
++            PlannedOp::BlitCopyTexture {
++                src,
++                dst,
++                width,
++                height,
++                rotate: rotate & 3,
++            },
++        );
++        for (_, op_idx) in &mut self.ubo_patch_entries {
++            if *op_idx >= at {
++                *op_idx += 1;
++            }
++        }
++        true
++    }
++
+     /// Phase 3 Layer 8A: Hardware A2D / M2M Buffer -> Texture region copy (`NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE`).
+     #[allow(clippy::too_many_arguments)]
+     pub fn blit_copy_buffer_to_texture(
+@@ -12431,6 +12473,20 @@ mod plan_arena_tests {
+         let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+         assert_eq!(frozen.leases.len(), 1, "only the render target stays leased");
+     }
++
++    #[test]
++    fn a_turned_copy_goes_before_the_open_pass() {
++        let tok = |id| NmResourceToken { id, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 };
++        let mut plan = new_plan();
++        assert!(!plan.blit_copy_texture_rotated_before_open_pass(tok(1), tok(2), 2560, 1600, 3), "no pass is open");
++        plan.blit_copy_buffer(tok(3), 0, tok(4), 0, 64);
++        plan.begin_render_pass(false).unwrap();
++        assert!(plan.blit_copy_texture_rotated_before_open_pass(tok(1), tok(2), 2560, 1600, 3));
++        assert!(matches!(plan.ops[0], PlannedOp::BlitCopyBuffer { .. }));
++        assert!(matches!(plan.ops[1], PlannedOp::BlitCopyTexture { width: 2560, height: 1600, rotate: 3, .. }));
++        assert!(matches!(plan.ops[2], PlannedOp::BeginPass { .. }));
++        plan.end_render_pass().unwrap();
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index e175b2e..75d5c46 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5268,6 +5268,45 @@ pub extern "C" fn nm_v2_batch_blit_copy_texture_rotated(
+     })
+ }
+ 
++/// `nm_v2_batch_blit_copy_texture_rotated` placed just before the open render pass (a draw in it samples the
++/// destination). `NM_V2_ERR_INVALID_ARG` when no pass is open.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_blit_copy_texture_rotated_before_pass(
++    batch: *mut NmV2CommandBatch,
++    src_id: u64,
++    src_gen: u32,
++    src_kind: u16,
++    src_flags: u16,
++    dst_id: u64,
++    dst_gen: u32,
++    dst_kind: u16,
++    dst_flags: u16,
++    width: u32,
++    height: u32,
++    rotate: u32,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || src_id == 0 || dst_id == 0 || rotate == 0 || rotate > 3 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        if p.blit_copy_texture_rotated_before_open_pass(
++            token_from_raw(src_id, src_gen, src_kind, src_flags),
++            token_from_raw(dst_id, dst_gen, dst_kind, dst_flags),
++            width,
++            height,
++            rotate as u8,
++        ) {
++            NM_V2_OK
++        } else {
++            NM_V2_ERR_INVALID_ARG
++        }
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_bind_compute_pipeline(
+     batch: *mut NmV2CommandBatch,
+-- 
+2.56.1.windows.2
+

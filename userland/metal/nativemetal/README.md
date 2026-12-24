@@ -194,6 +194,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 50. `0050-metal-plan-turned-copy-into-compressed-framebuffer.patch`: 0049 was not enough: V2's planner refused the
    turned copy into a UBWC target before the emitter saw it (iOS log, pulls-p15-ubwc-land: `BlitCopyTexture rotate=3
    ... dst=(lay=1 1600x2560)`), and compared a UBWC target's size unturned. Both take the turn, under the same switch.
+51. `0051-rot-copy-before-sampling-pass.patch`: the landscape shadow is copied to the panel only before a pass with a
+   draw that samples it (placed just before that pass), not before every pass that does not draw into it: CoreAnimation
+   begins about a dozen such passes a frame in landscape, and those full-screen turned copies took 9-10 ms of the GPU's
+   14-15 per frame. The old behaviour is `NM_V2_ROT_SYNC_EAGER=1`.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

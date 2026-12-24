@@ -1032,3 +1032,16 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   (`native_adreno::panel_ubwc_here`, set at each exec). Host-tested: runtime/ikernel 717 passed.
 - Booted (pulls-p27-shotfix, iKernel 2d5607fd5859, default settings): the portrait screenshot is correct and the panel
   copy stays compressed (656-671 us). Gestures right after the boot: in-gesture drags 59/94/102 fps, flings 110/110 fps.
+
+### Landscape: a dozen turned copies a frame (2026-12-24, the Tab S9)
+
+- Landscape measured with landscape held (`orientation.request` 3) and the pulls from landscape's top edge (the panel's
+  right edge): Notification Centre drags 31-41 fps, flings 43-54 fps, against about 115 in portrait. The pass profile
+  of a landscape frame: 13.6-15 ms of GPU, 8.6-10.1 ms of it in 12-13 full-screen turned copies (0.7-0.8 ms each) of
+  the landscape shadow into the panel. Patch 0038 copied before every render pass that does not draw into the shadow,
+  in case a draw of it samples the shadow; CoreAnimation begins about a dozen such passes a frame (its blurs' own).
+- With those copies off for a measurement (`NM_V2_ROT_PHYS_READS=0`, which draws the glass wrong; pulls-p28-nophys):
+  drags 44-66 fps, flings 66-68. The frame log (pulls-p29-landframes) puts landscape frames 20-30 ms apart before
+  SwapEnd with the glass 1-2 ms after; backboardd's CPU (simpleperf) is under one core with no hot spot.
+- Patch 0051: the copy waits for a draw that samples the shadow and goes just before that draw's pass. Host-tested:
+  metal-plan 51 passed (a new test puts the copy before the open pass). Not booted yet.
