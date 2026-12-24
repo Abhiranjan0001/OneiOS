@@ -2412,6 +2412,11 @@ An automatic profile selects a similar reference row from the host table (for ex
 including refresh/interface suffixes such as `1080x2340x120xvi`, `1260x2800x60cmd`, and `1080x2340120hs` or the base
 row's fallback, `sensors-hz=20`, and `ram-session-reserve=2048M`) and never inherits `takeover: true`, `gpu=2d`,
 `clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps.
+With `hw-backend-display=treble`, `drm_init` opens the first `/dev/dri/card0..7` with a connected built-in panel (the
+Exynos Xclipse layout: `sgpu` on `card0` with no connectors, `exynos-drm` with `DSI-1` on `card1`; Galaxy A57,
+#498/#551). If the opened card has no usable connector, its one error line is `display: no connected KMS connector on
+<card> (driver <name>, N connector(s): <id> <type>-<n> <reason> (<modes> modes), ...)`, or `0 connectors: a GPU-only
+card`.
 The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, runs a read-only
 `ikernel-gpuhost --check-metal` preflight probe BEFORE stopping Android (refusing GPUs below the Vulkan 1.3 /
 `metal2vulkan` floor such as Mali-G52/G57/G68 while One UI is still running), records `control/base/require-metal`,

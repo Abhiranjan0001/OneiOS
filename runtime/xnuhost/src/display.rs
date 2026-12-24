@@ -3612,6 +3612,71 @@ mod kms {
         open_path("/dev/dri/card0")
     }
 
+    /// Why `drm_init` cannot scan out on a connector, from what GETCONNECTOR returned (`None`: usable so far; the
+    /// encoder and CRTC are checked after). `cap` is the size of the mode array handed to the kernel, which copies
+    /// none of the modes when they do not all fit.
+    pub fn connector_unusable(
+        connection: u32,
+        connector_type: u32,
+        count_modes: u32,
+        cap: u32,
+    ) -> Option<&'static str> {
+        if connection != 1 {
+            return Some(match connection {
+                2 => "disconnected",
+                3 => "status unknown",
+                _ => "not connected",
+            });
+        }
+        if !crate::config::panel_connector(connector_type) {
+            return Some("not a built-in panel");
+        }
+        if count_modes == 0 {
+            return Some("no modes");
+        }
+        if count_modes > cap {
+            return Some("too many modes");
+        }
+        None
+    }
+
+    /// The DRM connector type's short name (drm_mode.h `DRM_MODE_CONNECTOR_*`), for the log.
+    pub fn connector_type_name(kind: u32) -> &'static str {
+        match kind {
+            7 => "LVDS",
+            10 => "HDMI-A",
+            11 => "HDMI-B",
+            14 => "eDP",
+            15 => "Virtual",
+            16 => "DSI",
+            17 => "DPI",
+            18 => "Writeback",
+            19 => "SPI",
+            20 => "USB",
+            _ => "other",
+        }
+    }
+
+    /// The one error line when `drm_init` finds no connector to scan out on: the card it opened, its driver and every
+    /// connector with the reason it was passed over. Before this the line named neither, so a report could not tell a
+    /// render-only GPU card (Exynos Xclipse `sgpu` on `card0`, 0 connectors; issue #498) from a panel that was there
+    /// but disconnected.
+    pub fn no_connector_line(card: &str, driver: &str, skipped: &[String]) -> String {
+        let driver = if driver.is_empty() { "?" } else { driver };
+        if skipped.is_empty() {
+            format!(
+                "display: no connected KMS connector on {card} (driver {driver}, 0 connectors: a GPU-only card; \
+                 hw-backend-display=treble scans /dev/dri/card0..7 for the panel)"
+            )
+        } else {
+            format!(
+                "display: no connected KMS connector on {card} (driver {driver}, {} connector(s): {})",
+                skipped.len(),
+                skipped.join(", ")
+            )
+        }
+    }
+
     fn has_connected_panel(raw: RawFd) -> bool {
         let mut connectors = [0u32; 16];
         let mut res =
@@ -3686,6 +3751,38 @@ mod kms {
         for name in ["msm_drm", "msm", "amdgpu", "sgpu", "mediatek", "virtio_gpu", ""] {
             assert!(!is_exynos_drm_driver(name), "unexpected exynos match for {name:?}");
         }
+    }
+
+    /// Issue #498 (Galaxy A57 SM-A576B, s5e8865, report 80): the session opened `card0`, the Xclipse `sgpu` node with
+    /// no connectors, and ended on a bare "display: no connected KMS connector". The panel (`DSI-1`, sysfs mode
+    /// `1080x2340120hs`) is on the exynos-drm card; the line now names the card, the driver and each connector's state.
+    #[test]
+    fn connector_selection_reasons_and_the_no_connector_line() {
+        // A connected DSI panel with modes is usable; the S24 Ultra's DSI-1 path is unchanged.
+        assert_eq!(connector_unusable(1, 16, 12, 256), None);
+        assert_eq!(connector_unusable(1, 14, 1, 256), None);
+        assert_eq!(connector_unusable(2, 16, 12, 256), Some("disconnected"));
+        assert_eq!(connector_unusable(3, 16, 12, 256), Some("status unknown"));
+        assert_eq!(connector_unusable(1, 15, 1, 256), Some("not a built-in panel"));
+        assert_eq!(connector_unusable(1, 16, 0, 256), Some("no modes"));
+        assert_eq!(connector_unusable(1, 16, 300, 256), Some("too many modes"));
+        assert_eq!(connector_type_name(16), "DSI");
+        assert_eq!(connector_type_name(15), "Virtual");
+        assert_eq!(
+            no_connector_line("/dev/dri/card0", "sgpu", &[]),
+            "display: no connected KMS connector on /dev/dri/card0 (driver sgpu, 0 connectors: a GPU-only card; \
+             hw-backend-display=treble scans /dev/dri/card0..7 for the panel)"
+        );
+        let line = no_connector_line(
+            "/dev/dri/card1",
+            "exynos-drm",
+            &["34 DSI disconnected 1 modes".to_owned(), "40 Virtual not a built-in panel".to_owned()],
+        );
+        assert!(
+            line.starts_with("display: no connected KMS connector on /dev/dri/card1 (driver exynos-drm, 2"),
+            "{line}"
+        );
+        assert!(line.ends_with("34 DSI disconnected 1 modes, 40 Virtual not a built-in panel)"), "{line}");
     }
 }
 
@@ -3998,6 +4095,8 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
     // The kernel copies none of a connector's modes when they do not all fit (as panel_native); 256 holds every list
     // seen. With 32, a panel of more modes came back as 32 zero modes and a 0x0 dumb buffer.
     let mut modes = vec![kms::ModeInfo::default(); 256];
+    // Each connector passed over and why, for the one error line when none is usable (kms::no_connector_line).
+    let mut skipped: Vec<String> = Vec::new();
     for connector in connectors.iter().take(res.count_connectors.min(16) as usize) {
         let mut conn_encoders = [0u32; 8];
         let mut conn = kms::Connector {
@@ -4008,20 +4107,28 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             count_encoders: 8,
             ..Default::default()
         };
-        if !kms::call(raw, kms::GETCONNECTOR, &mut conn)
-            || conn.connection != 1
-            || !config::panel_connector(conn.connector_type)
-            || conn.count_modes == 0
-            || conn.count_modes > 256
-        {
+        if !kms::call(raw, kms::GETCONNECTOR, &mut conn) {
+            skipped.push(format!("{connector} GETCONNECTOR failed ({})", std::io::Error::last_os_error()));
             continue;
         }
-        let Some(mode) = kms::pick_mode(&modes[..conn.count_modes as usize]) else { continue };
+        let kind = kms::connector_type_name(conn.connector_type);
+        if let Some(why) = kms::connector_unusable(conn.connection, conn.connector_type, conn.count_modes, 256) {
+            skipped.push(format!("{connector} {kind}-{} {why} ({} modes)", conn.connector_type_id, conn.count_modes));
+            continue;
+        }
+        let Some(mode) = kms::pick_mode(&modes[..conn.count_modes as usize]) else {
+            skipped.push(format!("{connector} {kind}-{} only 0x0 modes", conn.connector_type_id));
+            continue;
+        };
         let mut enc = kms::Encoder {
             encoder_id: if conn.encoder_id != 0 { conn.encoder_id } else { conn_encoders[0] },
             ..Default::default()
         };
         if !kms::call(raw, kms::GETENCODER, &mut enc) {
+            skipped.push(format!(
+                "{connector} {kind}-{} encoder {} unreadable ({} encoders)",
+                conn.connector_type_id, enc.encoder_id, conn.count_encoders
+            ));
             continue;
         }
         let mut crtc = enc.crtc_id;
@@ -4031,6 +4138,10 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             }
         }
         if crtc == 0 {
+            skipped.push(format!(
+                "{connector} {kind}-{} encoder {} has no CRTC (possible {:#x})",
+                conn.connector_type_id, enc.encoder_id, enc.possible_crtcs
+            ));
             continue;
         }
         let crtc_idx = crtcs.iter().take(res.count_crtcs.min(16) as usize).position(|&c| c == crtc).unwrap_or(0);
@@ -4494,7 +4605,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             damage_epoch: 0,
         });
     }
-    loge!("display: no connected KMS connector");
+    loge!("{}", kms::no_connector_line(&card_path, &drm_driver, &skipped));
     Err(())
 }
 

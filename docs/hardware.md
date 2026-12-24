@@ -5240,6 +5240,13 @@ on each newly eligible hardware family.
   `card0` is `sgpu`/`amdgpu` and `exynos-drm` exposes `DSI-1` on `card1`; issues #498, #504), `kms::open_for_backend`
   falls back to scanning `/dev/dri/card1..7`, and `drm_init` performs the Exynos CRTC/plane reset before atomic
   modeset whenever `DRM_IOCTL_VERSION` reports an `exynos` driver (leaving Qualcomm `msm_drm` / S24 Ultra untouched).
+  An automatic profile whose GPU probe is `drm-amdgpu` (or whose first panel card is not `card0`) also gets
+  `hw-backend-display=treble`, whose KMS open scans `/dev/dri/card0..7` for the connected panel first. The Galaxy A57
+  report of #551 (SM-A576B, s5e8865, tracker report 80: `gpu-probe=drm-amdgpu panels=DSI-1:1080x2340120hs`, display
+  bridge `samsung` on `card0`, "display: no connected KMS connector") ran runtime 0.1.114, which predates #542; the
+  same facts now select the treble scan (`a57_exynos_panel_on_card1_selects_treble_kms_scan`). When no connector is
+  usable, the error line names the card, its DRM driver and each connector with the reason it was passed over (or
+  `0 connectors: a GPU-only card`), so the next report shows the cause.
 
 ## 7c. Battery (battery bridge, 2026-11-11)
 
