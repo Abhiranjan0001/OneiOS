@@ -983,3 +983,10 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   glass): most frames `8+1`/`9+2` (120 Hz); the late ones are `16+2`/`17+1`, a whole missed vsync before SwapEnd with
   the glass 1-2 ms after, so they come from iOS's CPU side (the compositor or SpringBoard), not the GPU or the panel
   copy. Seconds with heavy frames show `<` (queued behind the previous frame) and 6-15 ms to the glass.
+- Booted (pulls-p21-close, iKernel c6d46ec798a3 with the fix, V2 0050, compressed framebuffer by default): a 15-minute
+  soak (198 rounds of Notification Centre and Control Centre pulls and page swipes) kept the same SpringBoard and
+  backboardd, 0 GPU faults, 0 swap timeouts, 0 failed submits, 65k GPU write waits with 0 timed out.
+- That boot's own drag numbers (20 fps) were not the build: the session was in landscape (the sensor; iOS's screenshot
+  is 2560x1600) with the Camera app's location prompt up, and the script swipes in portrait. The gesture set now holds
+  portrait through `orientation.request` (1) while it measures and gives it back (0) after. Rerun on the same session,
+  warm after the soak: drags 81/114/116 fps (93% of frames within 9 ms), flings 108/98/108.
