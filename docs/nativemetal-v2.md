@@ -950,3 +950,22 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
     -> 2.22 ms a submit, the panel copy 0.95 -> 0.66 ms; panel captures correct in portrait. In landscape the panel
     kept the last portrait frame (pulls-p12-ubwc): the turned copy out of the landscape shadow refused a UBWC target.
     Patch 0049 allows it under the same switch.
+
+### The compressed framebuffer is on by default; landscape fixed (2026-12-24, booted on the Tab S9)
+
+- Landscape with `NM_V2_PANEL_UBWC=1` froze on the last portrait frame even with patch 0049: iOS's log
+  (pulls-p15-ubwc-land) showed every landscape frame refused by V2's planner before the emitter saw it,
+  `Emit(UnsupportedFeature) (BlitCopyTexture rotate=3 copy=2560x1600 src=2560x1600 dst=(lay=1 1600x2560))`. Patch 0050
+  lets the planner plan the turned copy into the UBWC framebuffer (under the same switch) and compare the target's size
+  turned; the emitter sizes a UBWC target without metadata by its turned shape. Booted (pulls-p16-ubwc-land): the
+  panel capture after the turn is the landscape Home Screen, widgets, icons and dock correct (the banded glass widget
+  is the one Reims also shows).
+- The slow gestures of the landscape boots (p15 drags 30/53/56, p16 32/50/50) were not the compression: the same
+  turn and back with it off (p17-off-rot) gave drags 28/51/45, flings 54/57/59. iOS's screenshot after the step back
+  to portrait is still landscape, so those runs swiped portrait gestures on a landscape Home Screen and paid V2's turned
+  copy (BLIT_CTEX 2560x1600, 854 us) each frame. The portrait A/B (p13 off, p14 on) stands.
+- xnuhost now gives iOS `NM_V2_PANEL_UBWC=1` whenever `ikernel-native-adreno` and `ikernel-native-adreno-compositor`
+  are on and `ikernel-native-metal-env` does not name it (`default_panel_ubwc`, `runtime/xnuhost/src/ikernel_host/options.rs`;
+  test `the_v2_compositor_gets_the_compressed_framebuffer_unless_turned_off`). Off switch:
+  `ikernel-native-metal-env=NM_V2_PANEL_UBWC=0`. Booted with no env setting (pulls-p18-default): the panel copy 650-659 us
+  (compressed), drags 47/100/95 fps, flings 73/97/72, no kgsl faults.

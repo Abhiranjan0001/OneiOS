@@ -76,6 +76,18 @@ pub fn valid_native_adreno_apps(value: &str) -> bool {
         })
 }
 
+/// NativeMetal V2 as the compositor writes the iPadOS framebuffer compressed (UBWC) in place, so the panel copy reads
+/// about a third less (booted on the Tab S9 2026-12-24, pulls-p13/p14: the copy 0.95 -> 0.66 ms, the compositor's fence
+/// wait 2.95 -> 2.22 ms a submit, flings 73/60/87 -> 93/113/89 fps; landscape correct with V2 patch 0050, pulls-p16).
+/// On by default with the compositor; `ikernel-native-metal-env=NM_V2_PANEL_UBWC=0` turns it off.
+pub const PANEL_UBWC_ON: &str = "NM_V2_PANEL_UBWC=1";
+
+/// The compressed framebuffer's `--guest-env` entry, unless V2 is not the compositor or the env setting names it.
+pub fn default_panel_ubwc(s: &Settings) -> Option<&'static str> {
+    let named = s.native_metal_env.split(',').any(|e| e.starts_with("NM_V2_PANEL_UBWC="));
+    (s.native_adreno && s.native_adreno_compositor && !named).then_some(PANEL_UBWC_ON)
+}
+
 /// macOS WindowServer / CoreAnimation rendering environment passed via `ikernel --guest-env`
 /// (matching iDroid `Gpu.java:740-753`; omits iOS-only `CA_DISABLE_PRECOMPILED_PIPELINES`,
 /// `CA_DISABLE_COMPRESSED_CG_IMAGES`, and `CA_VIBRANT_CLAMP_LIMIT`).
@@ -739,6 +751,10 @@ pub fn argv_for_guest(s: &Settings, panel: Panel, ppi: u32, guest_os: GuestOs, t
             a.push(entry.to_owned());
         }
     }
+    if let Some(kv) = default_panel_ubwc(s) {
+        a.push("--guest-env".into());
+        a.push(kv.into());
+    }
     a.push(s.program.clone());
     a
 }
@@ -817,6 +833,25 @@ mod tests {
         lower.set("ikernel-native-adreno-compositor", "1").unwrap();
         s.merge_under(&lower);
         assert!(s.native_adreno_compositor);
+    }
+
+    #[test]
+    fn the_v2_compositor_gets_the_compressed_framebuffer_unless_turned_off() {
+        let panel = Panel { width: 1600, height: 2560, hz: 120 };
+        let on = |s: &Settings| argv(s, panel).windows(2).any(|w| w == ["--guest-env", PANEL_UBWC_ON]);
+        let mut s = Settings::default();
+        s.program = DEFAULT_PROGRAM.to_owned();
+        assert!(!on(&s), "not without NativeAdreno");
+        s.set("ikernel-native-adreno", "1").unwrap();
+        assert!(!on(&s), "apps alone: backboardd is not on V2");
+        s.set("ikernel-native-adreno-compositor", "1").unwrap();
+        assert!(on(&s), "on by default with the V2 compositor");
+        assert_eq!(argv(&s, panel).last().map(String::as_str), Some(DEFAULT_PROGRAM), "the program stays last");
+        s.set("ikernel-native-metal-env", "NM_V2_PANEL_UBWC=0").unwrap();
+        assert!(!on(&s), "the off switch");
+        assert!(argv(&s, panel).windows(2).any(|w| w == ["--guest-env", "NM_V2_PANEL_UBWC=0"]));
+        s.set("ikernel-native-metal-env", "CA_VIBRANT_CLAMP_LIMIT=1").unwrap();
+        assert!(on(&s), "other entries keep it on");
     }
 
     #[test]
