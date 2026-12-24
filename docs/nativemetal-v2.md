@@ -1060,3 +1060,5 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   each vertex shader's end, viewport, scissor, clears and copies out of the target turned), as Apple's GPUs honour a
   texture's `rotation`. That is a larger change to V2's compiler and planner. Landscape drags on that boot: 27/44/45
   fps, flings 45/60/53.
+- Patch 0053 (`NM_V2_ROT_DIRECT=1`, off by default): landscape passes drawn turned straight into the portrait panel
+  surface, so no shadow copies. Not built or booted yet.

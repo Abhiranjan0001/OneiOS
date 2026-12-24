@@ -201,6 +201,11 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 52. `0052-rot-copy-dirty-measure.patch`: each turned copy of a landscape shadow measures the box drawn into it since the
    last copy (the draws' attachment clipped by viewport and scissor; a cleared pass counts whole), and every 240 copies
    the mean share of the screen is logged (`rotated shadow: N copies, ...`). The copies stay whole.
+53. `0053-rot-direct-turned-passes.patch`: with `NM_V2_ROT_DIRECT=1` (off by default) a render pass into a landscape
+   shadow draws turned straight into the portrait surface: the pipeline is remade once with the vertex position turned
+   a quarter and the fragment position turned back (`NM_AIR_FLAG_ROT_TURN_A` / `_B`), viewport and scissor are turned,
+   depth and stencil get portrait twins, and the shadow is refreshed from the surface only before a blit reads it.
+   `NM_V2_ROT_DIRECT_SWAP=1` swaps the turns.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

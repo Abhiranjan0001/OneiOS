@@ -1,0 +1,555 @@
+From 24afd8650e38c22a49c63fc7ab64dc9a389df0e3 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 22:05:59 +0530
+Subject: [PATCH] metal: draw landscape passes turned straight into the panel
+ surface (NM_V2_ROT_DIRECT=1, off by default)
+
+A render pass into a landscape shadow draws into the portrait surface under it: the pipeline is remade once with
+the vertex position turned a quarter and the fragment position turned back (NM_AIR_FLAG_ROT_TURN_A / _B with the
+extent), the viewport and scissor are turned, depth and stencil get portrait twins, and the shadow is brought up to
+date from the surface (one turned copy) only when a blit reads it or a pass that cannot be turned draws into it. No
+turned copy per sampling pass and none at the end of the frame. NM_V2_ROT_DIRECT_SWAP=1 swaps the two turns.
+---
+ .../include/air_to_nir/air_to_nir.hpp         |   3 +
+ .../include/air_to_nir/air_to_nir_cabi.h      |   9 +
+ cpp/air-to-nir/src/air_cache.cpp              |   3 +-
+ cpp/air-to-nir/src/air_to_nir.cpp             |  23 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   2 +
+ .../NativeAdrenoMetalV2.mm                    | 291 +++++++++++++++++-
+ 6 files changed, 327 insertions(+), 4 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index f79e576..1ab97e4 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -50,6 +50,9 @@ struct LoweringOptions {
+     bool single_sample = false;
+     bool tier2_argbuf = false;
+     bool binning_pass = false;
++    // NM_AIR_FLAG_ROT_TURN_A / _B: 1 or 2 (0: none), with the extent of the turned axis.
++    uint32_t rot_turn = 0u;
++    uint32_t rot_extent = 0u;
+     bool capture_nir = false;
+     bool capture_disasm = false;
+     uint32_t raster_sample_count = 1u;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 5919158..17c39d8 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -61,8 +61,17 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
+     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+     NM_AIR_FLAG_BINNING_PASS     = 1u << 10, /* Compile position-only VSC binning VS variant (ir3 v->binning) */
++    /* Draw a landscape target straight into its portrait display surface (Metal's texture `rotation`): the vertex
++     * position is turned a quarter, and the fragment position read by the shader turned back, with the surface's
++     * extent along the turned axis in the flags' top 16 bits (NM_AIR_ROT_EXTENT_SHIFT).
++     *   TURN_A: clip (x, y) -> (y, -x); landscape pixel (X, Y) = (fy, E - fx)
++     *   TURN_B: clip (x, y) -> (-y, x); landscape pixel (X, Y) = (E - fy, fx) */
++    NM_AIR_FLAG_ROT_TURN_A       = 1u << 11,
++    NM_AIR_FLAG_ROT_TURN_B       = 1u << 12,
+ };
+ 
++#define NM_AIR_ROT_EXTENT_SHIFT 16u
++
+ enum NmAirReflectionFlags {
+     NM_AIR_REFL_USES_FP16         = 1u << 0,
+     NM_AIR_REFL_USES_BINDLESS     = 1u << 1,
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 335e1fd..c089f52 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -34,7 +34,8 @@ constexpr uint32_t kSemanticCompileFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF |
+-    NM_AIR_FLAG_BINNING_PASS;
++    NM_AIR_FLAG_BINNING_PASS | NM_AIR_FLAG_ROT_TURN_A | NM_AIR_FLAG_ROT_TURN_B |
++    (0xFFFFu << NM_AIR_ROT_EXTENT_SHIFT);
+ 
+ std::atomic<uint64_t> g_tmp_seq{1};
+ 
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 1ab5fab..e3547dd 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -3267,6 +3267,19 @@ private:
+         return nir_vec(&b_, lanes, target_comps);
+     }
+ 
++    // The fragment position as the shader sees it: with NM_AIR_FLAG_ROT_TURN_A / _B the hardware's position on the
++    // portrait surface turned back to the landscape target's pixels (E: the surface's extent along the turned axis).
++    nir_def *turned_frag_coord() {
++        nir_def *fc = nir_load_frag_coord(&b_);
++        if (opts_.rot_turn == 0u) return fc;
++        nir_def *fx = nir_channel(&b_, fc, 0);
++        nir_def *fy = nir_channel(&b_, fc, 1);
++        nir_def *e = nir_imm_float(&b_, static_cast<float>(opts_.rot_extent));
++        return opts_.rot_turn == 1u
++                   ? nir_vec4(&b_, fy, nir_fsub(&b_, e, fx), nir_channel(&b_, fc, 2), nir_channel(&b_, fc, 3))
++                   : nir_vec4(&b_, nir_fsub(&b_, e, fy), fx, nir_channel(&b_, fc, 2), nir_channel(&b_, fc, 3));
++    }
++
+     nir_def *cast_sysval_to_type(nir_def *v, uint32_t dst_tid) {
+         uint32_t nc = 1, bs = 32;
+         bool fp = false;
+@@ -3718,7 +3731,7 @@ private:
+                 av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
+                 break;
+             case AirArgKind::Position:
+-                av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
++                av.ssa = cast_sysval_to_type(turned_frag_coord(), tid);
+                 break;
+             case AirArgKind::FrontFacing:
+                 av.ssa = cast_sysval_to_type(nir_load_front_face(&b_, 1), tid);
+@@ -9713,6 +9726,14 @@ private:
+                 if (om.kind == AirOutputKind::Position) {
+                     idx.base = 0;
+                     idx.io_semantics.location = VARYING_SLOT_POS;
++                    // NM_AIR_FLAG_ROT_TURN_A / _B: the clip position turned a quarter for a portrait surface drawn as landscape.
++                    if (opts_.rot_turn != 0u && v->num_components == 4u && v->bit_size == 32u) {
++                        nir_def *x = nir_channel(&b_, v, 0);
++                        nir_def *y = nir_channel(&b_, v, 1);
++                        v = opts_.rot_turn == 1u
++                                ? nir_vec4(&b_, y, nir_fneg(&b_, x), nir_channel(&b_, v, 2), nir_channel(&b_, v, 3))
++                                : nir_vec4(&b_, nir_fneg(&b_, y), x, nir_channel(&b_, v, 2), nir_channel(&b_, v, 3));
++                    }
+                 } else {
+                     idx.base = static_cast<int>(next_vout++);
+                     if (om.kind == AirOutputKind::PointSize) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 2145d7d..b2d45d4 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -2074,6 +2074,8 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
+     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+     lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
++    lopts.rot_turn = (req->flags & NM_AIR_FLAG_ROT_TURN_A) ? 1u : (req->flags & NM_AIR_FLAG_ROT_TURN_B) ? 2u : 0u;
++    lopts.rot_extent = req->flags >> NM_AIR_ROT_EXTENT_SHIFT;
+     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
+     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+     lopts.raster_sample_count = lopts.single_sample
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index fb25591..af34376 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -11152,6 +11152,11 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
+     BOOL _openGLModeEnabled;
+     uint64_t _sdsVa;
+     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
++    // NM_V2_ROT_DIRECT=1: the descriptor this pipeline was made from, and its variants turned for a landscape target
++    // drawn into a portrait surface ([0] TURN_A, [1] TURN_B), made on first use.
++    MTLRenderPipelineDescriptor *_rotSrcDesc;
++    id<MTLRenderPipelineState> _rotVariant[2];
++    BOOL _rotVariantTried[2];
+     uint32_t _sdsDwords;
+     uint32_t _binSdsDwords;              // Dedicated VS-only HW-VSC binning SDS packed right after _sdsDwords
+     // Position-only VSC binning VS binary + pre-compiled CP_SET_DRAW_STATE group 0 segment.
+@@ -12493,6 +12498,10 @@ struct NMV2SingleSampleResolveCopy {
+     // `_rotShadowSlot`; the box its draws can touch, [x0,x1) x [y0,y1), is merged into the command buffer's at endEncoding.
+     uint8_t _rotState;
+     uint8_t _rotShadowSlot;
++    // NM_V2_ROT_DIRECT=1: this pass draws a landscape shadow straight into its portrait surface: 1 TURN_A, 2 TURN_B (0 no),
++    // the landscape size the caller sees.
++    uint8_t _rotTurn;
++    uint32_t _rotLW, _rotLH;
+     uint32_t _rotX0, _rotY0, _rotX1, _rotY1;
+     __unsafe_unretained NMV2Texture *_resolveAttachments[8];
+     __unsafe_unretained NMV2Texture *_depthAttachment;
+@@ -19640,6 +19649,10 @@ struct AirLinkedCompileBundle {
+ // MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
+ // P0-2: Synchronized on `fn` (lock order: always `fn` -> `st` / `st->_airCompilerLock`, never back to `fn`)
+ // with fast-path reuse so concurrent pipeline creations sharing one MTLFunction never race or double-free.
++// NM_AIR_FLAG_ROT_TURN_A / _B and the extent, while nm_v2_rot_pipeline_variant builds a pipeline turned for a landscape
++// target drawn straight into its portrait surface (NM_V2_ROT_DIRECT=1).
++static thread_local uint32_t t_nm_v2_rot_compile_flags = 0u;
++
+ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                                           MTLFunctionConstantValues *constantValues,
+                                           MTLLinkedFunctions *linkedFunctions,
+@@ -19742,6 +19755,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         const uint32_t chipId = nm_v2_state_chip_id(st);
+         const BOOL isFrag = (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1);
+         req.flags = nm_v2_air_compile_flags(chipId, fn->_device, isFrag, rasterSampleCount);
++        if (t_nm_v2_rot_compile_flags != 0u &&
++            (fn->_functionType == MTLFunctionTypeVertex || fn->_functionType == MTLFunctionTypeFragment)) {
++            req.flags |= t_nm_v2_rot_compile_flags;
++        }
+         if (hasLocalOverride) {
+             req.local_size_override[0] = localSizeOverride[0];
+             req.local_size_override[1] = localSizeOverride[1];
+@@ -24336,6 +24353,18 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
+ static void nm_v2_rotated_flush(id<MTLCommandBuffer> cb);
+ static NMV2Texture *nm_v2_rotated_phys_for_read(NMV2CommandBuffer *cb, id<MTLTexture> tex);
+ static void nm_v2_rotated_sync_before_pass(NMV2CommandBuffer *cb, MTLRenderPassDescriptor *desc);
++static BOOL nm_v2_rot_direct_on(void);
++static MTLRenderPassDescriptor *nm_v2_rot_direct_desc(MTLRenderPassDescriptor *desc, uint8_t *outTurn, uint32_t *outW,
++                                                      uint32_t *outH);
++static NMV2RenderPipelineState *nm_v2_rot_pipeline_variant(NMV2RenderPipelineState *pso, uint8_t turn, uint32_t lw,
++                                                           uint32_t lh);
++static void nm_v2_rot_turn_rect(uint8_t turn, double lw, double lh, double &x, double &y, double &w, double &h);
++static void nm_v2_rot_refresh_for_read(NMV2CommandBuffer *cb, id<MTLTexture> tex);
++static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src);
++@interface NSObject (NMV2RotDirect)
++- (id<MTLRenderPipelineState>)nmV2NewRenderPipelineStateCore:(MTLRenderPipelineDescriptor *)descriptor
++                                                        error:(NSError **)error;
++@end
+ static NMV2Texture *nm_v2_rotated_phys_for_fragment(NMV2CommandBuffer *cb, id<MTLTexture> tex,
+                                                      NMV2Texture *const attachments[8]);
+ static std::atomic<uint32_t> g_nm_v2_rot_count{0};
+@@ -28463,6 +28492,17 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+         return nil;
+     }
+ 
++    uint8_t rotTurn = 0u;
++    uint32_t rotLW = 0u, rotLH = 0u;
++    if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_relaxed) != 0u, 0)) {
++        MTLRenderPassDescriptor *turned = nm_v2_rot_direct_desc(desc, &rotTurn, &rotLW, &rotLH);
++        if (turned) {
++            desc = turned;
++        } else if (nm_v2_rot_direct_on()) {
++            // A pass into a shadow that cannot be drawn turned: the shadow first takes what turned passes drew.
++            for (NSUInteger i = 0; i < 8; ++i) nm_v2_rot_refresh_for_read(self, desc.colorAttachments[i].texture);
++        }
++    }
+     nm_v2_two_plane_note_render((id<MTLCommandBuffer>)self, desc);
+     nm_v2_rotated_sync_before_pass(self, desc);
+     nm_v2_rotated_note_render((id<MTLCommandBuffer>)self, desc);
+@@ -29611,6 +29651,15 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+     enc->_renderHeight = derivedHeight;
+     enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
+     enc->_slots->scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
++    if (rotTurn != 0u) {
++        // The caller sees the landscape target: its defaults are landscape, turned at each draw.
++        enc->_rotTurn = rotTurn;
++        enc->_rotLW = rotLW;
++        enc->_rotLH = rotLH;
++        enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)rotLW, (double)rotLH, 0.0, 1.0};
++        enc->_slots->scissors[0] = MTLScissorRect{0, 0, rotLW, rotLH};
++        enc->_viewportScissorDirty = YES;
++    }
+     enc->_viewportCount = 1u;
+     enc->_scissorCount = 1u;
+     // pm4-a740 `emit_metal_default_dynamic_state` already emits exact (0,0,W,H,0,1) default
+@@ -29889,6 +29938,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+        destinationLevel:(NSUInteger)destinationLevel
+       destinationOrigin:(MTLOrigin)destinationOrigin
+                 options:(MTLBlitOption)options {
++    nm_v2_rot_refresh_for_read(_cmdBuf, sourceTexture);
+     if (options == MTLBlitOptionNone &&
+         [sourceTexture isKindOfClass:[NMV2Texture class]] &&
+         [destinationTexture isKindOfClass:[NMV2Texture class]] &&
+@@ -29933,6 +29983,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+        destinationLevel:(NSUInteger)destinationLevel
+              sliceCount:(NSUInteger)sliceCount
+              levelCount:(NSUInteger)levelCount {
++    nm_v2_rot_refresh_for_read(_cmdBuf, sourceTexture);
+     if (!sourceTexture || !destinationTexture || sliceCount == 0 || levelCount == 0) return;
+     for (NSUInteger s = 0; s < sliceCount; ++s) {
+         for (NSUInteger l = 0; l < levelCount; ++l) {
+@@ -29956,6 +30007,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+     }
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture {
++    nm_v2_rot_refresh_for_read(_cmdBuf, sourceTexture);
+     if (!sourceTexture || !destinationTexture) return;
+     const NSUInteger sLevels = sourceTexture.mipmapLevelCount ? sourceTexture.mipmapLevelCount : 1;
+     const NSUInteger dLevels = destinationTexture.mipmapLevelCount ? destinationTexture.mipmapLevelCount : 1;
+@@ -30237,6 +30289,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+        destinationSlice:(NSUInteger)destinationSlice
+        destinationLevel:(NSUInteger)destinationLevel
+       destinationOrigin:(MTLOrigin)destinationOrigin {
++    nm_v2_rot_refresh_for_read(_cmdBuf, sourceTexture);
+     if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
+         ![destinationTexture isKindOfClass:[NMV2Texture class]] ||
+         !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+@@ -31906,6 +31959,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+  destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+                 options:(MTLBlitOption)options {
++    nm_v2_rot_refresh_for_read(_cmdBuf, sourceTexture);
+     if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
+         ![destinationBuffer isKindOfClass:[NMV2Buffer class]] ||
+         !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+@@ -32570,6 +32624,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+       destinationOffset:(NSUInteger)destinationOffset
+  destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
++    nm_v2_rot_refresh_for_read(_cmdBuf, sourceTexture);
+     [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel
+              sourceOrigin:sourceOrigin sourceSize:sourceSize toBuffer:destinationBuffer
+         destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
+@@ -35193,6 +35248,7 @@ static void nm_v2_rot_end_encoder(NMV2RenderCommandEncoder *enc);
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid render pipeline state"];
+         return;
+     }
++    if (__builtin_expect(_rotTurn != 0u, 0)) pso = nm_v2_rot_pipeline_variant(pso, _rotTurn, _rotLW, _rotLH);
+     if (pso->_vsRes.token_id == 0 || pso->_fsRes.token_id == 0) {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"render pipeline lacks compiled VS/FS IR3 shader BOs"];
+         return;
+@@ -36023,8 +36079,17 @@ static void nm_v2_rot_end_encoder(NMV2RenderCommandEncoder *enc);
+         const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
+         const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
+         for (uint32_t i = 0; i < count; ++i) {
+-            const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
+-            const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
++            MTLViewport vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
++            MTLScissorRect sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
++            if (__builtin_expect(_rotTurn != 0u, 0)) {
++                // NM_V2_ROT_DIRECT: the landscape viewport and scissor on the portrait surface.
++                nm_v2_rot_turn_rect(_rotTurn, _rotLW, _rotLH, vp.originX, vp.originY, vp.width, vp.height);
++                double sx = (double)sc.x, sy = (double)sc.y, sw = (double)sc.width, sh = (double)sc.height;
++                if (sx + sw > (double)_rotLW) sw = std::max(0.0, (double)_rotLW - sx);
++                if (sy + sh > (double)_rotLH) sh = std::max(0.0, (double)_rotLH - sy);
++                nm_v2_rot_turn_rect(_rotTurn, _rotLW, _rotLH, sx, sy, sw, sh);
++                sc = MTLScissorRect{(NSUInteger)std::max(0.0, sx), (NSUInteger)std::max(0.0, sy), (NSUInteger)sw, (NSUInteger)sh};
++            }
+             vpEntries[i].origin_x = (float)vp.originX;
+             vpEntries[i].origin_y = (float)vp.originY;
+             vpEntries[i].width = (float)vp.width;
+@@ -38818,6 +38883,7 @@ static std::atomic<uint32_t> g_nm_v2_two_plane_refresh_logs{0};
+     NMV2Texture *_surface;
+     IOSurfaceRef _shadowSurface;  // the landscape IOSurface behind the shadow texture (owned)
+     uint32_t _rotate;
++    std::atomic<bool> _shadowStale;  // NM_V2_ROT_DIRECT=1: passes drew turned into the surface since the shadow was last refreshed
+ }
+ @end
+ @implementation NMV2RotatedTarget
+@@ -38937,6 +39003,212 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
+     }
+ }
+ 
++// NM_V2_ROT_DIRECT=1 (off by default): a render pass into a landscape shadow draws straight into the portrait panel
++// surface under it, with the pipeline's vertex position turned a quarter (and the fragment position turned back)
++// and the viewport and scissor turned; the shadow is brought up to date from the surface only when a blit reads it.
++// No full-screen turned copy per sampling pass and none at the end of the frame (the Tab S9 in landscape:
++// 7-13 copies a frame, 5-10 ms of GPU). TURN_A for the A2D turn 3 and TURN_B for 1; NM_V2_ROT_DIRECT_SWAP=1 swaps.
++static BOOL nm_v2_rot_direct_on(void) {
++    static const BOOL on = []() -> BOOL {
++        const char *e = getenv("NM_V2_ROT_DIRECT");
++        return e && e[0] == '1';
++    }();
++    return on;
++}
++
++// The compiler's turn (1 TURN_A, 2 TURN_B, 0 none) for the A2D turn `rotate` that brings the shadow to the surface.
++static uint8_t nm_v2_rot_turn_for(uint32_t rotate) {
++    static const BOOL swap = []() -> BOOL {
++        const char *e = getenv("NM_V2_ROT_DIRECT_SWAP");
++        return e && e[0] == '1';
++    }();
++    if (rotate == 3u) return swap ? 2u : 1u;
++    if (rotate == 1u) return swap ? 1u : 2u;
++    return 0u;
++}
++
++// A landscape rect (W x H target) on the portrait surface: TURN_A (H-y-h, x, h, w), TURN_B (y, W-x-w, h, w).
++static void nm_v2_rot_turn_rect(uint8_t turn, double lw, double lh, double &x, double &y, double &w, double &h) {
++    const double ox = x, oy = y, ow = w, oh = h;
++    if (turn == 1u) {
++        x = lh - oy - oh;
++        y = ox;
++    } else {
++        x = oy;
++        y = lw - ox - ow;
++    }
++    w = oh;
++    h = ow;
++}
++
++// The surface's own textures standing in for a landscape pass's depth or stencil attachment (portrait, same format).
++static std::mutex g_nm_v2_rot_twin_mu;
++static NSMapTable<id<MTLTexture>, id<MTLTexture>> *g_nm_v2_rot_twins;
++
++static id<MTLTexture> nm_v2_rot_twin(id<MTLTexture> tex) {
++    if (!tex) return nil;
++    std::lock_guard<std::mutex> lock(g_nm_v2_rot_twin_mu);
++    if (!g_nm_v2_rot_twins) {
++        g_nm_v2_rot_twins = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
++                                                  valueOptions:NSPointerFunctionsStrongMemory];
++    }
++    id<MTLTexture> twin = [g_nm_v2_rot_twins objectForKey:tex];
++    if (twin) return twin;
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:tex.pixelFormat
++                                                                                 width:tex.height
++                                                                                height:tex.width
++                                                                             mipmapped:NO];
++    d.textureType = tex.textureType;
++    d.sampleCount = tex.sampleCount;
++    d.storageMode = MTLStorageModePrivate;
++    d.usage = tex.usage | MTLTextureUsageRenderTarget;
++    twin = [tex.device newTextureWithDescriptor:d];
++    if (twin) [g_nm_v2_rot_twins setObject:twin forKey:tex];
++    return twin;
++}
++
++// The pass descriptor drawn instead of `desc` when one of its colour attachments is a landscape shadow: that
++// attachment becomes the portrait surface, depth and stencil become their portrait twins. nil when it has none.
++static MTLRenderPassDescriptor *nm_v2_rot_direct_desc(MTLRenderPassDescriptor *desc, uint8_t *outTurn,
++                                                      uint32_t *outW, uint32_t *outH) {
++    if (!nm_v2_rot_direct_on() || !desc || g_nm_v2_rot_count.load(std::memory_order_acquire) == 0u) return nil;
++    NSUInteger slot = NSNotFound;
++    NMV2RotatedTarget *t = nil;
++    id<MTLTexture> shadow = nil;
++    {
++        std::lock_guard<std::mutex> lock(g_nm_v2_rot_mu);
++        for (NSUInteger i = 0; i < 8 && slot == NSNotFound; ++i) {
++            id<MTLTexture> tex = desc.colorAttachments[i].texture;
++            if (!tex) continue;
++            t = [g_nm_v2_rot_targets objectForKey:tex];
++            if (t) {
++                slot = i;
++                shadow = tex;
++            }
++        }
++    }
++    if (slot == NSNotFound || !t || !t->_surface) return nil;
++    const uint8_t turn = nm_v2_rot_turn_for(t->_rotate);
++    if (turn == 0u) return nil;
++    MTLRenderPassDescriptor *d = [desc copy];
++    for (NSUInteger i = 0; i < 8; ++i) {
++        id<MTLTexture> tex = d.colorAttachments[i].texture;
++        if (!tex) continue;
++        if (i == slot) {
++            d.colorAttachments[i].texture = t->_surface;
++        } else {
++            // Another landscape colour attachment beside the shadow: not drawn turned; keep the copy path.
++            return nil;
++        }
++    }
++    if (d.depthAttachment.texture) {
++        id<MTLTexture> tw = nm_v2_rot_twin(d.depthAttachment.texture);
++        if (!tw) return nil;
++        d.depthAttachment.texture = tw;
++    }
++    if (d.stencilAttachment.texture) {
++        id<MTLTexture> tw = d.stencilAttachment.texture == desc.depthAttachment.texture
++                                ? d.depthAttachment.texture
++                                : nm_v2_rot_twin(d.stencilAttachment.texture);
++        if (!tw) return nil;
++        d.stencilAttachment.texture = tw;
++    }
++    // A blit reading the shadow takes it from the surface first (nm_v2_rot_refresh_for_read).
++    t->_shadowStale.store(true, std::memory_order_release);
++    *outTurn = turn;
++    *outW = (uint32_t)shadow.width;
++    *outH = (uint32_t)shadow.height;
++    static std::atomic<uint32_t> logged{0};
++    if (logged.fetch_add(1u, std::memory_order_relaxed) < 4u) {
++        nm_v2_oslog_err("rotated shadow: pass drawn turned into the surface (turn=%u %ux%u depth=%d stencil=%d)",
++                        (unsigned)turn, *outW, *outH, (int)(desc.depthAttachment.texture != nil),
++                        (int)(desc.stencilAttachment.texture != nil));
++    }
++    return d;
++}
++
++// `pso` turned for `turn` (made once, compiled with the turn flags); `pso` itself when it cannot be made.
++static NMV2RenderPipelineState *nm_v2_rot_pipeline_variant(NMV2RenderPipelineState *pso, uint8_t turn, uint32_t lw,
++                                                           uint32_t lh) {
++    if (!pso || turn == 0u || turn > 2u) return pso;
++    MTLRenderPipelineDescriptor *src = nil;
++    NMV2_LOCK(pso) {
++        if (pso->_rotVariant[turn - 1u]) return (NMV2RenderPipelineState *)pso->_rotVariant[turn - 1u];
++        if (pso->_rotVariantTried[turn - 1u]) return pso;
++        pso->_rotVariantTried[turn - 1u] = YES;
++        src = pso->_rotSrcDesc;
++    }
++    id<MTLDevice> dev = pso->_device;
++    if (!src || !dev) {
++        nm_v2_oslog_err("rotated shadow: no descriptor to turn a pipeline (drawn unturned)");
++        return pso;
++    }
++    MTLRenderPipelineDescriptor *d = [src copy];
++    if ([d.vertexFunction isKindOfClass:[NMV2Function class]]) {
++        d.vertexFunction = nm_v2_clone_function_for_compile((NMV2Function *)d.vertexFunction);
++    }
++    if ([d.fragmentFunction isKindOfClass:[NMV2Function class]]) {
++        d.fragmentFunction = nm_v2_clone_function_for_compile((NMV2Function *)d.fragmentFunction);
++    }
++    // TURN_A turns fragment positions back with the target's height, TURN_B with its width.
++    const uint32_t extent = turn == 1u ? lh : lw;
++    t_nm_v2_rot_compile_flags =
++        (turn == 1u ? NM_AIR_FLAG_ROT_TURN_A : NM_AIR_FLAG_ROT_TURN_B) | ((extent & 0xFFFFu) << NM_AIR_ROT_EXTENT_SHIFT);
++    NSError *err = nil;
++    id<MTLRenderPipelineState> v = [(id)dev nmV2NewRenderPipelineStateCore:d error:&err];
++    t_nm_v2_rot_compile_flags = 0u;
++    NMV2RenderPipelineState *vp = nm_v2_as_render_pso(v);
++    if (!vp) {
++        nm_v2_oslog_err("rotated shadow: turned pipeline failed (%s); drawn unturned",
++                        err.localizedDescription.UTF8String ?: "unknown");
++        return pso;
++    }
++    NMV2_LOCK(pso) {
++        pso->_rotVariant[turn - 1u] = vp;
++    }
++    static std::atomic<uint32_t> made{0};
++    const uint32_t n = made.fetch_add(1u, std::memory_order_relaxed) + 1u;
++    if (n <= 4u || (n % 32u) == 0u) nm_v2_oslog_err("rotated shadow: %u turned pipelines made", n);
++    return vp;
++}
++
++// Before a blit reads `tex`: when it is a landscape shadow that passes drew turned into the surface since, the
++// surface is copied back into it (turned the other way) in `cb` first.
++static void nm_v2_rot_refresh_for_read(NMV2CommandBuffer *cb, id<MTLTexture> tex) {
++    if (!nm_v2_rot_direct_on() || !cb || !cb->_batch || !tex ||
++        g_nm_v2_rot_count.load(std::memory_order_acquire) == 0u) {
++        return;
++    }
++    NMV2RotatedTarget *t = nil;
++    {
++        std::lock_guard<std::mutex> lock(g_nm_v2_rot_mu);
++        t = [g_nm_v2_rot_targets objectForKey:tex];
++    }
++    if (!t || !t->_surface || !t->_shadowStale.exchange(false, std::memory_order_acq_rel)) return;
++    NMV2Texture *s = t->_surface;
++    NMV2Texture *d = (NMV2Texture *)tex;
++    std::vector<NMV2CmdPhysAccess> acc;
++    nm_v2_append_texture_accesses(acc, s, NO);
++    nm_v2_append_texture_accesses(acc, d, YES);
++    if (![cb _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
++    [cb->_retainedObjects addObject:s];
++    [cb->_retainedObjects addObject:d];
++    const int32_t rc = nm_v2_batch_blit_copy_texture_rotated(
++        cb->_batch, s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
++        d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
++        (uint32_t)s->_desc.width, (uint32_t)s->_desc.height, (4u - t->_rotate) & 3u);
++    if (rc != NM_V2_OK) {
++        NMV2_LOCK(cb) {
++            cb->_error = nm_make_error(rc, @"rotated shadow refresh failed");
++        }
++        return;
++    }
++    cb->_hasGpuCommands = YES;
++    static std::atomic<uint64_t> n{0};
++    const uint64_t c = n.fetch_add(1u, std::memory_order_relaxed) + 1u;
++    if (c <= 4u || (c % 240u) == 0u) nm_v2_oslog_err("rotated shadow: %llu refreshes for blit reads", (unsigned long long)c);
++}
++
+ // The box a command buffer drew into a landscape shadow since its last copy: kNmV2RotDirtyKey maps the shadow
+ // (NSValue of its pointer) to an NSData of four uint32_t, [x0,x1) x [y0,y1) in the shadow's pixels. A shadow with no
+ // entry counts as drawn whole. Measured with each copy (nm_v2_rot_dirty_take); the copy itself is still whole.
+@@ -45951,6 +46223,21 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+ 
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                              error:(NSError **)error {
++    id<MTLRenderPipelineState> pso = [self nmV2NewRenderPipelineStateCore:descriptor error:error];
++    // NM_V2_ROT_DIRECT=1: keep what made it, to make its turned variants (nm_v2_rot_pipeline_variant).
++    if (nm_v2_rot_direct_on() && descriptor) {
++        NMV2RenderPipelineState *p = nm_v2_as_render_pso(pso);
++        if (p) {
++            NMV2_LOCK(p) {
++                if (!p->_rotSrcDesc) p->_rotSrcDesc = [descriptor copy];
++            }
++        }
++    }
++    return pso;
++}
++
++- (id<MTLRenderPipelineState>)nmV2NewRenderPipelineStateCore:(MTLRenderPipelineDescriptor *)descriptor
++                                                        error:(NSError **)error {
+     NM_CPUPROF_SCOPE(kNmProfNewPSO);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev) {
+-- 
+2.56.1.windows.2
+
