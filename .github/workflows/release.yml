@@ -3,7 +3,7 @@
 #
 #   plan ──┬── checks       (ubuntu-24.04, ~20s) submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check
 #          ├── host-test-shards (ubuntu-24.04)  parallel host checks, then the existing host-tests verdict
-#          ├── reims-cache / reims / reims-linux  verified guest reuse, Xcode build, or Linux cross-compile fallback
+#          ├── reims-cache / reims              verified guest reuse, 30s xcode-27 acquire, or Linux cross-compile fallback
 #          ├── linux-tool / android-phone-tool builds current-run CLI artifacts on Linux
 #          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
 #          ├── ikernel-android                  builds Android native binaries independently of Mac Reims
@@ -427,27 +427,39 @@ jobs:
           exit 1
 
   reims:
-    needs: [plan, reims-cache]
-    # Fresh guest builds and ordinary main cache misses still use the pinned producer.
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.plan.outputs.guest_reuse_required != 'true' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
-    uses: ./.github/workflows/metal-plugin.yml
-    with:
-      reims_only: true
-
-  reims-linux:
-    needs: [plan, reims-cache, reims, linux-tool]
-    # Fall back to Linux iOS cross-compilation whenever xcode-27 fails or is cancelled/unavailable.
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.plan.outputs.guest_reuse_required != 'true' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') && (needs.reims.result == 'failure' || needs.reims.result == 'cancelled') }}
+    needs: [plan, reims-cache, linux-tool]
+    # Try xcode-27 first with a 30s runner-acquisition timeout; if not acquired in 30s or if it
+    # fails, cancel the queued macOS run and fall back immediately to Linux iOS cross-compilation.
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.plan.outputs.guest_reuse_required != 'true' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
     runs-on: ${{ vars.ONEIOS_LINUX_IOS_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 45
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      guest_toolchain: ${{ steps.xcode.outputs.guest_toolchain }}
+      producer: ${{ steps.xcode.outputs.used == 'true' && 'xcode-27' || 'linux' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Try xcode-27 guest build (30s acquisition timeout)
+        id: xcode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          DISPATCH_REF: ${{ github.head_ref || github.ref_name }}
+          DISPATCH_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          XCODE27_ACQUIRE_TIMEOUT_S: '30'
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: bash .github/scripts/reims-xcode-dispatch.sh
       - name: Download this run's Linux oneios-tool
+        if: steps.xcode.outputs.used != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-linux-oneios-tool
           path: ${{ runner.temp }}/ci-linux-oneios-tool
       - name: Verify this run's Linux oneios-tool
+        if: steps.xcode.outputs.used != 'true'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/ci-linux-oneios-tool"
@@ -457,11 +469,13 @@ jobs:
           printf 'ONEIOS_TOOL=%s\n' "$RUNNER_TEMP/ci-linux-oneios-tool/oneios-tool" >> "$GITHUB_ENV"
       - name: Restore cached Linux ld64 + libtapi iOS toolchain
         id: ld64-cache
+        if: steps.xcode.outputs.used != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: out/ios-toolchain
           key: ci-ios-toolchain-ld64-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
       - name: Install Linux iOS cross-compile prerequisites
+        if: steps.xcode.outputs.used != 'true'
         run: |
           set -euo pipefail
           . scripts/ios/clang-linux.sh
@@ -495,9 +509,10 @@ jobs:
           [ -n "$cc" ] || { echo "::error::No Linux clang with arm64e-apple-ios27.0 and -fno-objc-msgsend-selector-stubs support was found."; exit 1; }
           printf 'IOS_CLANG=%s\n' "$cc" >> "$GITHUB_ENV"
       - name: Build Apple ld64 with libtapi for Linux on cache miss
-        if: steps.ld64-cache.outputs.cache-hit != 'true'
+        if: steps.xcode.outputs.used != 'true' && steps.ld64-cache.outputs.cache-hit != 'true'
         run: scripts/setup/ios-toolchain.sh --ld
       - name: Locate or fetch the Linux iPhoneOS SDK
+        if: steps.xcode.outputs.used != 'true'
         env:
           IOS_SDK_DIR_VAR: ${{ vars.ONEIOS_IOS_SDK_DIR }}
           IOS_SDK_URL: ${{ secrets.ONEIOS_IOS_SDK_URL }}
@@ -542,11 +557,12 @@ jobs:
             sdk=$(find_sdk "$dst") || { echo "::error::ONEIOS_IOS_SDK_URL did not contain an iPhoneOS*.sdk with usr/include/stdio.h."; exit 1; }
           fi
           if [ -z "$sdk" ]; then
-            echo "::error::xcode-27 failed or was unavailable, and no Linux iPhoneOS SDK is configured (configure ONEIOS_IOS_SDK_URL secret or a Linux runner with xtool via ONEIOS_LINUX_IOS_RUNNER)."
+            echo "::error::xcode-27 was not acquired within 30s (or failed), and no Linux iPhoneOS SDK is configured (configure ONEIOS_IOS_SDK_URL secret or a Linux runner with xtool via ONEIOS_LINUX_IOS_RUNNER)."
             exit 1
           fi
           printf 'IOS_SDK=%s\nIOS_TBD=%s\n' "$sdk" "$RUNNER_TEMP/no-ios-tbd" >> "$GITHUB_ENV"
       - name: Cross-compile and verify the signed arm64e Reims guest on Linux
+        if: steps.xcode.outputs.used != 'true'
         run: |
           set -euo pipefail
           "$ONEIOS_TOOL" build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
@@ -1285,8 +1301,8 @@ jobs:
           if-no-files-found: ignore
 
   runtime-package:
-    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims, reims-linux]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || needs.reims-linux.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-linux.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -1391,18 +1407,18 @@ jobs:
           test -s native.sha256
           sha256sum --strict -c native.sha256
       - name: Download verified guest files forwarded by the main cache job
-        if: needs.reims.result == 'skipped' && needs.reims-linux.result == 'skipped'
+        if: needs.reims.result == 'skipped'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ikernel-guest-cached
           path: out/ikernel/guest
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.reims.result == 'success' || needs.reims-linux.result == 'success'
+        if: needs.reims.result == 'success'
         with:
           name: ikernel-reims
           path: out/ikernel/guest/System/Library/Extensions
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.reims.result == 'success' || needs.reims-linux.result == 'success'
+        if: needs.reims.result == 'success'
         with:
           name: ikernel-guest
           path: out/ikernel/guest
@@ -1413,10 +1429,10 @@ jobs:
           sha256sum --strict -c guest.sha256
           (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
       - name: Explain guest cache seeding after a toolchain change
-        if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.guest_toolchain != needs.plan.outputs.guest_toolchain
+        if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.producer == 'xcode-27' && needs.reims.outputs.guest_toolchain != needs.plan.outputs.guest_toolchain
         run: echo "::notice::Guest files verified; not cached because the producer toolchain differs from the cache pin."
       - name: Save only verified guest files from a fresh main build
-        if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.guest_toolchain == needs.plan.outputs.guest_toolchain
+        if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.producer == 'xcode-27' && needs.reims.outputs.guest_toolchain == needs.plan.outputs.guest_toolchain
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
