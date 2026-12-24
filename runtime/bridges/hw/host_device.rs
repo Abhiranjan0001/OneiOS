@@ -148,7 +148,7 @@ fn matches_samsung_fold_codename(device: &str, lead: u8) -> bool {
     b.len() == 3
         && b[0].eq_ignore_ascii_case(&lead)
         && b[1].is_ascii_digit()
-        && matches!(b[2].to_ascii_lowercase(), b'q' | b's' | b'r')
+        && matches!(b[2].to_ascii_lowercase(), b'q'..=b's')
 }
 
 fn is_samsung_host(facts: &HostFacts) -> bool {
