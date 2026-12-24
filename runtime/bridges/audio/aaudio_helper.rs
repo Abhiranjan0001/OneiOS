@@ -143,6 +143,43 @@ pub const INPUT_PRESET_GENERIC: i32 = 1;
 pub const INPUT_PRESET_CAMCORDER: i32 = 5;
 pub const INPUT_PRESET_VOICE_RECOGNITION: i32 = 6;
 pub const INPUT_PRESET_UNPROCESSED: i32 = 9;
+/// AAudio stream states (aaudio/AAudio.h `aaudio_stream_state_t`).
+pub const AAUDIO_STATE_STARTING: i32 = 3;
+pub const AAUDIO_STATE_STARTED: i32 = 4;
+pub const AAUDIO_STATE_STOPPING: i32 = 9;
+pub const AAUDIO_STATE_STOPPED: i32 = 10;
+
+/// Wait up to `timeout` for an AAudio input stream to reach `STOPPED` after `requestStop()`.
+///
+/// Android's `AAudioStream_requestStop()` is asynchronous and can leave the stream transiently in
+/// `STARTING` or `STARTED` before entering `STOPPING` -> `STOPPED`. Query the live state and loop
+/// `waitForStateChange` across transitional states rather than assuming `STOPPING` immediately.
+pub fn wait_for_input_stopped(
+    timeout: Duration,
+    mut get_state: impl FnMut() -> i32,
+    mut wait_change: impl FnMut(i32, i64) -> Result<i32, i32>,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut state = get_state();
+    loop {
+        if state == AAUDIO_STATE_STOPPED {
+            return true;
+        }
+        if !matches!(state, AAUDIO_STATE_STARTING | AAUDIO_STATE_STARTED | AAUDIO_STATE_STOPPING) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return get_state() == AAUDIO_STATE_STOPPED;
+        }
+        let timeout_ns = remaining.as_nanos().min(i64::MAX as u128) as i64;
+        match wait_change(state, timeout_ns) {
+            Ok(next) if next != state => state = next,
+            Ok(_) => return get_state() == AAUDIO_STATE_STOPPED,
+            Err(_) => return get_state() == AAUDIO_STATE_STOPPED,
+        }
+    }
+}
 
 /// What a stream is opened with (the builder's settings; the format is always PCM_I16, the speaker usage MEDIA and
 /// content MUSIC, the microphone preset from `input_preset`).
@@ -264,6 +301,10 @@ enum SpeakerResume {
 struct MicOpen {
     generation: u64,
     prepared: Option<Arc<dyn AStream>>,
+    keep_on_cancel: bool,
+    parked: Option<Arc<dyn AStream>>,
+    open_ms: u64,
+    start_ms: u64,
 }
 
 pub const fn frames_ms(f: u32) -> u32 {
@@ -1539,14 +1580,19 @@ impl Helper {
         rate: u32,
         channels: u32,
         prefill: bool,
-        mut mic: Option<MicOpen>,
+        mut mic: Option<&mut MicOpen>,
     ) -> Option<Arc<dyn AStream>> {
         let output = mic.is_none();
         let was_ready = mic.as_ref().is_some_and(|m| m.prepared.is_some());
-        let (stream, asked, why) = match mic.as_mut() {
+        let open_t0 = time::monotonic_s();
+        let (stream, asked, why) = match mic.as_deref_mut() {
             Some(mic) => self.open_mic(rate, channels, mic),
             None => self.open_speaker(rate, channels),
         };
+        let open_ms = ((time::monotonic_s() - open_t0) * 1000.0) as u64;
+        if let Some(m) = mic.as_deref_mut() {
+            m.open_ms += open_ms;
+        }
         let stream = stream?;
         let burst = stream.frames_per_burst();
         let (out_path, target_ms) = if output {
@@ -1619,12 +1665,24 @@ impl Helper {
             stream.close();
             return None;
         }
-        if mic.as_ref().is_some_and(|m| self.in_gen.load(Ordering::Acquire) != m.generation) {
-            stream.close();
-            eprintln!("oneios-audio: microphone: opened after the guest's STOP: closed before requestStart");
-            return None;
+        if let Some(m) = mic.as_deref_mut() {
+            if self.in_gen.load(Ordering::Acquire) != m.generation {
+                if m.keep_on_cancel {
+                    m.parked = Some(stream);
+                    eprintln!("oneios-audio: microphone: opened after the guest's STOP: parked before requestStart");
+                } else {
+                    stream.close();
+                    eprintln!("oneios-audio: microphone: opened after the guest's STOP: closed before requestStart");
+                }
+                return None;
+            }
         }
+        let start_t0 = time::monotonic_s();
         let rc = stream.request_start();
+        let start_ms = ((time::monotonic_s() - start_t0) * 1000.0) as u64;
+        if let Some(m) = mic.as_deref_mut() {
+            m.start_ms += start_ms;
+        }
         if rc != AAUDIO_OK {
             eprintln!(
                 "oneios-audio: start {}: {}",
@@ -2438,7 +2496,12 @@ impl Helper {
                 if let Some(t) = locked(&self.in_thread).take() {
                     if !t.is_finished() {
                         eprintln!(
-                            "oneios-audio: microphone stopped while it opened: closed when AAudio's open returns"
+                            "oneios-audio: microphone stopped while it opened: {}",
+                            if keep_input {
+                                "parked for reuse when AAudio's open returns"
+                            } else {
+                                "closed when AAudio's open returns"
+                            }
                         );
                     }
                 }
@@ -2612,14 +2675,31 @@ impl Helper {
         let t0 = time::monotonic_s();
         // Serialize preparation and any pending starts on the reader side. A
         // STOP is accepted on the control thread without waiting for this lock.
-        let mut slot = self.in_native.load(Ordering::Acquire).then(|| locked(&self.in_ready));
+        let keep_on_cancel = self.in_native.load(Ordering::Acquire);
+        let mut slot = keep_on_cancel.then(|| locked(&self.in_ready));
         if self.in_gen.load(Ordering::Acquire) != mine {
             return;
         }
-        let mic = MicOpen { generation: mine, prepared: slot.as_mut().and_then(|s| s.take()) };
-        let stream = self.open_stream(rate, channels, false, Some(mic));
+        let mut mic = MicOpen {
+            generation: mine,
+            prepared: slot.as_mut().and_then(|s| s.take()),
+            keep_on_cancel,
+            parked: None,
+            open_ms: 0,
+            start_ms: 0,
+        };
+        let stream = self.open_stream(rate, channels, false, Some(&mut mic));
         let took_ms = ((time::monotonic_s() - t0) * 1000.0) as u64;
+        let (open_ms, start_ms) = (mic.open_ms, mic.start_ms);
         let Some(stream) = stream else {
+            if let Some(parked) = mic.parked {
+                if let Some(ready) = slot.as_mut() {
+                    **ready = Some(parked);
+                } else {
+                    parked.close();
+                }
+                return;
+            }
             eprintln!("oneios-audio: microphone: no stream after {took_ms} ms");
             if self.in_gen.load(Ordering::Acquire) == mine {
                 self.report(false, libc::EIO);
@@ -2638,10 +2718,22 @@ impl Helper {
             let mut inp = locked(&self.inp);
             if self.in_gen.load(Ordering::Acquire) != mine {
                 drop(inp);
-                d.stream.request_stop();
+                if let Some(ready) = slot.as_mut() {
+                    if d.stream.request_stop() == AAUDIO_OK && d.stream.input_stopped() {
+                        **ready = Some(d.stream.clone());
+                        eprintln!(
+                            "oneios-audio: microphone: opened and started in {took_ms} ms (open {open_ms} ms, start \
+                             {start_ms} ms), after the guest's STOP: stopped and parked for reuse"
+                        );
+                        return;
+                    }
+                } else {
+                    d.stream.request_stop();
+                }
                 d.stream.close();
                 eprintln!(
-                    "oneios-audio: microphone: opened and started in {took_ms} ms, after the guest's STOP: closed"
+                    "oneios-audio: microphone: opened and started in {took_ms} ms (open {open_ms} ms, start \
+                     {start_ms} ms), after the guest's STOP: closed"
                 );
                 return;
             }
@@ -2649,7 +2741,7 @@ impl Helper {
         }
         drop(slot);
         eprintln!(
-            "oneios-audio: microphone: opened and started in {took_ms} ms{}",
+            "oneios-audio: microphone: opened and started in {took_ms} ms (open {open_ms} ms, start {start_ms} ms){}",
             if took_ms >= 1000 { " (on its own thread: the speaker and xnuhost's messages went on)" } else { "" }
         );
         self.reader(d);

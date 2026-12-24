@@ -1159,10 +1159,13 @@ the pageout and the unmap storm on every core) and UniXNU-zizhan's measured chan
   block). 624bab3 add-on only. Proof: the GM rows' `p` nearer `u`, `oneios-mem: free` higher, fewer
   `VM_pageout_scan` and `VM_compressor` us in `oneios-perf: kernel_task`.
 - **The compile deadline.** metal2vulkan's `Budget::standard` (20 s) failed cameracaptured's compute pipelines
-  (`Compile(Budget(Time))`) with every core busy. `userland/metal/m2v-compile-deadline.patch` reads
-  `METAL2VULKAN_COMPILE_DEADLINE_S` (1-600), which `CompileDeadline.inc` sets to 120 in every client but backboardd
-  (a frame of the render server waits for its compiles; another client waits at its pipeline's creation, off the frame
-  path). Switch `oneios-compile-s=0`. 624bab3 add-on only.
+  (`Compile(Budget(Time))`) with every core busy, and on slower GPUs (Adreno 730, Galaxy S22+ SM-S906U1, issue #485)
+  `backboardd` pipelines can also exceed 20 s. Both `userland/metal/rt/patches/0076-compile-deadline-from-env.patch`
+  (`metal2vulkan-rt`) and `userland/metal/m2v-compile-deadline.patch` (legacy `624bab3`) read
+  `METAL2VULKAN_COMPILE_DEADLINE_S` (1-600). `CompileDeadline.inc` sets it to 120 s in non-`backboardd` clients by
+  default while keeping `backboardd` at 20 s (preserving S24 Ultra's default frame-path behavior). Passing an explicit
+  `boot-args-add=oneios-compile-s=SECONDS` (1-600) applies to all Metal clients including `backboardd`;
+  `oneios-compile-s=0` keeps 20 s everywhere. Host-tested only (not phone-booted).
 - **The display helper's buffers write-only** (the second round, from `docs/ports-2026-11-25-gpu.md` G1). The window's
   buffers are CPU-cached, and each `ANativeWindow_lock` and post cleaned and invalidated the CPU's caches over the whole
   18 MB buffer (YumikoHayamato/OneiOS cdb297bbf measured 85% of the helper's time in that maintenance on the S25, the
@@ -3761,3 +3764,14 @@ checks visibility queries across ordered input and sampled feedback. Both
 paths must return the same two sample counts (192 and 64), even though they
 split queries at different barriers. The 142-test runs on software and
 desktop hardware Vulkan passed, as did the reduced-capability runs.
+
+### Direct scanout on exynos-drm (Galaxy S24 Exynos, 24B156)
+
+The native direct window and KMS scanout on the Xclipse 940 and `exynos-drm` (2026-12-20, details and numbers in
+[s24-exynos.md](s24-exynos.md)). Samsung's gralloc refused the direct window's first allocation ("incompatible scanout
+buffer format or geometry"): `ikernel-gpuhost` now asks a refused buffer again as a CPU-readable linear one, which
+gralloc gives with 64-pixel-aligned rows (stride 4352 for 1080). The DPP then reads a linear framebuffer at width x 4
+bytes a row whatever its pitch, so the `galaxy-s24-exynos` row's `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1` makes the
+framebuffer as wide as the pitch (1088) and lets the plane's 1080-wide source rectangle crop the padding. Before the
+modeset the row also turns off the CRTC and the planes One UI's composer left on it. Phone-booted on an SM-S921B:
+a clean picture at 120 Hz on contributor builds that also included a separate memory experiment. This compatibility-only integration is not yet phone-tested.

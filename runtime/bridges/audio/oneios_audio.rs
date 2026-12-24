@@ -43,6 +43,7 @@ mod ndk {
         fn AAudioStream_requestStart(s: *mut AAudioStream) -> i32;
         fn AAudioStream_requestPause(s: *mut AAudioStream) -> i32;
         fn AAudioStream_requestStop(s: *mut AAudioStream) -> i32;
+        fn AAudioStream_getState(s: *mut AAudioStream) -> i32;
         fn AAudioStream_waitForStateChange(s: *mut AAudioStream, state: i32, next: *mut i32, timeout_ns: i64) -> i32;
         fn AAudioStream_close(s: *mut AAudioStream) -> i32;
         fn AAudioStream_write(s: *mut AAudioStream, buffer: *const c_void, frames: i32, timeout_ns: i64) -> i32;
@@ -226,12 +227,23 @@ mod ndk {
             }
         }
         fn input_stopped(&self) -> bool {
-            const STOPPING: i32 = 9;
-            const STOPPED: i32 = 10;
-            let mut next = STOPPING;
-            // SAFETY: the reader has joined. No other thread can close this stream.
-            let result = unsafe { AAudioStream_waitForStateChange(self.s, STOPPING, &mut next, 50_000_000) };
-            result == 0 && next == STOPPED
+            onebridges::audio::aaudio_helper::wait_for_input_stopped(
+                std::time::Duration::from_millis(200),
+                || {
+                    // SAFETY: the reader has joined (or never started). No other thread can close this stream.
+                    unsafe { AAudioStream_getState(self.s) }
+                },
+                |state, timeout_ns| {
+                    let mut next = state;
+                    // SAFETY: as above; `next` is a valid out-pointer.
+                    let rc = unsafe { AAudioStream_waitForStateChange(self.s, state, &mut next, timeout_ns) };
+                    if rc == 0 {
+                        Ok(next)
+                    } else {
+                        Err(rc)
+                    }
+                },
+            )
         }
         fn close(&self) {
             if !self.closed.swap(true, Ordering::AcqRel) {

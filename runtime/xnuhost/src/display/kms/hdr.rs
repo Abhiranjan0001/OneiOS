@@ -226,14 +226,21 @@ mod tests {
             AtomicFenceKind::ConnRetireFence { connector: 31, prop: 30 },
             AtomicFenceKind::CrtcOutFence { crtc: 41, prop: 30 },
         ] {
-            let target = AtomicTarget { plane: 1, fb_prop: 10, split_plane: Some((2, 20)), fence };
+            let target = AtomicTarget {
+                plane: 1,
+                fb_prop: 10,
+                source: None,
+                split_plane: Some((2, 20)),
+                split_source: None,
+                fence,
+            };
             for blob in [0, 100] {
-                let mut a = build_in_fence_flip_arrays(target, 44, Some(4), (Some(11), Some(21)), 99);
+                let mut a = build_in_fence_flip_arrays(target, 44, 0, 0, Some(4), (Some(11), Some(21)), 99);
                 output.append(&mut a, blob);
                 assert_eq!(a.count_props, if a.objs[2] == 31 { [2, 2, 4, 0] } else { [2, 2, 1, 3] });
-                assert_eq!(a.props, [10, 11, 20, 21, 30, 61, 62, 63]);
+                assert_eq!(&a.props[..8], &[10, 11, 20, 21, 30, 61, 62, 63]);
                 assert_eq!(&a.values[..5], &[44, 4, 44, 4, 99]);
-                assert_eq!(&a.values[5..], if blob == 0 { &output.original } else { &[100, 9, 10] });
+                assert_eq!(&a.values[5..8], if blob == 0 { &output.original } else { &[100, 9, 10] });
             }
         }
     }

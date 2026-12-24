@@ -2,7 +2,7 @@
 # Guest producer inputs, not Android host runtime, APK, or release package inputs.
 # Keep this list in sync with the metal-plugin reims job and its build entry point.
 set -euo pipefail
-expected='27A9275-24A94232-20ddd0171'
+expected='27A9275-24A94232-4fe83d837'
 case "${1:-key}" in
   expected) printf '%s\n' "$expected" ;;
   key)

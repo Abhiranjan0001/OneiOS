@@ -277,7 +277,7 @@
         "SM-S911"
       ],
       "name": "galaxy-s23",
-      "note": "On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550 — the S23+ and S23 Ultra have no OneiOS host row yet); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI.",
+      "note": "On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550; the S23+ and S23 Ultra use their own galaxy-s23-plus and galaxy-s23-ultra host rows); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI.",
       "platforms": [
         "kalama"
       ],
@@ -371,6 +371,7 @@
         "SM-S918"
       ],
       "name": "galaxy-s23-ultra",
+      "note": "On the Galaxy S23 Ultra (SM-S918 / dm3q, SM8550, 1440x3088@120 fallback), a report on SM-S918U1 (issue #531) booted iOS 27.3 (24C69) in iKernel with Home Screen, display, touch, and hardware GPU acceleration verified at 120 Hz. Post-0.1.114 App Store stability and clean in-place return to One UI are still being confirmed, so this profile stays experimental. A return that fails restarts the phone into One UI.",
       "platforms": [
         "kalama"
       ],
@@ -512,6 +513,29 @@
       ],
       "name": "galaxy-s25-fe",
       "note": "Experimental hosted-only Galaxy S25 FE (SM-S731B / r13s, Exynos 2400 / s5e9945): iOS 27.2.1 (24B156), 2D display (720x1560 @2x, 60 Hz; 1080x2340@120 fallback). Boot, touch, hardware bridges, and in-place return to One UI are not yet verified on mainline; takeover and 3D acceleration are not supported. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "erd9945"
+      ],
+      "socs": [
+        "s5e9945"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "e1s"
+      ],
+      "images": [
+        "24C69",
+        "24B156"
+      ],
+      "label": "Galaxy S24 Exynos (SM-S921B, s5e9945)",
+      "models": [
+        "SM-S921B"
+      ],
+      "name": "galaxy-s24-exynos",
+      "note": "Experimental iKernel profile for SM-S921B (e1s / s5e9945), offering iOS 27.3 (24C69) and 27.2.1 (24B156). A contributor reported Home Screen, touch and in-place return on prior builds including a separate memory-reclaim experiment; this compatibility-only branch has not been phone-tested. Camera remains unverified; hosted XNU stays 2D. A return that fails restarts the phone into One UI.",
       "platforms": [
         "erd9945"
       ],

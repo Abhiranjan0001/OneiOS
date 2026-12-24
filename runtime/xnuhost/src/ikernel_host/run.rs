@@ -23,6 +23,7 @@ use xh_core::{loge, logi};
 use super::bridge::{Bridge, Paths, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
+use super::gpu_warmup;
 use super::options::{self, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
@@ -200,7 +201,7 @@ pub fn guest_display_plan(
 /// `userland/metal/rt/RtSwitches.inc` (disables concurrent binning while letting Turnip select GMEM/sysmem).
 pub const DEFAULT_TURNIP_TU_DEBUG: &str = "nocb";
 
-fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
+pub(super) fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
     let prefix = format!("{key}=");
     out.retain(|e| !e.starts_with(&prefix));
     out.push(format!("{prefix}{value}"));
@@ -386,6 +387,21 @@ fn baseband_enabled(config: &Config, env_requested: bool) -> bool {
         && (config.native_cellular_request() == Some(true) || env_requested)
 }
 
+fn baseband_disabled_reason(config: &Config, env_requested: bool) -> Option<&'static str> {
+    if baseband_enabled(config, env_requested) {
+        return None;
+    }
+    Some(if config.native_cellular == Some(false) {
+        "explicitly disabled by native-cellular=0"
+    } else if config.session_mode != crate::config::SessionMode::Takeover {
+        "requires session-mode=takeover"
+    } else if config.s26_ultra_cellular_profile() {
+        "opt-in on Galaxy S26 Ultra; set s26-cellular=1 and re-run sync-v54"
+    } else {
+        "opt-in in iKernel; set native-cellular=1 and re-run sync-v54"
+    })
+}
+
 fn s25_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
     enabled && !simulated && profile == "galaxy-s25-ultra" && crate::session::native_cellular_host(profile, facts)
 }
@@ -402,7 +418,7 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
     (config.sensors != crate::config::Sensors::Off).then(|| onebridges::sensors::Options {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
-        coalesce_motion: config.coalesce_motion(),
+        coalesce_motion: true,
         mag_cal: true,
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
@@ -472,6 +488,13 @@ pub fn main(config: &Config) -> i32 {
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
     configure_hw_backends(&config.hw);
+    // The exact Exynos row alone requests a framebuffer width matching its padded linear stride.
+    let pitch_width =
+        !is_macos && config.host.as_ref().is_some_and(|h| h.0.env.contains(&"ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"));
+    super::scanout_link::set_fb_width_from_pitch(pitch_width);
+    if pitch_width {
+        logi!("ikernel: scanout: galaxy-s24-exynos: framebuffers as wide as their pitch");
+    }
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     start_boot_splash_monitor();
@@ -541,8 +564,13 @@ pub fn main(config: &Config) -> i32 {
     } else {
         String::new()
     };
-    let baseband_enabled =
-        !is_macos && baseband_enabled(config, std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1"));
+    let env_baseband = std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1");
+    let baseband_enabled = !is_macos && baseband_enabled(config, env_baseband);
+    if !is_macos {
+        if let Some(reason) = baseband_disabled_reason(config, env_baseband) {
+            logi!("ikernel: baseband: disabled ({})", reason);
+        }
+    }
     let baseband_sim = std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1");
     // Recheck the physical phone. A forced profile, saved property dump or
     // inherited environment variable cannot enable cellular changes on the S24.
@@ -619,7 +647,7 @@ pub fn main(config: &Config) -> i32 {
         gpu_anim_hold_ms: config.gpu_anim_hold_ms,
     };
     let touch_wire_mode = match (guest_os, s.input) {
-        (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch,
+        (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch { rotate_deg: config.touch_rotate },
         (GuestOs::MacOs, InputModeSetting::Auto | InputModeSetting::Trackpad) => super::touch::TouchWireMode::Trackpad,
         (GuestOs::MacOs, InputModeSetting::TouchMouse) => {
             super::touch::TouchWireMode::TouchMouse { rotate_deg: plan.touch_rotate }
@@ -636,7 +664,7 @@ pub fn main(config: &Config) -> i32 {
         h.stop();
     }
     bridge.stop();
-    super::touch::set_wire_mode(super::touch::TouchWireMode::Touch);
+    super::touch::set_wire_mode(super::touch::TouchWireMode::default());
     if let Some(link) = control.as_mut() {
         link.stop();
     }
@@ -819,6 +847,7 @@ fn wire_panel_color_with(panel: &super::panel::Panel, apply: impl Fn(Option<[f32
     panel.set_on_color(Some(Box::new(apply)));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_children(
     config: &Config,
     policy: &Policy,
@@ -854,7 +883,7 @@ fn run_children(
         if config.require_metal {
             set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
         }
-        if bridge.is_s24_ultra() && gpu_driver.is_some() {
+        if gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
         }
         queue_display_env(&mut gpu_env, s);
@@ -869,6 +898,7 @@ fn run_children(
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
         let gpu_policy = policy.cfs_only();
+        let warmup_request = gpu_warmup::prepare(&mut gpu_env);
         match supervisor::spawn(&argv, &gpu_env, &gpu_policy) {
             Ok(gpu) => {
                 gpu_pid = Some(gpu.pid);
@@ -886,6 +916,9 @@ fn run_children(
                     on_event.clone(),
                     Some(Box::new(move || panel_on_exit.set_scanout_active(false))),
                 );
+                if let Some(request) = warmup_request {
+                    request.wait();
+                }
             }
             Err(e) => {
                 loge!("ikernel: cannot start gpu-host {}: {}", path, e);
@@ -978,13 +1011,41 @@ mod tests {
         let mut config = Config::default();
         config.session_mode = SessionMode::Takeover;
         assert!(!baseband_enabled(&config, false));
+        assert_eq!(
+            baseband_disabled_reason(&config, false),
+            Some("opt-in in iKernel; set native-cellular=1 and re-run sync-v54")
+        );
         assert!(baseband_enabled(&config, true));
+        assert_eq!(baseband_disabled_reason(&config, true), None);
         config.native_cellular = Some(false);
         assert!(!baseband_enabled(&config, true));
+        assert_eq!(baseband_disabled_reason(&config, true), Some("explicitly disabled by native-cellular=0"));
         config.native_cellular = Some(true);
         assert!(baseband_enabled(&config, false));
+        assert_eq!(baseband_disabled_reason(&config, false), None);
         config.session_mode = SessionMode::Hosted;
         assert!(!baseband_enabled(&config, true));
+        assert_eq!(baseband_disabled_reason(&config, true), Some("requires session-mode=takeover"));
+    }
+
+    #[test]
+    fn baseband_disabled_reason_names_s26_cellular_on_s26_ultra() {
+        use crate::config::{Host, SessionMode};
+
+        let mut config = Config::default();
+        config.session_mode = SessionMode::Takeover;
+        config.host = onebridges::hw::host_find("galaxy-s26-ultra").map(Host);
+        assert!(!baseband_enabled(&config, false));
+        assert_eq!(
+            baseband_disabled_reason(&config, false),
+            Some("opt-in on Galaxy S26 Ultra; set s26-cellular=1 and re-run sync-v54")
+        );
+        config.s26_cellular = true;
+        assert!(baseband_enabled(&config, false));
+        assert_eq!(baseband_disabled_reason(&config, false), None);
+        config.native_cellular = Some(false);
+        assert!(!baseband_enabled(&config, false));
+        assert_eq!(baseband_disabled_reason(&config, false), Some("explicitly disabled by native-cellular=0"));
     }
 
     #[test]
@@ -1301,6 +1362,23 @@ mod tests {
             let mut env = vec!["IKERNEL_SWAP_PACING=1".into()];
             swap_pacing_env(&mut env, &off);
             assert!(env.is_empty());
+        }
+    }
+
+    #[test]
+    fn poster_pacing_is_never_injected_and_preserves_explicit_value() {
+        const KEY: &str = "REIMS_VGPU_POSTER_PACING=";
+        let base = vec!["PATH=/system/bin".to_owned()];
+        for custom_driver in [false, true] {
+            let default_env = gpu_host_env(&base, "/data/runtime", custom_driver, &|_| false);
+            assert!(!default_env.iter().any(|e| e.starts_with(KEY)));
+            for value in ["0", "1", "", "invalid"] {
+                let explicit = format!("{KEY}{value}");
+                let mut configured = base.clone();
+                configured.push(explicit.clone());
+                let env = gpu_host_env(&configured, "/data/runtime", custom_driver, &|_| false);
+                assert_eq!(env.iter().filter(|e| e.starts_with(KEY)).collect::<Vec<_>>(), vec![&explicit]);
+            }
         }
     }
 

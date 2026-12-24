@@ -789,6 +789,7 @@ mod tests {
             line,
             "/rt/bin/ikernel --root /data/ikernel-root --scratch /data/ikernel-scratch --panel-port 27042 \
              --panel 1440x3120@505 --refresh 120 --battery-socket /data/ikernel-scratch/battery.sock \
+             --phone-display 1179x2556@3 \
              --torch-socket /data/ikernel-scratch/torch.sock --bt-socket /data/ikernel-scratch/bt.sock \
              --brightness-socket /data/ikernel-scratch/brightness.sock --gnss-socket /data/ikernel-scratch/gnss.sock \
              --baseband-socket /data/ikernel-scratch/baseband.sock \

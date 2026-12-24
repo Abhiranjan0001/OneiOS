@@ -1282,6 +1282,8 @@ mod mac_guest_tests {
         let stage = dir.join("stage");
         let mac = stage.join(MAC_GUEST);
         fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/Resources")).unwrap();
+        fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/_CodeSignature")).unwrap();
         fs::create_dir_all(mac.join(MAC_AUDIO_BUNDLE).join("Contents/MacOS")).unwrap();
         fs::create_dir_all(mac.join("usr/libexec")).unwrap();
 

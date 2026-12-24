@@ -283,29 +283,69 @@ mod tests {
             assert!(String::from_utf8(result.stdout).unwrap().ends_with(&format!("result:{expected}")));
         }
 
-        // SIGKILL skips close(). Test the return script's actual stop/start sequence
+        // SIGKILL skips close(). Test the return script's actual audioserver restart sequence
         // against a mock policy reset before Android reloads its separate saved volume.
         let script = include_str!("../../scripts/oneios_return.sh");
-        let start = script.find("setprop ctl.stop audioserver").unwrap();
-        let end = script.find("wait_found media.audio_policy 20").unwrap();
+        let start = script.find("AUD_WAS=$(getprop init.svc.audioserver)").unwrap();
+        let end = script.find("AUDIO_DEFERRED=0").unwrap();
         assert!(end < script.find("setprop ctl.start zygote").unwrap());
         let commands = &script[start..end];
-        let sim = format!(
+        for (initial_state, initial_pid, expected_cmd) in
+            [("running", "101", "ctl.restart"), ("stopped", "", "ctl.start")]
+        {
+            let sim = format!(
+                r#"
+                saved=7 live=15
+                svc_state="{initial_state}" svc_pid="{initial_pid}" seen_cmd=""
+                getprop() {{
+                    case "$1" in
+                        init.svc.audioserver) echo "$svc_state" ;;
+                        init.svc_debug_pid.audioserver) echo "$svc_pid" ;;
+                    esac
+                }}
+                pidof() {{ [ "$1" = audioserver ] && echo "$svc_pid"; }}
+                sleep() {{ :; }}
+                failsafe() {{ exit 9; }}
+                setprop() {{
+                    [ "$2" = audioserver ] || exit 1
+                    seen_cmd="$1"
+                    case "$1:$svc_state:$live" in
+                        ctl.restart:running:15) svc_state=running; svc_pid=202; live=fresh ;;
+                        ctl.start:stopped:15) svc_state=running; svc_pid=202; live=fresh ;;
+                        *) exit 1 ;;
+                    esac
+                }}
+                {commands}
+                [ "$seen_cmd" = "{expected_cmd}" ] && [ "$svc_pid" = 202 ] && [ "$live" = fresh ] && [ "$saved" = 7 ]
+            "#
+            );
+            assert!(
+                std::process::Command::new("sh").args(["-c", &sim]).env_clear().status().unwrap().success(),
+                "audioserver restart invariant failed for initial_state={initial_state}"
+            );
+        }
+        // If audioserver keeps its old PID instead of restarting, the script must failsafe before zygote.
+        let stuck_sim = format!(
             r#"
-            saved=7 live=15
-            setprop() {{
-                [ "$2" = audioserver ] || exit 1
-                case "$1:$live" in
-                    ctl.stop:15) live=stopped ;;
-                    ctl.start:stopped) live=fresh ;;
-                    *) exit 1 ;;
+            svc_state=running svc_pid=101
+            getprop() {{
+                case "$1" in
+                    init.svc.audioserver) echo "$svc_state" ;;
+                    init.svc_debug_pid.audioserver) echo "$svc_pid" ;;
                 esac
             }}
+            pidof() {{ [ "$1" = audioserver ] && echo "$svc_pid"; }}
+            sleep() {{ :; }}
+            failsafe() {{ exit 42; }}
+            setprop() {{ :; }}
             {commands}
-            [ "$live" = fresh ] && [ "$saved" = 7 ]
+            exit 0
         "#
         );
-        assert!(std::process::Command::new("sh").args(["-c", &sim]).env_clear().status().unwrap().success());
+        assert_eq!(
+            std::process::Command::new("sh").args(["-c", &stuck_sim]).env_clear().status().unwrap().code(),
+            Some(42)
+        );
     }
     #[test]
     fn refuse_unconfirmed_muted_or_invalid_snapshots() {

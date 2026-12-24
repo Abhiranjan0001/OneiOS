@@ -1374,11 +1374,11 @@ mod tests {
         assert_eq!(core.find("3"), Some(3));
         assert!(core.find("9").is_none() && core.find("id:x").is_none() && core.find("").is_none());
         let reader = RingReader::attach(core.ring_fd().unwrap()).unwrap();
+        let mut last = reader.newest();
         assert!(core.start(core.find("wide").unwrap(), 1280, 720, 60).is_ok());
         assert!(core.width() == 1280 && core.height() == 720 && core.fps() == 60);
         let mut picture = vec![0u8; OC_FRAME_BYTES_MAX as usize];
         let (mut f, mut before) = (OcFrame::default(), OcFrame::default());
-        let mut last = 0;
         let (mut got, mut in_order, mut pictures) = (0, 0, 0);
         for _ in 0..3000 {
             if got == 12 {

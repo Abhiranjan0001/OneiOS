@@ -1069,16 +1069,28 @@ pub fn discover_drm_card(root: &str) -> Option<DrmCardInfo> {
     discover_drm_cards(root).into_iter().next()
 }
 
-/// Probes `/sys/class/input/event0..event31/device/name` under `root` (strictly read-only, bounded to 32 named paths,
-/// no directory walks) and returns up to 4 deduplicated, sanitized ASCII touchscreen names matching known touchscreen
-/// driver keywords. Non-`[A-Za-z0-9._-]` bytes are stripped so every entry is safe as a single `host-info` token.
+fn has_mt_xy_caps(root: &str, idx: u32) -> bool {
+    let abs_path = PathBuf::from(format!("{root}/sys/class/input/event{idx}/device/capabilities/abs"));
+    let Some(abs_raw) = read_trimmed(&abs_path, 255) else { return false };
+    // Linux ABS_MAX is 0x3f (64 bits): a single hex word is 64-bit; multiple space-separated words are 32-bit.
+    let word_bits = if abs_raw.split_whitespace().count() > 1 { 32 } else { 64 };
+    let abs = super::treble_input::SysfsBitmask::parse_with_word_bits(&abs_raw, word_bits);
+    abs.test(usize::from(xh_core::evdev::codes::ABS_MT_POSITION_X))
+        && abs.test(usize::from(xh_core::evdev::codes::ABS_MT_POSITION_Y))
+}
+
+/// Probes `/sys/class/input/event0..event63/device/{name,capabilities/abs}` under `root` (strictly read-only, bounded
+/// to 64 named paths, no directory walks) and returns up to 4 deduplicated, sanitized ASCII touchscreen names matching
+/// known touchscreen driver keywords or advertising `ABS_MT_POSITION_X` + `ABS_MT_POSITION_Y`. Non-`[A-Za-z0-9._-]`
+/// bytes are stripped so every entry is safe as a single `host-info` token.
 pub fn discover_touch_names(root: &str) -> Vec<String> {
-    const KEYWORDS: [&str; 13] = [
+    const KEYWORDS: [&str; 17] = [
         "touch",
         "tsp",
         "goodix",
         "focaltech",
         "synaptics",
+        "syna",
         "novatek",
         "himax",
         "fts",
@@ -1087,16 +1099,19 @@ pub fn discover_touch_names(root: &str) -> Vec<String> {
         "atmel_mxt",
         "nt36",
         "gt9",
+        "thp",
+        "ts_kit",
+        "honor_ts",
     ];
     let mut out = Vec::new();
-    for idx in 0..32u32 {
+    for idx in 0..64u32 {
         if out.len() >= 4 {
             break;
         }
         let path = PathBuf::from(format!("{root}/sys/class/input/event{idx}/device/name"));
         let Some(raw) = read_trimmed(&path, 128) else { continue };
         let lower = raw.to_ascii_lowercase();
-        if !KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        if !KEYWORDS.iter().any(|kw| lower.contains(kw)) && !has_mt_xy_caps(root, idx) {
             continue;
         }
         let clean: String = raw
