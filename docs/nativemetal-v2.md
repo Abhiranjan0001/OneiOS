@@ -1076,3 +1076,8 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   drags 65/104/99 fps, flings 99/110/104; portrait drags 53/95/94, flings 106/108/106 (cold, right after the boot;
   the first gesture of each set is the slow one, as before).
   Landscape Notification Centre on the same boot, captured mid-pull (`panel-rot-nc`): upright, glass edge right.
+- Every program on V2 again (pulls-p36-allv2, `ikernel-native-adreno-apps=*`, iKernel 2d5607fd5859, V2 0056):
+  iOS's screenshots are now right in portrait and landscape (the panel_ubwc_here fix), and gestures match the
+  default session: landscape Notification Centre drags 52/101/101 fps, flings 112/102/108; portrait drags 61/103/93,
+  flings 106/105/110. The scanout's whole-session mean (44.9 fps) counts the idle Home Screen's one frame a second,
+  so it is no measure of speed; the in-gesture numbers are. The mode stays opt-in.
