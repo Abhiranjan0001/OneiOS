@@ -413,6 +413,9 @@ pub const TABLE: &[HostDevice] = &[
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
+    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550, kalama; profiles/host-galaxy-s23-ultra-sm8550.toml, issue #531).
+    // SM-S918U1 booted iOS 27.3 (24C69) in iKernel with hardware GPU acceleration verified at 120 Hz; keep
+    // takeover: false until post-0.1.114 App Store stability and clean return to One UI are confirmed.
     HostDevice {
         name: "galaxy-s23-ultra",
         label: "Galaxy S23 Ultra (SM-S918, SM8550)",
@@ -812,6 +815,9 @@ mod tests {
         assert_eq!(name(&facts("SM-S911U", "", "", "SM8550")), "galaxy-s23");
         assert_eq!(name(&facts("", "", "kalama", "")), "galaxy-s23");
         // Experimental S23/Flip/Fold rows: populated socs/platforms match cleanly while preserving flagship SoC fallback.
+        let (s23u, why) = matched(&facts("SM-S918U1", "dm3q", "kalama", "SM8550")).expect("SM-S918U1");
+        assert_eq!((s23u.name, why.as_str(), s23u.takeover), ("galaxy-s23-ultra", "ro.product.model=SM-S918U1", false));
+        assert_eq!(name(&facts("", "dm3q", "", "")), "galaxy-s23-ultra");
         assert_eq!(name(&facts("SM-F946B", "", "", "SM8550")), "galaxy-fold5");
         assert_eq!(name(&facts("SM-F946B", "q5q", "kalama", "SM8550")), "galaxy-fold5");
         assert_eq!(name(&facts("SM-F766B", "b7s", "s5e9955", "s5e9955")), "galaxy-flip7");

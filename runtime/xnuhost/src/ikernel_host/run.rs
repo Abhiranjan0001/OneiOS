@@ -374,6 +374,21 @@ fn baseband_enabled(config: &Config, env_requested: bool) -> bool {
         && (config.native_cellular_request() == Some(true) || env_requested)
 }
 
+fn baseband_disabled_reason(config: &Config, env_requested: bool) -> Option<&'static str> {
+    if baseband_enabled(config, env_requested) {
+        return None;
+    }
+    Some(if config.native_cellular == Some(false) {
+        "explicitly disabled by native-cellular=0"
+    } else if config.session_mode != crate::config::SessionMode::Takeover {
+        "requires session-mode=takeover"
+    } else if config.s26_ultra_cellular_profile() {
+        "opt-in on Galaxy S26 Ultra; set s26-cellular=1 and re-run sync-v54"
+    } else {
+        "opt-in in iKernel; set native-cellular=1 and re-run sync-v54"
+    })
+}
+
 fn s25_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
     enabled && !simulated && profile == "galaxy-s25-ultra" && crate::session::native_cellular_host(profile, facts)
 }
@@ -535,8 +550,13 @@ pub fn main(config: &Config) -> i32 {
     } else {
         String::new()
     };
-    let baseband_enabled =
-        !is_macos && baseband_enabled(config, std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1"));
+    let env_baseband = std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1");
+    let baseband_enabled = !is_macos && baseband_enabled(config, env_baseband);
+    if !is_macos {
+        if let Some(reason) = baseband_disabled_reason(config, env_baseband) {
+            logi!("ikernel: baseband: disabled ({})", reason);
+        }
+    }
     let baseband_sim = std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1");
     // Recheck the physical phone. A forced profile, saved property dump or
     // inherited environment variable cannot enable cellular changes on the S24.
@@ -613,7 +633,7 @@ pub fn main(config: &Config) -> i32 {
         gpu_anim_hold_ms: config.gpu_anim_hold_ms,
     };
     let touch_wire_mode = match (guest_os, s.input) {
-        (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch,
+        (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch { rotate_deg: config.touch_rotate },
         (GuestOs::MacOs, InputModeSetting::Auto | InputModeSetting::Trackpad) => super::touch::TouchWireMode::Trackpad,
         (GuestOs::MacOs, InputModeSetting::TouchMouse) => {
             super::touch::TouchWireMode::TouchMouse { rotate_deg: plan.touch_rotate }
@@ -630,7 +650,7 @@ pub fn main(config: &Config) -> i32 {
         h.stop();
     }
     bridge.stop();
-    super::touch::set_wire_mode(super::touch::TouchWireMode::Touch);
+    super::touch::set_wire_mode(super::touch::TouchWireMode::default());
     if let Some(link) = control.as_mut() {
         link.stop();
     }
@@ -872,13 +892,41 @@ mod tests {
         let mut config = Config::default();
         config.session_mode = SessionMode::Takeover;
         assert!(!baseband_enabled(&config, false));
+        assert_eq!(
+            baseband_disabled_reason(&config, false),
+            Some("opt-in in iKernel; set native-cellular=1 and re-run sync-v54")
+        );
         assert!(baseband_enabled(&config, true));
+        assert_eq!(baseband_disabled_reason(&config, true), None);
         config.native_cellular = Some(false);
         assert!(!baseband_enabled(&config, true));
+        assert_eq!(baseband_disabled_reason(&config, true), Some("explicitly disabled by native-cellular=0"));
         config.native_cellular = Some(true);
         assert!(baseband_enabled(&config, false));
+        assert_eq!(baseband_disabled_reason(&config, false), None);
         config.session_mode = SessionMode::Hosted;
         assert!(!baseband_enabled(&config, true));
+        assert_eq!(baseband_disabled_reason(&config, true), Some("requires session-mode=takeover"));
+    }
+
+    #[test]
+    fn baseband_disabled_reason_names_s26_cellular_on_s26_ultra() {
+        use crate::config::{Host, SessionMode};
+
+        let mut config = Config::default();
+        config.session_mode = SessionMode::Takeover;
+        config.host = onebridges::hw::host_find("galaxy-s26-ultra").map(Host);
+        assert!(!baseband_enabled(&config, false));
+        assert_eq!(
+            baseband_disabled_reason(&config, false),
+            Some("opt-in on Galaxy S26 Ultra; set s26-cellular=1 and re-run sync-v54")
+        );
+        config.s26_cellular = true;
+        assert!(baseband_enabled(&config, false));
+        assert_eq!(baseband_disabled_reason(&config, false), None);
+        config.native_cellular = Some(false);
+        assert!(!baseband_enabled(&config, false));
+        assert_eq!(baseband_disabled_reason(&config, false), Some("explicitly disabled by native-cellular=0"));
     }
 
     #[test]

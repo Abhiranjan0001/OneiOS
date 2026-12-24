@@ -3,7 +3,7 @@
 #
 #   plan ──┬── checks       (ubuntu-24.04, ~20s) submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check
 #          ├── host-test-shards (ubuntu-24.04)  parallel host checks, then the existing host-tests verdict
-#          ├── reims-cache / reims              verified guest reuse on Linux, otherwise a fresh Xcode build
+#          ├── reims-cache / reims              verified guest reuse, 30s xcode-27 acquire, or Linux cross-compile fallback
 #          ├── linux-tool / android-phone-tool builds current-run CLI artifacts on Linux
 #          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
 #          ├── ikernel-android                  builds Android native binaries independently of Mac Reims
@@ -58,6 +58,9 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       release: ${{ steps.plan.outputs.release }}
       publish: ${{ steps.plan.outputs.publish }}
@@ -70,6 +73,12 @@ jobs:
       guest_toolchain: ${{ steps.plan.outputs.guest_toolchain }}
       guest_reuse_required: ${{ steps.plan.outputs.guest_reuse_required }}
       guest_cache_parent_key: ${{ steps.plan.outputs.guest_cache_parent_key }}
+      fast_runner: ${{ steps.runners.outputs.fast_runner }}
+      shard_a_runner: ${{ steps.runners.outputs.shard_a_runner }}
+      shard_b_runner: ${{ steps.runners.outputs.shard_b_runner }}
+      linux_runner: ${{ steps.runners.outputs.linux_runner }}
+      heavy_runner: ${{ steps.runners.outputs.heavy_runner }}
+      reims_runner: ${{ steps.runners.outputs.reims_runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -185,14 +194,31 @@ jobs:
             echo "apk=$apk"
             echo "refs_key=$refs_key"
           } >> "$GITHUB_OUTPUT"
+      - name: Select GitHub-hosted runner and self-hosted ARC split
+        id: runners
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOW: release
+          RUNTIME: ${{ steps.plan.outputs.runtime }}
+          APK: ${{ steps.plan.outputs.apk }}
+          OWNER_RUN: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner) }}
+          ARC_RUNNER: ${{ vars.ONEIOS_LINUX_IOS_RUNNER }}
+          PREFER_ARC: ${{ vars.ONEIOS_PREFER_ARC }}
+          GH_CAPACITY: ${{ vars.ONEIOS_GH_CAPACITY || '20' }}
+          ARC_CAPACITY: ${{ vars.ONEIOS_ARC_CAPACITY || '8' }}
+          GH_SPILL_THRESHOLD: ${{ vars.ONEIOS_GH_CONCURRENCY_LIMIT || vars.ONEIOS_GH_CONCURRENCY_THRESHOLD || '16' }}
+          GH_QUEUED_THRESHOLD: ${{ vars.ONEIOS_GH_QUEUED_THRESHOLD || '4' }}
+        run: bash .github/scripts/select-linux-runner.sh
 
   checks:
     needs: plan
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.fast_runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK (setup-build.sh's sdkmanager install becomes a restore after the first run)
+        if: needs.plan.outputs.fast_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
@@ -208,6 +234,7 @@ jobs:
           restore-keys: |
             ci-cargo-${{ runner.os }}-rust-stable-
       - name: Cache the Rust toolchain (fresh key avoids the partial-install cache)
+        if: needs.plan.outputs.fast_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -241,28 +268,34 @@ jobs:
     name: host-tests (${{ matrix.shard }})
     needs: plan
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.pool == 'a' && needs.plan.outputs.shard_a_runner || needs.plan.outputs.shard_b_runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: tools
+            pool: a
             workspaces: tools/oneios-tool
           - shard: kernel-and-scripts
+            pool: a
             workspaces: |
               tools/oneios-tool
               runtime
           - shard: runtime-unit
+            pool: a
             workspaces: runtime
           - shard: runtime-lint
+            pool: b
             workspaces: runtime
           - shard: runtime-arm64
+            pool: b
             workspaces: |
               runtime
               runtime -> target/machine
               runtime -> target/machine-static
           - shard: ikernel
+            pool: b
             workspaces: |
               runtime/ikernel
               runtime/ikernel-gpuhost
@@ -275,11 +308,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: (matrix.pool == 'a' && needs.plan.outputs.shard_a_runner == 'ubuntu-24.04') || (matrix.pool == 'b' && needs.plan.outputs.shard_b_runner == 'ubuntu-24.04')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
+        if: (matrix.pool == 'a' && needs.plan.outputs.shard_a_runner == 'ubuntu-24.04') || (matrix.pool == 'b' && needs.plan.outputs.shard_b_runner == 'ubuntu-24.04')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -368,7 +403,7 @@ jobs:
     # Preserve the required check; no shard can fail or be skipped on a runtime run.
     needs: [plan, host-test-shards]
     if: ${{ !cancelled() && needs.plan.outputs.runtime == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.fast_runner }}
     timeout-minutes: 5
     steps:
       - name: Require every host-test shard to succeed
@@ -379,7 +414,7 @@ jobs:
   reims-cache:
     needs: plan
     if: needs.plan.outputs.guest_cache_key != ''
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.fast_runner }}
     timeout-minutes: 5
     outputs:
       available: ${{ steps.forward.outcome == 'success' }}
@@ -420,24 +455,241 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Reject missing or invalid guest artifacts on the Linux-only lane
+      - name: Note missing or invalid main guest cache before falling back to reims
         if: always() && needs.plan.outputs.guest_reuse_required == 'true' && steps.forward.outcome != 'success'
-        run: |
-          echo "::error::No verified exact main guest cache. Runtime coverage is still required."
-          exit 1
+        run: echo "::notice::No verified exact main guest cache yet; falling back to reims."
 
   reims:
-    needs: [plan, reims-cache]
-    # Fresh guest builds and ordinary main cache misses still use the pinned producer.
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.plan.outputs.guest_reuse_required != 'true' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
-    uses: ./.github/workflows/metal-plugin.yml
-    with:
-      reims_only: true
+    needs: [plan, reims-cache, linux-tool]
+    # Try xcode-27 first with a 30s runner-acquisition timeout; if not acquired in 30s or if it
+    # fails, cancel the queued macOS run and fall back immediately to Linux iOS cross-compilation.
+    # Never schedule fork or non-owner PRs onto a self-hosted ARC runner.
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
+    runs-on: ${{ needs.plan.outputs.reims_runner }}
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      guest_toolchain: ${{ steps.xcode.outputs.guest_toolchain }}
+      producer: ${{ steps.xcode.outputs.used == 'true' && 'xcode-27' || 'linux' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore private Actions-cached iPhoneOS SDK for Linux fallback
+        id: ios-sdk-cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-ios-sdk
+          key: ci-ios-sdk-v1-24A94232
+          restore-keys: |
+            ci-ios-sdk-v1-
+      - name: Try xcode-27 guest build (30s acquisition timeout)
+        id: xcode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          DISPATCH_REF: ${{ github.head_ref || github.ref_name }}
+          DISPATCH_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          XCODE27_ACQUIRE_TIMEOUT_S: '30'
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          IOS_SDK_DIR_VAR: ${{ vars.ONEIOS_IOS_SDK_DIR }}
+          HAS_IOS_SDK_URL: ${{ secrets.ONEIOS_IOS_SDK_URL != '' }}
+        run: |
+          set -euo pipefail
+          linux_sdk=false
+          if [ -s "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" ] || [ "$HAS_IOS_SDK_URL" = true ]; then
+            linux_sdk=true
+          else
+            for root in "${IOS_SDK:-}" "${IOS_SDK_DIR_VAR:-}" \
+              "$HOME/.config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs"; do
+              [ -n "$root" ] && [ -d "$root" ] || continue
+              if [ -f "$root/usr/include/stdio.h" ] || \
+                 [ -n "$(find "$root" -maxdepth 6 -type d -name 'iPhoneOS*.sdk' -exec test -f '{}/usr/include/stdio.h' \; -print -quit 2>/dev/null)" ]; then
+                linux_sdk=true
+                break
+              fi
+            done
+          fi
+          LINUX_SDK_AVAILABLE="$linux_sdk" bash .github/scripts/reims-xcode-dispatch.sh
+      - name: Download this run's Linux oneios-tool
+        if: steps.xcode.outputs.used != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool
+      - name: Verify this run's Linux oneios-tool
+        if: steps.xcode.outputs.used != 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-linux-oneios-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          sha256sum --strict -c oneios-tool.sha256
+          chmod 0755 oneios-tool
+          printf 'ONEIOS_TOOL=%s\n' "$RUNNER_TEMP/ci-linux-oneios-tool/oneios-tool" >> "$GITHUB_ENV"
+      - name: Locate or fetch the Linux iPhoneOS SDK
+        if: steps.xcode.outputs.used != 'true'
+        env:
+          IOS_SDK_DIR_VAR: ${{ vars.ONEIOS_IOS_SDK_DIR }}
+          IOS_SDK_URL: ${{ secrets.ONEIOS_IOS_SDK_URL }}
+          IOS_SDK_SHA256: ${{ secrets.ONEIOS_IOS_SDK_SHA256 }}
+        run: |
+          set -euo pipefail
+          find_sdk() {
+            local base=$1
+            [ -d "$base" ] || return 1
+            if [ -f "$base/usr/include/stdio.h" ]; then
+              printf '%s\n' "$base"
+              return 0
+            fi
+            local found
+            found=$(find "$base" -maxdepth 6 -type d -name 'iPhoneOS*.sdk' -exec test -f '{}/usr/include/stdio.h' \; -print 2>/dev/null | sort -V | tail -1)
+            [ -n "$found" ] || return 1
+            printf '%s\n' "$found"
+          }
+          sdk=
+          for root in "${IOS_SDK:-}" "${IOS_SDK_DIR_VAR:-}" \
+            "$HOME/.config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs"; do
+            [ -n "$root" ] || continue
+            if sdk=$(find_sdk "$root"); then
+              break
+            fi
+          done
+          if [ -z "$sdk" ] && [ -s "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" ]; then
+            dst="$RUNNER_TEMP/ios-sdk"
+            mkdir -p "$dst"
+            tar -xzf "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" -C "$dst"
+            sdk=$(find_sdk "$dst") || { echo "::error::Cached ci-ios-sdk archive did not contain an iPhoneOS*.sdk with usr/include/stdio.h."; exit 1; }
+          fi
+          if [ -z "$sdk" ] && [ -n "$IOS_SDK_URL" ]; then
+            dst="$RUNNER_TEMP/ios-sdk"
+            mkdir -p "$dst"
+            arc="$dst/sdk.archive"
+            curl -fsSL "$IOS_SDK_URL" -o "$arc"
+            if [ -n "$IOS_SDK_SHA256" ]; then
+              printf '%s  %s\n' "$IOS_SDK_SHA256" "$arc" | sha256sum --strict -c -
+            fi
+            case "$IOS_SDK_URL" in
+              *.tar.zst|*.tzst) tar --zstd -xf "$arc" -C "$dst" ;;
+              *.tar.xz|*.txz) tar -xJf "$arc" -C "$dst" ;;
+              *.zip) unzip -q "$arc" -d "$dst" ;;
+              *) tar -xf "$arc" -C "$dst" ;;
+            esac
+            rm -f "$arc"
+            sdk=$(find_sdk "$dst") || { echo "::error::ONEIOS_IOS_SDK_URL did not contain an iPhoneOS*.sdk with usr/include/stdio.h."; exit 1; }
+          fi
+          if [ -z "$sdk" ]; then
+            echo "::error::xcode-27 was not acquired within 30s (or failed), and no Linux iPhoneOS SDK is configured (configure ONEIOS_IOS_SDK_URL secret or a Linux runner with xtool via ONEIOS_LINUX_IOS_RUNNER)."
+            exit 1
+          fi
+          printf 'IOS_SDK=%s\nIOS_TBD=%s\n' "$sdk" "$RUNNER_TEMP/no-ios-tbd" >> "$GITHUB_ENV"
+      - name: Restore cached Linux ld64 + libtapi iOS toolchain
+        id: ld64-cache
+        if: steps.xcode.outputs.used != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/ios-toolchain
+          key: ci-ios-toolchain-ld64-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
+      - name: Install Linux iOS cross-compile prerequisites
+        if: steps.xcode.outputs.used != 'true'
+        run: |
+          set -euo pipefail
+          . scripts/ios/clang-linux.sh
+          cc=
+          for cand in "${IOS_CLANG:-}" clang-23 clang-22 clang-21 clang-20 /usr/bin/clang clang; do
+            [ -n "$cand" ] || continue
+            if command -v "$cand" >/dev/null 2>&1 && ios_clang_supports_guest "$cand"; then
+              cc=$(command -v "$cand")
+              break
+            fi
+          done
+          need_pkgs=()
+          if [ -z "$cc" ]; then
+            if [ ! -f /etc/apt/sources.list.d/llvm-23.list ]; then
+              curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+                | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
+              echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+                | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+            fi
+            need_pkgs+=(clang-23)
+          fi
+          if [ ! -x "${IOS_LD:-out/ios-toolchain/cctools/bin/ld}" ]; then
+            need_pkgs+=(clang lld cmake ninja-build patchelf libssl-dev uuid-dev libxml2-dev libblocksruntime-dev pkg-config autoconf automake libtool zstd)
+          fi
+          if [ "${#need_pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${need_pkgs[@]}"
+          fi
+          if [ -z "$cc" ]; then
+            for cand in clang-23 clang-22 clang-21 clang-20 /usr/bin/clang clang; do
+              if command -v "$cand" >/dev/null 2>&1 && ios_clang_supports_guest "$cand"; then
+                cc=$(command -v "$cand")
+                break
+              fi
+            done
+          fi
+          [ -n "$cc" ] || { echo "::error::No Linux clang with arm64e-apple-ios27.0 and -fno-objc-msgsend-selector-stubs support was found."; exit 1; }
+          printf 'IOS_CLANG=%s\n' "$cc" >> "$GITHUB_ENV"
+      - name: Build Apple ld64 with libtapi for Linux on cache miss
+        if: steps.xcode.outputs.used != 'true' && steps.ld64-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ -x "${IOS_LD:-out/ios-toolchain/cctools/bin/ld}" ]; then
+            echo "Using preinstalled iOS ld64: ${IOS_LD:-out/ios-toolchain/cctools/bin/ld}"
+          else
+            scripts/setup/ios-toolchain.sh --ld
+          fi
+      - name: Cross-compile and verify the signed arm64e Reims guest on Linux
+        if: steps.xcode.outputs.used != 'true'
+        run: |
+          set -euo pipefail
+          "$ONEIOS_TOOL" build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
+          (
+            cd out/ikernel/guest
+            audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
+            app=Applications/OneiOS.app
+            sha256sum "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
+              "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
+              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
+          )
+          cd out/ikernel/guest/System/Library/Extensions
+          bundle=reims-graphics.bundle
+          grep -A1 '<key>CFBundleExecutable</key>' "$bundle/Info.plist" | grep -q '<string>reims-graphics</string>'
+          test -f "$bundle/wire-version-3"
+          IOS_DIR="$GITHUB_WORKSPACE/scripts/ios" "$ONEIOS_TOOL" ios macho-check --sdk "$bundle/reims-graphics"
+          sha256sum "$bundle/reims-graphics" "$bundle/Info.plist" "$bundle/wire-version-3" > reims.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ikernel-reims
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/reims-graphics
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/Info.plist
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/wire-version-3
+            out/ikernel/guest/System/Library/Extensions/reims.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ikernel-guest
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            out/ikernel/guest/guest.sha256
+            out/ikernel/guest/Applications/OneiOS.app/OneiOS
+            out/ikernel/guest/Applications/OneiOS.app/Info.plist
+            out/ikernel/guest/Applications/OneiOS.app/AppIcon60x60@2x.png
+            out/ikernel/guest/Applications/OneiOS.app/AppIcon60x60@3x.png
+            out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio
+            out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist
+            out/ikernel/guest/System/Library/MediaCapture/ISP.mediacapture
+            out/ikernel/guest/usr/libexec/idroid-dns
+            out/ikernel/guest/usr/libexec/ikernel-gpsd
+            out/ikernel/guest/usr/local/lib/liboneios-ultra-island.dylib
 
   linux-tool:
     needs: plan
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.fast_runner }}
     timeout-minutes: 20
     env:
       CARGO_INCREMENTAL: '0'
@@ -448,6 +700,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.fast_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -530,7 +783,7 @@ jobs:
   android-phone-tool:
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.heavy_runner }}
     timeout-minutes: 25
     env:
       CARGO_INCREMENTAL: '0'
@@ -540,11 +793,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.heavy_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.heavy_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -641,7 +896,7 @@ jobs:
   package-tests:
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
@@ -651,11 +906,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -747,7 +1004,7 @@ jobs:
   ikernel-android:
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.heavy_runner }}
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: '0'
@@ -756,11 +1013,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.heavy_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.heavy_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -915,7 +1174,7 @@ jobs:
   hosted-runtime:
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.heavy_runner }}
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
@@ -924,11 +1183,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.heavy_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
           key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
+        if: needs.plan.outputs.heavy_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
@@ -1021,6 +1282,7 @@ jobs:
     # crosvm (NDK, Rust 1.85.1), the edk2 firmware (gcc-aarch64-linux-gnu, nasm, iasl), the three GKI 6.6 host modules
     # and the gh-hugepage-reserve KernelSU module (the pinned Android DDK container). runtime-package puts them in
     # lib/gunyah with `build package --with-gunyah`. A main build keeps them in the cache, keyed by their inputs.
+    # Stay on GitHub-hosted ubuntu-24.04 so Docker is available whenever the host-files cache misses.
     needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
@@ -1129,7 +1391,7 @@ jobs:
   runtime-package:
     needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims]
     if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 120
     env:
       GH_TOKEN: ${{ github.token }}
@@ -1140,6 +1402,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
+        if: needs.plan.outputs.linux_runner == 'ubuntu-24.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: /usr/local/lib/android/sdk/ndk/28.2.13676358
@@ -1255,10 +1518,10 @@ jobs:
           sha256sum --strict -c guest.sha256
           (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
       - name: Explain guest cache seeding after a toolchain change
-        if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.guest_toolchain != needs.plan.outputs.guest_toolchain
+        if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.producer == 'xcode-27' && needs.reims.outputs.guest_toolchain != needs.plan.outputs.guest_toolchain
         run: echo "::notice::Guest files verified; not cached because the producer toolchain differs from the cache pin."
       - name: Save only verified guest files from a fresh main build
-        if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.guest_toolchain == needs.plan.outputs.guest_toolchain
+        if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.producer == 'xcode-27' && needs.reims.outputs.guest_toolchain == needs.plan.outputs.guest_toolchain
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -1318,7 +1581,7 @@ jobs:
   runtime:
     needs: [plan, package-tests, runtime-package]
     if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.fast_runner }}
     timeout-minutes: 5
     steps:
       - name: Require package tests and verified runtime artifacts
@@ -1333,7 +1596,7 @@ jobs:
   apk-build:
     needs: plan
     if: needs.plan.outputs.apk == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -1407,7 +1670,7 @@ jobs:
       # Android's /system/bin/sh is mksh, and it counts in 32 bits. The script tests (TestShell, OneiosScriptTest)
       # run under it too when it is installed.
       - name: mksh for the script tests
-        run: sudo apt-get install -y --no-install-recommends mksh || echo "::warning::mksh could not be installed; the script tests run under dash only"
+        run: command -v mksh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mksh; } || echo "::warning::mksh could not be installed; the script tests run under dash only"
       # The iOSOnAnd tracker key (report:write): without it the APK only offers "copy and open GitHub" and no report
       # or opt-in telemetry reaches the tracker (oneios-tool release refuses a keyless APK; CI warns).
       - name: Tracker key
@@ -1475,7 +1738,7 @@ jobs:
   apk-script-tests:
     needs: plan
     if: needs.plan.outputs.apk == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.shard < 5 && needs.plan.outputs.shard_a_runner || needs.plan.outputs.shard_b_runner }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1540,9 +1803,14 @@ jobs:
       - name: Shell test tools
         run: |
           set -euo pipefail
-          sudo apt-get install -y --no-install-recommends mksh
+          need=()
+          command -v mksh >/dev/null || need+=(mksh)
           if [ ! -x /usr/bin/busybox ] && [ ! -x /bin/busybox ]; then
-            sudo apt-get install -y --no-install-recommends busybox
+            need+=(busybox)
+          fi
+          if [ "${#need[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "${need[@]}"
           fi
           command -v dash
           command -v mksh
@@ -1568,7 +1836,7 @@ jobs:
   apk:
     needs: [plan, apk-build, apk-script-tests]
     if: always() && needs.plan.outputs.apk == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.fast_runner }}
     timeout-minutes: 3
     outputs:
       file: ${{ needs.apk-build.outputs.file }}

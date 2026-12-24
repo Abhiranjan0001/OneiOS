@@ -463,6 +463,26 @@ integrity and the return safeguards before launch and uses the Gunyah stage inst
    leaves wlan0 between networks, GRO off only costs receive speed); a clean stop of xnuhost does it itself.
 3. Checks that nothing of the session is left and One UI's vold, keystore2, surfaceflinger and SELinux mode
    are as they were at the switch, on the same boot. Then starts One UI's zygote in place.
+   - **shmem THP restore (2026-12-24, host-tested only, not phone-booted):** `shmem_restore` writes the saved
+     bare mode to `/sys/kernel/mm/transparent_hugepage/shmem_enabled` with the shell builtin `echo` (one
+     `write()` syscall rather than Toybox `printf`'s two writes that triggered `EINVAL` on the trailing
+     newline on Android 14, #503) and verifies the mode via readback before failing safe.
+   - **Display composer discovery and start/restart (2026-12-24, host-tested only, not phone-booted):**
+     `oneios_switch.sh` records the discovered composer service name in `control/base/composer` before stopping
+     it in `display=drm` takeover. `oneios_return.sh` checks `control/base/composer`, expanded known composer
+     service names (`vendor.qti.hardware.display.composer` first for S24 Ultra, plus `-service`, `hwcomposer-3`,
+     `hwcomposer-3-0`, `composer-hal-3-0`, `composer-3-0`), `control/base/props` and live `getprop` matching
+     `running|stopped|restarting`, and a `/vendor/etc/init/*.rc` fallback for `android.hardware.graphics.composer`
+     (#486, #514, #507, #505), using `ctl.start` when stopped and `ctl.restart` when running.
+   - **`audioserver` restart and Gate C deferral (2026-12-24, host-tested only, not phone-booted):** Gate B
+     records the old `audioserver` PID, uses `ctl.restart audioserver` when running (or `ctl.start` when
+     stopped) so vendor HAL `onrestart` hooks run, and verifies `init.svc.audioserver=running` with a fresh PID
+     before starting `zygote`. Gate B waits up to 10 s for `media.audio_policy` (preserving the immediate S24
+     Ultra / One UI fast path); on Android 16/17 ROMs where `audioserver` waits for `system_server`'s
+     `activity` service before registering binder services (#534, #510, #524), Gate B logs deferral while
+     `init.svc.audioserver=running` and Gate C enforces `wait_found media.audio_policy 30` and
+     `wait_found media.audio_flinger 10` after `system_server` starts (failing safe if still missing, or
+     immediately in Gate B if `audioserver` is not running).
 4. Any failed check: reboot (the failsafe). A reboot is always a correct way back.
 
 Independent host-side `getevent` readers watch Volume Up + Volume Down. A separate switch-side

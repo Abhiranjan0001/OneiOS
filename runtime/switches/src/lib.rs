@@ -536,6 +536,16 @@ pub const SWITCHES: &[Switch] = &[
              This does not change touch power or firmware settings. 0: do not forward wake events.",
         )
     },
+    Switch {
+        line: false,
+        ..text(
+            conf("touch-rotate", Kind::Choice(&["0", "90", "180", "270"]), "0", None),
+            "Input",
+            "Touchscreen rotation (iKernel)",
+            "Clockwise degrees (0, 90, 180, 270) applied to iKernel touchscreen coordinates when the digitizer axes \
+             are rotated relative to the iOS display. 0: no rotation (default).",
+        )
+    },
     text(
         conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
         "Input",
@@ -644,6 +654,34 @@ pub const SWITCHES: &[Switch] = &[
             "iKernel",
             "iKernel HDR scanout",
             "1: request negotiated BT.2020 PQ/HLG scanout on compatible DRM connectors. 0: SDR scanout (default).",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        auto: Some(
+            "Unset is off in iKernel; in hosted XNU Takeover it auto-enables on a physically matched Galaxy S24 Ultra \
+             or S25 Ultra.",
+        ),
+        ..text(
+            conf("native-cellular", BOOL, "0", None),
+            "Cellular",
+            "Native cellular baseband",
+            "1: enable the native Qualcomm QMUX/QRTR baseband bridge in Takeover (required to opt in under iKernel; \
+             re-run sync-v54 after changing). 0: disable native cellular (overrides s26-cellular=1). Unset: off in \
+             iKernel; automatic on matched S24/S25 Ultra hosted XNU.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            conf("s26-cellular", BOOL, "0", None),
+            "Cellular",
+            "Galaxy S26 Ultra: native cellular",
+            "Experimental, Takeover only on SM-S948B (m3q / SM8850): opt in to the native baseband bridge (re-run \
+             sync-v54 after changing). 0: off (default). Explicit native-cellular=0 always wins; other devices ignore \
+             this switch.",
         )
     },
     Switch {
@@ -1167,8 +1205,6 @@ pub const KEYS: &[Key] = &[
     flag("cpu-pin-core-ctl"),
     flag("wifi-cell-if-no-wifi"),
     flag("cell-iradio"),
-    flag("native-cellular"),
-    flag("s26-cellular"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
@@ -1534,6 +1570,26 @@ mod tests {
         assert!(!compat.line);
         assert!(check(&compat.rule(), "0").is_ok() && check(&compat.rule(), "1").is_ok());
         assert!(check(&compat.rule(), "yes").is_err() && check(&compat.rule(), "2").is_err());
+    }
+
+    #[test]
+    fn cellular_switches_are_opt_in_conf_booleans() {
+        for name in ["native-cellular", "s26-cellular"] {
+            let s = switch(name).unwrap_or_else(|| panic!("{name} missing from SWITCHES"));
+            assert_eq!(s.place, Place::Conf);
+            assert_eq!(s.default, "0");
+            assert_eq!(s.group, "Cellular");
+            assert!(!s.line);
+            assert!(key_named(name).is_none());
+            let rule = s.rule();
+            assert_eq!(rule.kind, RuleKind::Bool);
+            for ok in ["0", "1", "yes", "no", "true", "false"] {
+                assert!(check(&rule, ok).is_ok(), "{name}={ok}");
+            }
+            assert!(check(&rule, "auto").is_err(), "{name}=auto");
+            assert!(check(&rule, "2").is_err(), "{name}=2");
+        }
+        assert!(switch("native-cellular").unwrap().auto.is_some());
     }
 
     #[test]

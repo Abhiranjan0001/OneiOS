@@ -11,6 +11,21 @@
 # The output is not signed: `oneios-tool ios sign` signs it and prints its CDHash.
 IOS_DIR=$(dirname "$(readlink -f "$0")")
 . "$IOS_DIR/env.sh" || exit 1
-case "$(basename "$0")" in *++) cc=$IOS_CLANG++ ;; *) cc=$IOS_CLANG ;; esac
+case "$(basename "$0")" in
+  *++)
+    if [ -n "${IOS_CLANGXX:-}" ]; then
+      cc=$IOS_CLANGXX
+    else
+      case "$IOS_CLANG" in
+        *clang-[0-9]*)
+          cc=$(printf '%s\n' "$IOS_CLANG" | sed 's|clang-\([0-9][0-9.]*\)$|clang++-\1|')
+          [ -x "$cc" ] || command -v "$cc" >/dev/null 2>&1 || cc=${IOS_CLANG}++
+          ;;
+        *) cc=${IOS_CLANG}++ ;;
+      esac
+    fi
+    ;;
+  *) cc=$IOS_CLANG ;;
+esac
 exec "$cc" -target "$IOS_TARGET" -isysroot "$IOS_SDK" --ld-path="$IOS_DIR/ios-ld" ${IOS_LD_VERSION:+-mlinker-version="$IOS_LD_VERSION"} \
   -Qunused-arguments "$@"
