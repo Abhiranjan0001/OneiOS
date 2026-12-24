@@ -4139,6 +4139,8 @@ impl Config {
             "ikernel-features" => self.ikernel.features.clone(),
             "ikernel-realtime" => on(self.ikernel.realtime),
             "ikernel-hdr" => on(self.ikernel.hdr),
+            "native-cellular" => on(self.native_cellular.unwrap_or(false)),
+            "s26-cellular" => on(self.s26_cellular),
             "ikernel-os" => self.ikernel.os.as_str().to_string(),
             "ikernel-panel" => self.ikernel.panel.map_or_else(|| "auto".to_string(), |(w, h)| format!("{w}x{h}")),
             "ikernel-input" => self.ikernel.input.as_str().to_string(),

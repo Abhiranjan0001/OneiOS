@@ -4267,8 +4267,15 @@ fn ikernel_engine_has_no_ram_block_and_no_caps() {
 fn s26_cellular_is_explicit_and_master_off_wins() {
     let mut config = Config::new();
     assert!(!config.s26_cellular);
+    assert_eq!(config.switch_value("s26-cellular").as_deref(), Some("0"));
+    assert_eq!(config.switch_value("native-cellular").as_deref(), Some("0"));
     args(&mut config, &["--set", "s26-cellular=1"]).unwrap();
     assert!(config.s26_cellular);
+    assert_eq!(config.switch_value("s26-cellular").as_deref(), Some("1"));
+    assert!(config.set("native-cellular", "1").is_ok());
+    assert_eq!(config.switch_value("native-cellular").as_deref(), Some("1"));
+    assert!(config.set("native-cellular", "0").is_ok());
+    assert_eq!(config.switch_value("native-cellular").as_deref(), Some("0"));
     assert!(config.set("s26-cellular", "maybe").is_err());
     assert!(!Config::new().s26_cellular);
     for native in [None, Some(true), Some(false)] {
