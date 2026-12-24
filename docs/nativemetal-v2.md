@@ -969,3 +969,17 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   test `the_v2_compositor_gets_the_compressed_framebuffer_unless_turned_off`). Off switch:
   `ikernel-native-metal-env=NM_V2_PANEL_UBWC=0`. Booted with no env setting (pulls-p18-default): the panel copy 650-659 us
   (compressed), drags 47/100/95 fps, flings 73/97/72, no kgsl faults.
+
+### iKernel: a guest close no longer trips Android's fd ownership check (2026-12-24)
+
+- A boot (pulls-p19-frames) ended 10 s after unlock: `fdsan: attempted to close file descriptor 26, expected to be
+  unowned, actually owned by DIR*`, then `launchd ended (signal 6)` and the session closed (the way back to One UI
+  worked). Guest `close`, `close_nocancel` and `guarded_close_np` went through bionic's `close`, which aborts the
+  process when the number belongs to a `DIR`, a `FILE` or a Rust `File` of ours; Darwin has no such rule, and iOS
+  closes by number (for one, a forked child closing what it inherited while a parent thread was reading a directory).
+- Fix: `guest_close` in `runtime/ikernel/src/bsd.rs` makes the Linux system call itself. Host-tested: runtime/ikernel
+  717 passed.
+- Frame log of a drag (pulls-p20-frames, `ikernel-log=frames`; each entry is ms since the last SwapEnd + ms to the
+  glass): most frames `8+1`/`9+2` (120 Hz); the late ones are `16+2`/`17+1`, a whole missed vsync before SwapEnd with
+  the glass 1-2 ms after, so they come from iOS's CPU side (the compositor or SpringBoard), not the GPU or the panel
+  copy. Seconds with heavy frames show `<` (queued behind the previous frame) and 6-15 ms to the glass.

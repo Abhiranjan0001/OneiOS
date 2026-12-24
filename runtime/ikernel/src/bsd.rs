@@ -65,6 +65,15 @@ fn host(r: impl HostRet) -> Sys {
     }
 }
 
+/// A guest close(2): the Linux system call itself, not bionic's close. bionic checks fd ownership (fdsan) and aborts
+/// the process when an fd owned by a DIR, a FILE or a Rust File is closed by number; Darwin has no such rule, and
+/// iOS closes by number (a forked child closing everything it inherited while a parent thread was reading a
+/// directory: the Tab S9, 2026-12-24, launchd aborted with fdsan on fd 26 owned by a DIR and the session ended).
+fn guest_close(fd: c_int) -> Sys {
+    // SAFETY: a plain system call on a number; nothing of ours is freed here.
+    host(unsafe { libc::syscall(libc::SYS_close, fd) } as c_int)
+}
+
 #[inline]
 fn written(fd: c_int, bytes: isize) -> Sys {
     if bytes > 0 {
@@ -2437,7 +2446,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 if fd >= 0 {
                     bsd_fs::revision::closed(fd);
                 }
-                host(close(fd))
+                guest_close(fd)
             };
             bsd_net::net_lo_closed(lo);
             r
