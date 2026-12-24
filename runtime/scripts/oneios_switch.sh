@@ -824,6 +824,18 @@ engine_select() {
         xnu|ikernel|gunyah) ;;
         *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu, ikernel or gunyah" ;;
     esac
+    # No engine= from the app or xnuhost.conf: iKernel on every phone (owner decision 2026-12-25, #529), when the
+    # staged runtime has bin/ikernel and the image is not the A56's iOS 16.5 (20F66). An explicit engine=xnu (or the
+    # app's pick) always wins; Gunyah stays an explicit opt-in.
+    if [ "$ENGINE_FROM" = default ] && [ "$AUTOMATIC" != 1 ]; then
+        if [ "${I_BUILD:-}" = 20F66 ]; then
+            ENGINE_FROM="default (iOS 16.5 image: xnu)"
+        elif [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ]; then
+            ENGINE=ikernel ENGINE_FROM="default (iKernel on every phone; set engine=xnu to keep Hosted XNU)"
+        else
+            ENGINE_FROM="default (the staged runtime ${R_VERSION:-?} has no bin/ikernel: xnu)"
+        fi
+    fi
     if [ "$AUTOMATIC" = 1 ]; then
         if [ "$ENGINE_FROM" = default ]; then
             ENGINE=ikernel ENGINE_FROM="automatic profile"

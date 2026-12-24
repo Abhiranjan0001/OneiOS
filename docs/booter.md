@@ -2831,7 +2831,7 @@ an older dispatch source leaves the replacement subscribed. See the
 [Boot 45 playback investigation](port-handoff/boot45-playback.md) for validation,
 remaining limits and the stopped-root file test.
 
-`engine=xnu|ikernel` (default `xnu`; `--mode ikernel` is the same as `--set engine=ikernel` and keeps `mode=takeover`,
+`engine=xnu|ikernel` (xnuhost's own default `xnu`; the OneOS switch, `oneios_switch.sh`, picks `ikernel` on every phone when neither the app nor an `xnuhost.conf` names an engine and the staged runtime has `bin/ikernel` (not for the A56's iOS 16.5 `20F66` image; owner decision 2026-12-25, #529), so set `engine=xnu` to keep Hosted XNU; `--mode ikernel` is the same as `--set engine=ikernel` and keeps `mode=takeover`,
 the OneOS session; `runtime=` stays the runtime folder) chooses what runs iOS. With `ikernel`, xnuhost starts the
 ikernel executable (a separate GPL program, `runtime/ikernel`) as an ordinary child and is its driver bridge and
 session supervisor (`runtime/xnuhost/src/ikernel_host/`, design in `docs/native-runtime.md`). Nothing of the hosted
