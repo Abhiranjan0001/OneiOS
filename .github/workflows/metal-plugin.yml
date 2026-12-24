@@ -84,8 +84,36 @@ jobs:
           rust_build=$(rustc +stable --version | awk '{ print substr($3, 2) }')
           [[ $rust_build =~ ^[0-9a-f]{9}$ ]]
           echo "guest_toolchain=$xcode_build-$sdk_build-$rust_build" >> "$GITHUB_OUTPUT"
+          echo "sdk_build=$sdk_build" >> "$GITHUB_OUTPUT"
           echo "GUEST_TOOLCHAIN=$xcode_build-$sdk_build-$rust_build" >> "$GITHUB_ENV"
           echo "REIMS_TOOLCHAIN_KEY=$xcode_build-$sdk_build" >> "$GITHUB_ENV"
+      - name: Check private Actions cache for the Linux fallback iPhoneOS SDK
+        id: ios-sdk-cache
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-ios-sdk
+          key: ci-ios-sdk-v1-${{ steps.toolchain.outputs.sdk_build }}
+          lookup-only: true
+      - name: Pack iPhoneOS SDK for private Actions Linux cross-compile cache
+        id: ios-sdk-pack
+        if: github.ref == 'refs/heads/main' && steps.ios-sdk-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          sdk_real=$(cd "$sdk" && pwd -P)
+          mkdir -p "$RUNNER_TEMP/ci-ios-sdk"
+          COPYFILE_DISABLE=1 tar -C "$(dirname "$sdk_real")" -czf "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" "$(basename "$sdk_real")"
+          ls -lh "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz"
+      - name: Save iPhoneOS SDK to private Actions cache (never an artifact or release)
+        if: github.ref == 'refs/heads/main' && steps.ios-sdk-cache.outputs.cache-hit != 'true' && steps.ios-sdk-pack.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-ios-sdk
+          key: ci-ios-sdk-v1-${{ steps.toolchain.outputs.sdk_build }}
       - name: Reuse compiled Cargo inputs for the Reims builder
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

@@ -1274,15 +1274,17 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   with a 30-second runner-acquisition timeout. If `xcode-27` acquires the job within 30 seconds and succeeds, the Rust
   builder uses Xcode to compile the native guest and signs the Mach-O ad hoc; the job checks `CFBundleExecutable`,
   arm64e and the wire marker, runs `codesign --verify` on a standalone copy, and forwards `ikernel-reims` and
-  `ikernel-guest` (plus `guest_toolchain` for main cache seeding). The SDK stays on macOS.
-  If `xcode-27` does not acquire the job within 30 seconds and a Linux iPhoneOS SDK is configured (the queued macOS
-  run is cancelled immediately), or if the macOS run fails, `reims` falls back directly on Linux (when no Linux SDK is
-  configured yet, it keeps waiting for `xcode-27` instead of cancelling only to fail on a missing SDK): it reuses
+  `ikernel-guest` (plus `guest_toolchain` for main cache seeding). On `main`, the `xcode-27` job also seeds
+  `iPhoneOS*.sdk` into private GitHub Actions cache (`ci-ios-sdk-v1-<sdk_build>`) so subsequent runs can fall back to
+  Linux cross-compilation without ever committing SDK files to git, uploading them as workflow artifacts, or shipping
+  them in releases.
+  If `xcode-27` does not acquire the job within 30 seconds and a Linux iPhoneOS SDK is available (from the private
+  `ci-ios-sdk-v1-*` Actions cache, `xtool` on a self-hosted Linux runner, `vars.ONEIOS_IOS_SDK_DIR`, or private
+  `secrets.ONEIOS_IOS_SDK_URL`), the queued macOS run is cancelled immediately and `reims` falls back directly on Linux
+  (if no SDK is cached or configured yet, it waits for `xcode-27` once to seed the cache). On Linux it reuses
   `linux-tool`'s `oneios-tool`, caches Apple `ld64` + `libtapi` from `scripts/setup/ios-toolchain.sh --ld`, and
-  cross-compiles and ad-hoc signs the same `arm64e` Reims bundle and V54 guest helpers using a configured Linux
-  iPhoneOS SDK (`xtool` on a self-hosted Linux runner, `vars.ONEIOS_IOS_SDK_DIR`, or private
-  `secrets.ONEIOS_IOS_SDK_URL` with optional `secrets.ONEIOS_IOS_SDK_SHA256`), verifying `arm64e` Mach-O linkage via
-  `oneios-tool ios macho-check --sdk`. It never copies Apple's SDK off macOS or commits SDK files to git or releases.
+  cross-compiles and ad-hoc signs the same `arm64e` Reims bundle and V54 guest helpers, verifying `arm64e` Mach-O
+  linkage via `oneios-tool ios macho-check --sdk`.
   Ubuntu verifies those hashes after download and again in the unpacked runtime. The native packager restricts the
   five guest paths and verifies the Mach-O types, ad hoc signing identities and service markers. The pinned hosted
   seed excludes Reims.

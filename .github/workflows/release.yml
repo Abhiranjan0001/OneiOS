@@ -441,6 +441,15 @@ jobs:
       producer: ${{ steps.xcode.outputs.used == 'true' && 'xcode-27' || 'linux' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore private Actions-cached iPhoneOS SDK for Linux fallback
+        id: ios-sdk-cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-ios-sdk
+          key: ci-ios-sdk-v1-24A94232
+          restore-keys: |
+            ci-ios-sdk-v1-
       - name: Try xcode-27 guest build (30s acquisition timeout)
         id: xcode
         env:
@@ -456,7 +465,7 @@ jobs:
         run: |
           set -euo pipefail
           linux_sdk=false
-          if [ "$HAS_IOS_SDK_URL" = true ]; then
+          if [ -s "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" ] || [ "$HAS_IOS_SDK_URL" = true ]; then
             linux_sdk=true
           else
             for root in "${IOS_SDK:-}" "${IOS_SDK_DIR_VAR:-}" \
@@ -513,6 +522,12 @@ jobs:
               break
             fi
           done
+          if [ -z "$sdk" ] && [ -s "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" ]; then
+            dst="$RUNNER_TEMP/ios-sdk"
+            mkdir -p "$dst"
+            tar -xzf "$RUNNER_TEMP/ci-ios-sdk/iPhoneOS.sdk.tar.gz" -C "$dst"
+            sdk=$(find_sdk "$dst") || { echo "::error::Cached ci-ios-sdk archive did not contain an iPhoneOS*.sdk with usr/include/stdio.h."; exit 1; }
+          fi
           if [ -z "$sdk" ] && [ -n "$IOS_SDK_URL" ]; then
             dst="$RUNNER_TEMP/ios-sdk"
             mkdir -p "$dst"
