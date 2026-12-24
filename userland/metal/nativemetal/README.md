@@ -191,6 +191,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 49. `0049-pm4-a740-turned-copy-into-compressed-framebuffer.patch`: with `NM_V2_PANEL_UBWC=1`, the A2D-turned copy
    that brings landscape frames out of the shadow (0025) may write a UBWC 4 target; 0048's compressed framebuffer
    otherwise froze the panel on the last portrait frame in landscape (pulls-p12-ubwc).
+50. `0050-metal-plan-turned-copy-into-compressed-framebuffer.patch`: 0049 was not enough: V2's planner refused the
+   turned copy into a UBWC target before the emitter saw it (iOS log, pulls-p15-ubwc-land: `BlitCopyTexture rotate=3
+   ... dst=(lay=1 1600x2560)`), and compared a UBWC target's size unturned. Both take the turn, under the same switch.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

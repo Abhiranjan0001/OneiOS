@@ -1,0 +1,67 @@
+From 4f86a9a0ca74bd143f5662ce7a816cf7acc93590 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 18:34:27 +0530
+Subject: [PATCH] metal-plan: plan the turned copy into the compressed iPadOS
+ framebuffer (NM_V2_PANEL_UBWC=1)
+
+The planner refused a turned BlitCopyTexture into any non-LINEAR target before the emitter (0049) saw it, and its
+full-surface rule for UBWC targets compared the unturned size. Both take the turn now; the emitter sizes a UBWC
+target without explicit metadata by its turned shape.
+---
+ cpp/pm4-a740/src/emitter.cpp         |  6 ++++--
+ rust/metal-plan/src/batch_builder.rs | 14 ++++++++++----
+ 2 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 148b810..b47d9a9 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -10236,8 +10236,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(.pitch = ex_cu.dst_flag_pitch,
+                                                             .array_pitch = ex_cu.dst_flag_layer_size >> 2u).value);
+                     } else {
+-                        st = nm_a740_validate_ubwc4_surface(
+-                            dst_va, 0u, 0u, width, height, dst_stride, dst_fmt, 1u, 1u, 1u, &dst_ubwc_layout);
++                        // The destination is height x width after an odd turn.
++                        st = nm_a740_validate_ubwc4_surface(dst_va, 0u, 0u, (copy_rot & 1u) ? height : width,
++                                                            (copy_rot & 1u) ? width : height, dst_stride, dst_fmt, 1u,
++                                                            1u, 1u, &dst_ubwc_layout);
+                         if (st != NM_EMIT_OK) return st;
+                         for (uint32_t r = 0; r < cmd.resource_count; ++r) {
+                             const auto &res = resources[cmd.resource_start + r];
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 5cd6834..2abb8f9 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -8217,10 +8217,16 @@ impl CommandPlan {
+                     let src_desc = resources[src_idx as usize];
+                     let dst_desc = resources[dst_idx as usize];
+                     // A turned copy fills the whole destination, height x width for odd turns, from a LINEAR or
+-                    // tiled source into a LINEAR destination (a display surface).
++                    // tiled source into a LINEAR destination (a display surface), or a UBWC 4 one: the iPadOS compositor's
++                    // framebuffer compressed in place for the OneiOS panel copy (NM_V2_PANEL_UBWC=1).
++                    let (dw, dh) = if rotate & 1 != 0 { (height, width) } else { (width, height) };
+                     if rotate != 0 {
+-                        let (dw, dh) = if rotate & 1 != 0 { (height, width) } else { (width, height) };
+-                        if dst_desc.layout != native_metal_schema::ImageLayout::Linear as u16
++                        static TURN_INTO_UBWC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                        let into_ubwc = *TURN_INTO_UBWC
++                            .get_or_init(|| std::env::var("NM_V2_PANEL_UBWC").is_ok_and(|v| v.starts_with('1')));
++                        let layout_ok = dst_desc.layout == native_metal_schema::ImageLayout::Linear as u16
++                            || (into_ubwc && dst_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16);
++                        if !layout_ok
+                             || dst_desc.width != dw
+                             || dst_desc.height != dh
+                             || src_desc.width != width
+@@ -8241,7 +8247,7 @@ impl CommandPlan {
+                     if (src_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+                         && (width != src_desc.width || height != src_desc.height))
+                         || (dst_desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+-                            && (width != dst_desc.width || height != dst_desc.height))
++                            && (dw != dst_desc.width || dh != dst_desc.height))
+                     {
+                         note_reject_detail(format!(
+                             "BlitCopyTexture ubwc subrect copy={}x{} src=(lay={} {}x{} fmt={}) dst=(lay={} {}x{} fmt={})",
+-- 
+2.56.1.windows.2
+
