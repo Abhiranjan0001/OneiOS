@@ -179,6 +179,8 @@ pub const IKERNEL_FEATURES: &[&str] = &[
     "-tsd-reads",
     "frame-hint",
     "-frame-hint",
+    "copy-first",
+    "-copy-first",
 ];
 
 /// The switches, in the order of xnuhost's `switches:` line (takeover-stops, which the line does not have, after
@@ -634,7 +636,8 @@ pub const SWITCHES: &[Switch] = &[
             "iKernel",
             "iDroid features",
             "Comma-separated iDroid features to disable (-name) or re-enable (name): port-limit, fault-handlers, \
-             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint. \
+             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint, \
+             copy-first. \
              Empty leaves every feature on by default.",
         )
     },

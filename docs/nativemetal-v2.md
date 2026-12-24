@@ -834,3 +834,8 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   swipes): backboardd and SpringBoard kept their pids, no GPU fault or hang in the kernel log, no crash, no failed
   submission, no GPU-write wait timed out, 36,748 frames to the panel. SwapBegin's pacing watchdog (two vblanks)
   fired 0-4 times a second: the swap thread held a swap past 16.7 ms, which is the slow present above.
+- iKernel `copy-first` (`ikernel-features`, on by default, `-copy-first` turns it off): while the host has not
+  finished copying a swap backboardd ended, backboardd's next GPU submission waits for it, 20 ms at most, so the GPU
+  runs frame N, copy N, frame N+1 rather than putting the copy behind frame N+1. Host test:
+  `copy_first_waits_for_the_pending_copies_and_no_longer_than_its_bound` (iKernel, 717 passed). The `framebuffer:`
+  line counts its waits.
