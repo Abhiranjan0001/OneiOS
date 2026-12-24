@@ -70,6 +70,7 @@ pub const NETDEV_BACKLOG_MIN: u64 = 4096;
 /// unlinked immediately on start and again on `NetUplink::stop` / `Drop` without ever reading them.
 const SCRATCH_CRED_FILES: [&str; 4] =
     ["WifiConfigStore.xml", "WifiConfigStore-legacy.xml", "wpa_supplicant.conf", "host-wifi-snapshot"];
+const PDN_DNS_STATE_NAME: &str = "pdn-dns.state";
 
 // Generic netlink / nl80211 constants (<linux/netlink.h>, <linux/genetlink.h>, <linux/nl80211.h>).
 const NETLINK_GENERIC: i32 = 16;
@@ -238,6 +239,10 @@ impl NetUplink {
         }
 
         let scratch_trimmed = scratch.trim_end_matches('/');
+        if let Err(e) = clear_pdn_dns_state(scratch_trimmed) {
+            loge!("ikernel: net uplink: cannot clear stale PDN DNS state: {e}");
+            return None;
+        }
         let mut restore = RestorePlan {
             scratch: scratch_trimmed.to_owned(),
             resolv_conf: format!("{scratch_trimmed}/resolv.conf"),
@@ -1280,6 +1285,57 @@ fn getprop_ipv4(name: &str) -> Option<Ipv4Addr> {
 
 fn collect_android_dns_props(names: &[&str]) -> Vec<Ipv4Addr> {
     names.iter().filter_map(|n| getprop_ipv4(n)).collect()
+}
+
+/// Removes a prior session's modem DNS record before this session can publish its own.
+fn clear_pdn_dns_state(scratch: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(format!("{}/{PDN_DNS_STATE_NAME}", scratch.trim_end_matches('/'))) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads a sidecar only when its interface and address identify the currently discovered cellular bearer.
+/// A malformed record is ignored as a whole; absent DNS fields are valid and provide no override.
+fn parse_pdn_dns_state(text: &str, ifname: &str, ip: Ipv4Addr) -> Option<Vec<Ipv4Addr>> {
+    let mut recorded_ifname = None;
+    let mut recorded_ip = None;
+    let mut dns = Vec::new();
+    let mut seen_dns1 = false;
+    let mut seen_dns2 = false;
+
+    for line in text.lines() {
+        let (key, value) = line.split_once('=')?;
+        if value.is_empty() {
+            return None;
+        }
+        match key {
+            "ifname" if recorded_ifname.is_none() => recorded_ifname = Some(value),
+            "ipv4" if recorded_ip.is_none() => recorded_ip = Some(value.parse::<Ipv4Addr>().ok()?),
+            "dns1" if !seen_dns1 => {
+                seen_dns1 = true;
+                dns.push(value.parse::<Ipv4Addr>().ok().filter(|ip| is_usable_dns(*ip))?);
+            }
+            "dns2" if !seen_dns2 => {
+                seen_dns2 = true;
+                dns.push(value.parse::<Ipv4Addr>().ok().filter(|ip| is_usable_dns(*ip))?);
+            }
+            _ => return None,
+        }
+    }
+
+    (recorded_ifname == Some(ifname) && recorded_ip == Some(ip)).then_some(dns)
+}
+
+/// Overrides discovered cellular DNS only with a valid, matching active-PDN record.
+fn apply_pdn_dns_state(cell: &mut Option<InterfaceLink>, text: &str) -> bool {
+    let Some(link) = cell.as_mut() else { return false };
+    let Some(dns) = parse_pdn_dns_state(text, &link.ifname, link.ip) else {
+        return false;
+    };
+    link.dns = dns;
+    true
 }
 
 /// Unlinks any copied host Wi-Fi credential/snapshot files from `scratch`. Safe and idempotent.
@@ -4102,8 +4158,12 @@ impl RealRadio {
 
     /// Rebuilds the route plan with `wifi` (and the cellular link as it is now) and writes table 208 and the files.
     fn replan(&mut self, wifi: Option<InterfaceLink>) {
-        let cell = discover_cellular_link();
-        let plan = build_route_plan(wifi, cell, &self.extra_dns);
+        let mut cell = discover_cellular_link();
+        let state_path = format!("{}/{PDN_DNS_STATE_NAME}", self.restore.scratch);
+        let pdn_dns_authoritative =
+            std::fs::read_to_string(state_path).is_ok_and(|state| apply_pdn_dns_state(&mut cell, &state));
+        let extra_dns = if pdn_dns_authoritative { &[][..] } else { &self.extra_dns };
+        let plan = build_route_plan(wifi, cell, extra_dns);
         if plan.wifi.is_some() || plan.cell.is_some() {
             if apply_route_plan(&plan) {
                 self.restore.installed_rule_v4 = true;
@@ -4475,6 +4535,77 @@ mod tests {
         assert!(plan_ip6_commands(&cell_only).is_empty());
     }
 
+    #[test]
+    fn pdn_dns_sidecar_tracks_cell_only_transitions_without_overriding_wifi() {
+        let cell = InterfaceLink {
+            ifname: "rmnet_data7".into(),
+            ip: Ipv4Addr::new(10, 42, 0, 5),
+            prefix: 30,
+            netmask: Ipv4Addr::new(255, 255, 255, 252),
+            gateway: None,
+            mac: None,
+            mtu: 1420,
+            dns: Vec::new(),
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        let modem_dns = Ipv4Addr::new(10, 42, 0, 1);
+        let sidecar = format!("ifname=rmnet_data7\nipv4=10.42.0.5\ndns1={modem_dns}\n");
+
+        let mut current_cell = Some(cell.clone());
+        assert!(apply_pdn_dns_state(&mut current_cell, &sidecar));
+        assert_eq!(build_route_plan(None, current_cell, &[]).dns, vec![modem_dns]);
+
+        let wifi_dns = Ipv4Addr::new(192, 168, 1, 1);
+        let wifi = InterfaceLink { dns: vec![wifi_dns], ..cell.clone() };
+        let mut current_cell = Some(cell.clone());
+        assert!(apply_pdn_dns_state(&mut current_cell, &sidecar));
+        assert_eq!(build_route_plan(Some(wifi), current_cell, &[]).dns, vec![wifi_dns]);
+
+        let mut current_cell = Some(cell);
+        assert!(apply_pdn_dns_state(&mut current_cell, &sidecar));
+        assert_eq!(build_route_plan(None, current_cell, &[]).dns, vec![modem_dns]);
+    }
+
+    #[test]
+    fn pdn_dns_sidecar_rejects_unrelated_malformed_or_mismatched_records() {
+        let link = InterfaceLink {
+            ifname: "rmnet_data7".into(),
+            ip: Ipv4Addr::new(10, 42, 0, 5),
+            prefix: 30,
+            netmask: Ipv4Addr::new(255, 255, 255, 252),
+            gateway: None,
+            mac: None,
+            mtu: 1420,
+            dns: Vec::new(),
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        let invalid_records = [
+            "ifname=rmnet_data6\nipv4=10.42.0.5\ndns1=10.42.0.1\n",
+            "ifname=rmnet_data7\nipv4=10.42.0.6\ndns1=10.42.0.1\n",
+            "ifname=rmnet_data7\nipv4=10.42.0.5\ndns1=not-an-ip\n",
+            "ifname=rmnet_data7\nipv4=10.42.0.5\ndns1=127.0.0.1\n",
+            "ifname=rmnet_data7\nipv4=10.42.0.5\ndns1=10.42.0.1\ndns1=10.42.0.2\n",
+            "ifname=rmnet_data7\nipv4=10.42.0.5\nother=10.42.0.1\n",
+        ];
+        for record in invalid_records {
+            let mut cell = Some(link.clone());
+            assert!(!apply_pdn_dns_state(&mut cell, record));
+            assert!(cell.unwrap().dns.is_empty());
+        }
+
+        let matching_without_dns = "ifname=rmnet_data7\nipv4=10.42.0.5\n";
+        let mut cell = Some(InterfaceLink { dns: vec![Ipv4Addr::new(10, 42, 0, 53)], ..link });
+        assert!(apply_pdn_dns_state(&mut cell, matching_without_dns));
+        assert!(cell.unwrap().dns.is_empty());
+    }
     #[test]
     fn dhcp_frame_round_trip_extracts_lease_and_dns() {
         let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];

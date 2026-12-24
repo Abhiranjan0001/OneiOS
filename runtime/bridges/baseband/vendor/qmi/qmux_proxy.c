@@ -32,6 +32,7 @@ enum { SVC_PDC = 0x24, PDC_ACTIVATE_CONFIG = 0x27 };
 #define WMS_SEND_ACK 0x37
 #define WMS_ERR_ACK_NOT_SENT 0x54    // the modem already has the acknowledgement of that message
 #define WDS_START_NETWORK_INTERFACE 0x20
+#define WDS_LTE_ATTACH_PARAMS_INDICATION 0x00c6
 #define WDS_ERR_CALL_FAILED 0x000e   // IMS PDN already held by host imsd
 #define VOICE_DIAL_CALL 0x20
 #define VOICE_ERR_CS_UNSUPPORTED 0x005a // CS voice dial refused on VoNR/IMS-only carriers (ril.cs_svc=0)
@@ -105,6 +106,8 @@ struct qmux_proxy {
   unsigned dropped;
   uint8_t ctl_txn;
   FILE *trace;
+  unsigned wds_metadata_count;
+  unsigned pdn_diagnostic_count;
   uint8_t mbuf[QMI_BUF];
   // Frames for the guest wait here and leave from the reader thread with `mu` released. to_guest takes the bridge device's
   // lock, and the guest's writes arrive with that lock held and then take `mu`: sending under `mu` deadlocked the two as soon
@@ -200,8 +203,47 @@ static const char *svc_name(unsigned s, char *buf, size_t n)
   return buf;
 }
 
+static bool wds_metadata_message(qmux_proxy *p, const uint8_t *f, size_t n, qmi_msg *m)
+{
+  if (!p->cfg.wds_metadata_log || p->wds_metadata_count >= 128 || n < 6 + QMI_HEADER || f[4] != QMI_SVC_WDS) return false;
+  if (!qmi_parse(f + 6, n - 6, m)) return false;
+  switch (m->msg) {
+    case WDS_START_NETWORK_INTERFACE:
+    case 0xaf:
+    case WDS_BIND_MUX_DATA_PORT:
+      return m->type == QMI_REQUEST || m->type == QMI_RESPONSE;
+    default:
+      return false;
+  }
+}
+
+// Trace only the WDS operations needed to diagnose Internet setup. Never format TLVs.
+static void trace_wds_metadata(qmux_proxy *p, char dir, const uint8_t *f, size_t n, const char *note)
+{
+  qmi_msg m;
+  if (!wds_metadata_message(p, f, n, &m)) return;
+  const char *origin = note && strncmp(note, "proxy bind", 10) == 0 ? "proxy" : "guest";
+  if (m.type == QMI_RESPONSE) {
+    uint16_t result, error;
+    if (qmi_result(&m, &result, &error))
+      fprintf(p->cfg.wds_metadata_log, "oneios-wds: iface=%u %c %s msg=0x%04x result=%u error=0x%04x\n",
+              p->cfg.wds_metadata_interface, dir, origin, m.msg, result, error);
+    else
+      fprintf(p->cfg.wds_metadata_log, "oneios-wds: iface=%u %c %s msg=0x%04x result=missing\n",
+              p->cfg.wds_metadata_interface, dir, origin, m.msg);
+  } else {
+    fprintf(p->cfg.wds_metadata_log, "oneios-wds: iface=%u %c %s msg=0x%04x request\n",
+            p->cfg.wds_metadata_interface, dir, origin, m.msg);
+  }
+  if (++p->wds_metadata_count == 128)
+    fprintf(p->cfg.wds_metadata_log, "oneios-wds: iface=%u metadata limit reached\n", p->cfg.wds_metadata_interface);
+  fflush(p->cfg.wds_metadata_log);
+}
+
+
 static void trace_frame(qmux_proxy *p, char dir, const uint8_t *f, size_t n, const char *note)
 {
+  trace_wds_metadata(p, dir, f, n, note);
   if (!p->cfg.log && !p->trace) return;
   if (n < 6) return;
   unsigned svc = f[4], cid = f[5];
@@ -933,6 +975,14 @@ static const char *vonr_ims_note(unsigned service, const uint8_t *d, size_t n)
   return NULL;
 }
 
+// Bounded metadata only: never print QMI payloads, APNs or subscriber identifiers.
+static bool pdn_diagnostic_allowed(qmux_proxy *p)
+{
+  if (!p->cfg.pdn || p->pdn_diagnostic_count >= 64) return false;
+  if (++p->pdn_diagnostic_count == 64) fprintf(stderr, "qmux: pdn diagnostics limit reached\n");
+  return true;
+}
+
 static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
 {
   qmi_msg m;
@@ -945,8 +995,11 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
       f[0] = 1; f[1] = (uint8_t)len; f[2] = (uint8_t)(len >> 8); f[3] = 0x80; f[4] = c->service; f[5] = c->cid;
       memcpy(f + 6, d, sdu);
       if (p->cfg.pdn && c->service == QMI_SVC_WDS) {
-        uint16_t res, err;
-        c->wds_sub = qmi_result(&m, &res, &err) && !res ? p->bind : -1;
+        uint16_t res = 1, err = 0;
+        bool ok = qmi_result(&m, &res, &err) && !res;
+        c->wds_sub = ok ? p->bind : -1;
+        if (pdn_diagnostic_allowed(p))
+          fprintf(stderr, "qmux: pdn proxy-bind sub=%d ok=%u error=0x%04x\n", p->bind, ok, err);
       }
       trace_frame(p, '<', f, sdu + 6, "proxy bind, not forwarded");
       return;
@@ -989,7 +1042,11 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
       if (p->cfg.pdn && c->service == QMI_SVC_WDS) {
         uint16_t res = 1, err = 0;
         bool ok = qmi_result(&m, &res, &err) && !res;
-        if ((int)m.msg == bind_msg(p, QMI_SVC_WDS)) to->wds_sub = ok ? sub : -1;
+        if ((int)m.msg == bind_msg(p, QMI_SVC_WDS)) {
+          to->wds_sub = ok ? sub : -1;
+          if (pdn_diagnostic_allowed(p))
+            fprintf(stderr, "qmux: pdn guest-bind sub=%d ok=%u error=0x%04x\n", sub, ok, err);
+        }
         if (m.msg == WDS_BIND_MUX_DATA_PORT && ok) to->wds_mux = mux;
         if (ok && to->wds_mux == DATA_MUX_BASE + 1 &&
             (m.msg == WDS_START_NETWORK_INTERFACE || m.msg == 0x21))
@@ -1004,11 +1061,22 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
     return;                                    // nobody asked (a client released meanwhile)
   } else if (m.type != QMI_INDICATION) return;
   if (c->service == QMI_SVC_VOICE && m.msg == QMUX_VOICE_ALL_CALL_STATUS && p->cfg.calls) report_calls(p, c, &m);
-  if (p->cfg.pdn && c->service == QMI_SVC_WDS && m.msg == 0xa5 &&
-      c->wds_sub >= 0 && c->wds_sub < 2) {
-    size_t len = 0;
+  if (p->cfg.pdn && c->service == QMI_SVC_WDS && m.msg == WDS_LTE_ATTACH_PARAMS_INDICATION) {
+    size_t valid_len = 0, len = 0;
+    const uint8_t *valid = qmi_find(&m, 0x01, &valid_len);
     const uint8_t *apn = qmi_find(&m, 0x10, &len);
-    br_pdn_note_attach(p->cfg.pdn, c->wds_sub, p->slot_for_sub[c->wds_sub], p->single_card, apn, len);
+    bool attach_valid = valid && valid_len == 1 && valid[0] == 1;
+    bool attach_invalid = valid && valid_len == 1 && valid[0] == 0;
+    bool bound = c->wds_sub >= 0 && c->wds_sub < 2;
+    unsigned slot = bound ? p->slot_for_sub[c->wds_sub] : 0;
+    bool accepted = attach_valid && bound &&
+                    br_pdn_note_attach(p->cfg.pdn, c->wds_sub, slot, p->single_card, apn, len);
+    if (attach_invalid && bound && slot)
+      br_pdn_invalidate_attach(p->cfg.pdn, c->wds_sub, slot);
+    if (pdn_diagnostic_allowed(p))
+      fprintf(stderr, "qmux: pdn LTE attach sub=%d slot=%u single=%u valid=%u apn_present=%u accepted=%u invalid_flag=%u\n",
+              c->wds_sub, slot, p->single_card, attach_valid, apn != NULL && len != 0, accepted,
+              attach_invalid);
   }
   uint8_t ind[QMI_BUF];
   if (c->service == SVC_UIM) {
@@ -1093,6 +1161,7 @@ static void ctl_handle(qmux_proxy *p, const uint8_t *sdu, size_t n)
     unsigned svc = v[0];
     bool fake = svc != 0 && is_fake(p, svc);
     const qrtr_server *srv = fake ? NULL : find_server(p, svc);
+
     if (svc == 0 || (!fake && !srv)) { ctl_reply(p, txn, msg, QMUX_ERR_INVALID_SERVICE_TYPE, NULL, 0); break; }
     unsigned limit = p->cfg.max_clients_per_service ? p->cfg.max_clients_per_service : 254, used = 0;
     if (limit > 254) limit = 254;
@@ -1619,7 +1688,11 @@ static int read_cards(qmux_proxy *p)
     usleep((useconds_t)CARD_IDENTITY_WAIT_MS * 1000);
   }
   qmi_client_close(c);
-  if (p->cfg.pdn) fprintf(stderr, "qmux: SIM identity reads=%d ready=%d\n", attempts + 1, ready);
+  if (p->cfg.pdn) {
+    br_pdn_update_slot_map(p->cfg.pdn, p->slot_for_sub[0], p->slot_for_sub[1], p->single_card);
+    fprintf(stderr, "qmux: SIM identity reads=%d ready_subscription=%d primary_slot=%u secondary_slot=%u single=%u\n",
+            attempts + 1, ready, p->slot_for_sub[0], p->slot_for_sub[1], p->single_card);
+  }
   return ready;
 }
 
@@ -1636,8 +1709,16 @@ static void refresh_card_identities(qmux_proxy *p)
   qmi_uim_status st;
   uint16_t qe = 0;
   if (!qmi_uim_get_card_status(c, &st, &qe)) {
+    unsigned primary = p->slot_for_sub[0], secondary = p->slot_for_sub[1];
+    bool single = p->single_card;
     int ready = read_identities(p, c, &st);
+    if (p->cfg.pdn)
+      br_pdn_update_slot_map(p->cfg.pdn, p->slot_for_sub[0], p->slot_for_sub[1], p->single_card);
     if (p->bind < 0 && ready >= 0) p->bind = p->cfg.bind_subscription == QMUX_BIND_OTHER ? 1 - ready : ready;
+    if ((primary != p->slot_for_sub[0] || secondary != p->slot_for_sub[1] || single != p->single_card) &&
+        pdn_diagnostic_allowed(p))
+      fprintf(stderr, "qmux: SIM mapping ready_subscription=%d primary_slot=%u secondary_slot=%u single=%u\n",
+              ready, p->slot_for_sub[0], p->slot_for_sub[1], p->single_card);
   }
   qmi_client_close(c);
 }

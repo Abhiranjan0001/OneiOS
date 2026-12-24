@@ -346,7 +346,9 @@ Two separate things blocked the native radio on iOS 27.2.1 (24B156); neither is 
 ### Opt-in native radio on the Galaxy S26 Ultra
 
 Adapted from [BlueOutside’s S26 Ultra baseband bring-up](https://github.com/BlueOutside/OneiOS-S26U/commit/8d61213ec801843d4fb48c3345998dba81678fc6). This experiment is specific to the physical
-SM-S948B / m3q / SM8850 on Android 17, exclusive Takeover, iOS 24B156 and a matching rebuilt baseband kernel.
+SM-S948B / m3q / SM8850 on Android 17 and exclusive Takeover. The native iKernel
+data path is not gated on a particular iOS build; compatible guest cellular
+services are still required.
 The session setting `s26-cellular=1` (also exposed in OneOS -> Switches -> Cellular) requests it; the default is off
 and `native-cellular=0` always wins. In iKernel mode, `sync-v54` / `prepare-v54` honors `s26-cellular=1` when restoring
 `CommCenter` and cellular daemons (with explicit `native-cellular=0` still winning), so re-run `sync-v54` after
@@ -356,10 +358,13 @@ enabling it. For other devices the existing cellular defaults and options are un
 The guest gets one baseband descriptor, with the additional scalar fields and version expected for this candidate,
 only after the existing host worker starts. It does not load copied firmware, boot blobs or hardware-tree pointers,
 and does not read the Samsung handset's IMEI. The existing control/request policy is unchanged.
-This is host-tested only: guest modem open, carrier registration, mobile data, ordinary SMS and calls are not verified.
-On a test phone, confirm that the guest opens its modem channel, then check registration and data without Wi-Fi and
-ordinary calls/texts on a consenting test line. Verify the same functions after returning to One UI. Do not use the
-experiment for emergency or critical calls. To revert, set `s26-cellular=0` and start a new session.
+On SM-S948B with iOS 27.3 (24C69), the guest opened its modem channels and
+showed two active SIMs; a selected-slot host bearer reached an HTTPS endpoint
+by IP. End-to-end iOS data and DNS, other iOS builds, SMS and calls have not
+been verified. On a test phone, check registration and data without Wi-Fi and
+ordinary calls/texts on a consenting test line, then verify them after returning
+to One UI. Do not use the experiment for emergency or critical calls. To
+revert, set `s26-cellular=0` and start a new session.
 
 ### Native iKernel eUICC boundary (Takeover)
 
@@ -664,7 +669,7 @@ Boot 38 live check returned `guest_qmux=bidirectional` and `add_esim=blocked`.
 This run did not test carrier registration, calls, data or satellite messages.
 No profile was changed.
 
-### S25 Ultra native packet data
+### Native iKernel packet data
 
 [PR #334](https://github.com/akshaynexus/OneiOS/pull/334) adds a host fallback
 for the case where the modem reports an attach APN but CommCenter never asks
@@ -672,12 +677,12 @@ WDS to start a data call. An attach indication alone does not establish a
 bearer. The contributor saw this with an MTS SIM, including after toggling
 cellular data in Settings.
 
-The fallback requires the native modem bridge in Android Takeover, the
-`galaxy-s25-ultra` profile and live SM-S938, pa3q and SM8750 hardware.
-Simulation, hosted XNU, `wifi=cell`, other profiles and `native-cellular=0`
-leave it off. Set `ONEIOS_S25_PDN=0` before launching xnuhost to keep the
-native modem bridge without this fallback. An environment override cannot
-opt another phone in.
+The fallback requires the native modem bridge in Android Takeover and a
+physically matched S25 Ultra (SM-S938 / pa3q / SM8750) or S26 Ultra
+(SM-S948B / m3q / SM8850). Simulation, hosted XNU,
+`wifi=cell`, other profiles and `native-cellular=0` leave it off. Set
+`ONEIOS_S25_PDN=0` before launching xnuhost to keep the native modem bridge
+without this fallback. An environment override cannot opt another phone in.
 
 **Subscription and ownership**
 
@@ -688,12 +693,15 @@ opt another phone in.
 - A guest proxy retries the UIM read at most six times while a present SIM
   starts. It can refresh missing identities at BSP activation. Only a ready
   provisioning application maps a physical slot to a GW subscription.
-- `ONEIOS_CELL_SLOT=1` or `2` supplies the initial physical slot. A guest
-  data request can select a different slot. Zero retains the current
-  selection. Without a selection, automatic startup requires one unambiguous
-  card. The attach APN comes from TLV 0x10 of the bound WDS 0xa5 indication.
-  Single names such as `internet` and dotted names are valid. The proxy
-  keeps each APN with its slot and confirmed subscription.
+- `ONEIOS_CELL_SLOT=1` or `2` supplies the initial physical slot. On the S26
+  without an explicit override, the selected physical slot follows the iOS
+  data-SIM preference; an unknown or ambiguous preference does not fall back
+  to another SIM. Without a selection, automatic startup requires one
+  unambiguous card. The attach APN comes from a valid WDS LTE attach-parameters
+  indication (`0xc6`) or a read-only Get LTE Attach Parameters query (`0x85`)
+  after binding the selected subscription. `0xa5` is a throughput indication,
+  not an APN. The proxy keeps APNs with their confirmed subscription and does
+  not log their values.
 - The [WDS bind](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-wds.json#L2310-L2320)
   uses the [subscription ID](https://github.com/linux-mobile-broadband/libqmi/blob/main/src/libqmi-glib/qmi-enums.h#L229-L245)
   for primary or secondary. A failed bind aborts that attempt. No default-SIM
@@ -723,6 +731,11 @@ route stays in place. Cleanup checks the link identity and preserves later
 address or MTU changes.
 
 The session scratch directory supplies `uplink.state` and `resolv.conf`.
+The active PDN also publishes its modem-provided DNS in an owned, atomically
+replaced sidecar. When Wi-Fi disconnects, the uplink planner uses that DNS
+only if the interface and address still match the active bearer; reconnecting
+Wi-Fi restores Wi-Fi's DNS precedence. Missing modem DNS is not replaced with
+a guessed public resolver.
 The worker preserves a Wi-Fi primary and restores only files it published
 and that another writer has not replaced. The guest shares a single
 `pdp_ip0` address and mask across processes, uses `rmnet_data7` for that

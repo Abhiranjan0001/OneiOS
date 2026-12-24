@@ -44,7 +44,8 @@ struct br_pdn_state {
     bool raised, address_added, route_added, rule_added;
     // Wi-Fi was primary when the rule was added: the rule matches only
     // traffic bound to the PDN interface. Delete with the same selector.
-    bool rule_oif;
+    bool rule_oif, dns_changed;
+    struct stat dns_written;
     char *scratch;
     struct pdn_file uplink, resolv;
 };
@@ -304,6 +305,48 @@ static bool valid_ip(const char *ip) {
     return inet_pton(AF_INET, ip, &addr) == 1 && addr.s_addr && addr.s_addr != INADDR_BROADCAST;
 }
 
+// Publish QMI's actual bearer DNS independently of whichever uplink is primary.
+// The sidecar is replaced atomically and cleanup is limited to this exact inode.
+static int publish_pdn_dns(struct br_pdn_state *p, const qmi_wds_settings *s) {
+    char path[PATH_MAX], tmp[PATH_MAX], text[256];
+    int n = snprintf(path, sizeof path, "%s/pdn-dns.state", p->scratch);
+    if (n < 0 || (size_t)n >= sizeof path) { errno = ENAMETOOLONG; return -1; }
+    n = snprintf(text, sizeof text, "ifname=%s\nipv4=%s\n", PDN_NETDEV, s->ipv4);
+    if (n < 0 || (size_t)n >= sizeof text) { errno = EOVERFLOW; return -1; }
+    const char *dns[] = { s->dns1, s->dns2 };
+    unsigned count = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!valid_ip(dns[i])) continue;
+        size_t used = strlen(text);
+        n = snprintf(text + used, sizeof text - used, "dns%u=%s\n", ++count, dns[i]);
+        if (n < 0 || (size_t)n >= sizeof text - used) { errno = EOVERFLOW; return -1; }
+    }
+    n = snprintf(tmp, sizeof tmp, "%s.pdn.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof tmp) { errno = ENAMETOOLONG; return -1; }
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -1;
+    int rc = -1;
+    struct stat written;
+    size_t len = strlen(text);
+    if (fchmod(fd, 0644) || write(fd, text, len) != (ssize_t)len || fstat(fd, &written))
+        goto done;
+    if (rename(tmp, path)) goto done;
+    p->dns_written = written;
+    p->dns_changed = true;
+    rc = 0;
+done:
+    close(fd);
+    if (rc) unlink(tmp);
+    return rc;
+}
+
+static void restore_pdn_dns(struct br_pdn_state *p) {
+    if (!p->dns_changed || !p->scratch) return;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/pdn-dns.state", p->scratch);
+    if (unchanged(path, &p->dns_written) && unlink(path)) failure("remove PDN DNS state");
+}
+
 static int publish_uplink(struct br_pdn_state *p, const qmi_wds_settings *s, const char *mask) {
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/uplink.state", p->scratch);
@@ -371,6 +414,7 @@ void br_pdn_net_restore(struct br_pdn_net *net) {
     if (!p) return;
     net->state = NULL;
     if (p->scratch) {
+        restore_pdn_dns(p);
         char path[PATH_MAX];
         snprintf(path, sizeof path, "%s/resolv.conf", p->scratch);
         restore_file(path, &p->resolv);
@@ -418,7 +462,8 @@ static int apply(struct br_pdn_net *net, const qmi_wds_settings *s, const char *
     if (s) {
         p->rule_oif = wifi_primary(scratch);
         if (p->rule_oif) fprintf(stderr, "pdn: Wi-Fi is primary, policy rule limited to %s\n", PDN_NETDEV);
-        if (route(p, true) || rule(p, true) || publish_uplink(p, s, mask)) goto failed;
+        if (route(p, true) || rule(p, true) || publish_pdn_dns(p, s) ||
+            publish_uplink(p, s, mask)) goto failed;
     }
     return 0;
 failed:

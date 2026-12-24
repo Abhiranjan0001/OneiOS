@@ -3,6 +3,9 @@
 #include "qmi/qmux_proxy.h"
 #include <stdint.h>
 #include <stdlib.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
 
 qmi_transport *br_bb_sim_open(void *ctx);
 typedef void (*oneios_raw_fn)(void *, const uint8_t *, size_t);
@@ -13,6 +16,26 @@ struct oneios_qmux {
     oneios_calls_fn calls;
     void *ctx;
 };
+
+// The marker is consumed once per xnuhost process, so both QMUX interfaces share one test session.
+static pthread_once_t wds_trace_once = PTHREAD_ONCE_INIT;
+static bool wds_trace_enabled;
+
+static void consume_wds_trace_marker(void)
+{
+    const char *data = getenv("ONEIOS_DATA");
+    if (!data || !*data) return;
+    char path[4096];
+    int n = snprintf(path, sizeof path, "%s/ikernel-scratch/.wds-trace-once", data);
+    if (n < 0 || (size_t)n >= sizeof path) return;
+    wds_trace_enabled = unlink(path) == 0;
+    if (wds_trace_enabled) fprintf(stderr, "oneios-wds: metadata trace enabled for this session\n");
+}
+
+static bool wds_trace_for_session(void)
+{
+    return pthread_once(&wds_trace_once, consume_wds_trace_marker) == 0 && wds_trace_enabled;
+}
 
 static void calls(void *opaque, const qmux_calls *status)
 {
@@ -37,6 +60,10 @@ void *oneios_qmux_new(unsigned interface, bool simulated, bool block_euicc_manag
     cfg.calls_ctx = q;
     cfg.nas_available = nas_available;
     cfg.block_euicc_management = block_euicc_management;
+    if (!simulated && wds_trace_for_session()) {
+        cfg.wds_metadata_log = stderr;
+        cfg.wds_metadata_interface = interface;
+    }
     // No diagnostic traffic dump, no guest-supplied policy, and no disabling the default policy.
     cfg.max_clients_per_service = 64;
     q->proxy = qmux_proxy_create(&cfg, out, ctx);

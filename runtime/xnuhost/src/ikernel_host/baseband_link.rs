@@ -580,6 +580,515 @@ pub fn decode_ctrl_resp(bytes: &[u8]) -> Option<(u32, i32, u32)> {
     ))
 }
 
+// Binary plist reader limited to the two string/dictionary/array shapes used for the
+// S26 24C69 CommCenter data-line preference. Unknown object types fail closed.
+const MAX_COMM_PREF_BYTES: usize = 1_048_576;
+
+struct BinaryPlist<'a> {
+    bytes: &'a [u8],
+    offsets: Vec<usize>,
+    refs: usize,
+    top: usize,
+    table: usize,
+}
+
+impl<'a> BinaryPlist<'a> {
+    fn new(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.get(..8)? != b"bplist00" || bytes.len() < 40 {
+            return None;
+        }
+        let trailer = bytes.len() - 32;
+        let offset_size = usize::from(*bytes.get(trailer + 6)?);
+        let ref_size = usize::from(*bytes.get(trailer + 7)?);
+        let count = usize::try_from(u64::from_be_bytes(bytes.get(trailer + 8..trailer + 16)?.try_into().ok()?)).ok()?;
+        let top = usize::try_from(u64::from_be_bytes(bytes.get(trailer + 16..trailer + 24)?.try_into().ok()?)).ok()?;
+        let table =
+            usize::try_from(u64::from_be_bytes(bytes.get(trailer + 24..trailer + 32)?.try_into().ok()?)).ok()?;
+        if offset_size == 0
+            || offset_size > 8
+            || ref_size == 0
+            || ref_size > 8
+            || count == 0
+            || count > 4096
+            || top >= count
+            || table > trailer
+            || count.checked_mul(offset_size)?.checked_add(table)? > trailer
+        {
+            return None;
+        }
+        let mut offsets = Vec::with_capacity(count);
+        for i in 0..count {
+            let at = table.checked_add(i.checked_mul(offset_size)?)?;
+            let off = Self::uint(bytes.get(at..at.checked_add(offset_size)?)?)?;
+            if off < 8 || off >= table {
+                return None;
+            }
+            offsets.push(off);
+        }
+        Some(Self { bytes, offsets, refs: ref_size, top, table })
+    }
+
+    fn uint(bytes: &[u8]) -> Option<usize> {
+        if bytes.is_empty() || bytes.len() > 8 {
+            return None;
+        }
+        bytes.iter().try_fold(0usize, |v, b| v.checked_mul(256)?.checked_add(usize::from(*b)))
+    }
+
+    fn extent(&self, at: usize, info: u8) -> Option<(usize, usize)> {
+        if info != 0x0f {
+            return Some((usize::from(info), at));
+        }
+        let marker = *self.bytes.get(at)?;
+        if marker >> 4 != 1 {
+            return None;
+        }
+        let size = 1usize.checked_shl(u32::from(marker & 0x0f))?;
+        let end = at.checked_add(1)?.checked_add(size)?;
+        Some((Self::uint(self.bytes.get(at + 1..end)?)?, end))
+    }
+
+    fn object(&self, id: usize) -> Option<(u8, usize, usize)> {
+        let at = *self.offsets.get(id)?;
+        let marker = *self.bytes.get(at)?;
+        let (count, data) = self.extent(at + 1, marker & 0x0f)?;
+        let payload = match marker >> 4 {
+            0x4 | 0x5 => data.checked_add(count)?,
+            0x6 => data.checked_add(count.checked_mul(2)?)?,
+            0xa => data.checked_add(count.checked_mul(self.refs)?)?,
+            0xd => data.checked_add(count.checked_mul(self.refs)?.checked_mul(2)?)?,
+            _ => data,
+        };
+        if payload > self.table {
+            return None;
+        }
+        Some((marker >> 4, count, data))
+    }
+
+    fn string(&self, id: usize) -> Option<String> {
+        let (kind, count, at) = self.object(id)?;
+        match kind {
+            0x5 => std::str::from_utf8(self.bytes.get(at..at.checked_add(count)?)?).ok().map(str::to_owned),
+            0x6 => {
+                let raw = self.bytes.get(at..at.checked_add(count.checked_mul(2)?)?)?;
+                let words = raw.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]]));
+                String::from_utf16(&words.collect::<Vec<_>>()).ok()
+            }
+            _ => None,
+        }
+    }
+
+    fn refs_at(&self, at: usize, count: usize) -> Option<Vec<usize>> {
+        let bytes = count.checked_mul(self.refs)?;
+        let raw = self.bytes.get(at..at.checked_add(bytes)?)?;
+        raw.chunks_exact(self.refs).map(Self::uint).collect()
+    }
+
+    fn dict_get(&self, id: usize, key: &str) -> Option<usize> {
+        let (kind, count, at) = self.object(id)?;
+        if kind != 0xd || count > 256 {
+            return None;
+        }
+        let keys = self.refs_at(at, count)?;
+        let values_at = at.checked_add(count.checked_mul(self.refs)?)?;
+        let values = self.refs_at(values_at, count)?;
+        let mut found = None;
+        for (k, v) in keys.into_iter().zip(values) {
+            if self.string(k).as_deref() == Some(key) {
+                if found.replace(v).is_some() {
+                    return None;
+                }
+            }
+        }
+        found
+    }
+
+    fn array_strings(&self, id: usize) -> Option<Vec<String>> {
+        let (kind, count, at) = self.object(id)?;
+        if kind != 0xa || count != 2 {
+            return None;
+        }
+        self.refs_at(at, count)?.into_iter().map(|r| self.string(r)).collect()
+    }
+}
+
+fn valid_iccid(id: &str) -> bool {
+    (18..=22).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn selected_slot_from_plists(comm: &[u8], data: &[u8]) -> u8 {
+    let Some(comm) = BinaryPlist::new(comm) else { return 0 };
+    let Some(data) = BinaryPlist::new(data) else { return 0 };
+    let Some(root) = comm.dict_get(comm.top, "kLocalMultiSimPreferencesKey") else { return 0 };
+    let Some(selected_ref) = comm.dict_get(root, "kDataSimIccidKey") else { return 0 };
+    let Some(selected) = comm.string(selected_ref) else { return 0 };
+    if !valid_iccid(&selected) {
+        return 0;
+    }
+    let Some(slots_ref) = data.dict_get(data.top, "PersonalitySlots") else { return 0 };
+    let Some(slots) = data.array_strings(slots_ref) else { return 0 };
+    if slots.iter().any(|slot| !slot.is_empty() && !valid_iccid(slot)) || (!slots[0].is_empty() && slots[0] == slots[1])
+    {
+        return 0;
+    }
+    match (slots[0] == selected, slots[1] == selected) {
+        (true, false) => 1,
+        (false, true) => 2,
+        _ => 0,
+    }
+}
+
+fn open_regular_nofollow(path: &std::path::Path) -> Option<std::fs::File> {
+    if !path.is_absolute() {
+        return None;
+    }
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut current = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if current < 0 {
+        return None;
+    }
+    let parts: Vec<_> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::RootDir => None,
+            std::path::Component::Normal(s) => Some(s),
+            _ => Some(std::ffi::OsStr::new("..")),
+        })
+        .collect();
+    if parts.is_empty() {
+        unsafe {
+            libc::close(current);
+        }
+        return None;
+    }
+    for (i, part) in parts.iter().enumerate() {
+        if part.as_bytes().is_empty() || part.as_bytes() == b"." || part.as_bytes() == b".." {
+            unsafe {
+                libc::close(current);
+            }
+            return None;
+        }
+        let Ok(name) = std::ffi::CString::new(part.as_bytes()) else {
+            unsafe {
+                libc::close(current);
+            }
+            return None;
+        };
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | if i + 1 == parts.len() { 0 } else { libc::O_DIRECTORY };
+        let next = unsafe { libc::openat(current, name.as_ptr(), flags) };
+        unsafe {
+            libc::close(current);
+        }
+        if next < 0 {
+            return None;
+        }
+        current = next;
+    }
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(current, st.as_mut_ptr()) } != 0 {
+        unsafe {
+            libc::close(current);
+        }
+        return None;
+    }
+    let st = unsafe { st.assume_init() };
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_size < 40 || st.st_size as usize > MAX_COMM_PREF_BYTES {
+        unsafe {
+            libc::close(current);
+        }
+        return None;
+    }
+    Some(unsafe { std::fs::File::from_raw_fd(current) })
+}
+
+fn read_file_nofollow(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = open_regular_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_COMM_PREF_BYTES + 1) as u64).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= MAX_COMM_PREF_BYTES).then_some(bytes)
+}
+
+fn stable_selected_slot(first: Option<(Vec<u8>, Vec<u8>)>, second: Option<(Vec<u8>, Vec<u8>)>) -> u8 {
+    let (Some((comm1, data1)), Some((comm2, data2))) = (first, second) else { return 0 };
+    if comm1 != comm2 || data1 != data2 {
+        return 0;
+    }
+    selected_slot_from_plists(&comm1, &data1)
+}
+
+fn read_selected_data_slot(root: &str) -> u8 {
+    let root = std::path::Path::new(root);
+    let comm = root.join("private/var/wireless/Library/Preferences/com.apple.commcenter.plist");
+    let data = root.join("private/var/wireless/Library/Preferences/com.apple.commcenter.data.plist");
+    let read_pair = || Some((read_file_nofollow(&comm)?, read_file_nofollow(&data)?));
+    stable_selected_slot(read_pair(), read_pair())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn preference_event_relevant(mask: u32, name: &[u8]) -> bool {
+    if mask & (libc::IN_Q_OVERFLOW | libc::IN_MOVE_SELF | libc::IN_DELETE_SELF) != 0 {
+        return true;
+    }
+    let changed = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB;
+    if mask & changed == 0 {
+        return false;
+    }
+    name == b"com.apple.commcenter.plist" || name == b"com.apple.commcenter.data.plist"
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_preferences_dir(root: &str) -> Option<std::fs::File> {
+    let path = std::path::Path::new(root).join("private/var/wireless/Library/Preferences");
+    if !path.is_absolute() {
+        return None;
+    }
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut current = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if current < 0 {
+        return None;
+    }
+    let parts: Vec<_> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::RootDir => None,
+            std::path::Component::Normal(s) => Some(s),
+            _ => Some(std::ffi::OsStr::new("..")),
+        })
+        .collect();
+    if parts.is_empty() {
+        unsafe {
+            libc::close(current);
+        }
+        return None;
+    }
+    for part in parts {
+        if part.as_bytes().is_empty() || part.as_bytes() == b"." || part.as_bytes() == b".." {
+            unsafe {
+                libc::close(current);
+            }
+            return None;
+        }
+        let Ok(name) = std::ffi::CString::new(part.as_bytes()) else {
+            unsafe {
+                libc::close(current);
+            }
+            return None;
+        };
+        let next = unsafe {
+            libc::openat(
+                current,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        unsafe {
+            libc::close(current);
+        }
+        if next < 0 {
+            return None;
+        }
+        current = next;
+    }
+    Some(unsafe { std::fs::File::from_raw_fd(current) })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn add_preferences_watch(inotify: i32, root: &str) -> Option<(std::fs::File, i32)> {
+    use std::os::fd::AsRawFd;
+    let dir = open_preferences_dir(root)?;
+    let proc_fd = std::ffi::CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()?;
+    let mask = libc::IN_CLOSE_WRITE
+        | libc::IN_MOVED_TO
+        | libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_ATTRIB
+        | libc::IN_MOVE_SELF
+        | libc::IN_DELETE_SELF;
+    let wd = unsafe { libc::inotify_add_watch(inotify, proc_fd.as_ptr(), mask) };
+    (wd >= 0).then_some((dir, wd))
+}
+
+fn update_selected_slot(session: &Mutex<NativeSession>, applied: &mut u8, selected: u8) -> bool {
+    let mut st = session.lock().unwrap_or_else(PoisonError::into_inner);
+    st.active_data_slot = selected;
+    if let Some(backend) = st.backend.as_ref() {
+        if *applied != selected {
+            if !backend.try_set_native_data(pdn_enabled(st.data_enabled, true, selected), selected) {
+                return true;
+            }
+            *applied = selected;
+        }
+    } else {
+        *applied = selected;
+    }
+    false
+}
+
+fn take_backend_if_disable_fails<T>(backend: &mut Option<T>, disable: impl FnOnce(&T) -> bool) -> Option<T> {
+    if backend.as_ref().is_some_and(|backend| !disable(backend)) {
+        backend.take()
+    } else {
+        None
+    }
+}
+
+fn terminal_unknown_slot(session: &Mutex<NativeSession>, applied: &mut u8) {
+    let close = {
+        let mut st = session.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active_data_slot = 0;
+        let close = take_backend_if_disable_fails(&mut st.backend, |backend| backend.try_set_native_data(false, 0));
+        if close.is_none() {
+            *applied = 0;
+        }
+        close
+    };
+    if let Some(backend) = close {
+        backend.close();
+        drop(backend);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn run_slot_monitor(
+    root: String,
+    session: Arc<Mutex<NativeSession>>,
+    inotify: std::os::fd::OwnedFd,
+    stop: std::os::fd::OwnedFd,
+    mut dir_watch: Option<(std::fs::File, i32)>,
+) {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    let mut applied = 0;
+    let mut last_logged_slot = None;
+    let mut settle_deadline = dir_watch.as_ref().map(|_| Instant::now() + Duration::from_millis(100));
+    let mut event_bytes = [0u8; 4096];
+    loop {
+        let mut fds = [
+            libc::pollfd { fd: inotify.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        let timeout = settle_deadline.map_or_else(
+            || if dir_watch.is_some() { -1 } else { 1000 },
+            |deadline| deadline.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32,
+        );
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            terminal_unknown_slot(&session, &mut applied);
+            return;
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            return;
+        }
+        if ready == 0 {
+            if dir_watch.is_none() {
+                dir_watch = add_preferences_watch(inotify.as_raw_fd(), &root);
+                settle_deadline = dir_watch.as_ref().map(|_| Instant::now() + Duration::from_millis(100));
+            } else if settle_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                let selected = read_selected_data_slot(&root);
+                if last_logged_slot != Some(selected) {
+                    logi!("ikernel: baseband: guest data preference slot={}", selected);
+                    last_logged_slot = Some(selected);
+                }
+                let retry = update_selected_slot(&session, &mut applied, selected);
+                settle_deadline = retry.then(|| Instant::now() + Duration::from_millis(100));
+            }
+            continue;
+        }
+        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            terminal_unknown_slot(&session, &mut applied);
+            return;
+        }
+        if fds[0].revents & libc::POLLIN == 0 {
+            continue;
+        }
+        let mut rearm = false;
+        loop {
+            let n = unsafe { libc::read(inotify.as_raw_fd(), event_bytes.as_mut_ptr().cast(), event_bytes.len()) };
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            let mut at = 0usize;
+            while at + std::mem::size_of::<libc::inotify_event>() <= n as usize {
+                let event =
+                    unsafe { std::ptr::read_unaligned(event_bytes.as_ptr().add(at).cast::<libc::inotify_event>()) };
+                let current_watch = dir_watch.as_ref().is_some_and(|(_, wd)| *wd == event.wd);
+                let self_event = event.mask & (libc::IN_MOVE_SELF | libc::IN_DELETE_SELF) != 0
+                    || (current_watch && event.mask & libc::IN_IGNORED != 0);
+                if self_event {
+                    rearm = true;
+                }
+                let header = std::mem::size_of::<libc::inotify_event>();
+                let name = if event.len != 0 && at + header + event.len as usize <= n as usize {
+                    let raw = &event_bytes[at + header..at + header + event.len as usize];
+                    &raw[..raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len())]
+                } else {
+                    &[]
+                };
+                if preference_event_relevant(event.mask, name) || self_event {
+                    settle_deadline = Some(Instant::now() + Duration::from_millis(100));
+                }
+                let size = header.saturating_add(event.len as usize);
+                if size == 0 || at.checked_add(size).map_or(true, |next| next > n as usize) {
+                    break;
+                }
+                at += size;
+            }
+        }
+        if rearm {
+            if let Some((_, wd)) = dir_watch.take() {
+                unsafe {
+                    libc::inotify_rm_watch(inotify.as_raw_fd(), wd as _);
+                }
+            }
+            dir_watch = add_preferences_watch(inotify.as_raw_fd(), &root);
+            settle_deadline = dir_watch.as_ref().map(|_| Instant::now() + Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn start_slot_monitor(root: &str, session: Arc<Mutex<NativeSession>>) -> Option<SlotMonitor> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let inotify_raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if inotify_raw < 0 {
+        return None;
+    }
+    let inotify = unsafe { std::os::fd::OwnedFd::from_raw_fd(inotify_raw) };
+    let stop_raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if stop_raw < 0 {
+        return None;
+    }
+    let stop = unsafe { std::os::fd::OwnedFd::from_raw_fd(stop_raw) };
+    let worker_raw = unsafe { libc::fcntl(stop.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if worker_raw < 0 {
+        return None;
+    }
+    let worker_stop = unsafe { std::os::fd::OwnedFd::from_raw_fd(worker_raw) };
+    let root = root.to_owned();
+    let dir_watch = add_preferences_watch(inotify.as_raw_fd(), &root);
+    session.lock().unwrap_or_else(PoisonError::into_inner).active_data_slot = 0;
+    let thread = std::thread::Builder::new()
+        .name("xh-commcenter-slot".into())
+        .spawn(move || run_slot_monitor(root, session, inotify, worker_stop, dir_watch))
+        .ok()?;
+    Some(SlotMonitor { stop, thread: Some(thread) })
+}
+
 // ---- Pluggable BasebandBackend Trait & Native Implementation ----
 
 /// Events pushed asynchronously from a [`BasebandBackend`] into [`BasebandServer`].
@@ -601,6 +1110,8 @@ pub struct BasebandConfig {
     /// Run against `onebridges::baseband`'s in-process simulated QRTR endpoint (`baseband=sim`, host tests).
     pub simulated: bool,
     pdn_scratch: Option<String>,
+    /// iOS root for the S26 CommCenter data-SIM preference reader.
+    slot_preferences_root: Option<String>,
     /// Optional explicit IMEI override (never logged; passed to guest only when explicitly configured).
     pub imei: Option<String>,
     /// Optional explicit baseband firmware version override (falls back to `getprop gsm.version.baseband`).
@@ -609,7 +1120,14 @@ pub struct BasebandConfig {
 
 impl BasebandConfig {
     pub fn new(socket_path: String, simulated: bool) -> Self {
-        Self { socket_path, simulated, pdn_scratch: None, imei: None, baseband_version: None }
+        Self {
+            socket_path,
+            simulated,
+            pdn_scratch: None,
+            slot_preferences_root: None,
+            imei: None,
+            baseband_version: None,
+        }
     }
 }
 
@@ -737,37 +1255,98 @@ struct NativeSession {
     radio_power_on: bool,
     data_enabled: bool,
     active_data_slot: u8,
+    explicit_data_slot: u8,
 }
 
 impl Default for NativeSession {
     fn default() -> Self {
-        Self { backend: None, radio_power_on: true, data_enabled: true, active_data_slot: 1 }
+        Self { backend: None, radio_power_on: true, data_enabled: true, active_data_slot: 1, explicit_data_slot: 0 }
     }
 }
 
 fn normalize_baseband_version(raw: &str) -> String {
     raw.split(',').map(str::trim).find(|part| !part.is_empty()).unwrap_or("").to_owned()
 }
+fn selected_data_slot(active: u8, explicit: u8, synced: bool, requested: u8) -> u8 {
+    if synced {
+        if explicit != 0 {
+            explicit
+        } else {
+            active
+        }
+    } else if requested == 0 {
+        active
+    } else {
+        requested
+    }
+}
+
+fn pdn_enabled(requested: bool, needs_selected_slot: bool, slot: u8) -> bool {
+    requested && (!needs_selected_slot || slot != 0)
+}
 
 /// Real host baseband backend backed by [`onebridges::baseband::backend::Backend`] (Qualcomm QRTR/QMUX + `celldata`
 /// `rmnet_data*` + Samsung call-audio route).
 pub struct NativeBasebandBackend {
     cfg: BasebandConfig,
-    session: Mutex<NativeSession>,
+    session: Arc<Mutex<NativeSession>>,
+    _slot_monitor: Option<SlotMonitor>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct SlotMonitor {
+    stop: std::os::fd::OwnedFd,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Drop for SlotMonitor {
+    fn drop(&mut self) {
+        let one = 1u64.to_ne_bytes();
+        unsafe {
+            libc::write(self.stop.as_raw_fd(), one.as_ptr().cast(), one.len());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl NativeBasebandBackend {
     pub fn new(cfg: BasebandConfig) -> Self {
         let mut session = NativeSession::default();
         if cfg.pdn_scratch.is_some() {
-            session.active_data_slot = match std::env::var("ONEIOS_CELL_SLOT").as_deref() {
+            session.explicit_data_slot = match std::env::var("ONEIOS_CELL_SLOT").as_deref() {
                 Ok("1") => 1,
                 Ok("2") => 2,
                 _ => 0,
             };
+            session.active_data_slot = session.explicit_data_slot;
         }
-        Self { cfg, session: Mutex::new(session) }
+        let session = Arc::new(Mutex::new(session));
+        let slot_monitor = cfg.slot_preferences_root.as_ref().and_then(|root| {
+            if std::env::var("ONEIOS_CELL_SLOT").as_deref().is_ok_and(|v| v == "1" || v == "2") {
+                return None;
+            }
+            match start_slot_monitor(root, Arc::clone(&session)) {
+                Some(monitor) => Some(monitor),
+                None => {
+                    loge!("ikernel: baseband: data-SIM preference monitor unavailable");
+                    session.lock().unwrap_or_else(PoisonError::into_inner).active_data_slot = 0;
+                    None
+                }
+            }
+        });
+        Self { cfg, session, _slot_monitor: slot_monitor }
     }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+struct SlotMonitor;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn start_slot_monitor(_root: &str, _session: Arc<Mutex<NativeSession>>) -> Option<SlotMonitor> {
+    None
 }
 
 impl BasebandBackend for NativeBasebandBackend {
@@ -817,11 +1396,17 @@ impl BasebandBackend for NativeBasebandBackend {
             _ => {}
         });
         let backend = if let Some(scratch) = &self.cfg.pdn_scratch {
+            let slot = selected_data_slot(
+                st.active_data_slot,
+                st.explicit_data_slot,
+                self.cfg.slot_preferences_root.is_some(),
+                0,
+            );
             let policy = onebridges::baseband::PdnConfig {
                 scratch: CString::new(scratch.as_str()).map_err(|_| "invalid PDN scratch path")?,
                 radio: st.radio_power_on,
-                enabled: st.data_enabled,
-                slot: st.active_data_slot,
+                enabled: pdn_enabled(st.data_enabled, self.cfg.slot_preferences_root.is_some(), slot),
+                slot,
             };
             NativeQmuxBackend::start_with_pdn(policy, send)
         } else {
@@ -948,7 +1533,11 @@ impl BasebandBackend for NativeBasebandBackend {
         let sim2 = props.sim.get(1).map(SimSlotCode::from_sim_state).unwrap_or(SimSlotCode::Absent);
         let radio = radio_power_on && !props.airplane;
         let selected = if self.cfg.pdn_scratch.is_some() { active_slot_pref } else { 0 };
-        let active_slot = selected_slot(sim1, sim2, radio, selected);
+        let active_slot = if self.cfg.slot_preferences_root.is_some() && selected == 0 {
+            0
+        } else {
+            selected_slot(sim1, sim2, radio, selected)
+        };
         // Our serving-system observation is not subscription-specific. Never
         // attribute a shared NAS sample to one of two ready cards.
         let known = active_slot != 0 && active_slot == serving_slot(sim1, sim2, radio);
@@ -1023,10 +1612,10 @@ impl BasebandBackend for NativeBasebandBackend {
 
     fn set_radio_power(&self, on: bool) -> Result<bool, i32> {
         let mut st = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        let backend = st.backend.as_ref().ok_or(-libc::ENOTCONN)?;
         // The power request belongs to the session. A PCI close releases
         // guest clients, but must not tear down the worker's NAS watcher.
         // Only acknowledge either direction after the worker accepts it.
+        let backend = st.backend.as_ref().ok_or(-libc::ENOTCONN)?;
         if !backend.try_set_native_power(on) {
             return Err(-libc::EAGAIN);
         }
@@ -1036,19 +1625,26 @@ impl BasebandBackend for NativeBasebandBackend {
     }
 
     fn set_cellular_data(&self, enable: bool, slot: u8) -> Result<bool, i32> {
+        let mut st = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         if slot > 2 {
             return Err(-libc::EINVAL);
         }
-        let mut st = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         if self.cfg.pdn_scratch.is_some() {
             let backend = st.backend.as_ref().ok_or(-libc::ENOTCONN)?;
-            let selected = if slot == 0 { st.active_data_slot } else { slot };
-            if !backend.try_set_native_data(enable, selected) {
+            let selected = selected_data_slot(
+                st.active_data_slot,
+                st.explicit_data_slot,
+                self.cfg.slot_preferences_root.is_some(),
+                slot,
+            );
+            if !backend
+                .try_set_native_data(pdn_enabled(enable, self.cfg.slot_preferences_root.is_some(), selected), selected)
+            {
                 return Err(-libc::EAGAIN);
             }
         }
         st.data_enabled = enable;
-        if slot != 0 {
+        if slot != 0 && self.cfg.slot_preferences_root.is_none() {
             st.active_data_slot = slot;
         }
         logi!(
@@ -1138,13 +1734,19 @@ impl BasebandServer {
     /// Returns `None` cleanly if QRTR is unavailable.
     #[cfg(test)]
     pub fn start(socket_path: String, simulated: bool) -> Option<Self> {
-        Self::start_configured(socket_path, simulated, None)
+        Self::start_configured(socket_path, simulated, None, None)
     }
 
-    pub(super) fn start_configured(socket_path: String, simulated: bool, scratch: Option<String>) -> Option<Self> {
+    pub(super) fn start_configured(
+        socket_path: String,
+        simulated: bool,
+        scratch: Option<String>,
+        slot_preferences_root: Option<String>,
+    ) -> Option<Self> {
         let mut cfg = BasebandConfig::new(socket_path, simulated);
         if !simulated {
             cfg.pdn_scratch = scratch;
+            cfg.slot_preferences_root = slot_preferences_root;
         }
         if !simulated {
             match probe_qrtr() {
@@ -1370,7 +1972,6 @@ fn serve_loop(
         if pollfds[1].revents != 0 || stopped.load(Ordering::Acquire) {
             break;
         }
-
         // 1. Accept new guest connections (same-UID SO_PEERCRED enforced).
         if pollfds[0].revents & libc::POLLIN != 0 {
             loop {
@@ -1740,6 +2341,40 @@ fn handle_client_frame(
 mod tests {
     use super::*;
 
+    #[test]
+    fn terminal_slot_disable_failure_takes_backend_for_close() {
+        struct Backend(Arc<AtomicBool>);
+        impl Drop for Backend {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut backend = Some(Backend(Arc::clone(&dropped)));
+        let close = take_backend_if_disable_fails(&mut backend, |_| false);
+        assert!(backend.is_none());
+        assert!(!dropped.load(Ordering::Acquire));
+        drop(close);
+        assert!(dropped.load(Ordering::Acquire));
+
+        let mut backend = Some(Backend(Arc::clone(&dropped)));
+        assert!(take_backend_if_disable_fails(&mut backend, |_| true).is_none());
+        assert!(backend.is_some());
+    }
+
+    #[test]
+    fn s26_preference_sync_respects_override_without_changing_s25_request_selection() {
+        assert_eq!(selected_data_slot(2, 0, true, 1), 2);
+        assert_eq!(selected_data_slot(2, 1, true, 2), 1);
+        assert_eq!(selected_data_slot(2, 0, false, 1), 1);
+        assert_eq!(selected_data_slot(2, 0, false, 0), 2);
+        assert!(!pdn_enabled(true, true, 0)); // Unknown must block even a cached sole-card APN.
+        assert!(pdn_enabled(true, true, 2));
+        assert!(pdn_enabled(true, false, 0));
+        assert!(!pdn_enabled(false, true, 2));
+    }
+
     const LEGACY_PROFILE_COUNT: u8 = 1;
 
     fn assert_profile_request_denied(reply: &[u8], request_id: u32, slot: u8, op: u8) {
@@ -1759,6 +2394,209 @@ mod tests {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         format!("/tmp/oneios-bb-test-{}-{}-{}-{}.sock", tag, std::process::id(), ts, n)
+    }
+    fn ascii_object(value: &str) -> Vec<u8> {
+        let bytes = value.as_bytes();
+        assert!(bytes.len() < 256);
+        let mut out =
+            if bytes.len() < 15 { vec![0x50 | bytes.len() as u8] } else { vec![0x5f, 0x10, bytes.len() as u8] };
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn binary_plist(objects: &[Vec<u8>]) -> Vec<u8> {
+        assert!(objects.len() < 256);
+        let mut out = b"bplist00".to_vec();
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.push(out.len());
+            out.extend_from_slice(object);
+        }
+        let table = out.len();
+        for offset in &offsets {
+            assert!(*offset < 256);
+            out.push(*offset as u8);
+        }
+        out.extend_from_slice(&[0; 6]);
+        out.extend_from_slice(&[1, 1]);
+        out.extend_from_slice(&(objects.len() as u64).to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&(table as u64).to_be_bytes());
+        out
+    }
+
+    fn preference_plists(selected: &str, first: &str, second: &str) -> (Vec<u8>, Vec<u8>) {
+        let comm = binary_plist(&[
+            vec![0xd1, 1, 2],
+            ascii_object("kLocalMultiSimPreferencesKey"),
+            vec![0xd1, 3, 4],
+            ascii_object("kDataSimIccidKey"),
+            ascii_object(selected),
+        ]);
+        let data = binary_plist(&[
+            vec![0xd1, 1, 2],
+            ascii_object("PersonalitySlots"),
+            vec![0xa2, 3, 4],
+            ascii_object(first),
+            ascii_object(second),
+        ]);
+        (comm, data)
+    }
+
+    #[test]
+    fn s26_data_slot_requires_one_consistent_physical_iccid_match() {
+        let (comm, data) = preference_plists("8901000000000000001", "8901000000000000001", "8901000000000000002");
+        assert_eq!(selected_slot_from_plists(&comm, &data), 1);
+        let (comm, data) = preference_plists("8901000000000000002", "8901000000000000001", "8901000000000000002");
+        assert_eq!(selected_slot_from_plists(&comm, &data), 2);
+        let (comm, data) = preference_plists("8901000000000000002", "8901000000000000001", "8901000000000000001");
+        assert_eq!(selected_slot_from_plists(&comm, &data), 0);
+        let (comm, data) = preference_plists("8901000000000000001", "8901000000000000001", "");
+        assert_eq!(selected_slot_from_plists(&comm, &data), 1);
+        let (comm, data) = preference_plists("8901000000000000002", "", "8901000000000000002");
+        assert_eq!(selected_slot_from_plists(&comm, &data), 2);
+        let one_slot_data = binary_plist(&[
+            vec![0xd1, 1, 2],
+            ascii_object("PersonalitySlots"),
+            vec![0xa1, 3],
+            ascii_object("8901000000000000001"),
+        ]);
+        let (comm, _) = preference_plists("8901000000000000001", "8901000000000000001", "8901000000000000002");
+        assert_eq!(selected_slot_from_plists(&comm, &one_slot_data), 0);
+        let (comm, data) = preference_plists("8901000000000000003", "8901000000000000001", "8901000000000000002");
+        assert_eq!(selected_slot_from_plists(&comm, &data), 0);
+        let (comm, data) = preference_plists("", "8901000000000000001", "8901000000000000002");
+        assert_eq!(selected_slot_from_plists(&comm, &data), 0);
+        let (comm, data) = preference_plists("8901000000000000001", "8901000000000000001", "8901000000000000002");
+        let (comm_next, data_next) =
+            preference_plists("8901000000000000002", "8901000000000000001", "8901000000000000002");
+        assert_eq!(stable_selected_slot(Some((comm.clone(), data.clone())), Some((comm_next, data_next))), 0);
+        let duplicate_key = binary_plist(&[
+            vec![0xd2, 1, 3, 2, 4],
+            ascii_object("kLocalMultiSimPreferencesKey"),
+            vec![0xd1, 5, 6],
+            ascii_object("kLocalMultiSimPreferencesKey"),
+            vec![0xd1, 5, 6],
+            ascii_object("kDataSimIccidKey"),
+            ascii_object("8901000000000000001"),
+        ]);
+        assert_eq!(selected_slot_from_plists(&duplicate_key, &data), 0);
+        assert_eq!(selected_slot_from_plists(b"malformed", &data), 0);
+    }
+
+    #[test]
+    fn s26_data_slot_file_reads_fail_closed_and_follow_atomic_replacements() {
+        let root = unique_sock("prefs-root");
+        let root = root.trim_end_matches(".sock").to_owned();
+        let prefs = std::path::Path::new(&root).join("private/var/wireless/Library/Preferences");
+        std::fs::create_dir_all(&prefs).unwrap();
+        let comm_path = prefs.join("com.apple.commcenter.plist");
+        let data_path = prefs.join("com.apple.commcenter.data.plist");
+        assert_eq!(read_selected_data_slot(&root), 0);
+        let (comm, data) = preference_plists("8901000000000000001", "8901000000000000001", "8901000000000000002");
+        std::fs::write(&comm_path, comm).unwrap();
+        std::fs::write(&data_path, data).unwrap();
+        assert_eq!(read_selected_data_slot(&root), 1);
+        let (comm, data) = preference_plists("8901000000000000002", "8901000000000000001", "8901000000000000002");
+        let comm_tmp = prefs.join("replacement.plist");
+        std::fs::write(&comm_tmp, comm).unwrap();
+        std::fs::rename(&comm_tmp, &comm_path).unwrap();
+        std::fs::write(&data_path, data).unwrap();
+        assert_eq!(read_selected_data_slot(&root), 2);
+        let malformed_tmp = prefs.join("malformed.plist");
+        std::fs::write(&malformed_tmp, b"malformed replacement").unwrap();
+        std::fs::rename(&malformed_tmp, &comm_path).unwrap();
+        assert_eq!(read_selected_data_slot(&root), 0);
+        let (comm, data) = preference_plists("8901000000000000002", "8901000000000000001", "8901000000000000002");
+        std::fs::write(&comm_path, comm).unwrap();
+        std::fs::write(&data_path, data).unwrap();
+        assert_eq!(read_selected_data_slot(&root), 2);
+        let outside = prefs.join("outside.plist");
+        std::fs::write(&outside, b"not a plist").unwrap();
+        std::fs::remove_file(&comm_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &comm_path).unwrap();
+        assert_eq!(read_selected_data_slot(&root), 0);
+        let alias = format!("{root}-alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert_eq!(read_selected_data_slot(&alias), 0);
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn wait_for_selected_slot(session: &Mutex<NativeSession>, selected: u8) -> bool {
+        wait_for_selected_slot_timeout(session, selected, Duration::from_secs(2))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn wait_for_selected_slot_timeout(session: &Mutex<NativeSession>, selected: u8, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if session.lock().unwrap_or_else(PoisonError::into_inner).active_data_slot == selected {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn s26_data_slot_monitor_tracks_atomic_replacements_and_unknown_state() {
+        let root = unique_sock("prefs-watch");
+        let root = root.trim_end_matches(".sock").to_owned();
+        let prefs = std::path::Path::new(&root).join("private/var/wireless/Library/Preferences");
+        std::fs::create_dir_all(&prefs).unwrap();
+        let comm_path = prefs.join("com.apple.commcenter.plist");
+        let data_path = prefs.join("com.apple.commcenter.data.plist");
+        let (comm, data) = preference_plists("8901000000000000001", "8901000000000000001", "8901000000000000002");
+        std::fs::write(&comm_path, comm).unwrap();
+        std::fs::write(&data_path, data).unwrap();
+        let session = Arc::new(Mutex::new(NativeSession::default()));
+        let monitor = start_slot_monitor(&root, Arc::clone(&session)).unwrap();
+        assert!(wait_for_selected_slot(&session, 1));
+
+        let churn_dir = prefs.clone();
+        let churn = std::thread::spawn(move || {
+            for index in 0..50 {
+                let path = churn_dir.join(format!("unrelated-{index}.plist"));
+                std::fs::write(&path, b"unrelated").unwrap();
+                std::fs::remove_file(path).unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let comm_tmp = prefs.join("commcenter.next");
+        std::fs::write(&comm_tmp, b"malformed replacement").unwrap();
+        std::fs::rename(&comm_tmp, &comm_path).unwrap();
+        assert!(wait_for_selected_slot_timeout(&session, 0, Duration::from_millis(350)));
+        churn.join().unwrap();
+        let (comm, _) = preference_plists("8901000000000000002", "8901000000000000001", "8901000000000000002");
+        std::fs::write(&comm_tmp, comm).unwrap();
+        std::fs::rename(&comm_tmp, &comm_path).unwrap();
+        assert!(wait_for_selected_slot(&session, 2));
+        drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn s26_data_slot_monitor_stays_unknown_until_watch_is_installed() {
+        let root = unique_sock("prefs-no-watch");
+        let root = root.trim_end_matches(".sock").to_owned();
+        let session = Arc::new(Mutex::new(NativeSession::default()));
+        let monitor = start_slot_monitor(&root, Arc::clone(&session)).unwrap();
+        assert_eq!(session.lock().unwrap_or_else(PoisonError::into_inner).active_data_slot, 0);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(session.lock().unwrap_or_else(PoisonError::into_inner).active_data_slot, 0);
+
+        let prefs = std::path::Path::new(&root).join("private/var/wireless/Library/Preferences");
+        std::fs::create_dir_all(&prefs).unwrap();
+        let (comm, data) = preference_plists("8901000000000000002", "8901000000000000001", "8901000000000000002");
+        std::fs::write(prefs.join("com.apple.commcenter.plist"), comm).unwrap();
+        std::fs::write(prefs.join("com.apple.commcenter.data.plist"), data).unwrap();
+        assert!(wait_for_selected_slot_timeout(&session, 2, Duration::from_secs(3)));
+        drop(monitor);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn read_one_frame(stream: &mut UnixStream, framer: &mut WireFramer) -> (u16, Vec<u8>) {

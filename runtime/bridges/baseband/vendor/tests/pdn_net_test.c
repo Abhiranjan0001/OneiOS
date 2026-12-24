@@ -293,6 +293,38 @@ static void replace_link(void) {
     assert(sim.deletes == 2 && sim.flags & IFF_UP);
 }
 
+static void pdn_dns_owner(void) {
+    struct br_pdn_net net = {0};
+    reset();
+    replace("uplink.state", "primary=wlan0\ndns1=203.0.113.53\n");
+    replace("pdn-dns.state", "stale=previous-session\n");
+    assert(!br_pdn_net_apply(&net, &cell, "."));
+    contains("pdn-dns.state", "ifname=rmnet_data7\nipv4=192.0.2.2\ndns1=192.0.2.53\n");
+    contains("uplink.state", "primary=wlan0\n");
+    br_pdn_net_restore(&net);
+    assert(access("pdn-dns.state", F_OK) == -1 && errno == ENOENT);
+
+    reset();
+    net = (struct br_pdn_net){0};
+    qmi_wds_settings no_dns = cell;
+    no_dns.dns1[0] = 0;
+    no_dns.dns2[0] = 0;
+    assert(!br_pdn_net_apply(&net, &no_dns, "."));
+    contains("pdn-dns.state", "ifname=rmnet_data7\nipv4=192.0.2.2\n");
+    assert(access("pdn-dns.state", F_OK) == 0);
+    br_pdn_net_restore(&net);
+    assert(access("pdn-dns.state", F_OK) == -1 && errno == ENOENT);
+
+    reset();
+    net = (struct br_pdn_net){0};
+    assert(!br_pdn_net_apply(&net, &cell, "."));
+    replace("pdn-dns.state", "ifname=rmnet_new\nipv4=198.51.100.2\ndns1=198.51.100.53\n");
+    br_pdn_net_restore(&net);
+    contains("pdn-dns.state", "ifname=rmnet_new\nipv4=198.51.100.2\n");
+    assert(!unlink("pdn-dns.state"));
+    assert(!unlink("uplink.state") || errno == ENOENT);
+}
+
 static void guest_link(void) {
     reset();
     struct br_pdn_net net = {0};
@@ -320,6 +352,7 @@ int main(void) {
     wifi_primary_rule();
     replace_link();
     guest_link();
+    pdn_dns_owner();
     assert(!chdir("/") && !rmdir(dir));
     puts("PDN network ownership tests passed");
     return 0;
