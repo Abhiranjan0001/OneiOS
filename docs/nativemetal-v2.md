@@ -912,3 +912,7 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   - A/B with `NATIVE_METAL_A740_VSC_PROMOTE=1`: drags 46/76/77 fps, flings 72/65/74; no gain, no GPU faults; it
     stays off. The panel copy now times itself on the GPU (the always-on counter around its words, read back when
     its host IB comes round again): `panel copy: N copies, GPU X us each, longest Y us` every 1200 copies.
+  - The copy's own GPU time, booted (GPU host built from 5b9a6290): 922-990 us a copy (longest 2.3 ms) over 6000
+    copies, about 32 MiB moved per copy. That round: drags 42/90/84 fps, flings 62/94/74 (run-to-run spread is about
+    8 fps). A heavy drag frame's GPU work: backboardd 4.6-5.9 ms + the copy about 1 ms + SpringBoard's and the widget
+    renderers' frames, about 9 ms of every frame against 8.3 ms at 120 Hz.
