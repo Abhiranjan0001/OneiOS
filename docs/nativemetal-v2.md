@@ -773,4 +773,8 @@ Fix (patch 0040 and iKernel):
 - The first time such a wait covers a surface, iKernel sets its IOSurface value `OneiOSDisplayFramebuffer`, and V2
   skips the capture sync for it. Captures and other surfaces keep the wait. `NM_V2_DISPLAY_CAPTURE_SYNC=1` restores it.
 
-Host tests: runtime/ikernel 716 passed (new: the flag's blob parses back as IOSurfaceSetValue's). Not booted yet.
+Host tests: runtime/ikernel 716 passed (new: the flag's blob parses back as IOSurfaceSetValue's). Booted on the Tab S9
+(r0042): backboardd's commit 0.94 ms a frame (was 8-9 ms), V2's Metal calls 1.3 ms a frame; every swap waits for its
+writes (4.8k waits, 0 timed out, at most 8-18 ms); the panel capture matches the build before (mean diff 0.47). Pulls
+39.8 fps mean (was 38.4): the compositor now idles between frames (backboardd 16%, SpringBoard 34% of a core), so the
+remaining gaps come from what feeds it, not from V2.
