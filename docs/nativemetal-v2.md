@@ -790,3 +790,13 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
 - GMEM instead of sysmem for 1x passes (`NATIVE_METAL_PREFER_SYSMEM_1X=0`): no change (drag 64-80, fling 67-71 fps;
   sysmem 65-68 and 68-71), the picture the same (mean diff 0.35). The default stays.
 - Next: which passes of a compositor frame cost the GPU time (a per-pass GPU timer in V2).
+- Per pass (V2's own pass profiler: `touch /tmp/nm_prof_trigger_<pid>` inside iOS, the dump in
+  `/tmp/nm_prof_dump_<pid>.txt`): one backboardd frame during a pull took 8.37 ms of GPU time, 7.7 ms of it in sysmem
+  passes over the 1600x2560 linear framebuffer that read it in the shader (CoreAnimation's glass and vibrancy,
+  `fl=F`). On A740 those draws run with the single-primitive flush, so overlapping primitives wait for each other:
+  one 17-draw pass took 4.56 ms.
+- Patch 0041: V2's timed GMEM promotion of such passes (sysmem 1.6 ms or more -> GMEM) now runs on A740 too. Booted
+  (r0047): the frame 5.63 ms of GPU time (the 4.56 ms pass 1.74 ms in GMEM); a warm 2 s drag 79-81 fps (was 65-68), a
+  fling 68-96 fps (was 68-71); the panel picture the same (mean diff 0.55 against r0042). Keeping every such pass in
+  GMEM instead (`NM_DISABLE_PRE_VSC_FB_GUARD=1`) was no faster: each full-screen GMEM pass costs about 0.8 ms to load
+  and store the linear framebuffer, so only the slow ones are worth moving.
