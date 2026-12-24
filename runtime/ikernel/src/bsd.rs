@@ -534,32 +534,34 @@ unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64, pre_st: Option<&libc
         } else {
             lstat(host_path.as_ptr(), &mut st)
         };
+        // Taken now: the device stand-ins below make system calls of their own (access, locks) that may change it.
+        let err = if r != 0 { errno() } else { 0 };
         let mut raw = false;
         let mut rdev = 0;
-        if r != 0 && errno() == ENOENT && disk_node(host_path, &mut raw, &mut rdev, None) {
+        if err == ENOENT && disk_node(host_path, &mut raw, &mut rdev, None) {
             disk_stat(&mut st, raw, rdev);
             let out = &mut *gp::<d::stat64_>(out);
             d::stat_from_linux(&st, out);
             out.rdev = rdev as i32;
             return Sys::ok(0);
         }
-        if r != 0 && errno() == ENOENT && crate::bt::is_available() && crate::bt::stat_device(host_path, &mut st) {
+        if err == ENOENT && crate::bt::is_available() && crate::bt::stat_device(host_path, &mut st) {
             d::stat_from_linux(&st, &mut *gp(out));
             return Sys::ok(0);
         }
-        if r != 0 && errno() == ENOENT && crate::gnss::is_available() && crate::gnss::stat_device(host_path, &mut st) {
+        if err == ENOENT && crate::gnss::is_available() && crate::gnss::stat_device(host_path, &mut st) {
             d::stat_from_linux(&st, &mut *gp(out));
             return Sys::ok(0);
         }
         if r != 0
-            && errno() == ENOENT
+            && err == ENOENT
             && crate::baseband::is_available()
             && crate::baseband::stat_device(host_path, &mut st)
         {
             d::stat_from_linux(&st, &mut *gp(out));
             return Sys::ok(0);
         }
-        if r != 0 && errno() == ENOENT && host_path == crate::torch::kDevice {
+        if err == ENOENT && host_path == crate::torch::kDevice {
             st.st_mode = S_IFCHR | 0o666;
             st.st_nlink = 1;
             st.st_ino = 0x3fe;
@@ -569,7 +571,7 @@ unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64, pre_st: Option<&libc
             return Sys::ok(0);
         }
         if r != 0 {
-            return Sys::fail(d::err(errno()));
+            return Sys::fail(d::err(err));
         }
         let out = &mut *gp::<d::stat64_>(out);
         d::apply_guest_mode(&mut st, Some(host_path), -1, follow, true, true);
@@ -3739,6 +3741,43 @@ mod tests {
         eprintln!("checked microphone devices");
     }
     use super::*;
+
+    #[test]
+    fn stat_of_missing_linguistic_asset_is_enoent() {
+        // Safari aborts when stat on a missing LinguisticData asset bundle answers anything but
+        // ENOENT (issue #495, report 79: libc++ filesystem_error "Resource temporarily unavailable").
+        const CHILD: &str = "IKERNEL_STAT_ENOENT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stderr.contains("checked missing stat"), "{stderr}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ikernel-stat-{}", std::process::id()));
+        let root = dir.join("root");
+        std::fs::create_dir_all(root.join("System/Library/LinguisticData")).unwrap();
+        path::set_root(&std::ffi::CString::new(root.as_os_str().as_encoded_bytes()).unwrap());
+        let page = vm::test_guest_page();
+        let name = c"//System/Library/LinguisticData//DeltaAssets_en_US.bundle";
+        // SAFETY: the isolated child owns the guest page.
+        unsafe {
+            ptr::copy_nonoverlapping(name.as_ptr(), page as *mut c_char, name.to_bytes_with_nul().len());
+            let out = page + 1024;
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            for num in [B_stat64, B_lstat64] {
+                crate::sys::set_errno(EAGAIN);
+                let r = bsd(&mut ctx, num, &[page, out]);
+                eprintln!("num {num} err {}", r.err);
+                assert_eq!(r.err, d::ENOENT_);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("checked missing stat");
+    }
 
     #[test]
     fn only_guest_init_can_end_the_session_via_reboot() {

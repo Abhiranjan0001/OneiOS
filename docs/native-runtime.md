@@ -988,6 +988,20 @@ attempting a destructive exchange. A thread only claims a pending request
 when the exchange succeeds. This avoids writing shared cache lines on the
 common empty path. Child exit notification and waitpid semantics are unchanged.
 
+### errno across host signals (2026-12-25)
+
+The host signal handler (`idroid_signal_dispatch`) now puts the interrupted code's
+`errno` back when it returns. System calls are emulated inside the SIGSYS handler,
+and the handler's fault paths (`vm::write_held`, `memobj::on_remote_fault`) wait on
+futexes that leave ETIMEDOUT or EAGAIN behind. A fault that landed between a host
+`stat` and its `errno` read could turn a missing file's ENOENT into EAGAIN.
+Safari's libc++ `std::filesystem` throws on that and aborts (#495, tracker report 79:
+`posix_stat ... Resource temporarily unavailable` for a missing LinguisticData asset bundle).
+`do_stat` also takes `errno` right after the host call, before the device
+stand-ins make system calls of their own. Host tests: a SIGSEGV on a held write
+keeps the caller's ENOENT (it read ETIMEDOUT without the fix), and `stat` of the
+missing asset path answers ENOENT. Not yet phone-booted.
+
 ### Region lookups and Mach message storage (2026-12-15)
 
 Memory objects and mach_vm_region now share a single reader for
