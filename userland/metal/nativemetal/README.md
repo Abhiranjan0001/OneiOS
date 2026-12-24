@@ -211,6 +211,12 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 55. `0055-rot-direct-turn-b.patch`: the A2D turn 3 maps to `TURN_B` (booted: `TURN_A` drew landscape upside down).
 56. `0056-rot-direct-default.patch`: landscape passes are drawn turned into the panel surface by default (0053-0055,
    booted on the Tab S9); `NM_V2_ROT_DIRECT=0` turns it off.
+57. `0057-tex-pool-size-classes.patch`: in the compositor, pool-eligible textures are allocated rounded up to a size
+   class an eighth of the next power of two apart (at most a quarter more, under the 32 MiB single-texture cap), and
+   a pooled texture of the request's class serves it, Private UBWC ones with no CPU view included (their flag init
+   and colour clear run on the GPU timeline); a single-slice UBWC texture in a larger BO is colour-cleared like an
+   exact-size one (`metal-plan` `ubwc_flag_init_target`). backboardd asked for a render target a little taller on
+   nearly every frame of a sheet animation, so a freed one never fit. `NM_V2_TEX_POOL_CLASSES=0` turns it off.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

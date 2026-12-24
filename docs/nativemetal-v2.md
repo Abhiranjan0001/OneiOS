@@ -1233,3 +1233,14 @@ trail.
   errors, 0 host refusals, battery 29.8 C. Still on the frame path: the import of the 32-37% of buffers that found
   none ready (the steady demand passes the 160 MiB cap), and the import's per-page pinning itself. The real fix is
   in V2: it allocates these transient textures afresh on every gesture.
+- V2 patch 0057, texture pool size classes (2026-12-25, booted on the Tab S9, p57): V2's owned-texture pool reused
+  a freed texture only for a request up to 2 MiB larger and, for Private UBWC ones with no CPU view, only of the
+  exact size; during a sheet animation backboardd asks for a render target a little taller every frame, so a freed
+  one never fit. In the compositor, pool-eligible textures are now allocated rounded up to a class an eighth of the
+  next power of two apart, a pooled texture of the request's class serves it (no-CPU UBWC included: flag init and
+  colour clear on the GPU timeline), and `metal-plan` colour-clears a single-slice UBWC texture in a larger BO like
+  an exact-size one. `NM_V2_TEX_POOL_CLASSES=0` turns it off. p57 against p56: backboardd's buffers of 1 MiB or more
+  503 -> 396 a session (the GPU host's `ready backings` counts), 0 errors, 0 host refusals, no GPU faults; the
+  landscape Home Screen and Notification Centre draw as before (the grey bands of the landscape weather widget and
+  the dock's vertical seams are the same in p36's shot). Gestures within run-to-run noise (portrait drags
+  114/113/117, landscape 109/115/115 fps). The GPU host's import cost per new buffer is unchanged.
