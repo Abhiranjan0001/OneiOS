@@ -1533,6 +1533,19 @@ mod tests {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
         let directory = repo.join("runtime/ikernel-gpuhost/patches/reims-vgpu");
         let patches = sorted_patch_files(&directory).unwrap();
+        let xr10 = &patches[1];
+        assert_eq!(xr10.file_name().unwrap(), "0002-ios-withhold-xr10-from-render-server.patch");
+        let xr10_body = fs::read_to_string(xr10).unwrap();
+        assert!(xr10_body.contains("\nSubject: [PATCH] "));
+        assert!(xr10_body.contains("return name == nullptr || strcmp(name, \"backboardd\") != 0;"));
+        assert!(!xr10_body.contains("strstr(name, \"Poster\")"));
+        let xr10_checked =
+            Command::new("git").current_dir(&repo).args(["apply", "--numstat", "--"]).arg(xr10).output().unwrap();
+        assert!(
+            xr10_checked.status.success() && !xr10_checked.stdout.is_empty(),
+            "0002-ios-withhold-xr10-from-render-server.patch: {}",
+            String::from_utf8_lossy(&xr10_checked.stderr)
+        );
         for (offset, name) in [
             "0003-android-use-kms-screen-refresh.patch",
             "0004-android-wake-control-ring-producers.patch",

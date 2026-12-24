@@ -374,6 +374,19 @@ impl Heard {
         }
         false
     }
+    /// Whether at least `min_count` reports arrived and `pred` holds on the latest sample within 2 s.
+    /// Avoids racing the 10 ms background poller across two non-atomic fake-sysfs writes.
+    fn wait_for(&self, min_count: usize, mut pred: impl FnMut(Sample) -> bool) -> bool {
+        for _ in 0..400 {
+            let g = self.0.lock().unwrap();
+            if g.0 >= min_count && pred(g.1) {
+                return true;
+            }
+            drop(g);
+            sleep(Duration::from_millis(5));
+        }
+        false
+    }
 }
 
 fn ms(n: u64) {
@@ -403,9 +416,7 @@ fn session() {
     assert_eq!(heard.count(), 0);
     write_node(r0, "battery", "status", "Charging\n");
     write_node(r0, "usb", "online", "1\n");
-    assert!(heard.wait(1));
-    let last = heard.last();
-    assert!(last.plugged && last.charging && last.current_ma == 420);
+    assert!(heard.wait_for(1, |s| s.plugged && s.charging && s.current_ma == 420));
     let after_plug = heard.count();
     write_node(r0, "battery", "capacity", "74\n");
     assert!(heard.wait(after_plug + 1));
@@ -453,16 +464,12 @@ fn session_on_charger() {
 
     write_node(r0, "usb", "online", "0\n");
     write_node(r0, "battery", "status", "Discharging\n");
-    assert!(heard.wait(1));
-    let last = heard.last();
-    assert!(!last.plugged && !last.full && !last.charging);
+    assert!(heard.wait_for(1, |s| !s.plugged && !s.full && !s.charging));
 
     let n = heard.count();
     write_node(r0, "usb", "online", "1\n");
     write_node(r0, "battery", "status", "Charging\n");
-    assert!(heard.wait(n + 1));
-    let last = heard.last();
-    assert!(last.plugged && last.charging);
+    assert!(heard.wait_for(n + 1, |s| s.plugged && s.charging));
     let n = heard.count();
     ms(60);
     assert_eq!(heard.count(), n); // one report per change

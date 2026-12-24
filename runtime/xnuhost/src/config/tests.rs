@@ -1654,9 +1654,16 @@ fn automatic_profiles_require_ikernel_and_hardware_metal() {
     assert!(c.takeover_untested_warning().is_some());
     assert_eq!(c.panel_fallback, Some(PanelMode { width: 1080, height: 2340, hz: 0 }));
     assert_eq!(c.hw.all, Backend::Samsung);
+    assert_eq!(c.hw.choose(Bridge::Display, Backend::Unset).0, Backend::Treble);
     assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
     assert!(c.hw.fallback_allowed());
-    assert!(c.host_line.contains("; defaults: hw-backend=samsung, hw-backend-haptics=treble, hw-backend-fallback=1, panel-fallback=1080x2340; read: "), "{}", c.host_line);
+    assert!(
+        c.host_line.contains(
+            "; defaults: hw-backend=samsung, hw-backend-display=treble, hw-backend-haptics=treble, hw-backend-fallback=1, panel-fallback=1080x2340; read: "
+        ),
+        "{}",
+        c.host_line
+    );
     for bad in [
         "gpu=2d",
         "engine=xnu",
@@ -4267,8 +4274,15 @@ fn ikernel_engine_has_no_ram_block_and_no_caps() {
 fn s26_cellular_is_explicit_and_master_off_wins() {
     let mut config = Config::new();
     assert!(!config.s26_cellular);
+    assert_eq!(config.switch_value("s26-cellular").as_deref(), Some("0"));
+    assert_eq!(config.switch_value("native-cellular").as_deref(), Some("0"));
     args(&mut config, &["--set", "s26-cellular=1"]).unwrap();
     assert!(config.s26_cellular);
+    assert_eq!(config.switch_value("s26-cellular").as_deref(), Some("1"));
+    assert!(config.set("native-cellular", "1").is_ok());
+    assert_eq!(config.switch_value("native-cellular").as_deref(), Some("1"));
+    assert!(config.set("native-cellular", "0").is_ok());
+    assert_eq!(config.switch_value("native-cellular").as_deref(), Some("0"));
     assert!(config.set("s26-cellular", "maybe").is_err());
     assert!(!Config::new().s26_cellular);
     for native in [None, Some(true), Some(false)] {

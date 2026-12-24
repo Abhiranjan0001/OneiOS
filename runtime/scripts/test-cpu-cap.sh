@@ -329,9 +329,30 @@ for bad in ikernel-gpu-host=off ikernel-gpu-host=/wrong gpu=2d engine=xnu; do
     contains 'PREFLIGHT REFUSED: automatic profiles require'
 done
 printf 'ikernel-gpu-host=auto\ngpu=auto\n' > "$stage/config/xnuhost.conf"
+cat > "$stage/runtime/bin/ikernel-gpuhost" <<'GPU_CHECK'
+#!/bin/sh
+if [ "$1" != --check-metal ]; then
+    echo "unexpected args: $*" >&2
+    exit 2
+fi
+if [ -f "$ONEIOS_TEST_ROOT/metal-fail" ]; then
+    cat "$ONEIOS_TEST_ROOT/metal-fail" >&2
+    exit 1
+fi
+echo "reims-vgpu: hardware Metal via Vulkan on Test GPU" >&2
+echo "gpu-host: hardware Metal ready" >&2
+exit 0
+GPU_CHECK
+chmod 700 "$stage/runtime/bin/ikernel-gpuhost"
 OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover)
 contains 'Automatic profile: iKernel with hardware Metal required'
+contains 'Hardware Metal preflight: ok (hardware Metal via Vulkan on Test GPU)'
 contains 'Host profile: host-info: device=automatic'
+printf 'Mali-G57: Vulkan 1.1 is below 1.3 floor; missing VK_KHR_dynamic_rendering\ngpu-host: hardware Metal unavailable (status 1)\n' > "$FIXTURE/metal-fail"
+if OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail 'automatic profile passed despite failing --check-metal'; fi
+contains 'PREFLIGHT REFUSED: hardware Metal preflight failed:'
+contains 'Mali-G57: Vulkan 1.1 is below 1.3 floor'
+rm -f "$FIXTURE/metal-fail"
 rm "$stage/config/xnuhost.conf" "$stage/runtime/bin/ikernel-gpuhost"
 printf 'host-info: device=automatic takeover=untested (old runtime)\n' > "$FIXTURE/host-info"
 if OUTPUT=$(mode_check hosted); then fail 'automatic profile accepted a missing Metal requirement'; fi

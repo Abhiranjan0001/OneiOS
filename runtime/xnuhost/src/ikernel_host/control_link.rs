@@ -213,7 +213,7 @@ fn busy(previous: &[(u64, u64)], now: &[(u64, u64)], cpus: impl Iterator<Item = 
             Some((b1.checked_sub(*b0)?.min(a1 - a0), a1 - a0))
         })
         .fold((0, 0), |(b, a), (used, all)| (b + used, a + all));
-    (all != 0).then(|| used as f64 * 100.0 / all as f64)
+    (all != 0).then_some(used as f64 * 100.0 / all as f64)
 }
 
 impl HostSample {

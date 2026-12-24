@@ -461,7 +461,7 @@ pub enum Command {
     },
     /// Sync all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to the phone's staged ikernel-root:
     /// rebuilds V54AP registry.bin (exclaves stripped, sRGB gamut, 256-byte linear display pipe, IOMFBNumLayers dict),
-    /// writes identity, merges hosted preferences and launchd jobs (restores duetexpertd on demand and CommCenter with native-cellular=1),
+    /// writes identity, merges hosted preferences and launchd jobs (restores duetexpertd on demand and CommCenter with native-cellular=1 or s26-cellular=1),
     /// patches V54/AVCaptureSession.plist and com.apple.camera.plist, optionally stages
     /// iDroidAudio.driver and ISP.mediacapture, and patches 24B156 preferredScale to @3x
     SyncV54 {
@@ -2590,20 +2590,31 @@ pub fn sync_v54_cleanup_script() -> &'static str {
 }
 
 fn sync_native_cellular(conf: &str) -> Result<bool> {
-    session_flag(conf, "native-cellular", false)
+    let native = session_flag_opt(conf, "native-cellular")?;
+    let s26 = session_flag_opt(conf, "s26-cellular")?.unwrap_or(false);
+    Ok(match native {
+        Some(false) => false,
+        Some(true) => true,
+        None => s26,
+    })
 }
 
-fn session_flag(conf: &str, key: &str, mut enabled: bool) -> Result<bool> {
+fn session_flag(conf: &str, key: &str, default: bool) -> Result<bool> {
+    Ok(session_flag_opt(conf, key)?.unwrap_or(default))
+}
+
+fn session_flag_opt(conf: &str, key: &str) -> Result<Option<bool>> {
+    let mut enabled = None;
     for line in conf.lines() {
         // Match xnuhost's boolean values and trim only the outside of the line.
         let Some(value) = line.trim_ascii().strip_prefix(key).and_then(|rest| rest.strip_prefix('=')) else {
             continue;
         };
-        enabled = match value {
+        enabled = Some(match value {
             "1" | "yes" | "true" => true,
             "0" | "no" | "false" => false,
             _ => bail!("xnuhost.conf: invalid {key} value {value:?}"),
-        };
+        });
     }
     Ok(enabled)
 }
@@ -2945,7 +2956,7 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
 ///    `prefs.toml` (including Always-On Display + `Preferences` watchdog exemptions + clearing `SBDontLockEver`) +
 ///    `launchd.rs` disables + `ensure_own_jobs()` (`dev.idroid.dns` & `dev.idroid.installd`), and stages them back
 ///    atomically with SHA-256 verification. CommCenter and its mobile helper are enabled when the session
-///    configuration sets `native-cellular=1`. Re-run this command after changing that setting.
+///    configuration sets `native-cellular=1` or `s26-cellular=1` (explicit `native-cellular=0` wins). Re-run this command after changing that setting.
 /// 3. Rebuilds the V54 rear groups and front camera from the saved original for HAL video, MultiCam and microphone input
 ///    and 12 MP stills. Seeds JPEG only if Camera has no saved format.
 /// 4. Optionally stages `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/{iDroidAudio,Info.plist}` and
@@ -4418,15 +4429,21 @@ mod tests {
     #[test]
     fn sync_v54_reads_native_cellular_from_session_config() {
         assert!(!sync_native_cellular("").unwrap());
-        assert!(!sync_native_cellular("# native-cellular=1\nother-native-cellular=1\n").unwrap());
+        assert!(!sync_native_cellular("# native-cellular=1\n# s26-cellular=1\nother-native-cellular=1\n").unwrap());
         for value in ["1", "yes", "true"] {
             assert!(sync_native_cellular(&format!("  native-cellular={value}\r\n")).unwrap());
+            assert!(sync_native_cellular(&format!("  s26-cellular={value}\r\n")).unwrap());
         }
         for value in ["0", "no", "false"] {
             assert!(!sync_native_cellular(&format!("native-cellular=1\nnative-cellular={value}\n")).unwrap());
+            assert!(!sync_native_cellular(&format!("s26-cellular=1\ns26-cellular={value}\n")).unwrap());
+            assert!(!sync_native_cellular(&format!("s26-cellular=1\nnative-cellular={value}\n")).unwrap());
+            assert!(!sync_native_cellular(&format!("native-cellular={value}\ns26-cellular=1\n")).unwrap());
         }
+        assert!(sync_native_cellular("s26-cellular=1\nnative-cellular=1\n").unwrap());
         assert!(sync_native_cellular("native-cellular= 1").is_err());
         assert!(sync_native_cellular("native-cellular=auto\nnative-cellular=1").is_err());
+        assert!(sync_native_cellular("s26-cellular=maybe").is_err());
     }
 
     #[test]

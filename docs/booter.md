@@ -78,6 +78,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--width W --height H`, `--hz N` (or `width=`, `height=`, `hz=` in the image set's `xnuhost.conf`) | the display helper's report of the panel | the guest's display mode (section 2.8); for a PC run or another panel |
 | `--set panel-fallback=WxH[@HZ]` (or `panel-fallback=` in `xnuhost.conf`) | 1440x3120@120 | the mode assumed only where the panel cannot be read (no helper report in time, no DRM panel; a bench run): section 2.8 step 4. For a phone whose panel is not the S24 Ultra's: the Galaxy S25, A56 and A55 are 1080x2340@120 (`docs/s25.md`, `docs/a56.md`, `docs/a55.md`). A read panel still wins |
 | `--set panel-rotate=auto\|0\|90\|270` (or `panel-rotate=` in `xnuhost.conf`; 2026-12-19, issue 396) | `auto` (the host phone's; `270` on `galaxy-fold5`) | the clockwise turn of iOS's picture on a panel whose KMS mode is wider than tall (`docs/gpu.md`): a sideways foldable inner screen (the Fold5's 2176x1812 panel upright at 1812x2176) gets `270` (90 degrees counter-clockwise); a portrait mode (the cover screen, every slab phone) is never turned. `auto` takes the host phone's row, else no turn. xnuhost gives iOS the turned size (touch, pen and reports follow) and starts `ikernel-gpuhost --scanout-turn N`, which sets Reims' `rvg_android_set_panel_turn` before it creates the device. Fold5 default pending a phone boot |
+| `--set touch-rotate=0\|90\|180\|270` (or `touch-rotate=` in `xnuhost.conf`; issue #520) | `0` | clockwise rotation in degrees applied to iKernel iOS touchscreen coordinates before rim-snap (`runtime/xnuhost/src/ikernel_host/touch.rs`) for foldables or panels whose digitizer axes are rotated relative to the iOS display. `0` is a no-op (host-tested only) |
 | `--set display-direct=0` (or `display-direct=0` in `xnuhost.conf`) | 1 | 0: xnuhost copies every frame into the memfd, even for a helper that can copy from guest RAM (section 2.8, direct frames) |
 | `--set display-post=apart\|serial` (or in `xnuhost.conf`) | apart | serial: the display helper reads no frame until it has posted the last, the one loop before 2026-11-24 (section 2.8, docs/switches.md) |
 | `--set display-present=ahb\|window` (or in `xnuhost.conf`) | ahb | ahb: the display helper posts into write-only AHardwareBuffers on a child of its layer (no CPU cache maintenance of the whole buffer at each lock and post; it falls back to the window by itself when they cannot be had); window: it locks and posts the layer's window as before 2026-11-25 (section 2.8, docs/switches.md) |
@@ -2406,16 +2407,20 @@ non-personal hardware tokens bounded under 400 bytes: `form-factor=slab|fold-boo
 `panels=<conn:mode,...>`, `backlight=<node:max>`, `wifi=<iface>`, and `touch=<name,...>`.
 An automatic profile selects a similar reference row from the host table (for example, an unlisted Galaxy Z Fold8
 `SM-F976` / `q8q` picks `galaxy-fold7` via `fold-family`) only for safe portable defaults (`hw-backend`,
-`hw-backend-haptics=treble`, `hw-backend-fallback=1`, probed `panel-fallback` or the base row's fallback,
-`sensors-hz=20`, and `ram-session-reserve=2048M`) and never inherits `takeover: true`, `gpu=2d`, `clocks-top=oneui`,
-`boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps.
-The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, records
-`control/base/require-metal`, and passes `ONEIOS_REQUIRE_METAL=1` into xnuhost and the GPU host. If
-`xnuhost.conf` sets `host-device=none` while an automatic launch is requested, the switch refuses with an
-explicit message pointing to `host-device=none`. `ikernel_host::run::main` logs the `host:` line on every
-iKernel session, and `oneios-tool log summary` prints it directly below `versions:`. Conflicting hosted, 2D,
-and disabled or custom GPU-host settings fail setup. Missing hardware readiness ends startup before iKernel
-launches. See [automatic profile graphics](gpu.md#automatic-profile-graphics).
+`hw-backend-display=treble` when the primary DRM panel lives on a non-`card0` card or `gpu-probe=drm-amdgpu`,
+`hw-backend-haptics=treble`, `hw-backend-fallback=1`, probed `panel-fallback` parsed from Android DRM sysfs modes
+including refresh/interface suffixes such as `1080x2340x120xvi`, `1260x2800x60cmd`, and `1080x2340120hs` or the base
+row's fallback, `sensors-hz=20`, and `ram-session-reserve=2048M`) and never inherits `takeover: true`, `gpu=2d`,
+`clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps.
+The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, runs a read-only
+`ikernel-gpuhost --check-metal` preflight probe BEFORE stopping Android (refusing GPUs below the Vulkan 1.3 /
+`metal2vulkan` floor such as Mali-G52/G57/G68 while One UI is still running), records `control/base/require-metal`,
+and passes `ONEIOS_REQUIRE_METAL=1` into xnuhost and the GPU host. If `xnuhost.conf` sets `host-device=none` while an
+automatic launch is requested, the switch refuses with an explicit message pointing to `host-device=none`.
+`ikernel_host::run::main` logs the `host:` line on every iKernel session, and `oneios-tool log summary` prints it
+directly below `versions:`. Conflicting hosted, 2D, and disabled or custom GPU-host settings fail setup. Missing
+hardware readiness ends startup before iKernel launches. See [automatic profile graphics](gpu.md#automatic-profile-graphics)
+(panel mode parsing, multi-card Exynos DRM fallback/reset, and `--check-metal` preflight are host-tested only).
 
 `xnuhost --host-info [--host-device ...] [--host-props FILE] [--config FILE]` prints one line and exits 0 (2 for a
 `host-device=` that names no row), without an image: `host-info: device=galaxy-s24-ultra takeover=yes (matched by

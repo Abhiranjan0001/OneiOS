@@ -191,6 +191,13 @@ static NSString *oneios_pretty_state(NSString *raw) {
     return raw.capitalizedString;
 }
 
+static NSString *oneios_pretty_bridge_state(NSString *key, NSString *raw) {
+    if ([key isEqualToString:@"baseband"] && [raw.lowercaseString isEqualToString:@"disabled"]) {
+        return @"Off (opt-in)";
+    }
+    return oneios_pretty_state(raw);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Host Control IPC: /private/var/oneios/run (fallback /private/var/run/oneios) */
 /* -------------------------------------------------------------------------- */
@@ -1055,7 +1062,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         UIColor *stColor = oneios_color_for_bridge_state(state);
 
         cell.textLabel.text = name;
-        cell.detailTextLabel.text = oneios_pretty_state(state);
+        cell.detailTextLabel.text = oneios_pretty_bridge_state(key, state);
         cell.detailTextLabel.textColor = stColor;
         cell.imageView.image = oneios_symbol(sym, UIImageSymbolScaleMedium);
         cell.imageView.tintColor = stColor;
