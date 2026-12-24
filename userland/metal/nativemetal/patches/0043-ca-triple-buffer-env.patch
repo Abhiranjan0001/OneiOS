@@ -1,0 +1,36 @@
+From b0c54b854079dfbf913d6dae9c43191ca4dd7fdd Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 13:47:31 +0530
+Subject: [PATCH] v2: CA triple buffering from NM_V2_CA_TRIPLE_BUFFER where
+ there are no boot-args
+
+iKernel answers kern.bootargs with an empty string, so ca-triple-buffer=1
+never set CA_FORCE_TRIPLE_BUFFERED_LATENCY there. Take it from the
+environment too: on unless NM_V2_CA_TRIPLE_BUFFER=0.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9835e7d..ba9d79c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2712,8 +2712,13 @@ static void nm_v2_ws_drain_pending_submits(void);
+ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
+     if (!nm_v2_is_compositor_name(getprogname())) return;
+ 
+-    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
+-    if (nm_v2_bootarg_set("ca-triple-buffer=1")) {
++    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY. Hosts without boot-args (iKernel answers
++    // kern.bootargs with "") take it from NM_V2_CA_TRIPLE_BUFFER instead: on unless it is "0". With two
++    // framebuffers the compositor cannot start a frame while one is on its way to the panel and the next is
++    // queued, and the GPU idles between frames (Tab S9: 64-82% busy during pulls at 71-93 fps).
++    const char *tripleEnv = getenv("NM_V2_CA_TRIPLE_BUFFER");
++    const bool tripleByEnv = !(tripleEnv && tripleEnv[0] == '0' && tripleEnv[1] == '\0');
++    if (nm_v2_bootarg_set("ca-triple-buffer=1") || tripleByEnv) {
+         auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+         auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+         unsigned index = ~0u;
+-- 
+2.56.1.windows.2
+

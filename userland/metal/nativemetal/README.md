@@ -163,6 +163,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    in the batch. CoreAnimation draws most framebuffer-fetch passes of a frame with the same blend shader, so with 0041
    alone one heavy pass (4.6 ms in sysmem) moved the frame's light ones (0.03-0.36 ms in sysmem, 0.8-1.0 ms in 6-tile
    GMEM) to GMEM too.
+43. `0043-ca-triple-buffer-env.patch`: backboardd's CoreAnimation triple buffering (`CA_FORCE_TRIPLE_BUFFERED_LATENCY`,
+   upstream's `ca-triple-buffer=1` boot argument) also from the environment: iKernel answers `kern.bootargs` with an
+   empty string, so it was never on there. On unless `NM_V2_CA_TRIPLE_BUFFER=0`.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
