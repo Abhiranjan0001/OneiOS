@@ -461,7 +461,7 @@ pub trait ScanoutBackend: Send + 'static {
         modifier: u64,
     ) -> std::io::Result<ImportedFb>;
     fn destroy_buffer(&mut self, fb: ImportedFb);
-    fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>>;
+    fn flip(&mut self, fb: ImportedFb, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>>;
     fn restore(&mut self) -> Option<OwnedFd>;
     /// Restores the panel to a clean blank framebuffer, optionally waiting briefly on `wait_fence` if KMS reports
     /// `EBUSY` while a previous flip is still latching. Defaults to [`Self::restore`].
@@ -648,8 +648,8 @@ impl ScanoutBackend for DrmScanoutBackend {
         display::destroy_dma_buf(fb);
     }
 
-    fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
-        let out = display::flip_dma_buf(fb_id, in_fence_fd, transfer)?;
+    fn flip(&mut self, fb: ImportedFb, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
+        let out = display::flip_dma_buf(fb, in_fence_fd, transfer)?;
         if let Some(k) = &self.kgsl {
             k.on_frame();
         }
@@ -972,14 +972,14 @@ impl Connection {
                 return Ok(());
             }
         }
-        let fb_id = match self.buffers.get(&p.buffer).or_else(|| self.forgotten_active.get(&p.buffer)) {
+        let fb = match self.buffers.get(&p.buffer).or_else(|| self.forgotten_active.get(&p.buffer)) {
             Some(c)
                 if p.transfer == 0
                     || (self.hdr_checked
                         && c.fb.fourcc == u32::from_le_bytes(*b"AB30")
                         && self.hdr_caps & p.transfer != 0) =>
             {
-                c.fb.fb_id
+                c.fb
             }
             _ => {
                 self.stats.dropped += 1;
@@ -994,7 +994,7 @@ impl Connection {
         if self.on_screen.is_none() {
             self.kms_owner.store(true, Ordering::Release);
         }
-        match backend.flip(fb_id, p.acquire_fence.as_ref().map(|f| f.as_raw_fd()), p.transfer) {
+        match backend.flip(fb, p.acquire_fence.as_ref().map(|f| f.as_raw_fd()), p.transfer) {
             Ok(out_fence) => {
                 // Close acquire fence after commit (dropped with `p`).
                 drop(p.acquire_fence);
@@ -1008,7 +1008,7 @@ impl Connection {
                 if self.on_screen.is_none() && self.stats.flipped == 1 {
                     logi!(
                         "ikernel: scanout: first flip committed (fb={}, acquire_fence={}, out_fence={}, release_fence={})",
-                        fb_id,
+                        fb.fb_id,
                         if had_acquire { "yes" } else { "no" },
                         if out_fence.is_some() { "yes" } else { "no" },
                         if self_release { "prev(sde_output_fence)" } else { "next(drm_out_fence)" }
@@ -1949,7 +1949,7 @@ mod tests {
             s.next_fb += 1;
             s.imported.push((fb_id, width, height, stride, modifier));
             self.state.1.notify_all();
-            Ok(ImportedFb { fb_id, handle: fb_id + 1000, fourcc, modifier })
+            Ok(ImportedFb { fb_id, handle: fb_id + 1000, width, height, fourcc, modifier })
         }
 
         fn destroy_buffer(&mut self, fb: ImportedFb) {
@@ -1958,7 +1958,12 @@ mod tests {
             self.state.1.notify_all();
         }
 
-        fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
+        fn flip(
+            &mut self,
+            fb: ImportedFb,
+            in_fence_fd: Option<RawFd>,
+            transfer: u32,
+        ) -> std::io::Result<Option<OwnedFd>> {
             let mut s = self.state.0.lock().unwrap();
             if s.fail_flips_left > 0 {
                 s.fail_flips_left -= 1;
@@ -1973,7 +1978,7 @@ mod tests {
                 return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
             }
             s.transfers.push(transfer);
-            s.flipped.push((fb_id, in_fence_fd.is_some()));
+            s.flipped.push((fb.fb_id, in_fence_fd.is_some()));
             if s.no_out_fence {
                 self.state.1.notify_all();
                 return Ok(None);

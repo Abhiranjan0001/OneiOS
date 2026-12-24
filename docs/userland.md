@@ -684,6 +684,11 @@ xnuhost ... --set scale=2                              # one run, over the image
 | `/chosen display-scale`, `/product artwork-scale-factor`, `/chosen/xnuhost display-*`, boot argument `offline-legacy-unit-scale=N` | xnuhost (`docs/booter.md` 2.8) | MobileGestalt, the framebuffer driver |
 | `/chosen text-fixups` (scale 3, build 24A446, 24B156 or 24C69) | xnuhost | the kernel, for QuartzCore |
 
+The iKernel iOS launch now passes the hosted S24 Ultra logical layout explicitly as `--phone-display 1179x2556@3`
+(393x852 points). This sets iOS's backing scale independently of the physical KMS scanout mode, so the GPU can still
+scan out at 1440x3120 while the interface uses the same comfortable scale as the hosted engine. The macOS iKernel
+launch does not receive this iOS layout.
+
 Width and height are not a setting: xnuhost takes them from the panel, and the profile's `[display]` (1440x3120,
 120 Hz) is what it finds on this phone. An image built before this change has `main-screen-width=1320` in its
 seed's `identity.expect`: rebuild the image set, or `oneios-mg` reports the difference. `out/image/24A446` has

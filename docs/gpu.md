@@ -16,7 +16,9 @@ launching iKernel. Failure ends setup and the normal return path restores Androi
 
 Check for `reims-vgpu: hardware Metal via Vulkan on`, `gpu-host: hardware Metal ready on @oneios-ikernel-gpu`
 and `ikernel: scanout: first flip committed`. A GPU node or a standalone self-test cannot prove a working
-guest display. Confirm usable frames, input and return separately. Host-tested only.
+guest display. On the Galaxy S25 Ultra (`SM-S938B`), a macOS iKernel boot reached the visible desktop; WindowServer
+started, the first KMS flip committed, and the scanout log reported 0 dropped frames. This does not validate the S24
+Ultra or establish a performance baseline.
 
 The native GSI scanout window reserves eight callback slots after the standard
 64-bit ANativeWindow operations. Unsupported vendor queries return `-ENOSYS`.

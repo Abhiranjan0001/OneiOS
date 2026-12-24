@@ -262,15 +262,25 @@ const MAC_GUEST_PREFIX: &str = "lib/guest-mac/";
 pub const MAC_GPU_BUNDLE: &str = "System/Library/Extensions/reims-graphics.bundle";
 pub const MAC_GPU_BIN: &str = "System/Library/Extensions/reims-graphics.bundle/Contents/MacOS/reims-graphics";
 pub const MAC_GPU_PLIST: &str = "System/Library/Extensions/reims-graphics.bundle/Contents/Info.plist";
-pub const MAC_GPU_WIRE: &str = "System/Library/Extensions/reims-graphics.bundle/wire-version-3";
+pub const MAC_GPU_WIRE: &str = "System/Library/Extensions/reims-graphics.bundle/Contents/Resources/wire-version-3";
+pub const MAC_GPU_SIGNATURE: &str =
+    "System/Library/Extensions/reims-graphics.bundle/Contents/_CodeSignature/CodeResources";
 pub const MAC_AUDIO_BUNDLE: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver";
 pub const MAC_AUDIO_BIN: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio";
 pub const MAC_AUDIO_PLIST: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/Info.plist";
 pub const MAC_DNS_BIN: &str = "usr/libexec/idroid-dns";
 pub const MAC_INPUT_BIN: &str = "usr/libexec/idroid-mac-input";
 
-const MAC_GUEST_ALLOWED: [&str; 7] =
-    [MAC_GPU_BIN, MAC_GPU_PLIST, MAC_GPU_WIRE, MAC_AUDIO_BIN, MAC_AUDIO_PLIST, MAC_DNS_BIN, MAC_INPUT_BIN];
+const MAC_GUEST_ALLOWED: [&str; 8] = [
+    MAC_GPU_BIN,
+    MAC_GPU_PLIST,
+    MAC_GPU_WIRE,
+    MAC_GPU_SIGNATURE,
+    MAC_AUDIO_BIN,
+    MAC_AUDIO_PLIST,
+    MAC_DNS_BIN,
+    MAC_INPUT_BIN,
+];
 
 /// Returns all present macOS guest files under `dir` (an optional `guest-mac/` or `lib/guest-mac/` tree).
 /// Each bundle component is included whole if its directory exists so partial bundles fail validation.
@@ -279,7 +289,7 @@ pub fn mac_guest_files_in(dir: &Path) -> Vec<(&'static str, u32)> {
         |name: &str| !dir.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     let mut files = Vec::new();
     if exists(MAC_GPU_BUNDLE) {
-        files.extend([(MAC_GPU_BIN, 0o755), (MAC_GPU_PLIST, 0o644), (MAC_GPU_WIRE, 0o644)]);
+        files.extend([(MAC_GPU_BIN, 0o755), (MAC_GPU_PLIST, 0o644), (MAC_GPU_WIRE, 0o644), (MAC_GPU_SIGNATURE, 0o644)]);
     }
     if exists(MAC_AUDIO_BUNDLE) {
         files.extend([(MAC_AUDIO_BIN, 0o755), (MAC_AUDIO_PLIST, 0o644)]);
@@ -410,6 +420,7 @@ pub fn check_mac_guest(dir: &Path) -> Result<()> {
                 }
             }
             MAC_GPU_WIRE => {}
+            MAC_GPU_SIGNATURE => {}
             MAC_AUDIO_BIN => own_mac_guest_code(dir, relative, MH_BUNDLE, Some("dev.idroid.audio"))?,
             MAC_AUDIO_PLIST => {
                 if let Some(kind) = content_kind(&path)? {
@@ -1271,6 +1282,8 @@ mod mac_guest_tests {
         let stage = dir.join("stage");
         let mac = stage.join(MAC_GUEST);
         fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/Resources")).unwrap();
+        fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/_CodeSignature")).unwrap();
         fs::create_dir_all(mac.join(MAC_AUDIO_BUNDLE).join("Contents/MacOS")).unwrap();
         fs::create_dir_all(mac.join("usr/libexec")).unwrap();
 
@@ -1281,6 +1294,7 @@ mod mac_guest_tests {
         )
         .unwrap();
         fs::write(mac.join(MAC_GPU_WIRE), b"").unwrap();
+        fs::write(mac.join(MAC_GPU_SIGNATURE), b"signed resource envelope").unwrap();
         fs::write(mac.join(MAC_AUDIO_BIN), signed_macos_macho("dev.idroid.audio", MH_BUNDLE, true)).unwrap();
         fs::write(
             mac.join(MAC_AUDIO_PLIST),
