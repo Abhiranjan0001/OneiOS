@@ -3,7 +3,7 @@
 #
 #   plan ──┬── checks       (ubuntu-24.04, ~20s) submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check
 #          ├── host-test-shards (ubuntu-24.04)  parallel host checks, then the existing host-tests verdict
-#          ├── reims-cache / reims              verified guest reuse on Linux, otherwise a fresh Xcode build
+#          ├── reims-cache / reims / reims-linux  verified guest reuse, Xcode build, or Linux cross-compile fallback
 #          ├── linux-tool / android-phone-tool builds current-run CLI artifacts on Linux
 #          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
 #          ├── ikernel-android                  builds Android native binaries independently of Mac Reims
@@ -433,6 +433,164 @@ jobs:
     uses: ./.github/workflows/metal-plugin.yml
     with:
       reims_only: true
+
+  reims-linux:
+    needs: [plan, reims-cache, reims, linux-tool]
+    # Fall back to Linux iOS cross-compilation whenever xcode-27 fails or is cancelled/unavailable.
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.plan.outputs.guest_reuse_required != 'true' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') && (needs.reims.result == 'failure' || needs.reims.result == 'cancelled') }}
+    runs-on: ${{ vars.ONEIOS_LINUX_IOS_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download this run's Linux oneios-tool
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool
+      - name: Verify this run's Linux oneios-tool
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-linux-oneios-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          sha256sum --strict -c oneios-tool.sha256
+          chmod 0755 oneios-tool
+          printf 'ONEIOS_TOOL=%s\n' "$RUNNER_TEMP/ci-linux-oneios-tool/oneios-tool" >> "$GITHUB_ENV"
+      - name: Restore cached Linux ld64 + libtapi iOS toolchain
+        id: ld64-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/ios-toolchain
+          key: ci-ios-toolchain-ld64-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
+      - name: Install Linux iOS cross-compile prerequisites
+        run: |
+          set -euo pipefail
+          . scripts/ios/clang-linux.sh
+          cc=
+          for cand in "${IOS_CLANG:-}" clang-21 clang-20 clang-19 /usr/bin/clang clang; do
+            [ -n "$cand" ] || continue
+            if command -v "$cand" >/dev/null 2>&1 && ios_clang_supports_guest "$cand"; then
+              cc=$(command -v "$cand")
+              break
+            fi
+          done
+          need_pkgs=()
+          if [ -z "$cc" ]; then
+            need_pkgs+=(clang-19)
+          fi
+          if [ ! -x out/ios-toolchain/cctools/bin/ld ]; then
+            need_pkgs+=(clang lld cmake ninja-build patchelf libssl-dev uuid-dev libxml2-dev libdispatch-dev pkg-config autoconf automake libtool zstd)
+          fi
+          if [ "${#need_pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${need_pkgs[@]}"
+          fi
+          if [ -z "$cc" ]; then
+            for cand in clang-21 clang-20 clang-19 /usr/bin/clang clang; do
+              if command -v "$cand" >/dev/null 2>&1 && ios_clang_supports_guest "$cand"; then
+                cc=$(command -v "$cand")
+                break
+              fi
+            done
+          fi
+          [ -n "$cc" ] || { echo "::error::No Linux clang with arm64e-apple-ios27.0 and -fno-objc-msgsend-selector-stubs support was found."; exit 1; }
+          printf 'IOS_CLANG=%s\n' "$cc" >> "$GITHUB_ENV"
+      - name: Build Apple ld64 with libtapi for Linux on cache miss
+        if: steps.ld64-cache.outputs.cache-hit != 'true'
+        run: scripts/setup/ios-toolchain.sh --ld
+      - name: Locate or fetch the Linux iPhoneOS SDK
+        env:
+          IOS_SDK_DIR_VAR: ${{ vars.ONEIOS_IOS_SDK_DIR }}
+          IOS_SDK_URL: ${{ secrets.ONEIOS_IOS_SDK_URL }}
+          IOS_SDK_SHA256: ${{ secrets.ONEIOS_IOS_SDK_SHA256 }}
+        run: |
+          set -euo pipefail
+          find_sdk() {
+            local base=$1
+            [ -d "$base" ] || return 1
+            if [ -f "$base/usr/include/stdio.h" ]; then
+              printf '%s\n' "$base"
+              return 0
+            fi
+            local found
+            found=$(find "$base" -maxdepth 6 -type d -name 'iPhoneOS*.sdk' -exec test -f '{}/usr/include/stdio.h' \; -print 2>/dev/null | sort -V | tail -1)
+            [ -n "$found" ] || return 1
+            printf '%s\n' "$found"
+          }
+          sdk=
+          for root in "${IOS_SDK:-}" "${IOS_SDK_DIR_VAR:-}" \
+            "$HOME/.config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs"; do
+            [ -n "$root" ] || continue
+            if sdk=$(find_sdk "$root"); then
+              break
+            fi
+          done
+          if [ -z "$sdk" ] && [ -n "$IOS_SDK_URL" ]; then
+            dst="$RUNNER_TEMP/ios-sdk"
+            mkdir -p "$dst"
+            arc="$dst/sdk.archive"
+            curl -fsSL "$IOS_SDK_URL" -o "$arc"
+            if [ -n "$IOS_SDK_SHA256" ]; then
+              printf '%s  %s\n' "$IOS_SDK_SHA256" "$arc" | sha256sum --strict -c -
+            fi
+            case "$IOS_SDK_URL" in
+              *.tar.zst|*.tzst) tar --zstd -xf "$arc" -C "$dst" ;;
+              *.tar.xz|*.txz) tar -xJf "$arc" -C "$dst" ;;
+              *.zip) unzip -q "$arc" -d "$dst" ;;
+              *) tar -xf "$arc" -C "$dst" ;;
+            esac
+            rm -f "$arc"
+            sdk=$(find_sdk "$dst") || { echo "::error::ONEIOS_IOS_SDK_URL did not contain an iPhoneOS*.sdk with usr/include/stdio.h."; exit 1; }
+          fi
+          if [ -z "$sdk" ]; then
+            echo "::error::xcode-27 failed or was unavailable, and no Linux iPhoneOS SDK is configured (configure ONEIOS_IOS_SDK_URL secret or a Linux runner with xtool via ONEIOS_LINUX_IOS_RUNNER)."
+            exit 1
+          fi
+          printf 'IOS_SDK=%s\nIOS_TBD=%s\n' "$sdk" "$RUNNER_TEMP/no-ios-tbd" >> "$GITHUB_ENV"
+      - name: Cross-compile and verify the signed arm64e Reims guest on Linux
+        run: |
+          set -euo pipefail
+          "$ONEIOS_TOOL" build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
+          (
+            cd out/ikernel/guest
+            audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
+            app=Applications/OneiOS.app
+            sha256sum "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
+              "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
+              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
+          )
+          cd out/ikernel/guest/System/Library/Extensions
+          bundle=reims-graphics.bundle
+          grep -A1 '<key>CFBundleExecutable</key>' "$bundle/Info.plist" | grep -q '<string>reims-graphics</string>'
+          test -f "$bundle/wire-version-3"
+          "$ONEIOS_TOOL" ios macho-check --sdk "$bundle/reims-graphics"
+          sha256sum "$bundle/reims-graphics" "$bundle/Info.plist" "$bundle/wire-version-3" > reims.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ikernel-reims
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/reims-graphics
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/Info.plist
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/wire-version-3
+            out/ikernel/guest/System/Library/Extensions/reims.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ikernel-guest
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            out/ikernel/guest/guest.sha256
+            out/ikernel/guest/Applications/OneiOS.app/OneiOS
+            out/ikernel/guest/Applications/OneiOS.app/Info.plist
+            out/ikernel/guest/Applications/OneiOS.app/AppIcon60x60@2x.png
+            out/ikernel/guest/Applications/OneiOS.app/AppIcon60x60@3x.png
+            out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio
+            out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist
+            out/ikernel/guest/System/Library/MediaCapture/ISP.mediacapture
+            out/ikernel/guest/usr/libexec/idroid-dns
+            out/ikernel/guest/usr/libexec/ikernel-gpsd
+            out/ikernel/guest/usr/local/lib/liboneios-ultra-island.dylib
 
   linux-tool:
     needs: plan
@@ -1127,8 +1285,8 @@ jobs:
           if-no-files-found: ignore
 
   runtime-package:
-    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims, reims-linux]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || needs.reims-linux.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-linux.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -1233,18 +1391,18 @@ jobs:
           test -s native.sha256
           sha256sum --strict -c native.sha256
       - name: Download verified guest files forwarded by the main cache job
-        if: needs.reims.result == 'skipped'
+        if: needs.reims.result == 'skipped' && needs.reims-linux.result == 'skipped'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ikernel-guest-cached
           path: out/ikernel/guest
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.reims.result == 'success'
+        if: needs.reims.result == 'success' || needs.reims-linux.result == 'success'
         with:
           name: ikernel-reims
           path: out/ikernel/guest/System/Library/Extensions
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.reims.result == 'success'
+        if: needs.reims.result == 'success' || needs.reims-linux.result == 'success'
         with:
           name: ikernel-guest
           path: out/ikernel/guest
