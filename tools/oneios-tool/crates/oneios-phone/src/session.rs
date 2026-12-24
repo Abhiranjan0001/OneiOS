@@ -590,11 +590,17 @@ fn moves(steps: u32, ms: u32, min: u32) -> u32 {
 /// `EPOCHREALTIME` (no fork) gives the time, each pause ends at its deadline from the gesture's start (a late wake
 /// shortens the next pause instead of adding up), and the sleep is mksh's builtin (toybox's where the shell has none:
 /// the deadline still holds the pace). A shell without `EPOCHREALTIME` sleeps each pause's nominal P microseconds. The
-/// shell's arithmetic is 32-bit: the clock is microseconds from the script's start, good for 35 minutes.
+/// shell's arithmetic is 32-bit: the clock is microseconds from the script's start, good for 35 minutes. The last 20 ms
+/// of each pause spin on the clock instead of sleeping (2026-12-24): after a few seconds of idle Android's CPUs are
+/// clocked down and a sleep woke up to 40 ms late, so a drag's moves reached iOS in clumps (iKernel's `touches:` line,
+/// by the events' own times: half within 1 ms of the one before, gaps to 50 ms) and iOS redrew only as often; spun,
+/// the longest gap was 8.9 ms. Only the injector's one shell spins, for the length of a gesture.
 const PACE: &str = "P=0; t=$EPOCHREALTIME; case $t in *[.,]*) P=1; S0=${t%[.,]*};; esac\n\
 a() { [ $P = 1 ] || return 0; t=$EPOCHREALTIME; A=$(( (${t%[.,]*} - S0) * 1000000 + 10#${t#*[.,]} )); }\n\
-w() { if [ $P = 1 ]; then t=$EPOCHREALTIME; l=$(( A + $1 - (${t%[.,]*} - S0) * 1000000 - 10#${t#*[.,]} )); else l=$2; fi; \
-[ $l -gt 0 ] || return 0; u=$(( 1000000 + l % 1000000 )); sleep $(( l / 1000000 )).${u#1}; }\n";
+w() { if [ $P = 1 ]; then t=$EPOCHREALTIME; l=$(( A + $1 - (${t%[.,]*} - S0) * 1000000 - 10#${t#*[.,]} )); \
+[ $l -gt 20000 ] && { l=$(( l - 20000 )); u=$(( 1000000 + l % 1000000 )); sleep $(( l / 1000000 )).${u#1}; }; \
+while t=$EPOCHREALTIME; [ $(( (${t%[.,]*} - S0) * 1000000 + 10#${t#*[.,]} )) -lt $(( A + $1 )) ]; do :; done; return 0; fi; \
+l=$2; [ $l -gt 0 ] || return 0; u=$(( 1000000 + l % 1000000 )); sleep $(( l / 1000000 )).${u#1}; }\n";
 
 /// The script that writes one gesture into node `dev` (multitouch protocol B, slot 0). Each frame (its events and
 /// SYN_REPORT) is one write by the shell's builtin `print` on a descriptor opened once, so the frames arrive whole and

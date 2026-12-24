@@ -995,3 +995,11 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   (warm: 8-9) with the glass 5-6 ms after each, so iOS hands frames over late after idle; the GPU and the panel copy
   keep up. The gesture gap script now also prints the frames inside the gesture (gaps under 100 ms), since a window's
   first and last log lines carry the idle screen's one-a-second frames.
+- Part of that was the test's own touch: the injector (the `oneios-tool phone inject` script) paced moves with
+  sleeps, and after idle Android's clocked-down CPUs woke it up to 40 ms late, so iKernel's touch line showed half the
+  moves within 1 ms of the one before and gaps up to 50 ms (by the events' own times). Spinning on `EPOCHREALTIME`
+  instead, the moves arrive evenly (longest gap 8.9 ms) and the same drags after 20 s idle ran 78 and 61 fps (were
+  46-48); 5-11% of their frames still take 34-100 ms, before SwapEnd. A finger is paced by the touch IC, not by a
+  script. `oneios-tool phone inject` now spins the last 20 ms of each pause (`PACE`,
+  `tools/oneios-tool/crates/oneios-phone/src/session.rs`). Host-tested: oneios-phone 299 passed; the one failure,
+  `the_committed_devices_json_matches_the_table`, comes from the upstream merge d0afb848 and is not this change.
