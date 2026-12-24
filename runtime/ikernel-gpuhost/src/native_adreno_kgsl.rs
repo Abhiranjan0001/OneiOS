@@ -270,6 +270,44 @@ pub fn wait_timestamp(fd: RawFd, context_id: u32, timestamp: u32, timeout_ns: u6
     }
 }
 
+/// `struct kgsl_timestamp_event` (msm_kgsl.h): ask KGSL for an event when `context_id` retires `timestamp`.
+#[repr(C)]
+struct KgslTimestampEvent {
+    kind: i32,
+    timestamp: u32,
+    context_id: u32,
+    private: u64,
+    len: u64,
+}
+
+/// `struct kgsl_timestamp_event_fence`: the sync_file KGSL returns for a `KGSL_TIMESTAMP_EVENT_FENCE`.
+#[repr(C)]
+struct KgslTimestampEventFence {
+    fence_fd: i32,
+}
+
+const KGSL_TIMESTAMP_EVENT_FENCE: i32 = 2;
+const IOCTL_KGSL_TIMESTAMP_EVENT: u32 = iowr(KGSL_IOC_TYPE, 0x33, size_of::<KgslTimestampEvent>());
+
+/// A sync_file that signals once `context_id` has retired `timestamp`: the acquire fence of a KMS flip of what
+/// that submission wrote, so no CPU thread waits for the GPU before the flip.
+pub fn timestamp_fence(fd: BorrowedFd<'_>, context_id: u32, timestamp: u32) -> io::Result<OwnedFd> {
+    let mut fence = KgslTimestampEventFence { fence_fd: -1 };
+    let mut event = KgslTimestampEvent {
+        kind: KGSL_TIMESTAMP_EVENT_FENCE,
+        timestamp,
+        context_id,
+        private: (&mut fence as *mut KgslTimestampEventFence) as u64,
+        len: size_of::<KgslTimestampEventFence>() as u64,
+    };
+    raw_kgsl_ioctl(fd, IOCTL_KGSL_TIMESTAMP_EVENT, &mut event)?;
+    if fence.fence_fd < 0 {
+        return Err(io::Error::other("KGSL gave no fence for the timestamp"));
+    }
+    // SAFETY: KGSL made this descriptor for us and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fence.fence_fd) })
+}
+
 fn kgsl_ioctl<T>(fd: &OwnedFd, req: u32, arg: &mut T) -> io::Result<()> {
     raw_kgsl_ioctl(fd.as_fd(), req, arg)
 }
@@ -1296,6 +1334,10 @@ mod tests {
         assert_eq!((IOCTL_KGSL_GPU_COMMAND >> 30) & 3, 3);
         assert_eq!((IOCTL_KGSL_GPU_COMMAND >> 8) & 0xff, KGSL_IOC_TYPE);
         assert_eq!(IOCTL_KGSL_GPU_COMMAND & 0xff, 0x4a);
+        // msm_kgsl.h: struct kgsl_timestamp_event is 32 bytes on arm64, _IOWR(0x09, 0x33).
+        assert_eq!(size_of::<KgslTimestampEvent>(), 32);
+        assert_eq!(std::mem::offset_of!(KgslTimestampEvent, private), 16);
+        assert_eq!(IOCTL_KGSL_TIMESTAMP_EVENT, 0xc020_0933);
         assert_eq!((IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID >> 30) & 3, 1);
         assert_eq!(IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID & 0xff, 0x07);
         assert_eq!(size_of::<KgslGpuobjImport>(), 32);

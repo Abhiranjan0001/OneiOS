@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! A quarter-turn copy of an iOS display framebuffer into a panel buffer on the A740's 2D engine, as one IB for the
+//! A quarter-turn copy of an iOS display framebuffer (BGRA8) into a panel buffer (RGBA8, the byte order the scanout
+//! link takes; the 2D engine swaps the channels as it copies) on the A740's 2D engine, as one IB for the
 //! compositor's own KGSL context. KGSL on the Tab S9 cannot preempt, so a copy on any other context runs behind the
 //! compositor's next frame; on the compositor's context, submitted at SwapEnd, it runs right after the frame it
 //! copies. The words are NativeMetal V2's own (`rotblit_words`, generated from its emitter and checked against it by
