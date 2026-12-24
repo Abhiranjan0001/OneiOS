@@ -609,7 +609,7 @@ mod tests {
         assert_eq!(raised_oom_score_adj(800, GUEST_OOM_SCORE_ADJ), None);
         assert_eq!(raised_oom_score_adj(900, GUEST_OOM_SCORE_ADJ), None, "never lowered");
         assert_eq!(raised_oom_score_adj(0, 5000), Some(1000), "the kernel's maximum");
-        assert!(GUEST_OOM_SCORE_ADJ > 500, "iOS ahead of the GPU host's inherited 500 (#551)");
+        const { assert!(GUEST_OOM_SCORE_ADJ > 500, "iOS ahead of the GPU host's inherited 500 (#551)") };
         for v in [0, 7, 500, -1000, 1000, i32::MIN + 1, i32::MAX] {
             let mut buf = [0u8; 12];
             assert_eq!(parse_i32(fmt_i32(v, &mut buf)), Some(v));
