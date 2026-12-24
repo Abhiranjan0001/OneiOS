@@ -1003,3 +1003,9 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   script. `oneios-tool phone inject` now spins the last 20 ms of each pause (`PACE`,
   `tools/oneios-tool/crates/oneios-phone/src/session.rs`). Host-tested: oneios-phone 299 passed; the one failure,
   `the_committed_devices_json_matches_the_table`, comes from the upstream merge d0afb848 and is not this change.
+- CPU profile of a warm drag (simpleperf on the tablet, `-p` SpringBoard and backboardd, 3 s, 2 kHz; the profiler
+  itself slowed the drag to 75 fps): 4180 samples. backboardd's iOS frameworks (CoreAnimation in the dyld shared
+  cache) 30%, iKernel's threads running shared-cache code 17%, V2's own code in backboardd 12.6% with no hot spot (the
+  hottest address 2% of it), backboardd's kernel time 9% (try_to_wake_up 28% of that, futex and unix-socket wakes,
+  Samsung's DEFEX syscall hook 9%), iKernel's own code 4%, SpringBoard 8% in all. The late frames are CoreAnimation's
+  CPU work on this port: no single V2 or iKernel path dominates.
