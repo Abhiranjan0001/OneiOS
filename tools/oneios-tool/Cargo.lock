@@ -1393,6 +1393,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneios-gsi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "oneios-common",
+ "oneios-package",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "oneios-image"
 version = "0.1.0"
 dependencies = [
@@ -1576,6 +1589,7 @@ dependencies = [
  "oneios-common",
  "oneios-conf",
  "oneios-fwprep",
+ "oneios-gsi",
  "oneios-image",
  "oneios-ioslog",
  "oneios-log",
@@ -1688,6 +1702,7 @@ dependencies = [
  "oneios-common",
  "oneios-conf",
  "oneios-corefp",
+ "oneios-gsi",
  "oneios-image",
  "oneios-imagebuild",
  "oneios-ios",

@@ -12,6 +12,7 @@ pub mod checks;
 pub mod cpu;
 pub mod cycle;
 pub mod devices;
+pub mod gsi;
 pub mod host;
 pub mod hw;
 pub mod identity;
@@ -58,6 +59,11 @@ pub enum Command {
     Ikernel {
         #[command(subcommand)]
         command: ikernel::Command,
+    },
+    /// Project Treble GSI lifecycle (iOS 27.3 iKernel): probe, stage, flash (fastboot/fastbootd), install-slot-b, switch-ios, switch-android, mark-good, export-img, standalone
+    Gsi {
+        #[command(subcommand)]
+        command: gsi::Command,
     },
     /// Install a signed IPA on an explicitly selected, already paired iOS device, using ideviceinstaller
     InstallIpa {
@@ -352,7 +358,8 @@ pub enum Command {
         #[arg(long)]
         ioslog: bool,
     },
-    /// Pull one boot of iOS logs. For a live iKernel takeover use --native. By default the runtime reads the store on
+    /// Pull one boot of iOS logs. Standalone iKernel GSIs select native logs automatically for the latest
+    /// boot, including after exit. For a live iKernel takeover use --native. On hosted XNU the runtime reads the store on
     /// the phone (`ioslog show`), only the gzipped text crosses adb, then `ioslog health`, `ioslog keyboard` and
     /// `ioslog haptics` here (OUT_DIR/ioslog.txt, ioslog-health.txt, ioslog-keyboard.txt, ioslog-haptics.txt). Works beside an
     /// open session (its newest checkpoint, falling back to the live os_log stream if needed; or pass `--live` directly)
@@ -777,6 +784,15 @@ pub fn main(cli: Cli) -> i32 {
                 }
             };
         }
+        Command::Gsi { command } => {
+            return match gsi::run(serial, command) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("oneios-tool phone gsi: {e:#}");
+                    1
+                }
+            };
+        }
         other => other,
     };
     let result = match command {
@@ -982,7 +998,7 @@ pub fn main(cli: Cli) -> i32 {
                 log::catch_stop();
                 pull::pull_data(&adb, &out, &pull::Options { chunk, retries, backoff, stall, verify, restart, ioslog })
             }),
-        Command::Ikernel { .. } => unreachable!("phone ikernel is dispatched above"),
+        Command::Ikernel { .. } | Command::Gsi { .. } => unreachable!("phone ikernel/gsi is dispatched above"),
     };
     match result {
         Ok(()) => 0,

@@ -273,6 +273,9 @@ pub struct Settings {
     /// ikernel-gpu-engine=reims|nativemetal (reims): Metal GPU engine for `ikernel` (`reims` = default
     /// metal2vulkan + Reims runtime; `nativemetal` = opt-in UniXNU/NativeMetal on Adreno 740/750)
     pub gpu_engine: GpuEngine,
+    /// ikernel-gpu-adapt=0|1 (0): opt-in Vulkan 1.1/1.2 -> 1.3 adapter shim (`ikernel-gpuhost --adapt`) for Treble
+    /// vendor ICDs (Mali, PowerVR, older Adreno). Off by default so S24 Ultra behavior is unchanged.
+    pub gpu_adapt: bool,
     /// ikernel-panel-port=N: the panel link's TCP port on 127.0.0.1 (the audio link is N + 1)
     pub panel_port: u16,
     /// ikernel-ppi=N: the panel density iOS is told
@@ -291,6 +294,10 @@ pub struct Settings {
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
     pub home_grid: bool,
+    /// Preserve native island traits unless the profile selects a conventional notch.
+    pub dynamic_island: bool,
+    /// Use iDroid's uncompressed system-memory mode on the Mi A3 GSI.
+    pub turnip_uncompressed: bool,
     /// ikernel-refresh-source=kms|legacy (kms): refresh cadence source in `ikernel-gpuhost` (`legacy` sets `IKERNEL_REFRESH_LEGACY=1`)
     pub refresh_source: RefreshSource,
     /// ikernel-gpu-deadline-submit=1|0 (1): deadline-paced GPU submission in `ikernel-gpuhost` (`0` sets `IKERNEL_GPU_DEADLINE_SUBMIT=0`)
@@ -323,6 +330,7 @@ const KEYS: &[&str] = &[
     "ikernel-gpu-host",
     "ikernel-gpu-driver",
     "ikernel-gpu-engine",
+    "ikernel-gpu-adapt",
     "ikernel-panel-port",
     "ikernel-ppi",
     "ikernel-realtime",
@@ -332,6 +340,8 @@ const KEYS: &[&str] = &[
     "ikernel-features",
     "ikernel-swap-pacing",
     "ikernel-home-grid",
+    "ikernel-dynamic-island",
+    "ikernel-turnip-uncompressed",
     "ikernel-refresh-source",
     "ikernel-gpu-deadline-submit",
     "ikernel-scanout-ubwc",
@@ -356,6 +366,7 @@ impl Default for Settings {
             gpu_host: "auto".to_owned(),
             gpu_driver: "auto".to_owned(),
             gpu_engine: GpuEngine::Reims,
+            gpu_adapt: false,
             panel_port: DEFAULT_PANEL_PORT,
             ppi: DEFAULT_PPI,
             realtime: true,
@@ -365,6 +376,8 @@ impl Default for Settings {
             features: String::new(),
             swap_pacing: true,
             home_grid: true,
+            dynamic_island: true,
+            turnip_uncompressed: true,
             refresh_source: RefreshSource::Kms,
             gpu_deadline_submit: true,
             scanout_ubwc: true,
@@ -447,6 +460,7 @@ impl Settings {
                     _ => return Err(KeyError::Bad),
                 };
             }
+            "ikernel-gpu-adapt" => self.gpu_adapt = parse_bool(value)?,
             "ikernel-panel-port" => {
                 // the audio link takes the next port
                 self.panel_port = value.parse().ok().filter(|p| (1024..65535).contains(p)).ok_or(KeyError::Bad)?;
@@ -470,6 +484,8 @@ impl Settings {
             }
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
+            "ikernel-dynamic-island" => self.dynamic_island = parse_bool(value)?,
+            "ikernel-turnip-uncompressed" => self.turnip_uncompressed = parse_bool(value)?,
             "ikernel-refresh-source" => {
                 self.refresh_source = match value {
                     "kms" => RefreshSource::Kms,
@@ -531,6 +547,7 @@ impl Settings {
                 "ikernel-gpu-host" => self.gpu_host.clone_from(&lower.gpu_host),
                 "ikernel-gpu-driver" => self.gpu_driver.clone_from(&lower.gpu_driver),
                 "ikernel-gpu-engine" => self.gpu_engine = lower.gpu_engine,
+                "ikernel-gpu-adapt" => self.gpu_adapt = lower.gpu_adapt,
                 "ikernel-panel-port" => self.panel_port = lower.panel_port,
                 "ikernel-ppi" => self.ppi = lower.ppi,
                 "ikernel-realtime" => self.realtime = lower.realtime,
@@ -540,6 +557,8 @@ impl Settings {
                 "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
+                "ikernel-dynamic-island" => self.dynamic_island = lower.dynamic_island,
+                "ikernel-turnip-uncompressed" => self.turnip_uncompressed = lower.turnip_uncompressed,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
                 "ikernel-hdr" => self.hdr = lower.hdr,
@@ -579,14 +598,20 @@ impl Settings {
             self.gpu_host = if exists(&p) { p } else { "off".to_owned() };
         }
         if self.gpu_driver == "auto" {
-            let has_shim = self
-                .gpu_host()
-                .and_then(|p| std::path::Path::new(p).parent())
-                .map(|p| format!("{}/libidroid_vulkan.so", p.display()))
-                .is_some_and(|p| exists(&p))
-                || exists(&format!("{rt}/bin/libidroid_vulkan.so"))
-                || exists(&format!("{rt}/lib/libidroid_vulkan.so"))
-                || exists(&format!("{rt}/lib/ikernel-gpu/libidroid_vulkan.so"));
+            // Only enable staged Mesa Turnip (`libvulkan_freedreno.so`) on Qualcomm Adreno KGSL hosts
+            // (`/dev/kgsl-3d0` present). Non-Adreno Treble devices (Mali, Xclipse, PowerVR, MediaTek)
+            // stay on `"off"` so `ikernel-gpuhost` uses the system vendor Vulkan ICD without `--driver`
+            // or `TU_DEBUG=nocb`.
+            let has_kgsl = exists("/dev/kgsl-3d0");
+            let has_shim = has_kgsl
+                && (self
+                    .gpu_host()
+                    .and_then(|p| std::path::Path::new(p).parent())
+                    .map(|p| format!("{}/libidroid_vulkan.so", p.display()))
+                    .is_some_and(|p| exists(&p))
+                    || exists(&format!("{rt}/bin/libidroid_vulkan.so"))
+                    || exists(&format!("{rt}/lib/libidroid_vulkan.so"))
+                    || exists(&format!("{rt}/lib/ikernel-gpu/libidroid_vulkan.so")));
             if has_shim {
                 let candidates = [format!("{rt}/lib"), format!("{rt}/lib/ikernel-gpu")];
                 self.gpu_driver = candidates
@@ -596,6 +621,40 @@ impl Settings {
             } else {
                 self.gpu_driver = "off".to_owned();
             }
+        }
+    }
+
+    /// Computes the panel density (PPI) reported to iOS via `--panel WxH@PPI`:
+    /// - explicit `ikernel-ppi=` always wins;
+    /// - Galaxy S24/S25/S26 Ultra or native `1440x3120` panels keep `DEFAULT_PPI` (505);
+    /// - other panels derive PPI from DRM connector physical dimensions `physical_mm` (diagonal, clamped
+    ///   to `120..=1000`), falling back to a resolution-based default when `physical_mm` is unavailable.
+    pub fn effective_ppi(&self, panel: Panel, physical_mm: Option<(u32, u32)>, s24_or_ultra: bool) -> u32 {
+        if self.was_set("ikernel-ppi") {
+            return self.ppi;
+        }
+        if s24_or_ultra || (panel.width, panel.height) == (1440, 3120) {
+            return DEFAULT_PPI;
+        }
+        if panel.width == 0 || panel.height == 0 {
+            return DEFAULT_PPI;
+        }
+        if let Some((mm_w, mm_h)) = physical_mm.filter(|&(w, h)| w > 0 && h > 0) {
+            let diag_px = f64::from(panel.width).hypot(f64::from(panel.height));
+            let diag_in = f64::from(mm_w).hypot(f64::from(mm_h)) / 25.4;
+            if diag_in > 0.0 {
+                return (diag_px / diag_in).round().clamp(120.0, 1000.0) as u32;
+            }
+        }
+        let short = panel.width.min(panel.height);
+        if short <= 750 {
+            326
+        } else if short <= 1120 {
+            400
+        } else if short <= 1320 {
+            460
+        } else {
+            DEFAULT_PPI
         }
     }
 
@@ -693,14 +752,30 @@ pub struct Panel {
 /// ikernel's command line (the C reference's options, which the Rust port keeps): no RAM size, no CPU set, no GPU
 /// level; the guest's processes take what they use.
 pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
-    argv_for_guest(s, panel, s.ppi, GuestOs::Ios, 0)
+    argv_for_guest_display(s, panel, s.ppi, GuestOs::Ios, 0, "", 3)
+}
+
+pub fn argv_for_display(s: &Settings, panel: Panel, profile: &str, scale: u32) -> Vec<String> {
+    argv_for_guest_display(s, panel, s.ppi, GuestOs::Ios, 0, profile, scale)
 }
 
 /// Guest-OS-aware `ikernel` command line: preserves the exact iOS invocation for [`GuestOs::Ios`], and for
 /// [`GuestOs::MacOs`] passes `--panel WxH@PPI`, `--touch-rotate DEG` (when non-zero), macOS `--guest-env` rendering
 /// flags, and omits iOS-only sockets (`torch`, `gnss`, `baseband`, `carplay`, `avc`) and jailbreak switches.
 pub fn argv_for_guest(s: &Settings, panel: Panel, ppi: u32, guest_os: GuestOs, touch_rotate: u32) -> Vec<String> {
-    argv_for_guest_with_engine(s, panel, ppi, guest_os, touch_rotate, GpuEngine::Reims)
+    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, GpuEngine::Reims)
+}
+
+pub fn argv_for_guest_display(
+    s: &Settings,
+    panel: Panel,
+    ppi: u32,
+    guest_os: GuestOs,
+    touch_rotate: u32,
+    profile: &str,
+    scale: u32,
+) -> Vec<String> {
+    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, profile, scale, GpuEngine::Reims)
 }
 
 /// Guest-OS- and GPU-engine-aware `ikernel` command line:
@@ -712,6 +787,20 @@ pub fn argv_for_guest_with_engine(
     ppi: u32,
     guest_os: GuestOs,
     touch_rotate: u32,
+    gpu_engine: GpuEngine,
+) -> Vec<String> {
+    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, gpu_engine)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn argv_for_guest_display_with_engine(
+    s: &Settings,
+    panel: Panel,
+    ppi: u32,
+    guest_os: GuestOs,
+    touch_rotate: u32,
+    profile: &str,
+    scale: u32,
     gpu_engine: GpuEngine,
 ) -> Vec<String> {
     let mut a = vec![
@@ -797,6 +886,12 @@ pub fn argv_for_guest_with_engine(
         a.push("--log".into());
         a.push(s.log.clone());
     }
+    // --panel sets physical pixels and PPI only. For the Mi A3's native
+    // iDroid layout also pass the backing scale used by /chosen and UIKit.
+    if guest_os == GuestOs::Ios && profile == "xiaomi-mi-a3" && (panel.width, panel.height, scale) == (720, 1560, 2) {
+        a.push("--phone-display".into());
+        a.push(format!("{}x{}@{scale}", panel.width, panel.height));
+    }
     a.push(s.program.clone());
     a
 }
@@ -877,19 +972,33 @@ mod tests {
 
     #[test]
     fn gpu_driver_auto_detection_and_overrides() {
-        // Default <runtime>/lib/libvulkan_freedreno.so + <runtime>/bin/libidroid_vulkan.so.
+        // Default <runtime>/lib/libvulkan_freedreno.so + <runtime>/bin/libidroid_vulkan.so on KGSL Adreno host.
         let mut s = Settings::default();
         s.resolve("/rt", "/img", "/data", &|p| {
-            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/bin/libidroid_vulkan.so" | "/rt/lib/libvulkan_freedreno.so")
+            matches!(
+                p,
+                "/dev/kgsl-3d0"
+                    | "/rt/bin/ikernel-gpuhost"
+                    | "/rt/bin/libidroid_vulkan.so"
+                    | "/rt/lib/libvulkan_freedreno.so"
+            )
         });
         assert_eq!(s.gpu_driver(), Some("/rt/lib"));
 
-        // Alternate <runtime>/lib/ikernel-gpu/libvulkan_freedreno.so + <runtime>/lib/libidroid_vulkan.so.
+        // Non-Adreno Treble host (no /dev/kgsl-3d0): stays "off" even when Turnip + shim are staged.
+        let mut non_adreno = Settings::default();
+        non_adreno.resolve("/rt", "/img", "/data", &|p| {
+            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/bin/libidroid_vulkan.so" | "/rt/lib/libvulkan_freedreno.so")
+        });
+        assert_eq!(non_adreno.gpu_driver(), None);
+
+        // Alternate <runtime>/lib/ikernel-gpu/libvulkan_freedreno.so + <runtime>/lib/libidroid_vulkan.so on KGSL.
         let mut alt = Settings::default();
         alt.resolve("/rt/", "/img", "/data", &|p| {
             matches!(
                 p,
-                "/rt/bin/ikernel-gpuhost"
+                "/dev/kgsl-3d0"
+                    | "/rt/bin/ikernel-gpuhost"
                     | "/rt/lib/libidroid_vulkan.so"
                     | "/rt/lib/ikernel-gpu/libvulkan_freedreno.so"
             )
@@ -900,38 +1009,64 @@ mod tests {
         nested.resolve("/rt", "/img", "/data", &|p| {
             matches!(
                 p,
-                "/rt/bin/ikernel-gpuhost"
+                "/dev/kgsl-3d0"
+                    | "/rt/bin/ikernel-gpuhost"
                     | "/rt/lib/ikernel-gpu/libidroid_vulkan.so"
                     | "/rt/lib/ikernel-gpu/libvulkan_freedreno.so"
             )
         });
         assert_eq!(nested.gpu_driver(), Some("/rt/lib/ikernel-gpu"));
 
-        // Missing shim disables auto driver even when Turnip is present.
+        // Missing shim disables auto driver even when Turnip and KGSL are present.
         let mut no_shim = Settings::default();
         no_shim.resolve("/rt", "/img", "/data", &|p| {
-            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/lib/libvulkan_freedreno.so")
+            matches!(p, "/dev/kgsl-3d0" | "/rt/bin/ikernel-gpuhost" | "/rt/lib/libvulkan_freedreno.so")
         });
         assert_eq!(no_shim.gpu_driver(), None);
 
-        // Missing Turnip disables auto driver even when shim is present.
+        // Missing Turnip disables auto driver even when shim and KGSL are present.
         let mut no_turnip = Settings::default();
         no_turnip.resolve("/rt", "/img", "/data", &|p| {
-            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/bin/libidroid_vulkan.so")
+            matches!(p, "/dev/kgsl-3d0" | "/rt/bin/ikernel-gpuhost" | "/rt/bin/libidroid_vulkan.so")
         });
         assert_eq!(no_turnip.gpu_driver(), None);
 
-        // Explicit off override suppresses auto-detection even when both libraries exist.
+        // Explicit off override suppresses auto-detection even when both libraries and KGSL exist.
         let mut off = Settings::default();
         off.set("ikernel-gpu-driver", "off").unwrap();
         off.resolve("/rt", "/img", "/data", &|_| true);
         assert_eq!(off.gpu_driver(), None);
 
-        // Explicit directory override is preserved verbatim.
+        // Explicit directory override is preserved verbatim even without KGSL.
         let mut custom = Settings::default();
         custom.set("ikernel-gpu-driver", "/vendor/turnip").unwrap();
         custom.resolve("/rt", "/img", "/data", &|_| false);
         assert_eq!(custom.gpu_driver(), Some("/vendor/turnip"));
+    }
+
+    #[test]
+    fn effective_ppi_preserves_ultra_and_scales_treble_panels() {
+        let s = Settings::default();
+        // S24/Ultra or 1440x3120 always keeps DEFAULT_PPI (505).
+        assert_eq!(s.effective_ppi(Panel { width: 1440, height: 3120, hz: 120 }, Some((70, 150)), true), DEFAULT_PPI);
+        assert_eq!(s.effective_ppi(Panel { width: 1440, height: 3120, hz: 120 }, Some((70, 150)), false), DEFAULT_PPI);
+        assert_eq!(s.effective_ppi(Panel { width: 1080, height: 2400, hz: 120 }, Some((68, 152)), true), DEFAULT_PPI);
+
+        // Explicit ikernel-ppi override always wins.
+        let mut explicit = Settings::default();
+        explicit.set("ikernel-ppi", "420").unwrap();
+        assert_eq!(explicit.effective_ppi(Panel { width: 1440, height: 3120, hz: 120 }, Some((72, 157)), true), 420);
+
+        // Physical mm computes diagonal PPI clamped to 120..=1000.
+        assert_eq!(s.effective_ppi(Panel { width: 1080, height: 2424, hz: 120 }, Some((66, 148)), false), 416);
+        assert_eq!(s.effective_ppi(Panel { width: 1080, height: 2400, hz: 120 }, Some((1, 1)), false), 1000);
+        assert_eq!(s.effective_ppi(Panel { width: 720, height: 1560, hz: 60 }, Some((500, 1000)), false), 120);
+
+        // Missing or zero physical mm falls back by resolution tier.
+        assert_eq!(s.effective_ppi(Panel { width: 720, height: 1560, hz: 60 }, None, false), 326);
+        assert_eq!(s.effective_ppi(Panel { width: 1080, height: 2400, hz: 120 }, None, false), 400);
+        assert_eq!(s.effective_ppi(Panel { width: 1220, height: 2712, hz: 120 }, Some((0, 0)), false), 460);
+        assert_eq!(s.effective_ppi(Panel { width: 1440, height: 3200, hz: 120 }, None, false), DEFAULT_PPI);
     }
 
     #[test]
@@ -1065,7 +1200,9 @@ mod tests {
         assert!(s.gpu_deadline_submit);
         assert!(s.scanout_ubwc);
         assert!(!s.hdr);
+        assert!(!s.gpu_adapt);
         assert_eq!(s.set("ikernel-hdr", "auto"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-gpu-adapt", "maybe"), Err(KeyError::Bad));
 
         // Invalid values are rejected without mutating defaults.
         assert_eq!(s.set("ikernel-vsync", "2"), Err(KeyError::Bad));
@@ -1102,6 +1239,17 @@ mod tests {
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
         assert!(!s.hdr);
         assert!(s.scanout_ubwc, "higher layer explicit scanout-ubwc=1 beats lower layer 0");
+
+        let mut adapt_hi = Settings::default();
+        let mut adapt_lo = Settings::default();
+        adapt_lo.set("ikernel-gpu-adapt", "1").unwrap();
+        assert!(adapt_lo.gpu_adapt);
+        adapt_hi.merge_under(&adapt_lo);
+        assert!(adapt_hi.gpu_adapt);
+        let mut adapt_override = Settings::default();
+        adapt_override.set("ikernel-gpu-adapt", "0").unwrap();
+        adapt_override.merge_under(&adapt_lo);
+        assert!(!adapt_override.gpu_adapt);
     }
 
     #[test]

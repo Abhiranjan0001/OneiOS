@@ -1856,7 +1856,7 @@ impl Host {
         }
         let Ok(blocks) = self.blocks_lock.try_lock() else { return false };
         let spare = blocks.free.last_key_value().map_or(0, |(_, n)| *n);
-        let alignment = offset & offset.wrapping_neg();
+        let alignment = offset.isolate_lowest_one();
         if spare < (RETURN_LIMIT * u64::from(RETURN_SLOTS + 1)).saturating_add(alignment) {
             return false;
         }

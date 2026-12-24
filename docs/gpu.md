@@ -20,8 +20,12 @@ guest display. On the Galaxy S25 Ultra (`SM-S938B`), a macOS iKernel boot reache
 started, the first KMS flip committed, and the scanout log reported 0 dropped frames. This does not validate the S24
 Ultra or establish a performance baseline.
 
-## Hosted XNU graphics
+The native GSI scanout window reserves eight callback slots after the standard
+64-bit ANativeWindow operations. Unsupported vendor queries return `-ENOSYS`.
+The host layout test checks the callback offset and total size. An OEM loader
+calling these slots still needs validation on that device.
 
+## Hosted XNU graphics
 **Hosted XNU default Metal runtime: `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, 2026-12-20).**
 `oneios-tool build guest metal`, `build all`, and `release` now default to
 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) (`24d15979`) for hosted XNU (`xnuhost`),
@@ -63,6 +67,33 @@ surviving clients and Mach rights.
 For a [bulk-only surface](../runtime/ikernel/PORTING.md#iosurface-attachment-publication),
 QuartzCore can copy an empty attachment dictionary before the first keyed
 write. The Rust IOSurface and IOKit host suites passed. Not booted.
+
+On the Xiaomi Mi A3 the iDroid graphics bundle uses the wire v3 Reims GPU host.
+The flashed GSI with the staged Turnip driver defaults to iDroid's
+`TU_DEBUG=sysmem,noubwc` on this profile. Both one-shot tests reached Home on 24C69.
+Explicit `TU_DEBUG` values take precedence. Set `ikernel-turnip-uncompressed=0`
+to restore `nocb,sysmem` or `TU_DEBUG=nocb` in the supervisor environment for
+automatic tile selection. The earlier compressed system-memory run reached
+SpringBoard launch and Setup, then the phone reset with
+`TZ-xpu-uio`. The reset cause remains open. UniXNU's native PM4 path described above
+targets other GPU generations and uses a different transport.
+
+With the rollback setting, `phone gsi service start --turnip-sysmem-once`
+requests iDroid's `TU_DEBUG=sysmem,noubwc` preset. This prevents Turnip from choosing
+UBWC for internal images and leaves Metal and Vulkan acceleration enabled. It also
+omits `nocb`, so this comparison cannot isolate compression as the cause of a reset.
+
+For a one-launch comparison, `phone gsi service start --turnip-auto-once`
+selects iDroid's `TU_DEBUG=noubwc` on the stopped Mi A3 GSI on B. The same
+Turnip driver can choose GMEM or system memory for each pass. This does not
+force tiling or change the persistent preset. Compare a sustained drag's
+guest SwapEnd gaps and KMS intervals with the same input and panel settings.
+
+Standalone GSIs with a staged driver now use the same unfenced SwapBegin
+pacing as the S24 Ultra. It bounds work before rendering when a previous
+frame is still queued. Event-bearing swaps keep their fence handling.
+Compare `SwapBegin` paced and timed-out counts, coalesced swaps and KMS
+intervals. Use `ikernel-swap-pacing=0` to restore unrestricted submission.
 
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
