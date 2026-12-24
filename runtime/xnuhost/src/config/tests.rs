@@ -1734,6 +1734,67 @@ fn automatic_profiles_require_ikernel_and_hardware_metal() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Issue #498 / #551 tracker report 80 (Galaxy A57 SM-A576B, a57x, s5e8865, runtime 0.1.114): the logged host line
+/// was `gpu-probe=drm-amdgpu panel=unknown panels=DSI-1:1080x2340120hs`, `defaults: hw-backend=samsung,
+/// hw-backend-haptics=treble, hw-backend-fallback=1` and the display bridge opened `card0` (the Xclipse `sgpu` node,
+/// no connectors): "display: no connected KMS connector". 0.1.114 predates #542. With the same facts current main
+/// parses the Exynos mode suffix, names the panel card and sends the display bridge to treble, whose KMS open scans
+/// `/dev/dri/card0..7` for the card with the connected DSI panel (here `card1`, the exynos-drm card).
+#[test]
+fn a57_exynos_panel_on_card1_selects_treble_kms_scan() {
+    let dir = testdir("a57-kms");
+    let image = image_set(&dir, "image");
+    let root = dir.join("phone");
+    let runtime = dir.join("runtime");
+    let props = dir.join("android.props");
+    let put = |path: &str, data: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(path, data);
+    };
+    write(
+        &props,
+        "ro.product.model=SM-A576B\nro.product.device=a57x\nro.soc.model=s5e8865\nro.board.platform=erd8865\n\
+         ro.soc.manufacturer=Samsung\n",
+    );
+    // card0 + renderD128: the GPU (sgpu, amdgpu UAPI), no panel connector; card1: exynos-drm with DSI-1.
+    put("dev/dri/card0", "");
+    put("dev/dri/renderD128", "");
+    put("sys/class/drm/renderD128/device/uevent", "DRIVER=sgpu\n");
+    put("dev/dri/card1", "");
+    put("sys/class/drm/card1-DSI-1/status", "connected\n");
+    put("sys/class/drm/card1-DSI-1/modes", "1080x2340120hs\n1080x234060hs\n");
+    put("dev/udmabuf", "");
+    fs::create_dir_all(runtime.join("bin")).unwrap();
+    write(runtime.join("bin/ikernel-gpuhost"), "fixture");
+    let hp = format!("host-props={}", props.display());
+    let hr = format!("host-root={}", root.display());
+    let base = ["--image", &image, "--runtime", runtime.to_str().unwrap(), "--set", &hp, "--set", &hr];
+    let c = run(&base).unwrap();
+    let info = c.host_info_line().unwrap();
+    for want in ["gpu-probe=drm-amdgpu", "panel=1080x2340 ", "panels=DSI-1:1080x2340120hs"] {
+        assert!(info.contains(want), "missing {want} in {info}");
+    }
+    assert!(c.require_metal && c.host.is_none());
+    assert_eq!((c.engine, c.display), (Engine::Ikernel, DisplayBackend::Drm));
+    assert_eq!(c.hw.all, Backend::Samsung);
+    // The fix of #542: the display bridge is treble (kms::open_for_backend(treble=true, ..) scans for the panel card).
+    assert_eq!(c.hw.choose(Bridge::Display, Backend::Unset).0, Backend::Treble);
+    assert!(c.hw.fallback_allowed());
+    assert_eq!(c.panel_fallback, Some(PanelMode { width: 1080, height: 2340, hz: 0 }));
+    assert!(c.host_line.contains("hw-backend-display=treble, "), "{}", c.host_line);
+    // The scan kms::open_for_backend runs picks card1's DSI-1, never the connector-less card0.
+    let root_s = root.to_str().unwrap();
+    let card = onebridges::hw::treble::discover_drm_card(root_s).unwrap();
+    assert_eq!((card.card_path.as_str(), card.connector.as_str()), ("/dev/dri/card1", "card1-DSI-1"));
+    // An explicit hw-backend-display=samsung (card0 first) still keeps hw-backend-fallback=1, whose card0 check then
+    // scans card1..7 when card0 has no connected panel.
+    let over = run(&[&base[..], &["--set", "hw-backend-display=samsung"]].concat()).unwrap();
+    assert_eq!(over.hw.choose(Bridge::Display, Backend::Unset).0, Backend::Samsung);
+    assert!(over.hw.fallback_allowed());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn host_device() {
     let dir = testdir("host");
@@ -2354,6 +2415,14 @@ fn session_mode() {
     assert_eq!(c.host, find("galaxy-s22-plus"));
     assert_eq!((c.scale, c.corner_radius), (3, 34));
     assert!(c.session_mode == SessionMode::Hosted && !c.touch_exclusive);
+    // Issue #485: the S22+ (Adreno 730) gives backboardd the 120 s compile deadline by default (an explicit
+    // oneios-compile-s reaches backboardd in CompileDeadline.inc); the S24 Ultra's boot args name none (backboardd 20 s),
+    // and the user's own value wins.
+    assert!(words(&c.boot_args).any(|w| w == "oneios-compile-s=120"), "{}", c.boot_args);
+    assert!(!boot_arg_named(&mode_finish(&rig, &s24, &[]).unwrap().boot_args, "oneios-compile-s"));
+    let own = mode_finish(&rig, s22, &["--set", "boot-args-add=oneios-compile-s=0"]).unwrap();
+    assert!(words(&own.boot_args).any(|w| w == "oneios-compile-s=0"), "{}", own.boot_args);
+    assert!(!words(&own.boot_args).any(|w| w == "oneios-compile-s=120"), "{}", own.boot_args);
     // An untested row runs the takeover when it is asked for (2026-12-18), with a warning.
     assert!(mode_finish(&rig, s22, &["--set", "session-mode=takeover"]).unwrap().takeover_untested_warning().is_some());
     let mut c = Config::new();

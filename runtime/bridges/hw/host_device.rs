@@ -1023,6 +1023,11 @@ static TABLE: [HostDevice; 23] = [
     // Kernel 5.10 non-GKI (no /dev/udmabuf), Adreno 730v2 (gen7-0-1), 1080x2340@120 panel.
     // CPU: 1x X2 + 3x A710 + 4x A510, all Arm 0x41 -> topology rule makes A510 cluster E, rest P.
     // Risk: kernel.panic_on_rcu_stall=1, softdog.soft_panic=1 -> must leave a little core free for RCU.
+    // boot-args-add [F] issue #485 (SM-S906U1 boot on main ffc5e6ed): backboardd's lock-screen pipeline
+    // (AmbientUI.InfographPoster, `spec=PBGRAXmw_A3S1Xhfu`) hit metal2vulkan's 20 s `budget exceeded: Time`, backboardd
+    // exited "Metal failed to build render pipeline", runningboardd took SpringBoard with it, and the cycle repeated
+    // (backboardd[63] -> [411] -> [554] -> [689]). An explicit oneios-compile-s applies to backboardd too
+    // (CompileDeadline.inc, #541): the 120 s every other client already gets. Only this row; the S24 Ultra keeps 20 s.
     HostDevice {
         name: "galaxy-s22-plus",
         label: "Galaxy S22+ (SM-S906, SM8450)",
@@ -1035,6 +1040,7 @@ static TABLE: [HostDevice; 23] = [
             "corner-radius=34",
             "gpu=auto",
             "session-mode=hosted",
+            "boot-args-add=oneios-compile-s=120",
         ],
         env: NONE,
         takeover: false,

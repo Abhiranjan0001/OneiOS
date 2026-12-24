@@ -1182,7 +1182,13 @@ the pageout and the unmap storm on every core) and UniXNU-zizhan's measured chan
   `METAL2VULKAN_COMPILE_DEADLINE_S` (1-600). `CompileDeadline.inc` sets it to 120 s in non-`backboardd` clients by
   default while keeping `backboardd` at 20 s (preserving S24 Ultra's default frame-path behavior). Passing an explicit
   `boot-args-add=oneios-compile-s=SECONDS` (1-600) applies to all Metal clients including `backboardd`;
-  `oneios-compile-s=0` keeps 20 s everywhere. Host-tested only (not phone-booted).
+  `oneios-compile-s=0` keeps 20 s everywhere. The Galaxy S22+ host table row (`galaxy-s22-plus`,
+  `runtime/bridges/hw/host_device.rs`) adds `oneios-compile-s=120` by default (issue #551): the S22+ boot on main
+  `ffc5e6ed` in #485 logged `backboardd` exiting "Metal failed to build render pipeline" (`budget exceeded: Time` on
+  the lock screen's `spec=PBGRAXmw_A3S1Xhfu` pipeline) four times, backboardd[63] -> [411] -> [554] -> [689], each
+  respawn taking SpringBoard with it. A user's own `boot-args-add=oneios-compile-s=N` still wins; the S24 Ultra and
+  every other row keep `backboardd` at 20 s. Host-tested only (not phone-booted). Proof on an S22+: no
+  `Compile(Budget(Time))` among `backboardd`'s `oneios-gpu-text` lines and no `sheng-exit: backboardd` respawns.
 - **The display helper's buffers write-only** (the second round, from `docs/ports-2026-11-25-gpu.md` G1). The window's
   buffers are CPU-cached, and each `ANativeWindow_lock` and post cleaned and invalidated the CPU's caches over the whole
   18 MB buffer (YumikoHayamato/OneiOS cdb297bbf measured 85% of the helper's time in that maintenance on the S25, the
