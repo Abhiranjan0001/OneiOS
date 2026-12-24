@@ -6839,3 +6839,25 @@ Host-tested only. Report 61 on SM-S948B, 24C69 shows role 1 streaming at
 play back the saved file and switch front and back. Compare the selected
 guest format, the host's starting role, dimensions and rate, and the
 streaming acknowledgement. Check telephoto stills separately.
+
+### Virtual camera video modes, Weather XR10, and AAudio mic reuse (#483, #484, #495; host-tested only, not phone-booted)
+
+- **Virtual multi-camera Video mode presets (`tools/oneios-tool/crates/oneios-fwprep/src/camera.rs`):**
+  `supported_video_rates()` now falls back to covering variable FPS ranges (`range.min <= fps && range.max >= fps`,
+  bounded by `min_frame_duration_ns`) when a lens does not advertise an exact fixed `(fps, fps)` range. In
+  `virtual_camera_video_modes()`, if intersecting sub-lens video modes becomes empty because a sub-lens omitted video
+  inventory or reported disjoint modes, selection falls back to the populated sub-lenses' intersection, then `Back
+  Camera`'s video modes, and finally the standard `1080p30`/`720p30` fallback rather than stripping every Video preset
+  from `Back Triple Camera`, `Back Dual Camera`, and `Back Dual Wide Camera`. Existing S24 Ultra default lens profiles
+  remain unchanged.
+- **Reims XR10 denylist (`runtime/ikernel-gpuhost/patches/reims-vgpu/0002-ios-withhold-xr10-from-render-server.patch`):**
+  switched `-[RgfxMetalDevice supportsExtendedXR10Formats]` from a Poster-only allowlist to a `backboardd`-only
+  denylist so `backboardd` stays off two-plane XR10 render targets on Turnip while `Weather` (iOS 27.2.1 `24B156`) and
+  other apps no longer throw `CAMetalLayerInvalid 'unsupported extended range format'`.
+- **AAudio native microphone stop/reuse (`runtime/bridges/audio/oneios_audio.rs`, `aaudio_helper.rs`):**
+  `input_stopped()` now queries `AAudioStream_getState` and loops `AAudioStream_waitForStateChange` across
+  `STARTING`/`STARTED`/`STOPPING` until `STOPPED` (bounded to 200 ms total) so `end_dir()` parks healthy streams in
+  `in_ready` instead of closing them when still transiently `STARTED`. When a short recording stops while a slow open
+  or `requestStart` is in flight on a native prepared mic (`self.in_gen != mine`), the opened stream is parked in
+  `in_ready` (stopped back to `STOPPED` first if already started) so the next recording reuses it immediately without
+  paying another 5 s open; the `opened and started` log line now reports `open <N> ms, start <M> ms`.

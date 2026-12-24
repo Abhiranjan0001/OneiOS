@@ -1157,10 +1157,13 @@ the pageout and the unmap storm on every core) and UniXNU-zizhan's measured chan
   block). 624bab3 add-on only. Proof: the GM rows' `p` nearer `u`, `oneios-mem: free` higher, fewer
   `VM_pageout_scan` and `VM_compressor` us in `oneios-perf: kernel_task`.
 - **The compile deadline.** metal2vulkan's `Budget::standard` (20 s) failed cameracaptured's compute pipelines
-  (`Compile(Budget(Time))`) with every core busy. `userland/metal/m2v-compile-deadline.patch` reads
-  `METAL2VULKAN_COMPILE_DEADLINE_S` (1-600), which `CompileDeadline.inc` sets to 120 in every client but backboardd
-  (a frame of the render server waits for its compiles; another client waits at its pipeline's creation, off the frame
-  path). Switch `oneios-compile-s=0`. 624bab3 add-on only.
+  (`Compile(Budget(Time))`) with every core busy, and on slower GPUs (Adreno 730, Galaxy S22+ SM-S906U1, issue #485)
+  `backboardd` pipelines can also exceed 20 s. Both `userland/metal/rt/patches/0076-compile-deadline-from-env.patch`
+  (`metal2vulkan-rt`) and `userland/metal/m2v-compile-deadline.patch` (legacy `624bab3`) read
+  `METAL2VULKAN_COMPILE_DEADLINE_S` (1-600). `CompileDeadline.inc` sets it to 120 s in non-`backboardd` clients by
+  default while keeping `backboardd` at 20 s (preserving S24 Ultra's default frame-path behavior). Passing an explicit
+  `boot-args-add=oneios-compile-s=SECONDS` (1-600) applies to all Metal clients including `backboardd`;
+  `oneios-compile-s=0` keeps 20 s everywhere. Host-tested only (not phone-booted).
 - **The display helper's buffers write-only** (the second round, from `docs/ports-2026-11-25-gpu.md` G1). The window's
   buffers are CPU-cached, and each `ANativeWindow_lock` and post cleaned and invalidated the CPU's caches over the whole
   18 MB buffer (YumikoHayamato/OneiOS cdb297bbf measured 85% of the helper's time in that maintenance on the S25, the
