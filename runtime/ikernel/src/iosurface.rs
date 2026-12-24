@@ -728,6 +728,11 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
     if p.alloc_size != 0 && p.alloc_size < backed {
         p.alloc_size = backed;
     }
+    // A Tab S9 display framebuffer, while V2 may compress it in place (native_adreno::panel_ubwc): room for its
+    // flags after the rows, so V2's UBWC 4 layout fits the surface itself.
+    if crate::native_adreno::panel_ubwc() && is_panel_framebuffer(p) {
+        p.alloc_size = p.alloc_size.max(6400 * 2560 + crate::native_adreno::PANEL_UBWC_EXTRA);
+    }
     if p.alloc_size == 0 {
         p.alloc_size = vm::kPage;
     }
@@ -736,6 +741,14 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
     }
     p.alloc_size = vm::round_up(p.alloc_size);
     true
+}
+
+/// A single-plane 1600x2560 BGRA8 surface with 6400-byte rows from offset 0: the Tab S9's display framebuffer.
+fn is_panel_framebuffer(p: &Props) -> bool {
+    p.plane_count == 0
+        && p.pixel_format == 0x42475241
+        && (p.width, p.height, p.bytes_per_row, p.bytes_per_element, p.offset) == (1600, 2560, 6400, 4, 0)
+        && p.alloc_size <= 6400 * 2560
 }
 
 // Whether two of the planes laid out share bytes.

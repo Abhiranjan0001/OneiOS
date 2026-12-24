@@ -35,6 +35,23 @@ pub fn words(src: u64, dst: u64, turn: Turn) -> Vec<u32> {
     out
 }
 
+/// The same copy from a framebuffer V2 compressed in place (UBWC 4) at `src`: its flags at `src`, its pixels at
+/// `src + UBWC_PIXELS`, [`w::UBWC_BYTES`] in all.
+pub fn words_ubwc(src: u64, dst: u64, turn: Turn) -> Vec<u32> {
+    let mut out = w::WORDS_UBWC.to_vec();
+    let pixels = src + w::UBWC_PIXELS;
+    out[w::UBWC_PIXELS_AT] = pixels as u32;
+    out[w::UBWC_PIXELS_AT + 1] = (pixels >> 32) as u32;
+    out[w::UBWC_FLAGS_AT] = src as u32;
+    out[w::UBWC_FLAGS_AT + 1] = (src >> 32) as u32;
+    out[w::DST_AT] = dst as u32;
+    out[w::DST_AT + 1] = (dst >> 32) as u32;
+    for at in w::TURN_AT {
+        out[at] = (out[at] & !7) | turn as u32;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,6 +59,29 @@ mod tests {
     #[test]
     fn the_template_is_the_emitters_quarter_turn_from_its_own_addresses() {
         assert_eq!(words(0x1_0000_0000, 0x2_0000_0000, Turn::Quarter), w::WORDS.to_vec());
+    }
+
+    #[test]
+    fn the_compressed_copy_differs_only_in_its_addresses_and_turn() {
+        assert_eq!(words_ubwc(0x1_0000_0000, 0x2_0000_0000, Turn::Quarter), w::WORDS_UBWC.to_vec());
+        let a = words_ubwc(0x1_0000_0000, 0x2_0000_0000, Turn::Quarter);
+        let b = words_ubwc(0xf_2345_6000, 0xe_8765_4000, Turn::ThreeQuarters);
+        let changed: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        let mut places = vec![
+            w::UBWC_PIXELS_AT,
+            w::UBWC_PIXELS_AT + 1,
+            w::UBWC_FLAGS_AT,
+            w::UBWC_FLAGS_AT + 1,
+            w::DST_AT,
+            w::DST_AT + 1,
+            w::TURN_AT[0],
+            w::TURN_AT[1],
+        ];
+        places.sort_unstable();
+        places.dedup();
+        assert_eq!(changed, places);
+        assert_eq!((b[w::UBWC_PIXELS_AT], b[w::UBWC_PIXELS_AT + 1]), (0x2345_6000 + 81920, 0xf));
+        assert_eq!((b[w::UBWC_FLAGS_AT], b[w::UBWC_FLAGS_AT + 1]), (0x2345_6000, 0xf));
     }
 
     #[test]

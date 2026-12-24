@@ -184,6 +184,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 47. `0047-pm4-a740-opt-in-fb-fetch-vsc.patch`: `NATIVE_METAL_A740_FB_VSC=1` (with `NATIVE_METAL_DISABLE_HW_VSC=0`)
    lets an A740 framebuffer-fetch GMEM pass use hardware binning, as the A750's do. 0046's profile showed
    backboardd's only multi-tile GMEM pass on the Tab S9 refused for that reason (`novsc=4`). Opt-in while measured.
+48. `0048-nativemetal-v2-compress-ipados-framebuffer-in-place.patch`: with `NM_V2_PANEL_UBWC=1` and iKernel's
+   `hw.unixnu_dpu_ubwc_scanout` 2, backboardd's 1600x2560 BGRA framebuffer is drawn compressed (UBWC 4) in place
+   when its surface has room for the flags (iKernel sizes it so), as WindowServer's swapchain is; no DPU slot is
+   confirmed, as the GPU host's panel copy, not the display, reads it. Opt-in while measured.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

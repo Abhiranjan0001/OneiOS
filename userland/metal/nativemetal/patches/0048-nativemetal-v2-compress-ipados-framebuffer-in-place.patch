@@ -1,0 +1,39 @@
+From 7617dcb63acadf285aae3c37c742f85f508250d3 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 17:48:00 +0530
+Subject: [PATCH] NativeAdrenoMetalV2: compress the iPadOS compositor's
+ framebuffer in place for the panel copy
+
+NM_V2_PANEL_UBWC=1 with hw.unixnu_dpu_ubwc_scanout 2: backboardd's 1600x2560 BGRA framebuffer, when the surface has
+room for the UBWC 4 flags (iKernel sizes it so), is tagged and drawn compressed in place, as WindowServer's '&BGA'
+swapchain is; there is no DPU slot to confirm (the OneiOS GPU host's panel copy reads it).
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 7fbfe65..95359fd 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -41983,7 +41983,17 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+             //   so cached swapchain NMV2Textures hot-promote cleanly on Frame 2 while capture
+             //   targets remain 100% linear and CPU-readable.
+             BOOL wsDpuConfirmed = nativeSize && (!isWs || (fitsInPlace && surfFourCC == 0x26424741u));
+-            if (!nativeSize && !root && !wantUbwc4 && producerEligible && ubwcMode==2) {
++            // OneiOS (iPadOS on the Galaxy Tab S9): the compositor's framebuffer is compressed in place when iKernel
++            // sized the surface for it and the GPU host's panel copy reads it (NM_V2_PANEL_UBWC=1, mode 2). No DPU
++            // scans it out, so there is no slot to confirm.
++            static const BOOL sPanelUbwc = []() {
++                const char *e = getenv("NM_V2_PANEL_UBWC");
++                return (e && e[0] == '1') ? YES : NO;
++            }();
++            if (sPanelUbwc && !nativeSize && isWs && fitsInPlace && ubwcMode == 2 && surfFourCC == 0x42475241u) {
++                wsDpuConfirmed = YES;
++            }
++            if (!nativeSize && !root && !wantUbwc4 && producerEligible && ubwcMode==2 && !wsDpuConfirmed) {
+                 // Non-OPD2404 display panels (e.g. 3048x2032) and scaled drawables defer
+                 // until a positive DPUQ kernel slot lookup confirms the surface is live
+                 // on DPU directSlots[]. Never repurpose the original allocation in place.
+-- 
+2.56.1.windows.2
+

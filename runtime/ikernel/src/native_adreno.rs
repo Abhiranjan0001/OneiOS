@@ -459,6 +459,27 @@ pub fn last_write(surface: u32) -> Option<(u64, u64)> {
     LAST_WRITES.lock().unwrap_or_else(PoisonError::into_inner).get(&surface).copied()
 }
 
+/// `NM_V2_PANEL_UBWC=1` among the guest variables (`ikernel-native-metal-env`; the GPU host takes that one layout
+/// while its panel ring runs): V2 compresses the Tab S9 framebuffer in place (UBWC 4), which the panel copy reads.
+/// iKernel answers `hw.unixnu_dpu_ubwc_scanout` 2 and makes the framebuffer surfaces [`PANEL_UBWC_EXTRA`] larger.
+/// Opt-in while it is measured.
+pub fn panel_ubwc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let n = crate::proc::g_nguest_env.load(Ordering::Relaxed).clamp(0, 16) as usize;
+        // SAFETY: main.rs fills the table before the first program runs and never changes it after.
+        let env = unsafe { &*crate::proc::g_guest_env.get() };
+        env[..n].iter().filter(|p| !p.is_null()).any(|&p| {
+            // SAFETY: each entry is a NUL-terminated argument string that lives as long as the process.
+            unsafe { core::ffi::CStr::from_ptr(p) }.to_bytes() == b"NM_V2_PANEL_UBWC=1"
+        })
+    })
+}
+
+/// What V2's in-place UBWC 4 layout of a 1600x2560 BGRA8 surface needs beyond the linear rows: its flags (V2's
+/// `nm_a740_compute_ubwc4_layout`; the GPU host's `rotblit_words::UBWC_PIXELS`).
+pub const PANEL_UBWC_EXTRA: u64 = 81920;
+
 /// The GPU host's Method 22, for iKernel's own use at a swap (refused from iOS's clients in [`method`]).
 const PANEL_COPY: u32 = 22;
 const UNSUPPORTED: i32 = 0xe000_02c7_u32 as i32;

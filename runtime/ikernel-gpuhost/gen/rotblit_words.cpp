@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 #include "native_metal/command_batch.h"
@@ -20,23 +21,27 @@
 namespace {
 
 constexpr uint32_t kSrcW = 1600, kSrcH = 2560, kSrcStride = kSrcW * 4;
+// The same framebuffer compressed in place (UBWC 4, as V2 lays out a 1600x2560 BGRA8 surface): flags first, the
+// pixels after them at kUbwcPixels, the same pitch; kUbwcBytes in all.
+constexpr uint64_t kUbwcPixels = 81920, kUbwcBytes = 16465920;
 // The panel buffers' rows: the Tab S9's gralloc pads a linear 2560-pixel RGBA8 row to 2816 pixels (11264 bytes; seen in
 // the panel ring's refusal on the first boot). The ring refuses buffers of any other stride.
 constexpr uint32_t kDstW = 2560, kDstH = 1600, kDstStride = 2816 * 4;
 
-NmResourceDescriptor surface(uint64_t id, uint64_t va, uint32_t w, uint32_t h, uint32_t stride, uint16_t fmt) {
+NmResourceDescriptor surface(uint64_t id, uint64_t va, uint32_t w, uint32_t h, uint32_t stride, uint16_t fmt,
+                             bool ubwc = false) {
     NmResourceDescriptor d{};
     d.token.id = id;
     d.token.generation = 1;
     d.token.kind = NM_RES_EXTERNAL_IOSURFACE;
     d.gpu_addr.va = va;
     d.gpu_addr.address_space_generation = 1;
-    d.gpu_addr.size_bytes = uint64_t(stride) * h;
+    d.gpu_addr.size_bytes = ubwc ? kUbwcBytes : uint64_t(stride) * h;
     d.gpu_addr.align_bytes = 4096;
     d.visibility.coherency_mode = NM_COHERENCY_OWNED_COHERENT;
     d.visibility.cpu_access_mask = 3;
     d.visibility.gpu_access_mask = 3;
-    d.layout = NM_LAYOUT_LINEAR;
+    d.layout = ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
     d.pixel_format = fmt;
     d.width = w;
     d.height = h;
@@ -44,8 +49,8 @@ NmResourceDescriptor surface(uint64_t id, uint64_t va, uint32_t w, uint32_t h, u
     return d;
 }
 
-bool emit(uint32_t turn, uint64_t src, uint64_t dst, std::vector<uint32_t> &words) {
-    const std::vector<NmResourceDescriptor> ress = {surface(1, src, kSrcW, kSrcH, kSrcStride, NM_FMT_BGRA8_UNORM),
+bool emit(uint32_t turn, uint64_t src, uint64_t dst, std::vector<uint32_t> &words, bool ubwc = false) {
+    const std::vector<NmResourceDescriptor> ress = {surface(1, src, kSrcW, kSrcH, kSrcStride, NM_FMT_BGRA8_UNORM, ubwc),
                                                     surface(2, dst, kDstW, kDstH, kDstStride, NM_FMT_RGBA8_UNORM)};
     NmCommandRecord c{};
     c.opcode = NM_CMD_BLIT_COPY_TEXTURE;
@@ -56,7 +61,8 @@ bool emit(uint32_t turn, uint64_t src, uint64_t dst, std::vector<uint32_t> &word
     c.inline_args[1] = dst;
     c.inline_args[2] = uint64_t(kSrcW) | (uint64_t(kSrcH) << 32);
     c.inline_args[3] = uint64_t(kSrcStride) | (uint64_t(kDstStride) << 32);
-    c.inline_args[4] = uint64_t(NM_FMT_BGRA8_UNORM) | (uint64_t(NM_FMT_RGBA8_UNORM) << 16);
+    c.inline_args[4] = uint64_t(NM_FMT_BGRA8_UNORM) | (uint64_t(NM_FMT_RGBA8_UNORM) << 16) |
+                       (ubwc ? uint64_t(NM_LAYOUT_UBWC_4) << 32 : 0);
     const NmRelocEntry rels[2] = {NmRelocEntry{0, 0, 0, src, 1, 0}, NmRelocEntry{0, 1, 0, dst, 2, 0}};
 
     NmCommandBatchHeader hdr{};
@@ -105,6 +111,20 @@ bool emit(uint32_t turn, uint64_t src, uint64_t dst, std::vector<uint32_t> &word
 }
 
 // The one index where `a` and `b` differ, or -1 (none or several).
+// A `pub const NAME: [u32; N]` of `words`, nine to a line, as rustfmt lays them out (max_width 120), so `cargo fmt`
+// keeps the file as generated.
+void print_words(const char *name, const std::vector<uint32_t> &words) {
+    std::printf("pub const %s: [u32; %zu] = [\n", name, words.size());
+    for (size_t i = 0; i < words.size(); i += 9) {
+        std::printf("   ");
+        for (size_t k = i; k < words.size() && k < i + 9; ++k) {
+            std::printf(" 0x%08x,", words[k]);
+        }
+        std::printf("\n");
+    }
+    std::printf("];\n");
+}
+
 int only_difference(const std::vector<uint32_t> &a, const std::vector<uint32_t> &b, std::vector<int> &all) {
     int at = -1;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -149,6 +169,32 @@ int main() {
         }
     }
 
+    // The same copy from a compressed framebuffer: the same words but for the source's two addresses (its pixels
+    // and its flags), the panel buffer's address and the turn in the same places.
+    std::vector<uint32_t> ubase, usrc_moved, udst_moved, uturned;
+    if (!emit(1, src0, dst0, ubase, true) || !emit(1, src1, dst0, usrc_moved, true) ||
+        !emit(1, src0, dst1, udst_moved, true) || !emit(3, src0, dst0, uturned, true) ||
+        usrc_moved.size() != ubase.size() || udst_moved.size() != ubase.size() || uturned.size() != ubase.size()) {
+        std::fprintf(stderr, "rotblit: the emitter refused the compressed copy, or its size depends on the inputs\n");
+        return 1;
+    }
+    std::vector<int> usrc_at, udst_at, uturn_at;
+    only_difference(ubase, usrc_moved, usrc_at);
+    only_difference(ubase, udst_moved, udst_at);
+    only_difference(ubase, uturned, uturn_at);
+    int pixels_at = -1, flags_at = -1;
+    if (usrc_at.size() == 4 && usrc_at[1] == usrc_at[0] + 1 && usrc_at[3] == usrc_at[2] + 1) {
+        for (int k : {0, 2}) {
+            const uint64_t v = uint64_t(ubase[usrc_at[k]]) | (uint64_t(ubase[usrc_at[k + 1]]) << 32);
+            if (v == src0 + kUbwcPixels) pixels_at = usrc_at[k];
+            if (v == src0) flags_at = usrc_at[k];
+        }
+    }
+    if (pixels_at < 0 || flags_at < 0 || udst_at != dst_at || uturn_at != turn_at) {
+        std::fprintf(stderr, "rotblit: unexpected places in the compressed copy\n");
+        return 1;
+    }
+
     std::printf("// SPDX-License-Identifier: GPL-3.0-or-later\n\n");
     std::printf("//! Generated by gen/rotblit_words.cpp from NativeMetal V2's A740 emitter (checked by tests/rotblit.rs):\n");
     std::printf("//! the PM4 words of one quarter-turn 2D-engine copy of a %ux%u linear BGRA8 framebuffer into a %ux%u\n",
@@ -166,15 +212,17 @@ int main() {
     std::printf("pub const TURN_AT: [usize; 2] = [%d, %d];\n", turn_at[0], turn_at[1]);
     std::printf("/// The words for a quarter turn from GPU address 0x%llx into 0x%llx.\n",
                 (unsigned long long)src0, (unsigned long long)dst0);
-    std::printf("pub const WORDS: [u32; %zu] = [\n", base.size());
-    // Nine to a line, as rustfmt lays them out (max_width 120), so `cargo fmt` keeps the file as generated.
-    for (size_t i = 0; i < base.size(); i += 9) {
-        std::printf("   ");
-        for (size_t k = i; k < base.size() && k < i + 9; ++k) {
-            std::printf(" 0x%08x,", base[k]);
-        }
-        std::printf("\n");
-    }
-    std::printf("];\n");
+    print_words("WORDS", base);
+    std::printf("/// Where a compressed (UBWC 4) framebuffer's pixels start, and its size: V2 lays out a %ux%u BGRA8 surface\n",
+                kSrcW, kSrcH);
+    std::printf("/// with its flags first, at the same pitch.\n");
+    std::printf("pub const UBWC_PIXELS: u64 = %llu;\npub const UBWC_BYTES: u64 = %llu;\n",
+                (unsigned long long)kUbwcPixels, (unsigned long long)kUbwcBytes);
+    std::printf("/// In [`WORDS_UBWC`]: the low and high words of its pixels' and of its flags' GPU addresses (the panel\n");
+    std::printf("/// buffer's and the turn are where they are in [`WORDS`]).\n");
+    std::printf("pub const UBWC_PIXELS_AT: usize = %d;\npub const UBWC_FLAGS_AT: usize = %d;\n", pixels_at, flags_at);
+    std::printf("/// The words for a quarter turn from a compressed framebuffer at GPU address 0x%llx into 0x%llx.\n",
+                (unsigned long long)src0, (unsigned long long)dst0);
+    print_words("WORDS_UBWC", ubase);
     return 0;
 }

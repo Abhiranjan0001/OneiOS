@@ -265,8 +265,18 @@ fn dispatch_method<B: KgslBackend>(
             }
             if rq.selector == METHOD_SET_METADATA {
                 let value = &struct_in[16..16 + size];
-                // Reims shares linear IOSurface pixels. UBWC registration changes the underlying layout.
-                if value.starts_with(b"UBWC") || value.starts_with(b"UBW4") {
+                // Reims shares linear IOSurface pixels. UBWC registration changes the underlying layout: refused, but
+                // for V2 compressing the Tab S9 framebuffer in place, which only the panel copy reads (`note_ubwc`).
+                let ubw4 = |at: usize| u32::from_le_bytes(value[at..at + 4].try_into().unwrap());
+                let ubwc = if value.starts_with(b"UBW4") && size >= 20 {
+                    Some((ubw4(4), ubw4(8), ubw4(12), ubw4(16)))
+                } else {
+                    None
+                };
+                if !session.note_ubwc(handle, ubwc) {
+                    return K_IO_RETURN_UNSUPPORTED;
+                }
+                if ubwc.is_none() && (value.starts_with(b"UBWC") || value.starts_with(b"UBW4")) {
                     return K_IO_RETURN_UNSUPPORTED;
                 }
                 if value.is_empty() {

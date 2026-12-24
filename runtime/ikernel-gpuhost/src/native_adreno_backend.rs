@@ -181,6 +181,14 @@ pub struct NativeAdrenoSession<B: KgslBackend> {
     stats_since: Instant,
     /// Panel buffers (panel_copy.rs) imported into this session's GPU addresses: buffer id -> GPU address.
     panel_imports: BTreeMap<u64, u64>,
+    /// BOs V2 compressed in place (UBWC 4, `UBW4` metadata) in the layout the panel copy reads ([`Self::note_ubwc`]).
+    panel_ubwc: std::collections::BTreeSet<u64>,
+}
+
+/// A panel ring runs: V2 may compress the Tab S9 framebuffer in place (it does so only with `NM_V2_PANEL_UBWC=1`,
+/// iKernel's `native_adreno::panel_ubwc`), as only the panel copy reads it.
+fn panel_ubwc_enabled() -> bool {
+    crate::panel_copy::ring().is_some()
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -222,6 +230,7 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
             stats: SessionStats::default(),
             stats_since: Instant::now(),
             panel_imports: BTreeMap::new(),
+            panel_ubwc: std::collections::BTreeSet::new(),
         }
     }
 
@@ -374,6 +383,7 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         let entry = self.bos.get(&handle).ok_or_else(|| not_found("unknown BO handle"))?;
         self.backend.free_bo(entry.backend_handle)?;
         self.bos.remove(&handle);
+        self.panel_ubwc.remove(&handle);
         Ok(())
     }
 
@@ -422,7 +432,12 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
     pub fn panel_copy(&mut self, src: u64, after: u64, dst: u64, turn: rotblit::Turn) -> io::Result<(u64, OwnedFd)> {
         let entry = self.bos.get(&src).ok_or_else(|| not_found("panel copy of an unknown BO"))?;
         let src_iova = entry.mapped_iova.ok_or_else(|| invalid("panel copy of an unmapped BO"))?;
-        let frame_bytes = u64::from(rotblit_words::SRC_STRIDE) * u64::from(rotblit_words::SRC_HEIGHT);
+        let ubwc = self.panel_ubwc.contains(&src);
+        let frame_bytes = if ubwc {
+            rotblit_words::UBWC_BYTES
+        } else {
+            u64::from(rotblit_words::SRC_STRIDE) * u64::from(rotblit_words::SRC_HEIGHT)
+        };
         if entry.bytes < frame_bytes || after > self.last_fence {
             return Err(invalid("panel copy of a buffer too small or after an unissued fence"));
         }
@@ -431,7 +446,8 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
             Some(Ok(FenceWaiter::Kgsl { context_id, .. })) => u64::from(context_id),
             _ => *self.queues.get(&0).ok_or_else(|| not_found("no default queue"))?,
         };
-        let submitted = self.backend.submit_words(queue, &rotblit::words(src_iova, dst, turn));
+        let words = if ubwc { rotblit::words_ubwc(src_iova, dst, turn) } else { rotblit::words(src_iova, dst, turn) };
+        let submitted = self.backend.submit_words(queue, &words);
         let fence = self.count_submit(submitted)?;
         self.last_fence = self.last_fence.max(fence);
         let FenceWaiter::Kgsl { fd, context_id, timestamp } = self.backend.fence_waiter(fence)? else {
@@ -444,6 +460,22 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         let sync =
             crate::native_adreno_kgsl::timestamp_fence(unsafe { BorrowedFd::borrow_raw(fd) }, context_id, timestamp)?;
         Ok((fence, sync))
+    }
+
+    /// Records whether V2 compressed BO `handle` in place (`UBW4` metadata: pixel offset, pixel pitch, flag pitch,
+    /// total bytes). Only the panel copy's layout is taken, and only while a panel ring runs; the link refuses
+    /// the rest as before. `None` (the metadata removed or replaced) forgets it.
+    pub fn note_ubwc(&mut self, handle: u64, layout: Option<(u32, u32, u32, u32)>) -> bool {
+        self.panel_ubwc.remove(&handle);
+        let Some(layout) = layout else { return true };
+        let ours =
+            (rotblit_words::UBWC_PIXELS as u32, rotblit_words::SRC_STRIDE, 128, rotblit_words::UBWC_BYTES as u32);
+        let big_enough = self.bos.get(&handle).is_some_and(|e| e.bytes >= rotblit_words::UBWC_BYTES);
+        if layout != ours || !big_enough || !panel_ubwc_enabled() {
+            return false;
+        }
+        self.panel_ubwc.insert(handle);
+        true
     }
 
     /// The GPU address of panel buffer `id` (panel_copy.rs) in this session, importing its `dmabuf` the first time.

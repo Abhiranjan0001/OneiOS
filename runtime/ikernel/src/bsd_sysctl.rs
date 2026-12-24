@@ -251,6 +251,8 @@ static kEntries: &[Entry] = &[
     }),
     e!("hw.ephemeral_storage", [0], || i32(0)),
     e!("hw.features.allows_security_research", [0], || i32(0)),
+    // V2 compresses a display framebuffer in place when this is 2 (native_adreno::panel_ubwc).
+    e!("hw.unixnu_dpu_ubwc_scanout", [0], || i32(if crate::native_adreno::panel_ubwc() { 2 } else { 0 })),
     e!("security.mac.lockdown_mode_state", [0], || i32(0)),
     e!("security.mac.lockdown_mode_state_public", [0], || i32(0)),
     e!("kern.prng.user_reseed_count", [0], || i64(0)),
@@ -946,6 +948,8 @@ mod tests {
         assert_eq!(get_i32(b"kern.singleuser"), 0);
         assert_eq!(get_i32(b"hw.ephemeral_storage"), 0);
         assert_eq!(get_i32(b"hw.features.allows_security_research"), 0);
+        // No NM_V2_PANEL_UBWC=1 guest variable: V2 keeps the framebuffer linear.
+        assert_eq!(get_i32(b"hw.unixnu_dpu_ubwc_scanout"), 0);
         assert!(get_i32(b"machdep.cpu.core_count") >= 1);
         assert!(get_i32(b"machdep.cpu.thread_count") >= 1);
 

@@ -939,3 +939,9 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
     them in place (its `fitsInPlace` branch, today gated on a WindowServer DPU check that iOS never passes), with no
     companion surface; every linear reader of the surface (the old present path, the panel captures) must then go
     through the copy.
+  - Compressed framebuffer, built (opt-in: `ikernel-native-metal-env=NM_V2_PANEL_UBWC=1`): iKernel answers
+    `hw.unixnu_dpu_ubwc_scanout` 2 and sizes 1600x2560 BGRA surfaces 80 KiB larger; V2 (patch 0048) draws
+    backboardd's framebuffer compressed in place; the GPU host takes V2's `UBW4` metadata for exactly that layout while
+    a panel ring runs and copies it with the emitter's compressed-source words (`rotblit_words::WORDS_UBWC`, flags at
+    the surface, pixels at +81,920). With the copy off the old present path would read compressed bytes, so the
+    switch is only for boots with the copy on.
