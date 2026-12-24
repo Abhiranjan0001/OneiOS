@@ -56,6 +56,9 @@ phone SM-S936B pa1q SM8750 sun kgsl;       expect 2 "device=pa1q (expected pa2q)
 phone SM-F741B b6q SM8650 pineapple kgsl; expect 0 "profile ok (flip6)" "the Galaxy Z Flip6 passes"
 phone SM-F741B e3q SM8650 pineapple kgsl; expect 2 "device=e3q (expected b6q)" "a Flip6 model with the S24 Ultra codename is refused"
 phone SM-F741B b6q SM8750 pineapple kgsl; expect 2 "soc=SM8750 (expected SM8650)" "a Flip6 model on another SoC is refused"
+# The Pixel 6 Pro (docs/pixel6pro.md): raven, ro.soc.model=Tensor.
+phone "Pixel 6 Pro" raven Tensor gs101 none;  expect 0 "profile ok (pixel-6-pro)" "the Pixel 6 Pro passes"
+phone "Pixel 6 Pro" oriole Tensor gs101 none; expect 2 "device=oriole (expected raven)" "a Pixel 6 Pro model with another codename is refused"
 # The Galaxy S23 (issue #111): SM-S911, dm1q, SM8550, kalama.
 phone SM-S911B dm1q SM8550 kalama kgsl;    expect 0 "profile ok (s23)" "the base S23 (SM8550) passes"
 phone SM-S911U dm1q SM8550 kalama kgsl;    expect 0 "profile ok (s23)" "a US S23 model passes"

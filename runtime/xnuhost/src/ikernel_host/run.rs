@@ -1087,6 +1087,8 @@ fn run_children(
         return EXIT_SETUP;
     }
     let mut gpu_pid: Option<libc::pid_t> = None;
+    // No Adreno (no KGSL): a Mali such as the Pixel 6 Pro's G78. Asked once for the GPU host's floor and the command line.
+    let adreno = std::path::Path::new("/dev/kgsl-3d0").exists();
     let standalone = !config.session.is_empty() && Path::new("/system/etc/init/oneios-treble.rc").is_file();
     if gpu_engine == GpuEngine::Reims {
         if let Some(path) = s.gpu_host() {
@@ -1129,6 +1131,11 @@ fn run_children(
             );
             if let Some(tu) = gpu_env.iter().find(|v| v.starts_with("TU_DEBUG=")) {
                 logi!("ikernel: gpu host: {}", tu);
+            }
+            // No Adreno (no KGSL): a Mali such as the G78 sits under the full floor by shaderOutputLayer and 512-thread
+            // workgroups alone; the small floor takes it, and the GPU then draws for the apps only.
+            if !adreno {
+                set_env_var(&mut gpu_env, "M2V_SMALL_FLOOR", "1");
             }
             logi!("ikernel: gpu host: {}", argv.join(" "));
             // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
@@ -1174,6 +1181,7 @@ fn run_children(
         profile,
         config.scale,
         gpu_engine,
+        adreno,
     );
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
@@ -1259,7 +1267,7 @@ mod tests {
         assert!(args.windows(2).any(|p| p == ["--phone-display", "720x1560@2"]));
         assert_eq!(args.last(), Some(&s.program));
         for (profile, scale) in [("galaxy-s24-ultra", 2), ("xiaomi-mi-a3", 3)] {
-            assert_eq!(options::argv_for_display(&s, panel, profile, scale), options::argv(&s, panel));
+            assert_eq!(options::argv_for_display(&s, panel, profile, scale), options::argv(&s, panel, true));
         }
     }
 

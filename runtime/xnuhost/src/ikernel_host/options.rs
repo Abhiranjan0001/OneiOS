@@ -751,19 +751,19 @@ pub struct Panel {
 
 /// ikernel's command line (the C reference's options, which the Rust port keeps): no RAM size, no CPU set, no GPU
 /// level; the guest's processes take what they use.
-pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
-    argv_for_guest_display(s, panel, s.ppi, GuestOs::Ios, 0, "", 3)
+pub fn argv(s: &Settings, panel: Panel, adreno: bool) -> Vec<String> {
+    argv_for_guest_display_with_engine(s, panel, s.ppi, GuestOs::Ios, 0, "", 3, GpuEngine::Reims, adreno)
 }
 
 pub fn argv_for_display(s: &Settings, panel: Panel, profile: &str, scale: u32) -> Vec<String> {
-    argv_for_guest_display(s, panel, s.ppi, GuestOs::Ios, 0, profile, scale)
+    argv_for_guest_display_with_engine(s, panel, s.ppi, GuestOs::Ios, 0, profile, scale, GpuEngine::Reims, true)
 }
 
 /// Guest-OS-aware `ikernel` command line: preserves the exact iOS invocation for [`GuestOs::Ios`], and for
 /// [`GuestOs::MacOs`] passes `--panel WxH@PPI`, `--touch-rotate DEG` (when non-zero), macOS `--guest-env` rendering
 /// flags, and omits iOS-only sockets (`torch`, `gnss`, `baseband`, `carplay`, `avc`) and jailbreak switches.
 pub fn argv_for_guest(s: &Settings, panel: Panel, ppi: u32, guest_os: GuestOs, touch_rotate: u32) -> Vec<String> {
-    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, GpuEngine::Reims)
+    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, GpuEngine::Reims, true)
 }
 
 pub fn argv_for_guest_display(
@@ -775,7 +775,7 @@ pub fn argv_for_guest_display(
     profile: &str,
     scale: u32,
 ) -> Vec<String> {
-    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, profile, scale, GpuEngine::Reims)
+    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, profile, scale, GpuEngine::Reims, true)
 }
 
 /// Guest-OS- and GPU-engine-aware `ikernel` command line:
@@ -788,10 +788,12 @@ pub fn argv_for_guest_with_engine(
     guest_os: GuestOs,
     touch_rotate: u32,
     gpu_engine: GpuEngine,
+    adreno: bool,
 ) -> Vec<String> {
-    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, gpu_engine)
+    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, gpu_engine, adreno)
 }
 
+/// `adreno` false (no KGSL): backboardd stays off the GPU host (`--gpu-not backboardd`).
 #[allow(clippy::too_many_arguments)]
 pub fn argv_for_guest_display_with_engine(
     s: &Settings,
@@ -802,6 +804,7 @@ pub fn argv_for_guest_display_with_engine(
     profile: &str,
     scale: u32,
     gpu_engine: GpuEngine,
+    adreno: bool,
 ) -> Vec<String> {
     let mut a = vec![
         s.bin.clone(),
@@ -879,6 +882,11 @@ pub fn argv_for_guest_display_with_engine(
             if s.gpu_host().is_some() {
                 a.push("--gpu".into());
                 a.push(GPU_SOCKET.into());
+                // No Adreno (no KGSL): the GPU draws for the apps alone, the window server composites on the CPU.
+                if !adreno {
+                    a.push("--gpu-not".into());
+                    a.push("backboardd".into());
+                }
             }
         }
     }
@@ -1045,6 +1053,17 @@ mod tests {
     }
 
     #[test]
+    fn without_adreno_the_window_server_stays_on_the_cpu() {
+        let mut s = Settings::default();
+        s.resolve("/rt", "/data/image", "/data", &|p| p == "/rt/bin/ikernel-gpuhost");
+        let panel = || Panel { width: 1440, height: 3120, hz: 120 };
+        let with = argv(&s, panel(), true).join(" ");
+        let without = argv(&s, panel(), false).join(" ");
+        assert!(!with.contains("--gpu-not"));
+        assert!(without.contains("--gpu @oneios-ikernel-gpu --gpu-not backboardd"));
+    }
+
+    #[test]
     fn effective_ppi_preserves_ultra_and_scales_treble_panels() {
         let s = Settings::default();
         // S24/Ultra or 1440x3120 always keeps DEFAULT_PPI (505).
@@ -1078,7 +1097,7 @@ mod tests {
         assert_eq!(s.scratch, "/data/ikernel-scratch");
         assert_eq!(s.gpu_host(), Some("/rt/bin/ikernel-gpuhost"));
         assert_eq!(s.volume_socket(), "/data/volume.sock");
-        let a = argv(&s, Panel { width: 1440, height: 3120, hz: 120 });
+        let a = argv(&s, Panel { width: 1440, height: 3120, hz: 120 }, true);
         let line = a.join(" ");
         assert_eq!(
             line,
@@ -1100,7 +1119,7 @@ mod tests {
         let mut off = Settings::default();
         off.resolve("/rt", "/data/image", "", &|_| false);
         assert_eq!(off.gpu_host(), None);
-        assert!(!argv(&off, Panel { width: 1, height: 1, hz: 60 }).iter().any(|a| a == "--gpu"));
+        assert!(!argv(&off, Panel { width: 1, height: 1, hz: 60 }, true).iter().any(|a| a == "--gpu"));
     }
 
     #[test]
@@ -1183,6 +1202,7 @@ mod tests {
             GuestOs::Ios,
             0,
             GpuEngine::NativeMetal,
+            true,
         );
         assert!(!nm_argv.iter().any(|a| a == "--gpu"));
         assert!(nm_argv.windows(2).any(|w| w == ["--gpu-engine", "nativemetal"]));
