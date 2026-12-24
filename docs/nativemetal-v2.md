@@ -990,3 +990,8 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   is 2560x1600) with the Camera app's location prompt up, and the script swipes in portrait. The gesture set now holds
   portrait through `orientation.request` (1) while it measures and gives it back (0) after. Rerun on the same session,
   warm after the soak: drags 81/114/116 fps (93% of frames within 9 ms), flings 108/98/108.
+- Drags after 20 s idle (pulls-p22-idle, `ikernel-log=frames`): 46-48 fps against 115 warm, with the GPU at its top
+  clock (719 MHz) from the first sample. The frame log puts the loss before SwapEnd: gaps of 13-45 ms between swaps
+  (warm: 8-9) with the glass 5-6 ms after each, so iOS hands frames over late after idle; the GPU and the panel copy
+  keep up. The gesture gap script now also prints the frames inside the gesture (gaps under 100 ms), since a window's
+  first and last log lines carry the idle screen's one-a-second frames.
