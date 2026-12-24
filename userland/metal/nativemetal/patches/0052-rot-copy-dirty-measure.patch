@@ -1,4 +1,4 @@
-From dde901854430049aa0ac162fda1f583c5e549c70 Mon Sep 17 00:00:00 2001
+From 7f8fd3f2e22ec239ab8e34e5807715e00b0da20a Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Thu, 24 Dec 2026 21:45:56 +0530
 Subject: [PATCH] metal: measure how much of the landscape shadow each turned
@@ -9,11 +9,11 @@ viewport and the scissor); a cleared pass counts whole. Each copy takes the box 
 240 copies the mean share of the screen is logged. The copies stay whole: this decides whether copying only that box
 is worth it.
 ---
- .../NativeAdrenoMetalV2.mm                    | 126 ++++++++++++++++++
- 1 file changed, 126 insertions(+)
+ .../NativeAdrenoMetalV2.mm                    | 128 ++++++++++++++++++
+ 1 file changed, 128 insertions(+)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index df5fe3a..f6aeb1b 100644
+index df5fe3a..fb25591 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -12380,6 +12380,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
@@ -36,17 +36,19 @@ index df5fe3a..f6aeb1b 100644
      __unsafe_unretained NMV2Texture *_resolveAttachments[8];
      __unsafe_unretained NMV2Texture *_depthAttachment;
      __unsafe_unretained NMV2Texture *_stencilAttachment;
-@@ -34753,6 +34759,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -34753,6 +34759,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
  }
  @end
  
++static void nm_v2_rot_dirty_merge(NMV2CommandBuffer *cb, id<MTLTexture> shadow, uint32_t x0, uint32_t y0, uint32_t x1,
++                                  uint32_t y1);
 +static void nm_v2_rot_note_draw(NMV2RenderCommandEncoder *enc);
 +static void nm_v2_rot_end_encoder(NMV2RenderCommandEncoder *enc);
 +
  @implementation NMV2RenderCommandEncoder
  + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
  - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
-@@ -35872,6 +35881,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -35872,6 +35883,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
  - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
      NM_CPUPROF_SCOPE(kNmProfDraw);
      if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
@@ -54,7 +56,7 @@ index df5fe3a..f6aeb1b 100644
      if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
      if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
          [self _recordError:NM_V2_ERR_UNSUPPORTED
-@@ -37364,6 +37374,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37364,6 +37376,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              } else if (_pendingIndexedUniform.buf_id && ![self _flushPendingIndexedDraws]) {
                  return;
              }
@@ -62,7 +64,7 @@ index df5fe3a..f6aeb1b 100644
              NmV2DrawIndexedItem &item = _slots->pendingIndexedDraws[_pendingIndexedDrawCount++];
              item.primitive_type = pt;
              item.index_count = (uint32_t)indexCount;
-@@ -37797,6 +37808,7 @@ regularIndexed:
+@@ -37797,6 +37810,7 @@ regularIndexed:
      if (_pendingIndexedDrawCount > 0u) {
          (void)[self _flushPendingIndexedDraws];
      }
@@ -70,7 +72,7 @@ index df5fe3a..f6aeb1b 100644
      if (_slots) {
          if (_ownsSlots) {
              delete _slots;
-@@ -38915,6 +38927,119 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
+@@ -38915,6 +38929,119 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
          }
          [pending addObjectsFromArray:hits];
      }
@@ -190,7 +192,7 @@ index df5fe3a..f6aeb1b 100644
  }
  
  // Copies one landscape shadow into the panel surface under it (turned back to the panel's layout) in `cb`.
-@@ -38929,6 +39054,7 @@ static BOOL nm_v2_rotated_copy_one(NMV2CommandBuffer *cb, id<MTLTexture> shadowO
+@@ -38929,6 +39056,7 @@ static BOOL nm_v2_rotated_copy_one(NMV2CommandBuffer *cb, id<MTLTexture> shadowO
      if (!t) return YES;
      NMV2Texture *s = (NMV2Texture *)shadowObj;
      NMV2Texture *d = t->_surface;
