@@ -1120,6 +1120,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzvn-core"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32c51f6215e459d29ee8b61c52074f545fe5518bcb351c590c6e98aec21a5a00"
+
+[[package]]
 name = "macos-unifiedlogs"
 version = "0.8.0"
 source = "git+https://github.com/mandiant/macos-unifiedlogs?rev=3d5b27a1e2632e6ddca44b25e1d7e37d709114f9#3d5b27a1e2632e6ddca44b25e1d7e37d709114f9"
@@ -1376,6 +1382,7 @@ dependencies = [
  "libc",
  "lzfse_rust",
  "lzma-rs",
+ "lzvn-core",
  "memmap2",
  "oneios-image",
  "plist",
@@ -1414,6 +1421,7 @@ dependencies = [
  "hpke",
  "libc",
  "lzfse_rust",
+ "lzvn-core",
  "memmap2",
  "oneios-common",
  "p256",

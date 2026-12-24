@@ -797,6 +797,9 @@ fn install_root(
 
     step("cache");
     crate::cache::patch_installed_cache(&cache_dir, device, root).map_err(|err| err.wrap("shared cache"))?;
+    if device == MAC_DEVICE {
+        alias_macos_cache(&cache_dir)?;
+    }
 
     step("registry");
     install_registry(root, tree_path).map_err(|err| err.wrap("registry"))?;
@@ -814,6 +817,29 @@ fn install_root(
     }
     cleanup();
     step("done");
+    Ok(())
+}
+
+/// iKernel checks the iOS shared-cache path before the macOS `System/Library/dyld` path. Expose the
+/// patched Mac cryptex cache at that first path with hard links: Android denies creating symlinks in
+/// the sealed guest tree, and linking the cache files does not copy their multi-gigabyte contents.
+fn alias_macos_cache(cache_dir: &Path) -> Result<()> {
+    let library = cache_dir.parent().ok_or_else(|| errorf!("macOS cache directory has no Library parent"))?;
+    let alias = library.join("Caches/com.apple.dyld");
+    fs::create_dir_all(&alias).map_err(path_err("create macOS cache alias", &alias))?;
+    for entry in fs::read_dir(cache_dir).map_err(path_err("read macOS shared cache", cache_dir))? {
+        let entry = entry.map_err(path_err("read macOS shared cache entry", cache_dir))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        let file_type = entry.file_type().map_err(path_err("stat macOS cache entry", entry.path()))?;
+        if !is_cache_file_name(&name) || !file_type.is_file() {
+            continue;
+        }
+        let target = alias.join(&name);
+        if fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        fs::hard_link(entry.path(), &target).map_err(path_err("link macOS shared cache", &target))?;
+    }
     Ok(())
 }
 

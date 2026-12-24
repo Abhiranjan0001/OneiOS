@@ -39,6 +39,10 @@ Both engines share:
 - **Hardware bridges (`onebridges` + Project Treble):** Shared host drivers for `/dev/kgsl-3d0` (Turnip + Metal acceleration), DRM/KMS 120 Hz VRR takeover, evdev touch & S Pen, AAudio, Wi-Fi, Bluetooth, Camera (`ICameraProvider` AIDL + NDK), GNSS (`IGnss` AIDL), Baseband (QRTR/QMUX), brightness/ALS, haptics, and HEVC hardware codecs.
 - **Safe return to One UI:** Hold **Volume Up + Volume Down** (with a `SIGKILL` backstop) to return in place to One UI. `xnuhost` never grabs side keys exclusively, never runs realtime threads, and never writes `/sys/power`.
 
+Native macOS under iKernel reached its visible desktop on a Galaxy S25 Ultra (`SM-S938B`). The phone log recorded
+WindowServer startup, a successful first KMS flip, and subsequent scanout with zero dropped frames. This is one S25
+phone boot; the S24 Ultra has not been validated for macOS.
+
 [Architecture](docs/architecture.md) · [Native iKernel runtime (Alpha)](docs/native-runtime.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S24 Ultra Samsung-firmware facts (panel VRR, thermal ladder, camera inventory)](docs/s24u-firmware-mining.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
 
 ---

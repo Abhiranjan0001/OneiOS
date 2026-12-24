@@ -1,8 +1,10 @@
 # Native macOS on Galaxy S24 Ultra (`engine=ikernel`)
 
-Validation status: **host-tested only (not phone-booted)**. Existing Galaxy S24 Ultra iOS 27 defaults, hosted XNU
-behavior, the 55 C battery safeguard + latched 60% CPU cap, and the Volume Up + Volume Down return path to One UI are
-unchanged.
+Validation status: **phone-booted on Galaxy S25 Ultra (`SM-S938B`, `SM8750`)**. macOS launchd and WindowServer
+started, the first KMS flip committed, and the phone displayed the desktop. The live scanout reported 140 frames
+flipped with 0 skipped, 0 dropped and 0 `EBUSY`; later GPU-host windows also reported 0 dropped and 0 unshown frames.
+This does not validate macOS on the S24 Ultra. Existing S24 Ultra iOS 27 defaults, hosted XNU behavior, the 55 C
+battery safeguard + latched 60% CPU cap, and the Volume Up + Volume Down return path to One UI are unchanged.
 
 ## 1. Architecture
 
@@ -33,19 +35,38 @@ alongside or independently of an iOS 27 image set on the Galaxy S24 Ultra (`SM-S
   iOS-only flags (`CA_DISABLE_PRECOMPILED_PIPELINES`, `CA_DISABLE_COMPRESSED_CG_IMAGES`, `CA_VIBRANT_CLAMP_LIMIT`)
   are omitted. Software cursor rendering (`CAUseSWCursor=true`) is configured inside the prepared macOS root.
 
-## 2. S24 Ultra Landscape DRM Takeover
+## 1.1 OneiOS boot progress during DRM takeover
 
-The Galaxy S24 Ultra panel scans in portrait (`1440x3120` @ 120 Hz). For macOS (`GuestOs::MacOs`), `xnuhost`'s
+The switch initializes the root-owned `$CTL/bootui` status files before launching iKernel and passes the fixed path
+`/data/control/bootui` as `ONEIOS_BOOT_STATUS_DIR`. `xnuhost` reads only the root-owned `progress` file (no symlink,
+maximum 128 bytes) and watches atomic renames with inotify. Progress is the switch feeder's actual `<step> <steps>
+<fraction>` record; the KMS boot frame shows the step count and a bar whose fill includes completed steps. File
+updates are event-driven and bounded to the feeder's existing once-per-second writes.
+
+`display.rs` draws into an existing spare dumb buffer, clears it in parallel, and commits it through the same atomic
+KMS path. The splash remains until the first guest DMA-BUF flip succeeds, then the monitor exits and does not contend
+with the guest's frames. The DRM path does not start the SurfaceControl renderer because One UI's composer is stopped
+for DRM master takeover. Hosted and non-DRM sessions keep the existing SurfaceControl splash. The S25 macOS boot
+verified the KMS-to-guest handoff; the phone log proves the first guest flip, but does not independently record what
+the pre-guest splash looked like.
+
+## 2. Landscape DRM Scanout
+
+The tested Galaxy S25 Ultra panel scans in portrait (`1440x3120` @ 120 Hz). For macOS (`GuestOs::MacOs`), `xnuhost`'s
 `guest_display_plan()` automatically selects landscape geometry without changing iOS's `PanelRotate::turn()`:
 
 - **Scanout rotation:** portrait KMS modes (`kms_w < kms_h`) default to `--scanout-turn 270` (zero-copy single-pass
-  GPU rotation in `ikernel-gpuhost` / `reims-vgpu`), giving a `3120x1440` physical landscape orientation. Explicit
-  `panel-rotate=90`, `panel-rotate=270`, or `panel-rotate=0` (`panel-rotate=off`) are honored.
+  GPU rotation in `ikernel-gpuhost` / `reims-vgpu`) for the landscape macOS desktop. The scanout window itself stays
+  at the panel's native portrait KMS mode. Explicit `panel-rotate=90`, `panel-rotate=270`, or `panel-rotate=0`
+  (`panel-rotate=off`) are honored.
 - **Desktop geometry and HiDPI scaling:** default macOS width is capped at `<= 2560` while preserving the physical
   aspect ratio rounded to an even pixel count:
   - Galaxy S24 Ultra (`1440x3120` -> `3120x1440` rotated) resolves to **`2560x1182@416`** (`1280x591` logical 2x
     HiDPI desktop).
-  - `ikernel-gpuhost` receives `--mode 2560x1182 --scanout-turn 270`.
+  - `ikernel-gpuhost` receives `--mode 2560x1182 --scanout-turn 270 --scanout-mode 1440x3120` on the tested S25 Ultra.
+    `--mode` stays the guest desktop size; `--scanout-mode` allocates panel-sized GPU buffers. This avoids asking the
+    S25's split display pipes to scale a smaller guest framebuffer in KMS. The same S25 boot logged `first flip
+    committed` and later 189 flipped frames with 0 skipped, 0 dropped and 0 `EBUSY`.
   - `ikernel` receives `--panel 2560x1182@416 --touch-rotate 270`.
   - Override resolution with `ikernel-panel=WxH` (`320..=7680` x `240..=4320`, or `auto`) and density with
     `ikernel-ppi=N` (`120..=1000`).
@@ -84,10 +105,13 @@ When booting macOS, `xnuhost` spawns an event-driven `inotify` + `poll` HID forw
    oneios-tool phone ikernel prepare-macos
    ```
    (Stage the updated runtime containing `xnuhost`, `ikernel`, and `ikernel-gpuhost` first.)
-2. Point the mutable session config (`/data/local/tmp/oneios/config/xnuhost.conf`) at the macOS root:
+2. Point the mutable session config (`/data/local/tmp/oneios/config/xnuhost.conf`) at the root and scratch paths as
+   they appear inside the takeover mount namespace. The prepared files live at the matching paths inside the stage;
+   the switch binds the stage at `/data`:
    ```sh
    oneios-tool phone conf set engine ikernel
-   oneios-tool phone conf set ikernel-root /data/ikernel-macos-root
+   oneios-tool phone conf set ikernel-root=/data/ikernel-macos-root
+   oneios-tool phone conf set ikernel-scratch=/data/ikernel-macos-scratch
    ```
    Optional overrides:
    ```sh
@@ -129,6 +153,11 @@ downloads the four IPSW members with `remotezip`, needs 65 GB free on `/data`, a
   parts. `--guest-mac DIR` from a computer needs the same three. The release job runs
   `.github/scripts/check-mac-guest.sh` on the package: a missing part is a warning and a line in the job summary,
   and with `ONEIOS_REQUIRE_MAC_GUEST=1` it fails the job.
+
+Firmware preparation hard-links the patched OS cryptex's `dyld_shared_cache_arm64e*` files into its
+`System/Library/Caches/com.apple.dyld` path. iKernel probes this path before the native macOS
+`System/Library/dyld` path; the hard links avoid duplicating the cache data and work with Android's
+sealed-tree symlink restrictions.
 
 ## 5. Safety and Validation Notes
 

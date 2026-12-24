@@ -596,6 +596,12 @@ oneios-tool build ikernel ref [--src DIR]                        # C++ reference
 | `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` plus mandatory `UniXNU/NativeMetal` (`native-metal`, built via `build guest metal --build 24B156`, sharing `out/nativemetal`; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on a macOS host) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, `guest/System/Library/Extensions/NativeAdrenoMetal.bundle`, optional `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
+On macOS hosts, Android GPU builds use the NDK's `llvm-ar` and `llvm-ranlib` for Cargo and jemalloc's Autoconf
+build. Apple's host archiver cannot create a usable archive from Android ELF members. The dedicated
+`gpu/cargo-reims-ndk-archive-v3` cache prevents Cargo from reusing an older empty jemalloc archive; jemalloc's
+Autoconf `ranlib` cache is explicitly pointed at the NDK tool. The macOS `bundle-mac` step ad-hoc signs the complete
+`reims-graphics.bundle`; the macOS marker lives in `Contents/Resources` so the bundle signature seals it.
+
 On Linux, `metaltri`, `metalsurf`, `metalfetch`, `metalblur`, `metalroute` and `metalxr` carry the pinned
 `metaltri.metal` source in `__DATA,__oneios_msl`. The guest compiles it with Metal when
 the test runs. Xcode is unnecessary for this build. Set `IOS_METALLIB=FILE` to use
@@ -688,8 +694,8 @@ oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input
 export ANDROID_SERIAL=SERIAL
 oneios-tool phone ikernel prepare-macos \
   [--ipsw PATH_OR_URL] \
-  [--root /data/ikernel-macos-root] \
-  [--scratch /data/ikernel-macos-scratch] \
+  [--root /data/local/tmp/oneios/ikernel-macos-root] \
+  [--scratch /data/local/tmp/oneios/ikernel-macos-scratch] \
   [--guest-mac out/ikernel/guest-mac] \
   [--force]
 
@@ -2011,8 +2017,9 @@ $T phone inject swipe 50 99.5 50 60   # only during a session: home (swipe up fr
 $T phone inject swipe 75 50 10 50     # on the Cover Sheet: the camera page (a 200 ms flick; --ms 1500 is a drag the page takes back)
 $T phone inject tap 50 50             # one tap
 $T phone inject power                 # one power key press during a live takeover
-$T phone inject text --check          # check the awake native iKernel panel without typing
-$T phone inject text                  # hidden terminal prompt, sends no Return key
+$T phone inject text --check          # check the awake native iOS or macOS iKernel panel without typing
+$T phone inject text                  # hidden prompt; printable text only, no Return key
+$T phone inject text --enter          # hidden prompt; send Return after the text
 $T phone screenshot --out out/private/shot.png  # one new PNG in takeover, original stays in guest Photos
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
