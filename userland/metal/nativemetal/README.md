@@ -164,8 +164,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    alone one heavy pass (4.6 ms in sysmem) moved the frame's light ones (0.03-0.36 ms in sysmem, 0.8-1.0 ms in 6-tile
    GMEM) to GMEM too.
 43. `0043-ca-triple-buffer-env.patch`: backboardd's CoreAnimation triple buffering (`CA_FORCE_TRIPLE_BUFFERED_LATENCY`,
-   upstream's `ca-triple-buffer=1` boot argument) also from the environment: iKernel answers `kern.bootargs` with an
-   empty string, so it was never on there. On unless `NM_V2_CA_TRIPLE_BUFFER=0`.
+   upstream's `ca-triple-buffer=1` boot argument) also from `NM_V2_CA_TRIPLE_BUFFER=1`: iKernel answers `kern.bootargs`
+   with an empty string, so it could never be turned on there. Opt-in: booted on the Tab S9 (r0050) the option was set
+   (`CA_FORCE_TRIPLE_BUFFERED_LATENCY set (option 203)`) but CA kept two framebuffers (IOSurfaces 6 and 7), and drags
+   ran 70-85 fps with it against 74-79 without (live A/B through `/tmp/nm_disable_triple_buf`).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

@@ -806,3 +806,12 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   Booted (r0048): frames 3.9-7.0 ms of GPU time (three profiles; 0041 5.6-9.3); a warm 2 s drag 85 fps (0041 79-81),
   a fling 85-97 fps (0041 68-96). The first drag after a pause stays at 40 fps; a CPU frequency floor (mid 1.8 GHz,
   prime 2.1 GHz, set by hand) made it 45, so the CPU clock is not its cause.
+- The first drag after a pause measured 40 fps only because the gap script's window began while `touch.sh` probed the
+  touchscreen over adb (the idle Home Screen swaps 14 times a second): iKernel's frames log (`ikernel-log=frames`,
+  r0049) shows that drag at 88 and 75 swaps a second, like a warm one (93, 81, 71). Set `TOUCH_DEV`, `MAXX` and
+  `MAXY` to skip the probe.
+- During drags the GPU is 64-82 % busy (it was 80-93 before 0041/0042), and the display's swap thread spends 28-56 % of
+  each second waiting for the compositor's GPU writes; a present (the host's copy) takes up to 12-17 ms. CoreAnimation
+  has two framebuffers and no retire fence on its swaps, so SwapBegin's pacing keeps it from drawing ahead while a
+  swap is queued. Patch 0043 can set CA's `CA_FORCE_TRIPLE_BUFFERED_LATENCY`, but CA kept two framebuffers and drags
+  ran no faster (r0050), so it is opt-in.
