@@ -1,15 +1,15 @@
-From 9ae7af68077516232c71c42afcf5979f6d11db87 Mon Sep 17 00:00:00 2001
+From b872ba1ad0b26769407c6324c0314052b7c55d56 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Thu, 24 Dec 2026 11:39:40 +0530
 Subject: [PATCH] v2: the CPU profiler times commit's phases and its segment,
  device-idle and tail fence waits (COMMIT_PHASE, COMMIT_WAIT lines)
 
 ---
- .../NativeAdrenoMetalV2.mm                    | 76 +++++++++++++++++++
- 1 file changed, 76 insertions(+)
+ .../NativeAdrenoMetalV2.mm                    | 85 +++++++++++++++++++
+ 1 file changed, 85 insertions(+)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index bcf4c2a..ce0ad90 100644
+index bcf4c2a..c2f8f7e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -2423,6 +2423,15 @@ struct NMV2CpuProfState {
@@ -24,16 +24,17 @@ index bcf4c2a..ce0ad90 100644
 +    std::atomic<uint64_t> commitTailWaits{0};
 +    std::atomic<uint64_t> commitTailRetireWaits{0};
 +    std::atomic<uint64_t> commitTailWaitNs{0};
-+    std::atomic<uint64_t> commitPhaseNs[6];
++    std::atomic<uint64_t> commitPhaseNs[10];
      std::atomic<uint64_t> wsCommitAsync{0};
      std::atomic<uint64_t> wsCommitInline{0};
      std::atomic<uint64_t> wsCommitAndWait{0};
-@@ -2470,6 +2479,16 @@ struct NMV2CpuProfScope {
+@@ -2470,6 +2479,17 @@ struct NMV2CpuProfScope {
  };
  
  #define NM_CPUPROF_SCOPE(b) NMV2CpuProfScope _nmCpuProfScope_##__LINE__(b)
 +// Commit-phase timer inside _executeCommitOnSubmitQueueWithCoalesced: adds the time since the previous mark to phase i
-+// (0 setup, 1 leading event waits, 2 split segments, 3 tail prep, 4 tail submit, 5 after submit).
++// (0 setup, 1 leading event waits, 2 split segments, 3 tail prep, 4 tail submit, 5 submit bookkeeping, 6 frame pacing,
++// 7 capture wait, 8 scheduled handlers, 9 up to the retire decision).
 +#define NM_V2_PROF_PHASE(i)                                                                                     \
 +    do {                                                                                                        \
 +        if (__builtin_expect(nmPhaseLastNs != 0ULL, 0)) {                                                       \
@@ -45,7 +46,7 @@ index bcf4c2a..ce0ad90 100644
  
  static void nm_v2_cpuprof_on_commit(void) {
      if (!nm_v2_is_window_server_proc()) return;
-@@ -2494,6 +2513,15 @@ static void nm_v2_cpuprof_on_commit(void) {
+@@ -2494,6 +2514,15 @@ static void nm_v2_cpuprof_on_commit(void) {
              gNmCpuProf.commitSeedsNs.store(0, std::memory_order_relaxed);
              gNmCpuProf.commitSeedsTotal.store(0, std::memory_order_relaxed);
              gNmCpuProf.commitFfiNs.store(0, std::memory_order_relaxed);
@@ -57,11 +58,11 @@ index bcf4c2a..ce0ad90 100644
 +            gNmCpuProf.commitTailWaits.store(0, std::memory_order_relaxed);
 +            gNmCpuProf.commitTailRetireWaits.store(0, std::memory_order_relaxed);
 +            gNmCpuProf.commitTailWaitNs.store(0, std::memory_order_relaxed);
-+            for (uint32_t k = 0; k < 6; ++k) gNmCpuProf.commitPhaseNs[k].store(0, std::memory_order_relaxed);
++            for (uint32_t k = 0; k < 10; ++k) gNmCpuProf.commitPhaseNs[k].store(0, std::memory_order_relaxed);
              gNmCpuProf.wsCommitAsync.store(0, std::memory_order_relaxed);
              gNmCpuProf.wsCommitInline.store(0, std::memory_order_relaxed);
              gNmCpuProf.wsCommitAndWait.store(0, std::memory_order_relaxed);
-@@ -2554,6 +2582,22 @@ static void nm_v2_cpuprof_on_commit(void) {
+@@ -2554,6 +2583,26 @@ static void nm_v2_cpuprof_on_commit(void) {
          const uint64_t ffiNs = gNmCpuProf.commitFfiNs.load(std::memory_order_relaxed);
          fprintf(fp, "  COMMIT_SUB: seeds_us/f=%.1f (avg_seeds/cb=%.1f) ffi_us/f=%.1f\n",
                  (seedsNs / 1e3) / denom, c > 0 ? (double)seedsTot / (double)c : 0.0, (ffiNs / 1e3) / denom);
@@ -74,17 +75,21 @@ index bcf4c2a..ce0ad90 100644
 +                (double)gNmCpuProf.commitTailWaits.load(std::memory_order_relaxed) / denom,
 +                (double)gNmCpuProf.commitTailRetireWaits.load(std::memory_order_relaxed) / denom,
 +                (gNmCpuProf.commitTailWaitNs.load(std::memory_order_relaxed) / 1e3) / denom);
-+        fprintf(fp, "  COMMIT_PHASE_us/f: setup=%.1f event_waits=%.1f segs=%.1f tail_prep=%.1f tail_submit=%.1f after=%.1f\n",
++        fprintf(fp, "  COMMIT_PHASE_us/f: setup=%.1f event_waits=%.1f segs=%.1f tail_prep=%.1f tail_submit=%.1f bookkeeping=%.1f pacing=%.1f capture=%.1f sched=%.1f to_retire=%.1f\n",
 +                (gNmCpuProf.commitPhaseNs[0].load(std::memory_order_relaxed) / 1e3) / denom,
 +                (gNmCpuProf.commitPhaseNs[1].load(std::memory_order_relaxed) / 1e3) / denom,
 +                (gNmCpuProf.commitPhaseNs[2].load(std::memory_order_relaxed) / 1e3) / denom,
 +                (gNmCpuProf.commitPhaseNs[3].load(std::memory_order_relaxed) / 1e3) / denom,
 +                (gNmCpuProf.commitPhaseNs[4].load(std::memory_order_relaxed) / 1e3) / denom,
-+                (gNmCpuProf.commitPhaseNs[5].load(std::memory_order_relaxed) / 1e3) / denom);
++                (gNmCpuProf.commitPhaseNs[5].load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmCpuProf.commitPhaseNs[6].load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmCpuProf.commitPhaseNs[7].load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmCpuProf.commitPhaseNs[8].load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmCpuProf.commitPhaseNs[9].load(std::memory_order_relaxed) / 1e3) / denom);
          fprintf(fp, "  WS_SUBMIT: async=%llu inline=%llu commitAndWait=%llu finishCalls=%llu finishDrain_us/f=%.1f\n",
                  (unsigned long long)gNmCpuProf.wsCommitAsync.load(std::memory_order_relaxed),
                  (unsigned long long)gNmCpuProf.wsCommitInline.load(std::memory_order_relaxed),
-@@ -26065,6 +26109,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26065,6 +26114,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
  }
  - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
      NM_CPUPROF_SCOPE(kNmProfCommit);
@@ -92,7 +97,7 @@ index bcf4c2a..ce0ad90 100644
      NSArray<NMV2PendingEventOp *> *waits = nil;
      NSArray<NMV2CmdSegment *> *segs = nil;
      NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
-@@ -26133,6 +26178,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26133,6 +26183,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
      // Phase 3 Layer 7: Wait on leading cross-queue / CPU-signaled MTLEvent / MTLSharedEvent conditions
      // BEFORE submitting to the single-ring A740 hardware queue -> 100% deadlock-free across queues!
      // Never holds any shadow reservation across event waits (#510 P0 #4).
@@ -100,7 +105,7 @@ index bcf4c2a..ce0ad90 100644
      if (!hasExistingError && waits.count > 0) {
          nm_v2_note_sync_diag(g_nm_diag_event_waits, true);
          for (NMV2PendingEventOp *w in waits) {
-@@ -26159,7 +26205,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26159,7 +26210,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
  
      // D2-P0.3 / D2-P0.4 / #510: Execute any earlier ordered segments (split GPU batches, mid-CB
      // event waits, and deferred CPU blit fallbacks) strictly in program order BEFORE committing tail.
@@ -112,7 +117,7 @@ index bcf4c2a..ce0ad90 100644
          if (!st || !st->_dev) {
              hasExistingError = YES;
              commitRc = NM_V2_ERR_BACKEND;
-@@ -26254,7 +26304,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26254,7 +26309,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                      int32_t segWaitRc = NM_V2_OK;
                      if (segFence != 0) {
                          if (needSyncSegWait) {
@@ -125,7 +130,7 @@ index bcf4c2a..ce0ad90 100644
                              if (segWaitRc != NM_V2_OK) {
                                  segRetired = NO;
                                  allSubmittedFencesRetired = NO;
-@@ -26368,7 +26423,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26368,7 +26428,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                      }
                      // Drain any earlier asynchronously submitted GPU batches on this device before
                      // host CPU blit reads/writes shared memory so cross-CB ordering is strictly preserved!
@@ -138,7 +143,7 @@ index bcf4c2a..ce0ad90 100644
                      if (idleRc != NM_V2_OK) {
                          if (cpuLeaseId != 0ULL) [st _endInFlightDirectLease:cpuLeaseId fenceRetired:YES];
                          if (cpuResHeld) [st _releaseShadowReservationsForEntries:mergedCpuSyncs];
-@@ -26402,6 +26462,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26402,6 +26467,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
      // A failed command buffer still advances the MTLEvent / MTLSharedEvent values its segments encoded
      // (signals only ever raise the value, so segments that already signalled are unaffected). Otherwise a
      // later encodeWaitForEvent: or another client's waitUntilSignaledValue: blocks until it times out.
@@ -146,7 +151,7 @@ index bcf4c2a..ce0ad90 100644
      if (hasExistingError && segs.count > 0) {
          NMV2_LOCK(self) {
              if (!_pendingEventSignals) _pendingEventSignals = [[NSMutableArray alloc] init];
-@@ -26537,10 +26598,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26537,10 +26603,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              _committingTailBatch = YES;
          }
          BOOL tailPreFault = NO;
@@ -159,15 +164,47 @@ index bcf4c2a..ce0ad90 100644
          if (tailPreFault) {
              if (tailDirectLeaseId != 0ULL) {
                  [st _endInFlightDirectLease:tailDirectLeaseId fenceRetired:YES];
-@@ -26705,6 +26768,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26608,6 +26676,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             }
+         }
+     }
++    NM_V2_PROF_PHASE(5);
+     if (coalescedFollowers.count > 0) {
+         double leaderKStart = 0.0, leaderKEnd = 0.0;
+         MTLCommandBufferStatus leaderStatus = MTLCommandBufferStatusError;
+@@ -26650,6 +26719,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+     }
+ 
++    NM_V2_PROF_PHASE(6);
+     if (__builtin_expect(hasDirectCaptureWrite && !hasAnyPresent &&
+                          commitRc == NM_V2_OK && st && st->_dev, 0)) {
+         const uint64_t capFence = submittedFence ? submittedFence : lastAsyncSegFence;
+@@ -26660,6 +26730,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ 
+     // Fix one immutable callback queue per CB for both scheduled and completed phases so
+     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
++    NM_V2_PROF_PHASE(7);
+     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
+     BOOL needSchedDrainer = NO;
+     NMV2_LOCK(self) {
+@@ -26681,6 +26752,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         // Fast path (99.9% of WindowServer/CA frames): zero scheduledHandlers -> mark done inline!
+         [self _markScheduledHandlersDoneWithQueue:cbQ];
+     }
++    NM_V2_PROF_PHASE(8);
+     for (NMV2CommandBuffer *f in coalescedFollowers) {
+         NMV2_LOCK(f) {
+             f->_resolvedCallbackQueue = cbQ;
+@@ -26705,6 +26777,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          submittedFence = lastAsyncSegFence;
      }
      const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
-+    NM_V2_PROF_PHASE(5);
++    NM_V2_PROF_PHASE(9);
      const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent;
  
      // v79 / cd88bi: Scheduled-time CAMetalDrawable presentation (default ON on Adreno 750;
-@@ -26783,7 +26847,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26783,7 +26856,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          int32_t finalRc = commitRc;
          BOOL allRetired = allSubmittedFencesRetired;
          if (submittedFence != 0 && st && st->_dev) {
@@ -181,7 +218,7 @@ index bcf4c2a..ce0ad90 100644
              const BOOL tailRetired = (wrc == NM_V2_OK);
              allRetired = (allSubmittedFencesRetired && tailRetired);
              finalRc = (wrc == NM_V2_ERR_TIMEOUT)
-@@ -26925,7 +26995,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26925,7 +27004,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                  }
              }];
          } else {
