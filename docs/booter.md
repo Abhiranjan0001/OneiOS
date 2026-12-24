@@ -2955,8 +2955,13 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   still reach One UI's switch readers). The touchscreen's report buffer is allocated once when it opens.
   Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
   stamp) and one `IDTC` per slot that changed (finger = slot, x and y 0..1 from the axis ranges); after SYN_DROPPED
-  the slots are read again (EVIOCGMTSLOTS) and the difference sent. Volume up/down and power: `IDKY` (consumer page
-  0xe9, 0xea, 0x30), no autorepeat. Lines: `ikernel: input PATH "NAME" touch|keys, not grabbed`.
+  the slots are read again (EVIOCGMTSLOTS) and the difference sent. A touchscreen without `ABS_MT_SLOT` is read as
+  protocol A (contacts ended by SYN_MT_REPORT, matched to slots by tracking id, an unlisted contact lifts; after
+  SYN_DROPPED the cut frame is dropped and the next full frame decides; #509). Volume up/down and power: `IDKY`
+  (consumer page 0xe9, 0xea, 0x30), no autorepeat. Lines: `ikernel: input PATH "NAME" touch (x .., y .., MT protocol
+  A|B ...)|keys, not grabbed`, `ikernel: input: touch rotate N deg (...); Android's own mapping: ...` (the
+  `touch-rotate` angle and the `.idc` `touch.orientation`, read only) and once `ikernel: input: first touch frame
+  from PATH sent to iOS`.
   After sending power-down on a lit screen, the reader requests a bounded GPU and UI boost for
   the lock animation. A power press or accepted double tap from AOD requests the ordinary wake
   hold. Full display-off cancels the hold and defers boosting to panel wake. See the

@@ -5211,8 +5211,30 @@ on each newly eligible hardware family.
   touchscreen exists (such as HONOR `thp`/`ts_kit` touch hubs; issue #509), logs skipped MT candidates once at
   startup, and includes `thp`, `ts_kit`, `honor_ts`, `syna`, and `ABS_MT_POSITION_X/Y` capability matches in
   `discover_touch_names()`. Side keys remain ungrabbed.
+- **Multitouch protocol A (`touch.rs` `MtProtocol`, issue #509)**: a selected touchscreen without `ABS_MT_SLOT` is
+  read as protocol A: each frame lists every contact (ended by `SYN_MT_REPORT`), a contact keeps the slot of its
+  tracking id (or of its place in the frame when the device sends none), and a contact no longer listed lifts.
+  Before this, such a device was read as protocol B: its first finger went down and never lifted, since protocol A
+  sends no `ABS_MT_TRACKING_ID -1`. Tracker report 87 (#551; HONOR PTP-N59, SM8750, runtime 0.1.114, before #542)
+  selected `/dev/input/event6 "input_mt_wrapper"`, direct, `x 0..10111, y 0..22399` on a 1280x2800 panel
+  (xnuhost-session.log lines 62-65); main selects the same node (`selects_the_logged_touchscreens_of_reports_87_and_92`).
+  HONOR/Huawei THP drivers fill `input_mt_wrapper` from a userspace daemon and are commonly built for protocol A;
+  that this phone's wrapper lacks `ABS_MT_SLOT` is a guess the next report's line shows. Lines (lasting):
+  `ikernel: input PATH "NAME" touch (x A..B, y C..D, MT protocol A (SYN_MT_REPORT, no slots)|B (slots)), not grabbed`
+  and, once per session, `ikernel: input: first touch frame from PATH sent to iOS` (no such line: no contact reached
+  xnuhost, so the device or the vendor's touch daemon sent nothing). Host-tested only
+  (`honor_input_mt_wrapper_protocol_a_taps_lift`, `protocol_a_*`); the PTP-N59 needs a retest on a runtime with
+  this change.
 - **Touch rotation (`touch-rotate=0|90|180|270`)**: rotates normalized iKernel iOS touch coordinates clockwise before
   rim-snap when a digitizer's axes do not match the guest display orientation (default `0`, no-op; issue #520).
+  Tracker report 92 (#551; SM-F971U, SM8850, runtime 0.1.114) drove the inner panel `DSI-1` 1848x2448 (connector 70,
+  xnuhost-session.log line 31) and read `/dev/input/event10 "sec_touchscreen"` (`x 0..4095, y 0..4095`, line 63);
+  touch worked but turned 90 degrees, so the panel/input pairing is right and only the angle is wrong. Both axes are
+  0..4095, so the log holds nothing that says 90 or 270; no automatic angle is set. Every session now logs, once,
+  `ikernel: input: touch rotate N deg (wire mode ..., the touch-rotate switch); Android's own mapping: PATH
+  touch.orientation=ORIENTATION_N|PATH sets no touch.orientation|no NAME.idc in Android's idc folders` (read only,
+  from Android's `.idc` folders by device name). A Fold8 report with that line, or with the angle that works, gives
+  the per-device default.
 - **Exynos / multi-card DRM (`runtime/bridges/hw/host_device.rs`, `runtime/xnuhost/src/display.rs`)**: when
   `hw-backend-fallback=1` and `/dev/dri/card0` exposes 0 connected panel connectors (such as Exynos Xclipse where
   `card0` is `sgpu`/`amdgpu` and `exynos-drm` exposes `DSI-1` on `card1`; issues #498, #504), `kms::open_for_backend`

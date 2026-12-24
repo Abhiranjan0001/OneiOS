@@ -487,8 +487,11 @@ must reuse the root without extracting the image again.
   across a persistent worker strip pool (`strips.rs`, never single-threaded per frame) into `display::scanout_write`.
   `IDPW` drives `onebridges::brightness` (backlight and touch IC power, restored on exit).
 - **Touch and side keys:** reads `/dev/input/event*` in one `poll` loop without `EVIOCGRAB` (side keys keep reaching
-  One UI's return readers). Multitouch protocol B (`IDTM` + `IDTC`, resynced via `EVIOCGMTSLOTS` after `SYN_DROPPED`)
-  and volume/power buttons (`IDKY`, no autorepeat; power key wakes the touch IC).
+  One UI's return readers). Multitouch protocol B (`IDTM` + `IDTC`, resynced via `EVIOCGMTSLOTS` after `SYN_DROPPED`),
+  and protocol A for a touchscreen without `ABS_MT_SLOT` (contacts ended by `SYN_MT_REPORT`, matched to slots by
+  tracking id, an unlisted contact lifts; HONOR `input_mt_wrapper`, #509), and volume/power buttons (`IDKY`, no
+  autorepeat; power key wakes the touch IC). The selection line names the protocol; the first touch frame sent to iOS
+  and the touch rotation in effect (with Android's `.idc` `touch.orientation`, read only) are logged once.
 - **Motion sensors:** `onebridges::sensors` (SSC over QRTR), forwarding accelerometer, gyro, and magnetometer samples
   (`IDTM` + `IDSN`) only at the intervals iOS requests with `IDSR`. Orientation (`IDSN` sensor 5, UIDeviceOrientation
   1..6) is computed from gravity as iDroid does (60-degree hysteresis) and sent on change whenever iOS asks for it, even
