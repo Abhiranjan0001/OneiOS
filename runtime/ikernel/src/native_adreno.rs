@@ -640,11 +640,6 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
     if selector == WAIT_FENCE {
         return wait_fence(id, input);
     }
-    // Copy first: a submission waits (bounded) for the host's copies of the swaps ended before it, holding no lock
-    // the swap thread takes, so the copy is not queued behind this frame on a GPU that cannot preempt.
-    if matches!(selector, 5 | 19 | 21) && crate::features::on(crate::features::Feature::CopyFirst) {
-        crate::iokit::wait_display_copies();
-    }
     let mut state = clients();
     let c = state.clients.get_mut(&id).ok_or(NOT_OPEN)?;
     if selector == u32::MAX {

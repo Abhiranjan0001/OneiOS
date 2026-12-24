@@ -3889,8 +3889,6 @@ struct Swap {
     // The NativeAdreno client and fence of the last submission that may write the surface, as of SwapEnd: the swap
     // thread waits for it before the host copies the surface, so the V2 compositor need not wait on its own thread.
     gpu_write: Option<(u64, u64)>,
-    // Its count in `g_copies_pending` (features::CopyFirst), from SwapEnd until its present returns.
-    copy_pending: Option<PendingCopy>,
 }
 impl Swap {
     /// `resolve(port, is_signal, value)` names the event a port of the record stands for (0: none,
@@ -3981,60 +3979,6 @@ static g_swap_gpu_wait_max_ns: AtomicU64 = AtomicU64::new(0);
 // Surfaces tagged with kDisplaySurfaceKey by this process (each once; a surface keeps its values until freed).
 static g_display_tagged: Mutex<std::collections::BTreeSet<u32>> = Mutex::new(std::collections::BTreeSet::new());
 
-// Copy first (features::CopyFirst): the swaps of this process whose copy to the panel the host has not finished. KGSL
-// on the Tab S9 has no preemption, so a copy posted after the compositor submitted its next frame runs behind that
-// whole frame, and the compositor gets the copied framebuffer back a frame late. While a copy is pending, the next GPU
-// submission waits for it (native_adreno::method), so the GPU runs frame N, copy N, frame N+1. The count is the pid's
-// that made it: a fork does not inherit the swap thread, so it must not wait for the parent's copies.
-static g_copies_pending: Mutex<(c_int, u32)> = Mutex::new((0, 0));
-static g_copies_done: Condvar = Condvar::new();
-static g_copy_first_waits: AtomicU64 = AtomicU64::new(0);
-static g_copy_first_timeouts: AtomicU64 = AtomicU64::new(0);
-static g_copy_first_wait_ns: AtomicU64 = AtomicU64::new(0);
-const kCopyFirstWaitNs: u64 = 20_000_000;
-
-/// A swap's count in `g_copies_pending`, given back when the swap is shown or dropped.
-struct PendingCopy(());
-impl PendingCopy {
-    fn new() -> Self {
-        let mut p = g_copies_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pid = getpid();
-        if p.0 != pid {
-            *p = (pid, 0);
-        }
-        p.1 += 1;
-        PendingCopy(())
-    }
-}
-impl Drop for PendingCopy {
-    fn drop(&mut self) {
-        let mut p = g_copies_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if p.0 == getpid() {
-            p.1 = p.1.saturating_sub(1);
-            if p.1 == 0 {
-                g_copies_done.notify_all();
-            }
-        }
-    }
-}
-
-/// Before a GPU submission of this process: wait (bounded) until the host has copied the swaps ended before it.
-pub(crate) fn wait_display_copies() {
-    let pid = getpid();
-    let p = g_copies_pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if p.0 != pid || p.1 == 0 {
-        return;
-    }
-    let start = frames_now_ns();
-    let (p, r) = g_copies_done
-        .wait_timeout_while(p, std::time::Duration::from_nanos(kCopyFirstWaitNs), |p| p.0 == pid && p.1 != 0)
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    drop(p);
-    g_copy_first_waits.fetch_add(1, Ordering::Relaxed);
-    g_copy_first_timeouts.fetch_add(u64::from(r.timed_out()), Ordering::Relaxed);
-    g_copy_first_wait_ns.fetch_add(frames_now_ns().saturating_sub(start), Ordering::Relaxed);
-}
-
 fn note_gpu_write_wait(ns: u64, done: bool) {
     g_swap_gpu_waits.fetch_add(1, Ordering::Relaxed);
     g_swap_gpu_wait_timeouts.fetch_add(u64::from(!done), Ordering::Relaxed);
@@ -4070,7 +4014,7 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     drop(hold);
     let fourcc = layout.pixel_format.to_be_bytes().map(|c| if c.is_ascii_graphic() { c } else { b'.' });
     logf!(
-        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapBegin %llu paced %llu timed out, SwapEnd %llu >12.5ms, %llu max-us, GPU write waits %llu (%llu timed out) %llu us total %llu max-us, copy-first waits %llu (%llu timed out) %llu us total",
+        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapBegin %llu paced %llu timed out, SwapEnd %llu >12.5ms, %llu max-us, GPU write waits %llu (%llu timed out) %llu us total %llu max-us",
         parsed as c_ulonglong,
         swap.id,
         surface_id,
@@ -4096,10 +4040,7 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
         g_swap_gpu_waits.load(Ordering::Relaxed) as c_ulonglong,
         g_swap_gpu_wait_timeouts.load(Ordering::Relaxed) as c_ulonglong,
         (g_swap_gpu_wait_ns.swap(0, Ordering::Relaxed) / 1000) as c_ulonglong,
-        (g_swap_gpu_wait_max_ns.swap(0, Ordering::Relaxed) / 1000) as c_ulonglong,
-        g_copy_first_waits.swap(0, Ordering::Relaxed) as c_ulonglong,
-        g_copy_first_timeouts.swap(0, Ordering::Relaxed) as c_ulonglong,
-        (g_copy_first_wait_ns.swap(0, Ordering::Relaxed) / 1000) as c_ulonglong
+        (g_swap_gpu_wait_max_ns.swap(0, Ordering::Relaxed) / 1000) as c_ulonglong
     );
 }
 
@@ -4332,10 +4273,7 @@ fn pop_coalesced_swap(queue: &mut VecDeque<Swap>, superseded: &mut Vec<Swap>) ->
 
 // One worker checks emptiness under the same lock before sleeping. A nonempty
 // queue already has a wake pending or a worker on its way back from present.
-fn enqueue_swap(mut hold: std::sync::MutexGuard<'_, Swaps>, mut swap: Swap) {
-    if swap.surface.is_some() && crate::features::on(crate::features::Feature::CopyFirst) {
-        swap.copy_pending = Some(PendingCopy::new());
-    }
+fn enqueue_swap(mut hold: std::sync::MutexGuard<'_, Swaps>, swap: Swap) {
     let wake = hold.g_swaps.is_empty();
     hold.g_swaps.push_back(swap);
     if hold.producers != 0 && !hold.waiting_for_worker() {
@@ -4425,8 +4363,6 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
         let here = swap.waits_here(by_host && crate::features::on(crate::features::Feature::QueuedPresent));
         let ready = swap.waits[..here].iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
         let result = show_swap(&mut swap, by_host, ready);
-        // The host has copied it (or it was not shown): the compositor's next submission may go to the GPU.
-        swap.copy_pending = None;
         let ready = ready && !result.not_rendered;
         // Superseded swaps were submitted before `swap`; once `swap` has completed (or timed out),
         // release their retire events so the compositor can reuse their surfaces immediately.
@@ -9066,34 +9002,6 @@ mod tests {
     use super::*;
 
     pub(super) static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn copy_first_waits_for_the_pending_copies_and_no_longer_than_its_bound() {
-        // Nothing pending: no wait.
-        let start = std::time::Instant::now();
-        wait_display_copies();
-        assert!(start.elapsed() < std::time::Duration::from_millis(5));
-        // A pending copy given back from the swap thread ends the wait.
-        let pending = PendingCopy::new();
-        let swap_thread = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            drop(pending);
-        });
-        let start = std::time::Instant::now();
-        wait_display_copies();
-        let waited = start.elapsed();
-        swap_thread.join().unwrap();
-        assert!(
-            waited >= std::time::Duration::from_millis(4) && waited < std::time::Duration::from_nanos(kCopyFirstWaitNs)
-        );
-        // One never given back: the submission goes on after the bound.
-        let stuck = PendingCopy::new();
-        let start = std::time::Instant::now();
-        wait_display_copies();
-        assert!(start.elapsed() >= std::time::Duration::from_nanos(kCopyFirstWaitNs));
-        drop(stuck);
-        assert_eq!(g_copies_pending.lock().unwrap().1, 0);
-    }
 
     #[test]
     fn a_display_flag_parses_back_as_the_guests_setter_sends_it() {
