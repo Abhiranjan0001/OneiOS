@@ -1,0 +1,88 @@
+From aeafa3d60ceb8373183feaebd241052e123a6376 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 10:49:57 +0530
+Subject: [PATCH] v2: log blit copies out of a landscape shadow;
+ NM_V2_ROT_PHYS_BLITS=1 reads the panel surface
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 50 +++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0d94b1f..76eb0bf 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -24244,6 +24244,7 @@ static void nm_v2_two_plane_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDe
+ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *desc);
+ static void nm_v2_rotated_flush(id<MTLCommandBuffer> cb);
+ static NMV2Texture *nm_v2_rotated_phys_for_read(NMV2CommandBuffer *cb, id<MTLTexture> tex);
++static NMV2Texture *nm_v2_rotated_phys_for_blit(NMV2CommandBuffer *cb, id<MTLTexture> tex, MTLOrigin o, MTLSize sz);
+ static std::atomic<uint32_t> g_nm_v2_rot_count{0};
+ 
+ @implementation NMV2CommandBuffer
+@@ -30112,6 +30113,12 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+         sourceSize.depth == 0) {
+         return;
+     }
++    if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_relaxed) != 0u, 0)) {
++        // A copy out of a landscape shadow: logged once a shape; with NM_V2_ROT_PHYS_BLITS=1 it reads the panel
++        // surface (portrait), as a compute read does.
++        NMV2Texture *phys = nm_v2_rotated_phys_for_blit(_cmdBuf, sourceTexture, sourceOrigin, sourceSize);
++        if (phys) sourceTexture = phys;
++    }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+     if (__builtin_expect(d->_wsUbwcCandidate && destinationLevel == 0u && destinationSlice == 0u, 0)) {
+@@ -38862,6 +38869,49 @@ static NMV2Texture *nm_v2_rotated_phys_for_read(NMV2CommandBuffer *cb, id<MTLTex
+     return t->_surface;
+ }
+ 
++// A blit copy out of a landscape shadow: each distinct (origin, size) logged once (up to 64). With
++// NM_V2_ROT_PHYS_BLITS=1 the copy reads the panel surface under the shadow (portrait), brought up to date first, as a
++// compute read does; nil (copy the shadow) otherwise or for any other texture.
++static NMV2Texture *nm_v2_rotated_phys_for_blit(NMV2CommandBuffer *cb, id<MTLTexture> tex, MTLOrigin o, MTLSize sz) {
++    static const BOOL sOn = []() -> BOOL {
++        const char *e = getenv("NM_V2_ROT_PHYS_BLITS");
++        return (e && e[0] == '1') ? YES : NO;
++    }();
++    if (!cb || !tex) return nil;
++    NMV2RotatedTarget *t = nil;
++    {
++        std::lock_guard<std::mutex> lock(g_nm_v2_rot_mu);
++        t = [g_nm_v2_rot_targets objectForKey:tex];
++    }
++    if (!t) return nil;
++    {
++        static std::mutex mu;
++        static std::unordered_set<uint64_t> seen;
++        const uint64_t key = ((uint64_t)o.x << 48) ^ ((uint64_t)o.y << 32) ^ ((uint64_t)sz.width << 16) ^ (uint64_t)sz.height;
++        bool fresh = false;
++        {
++            std::lock_guard<std::mutex> lock(mu);
++            if (seen.size() < 64u) fresh = seen.insert(key).second;
++        }
++        if (fresh) {
++            nm_v2_oslog_err("rotated shadow: blit copy out origin=(%lu,%lu) size=(%lu,%lu) phys=%d",
++                            (unsigned long)o.x, (unsigned long)o.y, (unsigned long)sz.width,
++                            (unsigned long)sz.height, (int)sOn);
++        }
++    }
++    if (!sOn) return nil;
++    BOOL copy = NO;
++    @synchronized(cb) {
++        NSMutableSet *pending = objc_getAssociatedObject(cb, &kNmV2RotPendingKey);
++        if ([pending containsObject:tex]) {
++            [pending removeObject:tex];
++            copy = YES;
++        }
++    }
++    if (copy && cb->_batch && !nm_v2_rotated_copy_one(cb, tex)) return nil;
++    return t->_surface;
++}
++
+ static std::mutex g_nm_v2_two_plane_mu;
+ static NSMapTable<id<MTLTexture>, NMV2TwoPlaneSource *> *g_nm_v2_two_plane_sources;
+ 
+-- 
+2.56.1.windows.2
+

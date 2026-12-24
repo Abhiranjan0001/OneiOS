@@ -139,8 +139,11 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    `oneios-tool phone pull-log`.
 36. `0036-dispatch-log.patch`: `NATIVE_METAL_LOG_DISPATCH=1` logs each distinct compute dispatch (kernel, grid,
    threadgroup, non-uniform size) once a process to the unified log (`nm-dispatch`, up to 512).
-37. `0037-rot-phys-reads.patch`: with `NM_V2_ROT_PHYS_READS=1` a compute read of a landscape shadow takes the panel
-   surface under it (portrait, as a turned texture reads on Apple GPUs), copied up to date first.
+37. `0037-rot-phys-reads.patch`: a compute read of a landscape shadow takes the panel surface under it (portrait, as
+   a turned texture reads on Apple GPUs), copied up to date first; off with `NM_V2_ROT_PHYS_READS=0`. Booted on the
+   Tab S9 (land-physreads): the landscape clock widget's glass matches Reims (mean diff 0.1, was 25.8).
+38. `0038-rot-phys-blits.patch`: each distinct blit copy out of a landscape shadow is logged once (`rotated shadow:
+   blit copy out`); with `NM_V2_ROT_PHYS_BLITS=1` the copy reads the panel surface, as a compute read does.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

@@ -1,15 +1,15 @@
-From 8c00df1a5ccd6673b48cc03d08813be9637b652c Mon Sep 17 00:00:00 2001
+From 6117b086f3b5e82a02a42f2895420e413131bf73 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Thu, 24 Dec 2026 10:37:55 +0530
-Subject: [PATCH] v2: NM_V2_ROT_PHYS_READS gives compute reads of a landscape
- shadow the panel surface
+Subject: [PATCH] v2: compute reads of a landscape shadow take the panel
+ surface (off: NM_V2_ROT_PHYS_READS=0)
 
 ---
  .../NativeAdrenoMetalV2.mm                    | 96 ++++++++++++++-----
  1 file changed, 71 insertions(+), 25 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 8f57064..bd25986 100644
+index 8f57064..0d94b1f 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -24243,6 +24243,8 @@ static void nm_v2_two_plane_refresh(void);
@@ -27,7 +27,7 @@ index 8f57064..bd25986 100644
      }
 +    if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_relaxed) != 0u, 0)) {
 +        // A compute read of a landscape shadow sees the panel surface, laid out as the panel is (portrait), as a
-+        // turned texture reads on Apple GPUs (NM_V2_ROT_PHYS_READS=1).
++        // turned texture reads on Apple GPUs (off: NM_V2_ROT_PHYS_READS=0).
 +        NMV2Texture *phys = nm_v2_rotated_phys_for_read(_cmdBuf, texture);
 +        if (phys) {
 +            t = phys;
@@ -113,12 +113,12 @@ index 8f57064..bd25986 100644
 +    }
 +}
 +
-+// NM_V2_ROT_PHYS_READS=1: the texture a compute read of a landscape shadow takes, the panel surface under it, brought
++// On unless NM_V2_ROT_PHYS_READS=0: the texture a compute read of a landscape shadow takes, the panel surface under it, brought
 +// up to date first if this command buffer drew into the shadow since its last copy; nil for any other texture.
 +static NMV2Texture *nm_v2_rotated_phys_for_read(NMV2CommandBuffer *cb, id<MTLTexture> tex) {
 +    static const BOOL sOn = []() -> BOOL {
 +        const char *e = getenv("NM_V2_ROT_PHYS_READS");
-+        return (e && e[0] == '1') ? YES : NO;
++        return (e && e[0] == '0') ? NO : YES;
 +    }();
 +    if (!sOn || !cb || !tex) return nil;
 +    NMV2RotatedTarget *t = nil;
