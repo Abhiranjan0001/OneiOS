@@ -1,0 +1,91 @@
+From 072fa865f0aa1b6f2d9381da6635b5f11202bff9 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 17:05:00 +0530
+Subject: [PATCH] pm4-a740: say in the pass profile why a GMEM pass runs
+ without HW VSC
+
+The profile entry's fs_stats bits 26..29 carry the first refusing condition (no VSC BO, one tile, no IB2, FB fetch,
+draw count, pipe plan, high-tile demote, FB-fetch demote, mid-pass barrier, FB fetch in GMEM, binning IB, later);
+the dump prints it as novsc=N on the GMEM line.
+---
+ cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h |  2 +-
+ cpp/pm4-a740/src/emitter.cpp                  | 19 +++++++++++++++++++
+ rust/native-metal-v2-ffi/src/lib.rs           |  5 ++++-
+ 3 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index f4d18ac..e8f0cb7 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -226,7 +226,7 @@ typedef struct NmPm4PassProfileEntry {
+     uint32_t ts_start_slot;
+     uint32_t ts_end_slot;
+     uint32_t barriers_before;
+-    uint32_t fs_stats;    /* bits0..5=max_full_regs, 6..11=max_half_regs, 12=spill, 13=w64, 14=late_z, 15=kill, 16=prefetch, 17..24=max_instrlen, 25=fb_fetch */
++    uint32_t fs_stats;    /* bits0..5=max_full_regs, 6..11=max_half_regs, 12=spill, 13=w64, 14=late_z, 15=kill, 16=prefetch, 17..24=max_instrlen, 25=fb_fetch, 26..29=GMEM: why no HW VSC (emitter.cpp) */
+ } NmPm4PassProfileEntry;
+ 
+ void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 9610466..a1453c2 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -6172,6 +6172,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         bool use_hw_vsc = vsc_eligible_base && !high_tile_pre_vsc_demote &&
+                                           !fb_fetch_pre_vsc_demote && !has_general_midpass_barrier &&
+                                           !fb_fetch_gmem_unsupported;
++                        // Why this GMEM pass runs without HW VSC, for the pass profile (fs_stats bits 26..29):
++                        // 1 no VSC BO (off on this chip), 2 one tile, 3 no IB2, 4 FB fetch, 5 draw count/indirect,
++                        // 6 pipe plan, 7 high-tile demote, 8 FB-fetch demote, 9 mid-pass barrier, 10 FB fetch in GMEM,
++                        // 11 binning IB failed, 12 later.
++                        uint32_t vsc_refused_why = 0u;
++                        if (!use_hw_vsc) {
++                            if (!vsc_bo_ready) vsc_refused_why = 1u;
++                            else if (gmem_active_tiles <= 1u) vsc_refused_why = 2u;
++                            else if (!gmem_budget.use_ib2) vsc_refused_why = 3u;
++                            else if (!vsc_fb_allowed) vsc_refused_why = 4u;
++                            else if (!vsc_tile_draw_fit) vsc_refused_why = 5u;
++                            else if (!vsc_pipes_ok) vsc_refused_why = 6u;
++                            else if (high_tile_pre_vsc_demote) vsc_refused_why = 7u;
++                            else if (fb_fetch_pre_vsc_demote) vsc_refused_why = 8u;
++                            else if (has_general_midpass_barrier) vsc_refused_why = 9u;
++                            else vsc_refused_why = 10u;
++                        }
+                         // Record VS-only binning IB2 (skipping CP_LOAD_STATE6_FRAG FS constants/UBOs/prefetch,
+                         // which hang Adreno 7XX when executed inside BINNING_PASS / CP_SET_MODE=1).
+                         static thread_local SegmentedBatch tls_gmem_bin_batch;
+@@ -6231,6 +6248,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 binning_body_batch.segments.size() != 1u ||
+                                 binning_body_batch.words.size() > 0xFFFFFu) {
+                                 use_hw_vsc = false;
++                                vsc_refused_why = 11u;
+                                 binning_body_batch.words.clear();
+                             } else {
+                                 log_prof_drawstat("VSC-BIN", rp.render_width, rp.render_height,
+@@ -7367,6 +7385,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 pe.ts_end_slot = prof_gmem_end;
+                                 pe.barriers_before = t_prof.cur_barriers;
+                                 pe.fs_stats = gmem_pstate.prof_fs_stats;
++                                if (!run_hw_vsc) pe.fs_stats |= ((vsc_refused_why ? vsc_refused_why : 12u) & 0xFu) << 26;
+                                 t_prof.cur_barriers = 0u;
+                                 t_prof.entries.push_back(pe);
+                             }
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index cc0c9d5..e175b2e 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -12830,7 +12830,10 @@ fn batch_commit_impl(
+                                     if (e.fs_stats & (1 << 14)) != 0 { " LZ" } else { "" },
+                                     if (e.fs_stats & (1 << 15)) != 0 { " KL" } else { "" },
+                                     if (e.fs_stats & (1 << 16)) != 0 { " PF" } else { "" },
+-                                )
++                                ) + &match (e.fs_stats >> 26) & 0xF {
++                                    0 => String::new(),
++                                    why => format!(" novsc={}", why),
++                                }
+                             } else if e.kind == 3 || e.kind == 5 {
+                                 let fr = e.fs_stats & 0x3F;
+                                 let sh = (e.fs_stats >> 6) & 0x3F;
+-- 
+2.56.1.windows.2
+

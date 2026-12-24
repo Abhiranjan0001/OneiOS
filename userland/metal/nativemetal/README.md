@@ -177,6 +177,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    promoted pass is now exempt from them. Adds the host test of the A740 timed promotion (with and without
    framebuffer fetch: probed in sysmem, the same signature from batch to batch, GMEM once promoted, sysmem once
    cooled down).
+46. `0046-pm4-a740-profile-why-no-hw-vsc.patch`: the pass profile says why a GMEM pass runs without hardware
+   binning: `novsc=N` on its line (1 no VSC buffer, 2 one tile, 3 no IB2, 4 framebuffer fetch, 5 draw count or
+   indirect draws, 6 pipe plan, 7 high-tile demotion, 8 framebuffer-fetch demotion, 9 mid-pass barrier, 10 framebuffer
+   fetch in GMEM, 11 the binning IB failed, 12 later). A lasting diagnostic; it changes no rendering.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
