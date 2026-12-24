@@ -145,6 +145,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 38. `0038-rot-phys-fragment.patch`: a draw sampling a landscape shadow it does not draw into reads the panel surface,
    as a compute read does (0037); the shadow is copied to the panel before such a pass. Off with 0037's switch. Booted on the
    Tab S9 (land-physfrag): the widgets' corners match Reims (mean diff 0.3-0.5, were 10-19).
+39. `0039-cpuprof-commit-waits.patch`: the CPU profiler (touch `/tmp/nm_cpuprof_trigger_<pid>`, dump in
+   `/tmp/nm_cpuprof_dump_<pid>.txt`) also times, per frame, the split segments commit waits on and its device-idle waits
+   (`COMMIT_WAIT` line). Costs nothing unless triggered.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

@@ -1,0 +1,90 @@
+From 3dd539a43b33145f089f5f575465ceae6d3bbd52 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 11:39:40 +0530
+Subject: [PATCH] v2: the CPU profiler times commit's segment fence waits and
+ device-idle waits (COMMIT_WAIT line)
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 29 +++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index bcf4c2a..dc4386d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2423,6 +2423,11 @@ struct NMV2CpuProfState {
+     std::atomic<uint64_t> commitSeedsNs{0};
+     std::atomic<uint64_t> commitSeedsTotal{0};
+     std::atomic<uint64_t> commitFfiNs{0};
++    std::atomic<uint64_t> commitSegs{0};
++    std::atomic<uint64_t> commitSegWaits{0};
++    std::atomic<uint64_t> commitSegWaitNs{0};
++    std::atomic<uint64_t> commitIdleWaits{0};
++    std::atomic<uint64_t> commitIdleWaitNs{0};
+     std::atomic<uint64_t> wsCommitAsync{0};
+     std::atomic<uint64_t> wsCommitInline{0};
+     std::atomic<uint64_t> wsCommitAndWait{0};
+@@ -2494,6 +2499,11 @@ static void nm_v2_cpuprof_on_commit(void) {
+             gNmCpuProf.commitSeedsNs.store(0, std::memory_order_relaxed);
+             gNmCpuProf.commitSeedsTotal.store(0, std::memory_order_relaxed);
+             gNmCpuProf.commitFfiNs.store(0, std::memory_order_relaxed);
++            gNmCpuProf.commitSegs.store(0, std::memory_order_relaxed);
++            gNmCpuProf.commitSegWaits.store(0, std::memory_order_relaxed);
++            gNmCpuProf.commitSegWaitNs.store(0, std::memory_order_relaxed);
++            gNmCpuProf.commitIdleWaits.store(0, std::memory_order_relaxed);
++            gNmCpuProf.commitIdleWaitNs.store(0, std::memory_order_relaxed);
+             gNmCpuProf.wsCommitAsync.store(0, std::memory_order_relaxed);
+             gNmCpuProf.wsCommitInline.store(0, std::memory_order_relaxed);
+             gNmCpuProf.wsCommitAndWait.store(0, std::memory_order_relaxed);
+@@ -2554,6 +2564,12 @@ static void nm_v2_cpuprof_on_commit(void) {
+         const uint64_t ffiNs = gNmCpuProf.commitFfiNs.load(std::memory_order_relaxed);
+         fprintf(fp, "  COMMIT_SUB: seeds_us/f=%.1f (avg_seeds/cb=%.1f) ffi_us/f=%.1f\n",
+                 (seedsNs / 1e3) / denom, c > 0 ? (double)seedsTot / (double)c : 0.0, (ffiNs / 1e3) / denom);
++        fprintf(fp, "  COMMIT_WAIT: segs/f=%.2f seg_waits/f=%.2f seg_wait_us/f=%.1f idle_waits/f=%.2f idle_wait_us/f=%.1f\n",
++                (double)gNmCpuProf.commitSegs.load(std::memory_order_relaxed) / denom,
++                (double)gNmCpuProf.commitSegWaits.load(std::memory_order_relaxed) / denom,
++                (gNmCpuProf.commitSegWaitNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (double)gNmCpuProf.commitIdleWaits.load(std::memory_order_relaxed) / denom,
++                (gNmCpuProf.commitIdleWaitNs.load(std::memory_order_relaxed) / 1e3) / denom);
+         fprintf(fp, "  WS_SUBMIT: async=%llu inline=%llu commitAndWait=%llu finishCalls=%llu finishDrain_us/f=%.1f\n",
+                 (unsigned long long)gNmCpuProf.wsCommitAsync.load(std::memory_order_relaxed),
+                 (unsigned long long)gNmCpuProf.wsCommitInline.load(std::memory_order_relaxed),
+@@ -26160,6 +26176,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     // D2-P0.3 / D2-P0.4 / #510: Execute any earlier ordered segments (split GPU batches, mid-CB
+     // event waits, and deferred CPU blit fallbacks) strictly in program order BEFORE committing tail.
+     if (!hasExistingError && segs.count > 0) {
++        if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
++            gNmCpuProf.commitSegs.fetch_add((uint64_t)segs.count, std::memory_order_relaxed);
++        }
+         if (!st || !st->_dev) {
+             hasExistingError = YES;
+             commitRc = NM_V2_ERR_BACKEND;
+@@ -26254,7 +26273,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                     int32_t segWaitRc = NM_V2_OK;
+                     if (segFence != 0) {
+                         if (needSyncSegWait) {
++                            const uint64_t tSeg0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                             segWaitRc = nm_v2_wait_fence(st->_dev, segFence, remainingWaitNs());
++                            if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
++                                gNmCpuProf.commitSegWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tSeg0, std::memory_order_relaxed);
++                                gNmCpuProf.commitSegWaits.fetch_add(1u, std::memory_order_relaxed);
++                            }
+                             if (segWaitRc != NM_V2_OK) {
+                                 segRetired = NO;
+                                 allSubmittedFencesRetired = NO;
+@@ -26368,7 +26392,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                     }
+                     // Drain any earlier asynchronously submitted GPU batches on this device before
+                     // host CPU blit reads/writes shared memory so cross-CB ordering is strictly preserved!
++                    const uint64_t tIdle0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                     const int32_t idleRc = nm_v2_device_wait_idle(st->_dev, remainingWaitNs());
++                    if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
++                        gNmCpuProf.commitIdleWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIdle0, std::memory_order_relaxed);
++                        gNmCpuProf.commitIdleWaits.fetch_add(1u, std::memory_order_relaxed);
++                    }
+                     if (idleRc != NM_V2_OK) {
+                         if (cpuLeaseId != 0ULL) [st _endInFlightDirectLease:cpuLeaseId fenceRetired:YES];
+                         if (cpuResHeld) [st _releaseShadowReservationsForEntries:mergedCpuSyncs];
+-- 
+2.56.1.windows.2
+
