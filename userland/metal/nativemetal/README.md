@@ -181,6 +181,9 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    binning: `novsc=N` on its line (1 no VSC buffer, 2 one tile, 3 no IB2, 4 framebuffer fetch, 5 draw count or
    indirect draws, 6 pipe plan, 7 high-tile demotion, 8 framebuffer-fetch demotion, 9 mid-pass barrier, 10 framebuffer
    fetch in GMEM, 11 the binning IB failed, 12 later). A lasting diagnostic; it changes no rendering.
+47. `0047-pm4-a740-opt-in-fb-fetch-vsc.patch`: `NATIVE_METAL_A740_FB_VSC=1` (with `NATIVE_METAL_DISABLE_HW_VSC=0`)
+   lets an A740 framebuffer-fetch GMEM pass use hardware binning, as the A750's do. 0046's profile showed
+   backboardd's only multi-tile GMEM pass on the Tab S9 refused for that reason (`novsc=4`). Opt-in while measured.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

@@ -1,0 +1,42 @@
+From 15012665b5affb678e26718b30b1e641b8c8f831 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 17:16:52 +0530
+Subject: [PATCH] pm4-a740: opt-in HW VSC for A740 framebuffer-fetch GMEM
+ passes
+
+NATIVE_METAL_A740_FB_VSC=1 (with NATIVE_METAL_DISABLE_HW_VSC=0) lets an A740 FB-fetch GMEM pass bin as the A750's
+do. backboardd's only multi-tile GMEM pass on the Tab S9 (1600x2560, 6 tiles, 12-15 draws, about 1.1 ms) is one.
+---
+ cpp/pm4-a740/src/emitter.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index a1453c2..71c64ec 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5647,6 +5647,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // and Adreno 750 deferred Framebuffer-Fetch (subpass) G-buffer/lighting passes
+                         // can stay in on-chip 3 MiB GMEM with HW VSC + HW LRZ instead of spilling
+                         // multi-MRT 4K/1440p G-buffers to SYSMEM LPDDR5X!
++                        // NATIVE_METAL_A740_FB_VSC=1 (with NATIVE_METAL_DISABLE_HW_VSC=0): an A740 framebuffer-fetch GMEM pass
++                        // may bin too, as on the A750 (opt-in while it is measured).
++                        static const bool sA740FbVsc = []() {
++                            const char *e = getenv("NATIVE_METAL_A740_FB_VSC");
++                            return e && e[0] != '0' && e[0] != '\0';
++                        }();
+                         static const bool sDisableA750FbVsc = []() {
+                             const char *e = getenv("NATIVE_METAL_DISABLE_A750_FB_VSC");
+                             return e && e[0] != '\0' && e[0] != '0';
+@@ -5673,7 +5679,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                              (gmem_active_tiles == 2u && pass_draw_count >= 8u));
+                         const bool vsc_fb_allowed =
+                             !is_fb_fetch_pass ||
+-                            (!sDisableA750FbVsc && limits.chip_id == NM_ADRENO750_CHIP_ID);
++                            ((!sDisableA750FbVsc && limits.chip_id == NM_ADRENO750_CHIP_ID) ||
++                             (sA740FbVsc && limits.chip_id == NM_ADRENO740_CHIP_ID));
+                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
+                             !body_batch.words.empty() && vsc_fb_allowed &&
+                             vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan, limits.vsc_bo_bytes, limits.chip_id);
+-- 
+2.56.1.windows.2
+
