@@ -736,3 +736,18 @@ More rounds on the tablet (2026-12-24), same measure:
 - Next: `CA_DISABLE_DISPLAY_ROTATION=1` (CoreAnimation turns the picture itself, as it does upside-down, which is
   correct on V2, so V2 gets no rotated texture). Round land-nodisprot booted and drew portrait correctly; adb dropped
   at 09:58 before the landscape capture, so there is no landscape result yet.
+
+Fixed (2026-12-24, booted on the tablet). CoreAnimation reads a turned target as the panel lays it out (portrait), as
+Apple GPUs store a turned texture: after the turn its backdrop capture ran over portrait-shaped areas (pulls-land-disp,
+`nm-dispatch`: 1600 wide, up to 2560 tall). V2 gave those reads its landscape shadow.
+
+- Patch 0037: a compute read of the shadow takes the panel surface under it, copied up to date first (land-physreads:
+  the clock widget's glass 0.1, was 25.8).
+- Patch 0038: a draw sampling the shadow (not drawing into it) reads the panel surface; the shadow is copied to the
+  panel before such a pass (land-physfrag: the widgets' corners 0.3-0.5, were 10-19; the whole frame 1.1, the rest
+  being the clock's hands and the status bar's time).
+- Both on by default; `NM_V2_ROT_PHYS_READS=0` turns them off. Ruled out on the way: blit copies out of the shadow
+  (CoreAnimation makes none) and kernel writes to the panel surface (none).
+- `CA_DISABLE_DISPLAY_ROTATION=1` does nothing here: the display has no `IOMFBSupportsRotation` (iOS's log: not
+  found), so there is no display rotation to turn off. `CA_DISABLE_BACKDROP_CACHE=1,CA_DISABLE_TILE_SHADERS=1`: no
+  change.
