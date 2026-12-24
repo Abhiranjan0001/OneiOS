@@ -1261,11 +1261,14 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
 | a dispatch of `metal-plugin` (Actions; input `target`, default `iPhone18,2 24B156`) | the selected Metal plug-in on `xcode-27` | no release; a separate Actions artifact |
 
 - **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, `refs_key` (the
-  pinned `virglrenderer` + `XnuPrelink` commits for reference caching), and `linux_runner` / `reims_runner` via
-  `.github/scripts/select-linux-runner.sh` (GitHub-hosted `ubuntu-24.04` by default, automatically spilling owner Linux
-  jobs onto the self-hosted ARC scale set `vars.ONEIOS_LINUX_IOS_RUNNER` when GitHub Actions concurrency is saturated
-  — `>= 12` active+queued jobs or `>= 4` queued jobs, tunable via `ONEIOS_GH_CONCURRENCY_THRESHOLD` /
-  `ONEIOS_GH_QUEUED_THRESHOLD` — or when `ONEIOS_PREFER_ARC=true`; external/fork PRs always stay on `ubuntu-24.04`). For a pull request or a branch push, it
+  pinned `virglrenderer` + `XnuPrelink` commits for reference caching), and the per-pool runner split (`fast_runner`,
+  `shard_a_runner`, `shard_b_runner`, `linux_runner`, `heavy_runner`, `reims_runner`) via
+  `.github/scripts/select-linux-runner.sh`. GitHub-hosted `ubuntu-24.04` slots are filled first (up to
+  `ONEIOS_GH_CONCURRENCY_LIMIT`, default `18`, or until `ONEIOS_GH_QUEUED_THRESHOLD`, default `4`, GitHub-hosted jobs
+  are queued), and any remaining owner Linux job pools in the same run spill onto the self-hosted ARC scale set
+  `vars.ONEIOS_LINUX_IOS_RUNNER` so GitHub-hosted and ARC run in parallel (`ONEIOS_PREFER_ARC=true` routes all owner
+  pools except Docker-requiring `gunyah-host` to ARC; external/fork PRs always stay 100% on `ubuntu-24.04`). For a pull
+  request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
   changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
   `N.N.N[-suffix]` and its commit on `main`. A tag whose GitHub release already exists (published from a build machine by

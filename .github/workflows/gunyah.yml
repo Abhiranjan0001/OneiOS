@@ -61,17 +61,19 @@ jobs:
       actions: read
     outputs:
       linux_runner: ${{ steps.runners.outputs.linux_runner }}
+      heavy_runner: ${{ steps.runners.outputs.heavy_runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Select GitHub-hosted runner or self-hosted ARC spillover
+      - name: Select GitHub-hosted runner and self-hosted ARC split
         id: runners
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          WORKFLOW: gunyah
           OWNER_RUN: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner) }}
           ARC_RUNNER: ${{ vars.ONEIOS_LINUX_IOS_RUNNER }}
           PREFER_ARC: ${{ vars.ONEIOS_PREFER_ARC }}
-          GH_CONCURRENCY_THRESHOLD: ${{ vars.ONEIOS_GH_CONCURRENCY_THRESHOLD || '12' }}
+          GH_CONCURRENCY_LIMIT: ${{ vars.ONEIOS_GH_CONCURRENCY_LIMIT || vars.ONEIOS_GH_CONCURRENCY_THRESHOLD || '18' }}
           GH_QUEUED_THRESHOLD: ${{ vars.ONEIOS_GH_QUEUED_THRESHOLD || '4' }}
         run: bash .github/scripts/select-linux-runner.sh
   overlay:
@@ -104,7 +106,7 @@ jobs:
           if-no-files-found: ignore
   build:
     needs: plan
-    runs-on: ${{ needs.plan.outputs.linux_runner }}
+    runs-on: ${{ needs.plan.outputs.heavy_runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
