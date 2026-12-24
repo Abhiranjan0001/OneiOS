@@ -1654,9 +1654,16 @@ fn automatic_profiles_require_ikernel_and_hardware_metal() {
     assert!(c.takeover_untested_warning().is_some());
     assert_eq!(c.panel_fallback, Some(PanelMode { width: 1080, height: 2340, hz: 0 }));
     assert_eq!(c.hw.all, Backend::Samsung);
+    assert_eq!(c.hw.choose(Bridge::Display, Backend::Unset).0, Backend::Treble);
     assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
     assert!(c.hw.fallback_allowed());
-    assert!(c.host_line.contains("; defaults: hw-backend=samsung, hw-backend-haptics=treble, hw-backend-fallback=1, panel-fallback=1080x2340; read: "), "{}", c.host_line);
+    assert!(
+        c.host_line.contains(
+            "; defaults: hw-backend=samsung, hw-backend-display=treble, hw-backend-haptics=treble, hw-backend-fallback=1, panel-fallback=1080x2340; read: "
+        ),
+        "{}",
+        c.host_line
+    );
     for bad in [
         "gpu=2d",
         "engine=xnu",

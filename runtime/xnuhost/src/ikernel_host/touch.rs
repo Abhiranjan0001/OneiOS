@@ -27,30 +27,41 @@ use super::wire::{self, Phase};
 pub const SLOTS: usize = 16;
 
 /// How touchscreen contacts are encoded onto `ikernel`'s panel link.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchWireMode {
-    /// Standard iOS multitouch (`IDTC`).
-    #[default]
-    Touch,
+    /// Standard iOS multitouch (`IDTC`), with optional clockwise rotation (`0`, `90`, `180`, `270`).
+    Touch { rotate_deg: u32 },
     /// macOS relative trackpad (`IDTP`: 1-finger move/tap=left-click, 2-finger tap=right-click, 2-finger slide=scroll).
     Trackpad,
     /// macOS direct touch-as-absolute-mouse (`IDPT` absolute pointer rotated by `rotate_deg`).
     TouchMouse { rotate_deg: u32 },
 }
 
-const WIRE_MODE_TOUCH: u8 = 0;
+impl Default for TouchWireMode {
+    fn default() -> Self {
+        Self::Touch { rotate_deg: 0 }
+    }
+}
+
+const WIRE_MODE_TOUCH_0: u8 = 0;
 const WIRE_MODE_TRACKPAD: u8 = 1;
 const WIRE_MODE_MOUSE_0: u8 = 2;
 const WIRE_MODE_MOUSE_90: u8 = 3;
 const WIRE_MODE_MOUSE_180: u8 = 4;
 const WIRE_MODE_MOUSE_270: u8 = 5;
+const WIRE_MODE_TOUCH_90: u8 = 6;
+const WIRE_MODE_TOUCH_180: u8 = 7;
+const WIRE_MODE_TOUCH_270: u8 = 8;
 
-static ACTIVE_WIRE_MODE: AtomicU8 = AtomicU8::new(WIRE_MODE_TOUCH);
+static ACTIVE_WIRE_MODE: AtomicU8 = AtomicU8::new(WIRE_MODE_TOUCH_0);
 
 /// Sets the active touchscreen wire encoding for newly opened `ikernel` input readers.
 pub fn set_wire_mode(mode: TouchWireMode) {
     let encoded = match mode {
-        TouchWireMode::Touch => WIRE_MODE_TOUCH,
+        TouchWireMode::Touch { rotate_deg: 90 } => WIRE_MODE_TOUCH_90,
+        TouchWireMode::Touch { rotate_deg: 180 } => WIRE_MODE_TOUCH_180,
+        TouchWireMode::Touch { rotate_deg: 270 } => WIRE_MODE_TOUCH_270,
+        TouchWireMode::Touch { .. } => WIRE_MODE_TOUCH_0,
         TouchWireMode::Trackpad => WIRE_MODE_TRACKPAD,
         TouchWireMode::TouchMouse { rotate_deg: 90 } => WIRE_MODE_MOUSE_90,
         TouchWireMode::TouchMouse { rotate_deg: 180 } => WIRE_MODE_MOUSE_180,
@@ -67,7 +78,10 @@ pub fn active_wire_mode() -> TouchWireMode {
         WIRE_MODE_MOUSE_90 => TouchWireMode::TouchMouse { rotate_deg: 90 },
         WIRE_MODE_MOUSE_180 => TouchWireMode::TouchMouse { rotate_deg: 180 },
         WIRE_MODE_MOUSE_270 => TouchWireMode::TouchMouse { rotate_deg: 270 },
-        _ => TouchWireMode::Touch,
+        WIRE_MODE_TOUCH_90 => TouchWireMode::Touch { rotate_deg: 90 },
+        WIRE_MODE_TOUCH_180 => TouchWireMode::Touch { rotate_deg: 180 },
+        WIRE_MODE_TOUCH_270 => TouchWireMode::Touch { rotate_deg: 270 },
+        _ => TouchWireMode::Touch { rotate_deg: 0 },
     }
 }
 
@@ -194,12 +208,12 @@ struct Slot {
     y: i32,
     sent_id: i32,
     sent: (i32, i32),
-    sent_y: f32,
+    sent_xy: (f32, f32),
 }
 
 impl Default for Slot {
     fn default() -> Self {
-        Slot { id: -1, x: 0, y: 0, sent_id: -1, sent: (0, 0), sent_y: 0.0 }
+        Slot { id: -1, x: 0, y: 0, sent_id: -1, sent: (0, 0), sent_xy: (0.0, 0.0) }
     }
 }
 
@@ -221,14 +235,14 @@ impl Touch {
     }
 
     pub fn with_rim(ax: Axis, ay: Axis, rim: Option<Rim>) -> Touch {
-        Self::with_mode(ax, ay, rim, TouchWireMode::Touch)
+        Self::with_mode(ax, ay, rim, TouchWireMode::default())
     }
 
     pub fn with_mode(ax: Axis, ay: Axis, rim: Option<Rim>, mode: TouchWireMode) -> Touch {
         Touch {
             ax,
             ay,
-            rim: if mode == TouchWireMode::Touch { rim } else { None },
+            rim: if matches!(mode, TouchWireMode::Touch { .. }) { rim } else { None },
             mode,
             slots: [Slot::default(); SLOTS],
             cur: 0,
@@ -269,7 +283,7 @@ impl Touch {
 
     fn encode_contact(mode: TouchWireMode, finger: u32, phase: Phase, x: f32, y: f32) -> Option<[u8; 20]> {
         match mode {
-            TouchWireMode::Touch => Some(wire::touch(finger, phase, x, y)),
+            TouchWireMode::Touch { .. } => Some(wire::touch(finger, phase, x, y)),
             TouchWireMode::Trackpad => Some(wire::trackpad(finger, phase, x, y)),
             TouchWireMode::TouchMouse { rotate_deg } => {
                 if finger != 0 {
@@ -292,8 +306,7 @@ impl Touch {
             let phase = if s.sent_id >= 0 && s.id < 0 {
                 Phase::Up
             } else if s.sent_id >= 0 && s.id != s.sent_id {
-                if let Some(up) = Self::encode_contact(self.mode, i as u32, Phase::Up, self.ax.unit(s.sent.0), s.sent_y)
-                {
+                if let Some(up) = Self::encode_contact(self.mode, i as u32, Phase::Up, s.sent_xy.0, s.sent_xy.1) {
                     if out.is_empty() {
                         out.extend_from_slice(&wire::time(ns));
                     }
@@ -308,14 +321,21 @@ impl Touch {
             } else {
                 continue;
             };
-            let (x, y) = if phase == Phase::Up { s.sent } else { (s.x, s.y) };
-            let mut y = if phase == Phase::Up { s.sent_y } else { self.ay.unit(y) };
+            let (x, mut y) = if phase == Phase::Up {
+                s.sent_xy
+            } else {
+                let (ux, uy) = (self.ax.unit(s.x), self.ay.unit(s.y));
+                match self.mode {
+                    TouchWireMode::Touch { rotate_deg } if rotate_deg != 0 => rotate_unit_xy(ux, uy, rotate_deg),
+                    _ => (ux, uy),
+                }
+            };
             if phase == Phase::Down {
                 if let Some(rim) = self.rim {
                     y = rim.snap_y(y);
                 }
             }
-            if let Some(rec) = Self::encode_contact(self.mode, i as u32, phase, self.ax.unit(x), y) {
+            if let Some(rec) = Self::encode_contact(self.mode, i as u32, phase, x, y) {
                 if out.is_empty() {
                     out.extend_from_slice(&wire::time(ns));
                 }
@@ -323,7 +343,7 @@ impl Touch {
             }
             s.sent_id = s.id;
             s.sent = (s.x, s.y);
-            s.sent_y = y;
+            s.sent_xy = (x, y);
         }
         out
     }
@@ -569,32 +589,68 @@ fn resync(fd: RawFd) -> Option<[(i32, i32, i32); SLOTS]> {
     Some(out)
 }
 
+/// Maximum `/dev/input/event0..63` nodes scanned (matching `treble_input.rs`).
+const MAX_EVENT_DEVS: u32 = 64;
+
 /// Prefers Samsung's native `"sec_touchscreen"` when present so an attached wearable's virtual direct touchscreen
 /// cannot steal touch input (mirrors hosted `input::accept_touch`).
+#[cfg(test)]
 fn accept_touch_device(name: &str, direct: bool, have_touch: bool, native_present: bool) -> bool {
     direct && !have_touch && (!native_present || name == "sec_touchscreen")
 }
 
-fn native_touch_present() -> bool {
-    (0..32).filter_map(evdev::open).any(|(_, fd)| {
-        let raw = fd.as_raw_fd();
-        if evdev::name(raw, 63).unwrap_or_default() != "sec_touchscreen" {
-            return false;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MtCandidate {
+    index: usize,
+    name: String,
+    direct: bool,
+    stylus: bool,
+}
+
+/// Picks the single multitouch touchscreen candidate from discovered `ABS_MT_POSITION_X/Y` devices:
+/// 1. Native Samsung `"sec_touchscreen"` with `INPUT_PROP_DIRECT` (if present);
+/// 2. First non-stylus device with `INPUT_PROP_DIRECT`;
+/// 3. Fallback: first non-stylus `ABS_MT_POSITION_X/Y` device when no direct touchscreen exists (e.g. HONOR
+///    `thp`/`ts_kit` touch hubs that omit `INPUT_PROP_DIRECT`).
+fn select_touch_candidate(candidates: &[MtCandidate]) -> Option<usize> {
+    if let Some(c) = candidates.iter().find(|c| c.direct && c.name == "sec_touchscreen") {
+        return Some(c.index);
+    }
+    if let Some(c) = candidates.iter().find(|c| c.direct && !c.stylus) {
+        return Some(c.index);
+    }
+    candidates.iter().find(|c| !c.stylus).map(|c| c.index)
+}
+
+fn mt_skip_reason(cand: &MtCandidate, selected: Option<&MtCandidate>) -> &'static str {
+    if cand.stylus {
+        "stylus tool device"
+    } else if let Some(sel) = selected {
+        if sel.name == "sec_touchscreen" && cand.name != "sec_touchscreen" {
+            "native sec_touchscreen present"
+        } else if sel.direct && !cand.direct {
+            "non-direct; direct touchscreen selected"
+        } else {
+            "another touchscreen already selected"
         }
-        let (mut abs, mut props) = ([0u8; 8], [0u8; 8]);
-        evdev::bits(raw, EV_ABS, &mut abs)
-            && evdev::props(raw, &mut props)
-            && evdev::bit(&abs, ABS_MT_POSITION_X as usize)
-            && evdev::bit(&abs, ABS_MT_POSITION_Y as usize)
-            && evdev::bit(&props, INPUT_PROP_DIRECT as usize)
-    })
+    } else {
+        "not eligible"
+    }
+}
+
+struct ScannedDevice {
+    path: String,
+    fd: OwnedFd,
+    name: String,
+    key: [u8; 96],
+    direct: bool,
+    keys: bool,
 }
 
 fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
-    let mut out: Vec<Device> = Vec::new();
-    let mut have_touch = false;
-    let native_touch = native_touch_present();
-    for i in 0..32 {
+    let mut scanned: Vec<ScannedDevice> = Vec::new();
+    let mut mt_candidates: Vec<MtCandidate> = Vec::new();
+    for i in 0..MAX_EVENT_DEVS {
         let Some((path, fd)) = evdev::open(i) else { continue };
         let raw = fd.as_raw_fd();
         let (mut abs, mut key, mut props) = ([0u8; 8], [0u8; 96], [0u8; 8]);
@@ -603,25 +659,57 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
         let direct = evdev::props(raw, &mut props) && evdev::bit(&props, INPUT_PROP_DIRECT as usize);
         let name = evdev::name(raw, 63).unwrap_or_default();
         let mt = evdev::bit(&abs, ABS_MT_POSITION_X as usize) && evdev::bit(&abs, ABS_MT_POSITION_Y as usize);
-        let touch = mt && accept_touch_device(&name, direct, have_touch, native_touch);
+        let stylus = evdev::bit(&key, BTN_TOOL_PEN as usize) || evdev::bit(&key, BTN_TOOL_RUBBER as usize);
         let keys = [KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_POWER].iter().any(|&k| evdev::bit(&key, k as usize));
-        if !touch && !keys {
+        if !mt && !keys {
             continue;
         }
+        let idx = scanned.len();
+        if mt {
+            mt_candidates.push(MtCandidate { index: idx, name: name.clone(), direct, stylus });
+        }
+        scanned.push(ScannedDevice { path, fd, name, key, direct, keys });
+    }
+
+    let selected_idx = select_touch_candidate(&mt_candidates);
+    let selected_cand = selected_idx.and_then(|idx| mt_candidates.iter().find(|c| c.index == idx));
+    for cand in &mt_candidates {
+        if Some(cand.index) == selected_idx {
+            continue;
+        }
+        let dev = &scanned[cand.index];
+        logi!(
+            "ikernel: input: skipped MT candidate {} \"{}\" (direct={}, stylus={}): {}",
+            dev.path,
+            dev.name,
+            cand.direct,
+            cand.stylus,
+            mt_skip_reason(cand, selected_cand)
+        );
+    }
+
+    let mut out: Vec<Device> = Vec::new();
+    for (idx, dev) in scanned.into_iter().enumerate() {
+        let touch = Some(idx) == selected_idx;
+        if !touch && !dev.keys {
+            continue;
+        }
+        let raw = dev.fd.as_raw_fd();
         // SAFE-RETURN INVARIANT: never call evdev::grab (EVIOCGRAB) on any device here; side keys (event0, event1,
         // event2, event4) stay shared with One UI's Volume Up + Volume Down return watcher.
         evdev::clock_monotonic(raw);
-        let wake_enabled = native_wake_source(policy != WakePolicy::Disabled, touch, &name, &key);
+        let wake_enabled = native_wake_source(policy != WakePolicy::Disabled, touch, &dev.name, &dev.key);
         let t = if touch {
             let a = |axis| {
                 evdev::abs(raw, axis).map_or(Axis { min: 0, max: 0 }, |i| Axis { min: i.minimum, max: i.maximum })
             };
-            have_touch = true;
             let (ax, ay) = (a(ABS_MT_POSITION_X), a(ABS_MT_POSITION_Y));
+            let kind = if dev.direct { "touch" } else { "touch (fallback: non-direct MT)" };
             logi!(
-                "ikernel: input {} \"{}\" touch (x {}..{}, y {}..{}), not grabbed",
-                path,
-                name,
+                "ikernel: input {} \"{}\" {} (x {}..{}, y {}..{}), not grabbed",
+                dev.path,
+                dev.name,
+                kind,
                 ax.min,
                 ax.max,
                 ay.min,
@@ -637,15 +725,15 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
                 logi!("ikernel: input: rim snap band {:.2}% of panel height at top and bottom", rim.band_y * 100.0);
             }
             let wire_mode = active_wire_mode();
-            if wire_mode != TouchWireMode::Touch {
+            if wire_mode != TouchWireMode::default() {
                 logi!("ikernel: input: touch wire mode {:?}", wire_mode);
             }
             Some(Touch::with_mode(ax, ay, rim, wire_mode))
         } else {
-            logi!("ikernel: input {} \"{}\" keys, not grabbed", path, name);
+            logi!("ikernel: input {} \"{}\" keys, not grabbed", dev.path, dev.name);
             None
         };
-        out.push(Device { path, fd, touch: t, native_wake: wake_enabled });
+        out.push(Device { path: dev.path, fd: dev.fd, touch: t, native_wake: wake_enabled });
     }
     out
 }
@@ -1602,5 +1690,66 @@ mod tests {
         tm.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
         let up = records(tm.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
         assert_eq!(up[1], wire::ClientMsg::Pointer { buttons: 0, absolute: true, x: 0.5, y: 0.75 });
+    }
+
+    #[test]
+    fn ios_touch_rotation_0_90_180_270_and_rim_snap() {
+        let mut none = || None;
+        let axis = Axis { min: 0, max: 1000 };
+        for (deg, want_x, want_y) in [(0, 0.25f32, 0.40f32), (90, 0.60, 0.25), (180, 0.75, 0.60), (270, 0.40, 0.75)] {
+            let mut t = Touch::with_mode(axis, axis, None, TouchWireMode::Touch { rotate_deg: deg });
+            t.event(&ev(EV_ABS, ABS_MT_SLOT, 0), &mut none);
+            t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 1), &mut none);
+            t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), &mut none);
+            t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 400), &mut none);
+            let down = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+            let wire::ClientMsg::Touch { finger: 0, phase: 0, x, y } = down[1] else {
+                panic!("expected Touch Down for {deg}: {down:?}");
+            };
+            assert!((x - want_x).abs() < 1e-5 && (y - want_y).abs() < 1e-5, "deg={deg} got ({x}, {y})");
+
+            // Lift repeats the rotated coordinates cleanly without jumping.
+            t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
+            let up = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+            let wire::ClientMsg::Touch { finger: 0, phase: 2, x: ux, y: uy } = up[1] else {
+                panic!("expected Touch Up for {deg}: {up:?}");
+            };
+            assert!((ux - want_x).abs() < 1e-5 && (uy - want_y).abs() < 1e-5, "up deg={deg} got ({ux}, {uy})");
+        }
+
+        // Rotation runs before rim snap so top/bottom rim bands stay aligned with guest portrait top/bottom.
+        let rim = Rim::from_mm(5, 157); // ~3.18% band
+        let mut t = Touch::with_mode(axis, axis, rim, TouchWireMode::Touch { rotate_deg: 90 });
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 2), &mut none);
+        // Raw (x=0.01, y=0.50) -> 90 deg rotated (x=0.50, y=0.01) -> top rim snaps y to 0.0.
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 10), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut none);
+        let down = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(down[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Down as u32, x: 0.5, y: 0.0 });
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
+        let up = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(up[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.5, y: 0.0 });
+
+        for deg in [0, 90, 180, 270] {
+            set_wire_mode(TouchWireMode::Touch { rotate_deg: deg });
+            assert_eq!(active_wire_mode(), TouchWireMode::Touch { rotate_deg: deg });
+        }
+        set_wire_mode(TouchWireMode::default());
+    }
+
+    #[test]
+    fn select_touch_candidate_prefers_direct_and_falls_back_to_nondirect_mt() {
+        let c = |index, name: &str, direct, stylus| MtCandidate { index, name: name.to_owned(), direct, stylus };
+        // Native sec_touchscreen beats virtual direct devices.
+        assert_eq!(
+            select_touch_candidate(&[c(0, "wearable_touch", true, false), c(1, "sec_touchscreen", true, false)]),
+            Some(1)
+        );
+        // Direct MT device beats non-direct MT device.
+        assert_eq!(select_touch_candidate(&[c(0, "thp", false, false), c(1, "goodix_ts", true, false)]), Some(1));
+        // When no direct MT device exists (e.g. HONOR PTP-N59 thp/ts_kit), fall back to non-direct non-stylus MT.
+        assert_eq!(select_touch_candidate(&[c(0, "sec_e-pen", false, true), c(1, "thp", false, false)]), Some(1));
+        // Stylus-only MT devices are never selected as finger touch.
+        assert_eq!(select_touch_candidate(&[c(0, "stylus_mt", false, true)]), None);
     }
 }

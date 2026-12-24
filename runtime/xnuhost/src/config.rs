@@ -671,6 +671,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display-direct",
     "touch-exclusive",
     "touch-wake-gesture",
+    "touch-rotate",
     "touch-rim-mm",
     "session-mode",
     "takeover-stops",
@@ -918,6 +919,8 @@ pub struct Config {
     pub touch_exclusive: bool,
     /// Forward a supported native touchscreen wake event in Takeover (default on).
     pub touch_wake_gesture: bool,
+    /// touch-rotate=0|90|180|270 (default 0): clockwise degrees applied to iKernel touchscreen coordinates.
+    pub touch_rotate: u32,
     /// touch-rim-mm=N (0..20, default 0): snap the DOWN sample of a contact starting within N millimetres
     /// of the top or bottom panel edge to 0.0 or 1.0 so iOS recognizes status bar, Control Center and
     /// Home swipes (iDroid's PanelView RIM_MM). MOVE/UP stay at the digitizer's coordinates.
@@ -1481,6 +1484,7 @@ impl Config {
             display_direct: true,
             touch_exclusive: false, // the touchscreen grab: a bench preview, or session-mode=takeover (which turns it on)
             touch_wake_gesture: true,
+            touch_rotate: 0,
             touch_rim_mm: 0,
             session_mode: SessionMode::Hosted, // the default session, byte for byte as before session-mode existed
             takeover_stops: String::new(),
@@ -1756,6 +1760,15 @@ impl Config {
             "display-direct" => self.display_direct = flag(value)?,
             "touch-exclusive" => self.touch_exclusive = flag(value)?,
             "touch-wake-gesture" => self.touch_wake_gesture = flag(value)?,
+            "touch-rotate" => {
+                self.touch_rotate = match value {
+                    "0" => 0,
+                    "90" => 90,
+                    "180" => 180,
+                    "270" => 270,
+                    _ => return Err(SetError::BadValue),
+                };
+            }
             "touch-rim-mm" => self.touch_rim_mm = number(value, 0, 20)?,
             // hosted (the default) or takeover (docs/booter.md 2.9d): the finish checks the host table and the mode
             "session-mode" => self.session_mode = named(SessionMode::parse(value))?,
@@ -2179,6 +2192,7 @@ impl Config {
         }
         take!(self, image, "touch-exclusive", touch_exclusive);
         take!(self, image, "touch-wake-gesture", touch_wake_gesture);
+        take!(self, image, "touch-rotate", touch_rotate);
         take!(self, image, "touch-rim-mm", touch_rim_mm);
         // session-mode= of the image set / session config when the command line has none.
         take!(self, image, "session-mode", session_mode);
@@ -2294,6 +2308,9 @@ impl Config {
         }
         if !self.given("touch-rim-mm") && !image.given("touch-rim-mm") && device.given("touch-rim-mm") {
             self.touch_rim_mm = device.touch_rim_mm;
+        }
+        if !self.given("touch-rotate") && !image.given("touch-rotate") && device.given("touch-rotate") {
+            self.touch_rotate = device.touch_rotate;
         }
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
@@ -3233,6 +3250,7 @@ impl Config {
             | "s26-gpu-refresh-budget"
             | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
+            | "touch-rotate"
             | "touch-rim-mm"
             | "pen"
             | "encoder"
@@ -3416,6 +3434,7 @@ fn device_key(key: &str) -> bool {
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
             | "s26-cellular"
+            | "touch-rotate"
             | "touch-rim-mm"
     ) || key.starts_with("hw-backend")
 }
@@ -4081,6 +4100,7 @@ impl Config {
         Some(match name {
             "session-mode" => self.session_mode.as_str().to_string(),
             "touch-wake-gesture" => on(self.touch_wake_gesture),
+            "touch-rotate" => self.touch_rotate.to_string(),
             "takeover-stops" if self.takeover_stops.is_empty() => "default".to_string(),
             "takeover-stops" => self.takeover_stops.clone(),
             "s25-case-cpu-cap" => on(self.s25_case_cpu_cap),

@@ -536,6 +536,16 @@ pub const SWITCHES: &[Switch] = &[
              This does not change touch power or firmware settings. 0: do not forward wake events.",
         )
     },
+    Switch {
+        line: false,
+        ..text(
+            conf("touch-rotate", Kind::Choice(&["0", "90", "180", "270"]), "0", None),
+            "Input",
+            "Touchscreen rotation (iKernel)",
+            "Clockwise degrees (0, 90, 180, 270) applied to iKernel touchscreen coordinates when the digitizer axes \
+             are rotated relative to the iOS display. 0: no rotation (default).",
+        )
+    },
     text(
         conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
         "Input",

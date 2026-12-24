@@ -348,6 +348,7 @@ enum DisplayMode {
 struct CliArgs {
     host: HostConfig,
     display: DisplayMode,
+    check_metal: bool,
     mode_width: u32,
     mode_height: u32,
     /// Degrees clockwise the guest's picture is turned on the panel (0, 90, 270).
@@ -403,12 +404,16 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
     let mut surface_ram_mib = 1024u64;
     let mut driver: Option<String> = None;
     let mut envs = Vec::new();
+    let mut check_metal = false;
 
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
         match args[i].as_str() {
             "-v" => {
                 host.verbose = true;
+            }
+            "--check-metal" => {
+                check_metal = true;
             }
             "--display" if i + 1 < args.len() => {
                 i += 1;
@@ -493,6 +498,29 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
         i += 1;
     }
 
+    if check_metal {
+        if relay.is_some() || scanout_addr.is_some() {
+            return Err(ParseError::Message("--check-metal cannot be combined with --scanout or --display".into()));
+        }
+        if i != args.len() {
+            return Err(ParseError::Usage);
+        }
+        return Ok(CliArgs {
+            host,
+            display: DisplayMode::None,
+            check_metal: true,
+            mode_width,
+            mode_height,
+            scanout_turn,
+            scanout_images,
+            scanout_modifier,
+            surface_ram_mib: 0,
+            driver,
+            envs,
+            socket: String::new(),
+        });
+    }
+
     if args.len().saturating_sub(i) != 1 {
         return Err(ParseError::Usage);
     }
@@ -508,6 +536,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
     Ok(CliArgs {
         host,
         display,
+        check_metal: false,
         mode_width,
         mode_height,
         scanout_turn,
@@ -524,6 +553,9 @@ fn print_usage() {
     eprint!(
         "usage: gpu-host [-v] [--trace|--trace-draws] [--scanout SOCKET [--scanout-images N] [--scanout-modifier HEX] | --display RELAY]\n\
          \x20               [--mode WxH] [--surface-ram MiB] [--no-batch] [--no-frame-hint] [--driver DIR] SOCKET\n\
+         \x20      gpu-host --check-metal [--driver DIR] [--env NAME=VALUE]\n\
+         \x20 --check-metal          read-only preflight probe: open the hardware Vulkan/Reims Metal device without\n\
+         \x20                        scanout or socket, print any missing Vulkan requirements, and exit 0 if ready\n\
          \x20 SOCKET                 \"@name\" is a socket in the abstract namespace\n\
          \x20 --surface-ram N        the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n\
          \x20                        every surface is copied)\n\
@@ -590,6 +622,38 @@ fn require_hardware_metal(opened: Option<rvg::HardwareGpuOpenedFn>) -> Result<()
     }
 }
 
+unsafe extern "C" fn noop_interrupt(_ctx: *mut c_void, _vector: u32) {}
+
+/// Read-only hardware Metal preflight (`--check-metal`): loads `libreims_vgpu.so` with `ONEIOS_REQUIRE_METAL=1`
+/// and opens the Vulkan/Reims hardware device without creating any scanout window, surface RAM, or socket.
+/// Any missing Vulkan 1.3 extensions, features, or limits are reported to stderr by `libreims_vgpu.so`.
+fn run_check_metal() -> Result<(), String> {
+    // SAFETY: single-threaded before libreims_vgpu.so is loaded.
+    unsafe { libc::setenv(c"ONEIOS_REQUIRE_METAL".as_ptr(), c"1".as_ptr(), 1) };
+    let rvg = rvg::get().map_err(|e| format!("hardware Metal unavailable: {e}"))?;
+    let cb = rvg::RvgGraphicsCallbacks { raise_interrupt: Some(noop_interrupt), ..Default::default() };
+    let config = rvg::RvgGraphicsDeviceConfig {
+        callbacks: &cb,
+        guest_arch: gpuhost::wire::RVG_GUEST_ARCH_ARM64,
+        ..Default::default()
+    };
+    let mut device: *mut rvg::RvgGraphicsDevice = std::ptr::null_mut();
+    // SAFETY: config and cb live for the duration of graphics_device_create.
+    let status = unsafe { (rvg.graphics_device_create)(&config, &mut device) };
+    if status != gpuhost::wire::RVG_OK || device.is_null() {
+        return Err(format!(
+            "hardware Metal unavailable (status {status}): GPU does not meet Vulkan 1.3 / metal2vulkan requirements"
+        ));
+    }
+    require_hardware_metal(rvg.android_hardware_gpu_opened)
+        .map_err(|why| format!("hardware Metal unavailable: {why}"))?;
+    if let Some(quiesce) = rvg.quiesce_for_exit {
+        // SAFETY: quiesce flushes Reims state before exiting the short-lived probe process.
+        let _ = unsafe { quiesce(500) };
+    }
+    Ok(())
+}
+
 fn main() {
     exit_on_sigterm();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -605,7 +669,8 @@ fn main() {
         }
     };
 
-    let strict = std::env::var_os("ONEIOS_REQUIRE_METAL").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let strict =
+        cli.check_metal || std::env::var_os("ONEIOS_REQUIRE_METAL").as_deref() == Some(std::ffi::OsStr::new("1"));
     for (k, v) in &cli.envs {
         if strict && k == "ONEIOS_REQUIRE_METAL" {
             continue;
@@ -627,6 +692,22 @@ fn main() {
         }
     }
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+
+    if cli.check_metal {
+        match run_check_metal() {
+            Ok(()) => {
+                say("hardware Metal ready");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                // SAFETY: Reims was quiesced above; _exit avoids racing live Vulkan ICD/Reims threads on exit.
+                unsafe { libc::_exit(0) };
+            }
+            Err(why) => {
+                say(&why);
+                std::process::exit(1);
+            }
+        }
+    }
 
     let listener = match bind_listener(&cli.socket) {
         Ok(fd) => fd,
@@ -900,5 +981,19 @@ mod tests {
         assert!(matches!(parse_args(&s(&["--env", "NO_EQUALS", "@gpu"])), Err(ParseError::Message(_))));
         assert_eq!(parse_args(&s(&["--unknown", "@gpu"])), Err(ParseError::Usage));
         assert_eq!(parse_args(&s(&[])), Err(ParseError::Usage));
+        assert!(matches!(parse_args(&s(&["--check-metal", "--scanout", "@a"])), Err(ParseError::Message(_))));
+        assert!(matches!(parse_args(&s(&["--check-metal", "--display", "cmd"])), Err(ParseError::Message(_))));
+        assert_eq!(parse_args(&s(&["--check-metal", "@gpu"])), Err(ParseError::Usage));
+    }
+
+    #[test]
+    fn parses_check_metal_invocation() {
+        let cli = parse_args(&s(&["--check-metal", "--driver", "/rt/lib", "--env", "FOO=1"])).unwrap();
+        assert!(cli.check_metal);
+        assert_eq!(cli.display, DisplayMode::None);
+        assert_eq!(cli.surface_ram_mib, 0);
+        assert_eq!(cli.driver.as_deref(), Some("/rt/lib"));
+        assert_eq!(cli.envs, vec![("FOO".into(), "1".into())]);
+        assert!(cli.socket.is_empty());
     }
 }

@@ -5203,6 +5203,22 @@ the guest, or enable always-on display. Set `touch-wake-gesture=0` in the saved 
 The broader device support is host-tested only; a real double tap from a locked, dark screen is still required
 on each newly eligible hardware family.
 
+### iKernel touch discovery, rotation, and multi-card Exynos DRM (host-tested only)
+
+- **Touch discovery (`runtime/xnuhost/src/ikernel_host/touch.rs`, `runtime/bridges/hw/treble.rs`)**: scans
+  `/dev/input/event0..63` (matching `treble_input.rs`), prefers native `sec_touchscreen` and `INPUT_PROP_DIRECT`
+  multitouch devices, falls back to a non-direct non-stylus `ABS_MT_POSITION_X/Y` candidate when no direct
+  touchscreen exists (such as HONOR `thp`/`ts_kit` touch hubs; issue #509), logs skipped MT candidates once at
+  startup, and includes `thp`, `ts_kit`, `honor_ts`, `syna`, and `ABS_MT_POSITION_X/Y` capability matches in
+  `discover_touch_names()`. Side keys remain ungrabbed.
+- **Touch rotation (`touch-rotate=0|90|180|270`)**: rotates normalized iKernel iOS touch coordinates clockwise before
+  rim-snap when a digitizer's axes do not match the guest display orientation (default `0`, no-op; issue #520).
+- **Exynos / multi-card DRM (`runtime/bridges/hw/host_device.rs`, `runtime/xnuhost/src/display.rs`)**: when
+  `hw-backend-fallback=1` and `/dev/dri/card0` exposes 0 connected panel connectors (such as Exynos Xclipse where
+  `card0` is `sgpu`/`amdgpu` and `exynos-drm` exposes `DSI-1` on `card1`; issues #498, #504), `kms::open_for_backend`
+  falls back to scanning `/dev/dri/card1..7`, and `drm_init` performs the Exynos CRTC/plane reset before atomic
+  modeset whenever `DRM_IOCTL_VERSION` reports an `exynos` driver (leaving Qualcomm `msm_drm` / S24 Ultra untouched).
+
 ## 7c. Battery (battery bridge, 2026-11-11)
 
 Details and the phone test: `runtime/bridges/battery/README.md`, `drivers/battery/README.md`.

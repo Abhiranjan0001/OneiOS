@@ -1226,6 +1226,57 @@ inner_cgroup_setup() {
         echo "oneios inner: cpuctl / (uclamp.max $(cat "$T/dev/cpuctl/cpu.uclamp.max" 2>/dev/null || echo -))"
     fi
 }
+metal_preflight_check() {
+    [ "$AUTOMATIC" = 1 ] || [ "${ONEIOS_REQUIRE_METAL:-0}" = 1 ] || return 0
+    _gh="$STAGE/runtime/bin/ikernel-gpuhost"
+    [ -f "$_gh" ] && [ -x "$_gh" ] && root_only "$_gh" ||
+        refuse "hardware Metal preflight requires bin/ikernel-gpuhost in the staged runtime"
+    # In host shell tests (ONEIOS_TEST_ROOT), allow legacy 0-byte `touch` placeholders while always running real scripts/binaries.
+    [ -z "$T" ] || [ -s "$_gh" ] || return 0
+    checking "Checking hardware Metal / Vulkan 1.3 support (ikernel-gpuhost --check-metal)…"
+    _rt="$STAGE/runtime"
+    _ld="$_rt/lib"
+    [ -d "$_rt/lib/ikernel-gpu" ] && _ld="$_ld:$_rt/lib/ikernel-gpu"
+    [ -n "${LD_LIBRARY_PATH:-}" ] && _ld="$_ld:$LD_LIBRARY_PATH"
+    _drv=$(takeover_conf ikernel-gpu-driver)
+    _drv_dir=""
+    case "$_drv" in
+        off) ;;
+        ''|auto)
+            if [ -f "$_rt/bin/libidroid_vulkan.so" ] || [ -f "$_rt/lib/libidroid_vulkan.so" ] || [ -f "$_rt/lib/ikernel-gpu/libidroid_vulkan.so" ]; then
+                if [ -f "$_rt/lib/libvulkan_freedreno.so" ]; then
+                    _drv_dir="$_rt/lib"
+                elif [ -f "$_rt/lib/ikernel-gpu/libvulkan_freedreno.so" ]; then
+                    _drv_dir="$_rt/lib/ikernel-gpu"
+                fi
+            fi ;;
+        *) _drv_dir="$_drv" ;;
+    esac
+    _m_tmo=""
+    command -v timeout >/dev/null 2>&1 && _m_tmo="timeout 10"
+    if [ -n "$_drv_dir" ]; then
+        _m_out=$(ONEIOS_REQUIRE_METAL=1 LD_LIBRARY_PATH="$_ld" $_m_tmo "$_gh" --check-metal --driver "$_drv_dir" </dev/null 2>&1)
+        _m_rc=$?
+    else
+        _m_out=$(ONEIOS_REQUIRE_METAL=1 LD_LIBRARY_PATH="$_ld" $_m_tmo "$_gh" --check-metal </dev/null 2>&1)
+        _m_rc=$?
+    fi
+    if [ "$_m_rc" != 0 ]; then
+        _m_reason=$(printf '%s\n' "$_m_out" | awk '
+            /^WARNING: linker: / { next }
+            /^gpu-host: --driver .* not used:/ { next }
+            { gsub(/[[:cntrl:]]/, " ") }
+            NF && length(reason) < 360 { reason = reason (reason == "" ? "" : " | ") $0 }
+            END { print substr(reason, 1, 360) }')
+        refuse "hardware Metal preflight failed: ${_m_reason:-ikernel-gpuhost --check-metal exited $_m_rc (GPU does not meet Vulkan 1.3 / metal2vulkan requirements)}"
+    fi
+    _m_gpu=$(printf '%s\n' "$_m_out" | grep -m1 '^reims-vgpu: hardware Metal via Vulkan on ' || true)
+    if [ -n "$_m_gpu" ]; then
+        echo "Hardware Metal preflight: ok (${_m_gpu#reims-vgpu: })"
+    else
+        echo "Hardware Metal preflight: ok"
+    fi
+}
 takeover_checks() {
     checking "Checking Android takeover mode (xnuhost --host-info)…"
     # The stop list first: a word xnuhost does not know would make it refuse the conf below, with a less clear line.
@@ -1284,6 +1335,7 @@ takeover_checks() {
     [ -r "$T/sys/class/power_supply/battery/temp" ] ||
         refuse "session-mode=takeover (from $SMODE_FROM): the battery-cell temperature, the CPU cap's battery-safety input, is not readable"
     [ "$AUTOMATIC" != 1 ] || echo "Automatic profile: iKernel with hardware Metal required"
+    metal_preflight_check
     echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); battery CPU cap at 50/52/55 C with case policy logged by the watcher (only battery level 3 asks for return); the way back as in every session"
 }
 

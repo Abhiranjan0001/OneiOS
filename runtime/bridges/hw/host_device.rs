@@ -98,6 +98,7 @@ pub struct AutomaticProfile {
     pub gpu_probe: &'static str,
     pub udmabuf: bool,
     pub panel: Option<(u32, u32)>,
+    pub primary_drm_card: Option<String>,
     pub panels: Vec<String>,
     pub backend: super::hw_backend::Backend,
     pub ram_mib: Option<u32>,
@@ -132,8 +133,51 @@ fn sanitize_token(raw: &str, max_len: usize) -> String {
 }
 
 fn parse_panel_mode(mode: &str) -> Option<(u32, u32)> {
-    let (w, h) = mode.split_once('x')?;
-    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    let s = mode.trim();
+    let w_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    if w_len == 0 {
+        return None;
+    }
+    let rest = s[w_len..].strip_prefix('x').or_else(|| s[w_len..].strip_prefix('X'))?;
+    let w = s[..w_len].parse::<u32>().ok()?;
+    let h_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if h_len == 0 {
+        return None;
+    }
+    let h_digits = &rest[..h_len];
+    let suffix = &rest[h_len..];
+    let h = if h_digits.len() > 4 {
+        let lower_suffix = suffix.to_ascii_lowercase();
+        let is_exynos_suffix =
+            lower_suffix.starts_with("hs") || lower_suffix.starts_with("cmd") || lower_suffix.starts_with("vi");
+        if !is_exynos_suffix {
+            return None;
+        }
+        let mut parsed = None;
+        for hz in ["144", "120", "90", "60"] {
+            if let Some(stripped) = h_digits.strip_suffix(hz) {
+                if (3..=4).contains(&stripped.len()) {
+                    if let Ok(val) = stripped.parse::<u32>() {
+                        if (240..=8192).contains(&val) {
+                            parsed = Some(val);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        parsed?
+    } else {
+        if !suffix.is_empty()
+            && !matches!(
+                suffix.as_bytes()[0].to_ascii_lowercase(),
+                b'x' | b'@' | b'p' | b'i' | b'c' | b'v' | b'h' | b'r' | b'_' | b'-' | b' '
+            )
+        {
+            return None;
+        }
+        h_digits.parse::<u32>().ok()?
+    };
     ((240..=8192).contains(&w) && (240..=8192).contains(&h)).then_some((w, h))
 }
 
@@ -244,11 +288,13 @@ impl AutomaticProfile {
     /// Returns ONLY safe portable defaults for an automatic profile (never inheriting `takeover: true`, `gpu=2d`,
     /// `clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps).
     pub fn safe_config_defaults(&self) -> Vec<String> {
-        let mut out = vec![
-            format!("hw-backend={}", self.backend.name()),
-            "hw-backend-haptics=treble".to_owned(),
-            "hw-backend-fallback=1".to_owned(),
-        ];
+        let mut out = vec![format!("hw-backend={}", self.backend.name())];
+        let non_card0 = self.primary_drm_card.as_deref().is_some_and(|p| p != "/dev/dri/card0");
+        if non_card0 || self.gpu_probe == "drm-amdgpu" {
+            out.push("hw-backend-display=treble".to_owned());
+        }
+        out.push("hw-backend-haptics=treble".to_owned());
+        out.push("hw-backend-fallback=1".to_owned());
         if let Some((w, h)) = self.panel {
             out.push(format!("panel-fallback={w}x{h}"));
         } else if let Some(pf) =
@@ -339,6 +385,7 @@ impl HostFacts {
         }
         let gpu = treble::probe_gpu(root, &Default::default());
         let cards = treble::discover_drm_cards(root);
+        let primary_drm_card = cards.first().map(|card| card.card_path.clone());
         let panel = cards.first().and_then(|card| parse_panel_mode(&card.mode));
         let panels: Vec<String> = cards
             .iter()
@@ -381,6 +428,7 @@ impl HostFacts {
             gpu_probe: if matches!(gpu.accel, treble::GpuAccel::Software2d) { "unknown" } else { gpu.accel.name() },
             udmabuf: gpu.udmabuf,
             panel,
+            primary_drm_card,
             panels,
             backend: treble::resolve_auto_backend(self, None),
             ram_mib,
@@ -1572,6 +1620,12 @@ pub fn host_tool(hw: &mut HwSettings) -> Result<(Option<&'static HostDevice>, St
                 if hw.all == super::hw_backend::Backend::Unset {
                     hw.all = profile.backend;
                 }
+                if hw.one[super::hw_backend::Bridge::Display as usize] == super::hw_backend::Backend::Unset
+                    && (profile.primary_drm_card.as_deref().is_some_and(|p| p != "/dev/dri/card0")
+                        || profile.gpu_probe == "drm-amdgpu")
+                {
+                    hw.one[super::hw_backend::Bridge::Display as usize] = super::hw_backend::Backend::Treble;
+                }
                 format!("host: automatic (untested), {}; read: {}", profile.summary(), host_describe(&f))
             } else if haptics_default {
                 format!(
@@ -1718,5 +1772,75 @@ mod tests {
         assert!(!row.takeover);
         assert!(row.config.contains(&"panel-fallback=1440x3088@120"));
         assert!(row.config.contains(&"pen=auto"));
+    }
+
+    #[test]
+    fn parse_panel_mode_handles_real_android_drm_sysfs_modes() {
+        for (raw, want) in [
+            ("1080x2340", Some((1080, 2340))),
+            ("1440x3120", Some((1440, 3120))),
+            ("2504x2256", Some((2504, 2256))),
+            ("1080x2340x120xvi", Some((1080, 2340))),
+            ("1080x2340x120xcm", Some((1080, 2340))),
+            ("1848x2448x120xvi", Some((1848, 2448))),
+            ("1260x2800x60cmd", Some((1260, 2800))),
+            ("1280x2800x60cmd", Some((1280, 2800))),
+            ("1280x2772x120vid", Some((1280, 2772))),
+            ("1080x2340120hs", Some((1080, 2340))),
+            ("1080x240090hs", Some((1080, 2400))),
+            ("1080x2340@120hs", Some((1080, 2340))),
+            ("1080x234060hs", Some((1080, 2340))),
+            ("1080x2340144hs", Some((1080, 2340))),
+            ("1080x2340120cmd", Some((1080, 2340))),
+            ("1080x2340120vi", Some((1080, 2340))),
+            ("1920x1080p60", Some((1920, 1080))),
+            ("1920x1080i", Some((1920, 1080))),
+            ("1080x2340c60", Some((1080, 2340))),
+            ("1080x2340v120", Some((1080, 2340))),
+            ("  1080x2340x120xvi\n", Some((1080, 2340))),
+            // Out-of-range or malformed modes must still be rejected.
+            ("8193x10000", None),
+            ("1080x10000", None),
+            ("1080x2340120", None),
+            ("1080x234099hs", None),
+            ("100x200", None),
+            ("0x0", None),
+            ("", None),
+            ("1080x", None),
+            ("x2340", None),
+            ("1080x2340?bad", None),
+        ] {
+            assert_eq!(parse_panel_mode(raw), want, "mode {raw:?}");
+        }
+    }
+
+    #[test]
+    fn automatic_profile_emits_treble_display_on_exynos_or_non_card0() {
+        let base_profile = AutomaticProfile {
+            form_factor: FormFactor::Slab,
+            base: None,
+            base_by: "none",
+            gpu_probe: "kgsl-adreno",
+            udmabuf: true,
+            panel: Some((1080, 2340)),
+            primary_drm_card: Some("/dev/dri/card0".to_owned()),
+            panels: vec!["DSI-1:1080x2340".to_owned()],
+            backend: super::super::hw_backend::Backend::Samsung,
+            ram_mib: Some(8192),
+            cpu_isa: super::super::treble::CpuIsaInfo::default(),
+            backlight: None,
+            wifi: None,
+            touch: Vec::new(),
+            soc: "SM8650".to_owned(),
+            platform: "pineapple".to_owned(),
+        };
+        assert!(!base_profile.safe_config_defaults().contains(&"hw-backend-display=treble".to_owned()));
+
+        let non_card0 =
+            AutomaticProfile { primary_drm_card: Some("/dev/dri/card1".to_owned()), ..base_profile.clone() };
+        assert!(non_card0.safe_config_defaults().contains(&"hw-backend-display=treble".to_owned()));
+
+        let exynos_amdgpu = AutomaticProfile { gpu_probe: "drm-amdgpu", ..base_profile };
+        assert!(exynos_amdgpu.safe_config_defaults().contains(&"hw-backend-display=treble".to_owned()));
     }
 }

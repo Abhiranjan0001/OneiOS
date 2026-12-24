@@ -633,7 +633,7 @@ pub fn main(config: &Config) -> i32 {
         gpu_anim_hold_ms: config.gpu_anim_hold_ms,
     };
     let touch_wire_mode = match (guest_os, s.input) {
-        (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch,
+        (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch { rotate_deg: config.touch_rotate },
         (GuestOs::MacOs, InputModeSetting::Auto | InputModeSetting::Trackpad) => super::touch::TouchWireMode::Trackpad,
         (GuestOs::MacOs, InputModeSetting::TouchMouse) => {
             super::touch::TouchWireMode::TouchMouse { rotate_deg: plan.touch_rotate }
@@ -650,7 +650,7 @@ pub fn main(config: &Config) -> i32 {
         h.stop();
     }
     bridge.stop();
-    super::touch::set_wire_mode(super::touch::TouchWireMode::Touch);
+    super::touch::set_wire_mode(super::touch::TouchWireMode::default());
     if let Some(link) = control.as_mut() {
         link.stop();
     }
