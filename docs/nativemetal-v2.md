@@ -1162,3 +1162,10 @@ trail.
   and 109/118/117 landscape, with 0 frames over 17 ms in five of the six; flings 111-120. The first drag of each
   set is the slow one (portrait: 141 ms to the first frame; landscape: 3 frames over 17 ms), the later ones are not.
   SpringBoard's main thread read `0-4,6-7`: the prime core is in its mask.
+- Traced the first and a second landscape Notification Centre drag (p48-trace, 2026-12-25, same build, a
+  system-wide scheduler trace over each, touch tools on the little cores). The first drag was not slow this time
+  (first frame 14 ms after touch-down; 108 fps cold, 111 warm under the trace, which itself costs a few fps), so the
+  slow first drags of p46/p47 do not reproduce and are not a fixed first-use cost. No compositor thread waited long
+  for a CPU: the worst wake-to-run delay was 6 ms for backboardd's busiest thread and 5-15 ms (once or twice per
+  drag) for SpringBoard's main thread, which ran 57-72% of one core through the drag. The frames over 17 ms are
+  work inside those threads, not the scheduler.
