@@ -916,3 +916,7 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
     copies, about 32 MiB moved per copy. That round: drags 42/90/84 fps, flings 62/94/74 (run-to-run spread is about
     8 fps). A heavy drag frame's GPU work: backboardd 4.6-5.9 ms + the copy about 1 ms + SpringBoard's and the widget
     renderers' frames, about 9 ms of every frame against 8.3 ms at 120 Hz.
+  - A/B with `NATIVE_METAL_DISABLE_HW_VSC=0` (hardware binning, off by default on the A740): drags 48/85/77 fps,
+    flings 93/71/57, within the run-to-run spread; no GPU faults. Profiles from mid-drag still show the 6-tile linear
+    passes (17 and 12 draws, 1.8 and 1.1 ms) as plain GMEM, so one of the emitter's VSC conditions still refuses them.
+    Their floor is the full-frame load and store (16 MiB each way, about what the 1 ms panel copy moves). Stays off.
