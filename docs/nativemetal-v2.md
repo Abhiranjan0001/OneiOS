@@ -840,3 +840,14 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   70/49/65 against 60/52/78, and gaps of 9 ms or less fell from 27-38% to 1-13%, because the GPU now waits idle
   between each frame and its copy. Patch 0045 booted (r0052, r0053): a 17-draw pass without framebuffer fetch now
   runs in GMEM (2.1 ms), which 0044 alone never did; frames 3.8-5.3 ms of GPU time.
+- The way to 120 Hz drags, from the measurements above: the copy into the scanout buffer has to run right after
+  each frame on the same GPU queue, with no idle gap. Today the prebuilt Reims library copies (and rotates: iOS's
+  framebuffers are 1600x2560 portrait, the panel 2560x1600) into the scanout window's buffers, which xnuhost flips
+  with no further copy (`scanout_link`). Skipping the copy would need the display engine to rotate a linear
+  framebuffer at scanout; as far as known (not checked on the tablet) the SM8550's display engine rotates only UBWC
+  buffers. The other route is a rotating draw at the end of each V2 frame, on backboardd's own KGSL context, into an
+  imported scanout buffer, flipped by the swap thread through `scanout_link` with V2's fence as the acquire fence.
+  Not started.
+- Stability soak on the 0045 build (2026-12-24, 8 minutes, 636 pulls and page swipes): backboardd and SpringBoard
+  kept their pids, no GPU fault or hang, no crash, no failed submission, no GPU-write wait timed out, 37,528 frames
+  to the panel; the pacing watchdog fired as on 0044.
