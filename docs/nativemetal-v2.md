@@ -1052,3 +1052,11 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   no draw needs. What is left: each copy turns the whole screen; only what was drawn since the last copy needs it, or,
   deeper, drawing landscape frames turned straight into the panel surface (vertex positions, viewport and scissor
   turned) so no shadow and no copy exist, as Apple's GPUs do for a texture's `rotation`.
+- Measured (pulls-p31-dirty, patch 0052, iOS log through `oneios-tool phone pull-log --native`): over 6720 landscape
+  turned copies, 70 % of the screen on average was drawn between two copies, and 70 % of the copies followed a whole
+  redraw (`rotated shadow: 6720 copies, 70.3% of the screen drawn between copies on average, 4697 whole`). Copying
+  only the box drawn would save under a third of the copies' time, so it is not worth its risk. Landscape at 120 Hz
+  needs the copies gone: landscape frames drawn turned straight into the panel surface (vertex positions turned in
+  each vertex shader's end, viewport, scissor, clears and copies out of the target turned), as Apple's GPUs honour a
+  texture's `rotation`. That is a larger change to V2's compiler and planner. Landscape drags on that boot: 27/44/45
+  fps, flings 45/60/53.
