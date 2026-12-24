@@ -421,9 +421,9 @@ fn dispatch_method<B: KgslBackend>(
             }
         }
         METHOD_PANEL_COPY => {
-            let Some(ring) = crate::panel_copy::get() else { return K_IO_RETURN_UNSUPPORTED };
+            let Some(ring) = crate::panel_copy::ring() else { return K_IO_RETURN_UNSUPPORTED };
             let (src, after, swap_ns) = (le_u64(struct_in, 0), le_u64(struct_in, 8), le_u64(struct_in, 16));
-            match ring.copy_and_show(session, src, after, swap_ns) {
+            match crate::panel_copy::copy_and_show(ring, session, src, after, swap_ns) {
                 Ok(fence) => {
                     struct_out.extend_from_slice(&fence.to_le_bytes());
                     K_IO_RETURN_SUCCESS

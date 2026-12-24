@@ -9,7 +9,7 @@
 //! that copy for the frames iKernel sends here (`METHOD_PANEL_COPY`); everything else goes the way it went.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -46,11 +46,6 @@ unsafe impl Sync for PanelCopy {}
 
 static PANEL: OnceLock<Arc<PanelCopy>> = OnceLock::new();
 
-/// The ring, where the host's scanout link made one.
-pub fn get() -> Option<&'static Arc<PanelCopy>> {
-    PANEL.get()
-}
-
 /// Makes the ring for a panel of `width`x`height` (the display's), where the copy's words fit it. Once per process.
 pub fn install(ndk: &'static Ndk, scanout: Arc<Scanout>, width: u32, height: u32, say: fn(&str)) {
     if (width, height) != (w::DST_WIDTH, w::DST_HEIGHT) {
@@ -64,42 +59,16 @@ pub fn install(ndk: &'static Ndk, scanout: Arc<Scanout>, width: u32, height: u32
     match PanelCopy::new(Box::new(GrallocAllocator { ndk }), scanout, turn) {
         Ok(ring) => {
             say(&format!("the panel copy: {PANEL_BUFFERS} linear RGBA8 panel buffers, turn {turn:?}"));
-            let _ = PANEL.set(Arc::new(ring));
+            let ring = Arc::new(ring);
+            if PANEL.set(ring.clone()).is_ok() {
+                serve(ring, say);
+            }
         }
         Err(e) => say(&format!("the panel copy: no panel buffers ({e})")),
     }
 }
 
 impl PanelCopy {
-    /// Method 22 for `session`: copies client framebuffer `src` (last written by fence `after`) into a free panel
-    /// buffer on the frame's own KGSL context and flips it once the copy is done. Returns the copy's fence: the
-    /// client may write `src` again once it retired. On an error nothing was shown (the caller shows it the old way).
-    pub fn copy_and_show<B: KgslBackend>(
-        self: &Arc<Self>,
-        session: &mut NativeAdrenoSession<B>,
-        src: u64,
-        after: u64,
-        swap_ns: u64,
-    ) -> io::Result<u64> {
-        let Some((slot, id, dmabuf)) = self.take() else {
-            return Err(io::Error::from(io::ErrorKind::WouldBlock));
-        };
-        let copied = session.panel_buffer(id, dmabuf).and_then(|dst| session.panel_copy(src, after, dst, self.turn));
-        let (fence, sync) = match copied {
-            Ok(done) => done,
-            Err(e) => {
-                self.put_back(slot, None);
-                return Err(e);
-            }
-        };
-        if self.show(slot, sync, swap_ns) {
-            Ok(fence)
-        } else {
-            // Not on the glass (the display is off or the link restarts): the buffer came back already.
-            Err(io::Error::from(io::ErrorKind::NotConnected))
-        }
-    }
-
     fn new(alloc: Box<dyn SlotAllocator>, scanout: Arc<Scanout>, turn: Turn) -> Result<Self, String> {
         let mut slots = Vec::with_capacity(PANEL_BUFFERS);
         for _ in 0..PANEL_BUFFERS {
@@ -131,10 +100,6 @@ impl PanelCopy {
             slots.push(Slot { buf, busy: false, release: None });
         }
         Ok(PanelCopy { scanout, alloc, slots: Mutex::new(slots), freed: Condvar::new(), turn })
-    }
-
-    pub fn turn(&self) -> Turn {
-        self.turn
     }
 
     /// A free panel buffer to copy into: its index, id and dma-buf (borrowed from the ring). Waits at most
@@ -216,6 +181,370 @@ fn wait_fence(fd: RawFd, timeout: Duration) -> bool {
     // SAFETY: one pollfd for the duration of the call.
     let n = unsafe { libc::poll(&mut p, 1, ms) };
     n == 1 && p.revents & libc::POLLIN != 0
+}
+
+/// A panel ring as method 22 uses it: [`PanelCopy`] itself in the display's process, or [`Remote`] in a
+/// NativeAdreno worker (each client's session runs in a process of its own, the scanout in the display's).
+pub trait Ring: Send + Sync {
+    /// A free panel buffer, ready to be written: its slot, id and dma-buf.
+    fn take_free(&self) -> Option<(usize, u64, OwnedFd)>;
+    /// Flips `slot` once `acquire` signals; false: not shown, and the buffer is free again.
+    fn flip(&self, slot: usize, acquire: OwnedFd, swap_ns: u64) -> bool;
+    /// Back unused.
+    fn give_back(&self, slot: usize);
+    fn turn(&self) -> Turn;
+}
+
+/// Method 22 for `session`: copies client framebuffer `src` (last written by fence `after`) into a free panel buffer
+/// on the frame's own KGSL context and flips it once the copy is done. Returns the copy's fence: the client may write
+/// `src` again once it retired. On an error nothing was shown (the caller shows the frame the old way).
+pub fn copy_and_show<B: KgslBackend>(
+    ring: &dyn Ring,
+    session: &mut NativeAdrenoSession<B>,
+    src: u64,
+    after: u64,
+    swap_ns: u64,
+) -> io::Result<u64> {
+    let Some((slot, id, dmabuf)) = ring.take_free() else {
+        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    };
+    let copied =
+        session.panel_buffer(id, dmabuf.as_raw_fd()).and_then(|dst| session.panel_copy(src, after, dst, ring.turn()));
+    let (fence, sync) = match copied {
+        Ok(done) => done,
+        Err(e) => {
+            ring.give_back(slot);
+            return Err(e);
+        }
+    };
+    if ring.flip(slot, sync, swap_ns) {
+        Ok(fence)
+    } else {
+        // Not on the glass (the display is off or the link restarts): the buffer came back already.
+        Err(io::Error::from(io::ErrorKind::NotConnected))
+    }
+}
+
+impl Ring for Arc<PanelCopy> {
+    fn take_free(&self) -> Option<(usize, u64, OwnedFd)> {
+        let (slot, id, dmabuf) = PanelCopy::take(self)?;
+        // SAFETY: the ring's own dma-buf, open while the ring lives; the duplicate is the caller's.
+        match unsafe { BorrowedFd::borrow_raw(dmabuf) }.try_clone_to_owned() {
+            Ok(fd) => Some((slot, id, fd)),
+            Err(_) => {
+                PanelCopy::put_back(self, slot, None);
+                None
+            }
+        }
+    }
+
+    fn flip(&self, slot: usize, acquire: OwnedFd, swap_ns: u64) -> bool {
+        PanelCopy::show(self, slot, acquire, swap_ns)
+    }
+
+    fn give_back(&self, slot: usize) {
+        PanelCopy::put_back(self, slot, None);
+    }
+
+    fn turn(&self) -> Turn {
+        self.turn
+    }
+}
+
+// ---- the ring across processes ----------------------------------------------------------------------------------
+//
+// The display's process serves its ring on an abstract SOCK_SEQPACKET socket to other ikernel-gpuhost processes only
+// (the peer's executable must be this one). One message each way, 32 bytes: op, slot, id, swap time, result; the
+// dma-buf (a TAKE's answer) and the copy's fence (a SHOW) go as SCM_RIGHTS. A worker's buffers still taken when its
+// connection goes are given back.
+
+const SOCKET_NAME: &[u8] = b"oneios-panel-copy";
+const OP_TAKE: u32 = 1;
+const OP_SHOW: u32 = 2;
+const OP_PUT: u32 = 3;
+const MSG_BYTES: usize = 32;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Msg {
+    op: u32,
+    slot: u32,
+    id: u64,
+    swap_ns: u64,
+    /// 0: done; else refused (TAKE: no buffer, SHOW: not shown). A TAKE's answer gives the turn in the high half.
+    result: u32,
+    turn: u32,
+}
+
+impl Msg {
+    fn encode(&self) -> [u8; MSG_BYTES] {
+        let mut b = [0u8; MSG_BYTES];
+        b[0..4].copy_from_slice(&self.op.to_le_bytes());
+        b[4..8].copy_from_slice(&self.slot.to_le_bytes());
+        b[8..16].copy_from_slice(&self.id.to_le_bytes());
+        b[16..24].copy_from_slice(&self.swap_ns.to_le_bytes());
+        b[24..28].copy_from_slice(&self.result.to_le_bytes());
+        b[28..32].copy_from_slice(&self.turn.to_le_bytes());
+        b
+    }
+
+    fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != MSG_BYTES {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        Some(Msg {
+            op: u32_at(0),
+            slot: u32_at(4),
+            id: u64_at(8),
+            swap_ns: u64_at(16),
+            result: u32_at(24),
+            turn: u32_at(28),
+        })
+    }
+}
+
+fn send_msg(sock: RawFd, msg: &Msg, fd: Option<RawFd>) -> bool {
+    let bytes = msg.encode();
+    let iov = libc::iovec { iov_base: bytes.as_ptr() as *mut _, iov_len: bytes.len() };
+    // SAFETY: zeroed msghdr, filled below with stack buffers that outlive the call.
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    m.msg_iov = &iov as *const _ as *mut _;
+    m.msg_iovlen = 1;
+    let mut control = [0usize; 4];
+    if let Some(fd) = fd {
+        // SAFETY: the aligned buffer has room for one SCM_RIGHTS header and one fd.
+        unsafe {
+            m.msg_control = control.as_mut_ptr().cast();
+            m.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as _) as _;
+            let c = libc::CMSG_FIRSTHDR(&m);
+            (*c).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as _) as _;
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            libc::CMSG_DATA(c).cast::<RawFd>().write_unaligned(fd);
+        }
+    }
+    // SAFETY: a connected socket and the message above.
+    unsafe { libc::sendmsg(sock, &m, libc::MSG_NOSIGNAL) == MSG_BYTES as isize }
+}
+
+/// One message and the fd it carried, if any. `None`: the peer is gone or sent something else.
+fn recv_msg(sock: RawFd) -> Option<(Msg, Option<OwnedFd>)> {
+    let mut bytes = [0u8; MSG_BYTES + 1];
+    let iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
+    let mut control = [0usize; 8];
+    // SAFETY: zeroed msghdr over stack buffers that outlive the call.
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    m.msg_iov = &iov as *const _ as *mut _;
+    m.msg_iovlen = 1;
+    m.msg_control = control.as_mut_ptr().cast();
+    m.msg_controllen = std::mem::size_of_val(&control) as _;
+    // SAFETY: as above.
+    let n = unsafe { libc::recvmsg(sock, &mut m, libc::MSG_CMSG_CLOEXEC) };
+    let mut fds = Vec::new();
+    // SAFETY: walking the control messages the kernel wrote; each SCM_RIGHTS fd is now ours.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&m);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / size_of::<RawFd>();
+                for i in 0..count {
+                    let fd = libc::CMSG_DATA(c).cast::<RawFd>().add(i).read_unaligned();
+                    fds.push(OwnedFd::from_raw_fd(fd));
+                }
+            }
+            c = libc::CMSG_NXTHDR(&m, c);
+        }
+    }
+    if n != MSG_BYTES as isize || m.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 || fds.len() > 1 {
+        return None;
+    }
+    Some((Msg::decode(&bytes[..MSG_BYTES])?, fds.pop()))
+}
+
+fn abstract_addr() -> (libc::sockaddr_un, libc::socklen_t) {
+    // SAFETY: a zeroed sockaddr_un is valid.
+    let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    a.sun_family = libc::AF_UNIX as _;
+    for (i, &b) in SOCKET_NAME.iter().enumerate() {
+        a.sun_path[i + 1] = b as _;
+    }
+    let len = std::mem::size_of::<libc::sa_family_t>() + 1 + SOCKET_NAME.len();
+    (a, len as libc::socklen_t)
+}
+
+fn seqpacket() -> io::Result<OwnedFd> {
+    // SAFETY: plain socket(2).
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just made.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// True when the peer of `sock` runs this very executable (another ikernel-gpuhost process).
+fn peer_is_gpuhost(sock: RawFd) -> bool {
+    // SAFETY: a zeroed ucred is valid.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: SO_PEERCRED into the ucred above.
+    let ok = unsafe {
+        libc::getsockopt(sock, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len)
+    } == 0;
+    let mine = std::fs::read_link("/proc/self/exe");
+    let theirs = std::fs::read_link(format!("/proc/{}/exe", cred.pid));
+    ok && cred.pid > 0 && matches!((mine, theirs), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Serves `ring` to other ikernel-gpuhost processes (the display's process, once its ring is made).
+fn serve(ring: Arc<PanelCopy>, say: fn(&str)) {
+    let listener = match seqpacket().and_then(|fd| {
+        let (a, len) = abstract_addr();
+        // SAFETY: bind and listen on a fresh socket with the address above.
+        let ok = unsafe {
+            libc::bind(fd.as_raw_fd(), (&a as *const libc::sockaddr_un).cast(), len) == 0
+                && libc::listen(fd.as_raw_fd(), 8) == 0
+        };
+        if ok {
+            Ok(fd)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }) {
+        Ok(fd) => fd,
+        Err(e) => {
+            say(&format!("the panel copy: no socket for the NativeAdreno workers ({e})"));
+            return;
+        }
+    };
+    let spawned = std::thread::Builder::new().name("panel-copy".into()).spawn(move || loop {
+        // SAFETY: accept on the listening socket.
+        let fd = unsafe {
+            libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
+        };
+        if fd < 0 {
+            continue;
+        }
+        // SAFETY: just accepted.
+        let conn = unsafe { OwnedFd::from_raw_fd(fd) };
+        if !peer_is_gpuhost(conn.as_raw_fd()) {
+            say("the panel copy: refused a connection from outside the GPU host");
+            continue;
+        }
+        let ring = ring.clone();
+        let _ = std::thread::Builder::new().name("panel-copy-conn".into()).spawn(move || serve_connection(&ring, conn));
+    });
+    if let Err(e) = spawned {
+        say(&format!("the panel copy: no thread for the NativeAdreno workers ({e})"));
+    }
+}
+
+/// Answers one worker's TAKE, SHOW and PUT until it goes; then frees what it still held.
+fn serve_connection(ring: &Arc<PanelCopy>, conn: OwnedFd) {
+    let sock = conn.as_raw_fd();
+    let mut held = std::collections::BTreeSet::new();
+    while let Some((m, fd)) = recv_msg(sock) {
+        let slot = m.slot as usize;
+        let mut answer = Msg { op: m.op, slot: m.slot, ..Default::default() };
+        let sent = match m.op {
+            OP_TAKE => match Ring::take_free(ring) {
+                Some((slot, id, dmabuf)) => {
+                    held.insert(slot);
+                    answer.slot = slot as u32;
+                    answer.id = id;
+                    answer.turn = ring.turn as u32;
+                    send_msg(sock, &answer, Some(dmabuf.as_raw_fd()))
+                }
+                None => {
+                    answer.result = 1;
+                    send_msg(sock, &answer, None)
+                }
+            },
+            OP_SHOW if held.contains(&slot) && fd.is_some() => {
+                held.remove(&slot);
+                answer.result = u32::from(!PanelCopy::show(ring, slot, fd.unwrap(), m.swap_ns));
+                send_msg(sock, &answer, None)
+            }
+            OP_PUT if held.remove(&slot) => {
+                PanelCopy::put_back(ring, slot, None);
+                send_msg(sock, &answer, None)
+            }
+            _ => false,
+        };
+        if !sent {
+            break;
+        }
+    }
+    for slot in held {
+        PanelCopy::put_back(ring, slot, None);
+    }
+}
+
+/// A NativeAdreno worker's way to the display process's ring.
+pub struct Remote {
+    sock: Mutex<OwnedFd>,
+    turn: Mutex<Turn>,
+}
+
+impl Remote {
+    fn connect() -> io::Result<Self> {
+        let fd = seqpacket()?;
+        let (a, len) = abstract_addr();
+        // SAFETY: connect a fresh socket to the address above.
+        if unsafe { libc::connect(fd.as_raw_fd(), (&a as *const libc::sockaddr_un).cast(), len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self::over(fd))
+    }
+
+    fn over(fd: OwnedFd) -> Self {
+        Remote { sock: Mutex::new(fd), turn: Mutex::new(Turn::Quarter) }
+    }
+
+    fn ask(&self, msg: Msg, fd: Option<RawFd>) -> Option<(Msg, Option<OwnedFd>)> {
+        let sock = self.sock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !send_msg(sock.as_raw_fd(), &msg, fd) {
+            return None;
+        }
+        recv_msg(sock.as_raw_fd()).filter(|(m, _)| m.op == msg.op)
+    }
+}
+
+impl Ring for Remote {
+    fn take_free(&self) -> Option<(usize, u64, OwnedFd)> {
+        let (m, fd) = self.ask(Msg { op: OP_TAKE, ..Default::default() }, None)?;
+        if m.result != 0 {
+            return None;
+        }
+        *self.turn.lock().unwrap_or_else(PoisonError::into_inner) =
+            if m.turn == 3 { Turn::ThreeQuarters } else { Turn::Quarter };
+        Some((m.slot as usize, m.id, fd?))
+    }
+
+    fn flip(&self, slot: usize, acquire: OwnedFd, swap_ns: u64) -> bool {
+        let msg = Msg { op: OP_SHOW, slot: slot as u32, swap_ns, ..Default::default() };
+        self.ask(msg, Some(acquire.as_raw_fd())).is_some_and(|(m, _)| m.result == 0)
+    }
+
+    fn give_back(&self, slot: usize) {
+        let _ = self.ask(Msg { op: OP_PUT, slot: slot as u32, ..Default::default() }, None);
+    }
+
+    fn turn(&self) -> Turn {
+        *self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+static REMOTE: OnceLock<Option<Remote>> = OnceLock::new();
+
+/// The ring method 22 uses here: this process's own, or the display process's over its socket (connected once; a
+/// process with neither has no panel copy).
+pub fn ring() -> Option<&'static dyn Ring> {
+    if let Some(local) = PANEL.get() {
+        return Some(local);
+    }
+    REMOTE.get_or_init(|| Remote::connect().ok()).as_ref().map(|r| r as &dyn Ring)
 }
 
 #[cfg(test)]
@@ -315,6 +644,45 @@ mod tests {
         assert!(!r.show(slot, acquire, 1), "not showing: dropped");
         let again: Vec<u64> = (0..PANEL_BUFFERS).map(|_| r.take().unwrap().1).collect();
         assert!(again.contains(&id), "the dropped flip's buffer came back");
+    }
+
+    #[test]
+    fn a_worker_takes_shows_and_puts_back_through_the_socket() {
+        let (r, _freed, _peer) = ring(w::DST_STRIDE);
+        let r = Arc::new(r.unwrap());
+        let mut sv = [-1i32; 2];
+        // SAFETY: two fresh fds.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: the pair just made.
+        let (server, client) = unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
+        let served = r.clone();
+        let t = std::thread::spawn(move || serve_connection(&served, server));
+        let remote = Remote::over(client);
+        let (slot, id, fd) = Ring::take_free(&remote).unwrap();
+        assert!(fd.as_raw_fd() >= 0);
+        assert_eq!(remote.turn(), Turn::Quarter);
+        Ring::give_back(&remote, slot);
+        let (slot2, id2, _) = Ring::take_free(&remote).unwrap();
+        assert_eq!((slot2, id2), (slot, id), "the buffer put back is the first free one again");
+        // A signalled fence: the not-showing scanout drops the flip and the buffer comes back.
+        // SAFETY: fresh fd.
+        let acquire = unsafe { OwnedFd::from_raw_fd(libc::eventfd(1, libc::EFD_CLOEXEC)) };
+        assert!(!Ring::flip(&remote, slot2, acquire, 1));
+        // A slot the worker does not hold is refused, which ends the connection.
+        let held = Ring::take_free(&remote).unwrap();
+        assert!(!Ring::flip(
+            &remote,
+            held.0 + 1,
+            unsafe { OwnedFd::from_raw_fd(libc::eventfd(1, libc::EFD_CLOEXEC)) },
+            1
+        ));
+        drop(remote);
+        t.join().unwrap();
+        let all: Vec<_> = (0..PANEL_BUFFERS).map(|_| PanelCopy::take(&r).unwrap()).collect();
+        assert_eq!(all.len(), PANEL_BUFFERS, "what the gone worker held came back");
     }
 
     #[test]

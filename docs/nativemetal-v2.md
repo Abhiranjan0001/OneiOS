@@ -881,3 +881,10 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   Tab S9's gralloc pads a linear 2560-pixel RGBA8 row to 11264 bytes and the copy was built for 10240; every frame
   went the old way (drags 43/73/75 fps, flings 64/47/81, as before), so the fallback works. The copy's words are now
   built for the 11264-byte rows (one pitch word changed).
+- Second boot (GPU host b69581232012): the ring was made, but in the display's process (`--scanout`); each
+  NativeAdreno client's session runs in a worker process of its own (`--native-adreno-worker`), which had no ring, so
+  the first method 22 answered "unsupported" and iKernel went the old way (drags 47/71/78, flings 66/63/52). The
+  display's process now serves its ring on the abstract socket `oneios-panel-copy` to other ikernel-gpuhost
+  processes only (the peer's /proc exe must match): a worker takes a free buffer (its dma-buf comes as SCM_RIGHTS,
+  already past its release fence), copies on its own KGSL context, and sends the copy's sync_file with the flip;
+  buffers a gone worker held are given back. 153 GPU host lib tests (1 new: the socket round trip).
