@@ -1009,3 +1009,14 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   hottest address 2% of it), backboardd's kernel time 9% (try_to_wake_up 28% of that, futex and unix-socket wakes,
   Samsung's DEFEX syscall hook 9%), iKernel's own code 4%, SpringBoard 8% in all. The late frames are CoreAnimation's
   CPU work on this port: no single V2 or iKernel path dominates.
+
+### Every program on V2 (`ikernel-native-adreno-apps=*`, 2026-12-24, booted on the Tab S9, pulls-p25-allv2)
+
+- The banded glass widget (the empty one beside the calendar) draws the same with every program on V2, the widget
+  renderer (`WidgetRenderer_Default`) and `WeatherWidget` included, as it does with them on Reims: its bands are in
+  the content it is given, not a fault of either GPU path. (The first two tries, p23 and p24, set the apps line by
+  hand; the boot script rewrites it, so they ran the default two apps. `APPS=1` in the script sets it.)
+- Not ready as a mode: the scanout's mean 45.2 fps with 31 of 63 seconds under 30 fps, and iOS's own screenshot
+  (power + volume up) comes out as tiled or compressed pixels read as rows, where the default session's screenshots
+  are correct with the compressed framebuffer on. The default (the compositor, Calculator and the wallpaper on V2)
+  stays.
