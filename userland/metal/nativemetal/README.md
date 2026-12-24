@@ -139,10 +139,7 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    `oneios-tool phone pull-log`.
 36. `0036-dispatch-log.patch`: `NATIVE_METAL_LOG_DISPATCH=1` logs each distinct compute dispatch (kernel, grid,
    threadgroup, non-uniform size) once a process to the unified log (`nm-dispatch`, up to 512).
-37. `0037-ios-gmem-1x.patch`: on iOS the A740's single-sample passes may use GMEM by default (the SYSMEM preference
-   was on): backboardd's GPU time over the same Tab S9 round fell from 190-195 ms to 132 ms with frames and
-   screenshots unchanged. `NATIVE_METAL_PREFER_SYSMEM_1X=1` brings the preference back.
-38. `0038-rot-shadow-tiled.patch`: with `NM_V2_ROT_SHADOW_TILED=1` the landscape shadow is a private TILE6_3 texture
+37. `0037-rot-shadow-tiled.patch`: with `NM_V2_ROT_SHADOW_TILED=1` the landscape shadow is a private TILE6_3 texture
    (never UBWC) instead of a linear IOSurface texture; the rotation log line names the shadow's layout (`lay=`).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
