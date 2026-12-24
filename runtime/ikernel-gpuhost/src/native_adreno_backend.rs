@@ -83,6 +83,11 @@ pub trait KgslBackend {
     fn retired_prefix(&self) -> Option<u64> {
         None
     }
+    /// The ready-backing pool's part of the summary line ([`crate::backing_pool`]); `None` without a pool or before
+    /// it was used.
+    fn backing_report(&self) -> Option<String> {
+        None
+    }
     fn timestamp(&self) -> io::Result<u64>;
     fn status(&self) -> BackendStatus;
 }
@@ -248,7 +253,14 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         }
         let stats = std::mem::take(&mut self.stats);
         self.stats_since = now;
-        (stats != SessionStats::default()).then(|| stats.summary(window.as_secs_f64()))
+        (stats != SessionStats::default()).then(|| {
+            let mut line = stats.summary(window.as_secs_f64());
+            if let Some(pool) = self.backend.backing_report() {
+                line.push_str("; ");
+                line.push_str(&pool);
+            }
+            line
+        })
     }
 
     pub fn backend(&self) -> &B {

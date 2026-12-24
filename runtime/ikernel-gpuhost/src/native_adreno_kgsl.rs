@@ -11,6 +11,7 @@ use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
+use crate::backing_pool::{self, BackingPool};
 use crate::native_adreno::{
     AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, Ib, ABI_VERSION, DEVICE_CLIENT_IOVA,
     ENTRY_BYTES, FLEX_HEADER_BYTES, MANIFEST_FLAG_COMPLETE, MANIFEST_FLAG_HAS_MANIFEST, PAGE_BYTES, PARAMS_HOST_IMPORT,
@@ -240,6 +241,8 @@ struct PendingFree {
     ptr: Option<*mut c_void>,
     bytes: usize,
     gpuaddr: Option<u64>,
+    /// The CPU backing, closed after the mapping so that its pages go on the pool's thread ([`BackingPool::discard`]).
+    backing: Option<OwnedFd>,
     /// (context, timestamp): the latest submission of each context at the free.
     waits: Vec<(u32, u32)>,
 }
@@ -477,6 +480,9 @@ pub struct RealKgslBackend {
     /// Freed buffers waiting for the GPU work that may still name them ([`PendingFree`]), and their bytes.
     pending_frees: Vec<PendingFree>,
     pending_bytes: usize,
+    /// Filled CPU backings made ahead for the sizes the client allocates ([`BackingPool`]); `None` with
+    /// `IKERNEL_GPU_BACKING_POOL=0` or when its thread could not start.
+    pool: Option<BackingPool>,
 }
 
 // SAFETY: the host IBs' mappings are this backend's alone, used through &mut self.
@@ -567,6 +573,7 @@ impl RealKgslBackend {
             next_host_ib: 0,
             pending_frees: Vec::new(),
             pending_bytes: 0,
+            pool: start_backing_pool(),
         };
         Ok((backend, u64::from(default_ctx)))
     }
@@ -657,6 +664,14 @@ impl RealKgslBackend {
         Ok(true)
     }
 
+    /// Closes a freed buffer's CPU backing on the pool's thread when there is one: with the mapping gone it is the
+    /// last reference, and closing it frees every page (p55: about 12% of the client thread's time in a drag).
+    fn discard_backing(&self, backing: Option<OwnedFd>) {
+        if let (Some(fd), Some(pool)) = (backing, self.pool.as_ref()) {
+            pool.discard(fd);
+        }
+    }
+
     /// Frees a held buffer's GPU object and its host mapping.
     fn finish_free(&mut self, p: PendingFree) -> io::Result<()> {
         self.pending_bytes -= p.bytes;
@@ -665,6 +680,7 @@ impl RealKgslBackend {
             // SAFETY: the mapping of the freed BO, owned by this entry alone.
             unsafe { libc::munmap(ptr, p.bytes) };
         }
+        self.discard_backing(p.backing);
         freed
     }
 
@@ -777,7 +793,40 @@ fn alloc_system_dmabuf(bytes: u64) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(alloc.fd as RawFd) })
 }
 
+/// The backing size of a buffer of `bytes` while the pool is on: from [`backing_pool::MIN_BYTES`] up, a size class
+/// one eighth of the next power of two apart (up to a quarter more just past a power of two, an eighth near the
+/// next), so buffers of nearby sizes share ready backings.
+/// p54 (2026-12-25): backboardd asks for a new size on nearly every frame of a Notification Centre pull (22.6,
+/// 23.9, 25.1 ... 31.4 MiB as the sheet grows), which exact sizes never matched. The client maps the larger
+/// backing (it takes any view at least its size); the GPU mapping stays the buffer's own size, and a backing made on
+/// the spot leaves its tail unallocated.
+fn backing_class(bytes: u64) -> u64 {
+    let b = bytes.next_multiple_of(CPU_MAP_PAGE);
+    if b < backing_pool::MIN_BYTES {
+        return b;
+    }
+    b.next_multiple_of((b.next_power_of_two() / 8).max(CPU_MAP_PAGE))
+}
+
+/// The ready-backing pool, unless `IKERNEL_GPU_BACKING_POOL=0`.
+fn start_backing_pool() -> Option<BackingPool> {
+    if std::env::var_os("IKERNEL_GPU_BACKING_POOL").is_some_and(|v| v == "0") {
+        return None;
+    }
+    BackingPool::new(Box::new(make_filled_cpu_backing)).ok()
+}
+
+/// A CPU backing with all its pages already allocated and zeroed (one `fallocate`), for [`BackingPool`]: KGSL's
+/// import then pins pages that are there instead of faulting each one in.
+fn make_filled_cpu_backing(bytes: u64) -> io::Result<OwnedFd> {
+    make_backing(bytes, true)
+}
+
 fn make_cpu_backing(bytes: u64) -> io::Result<OwnedFd> {
+    make_backing(bytes, false)
+}
+
+fn make_backing(bytes: u64, fill: bool) -> io::Result<OwnedFd> {
     // SAFETY: Valid memfd flags and static C string.
     let fd = unsafe {
         libc::syscall(
@@ -794,6 +843,7 @@ fn make_cpu_backing(bytes: u64) -> io::Result<OwnedFd> {
     // SAFETY: fd is owned. Size seals prevent either process changing the pages pinned by KGSL.
     let ok = unsafe {
         libc::ftruncate(fd.as_raw_fd(), bytes as libc::off_t) == 0
+            && (!fill || libc::fallocate(fd.as_raw_fd(), 0, 0, bytes as libc::off_t) == 0)
             && libc::fcntl(
                 fd.as_raw_fd(),
                 libc::F_ADD_SEALS,
@@ -1218,8 +1268,14 @@ impl KgslBackend for RealKgslBackend {
         if req.contiguous != 0 {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "CPU backing cannot promise contiguous pages"));
         }
-        let backing_bytes = req.bytes.next_multiple_of(CPU_MAP_PAGE);
-        let backing = make_cpu_backing(backing_bytes)?;
+        let backing_bytes = match self.pool {
+            Some(_) => backing_class(req.bytes),
+            None => req.bytes.next_multiple_of(CPU_MAP_PAGE),
+        };
+        let backing = match self.pool.as_ref().and_then(|pool| pool.take(backing_bytes)) {
+            Some(ready) => ready,
+            None => make_cpu_backing(backing_bytes)?,
+        };
         let handle = self.next_handle;
         self.next_handle += 1;
         self.bos.insert(
@@ -1360,6 +1416,7 @@ impl KgslBackend for RealKgslBackend {
                 ptr: bo.mapped_ptr,
                 bytes: bo.mmapsize,
                 gpuaddr: bo.gpuaddr,
+                backing: bo.backing,
                 waits,
             });
             return self.reap_frees(None);
@@ -1369,6 +1426,7 @@ impl KgslBackend for RealKgslBackend {
             // SAFETY: Matching mmap owned by the removed BO.
             unsafe { libc::munmap(ptr, bo.mmapsize) };
         }
+        self.discard_backing(bo.backing);
         Ok(())
     }
 
@@ -1505,6 +1563,14 @@ impl KgslBackend for RealKgslBackend {
         Some(self.retired_prefix)
     }
 
+    fn backing_report(&self) -> Option<String> {
+        let pool = self.pool.as_ref()?;
+        let (taken, missed) = pool.counts();
+        (taken + missed != 0).then(|| {
+            format!("ready backings {taken} taken, {missed} made on the spot (session), kept: {}", pool.sizes())
+        })
+    }
+
     fn timestamp(&self) -> io::Result<u64> {
         let mut ts = 0u64;
         let source = KGSL_CALIBRATED_TIME_DOMAIN_DEVICE;
@@ -1574,6 +1640,24 @@ impl Drop for RealKgslBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_backings_come_in_size_classes() {
+        const MIB: u64 = 1 << 20;
+        // Small ones keep their own (16 KiB-rounded) size.
+        assert_eq!(backing_class(1), CPU_MAP_PAGE);
+        assert_eq!(backing_class(MIB - CPU_MAP_PAGE), MIB - CPU_MAP_PAGE);
+        // p54's Notification Centre sizes fall into three classes.
+        let sizes = [22.6, 23.9, 25.1, 26.4, 27.6, 28.9, 30.1, 31.4].map(|m: f64| (m * MIB as f64) as u64);
+        let classes: BTreeSet<u64> = sizes.iter().map(|&b| backing_class(b)).collect();
+        assert_eq!(classes, BTreeSet::from([24 * MIB, 28 * MIB, 32 * MIB]));
+        for b in sizes.iter().copied().chain([MIB, 3 * MIB + 1, 100 * MIB]) {
+            let c = backing_class(b);
+            assert!(c >= b && c % CPU_MAP_PAGE == 0, "{b} -> {c}");
+            assert!(c - b < b / 4, "less than a quarter more: {b} -> {c}");
+        }
+        assert_eq!(backing_class(32 * MIB), 32 * MIB, "a power of two is its own class");
+    }
 
     #[test]
     fn the_copy_is_timed_with_the_packets_v2_emits() {

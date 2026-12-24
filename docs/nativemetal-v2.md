@@ -1212,3 +1212,24 @@ trail.
   Mach wakes are already batched after the lock and skipped with no waiter (`ipc.rs` `WakeBatch`). At a few
   microseconds per wake this is about 1-2% of a core and well under a millisecond of latency per frame: not where
   the slow frames come from, so iKernel's messaging is left as it is.
+- Fresh GPU buffers no longer fault in their pages on the frame path (2026-12-25, booted on the Tab S9, p52-p56).
+  A call-graph profile of the GPU host over a landscape Notification Centre drag (`simpleperf record -p` on the
+  host, split by thread with `--comms`) put about half of the thread serving backboardd in
+  `kgsl_ioctl_gpuobj_import`: each buffer is a fresh memfd, and KGSL's import (`get_user_pages`) allocated and
+  zeroed every 16 KiB page one fault at a time; freeing a buffer then freed all its pages again in the delayed
+  `munmap` (about 12%). backboardd allocates about 25 buffers of 1 MiB or more a second while a sheet moves, a new
+  size on nearly every frame (22.6, 23.9, 25.1 ... 31.4 MiB). Changes in `runtime/ikernel-gpuhost`:
+  `src/backing_pool.rs` keeps fresh memfds of the sizes asked for lately ready, filled with one `fallocate` on a
+  thread of its own (`backing-pool`): never a freed buffer's memory, as many of a size as were asked for in the last
+  second (at most 6, 8 sizes, 160 MiB in all), everything given back after 10 s without a buffer. Buffers of 1 MiB
+  or more round up to size classes an eighth of the next power of two apart (`backing_class`, so those eight sizes
+  are three classes); the CPU view the client maps is the larger backing, the GPU mapping stays the buffer's size.
+  A freed buffer keeps its memfd open until its mapping is gone, then the pool's thread closes it, so its pages are
+  freed there. `IKERNEL_GPU_BACKING_POOL=0` turns it all off (exact sizes, made on the spot). The client's summary
+  line now ends `ready backings N taken, M made on the spot (session), kept: 32.0 MiB x3, ...`. Results: ready
+  backings for 23% of the large buffers with exact sizes (p53), 32% with per-second counts (p54), 63-68% with size
+  classes (p55, p56); `munmap` on the client thread 12% -> 3.4%, the page freeing (`shmem_evict_inode`) now on
+  `backing-pool`. Gestures unchanged at 105-120 fps (p56: portrait drags 111/115/116, landscape 110/118/111), 0
+  errors, 0 host refusals, battery 29.8 C. Still on the frame path: the import of the 32-37% of buffers that found
+  none ready (the steady demand passes the 160 MiB cap), and the import's per-page pinning itself. The real fix is
+  in V2: it allocates these transient textures afresh on every gesture.
