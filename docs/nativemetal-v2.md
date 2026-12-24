@@ -920,3 +920,9 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
     flings 93/71/57, within the run-to-run spread; no GPU faults. Profiles from mid-drag still show the 6-tile linear
     passes (17 and 12 draws, 1.8 and 1.1 ms) as plain GMEM, so one of the emitter's VSC conditions still refuses them.
     Their floor is the full-frame load and store (16 MiB each way, about what the 1 ms panel copy moves). Stays off.
+  - Patch 0046's profile (`novsc=N`), booted: in backboardd's drag frames every GMEM pass is one tile (`novsc=2`)
+    but one, the 6-tile framebuffer-fetch pass (`novsc=4`: FB-fetch binning was A750-only). Patch 0047 lets it bin
+    (`NATIVE_METAL_A740_FB_VSC=1` with `NATIVE_METAL_DISABLE_HW_VSC=0`): booted, the pass ran as GMEM+VSC with no GPU
+    faults, but took the same time (12 draws: 1.09 ms, was 1.11; 9 draws 0.88 ms) and gestures were within the
+    spread (drags 48/81/87, flings 66/91/73). The pass is bound by its full-frame load and store, so 0047 stays opt-in.
+    The remaining large cost is bandwidth: two full-frame linear load+store passes and the copy, about 3 ms a frame.
