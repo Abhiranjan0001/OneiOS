@@ -699,6 +699,24 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
             write_launchd_doc(&cache, current)?;
         }
     }
+    remove_legacy_cell_data_job(&cache)?;
+    Ok(())
+}
+
+fn remove_legacy_cell_data_job(cache: &Path) -> Result<()> {
+    let raw = match read_file(cache) {
+        Ok(raw) => raw,
+        Err(err) if err.is_not_exist() => return Ok(()),
+        Err(err) => return Err(err.wrap("read launchd.plist")),
+    };
+    let mut doc = parse_launchd_doc(&raw)?;
+    let jobs = doc
+        .get_mut("LaunchDaemons")
+        .and_then(Value::as_dictionary_mut)
+        .ok_or_else(|| errorf!("launchd.plist has no LaunchDaemons"))?;
+    if jobs.remove("/System/Library/LaunchDaemons/dev.oneios.cell-data.plist").is_some() {
+        write_launchd_doc(cache, doc)?;
+    }
     Ok(())
 }
 
@@ -1762,6 +1780,26 @@ mod tests {
         assert_eq!(after, before, "the cache was written again");
     }
 
+    #[test]
+    fn restore_pruned_jobs_removes_legacy_cell_data_job_from_existing_root() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let cache = root.join("System/Library/xpc/launchd.plist");
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let legacy = dict([("Label", s("dev.oneios.cell-data"))]);
+        write_plist(
+            &cache,
+            &dict([("LaunchDaemons", dict([("/System/Library/LaunchDaemons/dev.oneios.cell-data.plist", legacy)]))]),
+        )
+        .unwrap();
+
+        restore_pruned_jobs(root, false).unwrap();
+        let doc = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+        assert!(!doc["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap()
+            .contains_key("/System/Library/LaunchDaemons/dev.oneios.cell-data.plist"));
+    }
     #[test]
     fn test_ensure_own_jobs_no_cache() {
         let dir = TempDir::new();

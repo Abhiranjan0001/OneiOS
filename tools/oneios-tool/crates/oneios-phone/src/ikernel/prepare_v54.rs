@@ -7,7 +7,7 @@ pub(super) mod storage;
 pub(super) mod upgrade;
 use repair::{refuse_live_repair, repair_firmware};
 
-use super::{enrich_identity_file, load_sync_identity_profile, sync_native_cellular, Adb};
+use super::{enrich_identity_file, load_sync_identity_profile, Adb};
 use crate::adb::STAGE;
 use anyhow::{ensure, Context, Result};
 use oneios_fwprep::{install, launchd, registry};
@@ -321,8 +321,9 @@ fn configure(root: &Path, config: &str) -> Result<()> {
     let reg = registry::build_registry_with_identity(&dt, true, &profile);
     fs::write(dir.join("registry.bin"), registry::serialize_registry(&registry::node_value(&reg)))?;
     enrich_identity_file(&dir.join("identity"), &profile)?;
-    launchd::sync_ikernel_daemons(root, sync_native_cellular(config)?)
-        .map_err(|e| anyhow::anyhow!("native daemons: {e}"))?;
+    let native_cellular =
+        crate::ikernel::sync_native_cellular_for_host(config, crate::ikernel::current_s26_ultra_host_match())?;
+    launchd::sync_ikernel_daemons(root, native_cellular).map_err(|e| anyhow::anyhow!("native daemons: {e}"))?;
     Ok(())
 }
 
