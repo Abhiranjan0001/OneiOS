@@ -147,7 +147,7 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    Tab S9 (land-physfrag): the widgets' corners match Reims (mean diff 0.3-0.5, were 10-19).
 39. `0039-cpuprof-commit-waits.patch`: the CPU profiler (touch `/tmp/nm_cpuprof_trigger_<pid>`, dump in
    `/tmp/nm_cpuprof_dump_<pid>.txt`) also times, per frame, the split segments commit waits on and its device-idle waits
-   (`COMMIT_WAIT` line). Costs nothing unless triggered.
+   and the fence waits at the end of commit (`COMMIT_WAIT` line). Costs nothing unless triggered.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
