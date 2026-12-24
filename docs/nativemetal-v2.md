@@ -1068,3 +1068,7 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   103-104, flings 102-110), but only the left 1600 columns were drawn: the pass kept CoreAnimation's landscape render
   area (`renderTargetWidth/Height`), so it covered 1600x1600. Patch 0054 turns the render area, 0055 makes TURN_B the
   default. Still opt-in.
+- Booted 0055 (pulls-p34-direct-area, `NM_V2_ROT_DIRECT=1`): the landscape panel capture matches the shadow path's
+  (Home Screen, widgets, dock), and landscape Control Centre draws its glass right (`panel-rot-cc`). Landscape
+  Notification Centre drags 63/114/110 fps, flings 112/114/111 (27-45 and 45-60 with the copies); portrait on the same
+  boot drags 77/108/111, flings 115/110/106. Patch 0056 makes it the default; `NM_V2_ROT_DIRECT=0` is the off switch.

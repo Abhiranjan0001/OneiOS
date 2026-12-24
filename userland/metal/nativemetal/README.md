@@ -209,6 +209,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 54. `0054-rot-direct-render-area.patch`: a turned landscape pass takes its render area (`renderTargetWidth/Height`)
    turned too; left landscape, the pass covered only 1600x1600 and the rest of the screen was never drawn.
 55. `0055-rot-direct-turn-b.patch`: the A2D turn 3 maps to `TURN_B` (booted: `TURN_A` drew landscape upside down).
+56. `0056-rot-direct-default.patch`: landscape passes are drawn turned into the panel surface by default (0053-0055,
+   booted on the Tab S9); `NM_V2_ROT_DIRECT=0` turns it off.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

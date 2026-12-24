@@ -1,0 +1,38 @@
+From 2d3f5a76ac717d2ef15409e4c8188bfc62f8b141 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 22:50:52 +0530
+Subject: [PATCH] metal: landscape passes drawn turned into the panel surface
+ by default
+
+Booted on the Tab S9 (pulls-p34-direct-area): the landscape Home Screen and Control Centre draw as with the shadow
+copies, Notification Centre drags 110-114 fps and flings 111-114 (27-45 and 45-60 with the copies), portrait
+unchanged. Off with NM_V2_ROT_DIRECT=0.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 88d5c24..7806f5c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -39005,7 +39005,7 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
+     }
+ }
+ 
+-// NM_V2_ROT_DIRECT=1 (off by default): a render pass into a landscape shadow draws straight into the portrait panel
++// On unless NM_V2_ROT_DIRECT=0 (booted on the Tab S9, pulls-p34-direct-area): a render pass into a landscape shadow draws straight into the portrait panel
+ // surface under it, with the pipeline's vertex position turned a quarter (and the fragment position turned back)
+ // and the viewport and scissor turned; the shadow is brought up to date from the surface only when a blit reads it.
+ // No full-screen turned copy per sampling pass and none at the end of the frame (the Tab S9 in landscape:
+@@ -39013,7 +39013,7 @@ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDesc
+ static BOOL nm_v2_rot_direct_on(void) {
+     static const BOOL on = []() -> BOOL {
+         const char *e = getenv("NM_V2_ROT_DIRECT");
+-        return e && e[0] == '1';
++        return !(e && e[0] == '0');
+     }();
+     return on;
+ }
+-- 
+2.56.1.windows.2
+
