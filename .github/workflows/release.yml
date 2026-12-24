@@ -485,50 +485,6 @@ jobs:
           sha256sum --strict -c oneios-tool.sha256
           chmod 0755 oneios-tool
           printf 'ONEIOS_TOOL=%s\n' "$RUNNER_TEMP/ci-linux-oneios-tool/oneios-tool" >> "$GITHUB_ENV"
-      - name: Restore cached Linux ld64 + libtapi iOS toolchain
-        id: ld64-cache
-        if: steps.xcode.outputs.used != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: out/ios-toolchain
-          key: ci-ios-toolchain-ld64-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
-      - name: Install Linux iOS cross-compile prerequisites
-        if: steps.xcode.outputs.used != 'true'
-        run: |
-          set -euo pipefail
-          . scripts/ios/clang-linux.sh
-          cc=
-          for cand in "${IOS_CLANG:-}" clang-21 clang-20 clang-19 /usr/bin/clang clang; do
-            [ -n "$cand" ] || continue
-            if command -v "$cand" >/dev/null 2>&1 && ios_clang_supports_guest "$cand"; then
-              cc=$(command -v "$cand")
-              break
-            fi
-          done
-          need_pkgs=()
-          if [ -z "$cc" ]; then
-            need_pkgs+=(clang-19)
-          fi
-          if [ ! -x out/ios-toolchain/cctools/bin/ld ]; then
-            need_pkgs+=(clang lld cmake ninja-build patchelf libssl-dev uuid-dev libxml2-dev libdispatch-dev pkg-config autoconf automake libtool zstd)
-          fi
-          if [ "${#need_pkgs[@]}" -gt 0 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends "${need_pkgs[@]}"
-          fi
-          if [ -z "$cc" ]; then
-            for cand in clang-21 clang-20 clang-19 /usr/bin/clang clang; do
-              if command -v "$cand" >/dev/null 2>&1 && ios_clang_supports_guest "$cand"; then
-                cc=$(command -v "$cand")
-                break
-              fi
-            done
-          fi
-          [ -n "$cc" ] || { echo "::error::No Linux clang with arm64e-apple-ios27.0 and -fno-objc-msgsend-selector-stubs support was found."; exit 1; }
-          printf 'IOS_CLANG=%s\n' "$cc" >> "$GITHUB_ENV"
-      - name: Build Apple ld64 with libtapi for Linux on cache miss
-        if: steps.xcode.outputs.used != 'true' && steps.ld64-cache.outputs.cache-hit != 'true'
-        run: scripts/setup/ios-toolchain.sh --ld
       - name: Locate or fetch the Linux iPhoneOS SDK
         if: steps.xcode.outputs.used != 'true'
         env:
@@ -579,6 +535,50 @@ jobs:
             exit 1
           fi
           printf 'IOS_SDK=%s\nIOS_TBD=%s\n' "$sdk" "$RUNNER_TEMP/no-ios-tbd" >> "$GITHUB_ENV"
+      - name: Restore cached Linux ld64 + libtapi iOS toolchain
+        id: ld64-cache
+        if: steps.xcode.outputs.used != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/ios-toolchain
+          key: ci-ios-toolchain-ld64-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
+      - name: Install Linux iOS cross-compile prerequisites
+        if: steps.xcode.outputs.used != 'true'
+        run: |
+          set -euo pipefail
+          . scripts/ios/clang-linux.sh
+          cc=
+          for cand in "${IOS_CLANG:-}" clang-21 clang-20 clang-19 /usr/bin/clang clang; do
+            [ -n "$cand" ] || continue
+            if command -v "$cand" >/dev/null 2>&1 && ios_clang_supports_guest "$cand"; then
+              cc=$(command -v "$cand")
+              break
+            fi
+          done
+          need_pkgs=()
+          if [ -z "$cc" ]; then
+            need_pkgs+=(clang-19)
+          fi
+          if [ ! -x out/ios-toolchain/cctools/bin/ld ]; then
+            need_pkgs+=(clang lld cmake ninja-build patchelf libssl-dev uuid-dev libxml2-dev libblocksruntime-dev pkg-config autoconf automake libtool zstd)
+          fi
+          if [ "${#need_pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${need_pkgs[@]}"
+          fi
+          if [ -z "$cc" ]; then
+            for cand in clang-21 clang-20 clang-19 /usr/bin/clang clang; do
+              if command -v "$cand" >/dev/null 2>&1 && ios_clang_supports_guest "$cand"; then
+                cc=$(command -v "$cand")
+                break
+              fi
+            done
+          fi
+          [ -n "$cc" ] || { echo "::error::No Linux clang with arm64e-apple-ios27.0 and -fno-objc-msgsend-selector-stubs support was found."; exit 1; }
+          printf 'IOS_CLANG=%s\n' "$cc" >> "$GITHUB_ENV"
+      - name: Build Apple ld64 with libtapi for Linux on cache miss
+        if: steps.xcode.outputs.used != 'true' && steps.ld64-cache.outputs.cache-hit != 'true'
+        run: scripts/setup/ios-toolchain.sh --ld
       - name: Cross-compile and verify the signed arm64e Reims guest on Linux
         if: steps.xcode.outputs.used != 'true'
         run: |

@@ -50,9 +50,10 @@ $(pin_rows "$PINS_TOOLCHAIN")
 ROWS
   local cpp="" ld="-Wl,-rpath,$PREFIX/lib"
   if ! [ -e /usr/include/dispatch/dispatch.h ]; then
-    for d in /usr/lib/swift /usr/lib/swift/usr/lib/swift; do
+    for d in /usr/lib/swift /usr/lib/swift/usr/lib/swift /usr/share/swift/usr/lib/swift; do
       if [ -e "$d/dispatch/dispatch.h" ]; then
         lib=$(dirname "$(ldconfig -p | awk '/libdispatch.so / && !seen {print $NF; seen = 1}')")
+        [ -n "$lib" ] || lib="$d/linux"
         cpp="-I$d -I$d/Block"; ld="$ld -L$lib -Wl,-rpath,$lib"
         break
       fi
