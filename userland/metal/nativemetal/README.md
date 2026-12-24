@@ -168,6 +168,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    with an empty string, so it could never be turned on there. Opt-in: booted on the Tab S9 (r0050) the option was set
    (`CA_FORCE_TRIPLE_BUFFERED_LATENCY set (option 203)`) but CA kept two framebuffers (IOSurfaces 6 and 7), and drags
    ran 70-85 fps with it against 74-79 without (live A/B through `/tmp/nm_disable_triple_buf`).
+44. `0044-a740-linear-heavy-gmem-adapt.patch`: the same timed GMEM promotion for heavy linear passes that do not read
+   the framebuffer (one linear load+store color attachment, 2M pixels or more, 2-12 tiles, 2-32 draws, no scissor or
+   indirect draw), which the early A740 sysmem rule sent to sysmem untimed: CoreAnimation's first pass of a frame
+   layers 6-8 full-screen draws and took 2.1-2.3 ms there. Same switch as 0041.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

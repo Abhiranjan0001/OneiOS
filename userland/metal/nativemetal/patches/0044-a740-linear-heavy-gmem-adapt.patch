@@ -1,0 +1,93 @@
+From 2d318489c235c8d68ed0d3dc9fe5a4411daffe96 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 13:59:20 +0530
+Subject: [PATCH] pm4-a740: timed GMEM promotion for heavy LINEAR passes
+ without FB fetch on A740
+
+CoreAnimation's first pass of a frame layers 6-8 full-screen draws over
+the 1600x2560 scanout surface: 2.1-2.3 ms in SYSMEM. The early A740
+SYSMEM rule now gives such passes (1 LINEAR load+store color, >=2M px,
+2..12 tiles, 2..32 draws, no scissor or indirect draw) the same timed
+probe as the FB-fetch candidates: >=1.6 ms in SYSMEM keeps that pass
+signature in GMEM.
+---
+ cpp/pm4-a740/src/emitter.cpp | 63 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 62 insertions(+), 1 deletion(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index bd83ac2..59ec90d 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4420,7 +4420,68 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                      (early_draw_count == 0u && !facts.has_pipe_bind &&
+                                       (rp.color_count >= 2u || rp.has_depth_stencil ||
+                                        has_tiled_or_ubwc || has_stored_linear_color)));
+-                                if (((is_a750_chip &&
++                                // A740 timed promotion for heavy LINEAR passes without FB fetch (the FB-fetch
++                                // ones are timed after tile planning): CoreAnimation's first pass of a frame
++                                // layers 6-8 full-screen draws over the 1600x2560 scanout surface, 2.1-2.3 ms
++                                // in SYSMEM (each overlapping draw reads and writes 16 MiB) against about one
++                                // tile load + store in GMEM. Same probe, threshold and opt-out
++                                // (NATIVE_METAL_DISABLE_A740_LINEAR_FB_GMEM=1) as the FB-fetch candidates.
++                                bool a740_linear_heavy_keep_gmem = false;
++                                {
++                                    static const bool sDisableA740LinearGmem = []() {
++                                        const char *e = getenv("NATIVE_METAL_DISABLE_A740_LINEAR_FB_GMEM");
++                                        return e && e[0] != '\0' && e[0] != '0';
++                                    }();
++                                    const uint64_t px = static_cast<uint64_t>(rp.render_width) *
++                                                        static_cast<uint64_t>(rp.render_height);
++                                    const bool linear_heavy_candidate =
++                                        !sDisableA740LinearGmem && a740_prefer_sysmem_1x &&
++                                        !rp.has_depth_stencil && rp.color_count == 1u &&
++                                        rp.colors[0].layout == NM_LAYOUT_LINEAR &&
++                                        rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
++                                        rp.colors[0].store_action == NM_STORE_ACTION_STORE &&
++                                        rp.colors[0].va != 0ULL && px >= 2000000ULL &&
++                                        plan.total_tiles > 1u && plan.total_tiles <= 12u &&
++                                        early_draw_count >= 2u && early_draw_count <= 32u &&
++                                        !has_indirect_draw && !has_scissor_cmd;
++                                    if (linear_heavy_candidate) {
++                                        g_fb_adapt_active_any.store(1u, std::memory_order_relaxed);
++                                        t_fb_adapt.saw_candidate = 1u;
++                                        uint64_t first_fs_va = 0ULL;
++                                        for (uint32_t j = ci + 1u; j < facts.end; ++j) {
++                                            const auto &bc = commands[j];
++                                            if (bc.opcode == NM_CMD_BIND_RENDER_PIPELINE &&
++                                                bc.payload_bytes >= sizeof(NmRenderPipelinePayload)) {
++                                                NmRenderPipelinePayload bpl{};
++                                                std::memcpy(&bpl,
++                                                            batch_bytes + hdr.payload_offset + bc.payload_offset,
++                                                            sizeof(bpl));
++                                                if (bpl.fs_va != 0ULL) {
++                                                    first_fs_va = bpl.fs_va;
++                                                    break;
++                                                }
++                                            }
++                                        }
++                                        uint64_t sig = 14695981039346656037ULL;
++                                        auto mix64 = [&](uint64_t v) {
++                                            sig ^= v;
++                                            sig *= 1099511628211ULL;
++                                        };
++                                        mix64((static_cast<uint64_t>(rp.render_width) << 32u) | rp.render_height);
++                                        mix64(first_fs_va);
++                                        mix64(0x6e6f2d6662ULL); // "no-fb": never equal to an FB-fetch signature
++                                        mix64(0x9e3779b97f4a7c15ULL + t_fb_adapt.candidate_ordinal++);
++                                        if (sig == 0ULL) sig = 1ULL;
++                                        if (fb_adapt_has_sig(t_fb_adapt.promote_sigs, t_fb_adapt.promote_count, sig)) {
++                                            a740_linear_heavy_keep_gmem = true;
++                                        } else {
++                                            pending_fb_probe_sig = sig;
++                                        }
++                                    }
++                                }
++                                if (a740_linear_heavy_keep_gmem) {
++                                    // Promoted: leave it in GMEM.
++                                } else if (((is_a750_chip &&
+                                       (has_tiled_or_ubwc || plan.total_tiles > 1u || small_1tile_linear_2d)) ||
+                                      (a740_prefer_sysmem_1x &&
+                                       (has_tiled_or_ubwc || plan.total_tiles > 1u))) &&
+-- 
+2.56.1.windows.2
+
