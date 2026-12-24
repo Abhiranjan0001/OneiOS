@@ -1,0 +1,58 @@
+From 879acd057cc9993874d0ee1d94d9f369cdcfde5a Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 13:11:11 +0530
+Subject: [PATCH] pm4-a740: timed GMEM promotion for heavy LINEAR FB-fetch
+ passes on A740
+
+SYSMEM FB-fetch draws on A740 run with the single-primitive flush, so
+overlapping primitives on a large LINEAR scanout surface serialize with
+or without an in-pass barrier (CoreAnimation 1600x2560 glass passes:
+1.0-4.6 ms in SYSMEM, 0.8-1.9 ms in 6-tile GMEM). Use the existing timed
+probe (>=1.6 ms in SYSMEM promotes that pass signature to GMEM) on A740
+too, without the A750 barrier requirement.
+NATIVE_METAL_DISABLE_A740_LINEAR_FB_GMEM=1 turns it off.
+---
+ cpp/pm4-a740/src/emitter.cpp | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 5d84bc9..489b971 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5667,9 +5667,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             //   multi-barrier LINEAR FB-fetch passes in on-chip 3 MiB GMEM (with scissor
+                             //   tile clipping) executes all overlapping FB-fetch draws in SRAM with zero
+                             //   CCU_CLEAN_COLOR and only 1x tile load + 1x tile store (~6x less DRAM BW).
++                            // Adreno 740: SYSMEM FB-fetch draws run with the single-primitive flush
++                            // (raster order, see emit of GRAS_SC_CNTL), so overlapping primitives on a
++                            // large LINEAR scanout surface serialize whether or not the pass has a
++                            // barrier: CoreAnimation's 1600x2560 glass passes measured 1.0-4.6 ms in
++                            // SYSMEM against 0.8-1.9 ms in 6-tile GMEM. The same timed probe decides
++                            // per pass signature (>=1.6 ms in SYSMEM -> GMEM), without the barrier
++                            // requirement. Opt out with NATIVE_METAL_DISABLE_A740_LINEAR_FB_GMEM=1.
++                            static const bool sDisableA740LinearFbGmem = []() {
++                                const char *e = getenv("NATIVE_METAL_DISABLE_A740_LINEAR_FB_GMEM");
++                                return e && e[0] != '\0' && e[0] != '0';
++                            }();
++                            const bool linear_fb_chip_ok =
++                                (limits.chip_id == NM_ADRENO750_CHIP_ID && !sDisableA750LinearFbGmem &&
++                                 fb_fetch_barrier_count >= 1u) ||
++                                (limits.chip_id == NM_ADRENO740_CHIP_ID && !sDisableA740LinearFbGmem);
+                             const bool a750_linear_fb_candidate =
+-                                !sDisableA750LinearFbGmem &&
+-                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
++                                linear_fb_chip_ok &&
+                                 ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
+                                 !rp.has_depth_stencil &&
+                                 (rp.color_count == 1u) &&
+@@ -5677,7 +5691,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 fb_has_loaded_color &&
+                                 (fb_rp_pixels >= 2000000ULL) &&
+                                 (gmem_active_tiles <= 12u) &&
+-                                (fb_fetch_barrier_count >= 1u) &&
+                                 (pass_draw_count <= 32u);
+                             bool a750_linear_heavy_fb_keep_gmem = false;
+                             if (a750_linear_fb_candidate) {
+-- 
+2.56.1.windows.2
+

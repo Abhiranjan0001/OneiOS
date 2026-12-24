@@ -154,6 +154,11 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    this process's last submission writing it before the host copies it to the panel (runtime/ikernel `iokit.rs`
    `swap_end`/`present`, `native_adreno.rs` `last_write`). `NM_V2_DISPLAY_CAPTURE_SYNC=1` keeps the wait. Needs the
    iKernel of the same commit; with an older iKernel no surface is tagged and nothing changes.
+41. `0041-a740-linear-fb-gmem-adapt.patch`: the emitter's timed GMEM promotion for heavy LINEAR framebuffer-fetch passes
+   (a pass signature timed at 1.6 ms or more in sysmem runs in GMEM for the next 120 submits) also runs on Adreno 740,
+   without the A750 rule that the pass have a framebuffer-fetch barrier: on A740 sysmem fetching draws run with the
+   single-primitive flush, and CoreAnimation's 1600x2560 glass passes took 1.0-4.6 ms there against 0.8-1.9 ms in
+   6-tile GMEM. `NATIVE_METAL_DISABLE_A740_LINEAR_FB_GMEM=1` turns it off.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
