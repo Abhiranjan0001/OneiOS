@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **App pin: OneOS [#42](https://github.com/akshaynexus/OneOS/pull/42) ([`89ae8d51`](https://github.com/akshaynexus/OneOS/commit/89ae8d51b8d0eb28aa3c08265294b39344fd1cf0)), with #41's iKernel GPU engine picker.** Update the kernel lists the staged runtime's `kernel/<build>/xnu.macho` from disk. A stale app cache said runtime 0.1.114 had no 24C69 kernel; that runtime ships `kernel/24C69/xnu.macho` and lists it under `kernels` ([#525](https://github.com/akshaynexus/OneiOS/issues/525), [#526](https://github.com/akshaynexus/OneiOS/issues/526), tracker reports 94, 95). Read-only status tasks no longer block iOS storage as "another task is in progress" ([#492](https://github.com/akshaynexus/OneiOS/issues/492), report 77). Not yet checked on those phones.
+- **App pin: OneOS [#43](https://github.com/akshaynexus/OneOS/pull/43) ([`930401d5`](https://github.com/akshaynexus/OneOS/commit/930401d5ae8dbc649b14cffe2739d901aa2290ad)), with [#42](https://github.com/akshaynexus/OneOS/pull/42) and #41's iKernel GPU engine picker.** #43 fixes a race in the oneios-tool stand-in that failed `OneiosToolSessionTest` on slow CI runners (test only). Update the kernel lists the staged runtime's `kernel/<build>/xnu.macho` from disk. A stale app cache said runtime 0.1.114 had no 24C69 kernel; that runtime ships `kernel/24C69/xnu.macho` and lists it under `kernels` ([#525](https://github.com/akshaynexus/OneiOS/issues/525), [#526](https://github.com/akshaynexus/OneiOS/issues/526), tracker reports 94, 95). Read-only status tasks no longer block iOS storage as "another task is in progress" ([#492](https://github.com/akshaynexus/OneiOS/issues/492), report 77). Not yet checked on those phones.
 
 ## v0.1.114
 
