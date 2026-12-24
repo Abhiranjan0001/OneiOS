@@ -693,3 +693,32 @@ translates (not booted yet). The dock and widget glass glitched with every progr
 are not its cause (nor UBWC, nor CoreAnimation's compute blur: pulls-noubwc, pulls-caflags). With the camera trial
 installed, cameracaptured reported the cameras' availability changing about 1600 times in a minute and the Home Screen
 stopped taking touches; the trial was undone (`prepare-tab-s9-ikernel --restore-camera`).
+
+### Landscape glass on V2 (2026-12-24, booted on the tablet)
+
+Measured on panel captures of the Home Screen held in landscape: the clock widget's glass against the same spot with
+backboardd's compositor on Reims (pulls-land-reimscomp), mean difference per channel over a 40x40 patch at (470,180).
+
+- V2, landscape: 25.8 (the glass grey-purple, 105,99,115, where Reims draws tan, 150,129,110). Outside the widgets
+  0.2-0.3. The widgets' corners show square blurred-backdrop patches (about 3).
+- V2, upside-down portrait (`orientation.request` 2, the 1600x2560 shadow): correct. V2, portrait with the panel
+  surface linear (`NM_DISABLE_UBWC_SCANOUT=1`, port-noubwcscan): correct.
+- `CA_DISABLE_BACKDROP_COMPUTE=1` (land-nobdcompute): the tint is right (11.3, the clock's hands moved), the time from
+  a swap to the picture is the same (median 2.9 ms against 3.0 ms) and so is the GPU time; the square corners stay.
+- No change (25.7-25.8): `CA_DISABLE_COMPUTE_BLUR`, `CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR`,
+  `CA_DISABLE_COMPUTE_COPY_BASE_MIP` one at a time; `NATIVE_METAL_FORCE_SYSMEM`; the UBWC, inline FB load, split
+  barrier, sync submit, LRZ and fast sync switches; the copy group (A2D copies, coalescing, CP memcpy, tiled mips, CS
+  and heap tiling); the state group (bindless, constants, per-draw state, MRT, multi-draw, pass cache); the eight
+  depth/stencil switches (land-ds); `NM_V2_ROTATE_FLIP=1` (land-flip: the panel upside down, the glass as bad); the
+  shadow reporting rotation 0 to CoreAnimation (a one-boot switch, dropped).
+
+So the fault is in CoreAnimation's backdrop compute path on V2 over the landscape shadow, and only there. The bad
+colour is no transposed, mirrored or scaled spot of the right frame, nor the frame's average.
+
+Patch 0035 (with `NATIVE_METAL_LOG_TEX_LAYOUT=1`) logs each distinct texture shape 1024 px or more on a side once to
+the unified log (`nm-tex-lay`), as `ikernel-native-metal-env` refuses `NATIVE_METAL_DIAG_LOG`'s path (a value may not
+hold `/`). In land-texlog3 it showed backboardd's backdrop textures right after the turn (224x1052 BGRA8 with three
+mips and a 210x1040 RGBA16F, then landscape-shaped ones such as 1104x124 and 2348x314 once the dock settled).
+
+The return to One UI did not stall in these rounds: return.log shows it done in about 65 s; adb comes back over USB
+only once the tablet wakes, which is what looked like a stall when it dozed during the return.
