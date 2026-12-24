@@ -1,5 +1,5 @@
 //! Read the live or last stopped native takeover. No temporary phone files and no hosted fallback.
-use super::{Adb, HAPTICS_FILE, KEYBOARD_FILE, STAGE, TEXT_FILE};
+use super::{Adb, APPLEID_FILE, APPLEID_JSON, HAPTICS_FILE, KEYBOARD_FILE, STAGE, TEXT_FILE};
 use crate::pull::HEALTH_FILE;
 use anyhow::{bail, ensure, Context, Result};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -199,7 +199,7 @@ pub fn pull(serial: Option<&str>, out: &Path, keep: bool, cache: Option<&Path>, 
     }
     DirBuilder::new().recursive(true).mode(0o700).create(out)?;
     ensure!(!out.is_symlink(), "refusing a symlink output directory");
-    for name in [TEXT_FILE, HEALTH_FILE, KEYBOARD_FILE, HAPTICS_FILE] {
+    for name in [TEXT_FILE, HEALTH_FILE, KEYBOARD_FILE, HAPTICS_FILE, APPLEID_FILE, APPLEID_JSON] {
         ensure!(
             !out.join(name).try_exists()? && !out.join(name).is_symlink(),
             "use a fresh output directory for each native pull"
@@ -236,7 +236,12 @@ pub fn pull(serial: Option<&str>, out: &Path, keep: bool, cache: Option<&Path>, 
             .map_err(|_| anyhow::anyhow!("could not read native log for {name}"))?;
         private_file(&out.join(name))?.write_all(report.text(oneios_ioslog::health::TOP, true).as_bytes())?;
     }
-    println!("pull-log: private ioslog.txt and health, keyboard and haptics reports written");
+    let (appleid, json) = oneios_ioslog::appleid::report(&[source.to_string()])
+        .map_err(|_| anyhow::anyhow!("could not read native log for {APPLEID_FILE}"))?;
+    private_file(&out.join(APPLEID_FILE))?.write_all(appleid.as_bytes())?;
+    private_file(&out.join(APPLEID_JSON))?.write_all((serde_json::to_string_pretty(&json)? + "\n").as_bytes())?;
+    println!("pull-log: private ioslog.txt and health, keyboard, haptics and Apple ID reports written");
+    println!("pull-log: {}", oneios_ioslog::appleid::stopped_line(&appleid));
     Ok(())
 }
 

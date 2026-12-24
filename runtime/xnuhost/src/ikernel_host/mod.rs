@@ -2,7 +2,8 @@
 //! `xnuhost --mode ikernel` (engine=ikernel): iOS's processes run as Linux processes under ikernel (a separate GPL
 //! executable, `runtime/ikernel`), and xnuhost is its driver bridge and session supervisor. xnuhost owns the phone's
 //! hardware with OneiOS's drivers and serves ikernel the host side of its links (wire.rs): the panel (DRM takeover),
-//! touch and the side keys, the motion sensors, the battery, the torch, the speaker and the GPU host's frames. No XNU,
+//! touch and the side keys, the motion sensors, the battery, the torch, speaker and demand-driven microphone, and the GPU
+//! host's frames. No XNU,
 //! no vCPUs, no virtio, no guest RAM block. docs/booter.md "ikernel mode", docs/native-runtime.md.
 
 mod awdl_link;
@@ -16,11 +17,15 @@ pub mod carplay_link;
 mod cell_link;
 pub mod childlog;
 pub mod codec_link;
+pub mod color_transform;
 pub mod control_link;
 pub mod devices;
 pub mod gnss_link;
+mod gpu_warmup;
 pub mod haptic;
+pub mod hid;
 pub mod kgsl_boost;
+pub mod mic_link;
 pub mod net_uplink;
 pub mod options;
 pub mod panel;

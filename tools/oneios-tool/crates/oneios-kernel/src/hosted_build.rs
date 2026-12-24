@@ -204,7 +204,8 @@ fn linux_toolchain(root: &Path, jobs: usize) -> Result<PathBuf> {
     let toolchain =
         std::env::var_os("XNU_LINUX_PREFIX").map(PathBuf::from).unwrap_or_else(|| root.join("out/toolchain"));
     let layout = toolchain.join("unixnu");
-    let fresh = executable(&layout.join("CommandLineTools/usr/bin/xnu-host-cc"))
+    let fresh = executable(&layout.join("bin/xcrun"))
+        && executable(&layout.join("CommandLineTools/usr/bin/xnu-host-cc"))
         && executable(&layout.join("CommandLineTools/usr/bin/ld"))
         && !newer(&root.join("kernel/linux/unixnu-layout.sh"), &layout)
         && !newer(&root.join("kernel/linux/clang-wrapper"), &layout);
@@ -308,34 +309,6 @@ impl Driver<'_> {
         command
             .arg("./unixnu")
             .args(arguments)
-            .arg("-D")
-            .arg(self.device)
-            .arg("--out")
-            .arg(self.out)
-            .current_dir(self.unixnu)
-            .envs(self.environment.iter().cloned());
-        command
-    }
-
-    fn wrapped_build(&self, toolchain: &Path, arguments: &[OsString]) -> Command {
-        if cfg!(target_os = "macos")
-            || (executable(Path::new("/usr/bin/xcrun"))
-                && executable(Path::new("/usr/bin/plutil"))
-                && executable(Path::new("/usr/bin/codesign"))
-                && executable(Path::new("/bin/csh")))
-        {
-            return self.command(arguments);
-        }
-        let mut command = Command::new("bwrap");
-        command.args(["--dev-bind", "/", "/", "--overlay-src", "/usr/bin", "--tmp-overlay", "/usr/bin"]);
-        for shim in ["xcrun", "plutil", "codesign", "csh"] {
-            let target = Path::new("/usr/bin").join(shim);
-            if !target.exists() {
-                command.arg("--ro-bind").arg(toolchain.join("unixnu/usrbin").join(shim)).arg(target);
-            }
-        }
-        command.arg("--").arg("python3").arg("./unixnu").args(arguments);
-        command
             .arg("-D")
             .arg(self.device)
             .arg("--out")
@@ -451,7 +424,7 @@ fn build(config: &Config<'_>) -> Result<PathBuf> {
         OsString::from("-j"),
         OsString::from(config.jobs.to_string()),
     ];
-    if let Err(error) = run_command(&mut driver.wrapped_build(&toolchain, &build_args), "UniXNU hosted kernel build") {
+    if let Err(error) = run_command(&mut driver.command(&build_args), "UniXNU hosted kernel build") {
         eprintln!("build-hosted: FAILED. Logs: {}/logs", work.display());
         if let Ok(log) = std::fs::read_to_string(work.join("logs/kernel.log")) {
             for line in log

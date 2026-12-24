@@ -13,13 +13,17 @@ hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/c554e1d05e7e70794c91dd455c6fee82175e46c1).
-The GPL-3.0-or-later submodule, C++ reference and guest builder use `c554e1d0`.
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/409148180bd899feae6a7394d98bbe96addc552f).
+The GPL-3.0-or-later submodule, C++ reference and guest builder use `40914818`.
 The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
-The [December 16 reference update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1)
-brings in the newer guest utilities and GPU patches. The Rust kernel
-remains separately maintained. The reference update alone does not port
-the C++ syscall changes.
+The [December 20 reference update](https://github.com/tiann/iDroid/compare/ab9709aa20dbaf95ee869b212f636d0078855cc0...60710777dd401b5d7846961d7ba6aebc6b7b0851)
+ports the applicable upstream kernel, GPU host, host bridge, DNS bridge, and `fwprep` changes to OneiOS. Its [port notes](port-handoff/idroid-225b97ce.md)
+list every change and the few macOS-only or superseded items not taken.
+The [December 18 reference update](https://github.com/tiann/iDroid/compare/c554e1d05e7e70794c91dd455c6fee82175e46c1...ab9709aa20dbaf95ee869b212f636d0078855cc0)
+follows the [December 16 update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1).
+It also ports eight upstream C++ syscall fixes to the Rust kernel. The
+[port notes](port-handoff/idroid-ab9709aa.md) list them and the fixes not ported.
+The Rust kernel remains separately maintained.
 The upstream C++ runtime provides a comparison target. A Rust
 translation or other derivative of that implementation belongs in a
 separately licensed GPL project and runs as an independent executable.
@@ -42,6 +46,13 @@ to the same default used by task memory reporting. Exited or missing tasks
 return `ESRCH`. This leaves live memory pressure, the return reserve and
 jetsam unchanged. On SM-S928B, 24C69 logged 88 conversion errors in the
 ten seconds starting at 07:51:00 UTC during app switching.
+
+On the native phone runtime, `MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES`
+updates the process's reclaim priority. Only guest root or a caller with
+`com.apple.private.memorystatus` can set it. A pressure sample still selects
+the same eligible processes and uses the same budget. Within each tier,
+lower bands go first, with the task role as a fallback until the first
+update. See [lock-screen reclaim under pressure](port-handoff/wallpaper-guest.md#lock-screen-reclaim-under-pressure).
 
 On 24B156, BackBoard asks IOSurfaceRoot for each surface's transaction
 list while preparing frames. Selector 58 now returns an empty list for
@@ -69,6 +80,18 @@ The median of seven 50,000-iteration batches on x86-64 with four future
 timers in 256 occupied slots went from 174.8 to 10.3 ns per scan.
 With all 256 timers armed it went from 339.8 to 194.1 ns. This excludes
 registration, thread wakeups and delivery. The workload is synthetic.
+
+A follow-up thermal and CPU/GPU efficiency pass ([ikernel-thermal-efficiency.md](port-handoff/ikernel-thermal-efficiency.md),
+host-tested only) sharded `shm` into 16 per-size-class locks with `MADV_REMOVE` tail
+reclaim for `>= 64 KiB` blocks, replaced raw spinlocks and `sched_yield()` loops with
+futex locks, eliminated redundant `lstat()` and `/proc/self/maps` walks, ported O(1)
+`kevent`/`ipc`/`sysctl` hot paths and upstream QoS/jetsam/GPU-host (`rvg-compile-*`
+`nice +4`, ADPF `#4390`, `DisplayPace` `#4240`, O(1) display events `#3107`) updates,
+demand-gated `PowerMode::On` SSC sensors, fixed `kgsl_boost` 20 Hz PMIC reads and
+`scanout_link`/`strips` leaks, enabled Turnip disk shader cache across all devices,
+honored `clocks-top=oneui` in `ikernel` mode where configured, pruned 15 crash-loop
+and Apple Intelligence daemons (`p1-2-v32`), and time-weighted `soc_avg_c` in
+`oneios-log`.
 
 ## Code ownership after cutover
 
@@ -412,6 +435,9 @@ must reuse the root without extracting the image again.
   OneiOS's, and no OneiOS CPU or GPU frequency ceiling. iOS processes allocate Linux RAM on demand just as a OneOS
   Android GSI does; the switch retains `ram-session-reserve` for the return path. Logged at start as
   `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=RMiB realtime=on|off`.
+- The standalone Rust `ikernel` accepts optional [per-program CPU lists](port-handoff/idroid-exec-cores.md)
+  through `--p-cores` and `--e-cores`. Both lists are empty by default. The switch supplies neither option.
+  The existing SpringBoard touch boost stays within the program's allowed CPUs.
 - **Bounded realtime (`ikernel_host/realtime.rs`):** threads that iOS itself marks realtime may enter `SCHED_FIFO`
   priorities `1..=40` under `RLIMIT_RTPRIO=40`, `RLIMIT_RTTIME` (200 ms soft / 1 s hard), and `RLIMIT_NICE=-8`, with
   `CAP_SYS_NICE` dropped before `exec`. Linux kernel RT throttling (`/proc/sys/kernel/sched_rt_runtime_us`) is read and
@@ -445,6 +471,15 @@ must reuse the root without extracting the image again.
 - On a stop signal (graceful `SIGTERM` to `launchd` for `return-graceful-ms`, or immediate on a second signal) or
   `launchd` exit, `xnuhost` stops all bridges and the scanout receiver, kills and reaps every descendant from `/proc`,
   and closes DRM (`DROP_MASTER`).
+- Guest PID 1 can finish a halt or restart with Darwin `reboot(2)`. iKernel exits
+  through its normal guest cleanup path. It never reboots Android. Other guest
+  processes receive `EPERM` and `RB_PANIC` still produces a failed session. In the
+  [S23 Ultra trace](https://github.com/akshaynexus/OneiOS/issues/469), launchd
+  asserted on `ENOSYS` (0x4e) after teardown, over 17 minutes after the Settings
+  watchdog. The trace does not identify what initiated teardown. Host subprocess
+  tests cover halt, restart, panic and app rejection. Not booted. After a runtime
+  update, check an ordinary guest shutdown for `guest reboot requested by pid 1`,
+  `launchd ended (exit 0)`, `ikernel: end: ... exit 0` and a return to One UI.
 
 ### Hardware adapters (`bridge.rs`, `panel.rs`, `touch.rs`, `sensors.rs`, `devices.rs`, `unixlink.rs`)
 
@@ -458,7 +493,7 @@ must reuse the root without extracting the image again.
   (`IDTM` + `IDSN`) only at the intervals iOS requests with `IDSR`. Orientation (`IDSN` sensor 5, UIDeviceOrientation
   1..6) is computed from gravity as iDroid does (60-degree hysteresis) and sent on change whenever iOS asks for it, even
   with DeviceMotion off, so rotation is immediate; DeviceMotion (`IDDM`) comes from a 6-DOF Mahony fusion of the
-  accelerometer and gyroscope.
+  accelerometer and gyroscope. The compass's motion (`IDCM`) adds the magnetometer and the hub's calibration of it.
 - **Battery and torch:** `inotify` on the scratch folder + shared `flock` on `PATH.lock` before `connect()`. Battery
   feeds `onebridges::battery` readings as `IDBT` immediately on connect and on change. Torch handles `IDTR` via
   `bin/oneios-camera`, answers `IDTS`, and turns the LED off on close.
@@ -476,6 +511,15 @@ must reuse the root without extracting the image again.
   shared mixer reported 37 underruns, 2,848 frames dropped and `slips +14794/-815`. Host tests verified
   opposite-channel ramps byte for byte through the generated driver code and, separately, through real sockets
   on connect and reconnect. Playback quality remains unverified on the phone.
+  **Microphone (2026-12-18, host-tested, not booted):** the driver's `DigitalMic` input opens
+  `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand` at its start and is published only when both open. iKernel
+  (`bsd.rs` `open_microphone`) maps them, for `audiomxd` only, onto `mic-pcm.fifo` and `mic-demand.fifo` beside the
+  root. The mic link (`ikernel_host/mic_link.rs`) starts its own `bin/oneios-audio` at boot
+  to [prepare a stopped AudioRecord](../drivers/audio/README.md#native-ikernel-recording-on-the-s24-and-s26-ultra).
+  It records on demand in 5 ms periods. Mono is duplicated to stereo S16LE and the
+  queue is bounded to two input cycles. Unread audio is drained when the recording
+  ends. `ONEIOS_IKERNEL_MIC=0` skips input preparation. The routing change only
+  requires a runtime update on installations with the DigitalMic driver.
   Rebuild with `oneios-tool build ikernel rust guest --guest-parts audio`. While iOS is stopped, stage the
   rebuilt iKernel and install the driver with
   `oneios-tool phone ikernel sync-v54 --audio-driver out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver`.
@@ -504,7 +548,20 @@ Mach clocks, and local TimeSync conversion services. See the
 [clock handoff](port-handoff/boot42-clock.md) and
 [stopped-root validation](port-handoff/clockcheck.md).
 
-### Chrono startup on native 24B156 iPhones
+### Chrono startup on native iPhones
+
+The S23 Ultra 24C69 session in [#469](https://github.com/akshaynexus/OneiOS/issues/469)
+shows the widget daemon `chronod` aborting at 7541.644. Its stack passes through
+`UIScreen`, `CADisplay displays` and QuartzCore's `query_displays`. The first
+framebuffer swap was at 7546.904, 5.26 seconds later. The startup wait used
+to skip 24C69. The same bounded wait now covers this first stock child on
+GPU-backed 24C69 iPhones. A timeout releases the child. The BackBoard
+restart policy and the separate wait for `callservicesd` stay on 24B156.
+
+Host-tested only, not booted. The process tests check build selection,
+an already-ready display, one-shot timeouts and wakeup. Stage the updated
+runtime and check for `chronod startup: BackBoard swaps ready` on an early
+launch, then a current widget and no Chrono display-discovery abort.
 
 S24 Ultra Boots 24, 25, 27 and 30 trapped in `chronod` during display discovery.
 On Boot 30, ChronoKit's SwiftUI setup reached `UIScreen`, `CADisplay displays` and
@@ -535,6 +592,43 @@ ClockPoster identifiers persisted. The panel returned from AOD to ON in 8 ms
 and 2 ms respectively, so these cycles do not establish sustained AOD.
 PassbookWidgetsExtension-iPhone still ended twice by host signal 9.
 
+### BackBoard that never opens its input devices
+
+Report [#414](https://github.com/akshaynexus/OneiOS/issues/414) (Galaxy S23, 24B156, runtime 0.1.97) stayed on the
+Apple logo: backboardd started, then opened neither the HID services nor the display, crashed nothing and left the
+CPU idle. SpringBoard, audio and Bluetooth setup waited behind it. The cause inside backboardd is not proven: that
+log holds no stack of it.
+
+On 24B156, when `chronod startup: bounded fallback` fires and backboardd has not opened any HID service, iKernel ends that
+backboardd once per session so launchd starts it again. It first asks for the guest stacks with a SIGSEGV, then uses
+SIGKILL half a second later. chronod waits again for the new one's swaps. A backboardd that opened its input devices
+is never touched. `getrlimit`/`setrlimit` for the stack also stay finite (`INT64_MAX`, not the host's unlimited value).
+
+Host-tested only, not booted. Proof lines: `panel link on` without a restart on a good boot, or
+`ikernel: backboardd pid N hangs before it opened the HID services` with the guest stacks, then
+`ikernel: backboardd restart: swaps ready` (`no swap` when the second one hangs too).
+
+### An app that iOS's watchdog ends
+
+FrontBoard and RunningBoard end an app with code `0x8badf00d` when its main thread does not answer in time. iKernel
+now logs the watchdog's own reason and the stack of that main thread before the kill, in every session. A report
+then shows where the app hung without iOS's log. It asks the one thread with `kDumpSignal` and waits for its lines for
+at most 200 ms. Other kills are unchanged. The addresses are those of the shared cache without a slide.
+
+Host-tested only, not booted. Proof lines: `ikernel: pid N (PATH) hangs, iOS's watchdog ends it: REASON`, then
+`ikernel: thread N (PATH pid N): in a call pc ...` and its `frame` lines.
+
+### Bounded diagnostic formatting
+
+[iDroid #4160](https://github.com/tiann/iDroid/commit/0f67e7b4) also applies to the native trap
+backtrace. The stack buffer cursor advances only by the bytes actually written. Truncation
+or a formatting error ends the line at a valid terminator without allocating. The
+`diagnostic_fragments` host test checks truncation, errors and a full buffer. Phone not booted.
+
+The same cursor bounds apply to Mach message string fragments, numeric XPC values
+and hexadecimal error fields ([iDroid #4161](https://github.com/tiann/iDroid/commit/f21924e6)).
+The existing trap logging gate, line limits and message delivery behavior are unchanged.
+
 ### Call services and BackBoard startup
 
 On S24 Ultra Boot 36 (24B156), the first BackBoard process exited with host signal 6
@@ -558,6 +652,21 @@ and built with `oneios-tool build ikernel rust`. Not booted. Update only
 alongside the Chrono wake, then verify the same call services process survives
 first scanout. A timeout or interruption logs `callservicesd startup: bounded fallback`.
 A launch after worker startup skips the wait and logs neither line.
+
+### Phone app that opens blank or ignores taps
+
+On an SM-S918B (24C69, 2026-12-22) with `native-cellular=1` and no usable SIM, the Phone app opened blank. Its main
+thread waited for `callservicesd`, which waited for `identityservicesd`. That waited for `ctkd`, which aborted about
+every ten seconds with `Unexpected aks_key_type 0`. CommCenter waited for `identityservicesd` too.
+
+AppleKeyStore selector 43 carries every operation on a SEP reference key. iKernel answered it with success and an
+empty reply, so CryptoTokenKit got a key of type 0. There is no SEP here, so on the phone profiles iKernel now
+answers `kIOReturnUnsupported`. This supplies no hardware key and does not establish Apple Account sign-in.
+
+The contributor reported on the SM-S918B with the v0.1.114-based branch: no `aks_key_type` abort in the first two
+minutes, and the Phone app drew its keypad. This backport has not been booted on a phone. The
+`serve_version_and_user_clients` unit test covers the unsupported reply and checks the existing keybag operations.
+Calls, SMS and mobile data were not tested.
 
 ### Always-On Display on existing V54 and V68 registries
 
@@ -608,6 +717,32 @@ sustained `panel power aod (dimmed), refresh 1 Hz` and the OLED dim cap until wa
 On wake, check for `AOTEnable -> display power ON` and the normal 120 Hz request.
 Compare the panel driver's refresh and accepted flips when validating its physical rate.
 With AOD disabled, check for panel off. Confirm lock and wake preserve both processes.
+
+An Off request during armed AOD previously queued a blank framebuffer and rejected
+later clock updates even though the brightness bridge held the panel in AOD.
+IOMFB selectors 12 and 25, the swap queue, VSync and the panel link now use the
+same effective mode across processes. With `AOTEnable` or parameter 20 armed,
+repeated Off requests keep the surface and its updates visible to scanout. The
+hold restores the entry level under the [OLED dim cap](hardware.md#oled-lock-fades-and-always-on-display).
+Clearing AOT during a hold cannot flash an active frame. Another explicit Off
+after the clear blanks the panel. Off with AOD disabled still blanks immediately.
+
+Subscribed VSync clients receive one tick per second in AOD and wait indefinitely
+on true Off. A shared futex interrupts either wait on wake, including a change in
+another guest process. Wake restores the configured active rate. AOD presents
+omit interactive Android frame hints. No timer redraws the clock on the host.
+
+Host-tested only, not booted. The `iomfb_aod_keeps_the_clock_surface_and_only_blanks_on_real_off`
+test drives both selectors with a queued frame and reads the actual `IDPW` messages
+on a socket. The `swap_begin` tests use independent panel state so a simultaneous
+brightness test cannot turn their panel off. They cover a pending frame at timeout,
+dequeue before present, bypass on Off and rechecking power after a wake.
+The S24 and S23 Ultra captures show 1 Hz requests but no held Off.
+On an updated phone, check for `display off asked during AOD -> panel stays in AOD`
+if iOS issues Off while armed. Verify two visible minute changes, 1 Hz
+`display vsync` when subscribed, power-key and supported double-tap wake, a real
+Off with the setting disabled and normal return to One UI. Physical refresh and
+power use remain unmeasured.
 
 ### Zero-copy DMA-BUF KMS scanout (`scanout_link.rs`, `display.rs`)
 
@@ -721,6 +856,11 @@ The [second pass](port-handoff/idroid-next.md) covers kqueue teardown, socket
 readiness, VM and memory accounting, Mach semaphore and process exit ordering,
 workgroup sizes, one-time initialization, IOSurface values and GPU transport.
 Run `oneios-tool phone ikernel backportcheck` with the takeover root stopped.
+
+The [December 20 update](port-handoff/idroid-225b97ce.md) moves the reference to `60710777`.
+It ports 30 kernel changes, rebases the GPU patches and keeps the speaker at 16-bit PCM.
+The [December 18 update](port-handoff/idroid-ab9709aa.md) moved it to `ab9709aa`, with eight
+kernel fixes. Neither ran on a phone yet.
 
 The [December 15 review](port-handoff/idroid-c5efe1f5.md) covers the update to
 `c5efe1f5`, the named-semaphore and Mach handle fixes verified on the S24 Ultra,
@@ -877,17 +1017,18 @@ The framebuffer report counts coalesced swaps per window, excluding
 power-off flushes. Queue time measures dispatch to dequeue for the
 selected swap. Present time measures the synchronous GPU host call.
 
-On SM-S928 with the staged driver, BackBoard on 24B156 can submit new
+On devices with the staged GPU driver, BackBoard on 24B156 can submit new
 frames without a retire event while the worker is presenting an earlier
 frame. Coalescing skips stale presents but leaves the GPU rendering them.
-With `ikernel-swap-pacing=1` the next SwapBegin waits when the queue
+With `ikernel-swap-pacing=1` (default on every staged GPU device, including
+SM-S928 and SM-F946; issue #444) the next SwapBegin waits when the queue
 contains only unfenced surfaces. The worker wakes the producer at
 dequeue, before it starts the next present. The wait releases the
 queue lock. Normally the timeout is two refresh periods (16.67 ms at
 120 Hz). With two or more pending or a previous GPU present longer
 than two periods, repeated short timeouts would let the producer
-overwrite a surface still in use. On the S24 Ultra the timeout then
-allows three times the previous present duration, bounded to 100–250 ms.
+overwrite a surface still in use. The timeout then allows three times
+the previous present duration, bounded to 100–250 ms.
 Two pending frames get the full 250 ms recovery window. These are
 deadlines. A dequeue wakes the producer immediately, and a fast present
 restores the normal timeout once the backlog clears. Power-off flushes and the
@@ -905,6 +1046,24 @@ empty in both `PROC_PIDUNIQIDENTIFIERINFO` and `PROC_PIDT_BSDINFOWITHUNIQID`.
 The loader now reads `LC_UUID` from the selected Mach-O slice. A fork inherits
 that value. An exec publishes the new path and UUID together before notifying
 observers, with zero for an image that lacks a valid UUID command.
+
+## Skywalk nexus controller syscalls and user-pipe channels
+
+On iOS 27.2.1 (`24B156`), `bluetoothd` creates a Skywalk user-pipe nexus when
+pairing accessories such as AirPods (`_os_nexus_controller_alloc_provider_instance`
+in `libsystem_kernel.dylib`). Previously iKernel did not dispatch syscalls
+503..509 (`__nexus_open`, `__nexus_register`, `__nexus_deregister`,
+`__nexus_create`, `__nexus_destroy`, `__nexus_get_opt`, `__nexus_set_opt`),
+causing `bluetoothd` to dereference a null controller pointer and crash
+repeatedly during pairing (issue #444).
+
+`runtime/ikernel/src/skywalk_nexus.rs` implements the XNU 12377 Skywalk nexus
+controller ABI for syscalls 503..509 (guarded controller fd with
+`guarded_close_np` validation, provider registration, instance creation and
+teardown, and option get/set) and backs `NEXUS_TYPE_USER_PIPE` channels
+(both direct and user-packet-pool modes, bidirectional TX-to-RX delivery with
+socketpair poll wakeups, and `nxp_reject_on_close`) through the existing
+channel syscalls 510..514. Host-tested only; not yet phone-booted.
 
 Host tests cover command bounds, both query layouts, short buffers, exec and
 process slot reuse. The S24 Ultra v24 log resolved the names and executable

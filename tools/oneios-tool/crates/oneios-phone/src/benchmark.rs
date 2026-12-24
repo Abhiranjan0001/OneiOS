@@ -577,6 +577,12 @@ fn save(out: &Path, name: &str, data: &str) -> Result<()> {
     Ok(())
 }
 
+/// Case temperature (tenths of a degree C, battery/lrp) a `--boot` run must start at or below.
+const CASE_START: u32 = 380;
+/// Case temperature a running benchmark stops above (owner, 2026-12-12: 55 C; was 40 C). The runtime's own
+/// thermal steps and the takeover CPU cap still apply underneath it.
+const CASE_STOP: u32 = 550;
+
 fn temperature(raw: &str, limit: u32) -> Result<u32> {
     let sample = raw.trim();
     let t = sample.parse::<u32>().ok().filter(|_| sample.bytes().all(|b| b.is_ascii_digit()));
@@ -653,7 +659,7 @@ fn pace(adb: &Adb, out: &Path, ms: u64) -> Result<()> {
             bail!("benchmark interrupted");
         }
         remain -= next;
-        guard(adb, out, 400)?;
+        guard(adb, out, CASE_STOP)?;
     }
     Ok(())
 }
@@ -718,11 +724,11 @@ fn stutter_plan(x: f64, y: f64) -> Vec<Step> {
 fn workload(adb: &Adb, out: &Path, phase: Phase, xy: &[f64], before: &str, app_dwell_ms: u64) -> Result<()> {
     let wait = |ms| pace(adb, out, ms);
     let gesture = |g| {
-        guard(adb, out, 400)?;
+        guard(adb, out, CASE_STOP)?;
         session::inject(adb, &g)
     };
     let power = || {
-        guard(adb, out, 400)?;
+        guard(adb, out, CASE_STOP)?;
         session::inject_power(adb)
     };
     let tap = |i| gesture(session::Gesture::Tap { x: xy[i], y: xy[i + 1] });
@@ -793,7 +799,7 @@ fn workload(adb: &Adb, out: &Path, phase: Phase, xy: &[f64], before: &str, app_d
             }
         }
     }
-    guard(adb, out, 400)?;
+    guard(adb, out, CASE_STOP)?;
     let after = snap(adb)?;
     save(out, "xnuhost.log", &after)?;
     let w = window_for_phase(phase, before, &after)?;
@@ -890,7 +896,8 @@ fn run(
     }
     DirBuilder::new().mode(0o700).create(out).context("create a new private benchmark output directory")?;
     log::catch_stop();
-    guard(&adb, out, 380)?;
+    // A cold start only for a run that boots the guest; a run on a running guest starts under the stop limit.
+    guard(&adb, out, if boot { CASE_START } else { CASE_STOP })?;
     let return_from = if boot { Some(return_mark(&adb)?) } else { None };
     let result = (|| -> Result<()> {
         let raw = if boot {

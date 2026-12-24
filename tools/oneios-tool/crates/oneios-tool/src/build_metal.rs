@@ -476,6 +476,9 @@ impl<'a> MetalBuild<'a> {
 }
 
 pub fn build(root: &Path, options: &BuildOptions<'_>) -> Result<()> {
+    if options.runtime == "nativemetal" {
+        return super::nativemetal_build::build(root, options);
+    }
     let build = MetalBuild::new(root, options)?;
     let wants = |component| options.components.is_empty() || options.components.contains(&component);
     if wants(Component::Stage) {

@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use oneios_common::job;
@@ -14,6 +14,8 @@ use rayon::prelude::*;
 mod fairplay_build;
 #[path = "build_metal.rs"]
 mod metal_build;
+#[path = "build_nativemetal.rs"]
+mod nativemetal_build;
 #[path = "build_sapd.rs"]
 mod sapd_build;
 
@@ -33,6 +35,9 @@ enum Build {
     A446,
     #[value(name = "24B156")]
     B156,
+    /// iOS 27.3: the Gunyah guest's GPU boot add-on.
+    #[value(name = "24C69")]
+    C69,
     #[value(name = "24B91034", alias = "duo")]
     B91034,
 }
@@ -42,6 +47,7 @@ impl Build {
         match self {
             Self::A446 => "24A446",
             Self::B156 => "24B156",
+            Self::C69 => "24C69",
             Self::B91034 => "24B91034",
         }
     }
@@ -49,12 +55,43 @@ impl Build {
     fn device(self) -> &'static str {
         match self {
             Self::B91034 => "iPhone19,4",
-            Self::A446 | Self::B156 => "iPhone18,2",
+            Self::A446 | Self::B156 | Self::C69 => "iPhone18,2",
         }
     }
 
     fn target(self) -> String {
         format!("{} {}", self.device(), self.id())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum MetalRuntime {
+    /// Standalone UniXNU/NativeMetal (NativeAdrenoMetalV2: AIR -> NIR -> IR3 + PM4, default).
+    #[value(name = "nativemetal", alias = "v2")]
+    NativeMetal,
+    /// Fallback metal2vulkan-rt bridge + Mesa Turnip.
+    #[value(name = "rt")]
+    Rt,
+    /// Legacy 624bab3 bridge + Mesa Turnip (explicit fallback only).
+    #[value(name = "624bab3", alias = "legacy")]
+    Legacy,
+}
+
+impl MetalRuntime {
+    fn id(self) -> &'static str {
+        match self {
+            Self::NativeMetal => "nativemetal",
+            Self::Rt => "rt",
+            Self::Legacy => "624bab3",
+        }
+    }
+
+    fn out_suffix(self) -> &'static str {
+        match self {
+            Self::NativeMetal => "",
+            Self::Rt => "-rt",
+            Self::Legacy => "-legacy",
+        }
     }
 }
 
@@ -66,9 +103,27 @@ struct GuestOutput {
     /// Directory for generated guest components.
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Explicitly select the legacy 624bab3 bridge instead of metal2vulkan-rt.
+    /// Metal runtime backend for xnuhost (default: UniXNU/NativeMetal).
+    #[arg(long, value_enum, default_value = "nativemetal", conflicts_with_all = ["metal_rt", "no_metal_rt"])]
+    metal_runtime: MetalRuntime,
+    /// Explicitly select the metal2vulkan-rt + Turnip fallback instead of UniXNU/NativeMetal.
+    #[arg(long, conflicts_with = "no_metal_rt")]
+    metal_rt: bool,
+    /// Explicitly select the legacy 624bab3 bridge instead of UniXNU/NativeMetal.
     #[arg(long)]
     no_metal_rt: bool,
+}
+
+impl GuestOutput {
+    fn resolved_runtime(&self) -> MetalRuntime {
+        if self.no_metal_rt {
+            MetalRuntime::Legacy
+        } else if self.metal_rt {
+            MetalRuntime::Rt
+        } else {
+            self.metal_runtime
+        }
+    }
 }
 
 #[derive(Args)]
@@ -93,6 +148,16 @@ struct MetalOutput {
     /// Reference checkout directory (default: external).
     #[arg(long)]
     external: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct NativeMetalOutput {
+    /// NativeMetal action: source (stage + apply patches) or test (run workspace tests).
+    #[arg(value_enum, default_value = "test")]
+    action: nativemetal_build::NativeMetalAction,
+    /// Work directory (default: out/nativemetal).
+    #[arg(long)]
+    work: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -150,10 +215,13 @@ struct AllOutput {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Build the default kit: Metal RT, camera, compat shims, sapd, FairPlay materials and addon.
+    /// Build the default kit: UniXNU/NativeMetal, camera, compat shims, sapd, FairPlay materials and addon.
     All(AllOutput),
-    /// Build the Metal bundle with the metal2vulkan-rt bridge (default).
+    /// Build the Metal bundle (default: UniXNU/NativeMetal; use --metal-rt for metal2vulkan-rt).
     Metal(MetalOutput),
+    /// Prepare UniXNU/NativeMetal patched source or run its Rust workspace tests.
+    #[command(name = "nativemetal", alias = "native-metal")]
+    NativeMetal(NativeMetalOutput),
     /// Build and verify the experimental Xclipse Radeon Metal and GL kit for iOS 16.5 (20F66).
     Radeon {
         #[arg(long)]
@@ -195,6 +263,9 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     if let Action::Radeon { out } = &action {
         return build_radeon(root, out.as_deref());
     }
+    if let Action::NativeMetal(options) = &action {
+        return nativemetal_build::run_action(root, options.action, options.work.clone());
+    }
     if let Action::MetalRt(options) = &action {
         return metal_build::run_rt(root, options.action, options.work.clone(), options.out.clone());
     }
@@ -215,12 +286,19 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         Action::Camera(settings) => &settings.guest,
         Action::Addon(settings) => &settings.guest,
         Action::Metal(settings) => &settings.guest,
-        Action::Compat(_) | Action::MetalRt(_) | Action::Sapd(_) | Action::Fairplay(_) | Action::Radeon { .. } => {
+        Action::Compat(_)
+        | Action::NativeMetal(_)
+        | Action::MetalRt(_)
+        | Action::Sapd(_)
+        | Action::Fairplay(_)
+        | Action::Radeon { .. } => {
             unreachable!()
         }
     };
     let build = settings.build;
-    let (runtime, suffix) = if settings.no_metal_rt { ("624bab3", "-legacy") } else { ("rt", "") };
+    let metal_runtime = settings.resolved_runtime();
+    let runtime = metal_runtime.id();
+    let suffix = metal_runtime.out_suffix();
     let out = settings.out.clone().unwrap_or_else(|| root.join("out").join(format!("guest-{}{suffix}", build.id())));
     fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
@@ -231,7 +309,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     let bundle = out.join("NativeAdrenoMetal.bundle");
 
     if matches!(action, Action::All(_) | Action::Metal(_)) {
-        if settings.no_metal_rt {
+        if metal_runtime == MetalRuntime::Legacy {
             eprintln!(
                 "Metal: explicitly using legacy 624bab3. Frontends requiring the rt barrier or swizzle ABI will fail to link."
             );
@@ -414,6 +492,32 @@ fn build_jobs() -> usize {
     }
 }
 
+fn default_linux_clang(candidates: [&Path; 2]) -> Result<PathBuf> {
+    for clang in candidates {
+        if Command::new(clang)
+            .args([
+                "-target",
+                "arm64e-apple-ios27.0",
+                "-Werror",
+                "-fno-objc-msgsend-selector-stubs",
+                "-x",
+                "objective-c",
+                "-c",
+                "/dev/null",
+                "-o",
+                "/dev/null",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return Ok(clang.to_path_buf());
+        }
+    }
+    Err("ios toolchain: no clang supports -fno-objc-msgsend-selector-stubs for arm64e iOS (install a compatible system clang or set IOS_CLANG)".into())
+}
+
 /// Rust form of scripts/ios/env.sh. The compiler wrappers still use that file;
 /// build orchestration gets the same values without a shell configuration pass.
 pub(super) struct IosEnv {
@@ -545,6 +649,7 @@ impl IosEnv {
                 Command::new("xcrun").args(["--sdk", "iphoneos", "--find", "clang"]),
                 "find the iPhoneOS clang",
             )?),
+            None if host == "Linux" => default_linux_clang([Path::new("/usr/bin/clang"), Path::new("clang")])?,
             None => PathBuf::from("clang"),
         };
         Ok(Self { host, sdk, sdk_version, ld, ld_version, cctools, tbd, min, target, clang, dir, repo })
@@ -690,5 +795,33 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
 fn duo_profile() {
     for spec in ["duo", "24B91034"] {
         assert_eq!(Build::from_str(spec, false).unwrap().target(), "iPhone19,4 24B91034");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_clang_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn guest_clang_checks_the_flag_and_prefers_the_system_compiler() {
+        let dir = std::env::temp_dir().join(format!("oneios-guest-clang-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let stub = |name, script| {
+            let path = dir.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let incompatible = stub("swiftly-clang", "#!/bin/sh\nexit 1\n");
+        let script = "#!/bin/sh\n[ \"$*\" = '-target arm64e-apple-ios27.0 -Werror -fno-objc-msgsend-selector-stubs -x objective-c -c /dev/null -o /dev/null' ]\n";
+        let system = stub("system-clang", script);
+        let path = stub("path-clang", script);
+
+        assert_eq!(default_linux_clang([&system, &path]).unwrap(), system);
+        assert_eq!(default_linux_clang([&system, &incompatible]).unwrap(), system);
+        assert_eq!(default_linux_clang([&incompatible, &path]).unwrap(), path);
+        assert!(default_linux_clang([&incompatible, &dir.join("missing")]).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -127,8 +127,16 @@ const kBulkAttachmentFields: [(usize, usize); 22] = [
 const kStOnGpu: u64 = kStatePage - 8;
 
 #[repr(C)]
+struct Registration {
+    client: u64,
+    next: *mut Registration,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct Surface {
+    poller: u64,
+    unconfirmed: *mut Registration,
     used: bool,
     id: u32,
     refs: i32, // client references in all processes (and one per port made for it)
@@ -156,6 +164,8 @@ struct RamHole {
 
 #[repr(C)]
 struct TableData {
+    retiring: [u64; kMaxSurfaces / 64],
+    cursor: usize,
     next_id: u32,
     free_inited: bool,
     free_head: i32,
@@ -172,6 +182,7 @@ struct TableData {
 
 #[repr(C)]
 struct Table {
+    pending: AtomicU32,
     lock: shm::Lock,
     data: TableData,
     clients: Clients,
@@ -878,7 +889,7 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
             return false;
         }
     }
-    let addr = vm::allocate(len, vm::kHeapRangeLo, vm::kPage);
+    let addr = vm::allocate_heap(len);
     // SAFETY: MAP_FIXED over the range vm::allocate just reserved for this mapping.
     let r = if addr != 0 {
         unsafe {
@@ -943,7 +954,7 @@ fn detach(id: u32) -> bool {
     true
 }
 
-fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) {
+fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) -> bool {
     // Retry on EINTR so signal delivery never leaves stale state-page words or pixels behind.
     let rc = loop {
         // SAFETY: punching a hole inside this dead surface's own range in the surface RAM file.
@@ -959,22 +970,134 @@ fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) {
             break r;
         }
     };
-    if rc != 0 {
-        // Fallback when PUNCH_HOLE is unsupported: zero the state page so kStOnGpu/kStUseCount/kStSeed never leak.
-        let zeros = [0u8; 4096];
-        let mut off = 0usize;
-        while off < kStatePage as usize {
-            let chunk = (kStatePage as usize - off).min(zeros.len());
-            // SAFETY: pwrite from valid local zero buffer into the dead surface's state page.
-            let w = unsafe { libc::pwrite(fd, zeros.as_ptr().cast(), chunk, (ram_at + off as u64) as libc::off_t) };
-            if w <= 0 {
-                if w < 0 && errno() == libc::EINTR {
-                    continue;
-                }
+    // A failed punch leaves the range reserved for the next attempt.
+    rc == 0
+}
+
+const RETIRE_BATCH: usize = 16;
+#[derive(Clone, Copy, Default)]
+struct Retirement {
+    slot: usize,
+    id: u32,
+    at: u64,
+    len: u64,
+    gpu: bool,
+    pin: *mut Registration,
+}
+
+fn claim_retiring(t: &mut TableData, me: u64, polling: bool, legacy: u32, batch: &mut [Retirement]) -> usize {
+    let start = t.cursor;
+    let mut n = 0;
+    for (mut i, end) in [(start, kMaxSurfaces), (0, start)] {
+        while i < end && n < batch.len() {
+            let bits = t.retiring[i / 64] >> (i % 64);
+            if bits == 0 {
+                i += 64 - i % 64;
+                continue;
+            }
+            i += bits.trailing_zeros() as usize;
+            if i >= end {
                 break;
             }
-            off += w as usize;
+            let slot = i;
+            i += 1;
+            let s = &mut t.s[slot];
+            if !polling && s.on_gpu && s.id != legacy {
+                continue;
+            }
+            if s.poller != 0 {
+                // SAFETY: signal zero checks the owner. A slow or inaccessible
+                // owner may still be punching pages. Only ESRCH permits takeover.
+                if unsafe { libc::syscall(libc::SYS_tgkill, (s.poller >> 32) as i32, s.poller as i32, 0) } == 0
+                    || errno() != libc::ESRCH
+                {
+                    continue;
+                }
+            }
+            s.poller = me;
+            batch[n] = Retirement { slot, id: s.id, at: s.ram_at, len: s.ram_len, gpu: s.on_gpu, pin: s.unconfirmed };
+            n += 1;
+            t.cursor = i % kMaxSurfaces;
         }
+    }
+    n
+}
+
+fn retire_surfaces(fd: c_int, legacy: u32) {
+    if table().pending.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let polling = gpu::surface_polling();
+    // SAFETY: these calls take no pointer arguments.
+    let me = unsafe { ((libc::getpid() as u64) << 32) | libc::syscall(libc::SYS_gettid) as u64 };
+    let mut storage = [Retirement::default(); RETIRE_BATCH];
+    let n = {
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        claim_retiring(&mut t.data, me, polling, legacy, &mut storage)
+    };
+    let batch = &storage[..n];
+    // No table or local mapping locks across host calls or filesystem work.
+    let mut ids = [0u64; RETIRE_BATCH];
+    let mut indices = [0usize; RETIRE_BATCH];
+    let mut count = 0;
+    let mut ready = 0u64;
+    for (i, item) in batch.iter().enumerate() {
+        let mut pin = item.pin;
+        // SAFETY: no new registrations can reach a dying surface. Only the
+        // claiming thread can release its immutable shared registration list.
+        while let Some(p) = unsafe { pin.as_ref() } {
+            if !gpu::surface_client_gone(p.client) {
+                break;
+            }
+            pin = p.next;
+        }
+        if !pin.is_null() {
+            continue;
+        }
+        if !item.gpu || (!polling && gpu::surface_gone(item.id)) {
+            ready |= 1 << i;
+        } else if polling {
+            ids[count] = item.id as u64;
+            indices[count] = i;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        let mask = gpu::released_surfaces(&ids[..count]);
+        for (j, &i) in indices[..count].iter().enumerate() {
+            if mask & (1 << j) != 0 {
+                ready |= 1 << i;
+            }
+        }
+    }
+    for (i, item) in batch.iter().enumerate() {
+        if ready & (1 << i) != 0 && !punch_surface_hole(fd, item.at, item.len) {
+            ready &= !(1 << i);
+        }
+    }
+    let t = table();
+    let _h = shm::Hold::new(&t.lock);
+    for (i, item) in batch.iter().enumerate() {
+        let s = &mut t.data.s[item.slot];
+        if s.poller != me || s.id != item.id || !s.dying {
+            continue;
+        }
+        s.poller = 0;
+        if ready & (1 << i) == 0 {
+            continue;
+        }
+        let mut pin = item.pin;
+        while !pin.is_null() {
+            // SAFETY: the exclusive claim owns these shared allocations.
+            let next = unsafe { (*pin).next };
+            shm::free(pin.cast());
+            pin = next;
+        }
+        t.data.retiring[item.slot / 64] &= !(1 << (item.slot % 64));
+        t.pending.fetch_sub(1, Ordering::Release);
+        ram_give(&mut t.data, item.at, item.len);
+        table_free_slot(&mut t.data, item.slot);
     }
 }
 
@@ -986,8 +1109,7 @@ fn release_ref(id: u32, client: Option<c_int>) {
     let mut gone = false;
     let mut in_ram = false;
     let mut on_gpu = false;
-    let mut ram_at: u64 = 0;
-    let mut ram_len: u64 = 0;
+
     {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
@@ -1004,9 +1126,9 @@ fn release_ref(id: u32, client: Option<c_int>) {
                 gone = true;
                 in_ram = s.in_ram;
                 on_gpu = s.on_gpu;
-                ram_at = s.ram_at;
-                ram_len = s.ram_len;
                 if in_ram {
+                    t.data.retiring[slot / 64] |= 1 << (slot % 64);
+                    t.pending.fetch_add(1, Ordering::Release);
                     s.dying = true; // its part of the surface RAM stays its own for now
                 } else {
                     table_free_slot(&mut t.data, slot);
@@ -1024,29 +1146,9 @@ fn release_ref(id: u32, client: Option<c_int>) {
         unsafe { libc::unlink(f.as_ptr().cast()) };
         return;
     }
-    // The GPU's host writes its copy of a surface to the pixels as it lets go of them, after the
-    // surface's last holder has: the part is given out again only once it has.
-    if on_gpu && !gpu::surface_gone(id) {
-        logf!(
-            "ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
-            id as c_uint,
-            ram_len as c_ulonglong
-        );
-        return;
-    }
-    // Its memory back to the system, and zeros for the surface that takes the part next.
-    let mut fd: c_int = -1;
-    let mut ram_size: u64 = 0;
-    if gpu::surface_ram(&mut fd, &mut ram_size) {
-        punch_surface_hole(fd, ram_at, ram_len);
-    }
-    let t = table();
-    let _h = shm::Hold::new(&t.lock);
-    if let Some(slot) = hash_find_slot(&t.data, id) {
-        if t.data.s[slot].used && t.data.s[slot].dying && t.data.s[slot].id == id {
-            ram_give(&mut t.data, ram_at, ram_len);
-            table_free_slot(&mut t.data, slot);
-        }
+    let mut fd = -1;
+    if gpu::surface_ram(&mut fd, &mut 0) {
+        retire_surfaces(fd, if on_gpu { id } else { 0 });
     }
 }
 
@@ -1102,11 +1204,14 @@ fn word(l: &Local, off: u64) -> &'static AtomicU32 {
     unsafe { &*((l.addr + off) as *const AtomicU32) }
 }
 
-fn apply_bulk_attachments(base: u64, src: Option<&[u8]>, size: usize, mask: u64) {
-    // Serialize concurrent cross-process masked updates on the shared state page when the shm
-    // table is initialized (unit tests may exercise synthetic state pages without shm::init).
-    // SAFETY: g is set once before fork; reading the pointer is sound.
-    let _h = unsafe { (!(*g.get()).is_null()).then(|| shm::Hold::new(&table().lock)) };
+fn apply_bulk_attachments(id: u32, src: Option<&[u8]>, size: usize, mask: u64) -> i32 {
+    // Same order as keyed_attachments. Hold the local mapping through all
+    // writes, including the publication of the attachment dictionary size.
+    let _local = local_hold();
+    let Some(l) = locals().get(&id) else { return kIOReturnNotFound };
+    let base = l.addr;
+    let t = table();
+    let _h = shm::Hold::new(&t.lock);
     // SAFETY: base + kStBulkAttachments..+kBulkAttachmentsSize lies inside the caller's live
     // 4 KiB state page, and every (off, len) entry satisfies off + len <= kBulkAttachmentsSize.
     unsafe {
@@ -1124,7 +1229,22 @@ fn apply_bulk_attachments(base: u64, src: Option<&[u8]>, size: usize, mask: u64)
             }
         }
     }
+    if src.is_some() && mask != 0 && size == kBulkAttachmentsSize && word(l, kStAttachSize).load(Ordering::Acquire) == 0
+    {
+        // IOSurfaceClientCopyAllValues treats size zero as NULL. Selector
+        // 10 can already serialize an empty dictionary without allocating
+        // persistent storage. The first subsequent keyed set must bump its seed.
+        let Some(s) = find(&mut t.data, id) else { return kIOReturnNotFound };
+        if s.attachment_len == 0 {
+            if s.attachment_seed == 0 {
+                s.attachment_seed = 3;
+            }
+            word(l, kStAttachSize).store(8, Ordering::Release);
+            word(l, kStAttachSeed).store(s.attachment_seed, Ordering::Release);
+        }
+    }
     core::sync::atomic::fence(Ordering::Release);
+    0
 }
 
 // IOSurfaceValueArgs is id, padding, flags, followed by the binary value or a key.
@@ -1306,7 +1426,7 @@ fn create_failed(why: &core::ffi::CStr, p: &Props, ret: i32, fallback: bool) {
     }
     let tail: &core::ffi::CStr = if n == limit { c" (no more of these from this process)" } else { c"" };
     logf!(
-        "ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u bpr %llu bpe %u size %#llx: %#x%s",
+        "ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u bpr %llu bpe %u ew %u eh %u off %#llx size %#llx: %#x%s",
         base as *const c_char,
         why.as_ptr(),
         p.width as c_ulonglong,
@@ -1316,6 +1436,9 @@ fn create_failed(why: &core::ffi::CStr, p: &Props, ret: i32, fallback: bool) {
         p.plane_count as c_uint,
         p.bytes_per_row as c_ulonglong,
         p.bytes_per_element as c_uint,
+        p.element_width as c_uint,
+        p.element_height as c_uint,
+        p.offset as c_ulonglong,
         p.alloc_size as c_ulonglong,
         ret as u32 as c_uint,
         tail.as_ptr()
@@ -1352,6 +1475,9 @@ pub fn method(
             let mut ram_at: u64 = 0;
             let ram_len = kStatePage + p.alloc_size;
             let mut in_ram = gpu::surface_ram(&mut ram_fd, &mut ram_size);
+            if in_ram {
+                retire_surfaces(ram_fd, 0);
+            }
             {
                 let t = table();
                 let _h = shm::Hold::new(&t.lock);
@@ -1363,6 +1489,8 @@ pub fn method(
                         t.data.next_id = 1;
                     }
                     t.data.s[slot] = Surface {
+                        poller: 0,
+                        unconfirmed: core::ptr::null_mut(),
                         used: true,
                         id,
                         refs: 1,
@@ -1486,12 +1614,7 @@ pub fn method(
             if size > kBulkAttachmentsSize {
                 return kIOReturnBadArgument;
             }
-            let mut l = Local::default();
-            if !local(id, &mut l) {
-                return kIOReturnNotFound;
-            }
-            apply_bulk_attachments(l.addr, Some(&struct_in[..size]), size, mask);
-            0
+            apply_bulk_attachments(id, Some(&struct_in[..size]), size, mask)
         }
         58 => {
             // 24B156 IOSurfaceClientQueryTransactionList passes a 24-byte record array by
@@ -1607,12 +1730,7 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             if p.len() < 2 {
                 return kIOReturnBadArgument as u32 as u64;
             }
-            let mut l = Local::default();
-            if !local(id, &mut l) {
-                return not_found;
-            }
-            apply_bulk_attachments(l.addr, None, kBulkAttachmentsSize, p[1]);
-            0
+            apply_bulk_attachments(id, None, kBulkAttachmentsSize, p[1]) as u32 as u64
         }
         _ => {
             ilog!(kMissing, "IOSurface trap %u", index as c_uint);
@@ -1692,22 +1810,48 @@ pub fn unhold(id: u32) {
 /// as whole pages. False for a surface that lies in none, or is not that. The surface's CPU
 /// locks go to the GPU's host from here on.
 pub fn pages_for_gpu(id: u32, base: u64, length: u64, at: &mut u64, pages_length: &mut u64) -> bool {
-    let mut l = Local::default();
-    if !local(id, &mut l) || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage {
+    // Keep local and global references until the host sees this registration.
+    // Otherwise an early poll can report absence while the request is in flight.
+    let _local = local_hold();
+    let Some(l) = locals().get_mut(&id) else { return false };
+    if l.refs <= 0 || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage {
         return false;
     }
     {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
-        match find(&mut t.data, id) {
-            Some(s) if s.in_ram => s.on_gpu = true,
-            _ => return false,
+        let Some(slot) = find_slot(&t.data, id) else { return false };
+        let s = &mut t.data.s[slot];
+        if !s.in_ram {
+            return false;
         }
+        s.refs += 1;
+        s.on_gpu = true;
+        t.clients.add(ipc::current_task(), slot, 1);
     }
-    word(&l, kStOnGpu).store(1, Ordering::SeqCst);
+    l.refs += 1;
+    word(l, kStOnGpu).store(1, Ordering::SeqCst);
     *at = l.ram_at + kStatePage;
     *pages_length = l.len - kStatePage;
     true
+}
+
+pub fn registration_done(id: u32, lost_client: u64) {
+    if lost_client != 0 {
+        let pin = shm::make::<Registration>(1);
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        if let Some(s) = find(&mut t.data, id) {
+            // SAFETY: fresh shared allocation, linked under the table lock.
+            unsafe {
+                pin.write(Registration { client: lost_client, next: s.unconfirmed });
+            }
+            s.unconfirmed = pin;
+        } else {
+            shm::free(pin.cast());
+        }
+    }
+    unhold(id);
 }
 
 /// Before this process reads the pixels of surface `id` without a lock of the client's (the
@@ -2427,6 +2571,26 @@ mod tests {
     }
 
     #[test]
+    fn retirement_rotates_and_skips_live_claims_and_legacy_gpu_blocks() {
+        let mut t = zeroed_test_table();
+        // SAFETY: query the calling process and thread IDs.
+        let me = unsafe { ((libc::getpid() as u64) << 32) | libc::syscall(libc::SYS_gettid) as u64 };
+        for slot in 60..80 {
+            t.s[slot].id = slot as u32;
+            t.s[slot].on_gpu = true;
+            t.retiring[slot / 64] |= 1 << (slot % 64);
+        }
+        let mut batch = [Retirement::default(); RETIRE_BATCH];
+        assert_eq!(claim_retiring(&mut t, me, false, 0, &mut batch), 0);
+        assert_eq!(claim_retiring(&mut t, me, false, 79, &mut batch), 1);
+        assert_eq!(batch[0].id, 79);
+        assert_eq!(claim_retiring(&mut t, me, true, 0, &mut batch), RETIRE_BATCH);
+        assert_eq!(batch[0].id, 60);
+        assert_eq!(claim_retiring(&mut t, me, true, 0, &mut batch), 3);
+        assert_eq!(batch[..3].iter().map(|x| x.id).collect::<Vec<_>>(), [76, 77, 78]);
+    }
+
+    #[test]
     fn table_hash_and_free_list_round_trip() {
         let mut t = zeroed_test_table();
         t.next_id = 1;
@@ -2618,13 +2782,16 @@ mod tests {
     }
     #[test]
     fn bulk_attachments_set_and_remove_update_state_page_fields() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        init();
         let mut page = vec![0u8; kStatePage as usize];
         let base = page.as_mut_ptr() as u64;
         let id = 0x7fff_ff02u32;
-        {
-            let _hold = local_hold();
-            locals().insert(id, Local { id, addr: base, len: kStatePage, refs: 1, in_ram: false, ram_at: 0 });
-        }
+        fixture(id, 1, base);
+        let state =
+            |page: &[u8], off: u64| u32::from_le_bytes(page[off as usize..off as usize + 4].try_into().unwrap());
 
         let make_req = |payload: &[u8; kBulkAttachmentsSize], size: u64, mask: u64, sid: u32| -> Vec<u8> {
             let mut buf = vec![0u8; 0xa0];
@@ -2643,9 +2810,24 @@ mod tests {
         keys[100] = 1;
         keys[59] = 0xaa; // unmasked byte must not be copied
         let req = make_req(&keys, kBulkAttachmentsSize as u64, 0x4000, id);
+        for no_seed in [make_req(&keys, 132, 0, id), make_req(&keys, 100, 0x4000, id)] {
+            assert_eq!(method(27, &[], &no_seed, None, &mut oscal, &mut sout), 0);
+            assert_eq!(state(&page, kStAttachSize), 0);
+        }
         assert_eq!(method(27, &[], &req, None, &mut oscal, &mut sout), 0);
         assert_eq!(page[kStBulkAttachments as usize + 100], 1);
         assert_eq!(page[kStBulkAttachments as usize + 59], 0);
+        assert_eq!((state(&page, kStAttachSize), state(&page, kStAttachSeed)), (8, 3));
+        let words = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let mut all = words(&[id, 0, 0]);
+        all.push(0);
+        assert_eq!(method(10, &[], &all, None, &mut oscal, &mut sout), 0);
+        assert_eq!(sout, words(&[3, 3, 0, 0xd3, 0x81000000]));
+        let keyed = words(&[id, 0, 0, 0xd3, 0x82000002, 0x0b000001, 0x88000002, 65]);
+        assert_eq!(method(9, &[], &keyed, None, &mut oscal, &mut sout), 0);
+        assert_eq!(sout, words(&[5]));
+        let size = state(&page, kStAttachSize);
+        assert!(size > 8);
 
         // drawable_set_colorspace sets bits 6..7 (0xc0), bytes 59..60 = [2, 2], preserving byte 100.
         let mut cs_keys = [0u8; kBulkAttachmentsSize];
@@ -2653,6 +2835,7 @@ mod tests {
         cs_keys[60] = 2;
         let req_cs = make_req(&cs_keys, kBulkAttachmentsSize as u64, 0xc0, id);
         assert_eq!(method(27, &[], &req_cs, None, &mut oscal, &mut sout), 0);
+        assert_eq!((state(&page, kStAttachSize), state(&page, kStAttachSeed)), (size, 5));
         assert_eq!(page[kStBulkAttachments as usize + 59], 2);
         assert_eq!(page[kStBulkAttachments as usize + 60], 2);
         assert_eq!(page[kStBulkAttachments as usize + 100], 1);
@@ -2674,5 +2857,7 @@ mod tests {
             let _hold = local_hold();
             locals().remove(&id);
         }
+        assert_eq!(method(27, &[], &req, None, &mut oscal, &mut sout), kIOReturnNotFound);
+        drop_global(id);
     }
 }

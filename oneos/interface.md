@@ -277,10 +277,15 @@ each once; xnuhost of the staged runtime is asked, `runtime/bin/xnuhost --host-i
 other phone, since 2026-12-18: the preflight goes on and prints `Warning: Android takeover is not tested on this phone
 (...)`); `takeover=no` (a runtime up to 0.1.94, whose xnuhost refuses the session there) is refused; a runtime without `--host-info` (from before 2026-11-23) is refused, and so is one from before `takeover-stops=`
 when the image names it (xnuhost then refuses the conf); at least one cpufreq policy and the cell's temperature must be
-readable. The preflight then prints `Session mode: Android takeover (session-mode=takeover, from the app|the image's
+readable. The preflight then prints `Host profile: host-info: ...` (after reading `xnuhost --host-info`, including
+automatic-profile tokens such as `form-factor=`, `base=`, `base-by=`, `gpu-probe=`, `udmabuf=`, `panel=`,
+`panels=`, `backend=`, `haptics=`, `ram-mib=`, `isa=`, `backlight=`, `wifi=`, `touch=`, `soc=`, `platform=`,
+bounded under 400 bytes) and `Session mode: Android takeover (session-mode=takeover, from the app|the image's
 xnuhost.conf; host-info's line): iOS gets the touchscreen alone; Android's services stopped for the session: NAMES
 (from the default list|the image's xnuhost.conf (takeover-stops=...)); a CPU cap from the cell's temperature (50 C
-up); ...`.
+up); ...`. If `ONEIOS_REQUIRE_METAL=1` is passed while `xnuhost.conf` has `host-device=none`, preflight refuses
+with `automatic profile detection is off (host-device=none in xnuhost.conf). Remove host-device=none or set
+host-device=auto`.
 
 **The stop list** (`takeover-stops=`, takeover-stages 2026-11-23; the plan's stage 2b): services of One UI's zygote's
 restart list that no bridge of a session uses. Every return restarts that list already (section 6), so a stop adds no
@@ -387,6 +392,14 @@ the guest files in `/data/local/tmp/oneos-ios`. A missing result or `@@RESULT gu
 engine as the automatic choice. An explicit Gunyah selection still passes `gunyah` to the switch so its
 preflight can report missing inputs before stopping One UI. See [Gunyah setup](../docs/gunyah.md#the-build-in-order).
 
+`@@RESULT gunyah-prepare 1` means the runtime lists both guest kit manifests and the phone has `/dev/gunyah`.
+The `gunyah-prepare` verb verifies the staged tool and manifests before running the phone's
+`oneios-tool build gunyah prepare`. Preparation keeps One UI running. It first ends a setup that an earlier
+try left running (the phone tool's `build gunyah prepare` processes only). `gunyah-reset` deletes
+`/data/local/tmp/oneos-ios` and `.oneos-ios.prepare`; it refuses during a session and while one of them is mounted.
+`@@RESULT gunyah-files 1` says there is something to reset. The separate switch verifies runtime
+integrity and the return safeguards before launch and uses the Gunyah stage instead of the hosted image.
+
 ## 5. What xnuhost must do for the switch
 
 - **Stay in its mount namespace**, with every process it starts (iOS task processes included). The return
@@ -450,6 +463,26 @@ preflight can report missing inputs before stopping One UI. See [Gunyah setup](.
    leaves wlan0 between networks, GRO off only costs receive speed); a clean stop of xnuhost does it itself.
 3. Checks that nothing of the session is left and One UI's vold, keystore2, surfaceflinger and SELinux mode
    are as they were at the switch, on the same boot. Then starts One UI's zygote in place.
+   - **shmem THP restore (2026-12-24, host-tested only, not phone-booted):** `shmem_restore` writes the saved
+     bare mode to `/sys/kernel/mm/transparent_hugepage/shmem_enabled` with the shell builtin `echo` (one
+     `write()` syscall rather than Toybox `printf`'s two writes that triggered `EINVAL` on the trailing
+     newline on Android 14, #503) and verifies the mode via readback before failing safe.
+   - **Display composer discovery and start/restart (2026-12-24, host-tested only, not phone-booted):**
+     `oneios_switch.sh` records the discovered composer service name in `control/base/composer` before stopping
+     it in `display=drm` takeover. `oneios_return.sh` checks `control/base/composer`, expanded known composer
+     service names (`vendor.qti.hardware.display.composer` first for S24 Ultra, plus `-service`, `hwcomposer-3`,
+     `hwcomposer-3-0`, `composer-hal-3-0`, `composer-3-0`), `control/base/props` and live `getprop` matching
+     `running|stopped|restarting`, and a `/vendor/etc/init/*.rc` fallback for `android.hardware.graphics.composer`
+     (#486, #514, #507, #505), using `ctl.start` when stopped and `ctl.restart` when running.
+   - **`audioserver` restart and Gate C deferral (2026-12-24, host-tested only, not phone-booted):** Gate B
+     records the old `audioserver` PID, uses `ctl.restart audioserver` when running (or `ctl.start` when
+     stopped) so vendor HAL `onrestart` hooks run, and verifies `init.svc.audioserver=running` with a fresh PID
+     before starting `zygote`. Gate B waits up to 10 s for `media.audio_policy` (preserving the immediate S24
+     Ultra / One UI fast path); on Android 16/17 ROMs where `audioserver` waits for `system_server`'s
+     `activity` service before registering binder services (#534, #510, #524), Gate B logs deferral while
+     `init.svc.audioserver=running` and Gate C enforces `wait_found media.audio_policy 30` and
+     `wait_found media.audio_flinger 10` after `system_server` starts (failing safe if still missing, or
+     immediately in Gate B if `audioserver` is not running).
 4. Any failed check: reboot (the failsafe). A reboot is always a correct way back.
 
 Independent host-side `getevent` readers watch Volume Up + Volume Down. A separate switch-side
@@ -574,6 +607,22 @@ S24 Ultra the entry holds no defaults, and the session's command line is unchang
 `--host-device NAME` (force a row) or `--host-device none` (today's defaults on any phone); a name that is not in the
 table ends xnuhost at start (exit 2) with `xnuhost: host-device=NAME is not a known phone (...)`. xnuhost's log says
 the result in one line after its first, `host: NAME (...), matched by ro.product.model=...; read: ...; defaults: ...`.
+
+### Automatic profile contract
+
+For an unlisted ARM64 phone with a complete identity, OneOS can request
+`status ikernel-metal` or `switch VERSION 1 takeover ikernel-metal`.
+The app launcher sets `ONEIOS_ENGINE=ikernel`, `ONEIOS_SESSION_MODE=takeover`
+and `ONEIOS_REQUIRE_METAL=1` for this request. Saved engine preferences stay intact.
+The staged switch asks xnuhost for `--host-info` before selecting the engine.
+It requires the prefix `host-info: device=automatic takeover=untested engine=ikernel metal=required `
+and prints `Automatic profile: iKernel with hardware Metal required` when the takeover checks pass.
+OneOS requires that exact line as well as successful preflight. The detached switch checks again,
+records `control/base/require-metal` and passes the requirement to the inner xnuhost.
+
+The GPU host must confirm a hardware Metal device before iKernel can start. A missing helper,
+old library, software renderer or missing scanout fails setup. The normal return and battery
+guards remain active. For the log messages, see [automatic profile graphics](../docs/gpu.md#automatic-profile-graphics).
 
 ## 7. Overlay mode
 
@@ -810,6 +859,13 @@ The single `@@RESULT storage` JSON record has `used_bytes` (the sum of `system_b
 the previous setting. The value covers the OS and its data together. Automatic
 leaves 2 GiB of shared storage for Android. The next launch applies the reported
 capacity without allocating a partition. See [storage reporting](../docs/native-runtime.md#native-iphone-storage-reporting).
+
+### What iOS uses on the phone
+
+`oneios_root.sh storage show` answers `@@RESULT storage-item <id> <KiB>` per part (`image`, `runtime`, `other`, `gunyah`,
+`old-ios`, `kernel-backup`, `downloads`) and `@@RESULT storage-free <KiB>`. A file linked into two places counts once, in
+the part that uses it. `storage clean <downloads|kernel-backup>...` deletes those two only. The old iOS copy goes with
+`remove-old-ios`, the Gunyah guest with `gunyah-reset`. All of them refuse during a session.
 
 ### iKernel firmware repair
 

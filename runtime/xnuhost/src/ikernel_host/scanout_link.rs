@@ -48,6 +48,21 @@ pub const FLAG_SHOWING: u32 = 1 << 0;
 /// `RELEASED` flag bit 0: one release sync_file fd is attached.
 pub const FLAG_RELEASE_FENCE: u32 = 1 << 0;
 
+/// Bound on waiting for the restore/blank KMS fence at wake before committing the waiting frame anyway.
+const BLANK_FENCE_WAIT_MS: i32 = 100;
+
+/// True when an unsignaled blank/restore fence has blocked the first frame for the whole wait.
+fn blank_wait_expired(start: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    start.is_some_and(|t| now.duration_since(t) >= std::time::Duration::from_millis(BLANK_FENCE_WAIT_MS as u64))
+}
+
+/// Milliseconds left on the blank-fence deadline, never zero so poll still wakes up for the check.
+fn blank_remaining_ms(start: Option<std::time::Instant>) -> i32 {
+    let Some(start) = start else { return BLANK_FENCE_WAIT_MS };
+    let waited = start.elapsed().as_millis().min(BLANK_FENCE_WAIT_MS as u128) as i32;
+    (BLANK_FENCE_WAIT_MS - waited).max(1)
+}
+
 /// One 64-byte wire packet (all fields little-endian).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Packet {
@@ -219,6 +234,39 @@ pub fn listen_seqpacket(addr: &str) -> std::io::Result<OwnedFd> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(fd)
+}
+
+/// The host row's ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1 (galaxy-s24-exynos), set by `run` from the row's env list.
+static FB_WIDTH_FROM_PITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `run`: linear frames get a framebuffer as wide as their pitch (the host row asks for it).
+pub fn set_fb_width_from_pitch(on: bool) {
+    FB_WIDTH_FROM_PITCH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The KMS framebuffer width for a frame `width` pixels wide with rows `stride` bytes apart. exynos-drm's DPP reads a
+/// linear framebuffer at width x 4 bytes a row whatever its pitch (Galaxy S24 Exynos, docs/s24-exynos.md): the
+/// Xclipse's 1080-wide frame, linear at gralloc's 4352-byte stride (1088 pixels), came out sheared in ~17 bands, the
+/// same at a pitch of 4352 or 4320, and a dump of the buffer was a clean frame at 4352. Where the row asks for it, a
+/// linear frame of a 4-byte format gets a framebuffer as wide as its pitch (1088); the plane's source rectangle, the
+/// panel's 1080 from the modeset, leaves the padding off the panel. Elsewhere, or for a tiled modifier: `width`.
+fn fb_width_for(width: u32, stride: u32, modifier: u64, fourcc: u32) -> u32 {
+    if FB_WIDTH_FROM_PITCH.load(std::sync::atomic::Ordering::Relaxed) {
+        pitch_width(width, stride, modifier, fourcc)
+    } else {
+        width
+    }
+}
+
+/// [`fb_width_for`]'s rule, pure: the pitch in 4-byte pixels for a padded linear frame, else `width`.
+fn pitch_width(width: u32, stride: u32, modifier: u64, fourcc: u32) -> u32 {
+    // Only the 4-byte SDR layouts are covered by the observed DPP behavior. Keep HDR, tiled and other formats unchanged.
+    let sdr = [*b"AB24", *b"XB24", *b"AR24", *b"XR24"].contains(&fourcc.to_le_bytes());
+    if sdr && modifier == 0 && stride.is_multiple_of(4) && stride > width.saturating_mul(4) {
+        stride / 4
+    } else {
+        width
+    }
 }
 
 /// Connects to an `AF_UNIX` `SOCK_SEQPACKET` address (`@name` or filesystem path); used by tests.
@@ -854,9 +902,24 @@ impl Connection {
         self.on_screen.as_ref().filter(|frame| !frame.fence_signaled)?.out_fence.as_ref()
     }
 
+    fn retire_forgotten_if_inactive(&mut self, id: u64, backend: &mut dyn ScanoutBackend) {
+        let still_active = self.on_screen.as_ref().is_some_and(|s| s.buffer == id)
+            || self.pending.as_ref().is_some_and(|p| p.buffer == id);
+        if !still_active {
+            if let Some(buf) = self.forgotten_active.remove(&id) {
+                if let Some(fence) = self.pending_out_fence().and_then(|f| f.try_clone().ok()) {
+                    self.retiring.push(RetiringBuffer { buf, fence: Some(fence) });
+                } else {
+                    backend.destroy_buffer(buf.fb);
+                }
+            }
+        }
+    }
+
     fn release_all_held(&mut self, backend: &mut dyn ScanoutBackend) {
         if let Some(p) = self.pending.take() {
             let _ = self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref());
+            self.retire_forgotten_if_inactive(p.buffer, backend);
         }
         let wait_fence = self.pending_out_fence().map(AsRawFd::as_raw_fd);
         if let Some(shown) = self.on_screen.take() {
@@ -886,6 +949,8 @@ impl Connection {
         let Some(p) = self.pending.take() else { return Ok(()) };
         if !showing {
             self.stats.dropped += 1;
+            self.retire_forgotten_if_inactive(p.buffer, backend);
+            self.reap_retiring(backend);
             self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref())?;
             return Ok(());
         }
@@ -911,6 +976,8 @@ impl Connection {
             }
             _ => {
                 self.stats.dropped += 1;
+                self.retire_forgotten_if_inactive(p.buffer, backend);
+                self.reap_retiring(backend);
                 self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref())?;
                 return Ok(());
             }
@@ -985,6 +1052,8 @@ impl Connection {
                     self.flip_err_logged = true;
                 }
                 self.stats.dropped += 1;
+                self.retire_forgotten_if_inactive(p.buffer, backend);
+                self.reap_retiring(backend);
                 self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref())
             }
         }
@@ -1083,9 +1152,10 @@ impl Connection {
                 if let Some(old) = self.buffers.remove(&pkt.buffer) {
                     self.retire_or_destroy(pkt.buffer, old, backend);
                 }
+                let fb_width = fb_width_for(pkt.width, pkt.stride, pkt.modifier, pkt.fourcc);
                 match backend.import_buffer(
                     dmabuf.as_raw_fd(),
-                    pkt.width,
+                    fb_width,
                     pkt.height,
                     pkt.stride,
                     pkt.offset,
@@ -1097,7 +1167,7 @@ impl Connection {
                         logi!(
                             "ikernel: scanout: imported buffer {} ({}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
                             pkt.buffer,
-                            pkt.width,
+                            fb_width,
                             pkt.height,
                             pkt.stride,
                             pkt.offset,
@@ -1153,6 +1223,8 @@ impl Connection {
                     self.pending.replace(PendingFrame { transfer, buffer: pkt.buffer, seq: pkt.seq, acquire_fence: fd })
                 {
                     self.stats.skipped += 1;
+                    self.retire_forgotten_if_inactive(old.buffer, backend);
+                    self.reap_retiring(backend);
                     self.send_released(old.buffer, old.seq, 0, old.acquire_fence.as_ref())
                         .map_err(|e| format!("send mailbox RELEASED: {e}"))?;
                 }
@@ -1442,6 +1514,9 @@ fn receiver_main(
 ) {
     boost_scanout_thread();
     let mut conn: Option<Connection> = None;
+    // When the blank/restore fence started blocking the first post-wake frame. A monotonic deadline
+    // keeps recurring socket events from resetting the wait (poll's timeout alone would be reset).
+    let mut blank_wait_start: Option<std::time::Instant> = None;
 
     loop {
         // If a blank/retire boundary finished since the previous iteration, clear it and commit any waiting frame.
@@ -1498,6 +1573,9 @@ fn receiver_main(
             }
             if c.pending.is_some() {
                 if let Some(bf) = c.blank_fence.as_ref() {
+                    blank_wait_start.get_or_insert_with(std::time::Instant::now);
+                    let remaining = blank_remaining_ms(blank_wait_start);
+                    timeout_ms = if timeout_ms < 0 { remaining } else { timeout_ms.min(remaining) };
                     blank_fence_slot = Some(nfds);
                     fds[nfds] = libc::pollfd { fd: bf.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                     nfds += 1;
@@ -1616,6 +1694,41 @@ fn receiver_main(
             }
         }
 
+        if blank_fence_slot.is_none() {
+            blank_wait_start = None;
+        }
+        // A blank/restore fence that never signals must not hold the first post-wake frame forever.
+        if blank_fence_slot.is_some() && blank_wait_expired(blank_wait_start, std::time::Instant::now()) {
+            let mut drop_conn = None;
+            if let Some(c) = conn.as_mut() {
+                if c.pending.is_some()
+                    && !c.waiting_busy
+                    && c.blank_fence.as_ref().is_some_and(|f| !backend.fence_completed(f.as_raw_fd()))
+                {
+                    logi!(
+                        "ikernel: scanout: blank boundary fence still unsignaled after {} ms; retrying with the waiting frame",
+                        BLANK_FENCE_WAIT_MS
+                    );
+                    c.blank_fence = None;
+                    blank_wait_start = None;
+                    c.reap_retiring(&mut *backend);
+                    let show = showing_flag.load(Ordering::Acquire) && backend.showing();
+                    if show {
+                        if let Err(e) = c.try_commit_pending(&mut *backend, show, &mut ready) {
+                            drop_conn = Some(format!("commit after blank timeout failed: {e}"));
+                        }
+                    }
+                }
+            }
+            if let Some(why) = drop_conn {
+                logi!("ikernel: scanout: connection ended ({})", why);
+                if let Some(old) = conn.take() {
+                    old.teardown(&mut *backend, false);
+                }
+                continue;
+            }
+        }
+
         // Out-fence signaled (or fallback timeout elapsed) while a pending frame waited after EBUSY.
         let (retry_busy, fence_ready) = match fence_slot {
             Some(idx) => {
@@ -1661,6 +1774,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pitch_width_exynos() {
+        // The Galaxy S24 Exynos frame: 1080 wide, gralloc's 4352-byte rows, linear -> a 1088-wide framebuffer.
+        let abgr = u32::from_le_bytes(*b"AB24");
+        assert_eq!(pitch_width(1080, 4352, 0, abgr), 1088);
+        assert_eq!(pitch_width(1080, 4352, 0, u32::from_le_bytes(*b"AB30")), 1080);
+        assert_eq!(pitch_width(1080, 4352, 0, u32::from_le_bytes(*b"NV12")), 1080);
+        // Already tight, a tiled modifier, or a pitch that is not whole 4-byte pixels: the frame's width.
+        assert_eq!(pitch_width(1080, 4320, 0, abgr), 1080);
+        assert_eq!(pitch_width(1080, 4352, 0x0300_0000_0000_0001, abgr), 1080);
+        assert_eq!(pitch_width(1080, 4354, 0, abgr), 1080);
+        // Off unless the host row asks: fb_width_for is the frame's width.
+        assert_eq!(fb_width_for(1080, 4352, 0, abgr), 1080);
+    }
+
+    #[test]
     fn scanout_thread_sched_readback_line() {
         assert_eq!(
             scanout_sched_line(Ok(()), Some((0, -8, 768)), -8, 768),
@@ -1677,6 +1805,26 @@ mod tests {
     }
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn blank_wait_expires_on_a_monotonic_deadline() {
+        let now = std::time::Instant::now();
+        assert!(!blank_wait_expired(None, now));
+        assert!(!blank_wait_expired(Some(now), now));
+        let waited = Duration::from_millis(BLANK_FENCE_WAIT_MS as u64);
+        assert!(blank_wait_expired(Some(now - waited), now));
+        assert!(!blank_wait_expired(Some(now - waited / 2), now));
+    }
+
+    #[test]
+    fn blank_remaining_caps_poll_at_the_deadline() {
+        assert_eq!(blank_remaining_ms(None), BLANK_FENCE_WAIT_MS);
+        let now = std::time::Instant::now();
+        let fresh = blank_remaining_ms(Some(now));
+        assert!(fresh > 0 && fresh <= BLANK_FENCE_WAIT_MS);
+        let waited = Duration::from_millis(BLANK_FENCE_WAIT_MS as u64);
+        assert_eq!(blank_remaining_ms(Some(std::time::Instant::now() - waited)), 1);
+    }
 
     fn dummy_fd() -> OwnedFd {
         // An eventfd acts as a valid kernel fd for SCM_RIGHTS and poll(POLLIN) tests.
@@ -2933,5 +3081,200 @@ mod tests {
         assert!(owner.load(Ordering::Acquire));
 
         rx.stop();
+    }
+
+    #[test]
+    fn blank_wait_commits_the_first_wake_frame_without_another_event() {
+        let sock = format!("@oneios-scanout-test-blank-fallback-{}", std::process::id());
+        let (backend, state) = FakeBackend::with_self_release(120_000, true);
+        let owner = Arc::new(AtomicBool::new(false));
+        let restore_fence = unsignaled_fd();
+        state.0.lock().unwrap().restore_fences_to_signal.push(restore_fence);
+
+        let mut rx = ScanoutReceiver::start_with_backend_owner(&sock, backend, owner.clone()).unwrap();
+        let client = connect_seqpacket(&sock).unwrap();
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((ready.magic, ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        let dmabuf = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 5,
+                width: 1440,
+                height: 3120,
+                stride: 5888,
+                fourcc: 0x3432_4241,
+                ..Default::default()
+            },
+            Some(dmabuf.as_raw_fd()),
+        )
+        .unwrap();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 5, seq: 1, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        {
+            let s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.is_empty()).unwrap();
+            assert_eq!(guard.flipped.len(), 1);
+        }
+
+        // Blank keeps the unsignaled restore fence as the blank/retire boundary.
+        rx.set_showing(false);
+        let (rel1, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel1.magic, rel1.seq), (MAGIC_RELEASED, 1));
+        let (off_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((off_ready.magic, off_ready.flags), (MAGIC_READY, 0));
+
+        rx.set_showing(true);
+        let (on_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((on_ready.magic, on_ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        // One post-wake frame; the fence stays unsignaled and no further socket traffic arrives.
+        let acq = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_FRAME,
+                version: PROTOCOL_VERSION,
+                buffer: 5,
+                seq: 2,
+                flags: FLAG_ACQUIRE_FENCE,
+                ..Default::default()
+            },
+            Some(acq.as_raw_fd()),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(state.0.lock().unwrap().flipped.len(), 1, "the frame waits for the blank boundary first");
+
+        // No fence signal and no socket event: the deadline alone commits it.
+        {
+            let s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.len() < 2).unwrap();
+            assert_eq!(guard.flipped.len(), 2);
+            assert!(guard.flipped[1].1);
+        }
+
+        rx.stop();
+    }
+
+    #[test]
+    fn forgotten_pending_buffer_is_destroyed_on_mailbox_skip_and_flip_error() {
+        let (mut backend, state) = FakeBackend::new(120_000);
+        let (ours, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let mut conn = Connection::new(ours, Arc::new(AtomicBool::new(false)));
+        let mut ready = ReadySignal::new(Box::new(|| {}));
+
+        // 1. Handshake.
+        conn.handle_packet(
+            Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+        let (rdy, _) = recv_blocking(peer.as_raw_fd());
+        assert_eq!(rdy.magic, MAGIC_READY);
+
+        // 2. Import buffers 1 (fb 100), 2 (fb 101), 3 (fb 102).
+        for id in [1u64, 2, 3] {
+            conn.handle_packet(
+                Packet {
+                    magic: MAGIC_BUFFER,
+                    version: PROTOCOL_VERSION,
+                    buffer: id,
+                    width: 64,
+                    height: 64,
+                    stride: 256,
+                    fourcc: 0x3432_4241,
+                    ..Default::default()
+                },
+                Some(dummy_fd()),
+                &mut *backend,
+                true,
+                &mut ready,
+            )
+            .unwrap();
+        }
+
+        // 3. Flip buffer 1 on screen (signaled out_fence).
+        conn.handle_packet(
+            Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 1, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+
+        // 4. Queue buffer 2 as pending via EBUSY, then FORGET buffer 2 while it is only pending (not on_screen).
+        state.0.lock().unwrap().ebusy_flips_left = 1;
+        conn.handle_packet(
+            Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 2, seq: 2, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+        assert!(conn.waiting_busy && conn.pending.as_ref().is_some_and(|p| p.buffer == 2));
+
+        conn.handle_packet(
+            Packet { magic: MAGIC_FORGET, version: PROTOCOL_VERSION, buffer: 2, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+        assert!(conn.forgotten_active.contains_key(&2));
+        assert!(!state.0.lock().unwrap().destroyed.contains(&101));
+
+        // 5. Mailbox-replace pending buffer 2 with buffer 3: forgotten buffer 2 (fb 101) must be destroyed immediately.
+        conn.handle_packet(
+            Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 3, seq: 3, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+        let (rel, _) = recv_blocking(peer.as_raw_fd());
+        assert_eq!((rel.magic, rel.buffer, rel.seq), (MAGIC_RELEASED, 2, 2));
+        assert!(!conn.forgotten_active.contains_key(&2), "forgotten skipped pending buffer must not leak");
+        assert!(state.0.lock().unwrap().destroyed.contains(&101), "fb 101 must be destroyed");
+
+        // 6. FORGET pending buffer 3, then fail its commit: fb 102 must also be destroyed cleanly.
+        conn.handle_packet(
+            Packet { magic: MAGIC_FORGET, version: PROTOCOL_VERSION, buffer: 3, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+        assert!(conn.forgotten_active.contains_key(&3));
+        state.0.lock().unwrap().fail_flips_left = 1;
+        conn.try_commit_pending(&mut *backend, true, &mut ready).unwrap();
+        let (rel3, _) = recv_blocking(peer.as_raw_fd());
+        assert_eq!((rel3.magic, rel3.buffer, rel3.seq), (MAGIC_RELEASED, 3, 3));
+        assert!(!conn.forgotten_active.contains_key(&3), "forgotten failed pending buffer must not leak");
+        assert!(state.0.lock().unwrap().destroyed.contains(&102), "fb 102 must be destroyed");
+
+        conn.teardown(&mut *backend, false);
     }
 }

@@ -60,6 +60,7 @@ pub enum GpuPart {
     Record,
     Driver,
     Bundle,
+    BundleMac,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -70,18 +71,23 @@ pub enum GuestPart {
     Dns,
     Gpsd,
     UltraIsland,
+    CameraZoom,
     OneiosApp,
     Installer,
     Tests,
     Netbench,
+    AudioMac,
+    DnsMac,
+    MacInput,
 }
 
-const V54_PARTS: [GuestPart; 6] = [
+const V54_PARTS: [GuestPart; 7] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::CameraZoom,
     GuestPart::OneiosApp,
 ];
 
@@ -98,10 +104,10 @@ pub struct Args {
     /// Leave a target out (repeatable)
     #[arg(long, value_enum)]
     skip: Vec<Target>,
-    /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle; default: all)
+    /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench; default: all)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
@@ -190,7 +196,7 @@ fn jobs() -> Result<usize> {
 }
 
 /// Match the external/ikernel-oneios gitlink. The GPU manifests come from this same revision.
-pub(crate) const IDROID_COMMIT: &str = "c554e1d05e7e70794c91dd455c6fee82175e46c1";
+pub(crate) const IDROID_COMMIT: &str = "b39c8ec716758af8b3411661f9b7532823b4cc27";
 pub(crate) const IDROID_URL: &str = "https://github.com/tiann/iDroid";
 
 /// Prefer an explicit mirror, then the submodule, shared reference clone and the build cache.
@@ -217,6 +223,22 @@ fn has_commit(store: &Path, commit: &str) -> bool {
             .is_ok_and(|s| s.success())
 }
 
+/// The pauses between the tries of a fetch. GitHub at times asks a shared CI machine for a login for a public repository.
+const FETCH_WAITS: [std::time::Duration; 3] =
+    [std::time::Duration::from_secs(5), std::time::Duration::from_secs(20), std::time::Duration::from_secs(60)];
+
+/// Run `step` until it works, at most once more than there are `waits`; the last error is the answer.
+fn tries<T>(waits: &[std::time::Duration], mut step: impl FnMut() -> Result<T>) -> Result<T> {
+    for wait in waits {
+        match step() {
+            Ok(value) => return Ok(value),
+            Err(why) => job::step(&format!("{why}; trying again in {} s", wait.as_secs())),
+        }
+        std::thread::sleep(*wait);
+    }
+    step()
+}
+
 /// Find the pinned object locally or shallow-fetch that one commit from [`IDROID_URL`].
 fn fetch_revision(root: &Path, cache: &Path, commit: &str) -> Result<PathBuf> {
     if let Some(store) = object_stores(root, cache).into_iter().find(|store| has_commit(store, commit)) {
@@ -233,12 +255,18 @@ fn fetch_revision(root: &Path, cache: &Path, commit: &str) -> Result<PathBuf> {
             |_| {},
         )?;
     }
-    logged(
-        Command::new("git").arg("-C").arg(&store).args(["fetch", "-q", "--depth", "1", IDROID_URL, commit]),
-        &cache.join("logs/idroid-fetch.log"),
-        "git fetch (iDroid)",
-        |_| {},
-    )?;
+    tries(&FETCH_WAITS, || {
+        logged(
+            Command::new("git")
+                .arg("-C")
+                .arg(&store)
+                .args(["fetch", "-q", "--depth", "1", IDROID_URL, commit])
+                .env("GIT_TERMINAL_PROMPT", "0"),
+            &cache.join("logs/idroid-fetch.log"),
+            "git fetch (iDroid)",
+            |_| {},
+        )
+    })?;
     if !has_commit(&store, commit) {
         return Err(format!("{} has no {commit} after the fetch", store.display()));
     }
@@ -812,7 +840,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         let ctx =
             Ctx::new(root, root.join("out/ikernel-cache/runtime"), jobs()?, None, vec![], V54_PARTS.to_vec(), false);
         crate::build_ikernel_guest::build(&ctx).map_err(|e| {
-            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app` outputs)", dir.display())
+            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app` outputs)", dir.display())
         })?;
         source = ctx.out.join("guest");
         raw = true;
@@ -851,13 +879,41 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
             fs::remove_dir(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
         }
     }
-    if !source.join(pack::IKERNEL_ISLAND).is_file() {
-        let stale = dest.join(pack::IKERNEL_ISLAND);
+    for optional in [pack::IKERNEL_ISLAND, pack::IKERNEL_CAMERA_ZOOM] {
+        if source.join(optional).is_file() {
+            continue;
+        }
+        let stale = dest.join(optional);
         if let Err(e) = fs::remove_file(&stale) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("{}: {e}", stale.display()));
             }
         }
+    }
+    Ok(())
+}
+
+fn stage_mac_guest(dir: &Path, out: &Path) -> Result<()> {
+    let raw_src = dir.join("guest-mac");
+    let staged_src = dir.join(pack::MAC_GUEST);
+    let source = if raw_src.is_dir() {
+        raw_src
+    } else if staged_src.is_dir() {
+        staged_src
+    } else {
+        return Ok(());
+    };
+    let files = pack::mac_guest_files_in(&source);
+    if files.is_empty() {
+        return Ok(());
+    }
+    pack::check_mac_guest(&source).map_err(|e| match e {
+        pack::Stop::Failed(s) | pack::Stop::Refused(s) => s,
+    })?;
+    let dest = out.join(pack::MAC_GUEST);
+    for (name, mode) in files {
+        copy_into_place(&source.join(name), &dest.join(name), mode)?;
+        println!("build ikernel: {}", dest.join(name).display());
     }
     Ok(())
 }
@@ -876,7 +932,8 @@ pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path
         println!("build ikernel: {}", dest.display());
     }
     stage_gpu_stack_from_dir(root, ikernel_dir, out)?;
-    stage_native_guest(root, ikernel_dir, out)
+    stage_native_guest(root, ikernel_dir, out)?;
+    stage_mac_guest(ikernel_dir, out)
 }
 
 pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
@@ -1198,6 +1255,7 @@ pub(crate) fn write_test_guest(guest: &Path, raw: bool) {
         ("usr/libexec/idroid-dns", "idroid-dns", 2, oneios_phone::ikernel::DNS_UDP_MARKER),
         ("usr/libexec/ikernel-gpsd", "com.apple.gpsd", 2, "com.apple.gpsd.ikernel"),
         (pack::IKERNEL_ISLAND, "org.oneios.UltraIsland", 6, "layout"),
+        (pack::IKERNEL_CAMERA_ZOOM, "org.oneios.CameraZoom", 6, "camera zoom"),
         ("Applications/OneiOS.app/OneiOS", "org.oneios.ControlCenter", 2, "app"),
     ] {
         let path = guest.join(name);
@@ -1228,6 +1286,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fetch_is_tried_again_and_gives_the_last_error() {
+        let waits = [std::time::Duration::ZERO; 2];
+        let run = |good: u32| {
+            let mut n = 0;
+            let got = tries(&waits, || {
+                n += 1;
+                if n >= good {
+                    Ok(n)
+                } else {
+                    Err(format!("try {n}"))
+                }
+            });
+            (got, n)
+        };
+        assert_eq!(run(1), (Ok(1), 1));
+        assert_eq!(run(3), (Ok(3), 3));
+        assert_eq!(run(9), (Err("try 3".to_string()), 3));
+    }
+
+    #[test]
     fn plans() {
         assert_eq!(plan(&[], &[]).unwrap(), RUST_PORTS);
         assert_eq!(plan(&[Target::All], &[]).unwrap(), EVERY);
@@ -1252,7 +1330,7 @@ mod tests {
             "--skip",
             "gpu",
             "--guest-parts",
-            "audio,dns,oneios-app",
+            "audio,dns,camera-zoom,oneios-app",
             "--fwprep-ref",
             "--out",
             "o",
@@ -1261,7 +1339,7 @@ mod tests {
         .unwrap();
         assert_eq!(t.a.targets, [Target::Ref, Target::Rust]);
         assert_eq!(t.a.skip, [Target::Gpu]);
-        assert_eq!(t.a.guest_parts, [GuestPart::Audio, GuestPart::Dns, GuestPart::OneiosApp]);
+        assert_eq!(t.a.guest_parts, [GuestPart::Audio, GuestPart::Dns, GuestPart::CameraZoom, GuestPart::OneiosApp]);
         assert!(t.a.fwprep_ref);
         assert_eq!(t.a.out.as_deref(), Some(Path::new("o")));
         assert!(t.a.rust_optional);
@@ -1497,6 +1575,7 @@ mod tests {
             ("lib/guest/reims-graphics.bundle/wire-version-3", 0o644),
             ("lib/guest/ikernel/24B156/usr/libexec/idroid-dns", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib", 0o755),
+            ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib", 0o755),
             ("lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist", 0o644),
             ("lib/LICENSES.ikernel-gpu.txt", 0o644),
         ] {
@@ -1506,7 +1585,7 @@ mod tests {
         }
 
         let kit = dst.join(pack::IKERNEL_GUEST);
-        assert_eq!(pack::files_of(&kit).unwrap().len(), 10);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 11);
         for (name, mode) in pack::IKERNEL_APP_FILES {
             let staged = kit.join(name);
             assert_eq!(
@@ -1524,6 +1603,7 @@ mod tests {
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).join("OneiOS").is_file());
         fs::remove_dir_all(src.join("guest").join(pack::IKERNEL_APP)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_ISLAND)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_CAMERA_ZOOM)).unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
         assert!(!kit.join(pack::IKERNEL_ISLAND).exists());
@@ -1615,6 +1695,40 @@ mod tests {
         assert!(is_ws2);
         assert_eq!(ws_manifest, dir.join("tools/oneios-tool/Cargo.toml"));
         assert_eq!(ws_dir, dir.join("tools/oneios-tool"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_gpu_and_guest_parts_parse_and_stage_mac_guest_is_optional() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct T {
+            #[command(flatten)]
+            a: Args,
+        }
+        let parsed = T::try_parse_from([
+            "x",
+            "gpu",
+            "guest",
+            "--gpu-parts",
+            "bundle-mac",
+            "--guest-parts",
+            "audio-mac,dns-mac,mac-input",
+        ])
+        .unwrap();
+        assert_eq!(parsed.a.gpu_parts, [GpuPart::BundleMac]);
+        assert_eq!(parsed.a.guest_parts, [GuestPart::AudioMac, GuestPart::DnsMac, GuestPart::MacInput]);
+
+        // Absent guest-mac/ succeeds cleanly on Linux-only builds and never touches lib/guest/.
+        let dir = std::env::temp_dir().join(format!("oneios-stage-mac-guest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let out = dir.join("out");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        stage_mac_guest(&src, &out).unwrap();
+        assert!(!out.join(pack::MAC_GUEST).exists());
+        assert!(!out.join("lib/guest").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -41,6 +41,18 @@ fn macho(magic: [u8; 4], cputype: u32, filetype: u32) -> Vec<u8> {
 }
 
 const LE64: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+#[test]
+fn optional_camera_zoom_member_is_included_only_when_built() {
+    let root = stage("camera-zoom-member", &[]);
+    let guest = root.join(IKERNEL_GUEST);
+    let member = guest.join(IKERNEL_CAMERA_ZOOM);
+    assert!(!ikernel_guest_files_in(&guest).any(|(name, _)| name == IKERNEL_CAMERA_ZOOM));
+
+    std::fs::create_dir_all(member.parent().unwrap()).unwrap();
+    std::fs::write(&member, b"signed dylib").unwrap();
+    assert!(ikernel_guest_files_in(&guest).any(|(name, mode)| name == IKERNEL_CAMERA_ZOOM && mode == 0o755));
+    let _ = std::fs::remove_dir_all(root);
+}
 
 /// The good record of a kernel, with `change` applied to its text.
 fn record(kernel: &[u8], change: impl Fn(String) -> String) -> Vec<u8> {
@@ -231,6 +243,37 @@ fn every_macho_but_our_kernel_is_refused() {
 }
 
 #[test]
+fn a_gunyah_seed_kernel_is_accepted_only_as_a_native_template_of_its_folder_s_build() {
+    let kernel = macho(LE64, 0x0100_000c, 2);
+    let seed = "lib/gunyah/kernel-seed/24A446/xnu.macho";
+    let seed_record = "lib/gunyah/kernel-seed/24A446/xnu.macho.build.json";
+    let session = record(&kernel, |text| text);
+    let with =
+        |fields: &str| record(&kernel, |text| text.replacen("\"build_id\"", &format!("{fields}\"build_id\""), 1));
+    let check = |name: &str, json: &[u8]| {
+        refusal(
+            name,
+            &[
+                ("kernel/xnu.macho", &kernel),
+                ("kernel/xnu.macho.build.json", &session),
+                (seed, &kernel),
+                (seed_record, json),
+            ],
+        )
+    };
+    let native = "\"profile\": \"ios-27.0.1-24A446\", \"config\": {\"XNU_DEBUG\": \"n\"}, ";
+    assert_eq!(check("seed", &with(native)), "");
+    assert!(check("seed-profile", &with(&native.replace("24A446", "24B156"))).contains("its folder names build 24A446"));
+    assert!(check("seed-hosted", &with(&native.replace("XNU_DEBUG\": \"n", "XNU_HOSTED\": \"y")))
+        .contains("not a hosted one"));
+    // The same provenance rules as every other kernel.
+    let restricted = record(&kernel, |text| {
+        text.replacen("\"restricted_sources\": []", "\"restricted_sources\": [\"corecrypto-2023\"]", 1)
+    });
+    assert!(check("seed-restricted", &restricted).contains("may not be redistributed"));
+}
+
+#[test]
 fn paths_links_and_special_files_are_refused() {
     for (path, refused_at, segment) in [
         ("notes,v2.txt", "notes,v2.txt", "notes,v2.txt"),
@@ -333,6 +376,32 @@ fn our_guest_plugins_are_taken_and_named_in_the_manifest() {
     let listed: Vec<String> = metal.get("cdhashes").and_then(Value::as_list).unwrap().iter().map(str_value).collect();
     assert_eq!(listed, want);
     assert_eq!(document.get("camera").and_then(|c| c.get("path")).and_then(Value::as_str), Some(CAMERA_DIR));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn single_binary_unixnu_nativemetal_bundle_packs_without_turnip_dylib() {
+    use oneios_testkit::fixture::signed_macho;
+    let (plugin, plugin_hash) = signed_macho("org.blu-sharky.NativeAdrenoMetal", MH_BUNDLE, true, b"nativemetal-v2");
+    let record = format!(
+        "{{\"bundle\": \"NativeAdrenoMetal.bundle\", \"target\": \"iPhone18,2 24B156\", \"files\": {{\"NativeAdrenoMetal\": {{\"cdhash\": \"{plugin_hash}\"}}}}, \"cdhashes\": [\"{plugin_hash}\"], \"sources\": {{\"UniXNU-NativeMetal\": \"24d15979cf470f90b312c2c5db42f41a80638e0b\", \"mesa-unixnu\": \"85fda3b36405bcaea8bffc64aa4f2651dc90770d\"}}}}"
+    );
+    let files = vec![
+        ("bin/xnuhost".to_string(), b"#!/bin/sh\n".to_vec()),
+        (format!("{METAL_BUNDLE}/Info.plist"), b"<plist/>".to_vec()),
+        (format!("{METAL_BUNDLE}/NativeAdrenoMetal"), plugin),
+        (format!("{METAL_BUNDLE}/oneios-target"), b"iPhone18,2 24B156\n".to_vec()),
+        (METAL_RECORD.to_string(), record.into_bytes()),
+    ];
+    assert_eq!(refusal_of("nativemetal-ok", &files), "");
+    let borrowed: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), b.as_slice())).collect();
+    let root = stage("nativemetal-manifest", &borrowed);
+    std::fs::set_permissions(root.join("bin/xnuhost"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    manifest(&root, "0.1.0", "00", "0", "0.4.80", "0").unwrap();
+    let document = json::load(root.join(MANIFEST)).unwrap();
+    let metal = document.get("metal").unwrap();
+    let listed: Vec<String> = metal.get("cdhashes").and_then(Value::as_list).unwrap().iter().map(str_value).collect();
+    assert_eq!(listed, vec![plugin_hash]);
     let _ = std::fs::remove_dir_all(&root);
 }
 

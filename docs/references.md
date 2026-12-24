@@ -50,8 +50,10 @@ Two consequences for OneiOS:
 | Guest kernel: transport and user client | `package/DroidVMVirtioGpu.cpp`, `DroidVMVirtioGpu3D.cpp`, `DroidVMVirtioGpuDisplay.cpp`, `DroidVMGpu.cpp`; `ipados27/scripts/build-droidvm-gpu.py`, `link-droidvm-gpu-sources.py` | `UniXNU-droidvm` f9121cd (already in `kernel/pins.sh`) | BSD-2-Clause-Patent | **Direct**: unchanged if xnuhost's device behaves as crosvm's |
 | Guest kernel: accelerator | `NativeAdrenoUserClient.cpp`, `NativeAdrenoPublish.cpp`, `NativeAdrenoSubmit.cpp`, `NativeAdrenoMemory.cpp`, `NativeAdrenoAccelerator.cpp`, `DroidVMVirtgpuABI.h`, `NativeAdrenoABI.h` | `NativeAdreno` 627836d (= `drivers/Adreno740` of the kernel base 62d0b11) | MIT | **Direct** (only these files; the GMU, SMMU, ring and firmware files are sheng's hardware) |
 | Guest kernel: policy | `droidvm-gpu-sandbox-first.patch`, `droidvm-gpu-grant-apps.patch`, `droidvm-surface-gpu-wait.patch`, `droidvm-osmetaclass-adopt-superclass.patch`, `zzw-native-sandbox-grant-patterns.patch` | `UniXNU-droidvm` | BSD-2-Clause-Patent | Already in `kernel/device/patches/xnu-12377/series` |
-| User space: plug-in | `NativeAdrenoMetalPlugin.mm`, `NativeBridgeMetalFrontend.mm`, `bridge/`, `shaders/`, `tools/` | `NativeMetal` b0d6a07 (= `drivers/AdrenoMetal` of the kernel base) | MIT | **Direct** for the API; its QuartzCore and RenderBox hooks are found per shared cache, so they must be re-found in the iPhone18,2 cache (`macOS-DroidVM/docs/TODO-gpu.md`) |
-| Native iKernel translator | metal2vulkan `13d88d6e` | [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | GPL-2.0 / LGPL-3.0 parts | Built by `oneios-tool build ikernel gpu` from the [iDroid GPU lock and manifests](#native-runtime-reference-pin). |
+| User space: default hosted Metal runtime (`NativeAdrenoMetalV2`) | `objc/NativeAdrenoMetalV2`, `cpp/air-to-nir`, `cpp/pm4-a740`, `rust/metal-plan`, `rust/backend-xnu-adreno`, `rust/native-metal-v2-ffi` + `userland/metal/nativemetal/patches/` | `UniXNU-NativeMetal` `24d15979` ([UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)) | BSD-2-Clause-Patent | **Direct** standalone Metal -> Adreno 740/750 driver (`AIR -> NIR -> IR3` + PM4, zero `metal2vulkan`/Turnip/`libLLVM`). Default hosted Metal runtime for `xnuhost` via `0001-xnuhost-virtgpu-transport.patch` (`0x4149` / `drm2kgsl`); host-tested and `arm64e-apple-ios27.0` cross-built, not yet phone-booted |
+| User space: static NIR/IR3 compiler libs | `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a` | `mesa-unixnu` `85fda3b36405` ([Mesa](https://gitlab.freedesktop.org/mesa/mesa)) | MIT | Exact Mesa commit pinned by `UniXNU/NativeMetal` for `cpp/air-to-nir`; no Vulkan/Turnip runtime built |
+| User space: plug-in (fallback `rt`/`624bab3`) | `NativeAdrenoMetalPlugin.mm`, `NativeBridgeMetalFrontend.mm`, `bridge/`, `shaders/`, `tools/` | `NativeMetal` b0d6a07 (= `drivers/AdrenoMetal` of the kernel base) | MIT | **Direct** for the API; its QuartzCore and RenderBox hooks are found per shared cache, so they must be re-found in the iPhone18,2 cache (`macOS-DroidVM/docs/TODO-gpu.md`) |
+| Native iKernel translator | metal2vulkan `e57bd01c` | [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2) | GPL-2.0 / LGPL-3.0 parts | Built by `oneios-tool build ikernel gpu` from the [iDroid GPU lock and manifests](#native-runtime-reference-pin). |
 | User space: translator | metal2vulkan `624bab3` (`development`) + `patches/metal2vulkan/0001..0038` | steelbrain/metal2vulkan, patches in `Droid-VM-UniXNU` 62d0b11 (pin: `scripts/data/gpu-metal-vulkan-inputs.json`) | GPL-2.0 / LGPL-3.0 parts | Direct. In the table as `metal2vulkan` since 2026-11-11 (`userland/metal/build.sh` builds it; the shallow clone is 1.8 GB with its fixtures). Never linked into the kernel. Kept at `624bab3` on 2026-11-23: upstream `development` (`6462199fa`) replaced this runtime with a new one (`5d725aeec`), 1 of the 51 bridge patches applies there and the bridge names 47 types it has not (`docs/gpu.md` 7, "metal2vulkan's upstream"); OneiOS adds `userland/metal/m2v-spare-command-pools.patch` and `m2v-idle-memory.patch` |
 | User space: translator, the rt port | metal2vulkan `d8735b75` (`development`, 2026-12-02) + `userland/metal/rt/patches` | steelbrain/metal2vulkan (the same clone: `userland/metal/rt/build.sh source` fetches `development` and makes a worktree in `out/m2v-rt/src`) | GPL-2.0 / LGPL-3.0 parts | Direct. The port of the bridge to `metal2vulkan-runtime` 0.2 (`userland/metal/rt/README.md`, patches 0001-0038) |
 | User space: Vulkan driver | Mesa: Droid-VM/mesa `cecc0e9` (`droidvm`; the pin of `scripts/data/adreno-compiler-inputs.json`, in the table as `mesa-droidvm`; `gpu-metal-vulkan-inputs.json` names upstream `c823a83e` as the reference) + `patches/mesa/*` (the 30 that file lists: `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, `-virtgpu-resets`, `-lazy-bos`, `-bo-slot-before-reuse`, A8xx backports); built by `scripts/build-turnip-darwin.py`, plug-in by `build-adreno-metal-plugin.py`, `build-adreno-metal-bridge.py`, staged by `add-gpu-plugin-data.py` | Mesa upstream, patches in `Droid-VM-UniXNU` | MIT | Direct: A750 (`0x43051400` family) is in upstream Mesa's device table. Check that the build has the A750 fix Droid-VM carries in its phone-side Turnip (BR-only `RB_CCU` registers, 9452b5e9090: without it KGSL logs `CP: AHB bus error` every frame, `plans/ACCEPTANCE_REPORT_20260816.md`) |
@@ -284,10 +286,16 @@ pin changed; the commits are those read. Taken since (fix/s24-fps-heat-camera, 2
 
 ## Native runtime reference pin
 
-The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/c554e1d05e7e70794c91dd455c6fee82175e46c1)
+The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/b39c8ec716758af8b3411661f9b7532823b4cc27)
 at `external/ikernel-oneios` and [IDROID_COMMIT](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs)
-both pin `c554e1d05e7e70794c91dd455c6fee82175e46c1`. Update the gitlink and constant together.
+both pin `b39c8ec716758af8b3411661f9b7532823b4cc27`. Update the gitlink and constant together.
 These supply the C++ reference, iOS guest sources and tests, and optional Go firmware tool.
+The [first 117 commits](port-handoff/idroid-2ec513e1.md) since `60710777`
+are mapped to native ports, earlier equivalents or integration limits.
+The [25 commits after the AirPlay sender](port-handoff/idroid-40914818.md)
+include changes to the native scheduler, IOKit, motion and GPU helpers.
+The runtime uses the Rust port in `bin/ikernel`. The C++ reference binary
+is built separately with `oneios-tool build ikernel ref`.
 For clones that still point at the old fork or skip submodule updates, run both commands.
 
 ```sh
@@ -300,9 +308,9 @@ from `IDROID_REF`, the submodule, `out/ref/idroid` or `out/ikernel-cache/idroid.
 Missing revisions are shallow-fetched from upstream into the last store. A checkout is optional.
 
 The [GPU builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
-reads [the lock at c554e1d0](https://github.com/tiann/iDroid/blob/c554e1d05e7e70794c91dd455c6fee82175e46c1/gpu/sources.lock).
-It pairs [Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817)
-with [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec).
+reads [the lock at b39c8ec7](https://github.com/tiann/iDroid/blob/b39c8ec716758af8b3411661f9b7532823b4cc27/gpu/sources.lock).
+It pairs [Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
+with [Metal2Vulkan e57bd01c](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2).
 Mesa remains at `fe24cbae` and libadrenotools at `8fae8ce2`. Each upstream patch is applied
 in [manifest order](port-handoff/gpu-patches.md), followed by the numbered Android
 and userland patches. The December 16 manifests add
@@ -311,5 +319,13 @@ and userland patches. The December 16 manifests add
 [Adreno render area alignment](https://github.com/tiann/iDroid/commit/32bc7ab)
 and [PanVK host memory imports](https://github.com/tiann/iDroid/commit/a0ccdf0f4ab30422ed59f0c8723cf93fed50dfda).
 The [queue policy overlay](../runtime/ikernel-gpuhost/patches/reims-vgpu/0024-apply-queue-policy-after-decoder-hints.patch)
-applies the OneiOS priorities after the upstream hint. The hosted XNU bridges retain
+applies the OneiOS priorities after the upstream hint. The December 18 manifests add
+[presents at their writers' submission](https://github.com/tiann/iDroid/pull/3422), which
+OneiOS keeps behind `IKERNEL_QUEUE_DISPLAY=1` on Android (set on every phone), and 68 other GPU patches. The
+[port notes](port-handoff/idroid-ab9709aa.md) list the OneiOS patches this changed. The December 19
+manifests add 24 more; see the [225b97ce port notes](port-handoff/idroid-225b97ce.md). `60710777` adds one Reims Metal
+shell test fixture patch (`#3903`) and `kqrearm` paired socket filter checks (`#3897`).
+The [December 21 rebase](https://github.com/tiann/iDroid/pull/4215) replaces six local
+patches and keeps ReplayKit, AirPlay, Maps and XR10 fixes in manifest order.
+The hosted XNU bridges retain
 their own pins. See [Native iOS runtime](native-runtime.md) for licensing and driver boundaries.

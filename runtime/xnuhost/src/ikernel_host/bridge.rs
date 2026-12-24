@@ -37,6 +37,7 @@ use super::devices::{self, Battery, Volume};
 use super::gnss_link::GnssServer;
 use super::haptic::HapticServer;
 use super::kgsl_boost::KgslBoost;
+use super::mic_link::{self, MicLink};
 use super::net_uplink::NetUplink;
 use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
@@ -65,6 +66,10 @@ pub struct Paths {
     pub touch_wake: WakePolicy,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
+    /// Where the microphone FIFOs go (`<parent of ikernel-root>`, `mic_link.rs`; empty: no microphone for iOS)
+    pub mic_dir: String,
+    /// The microphone link's headroom in dB (`ONEIOS_IKERNEL_MIC_HEADROOM_DB`, default iDroid's 18)
+    pub mic_headroom_db: f32,
     /// Host-served camera stream socket (`<parent of ikernel-root>/camera.sock`, empty to disable in tests)
     pub camera_socket: String,
     /// Host-served H4 Bluetooth HCI socket (`<scratch>/bt.sock`, empty to disable in tests)
@@ -132,6 +137,8 @@ impl Default for Paths {
             s25_ultra: false,
             touch_wake: WakePolicy::Disabled,
             haptic_socket: String::new(),
+            mic_dir: String::new(),
+            mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
             camera_socket: String::new(),
             bt_socket: String::new(),
             brightness_socket: String::new(),
@@ -192,6 +199,7 @@ pub struct Bridge {
     battery: Arc<Mutex<Battery>>,
     volume: Arc<Volume>,
     audio: Arc<Mutex<Option<AudioHelper>>>,
+    mic: Mutex<Option<MicLink>>,
     haptic: Mutex<Option<HapticServer>>,
     camera: Mutex<Option<CameraServer>>,
     scanout: Mutex<Option<ScanoutReceiver>>,
@@ -225,19 +233,51 @@ impl Bridge {
     pub fn new_with_control(cpus: usize, paths: Paths, control: Option<ControlReporter>) -> Arc<Bridge> {
         let rates = Arc::new(Rates::default());
         let r = rates.clone();
+        let power_rates = rates.clone();
         let bright: Arc<Mutex<Option<Arc<Bright>>>> = Arc::new(Mutex::new(None));
         let br = bright.clone();
         let kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>> = Arc::new(Mutex::new(None));
         let kg = kgsl.clone();
         let control_power = control.clone();
+        let environment_rate: Arc<Mutex<Option<Arc<Environment>>>> = Arc::new(Mutex::new(None));
+        let env_r = environment_rate.clone();
         let panel = Panel::new(
             cpus,
-            Box::new(move |s, us| Sensors::on_rate(&r, s, us)),
+            Box::new(move |s, us| {
+                if s == wire::Sensor::AmbientLight {
+                    if let Some(env) = env_r.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        env.on_als_rate(us);
+                    }
+                } else {
+                    Sensors::on_rate(&r, s, us);
+                }
+            }),
             Box::new(move |on, hz| {
-                let mode = super::panel::classify_power(on, hz);
+                use super::panel::PowerMode;
+                let mut mode = super::panel::classify_power(on, hz);
+                if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    match mode {
+                        PowerMode::Off => {
+                            b.display_power(bright::DisplayPower::Off, Some("ikernel IDPW"));
+                            b.set_output_cap(None);
+                        }
+                        PowerMode::Aod => {
+                            // LCD and explicitly disabled AOD use the same host idle path as Off.
+                            let applied = b.display_power(bright::DisplayPower::Aod, Some("ikernel IDPW (AOD)"));
+                            if applied == bright::DisplayPower::Off {
+                                mode = PowerMode::Off;
+                            }
+                        }
+                        PowerMode::On => {
+                            b.display_power(bright::DisplayPower::On, Some("ikernel IDPW"));
+                            b.set_output_cap(None);
+                        }
+                    }
+                }
+                power_rates.display(mode);
                 if let Some(c) = &control_power {
-                    let is_aod = matches!(mode, super::panel::PowerMode::Aod);
-                    let is_off = matches!(mode, super::panel::PowerMode::Off);
+                    let is_aod = matches!(mode, PowerMode::Aod);
+                    let is_off = matches!(mode, PowerMode::Off);
                     c.report(|r| {
                         r.display.aod = Some(is_aod);
                         if is_off {
@@ -245,34 +285,13 @@ impl Bridge {
                         }
                     });
                 }
-                match mode {
-                    super::panel::PowerMode::Off => {
-                        ssc::display(false);
-                        if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display_power(bright::DisplayPower::Off, Some("ikernel IDPW"));
-                            b.set_output_cap(None);
-                        }
-                    }
-                    super::panel::PowerMode::Aod => {
-                        ssc::display(true);
-                        if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display_power(bright::DisplayPower::Aod, Some("ikernel IDPW (AOD)"));
-                        }
-                    }
-                    super::panel::PowerMode::On => {
-                        ssc::display(true);
-                        if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display_power(bright::DisplayPower::On, Some("ikernel IDPW"));
-                            b.set_output_cap(None);
-                        }
-                    }
-                }
                 if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     k.on_display_power(mode);
                 }
             }),
         );
         let environment = Arc::new(Environment::new(panel.clone()));
+        *environment_rate.lock().unwrap_or_else(|e| e.into_inner()) = Some(environment.clone());
         Arc::new(Bridge {
             panel,
             paths,
@@ -297,6 +316,7 @@ impl Bridge {
             battery: Arc::new(Mutex::new(Battery::open())),
             volume: Arc::new(Volume::default()),
             audio: Arc::new(Mutex::new(None)),
+            mic: Mutex::new(None),
             haptic: Mutex::new(None),
             camera: Mutex::new(None),
             scanout: Mutex::new(None),
@@ -324,6 +344,17 @@ impl Bridge {
     /// scanout listener (`@oneios-scanout`, bound before the GPU host starts), and the watch on the scratch folder.
     /// Before ikernel and the GPU host start, so their sockets are not missed.
     pub fn start_devices(&self) {
+        if !self.paths.mic_dir.is_empty() {
+            // Its own helper process: the speaker's never waits on the microphone's reads, nor the other way round.
+            let helper = format!("{}/oneios-audio", self.paths.bin);
+            let open: mic_link::OpenBackend =
+                Box::new(move || AudioHelper::spawn_native_mic(&helper).map(|h| Arc::new(h) as Arc<dyn AudioBackend>));
+            let mut mic = self.mic.lock().unwrap_or_else(|e| e.into_inner());
+            // Stop and unlink any existing MicLink before starting the replacement so dropping the previous
+            // instance cannot unlink the new instance's FIFOs.
+            drop(mic.take());
+            *mic = MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
+        }
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
             *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -385,7 +416,7 @@ impl Bridge {
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
             Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
         if self.paths.pen_enabled {
-            let kg_pen = boost;
+            let kg_pen = boost.clone();
             let on_pen_touch = Box::new(move || {
                 if let Some(k) = &kg_pen {
                     k.on_touch();
@@ -464,6 +495,7 @@ impl Bridge {
             cap_dwell_ms: self.paths.thermal_cap_dwell_ms,
             bg_backoff: true,
             control: self.control.clone(),
+            kgsl: boost,
         };
         *self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(ThermalAlsLink::start_with_als_cb(self.environment.clone(), bright_arc.clone(), false, tcfg, on_als));
@@ -637,6 +669,9 @@ impl Bridge {
     /// The readers stopped and the links closed (the end, before the children are killed). Twice is harmless.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        if let Some(mut mic) = self.mic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            mic.stop();
+        }
         if let Some(mut cell) = self.cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
             cell.stop();
         }
@@ -923,9 +958,11 @@ pub enum TorchMode {
 
 impl TorchMode {
     pub(super) fn select(model: &str, backend: &str) -> Self {
-        // On the S24 Ultra and base S25 (#308), accepting a write to the first
-        // Qualcomm switch does not prove that it controls the rear LED.
-        let prefer_helper = model.starts_with("SM-S928") || model.starts_with("SM-S931");
+        // The first writable Qualcomm switch can leave the rear LED dark (#308, #416).
+        // On SM-S948 the rear_flash node accepts every ON but only lights briefly (#468).
+        // Let the camera HAL own continuous torch mode and its brightness steps.
+        let prefer_helper =
+            ["SM-S918", "SM-S928", "SM-S931", "SM-F946", "SM-S948"].iter().any(|m| model.starts_with(m));
         if backend.eq_ignore_ascii_case("helper") {
             Self::HelperOnly
         } else if prefer_helper && !backend.eq_ignore_ascii_case("sysfs") {
@@ -1277,6 +1314,96 @@ mod tests {
     }
 
     #[test]
+    fn panel_power_and_sensor_requests_select_only_needed_aod_streams() {
+        use wire::{PanelMsg, Sensor};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge::new(2, Paths::default());
+        bridge.environment.publish(super::super::thermal_link::EnvironmentalSample::light_daylight(150_000));
+        bridge.panel.connect(listener.local_addr().unwrap());
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
+        let rate = |sensor, interval_us| PanelMsg::SensorRate { sensor, interval_us };
+        let power = |refresh_hz| PanelMsg::Power { on: refresh_hz != 0, refresh_hz };
+        let mut deliver = |messages: &[PanelMsg], expected| {
+            for msg in messages {
+                server.write_all(&msg.encode()).unwrap();
+            }
+            // An ALS re-subscription replays the most recent reading on this
+            // same connection, after all preceding control messages ran.
+            server.write_all(&rate(Sensor::AmbientLight, 100_000).encode()).unwrap();
+            let mut response = [0u8; 40];
+            server.read_exact(&mut response).unwrap();
+            assert!(matches!(wire::ClientMsg::decode(&response[20..]), Ok(Some((wire::ClientMsg::Sensor { .. }, 20)))));
+            assert_eq!(bridge.rates.active_motion(), expected);
+        };
+        let accel = ssc::MotionDemand { accel: true, ..Default::default() };
+        // S24 Ultra: DeviceMotion stops just before lock. Orientation stays subscribed.
+        deliver(
+            &[
+                rate(Sensor::Orientation, 1),
+                rate(Sensor::DeviceMotion, 16_667),
+                rate(Sensor::DeviceMotion, 0),
+                power(1),
+            ],
+            Some(accel),
+        );
+        deliver(&[rate(Sensor::CompassMotion, 20_000)], Some(ssc::MotionDemand::ALL));
+        deliver(
+            &[rate(Sensor::Gyro, 10_000), rate(Sensor::CompassMotion, 0)],
+            Some(ssc::MotionDemand { gyro: true, ..accel }),
+        );
+        deliver(&[rate(Sensor::Gyro, 0), rate(Sensor::Orientation, 0)], Some(ssc::MotionDemand::default()));
+        deliver(&[power(0), rate(Sensor::DeviceMotion, 50_000)], None);
+        assert!(!bridge.panel.is_on());
+        deliver(&[power(1)], Some(ssc::MotionDemand { gyro: true, ..accel }));
+        deliver(&[power(120), rate(Sensor::DeviceMotion, 0)], Some(ssc::MotionDemand::default()));
+        assert!(bridge.panel.is_on() && !bridge.panel.is_aod());
+        bridge.panel.close();
+    }
+
+    #[test]
+    fn bridge_routes_ambient_light_idsr_to_environment_without_waking_motion_rates() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bridge = Bridge::new(2, Paths::default());
+        bridge.environment.publish(super::super::thermal_link::EnvironmentalSample::light_daylight(150_000));
+        bridge.panel.connect(addr);
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
+
+        // Server asks for AmbientLight (sensor 6): bridge must keep the link up, replay CIE XYZ,
+        // and leave motion `Rates::any()` false.
+        server
+            .write_all(
+                &wire::PanelMsg::SensorRate { sensor: wire::Sensor::AmbientLight, interval_us: 100_000 }.encode(),
+            )
+            .unwrap();
+        let mut frame = [0u8; 40];
+        server.read_exact(&mut frame).unwrap();
+        assert!(matches!(wire::ClientMsg::decode(&frame[..20]), Ok(Some((wire::ClientMsg::Time(_), 20)))));
+        let expected_xyz =
+            super::super::color_transform::lux_kelvin_to_xyz(150.0, super::super::color_transform::DAYLIGHT_K);
+        assert_eq!(
+            wire::ClientMsg::decode(&frame[20..]),
+            Ok(Some((
+                wire::ClientMsg::Sensor { sensor: super::super::thermal_link::SENSOR_ALS, xyz: expected_xyz },
+                20
+            )))
+        );
+        assert!(!bridge.rates.any(), "ALS rate must not mark motion rates active");
+
+        bridge.panel.close();
+        drop(server);
+    }
+
+    #[test]
     fn sysfs_torch_qualcomm_switch_toggles_and_restores_oneui_current() {
         let dir = std::env::temp_dir().join(format!("oneios-torch-qcom-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1349,29 +1476,35 @@ mod tests {
 
     #[test]
     fn torch_camera_preference_is_model_scoped_and_overridable() {
-        for model in ["SM-S931U", "SM-S931B", "SM-S928B"] {
+        for model in ["SM-S918B", "SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B", "SM-S948B", "SM-S948U1"] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::HelperFirst, "{model}");
             assert_eq!(TorchMode::select(model, "sysfs"), TorchMode::SysfsFirst);
             assert_eq!(TorchMode::select(model, "helper"), TorchMode::HelperOnly);
         }
-        for model in ["SM-S936B", "SM-S938U", "SM-S948B", ""] {
+        for model in ["SM-S911B", "SM-S916B", "SM-S936B", "SM-S938U", "SM-S942U1", ""] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::SysfsFirst, "{model}");
             assert_eq!(TorchMode::select(model, "HELPER"), TorchMode::HelperOnly);
         }
     }
 
     #[test]
-    fn torch_hal_uses_acknowledged_steps_instead_of_writable_qcom_nodes() {
+    fn torch_hal_uses_acknowledged_steps_instead_of_writable_sysfs_nodes() {
+        check_torch_hal("SM-S918B", &["leds/led:torch_0/brightness", "leds/led:switch_0/brightness"]);
+        check_torch_hal("SM-S931U", &["leds/led:torch_0/brightness", "leds/led:switch_0/brightness"]);
+        check_torch_hal("SM-S948B", &["camera/flash/rear_flash"]);
+    }
+
+    fn check_torch_hal(model: &str, nodes: &[&str]) {
         use onecamera::msg::{self, Kind, Msg};
         use onecamera::pod::Pod;
         use onecamera::proto::{OcCamera, OC_ROLE_WIDE};
         use std::os::fd::AsFd;
-        let dir = std::env::temp_dir().join(format!("oneios-torch-hal-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("oneios-torch-hal-{model}-{}", std::process::id()));
         let root = dir.to_str().unwrap();
-        for name in ["led:torch_0", "led:switch_0"] {
-            let node = dir.join("sys/class/leds").join(name);
-            std::fs::create_dir_all(&node).unwrap();
-            std::fs::write(node.join("brightness"), "0\n").unwrap();
+        for name in nodes {
+            let node = dir.join("sys/class").join(name);
+            std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+            std::fs::write(node, "0\n").unwrap();
         }
         let (ours, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
         let camera = Mutex::new(Camera::from_socket(ours, 0));
@@ -1396,7 +1529,7 @@ mod tests {
                 }
             }
         });
-        let mut torch = TorchController::open(source, root, TorchMode::select("SM-S931U", ""));
+        let mut torch = TorchController::open(source, root, TorchMode::select(model, ""));
         assert_eq!(torch.backend_name(), "camera-helper");
         assert_eq!(torch.status().max_strength, 5);
         assert!(!torch.apply(TorchRequest::On(0.99592274)));
@@ -1407,8 +1540,9 @@ mod tests {
         assert_eq!(torch.status().level, 0.6);
         drop(torch);
         worker.join().unwrap();
-        assert_eq!(read_sysfs_u32(&join_sysfs(root, "/sys/class/leds/led:torch_0/brightness")), Some(0));
-        assert_eq!(read_sysfs_u32(&join_sysfs(root, "/sys/class/leds/led:switch_0/brightness")), Some(0));
+        for name in nodes {
+            assert_eq!(read_sysfs_u32(&join_sysfs(root, &format!("/sys/class/{name}"))), Some(0));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1464,6 +1598,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(switch_dir.join("brightness")).unwrap().trim(), "0");
         assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "10");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_devices_starts_mic_link_once_and_keeps_fifos_present() {
+        let dir = std::env::temp_dir().join(format!("oneios-bridge-mic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let paths = Paths { mic_dir: dir.to_string_lossy().into_owned(), bt_disabled: true, ..Paths::default() };
+        let bridge = Bridge::new(2, paths);
+
+        bridge.start_devices();
+        assert!(bridge.mic.lock().unwrap().is_some(), "MicLink must be running after start_devices()");
+        assert!(dir.join(mic_link::PCM_FIFO).exists(), "mic-pcm.fifo must exist after start_devices()");
+        assert!(dir.join(mic_link::DEMAND_FIFO).exists(), "mic-demand.fifo must exist after start_devices()");
+
+        // Re-running start_devices() drops the prior MicLink before starting the new one so FIFOs stay intact.
+        bridge.start_devices();
+        assert!(bridge.mic.lock().unwrap().is_some(), "MicLink must still be running after second start_devices()");
+        assert!(dir.join(mic_link::PCM_FIFO).exists(), "mic-pcm.fifo must survive second start_devices()");
+        assert!(dir.join(mic_link::DEMAND_FIFO).exists(), "mic-demand.fifo must survive second start_devices()");
+
+        bridge.stop();
+        assert!(!dir.join(mic_link::PCM_FIFO).exists(), "mic-pcm.fifo must be removed on stop()");
+        assert!(!dir.join(mic_link::DEMAND_FIFO).exists(), "mic-demand.fifo must be removed on stop()");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

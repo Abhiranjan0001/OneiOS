@@ -32,7 +32,7 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > Read the result and exit status before reporting success or failure.
 
 > **Always skip the tests lane in releases (2026-12-11).** Build releases with
-> `scripts/release/release.sh VERSION --skip-tests`: host tests are run and fixed separately before the release,
+> `oneios-tool release VERSION --skip-tests`: host tests are run and fixed separately before the release,
 > never as a release lane. The runtime lane's own package and auth add-on checks still run.
 
 > **No qemu boots: test on the phone (2026-11-24).** Do not boot the kernel or the runtime under qemu (the 25-minute
@@ -40,6 +40,12 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > (`runtime/host-tests.sh`, whose qemu `boot` part now runs only with `QEMU=1`; `kernel/tests/host.sh`, unit tests),
 > build, and test directly on the phone attached to this machine (`adb devices -l`, `oneios-tool phone`): the phone is
 > the test. If no phone is currently attached, say "not booted" and list what to stage and the proof lines.
+
+> **Device testing is non-mandatory for issue fixes; close fixed issues automatically (2026-12-21).** Do not block
+> fixing or closing issues on device/phone testing unless the owner explicitly asks for device testing in that session.
+> When a PR fixes issues, include GitHub closing keywords (`Closes #N` / `Fixes #N`) in the PR description so merging
+> closes them automatically. Continue noting clearly in PRs and release notes whether changes were host-tested only or
+> phone-booted.
 
 > **No unbooted S24 Ultra default flips in releases (2026-11-29).** Never change an S24 Ultra default
 > (`runtime/xnuhost/src/config.rs`, `kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp`,
@@ -62,7 +68,7 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 
 > **Owner approval before disabling capabilities or downgrading backends (2026-11-29).** Never disable a working
 > capability flag (`supportsExtendedXR10Formats`, etc.) or revert a release backend (`metal2vulkan-rt` -> legacy
-> `624bab3`) as a stopgap without asking the owner first. `scripts/release/release.sh` defaults to `metal2vulkan-rt` and
+> `624bab3`) as a stopgap without asking the owner first. `oneios-tool release` defaults to `metal2vulkan-rt` and
 > refuses publishing legacy `624bab3` without `ONEIOS_ALLOW_LEGACY_METAL=1`.
 
 > **Always include a changelog with commit/PR links on updates (2026-11-29).** Every release, GitHub release note,

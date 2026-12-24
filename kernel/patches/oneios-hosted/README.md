@@ -3217,3 +3217,43 @@ end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter
 **Tested:** `git apply --check` against xnu-12377.121.6's `boot.h` and `pe_bootargs.c`, which no earlier patch in
 the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader layouts at 608, 1024 and 4096,
 `config::tests::old_kernel_line`; `kernel/tests/host.sh`). **Not built into a kernel yet, not booted.**
+
+## 0134-ios273-launch-constraint-data.patch (iOS 27.3 / 24C69 AMFI launch constraint data, 2026-12-20)
+
+Ported from `kernel/native-vm/gunyah/oneios/oneos-gunyah-launch-constraint-data.patch` under `#if XNU_HOSTED`.
+
+**Why.** iOS 27.3 (`24C69`) AMFI's `mac_proc_check_launch_constraints` hook imports three new launch-constraint
+accessors (`launch_constraint_data_is_exec`, `launch_constraint_data_caller_is_platform`,
+`launch_constraint_data_caller_is_launchd`). Without them, the hosted `24C69` kernel collection cannot bind AMFI.
+
+**What it changes.** Under `#if XNU_HOSTED`, extends `struct launch_constraint_data` (keeping `launch_type` at offset 0
+for 24A446/24B156 compatibility), sets `IMGPF2_CALLER_PLATFORM` / `IMGPF2_CALLER_LAUNCHD` in `posix_spawn` and `execve`
+(`kern_exec.c`), fills `is_exec` / `caller_is_platform` / `caller_is_launchd` in `mac_proc_check_launch_constraints`
+(`security/mac_process.c`), and exports the three accessors (`bsd/kern/kern_cs.c`, `bsd/sys/codesign.h`).
+
+**Tested:** compiled into `xnu-12377.121.6-ios-27.3-24C69-ded473287616` (`oneios-tool build kernel --profile 24C69`),
+prelinked and audited against `out/kernel-inputs/24C69/kernelcache.macho` (2712 paired, 666 good stubs, 0 audit
+failures), plus `kernel/tests/host.sh` (39/39) and `.github/scripts/check-invariants.sh`. **Host-tested and audited
+only; not yet phone-booted.**
+
+## 0135-hosted-halt-restart.patch (2026-12-21)
+
+In [#459](https://github.com/akshaynexus/OneiOS/issues/459) on the Galaxy S26 Ultra, SpringBoard requested
+power-off (`reboot(2)` flags `0x8`). The r58 log shows `launchd quiesce complete`, Data unmount, the verified
+read-only root exception from 0132, `vfs_unmountall(system) end` and `CPU halted`. One core stayed busy in
+`kernel_task` until `Halt/Restart Timed Out` 30 seconds later. The resulting panic correctly produced `exit 4`.
+
+ARM64 prints `CPU halted` **before** calling `PEHaltRestart`. The hosted board has no `PE_halt_restart` callback.
+After PM returns, the default platform expert returns -1 and `halt_all_cpus` spins with the watchdog armed.
+Under `XNU_HOSTED`, 0135 calls `hosted_halt` once `handlePlatformHaltRestart` returns. This keeps the watchdog
+active through driver notifications and PM quiescence. Restart sends `XH_HALT_RESTART`, and power-off (including
+UPS delay, as on the default platform) sends `XH_HALT_OFF`. Panic callouts and the panic reboot fallback bypass
+this branch.
+
+**Host-tested only, not booted.** The 24B156 and 24C69 series applied to pinned XNU `ac9718fb1af6`, and
+`IOPlatformExpert.cpp` compiled for arm64e with each profile's build flags. `kernel/tests/host.sh` passed all
+39 tests and `.github/scripts/check-invariants.sh` passed. A local harness
+exercised the patched function with mocked PM and platform calls, including a stalled driver and panic restart.
+For phone validation, stage the rebuilt `kernel.kc` and `kernel.kc.hashes` with `oneios-tool phone manifest DIR --stage`.
+After the final unmount, check for `reason 0, code 0` and `exit 0` on power-off. A guest restart outside a return
+request should log `reason 1, code 0` and `the guest asked for a restart: starting again`.

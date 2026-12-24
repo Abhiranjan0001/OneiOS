@@ -1,6 +1,6 @@
 //! The host phone in `oneios-tool phone status`: the same properties and files xnuhost reads at its start
 //! (runtime/bridges/hw/host_device.rs), read through `adb shell`, matched against the same table, in the
-//! same order (a model prefix, a codename, the SoC, soc0's machine, the platform, the device tree's compatible list).
+//! same order (model, codename, then only for incomplete identities SoC, soc0, platform and device tree).
 //!
 //! The table is the bridges' (runtime/bridges/hw/host_device.rs, the source of truth): [`TABLE`] mirrors it, and the
 //! test `table_matches_the_bridges` reads that file and fails when the two differ, so a phone added there must be
@@ -181,6 +181,7 @@ pub const TABLE: &[HostDevice] = &[
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",
             "ONEIOS_AUDIO_PROBE_PREFILL=1",
+            "ONEIOS_CAMERA_RAW=0",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
         ],
@@ -347,7 +348,8 @@ pub const TABLE: &[HostDevice] = &[
             "sensors-hz=20",
             "thermal-cap-uclamp-max=640",
             "thermal-cap-dwell-ms=30000",
-            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "cpu-pin-core-ctl=0",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.routined,com.apple.duetexpertd,com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.biomed,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.suggestd,com.apple.spotlightknowledged,com.apple.spotlightknowledged.updater,com.apple.tipsd,com.apple.triald oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
@@ -396,8 +398,8 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy S23+ (SM-S916, SM8550)",
         models: &["SM-S916"],
         devices: &["dm2q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "panel-fallback=1080x2340@120",
             "hw-backend-haptics=treble",
@@ -411,13 +413,16 @@ pub const TABLE: &[HostDevice] = &[
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
+    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550, kalama; profiles/host-galaxy-s23-ultra-sm8550.toml, issue #531).
+    // SM-S918U1 booted iOS 27.3 (24C69) in iKernel with hardware GPU acceleration verified at 120 Hz; keep
+    // takeover: false until post-0.1.114 App Store stability and clean return to One UI are confirmed.
     HostDevice {
         name: "galaxy-s23-ultra",
         label: "Galaxy S23 Ultra (SM-S918, SM8550)",
         models: &["SM-S918"],
         devices: &["dm3q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "panel-fallback=1440x3088@120",
             "pen=auto",
@@ -437,8 +442,8 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy Z Flip5 (SM-F731, SM8550)",
         models: &["SM-F731"],
         devices: &["b5q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "panel-fallback=1080x2640@120",
             "hw-backend-haptics=treble",
@@ -453,9 +458,9 @@ pub const TABLE: &[HostDevice] = &[
         name: "galaxy-flip7",
         label: "Galaxy Z Flip7 (SM-F766)",
         models: &["SM-F766"],
-        devices: &["b7r", "b7q"],
-        socs: &[],
-        platforms: &[],
+        devices: &["b7r", "b7s", "b7q"],
+        socs: &["s5e9955", "SM8750"],
+        platforms: &["s5e9955", "sun"],
         config: &[
             "panel-fallback=1080x2520@120",
             "hw-backend-haptics=treble",
@@ -471,11 +476,13 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy Z Fold5 (SM-F946, SM8550)",
         models: &["SM-F946"],
         devices: &["q5q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "ipsw-profile=24B91034",
             "panel-fallback=1812x2176@120",
+            // The inner panel's KMS mode is 2176x1812: its top is the upright phone's right side (issue 396).
+            "panel-rotate=270",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
             "gpu-level=hold",
@@ -492,8 +499,8 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy Z Fold6 (SM-F956, SM8650)",
         models: &["SM-F956"],
         devices: &["q6q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8650"],
+        platforms: &["pineapple"],
         config: &[
             "ipsw-profile=24B91034",
             "panel-fallback=1856x2160@120",
@@ -513,8 +520,8 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy Z Fold7 (SM-F966, SM8750)",
         models: &["SM-F966"],
         devices: &["q7q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8750"],
+        platforms: &["sun"],
         config: &[
             "ipsw-profile=24B91034",
             "panel-fallback=1968x2184@120",
@@ -529,6 +536,42 @@ pub const TABLE: &[HostDevice] = &[
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
+    HostDevice {
+        name: "galaxy-s25-fe",
+        label: "Galaxy S25 FE (SM-S731B, Exynos 2400)",
+        models: &["SM-S731B"],
+        devices: &["r13s"],
+        socs: &["s5e9945"],
+        platforms: &["erd9945"],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+        ],
+        env: &[],
+        takeover: false,
+    },
+    HostDevice {
+        name: "galaxy-s24-exynos",
+        label: "Galaxy S24 Exynos (SM-S921B, s5e9945)",
+        models: &["SM-S921B"],
+        devices: &["e1s"],
+        socs: &["s5e9945"],
+        platforms: &["erd9945"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@120",
+            "hw-backend-display=treble",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"],
+        takeover: false,
+    },
     // Google Pixel 6 Pro (raven, Tensor gs101, Mali-G78). [F] read on the phone 2026-12-17. The OneOS app matches a row by model and SoC.
     // Other Tensor phones may report ro.soc.model=Tensor too. Hosted 2D until a boot proves more.
     HostDevice {
@@ -537,7 +580,7 @@ pub const TABLE: &[HostDevice] = &[
         models: &["Pixel 6 Pro"],
         devices: &["raven"],
         socs: &["Tensor"],
-        platforms: &[],
+        platforms: &["gs101"],
         config: &[
             "gpu=2d",
             "session-mode=hosted",
@@ -604,6 +647,10 @@ fn compatible_has(list: &str, name: &str) -> bool {
     parts.chunks(2).any(|pair| pair.len() == 2 && pair[1].eq_ignore_ascii_case(name))
 }
 
+fn identified(f: &Facts) -> bool {
+    [&f.model, &f.device].iter().all(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown"))
+}
+
 /// The entry the facts match, in host_device.rs's order, and the fact that matched it.
 pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
@@ -625,7 +672,29 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35"));
+    // S25 FE defaults require the exact SM-S731B + r13s + s5e9945 tuple so other Exynos 2400 phones
+    // (S24/S24+/S24 FE/Flip7 FE) and the documented A56 model spoof (SM-S731B on a56x/s5e8855) never match it.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-s25-fe"
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-s24-exynos"
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
+    let candidates = || {
+        TABLE
+            .iter()
+            .filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"))
+    };
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {
@@ -645,6 +714,9 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
         if let Some(e) = candidates().find(|e| e.devices.iter().any(|d| d.eq_ignore_ascii_case(&f.device))) {
             return Some((e, format!("ro.product.device={}", f.device)));
         }
+    }
+    if identified(f) {
+        return None;
     }
     for e in candidates() {
         for s in e.socs {
@@ -695,6 +767,7 @@ pub fn line(f: &Facts) -> String {
             let defaults = if defaults.is_empty() { "none (today's)".to_string() } else { defaults.join(", ") };
             format!("host: {} ({}), matched by {why}; defaults: {defaults}", e.name, e.label)
         }
+        None if identified(f) => format!("host: automatic (untested), engine=ikernel metal=required; read: {}", describe(f)),
         None => format!("host: unknown phone ({}): xnuhost keeps today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1 (host-device=NAME forces one)", describe(f)),
     }
 }
@@ -737,6 +810,15 @@ mod tests {
         assert_eq!(name(&facts("SM-S942U", "m1q", "canoe", "SM8850")), "galaxy-s26");
         assert_eq!(name(&facts("SM-S942B", "m1s", "s5e9965", "s5e9965")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("", "m1s", "", "")), "galaxy-s26-exynos");
+        // The Exynos S24 needs the exact model, codename and SoC together; never an FE model on the same SoC.
+        assert_eq!(name(&facts("SM-S921B", "e1s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("", "e1s", "", "")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B", "e1s", "erd9945", "")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B", "e1s", "erd9945", "SM8650")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B/DS", "e1s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S926B", "e2s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S731B", "r13s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S721B", "r12s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
         assert_eq!(name(&facts("SM-A566E", "a56x", "s5e8855", "s5e8855")), "galaxy-a56");
         assert_eq!(name(&facts("SM-A556B", "a55x", "s5e8845", "s5e8845")), "galaxy-a55");
         assert_eq!(name(&facts("SM-A556E", "a55x", "s5e8845", "s5e8845")), "galaxy-a55");
@@ -749,13 +831,27 @@ mod tests {
         assert_eq!(name(&facts("", "dm1q", "", "")), "galaxy-s23");
         assert_eq!(name(&facts("SM-S911U", "", "", "SM8550")), "galaxy-s23");
         assert_eq!(name(&facts("", "", "kalama", "")), "galaxy-s23");
+        // Experimental S23/Flip/Fold rows: populated socs/platforms match cleanly while preserving flagship SoC fallback.
+        let (s23u, why) = matched(&facts("SM-S918U1", "dm3q", "kalama", "SM8550")).expect("SM-S918U1");
+        assert_eq!((s23u.name, why.as_str(), s23u.takeover), ("galaxy-s23-ultra", "ro.product.model=SM-S918U1", false));
+        assert_eq!(name(&facts("", "dm3q", "", "")), "galaxy-s23-ultra");
+        assert_eq!(name(&facts("SM-F946B", "", "", "SM8550")), "galaxy-fold5");
+        assert_eq!(name(&facts("SM-F946B", "q5q", "kalama", "SM8550")), "galaxy-fold5");
+        assert_eq!(name(&facts("SM-F766B", "b7s", "s5e9955", "s5e9955")), "galaxy-flip7");
+        assert_eq!(name(&facts("SM-F956B", "q6q", "pineapple", "SM8650")), "galaxy-fold6");
+        assert_eq!(name(&facts("SM-F966B", "q7q", "sun", "SM8750")), "galaxy-fold7");
+        assert_eq!(name(&facts("", "", "", "SM8550")), "galaxy-s23");
+        assert_eq!(name(&facts("", "", "", "SM8650")), "galaxy-s24-ultra");
+        assert_eq!(name(&facts("", "", "", "SM8750")), "galaxy-s25-ultra");
         // Xiaomi Mi A3 (laurel_sprout, SM6125 / trinket): model, codename with empty ro.soc.model, SoC, and platform.
         assert_eq!(name(&facts("Mi A3", "laurel_sprout", "trinket", "SM6125")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "laurel_sprout", "trinket", "")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "", "trinket", "")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "", "", "Trinket")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "pa1q", "", "")), "galaxy-s25");
-        assert_eq!(name(&facts("SM-S921B", "e1q", "pineapple", "SM8650")), "galaxy-s24-ultra");
+        let base = facts("SM-S921U", "e1q", "pineapple", "SM8650");
+        assert_eq!(name(&base), "unknown");
+        assert!(line(&base).starts_with("host: automatic (untested), engine=ikernel metal=required"));
         assert_eq!(name(&facts("", "", "SUN", "")), "galaxy-s25-ultra");
         assert_eq!(name(&facts("Pixel 11 Pro", "frankel", "zuma", "Tensor G5")), "unknown");
         let dt = Facts { compatible: "qcom,pineapple-mtp,qcom,pineapple".into(), ..Default::default() };
@@ -795,7 +891,8 @@ mod tests {
         assert!(line(&f).contains("hw-backend-haptics=treble"));
         assert!(line(&f).contains("touch-rim-mm=5"));
         assert!(line(&f).ends_with(
-            "ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
+            "ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CAMERA_RAW=0, \
+             ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
         ));
         let f =
             parse("ro.product.model=SM-S911B\nro.product.device=dm1q\nro.board.platform=kalama\nro.soc.model=SM8550\n");
@@ -861,6 +958,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn s25_fe_matches_exact_tuple_and_rejects_spoofs() {
+        let good = facts("SM-S731B", "r13s", "erd9945", "s5e9945");
+        let (row, why) = matched(&good).expect("exact S25 FE tuple must match");
+        assert_eq!(row.name, "galaxy-s25-fe");
+        assert_eq!(why, "ro.product.model=SM-S731B");
+        assert!(!row.takeover);
+        assert!(row.config.contains(&"gpu=2d"));
+        assert!(row.config.contains(&"session-mode=hosted"));
+        assert!(row.config.contains(&"panel-fallback=1080x2340@120"));
+        assert!(row.config.contains(&"width=720"));
+        assert!(row.config.contains(&"height=1560"));
+        assert!(row.config.contains(&"scale=2"));
+        assert!(row.config.contains(&"hz=60"));
+
+        // Case-insensitive exact tuple match.
+        assert_eq!(
+            matched(&facts("sm-s731b", "R13S", "ERD9945", "S5E9945")).map(|(r, _)| r.name),
+            Some("galaxy-s25-fe")
+        );
+
+        // Missing fields, other suffixes, and other Exynos 2400 phones must not match.
+        for (model, device, platform, soc) in [
+            ("SM-S731U", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731E", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731B-test", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731B", "", "erd9945", "s5e9945"),
+            ("SM-S731B", "r13s", "erd9945", ""),
+            ("", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731B", "", "", ""),
+            ("", "r13s", "", ""),
+            ("", "", "erd9945", ""),
+            ("", "", "", "s5e9945"),
+            ("SM-S926B", "e2s", "erd9945", "s5e9945"),
+            ("SM-S721B", "r12s", "erd9945", "s5e9945"),
+        ] {
+            assert!(
+                matched(&facts(model, device, platform, soc)).is_none(),
+                "unexpected match for {model}/{device}/{platform}/{soc}"
+            );
+        }
+
+        // Device-tree and soc0.machine fallbacks alone must not match galaxy-s25-fe.
+        let dt = Facts { compatible: "samsung,s5e9945,samsung,erd9945".into(), ..Default::default() };
+        assert!(matched(&dt).is_none());
+        let mach = Facts { machine: "s5e9945".into(), ..Default::default() };
+        assert!(matched(&mach).is_none());
+
+        // Flip7 FE (b7r on s5e9945) must never match galaxy-s25-fe.
+        assert_ne!(
+            matched(&facts("SM-F761B", "b7r", "erd9945", "s5e9945")).map(|(r, _)| r.name),
+            Some("galaxy-s25-fe")
+        );
+
+        // Documented A56 model spoof (SM-S731B on a56x/s5e8855) must not match galaxy-s25-fe.
+        let (spoof_row, spoof_why) =
+            matched(&facts("SM-S731B", "a56x", "s5e8855", "s5e8855")).expect("spoofed A56 falls through to A56");
+        assert_eq!(spoof_row.name, "galaxy-a56");
+        assert_eq!(spoof_why, "ro.product.device=a56x");
+    }
+
     /// The strings of `field: &["a", "b"],` (or `field: NONE,`) in one entry of the bridges' Rust table.
     fn rs_list(entry: &str, field: &str) -> Vec<String> {
         let key = format!("{field}: &[");
@@ -906,6 +1064,30 @@ mod tests {
                 );
             }
             assert_eq!(b.contains("takeover: true"), r.takeover, "{}: takeover", r.name);
+        }
+    }
+
+    #[test]
+    fn every_device_row_has_non_empty_socs_and_platforms() {
+        for r in TABLE {
+            assert!(!r.socs.is_empty(), "{}: socs must not be empty", r.name);
+            assert!(!r.platforms.is_empty(), "{}: platforms must not be empty", r.name);
+        }
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../devices.json");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("devices.json")).expect("valid json");
+        let devices = manifest["devices"].as_array().expect("devices array");
+        assert_eq!(devices.len(), TABLE.len());
+        for dev in devices {
+            let name = dev["name"].as_str().unwrap_or("?");
+            assert!(
+                !dev["socs"].as_array().expect("socs array").is_empty(),
+                "{name}: devices.json socs must not be empty"
+            );
+            assert!(
+                !dev["platforms"].as_array().expect("platforms array").is_empty(),
+                "{name}: devices.json platforms must not be empty"
+            );
         }
     }
 }

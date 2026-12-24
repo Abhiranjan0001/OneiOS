@@ -875,7 +875,7 @@ private struct ControlLinkHostSnapshot: Decodable {
             camera: Self.mapBridgeState(bridges?.camera),
             audio: Self.mapBridgeState(bridges?.audio),
             gnss: Self.mapBridgeState(bridges?.gnss),
-            cellular: Self.mapBridgeState(bridges?.baseband),
+            cellular: Self.mapBridgeState(bridges?.baseband, isOptIn: true),
             brightnessAls: Self.mapBridgeState(bridges?.brightness),
             haptics: Self.mapBridgeState(bridges?.haptics),
             dt2wAod: dt2wAodStatus
@@ -897,14 +897,16 @@ private struct ControlLinkHostSnapshot: Decodable {
         )
     }
 
-    private static func mapBridgeState(_ raw: String?) -> BridgeStatus {
+    private static func mapBridgeState(_ raw: String?, isOptIn: Bool = false) -> BridgeStatus {
         switch raw?.lowercased() {
         case "ready":
             return BridgeStatus(status: .online, detail: "Ready")
         case "idle":
             return BridgeStatus(status: .standby, detail: "Idle")
         case "disabled":
-            return BridgeStatus(status: .offline, detail: "Disabled")
+            return isOptIn
+                ? BridgeStatus(status: .unavailable, detail: "Off (opt-in)")
+                : BridgeStatus(status: .offline, detail: "Disabled")
         case "unavailable":
             return BridgeStatus(status: .unavailable, detail: "Unavailable")
         default:

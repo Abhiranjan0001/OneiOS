@@ -296,11 +296,17 @@ hot, even when the guest pressure level holds steady. The ordinary `on_report`
 listener still runs on pressure changes and every 30 s. The periodic sensor
 log retains its 5 s spacing.
 
-At SoC heavy pressure (95 °C by default), xnuhost requests `uclamp.max=192`
-for eligible background threads. While that pressure persists it checks for
-new threads every 5 s. Cooldown uses the existing hysteresis. The guest
-pressure thresholds, kernel trips, GPU clocks and thread eligibility are
-unchanged. All native profiles retain any tighter pre-existing scheduler
+At SoC heavy pressure (95 °C by default), xnuhost requires 1 s of sustained
+heavy pressure before applying `uclamp.max=192` to eligible background
+threads, refreshes new threads every 5 s while hot, and holds the clamp across
+a 5 s cooldown before releasing so transient spikes do not oscillate; trapping
+pressure remains immediate and descendant `/proc` scans run on a dedicated
+backoff worker thread off the thermal loop. Foreground media, Now Playing,
+widget, camera and audio processes (`MediaRemoteUI`, `mediaremoted`,
+`WidgetRenderer_`, `chronod`, `MobileSafari`, `com.apple.WebKi`,
+`cameracaptured`, `Camera`, `coreaudiod`, `avconferenced`) are excluded from
+background clamps. The guest pressure thresholds, kernel trips and GPU clocks
+are unchanged. All native profiles retain any tighter pre-existing scheduler
 ceiling and restore the previous value when pressure eases. Backoff adopts
 an external change to a thread's ceiling as its new baseline.
 

@@ -5,6 +5,7 @@
 /// Direct Qualcomm AGM sound for crosvm virtio-snd (the Gunyah session; Apache-2.0, from Cris's OneOS ios/hw).
 pub mod agm;
 pub mod backend; // audio/backend.c
+mod idle;
 pub mod proto; // audio/audio_proto.h
 
 pub use backend::{AudioBackend, AudioHelper, NullAudio};

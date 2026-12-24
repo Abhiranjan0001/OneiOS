@@ -6,7 +6,9 @@ use super::super::{
     airplay_clock_default, camera_lens_map, pin_bundle_in_icon_state, CameraLenses, AIRPLAY_PREFS, CAMERA_PREFS,
     ONEIOS_APP_BUNDLE_ID,
 };
-use super::{check_bundle, optional, regular, sync_native_cellular, upgrade, TREE_SHA};
+use super::{
+    check_bundle, optional, regular, sync_native_cellular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA,
+};
 use anyhow::{ensure, Context, Result};
 use oneios_fwprep::{camera, launchd};
 use oneios_package::pack;
@@ -42,12 +44,19 @@ pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
     if size == 68_474 && hash == TREE_SHA && oneios_fwprep::install::root_build(root).is_ok_and(|b| b == "24B156") {
         return Ok(true);
     }
+    if size == TREE_24C69_SIZE
+        && hash == TREE_24C69_SHA
+        && oneios_fwprep::install::root_build(root).is_ok_and(|b| b == "24C69")
+    {
+        return Ok(true);
+    }
     upgrade::matches_tree(stage, root, size, &hash)
 }
 
 pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
     stamp: String,
+    camera_zoom: bool,
 }
 
 fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
@@ -62,14 +71,26 @@ fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
 }
 
 impl Payload {
-    pub(super) fn load(stage: &Path, config: &str) -> Result<Self> {
+    pub(super) fn load(stage: &Path, config: &str, model: &str, os_build: &str) -> Result<Self> {
         let runtime = stage.join("runtime");
         let bundle = check_bundle(stage)?;
+        let camera_zoom = model.starts_with("SM-S948") && os_build == "24B156";
         let mut files = Vec::new();
+        let mut camera_zoom_found = false;
         for (rel, mode) in pack::ikernel_guest_files_in(&runtime.join(pack::IKERNEL_GUEST)) {
+            if rel == pack::IKERNEL_CAMERA_ZOOM {
+                if !camera_zoom {
+                    continue;
+                }
+                camera_zoom_found = true;
+            }
             let dest = pack::ikernel_guest_destination(rel);
             files.push((runtime.join(pack::IKERNEL_GUEST).join(rel), dest.to_owned(), mode));
         }
+        ensure!(
+            !camera_zoom || camera_zoom_found,
+            "SM-S948/24B156 camera zoom shim missing. Update the OneiOS runtime"
+        );
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
             let mode = if name == "reims-graphics" { 0o755 } else { 0o644 };
             files.push((bundle.join(name), format!("System/Library/Extensions/reims-graphics.bundle/{name}"), mode));
@@ -77,6 +98,8 @@ impl Payload {
         let sums = stage.join("runtime.sha256");
         regular(&sums)?;
         let mut stamp = oneios_common::sha256_file(sums)?.1;
+        // Regenerate V54 profiles that still advertise the iPhone recording array on the PCM bridge.
+        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam3-muted" } else { ":cam3" });
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
@@ -84,7 +107,7 @@ impl Payload {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
-        Ok(Self { files, stamp })
+        Ok(Self { files, stamp, camera_zoom })
     }
 
     fn runtime_sums(&self, stage: &Path) -> Result<String> {
@@ -131,7 +154,8 @@ impl Payload {
     /// Re-read the final System copy against that same manifest before publication.
     pub(super) fn verify_migrated_companion(&self, stage: &Path, old: &Path, root: &Path) -> Result<()> {
         if !self.has_companion() {
-            return self.check_upgrade_kit(stage, old);
+            self.check_upgrade_kit(stage, old)?;
+            return self.verify_camera_zoom_copy(stage, root);
         }
         let sums = self.runtime_sums(stage)?;
         let app = root.join(pack::IKERNEL_APP);
@@ -145,6 +169,30 @@ impl Payload {
             verify_runtime_file(&sums, &format!("{}/{name}", pack::IKERNEL_GUEST), &target)
                 .context("migrated OneiOS.app differs from the verified runtime")?;
         }
+        self.verify_camera_zoom_copy(stage, root)
+    }
+
+    fn verify_camera_zoom_copy(&self, stage: &Path, root: &Path) -> Result<()> {
+        let target = root.join(pack::IKERNEL_CAMERA_ZOOM);
+        let Some(installed) = optional(&target)? else {
+            ensure!(!self.camera_zoom, "migrated SM-S948 root is missing the Camera zoom shim");
+            return Ok(());
+        };
+        ensure!(self.camera_zoom, "unsupported model's migrated root contains the Camera zoom shim");
+        let (source, _, mode) = self
+            .files
+            .iter()
+            .find(|(_, rel, _)| rel == pack::IKERNEL_CAMERA_ZOOM)
+            .context("Camera zoom shim absent from prepared V54 payload")?;
+        ensure!(
+            installed.is_file()
+                && installed.len() == regular(source)?
+                && installed.permissions().mode() & 0o777 == *mode,
+            "migrated Camera zoom shim metadata differs from the verified runtime"
+        );
+        let sums = self.runtime_sums(stage)?;
+        let relative = source.strip_prefix(stage.join("runtime"))?.to_str().context("guest file name")?;
+        verify_runtime_file(&sums, relative, &target)?;
         Ok(())
     }
 
@@ -160,21 +208,31 @@ impl Payload {
         // A restored System tree can retain the stamp without the companion.
         // Legacy kits have no app members, so leave their manual installs alone.
         for (src, rel, mode) in &self.files {
-            if Path::new(rel).starts_with(pack::IKERNEL_APP) {
+            if Path::new(rel).starts_with(pack::IKERNEL_APP) || rel == pack::IKERNEL_CAMERA_ZOOM {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
                 if !installed.is_file()
                     || installed.len() != regular(src)?
                     || installed.permissions().mode() & 0o777 != *mode
+                    || oneios_common::sha256_file(root.join(rel))?.1 != oneios_common::sha256_file(src)?.1
                 {
                     return Ok(false);
                 }
             }
+        }
+        if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
+            return Ok(false);
         }
         Ok(true)
     }
 
     pub(super) fn install(&self, stage: &Path, root: &Path, config: &str) -> Result<()> {
         ensure!(v54(stage, root)?, "unexpected iKernel DeviceTree");
+        if !self.camera_zoom {
+            let stale = root.join(pack::IKERNEL_CAMERA_ZOOM);
+            if optional(&stale)?.is_some() {
+                fs::remove_file(&stale).context("removing unsupported Camera zoom shim")?;
+            }
+        }
         let base = stage.join(".ikernel-guest-update");
         DirBuilder::new().mode(0o700).create(&base).context("check for an interrupted .ikernel-guest-update")?;
         let cleanup = oneios_common::job::temp(&base);
@@ -235,12 +293,16 @@ impl Payload {
             updates.push((AIRPLAY_PREFS, 0o600));
         }
         camera::default_camera_encoding(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let model = android_model()?;
+        if model.starts_with("SM-S948") {
+            camera::disable_s26_smart_framing(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
         updates.push((CAMERA_PREFS, 0o600));
         camera::publish_camera_services(&tmp.join(REGISTRY)).map_err(|e| anyhow::anyhow!("{e}"))?;
         updates.push((REGISTRY, 0o644));
         // A busy or unavailable camera HAL must not block startup or
         // substitute another phone's lenses. Leave its saved profile alone.
-        match prepare_camera(stage, root, &tmp) {
+        match prepare_camera(stage, root, &tmp, config) {
             Ok(()) => {
                 if tmp.join(CAM_ORIG).is_file() {
                     updates.push((CAM_ORIG, 0o644));
@@ -256,7 +318,9 @@ impl Payload {
         updates.push((STAMP, 0o600));
 
         oneios_fwprep::data::restore_wallpapers(root)?;
-        publish(cleanup, root, &updates)
+        publish(cleanup, root, &updates)?;
+        oneios_fwprep::data::seed_screen_recording(root);
+        Ok(())
     }
 }
 
@@ -338,35 +402,115 @@ fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32
     Ok(())
 }
 
-fn android_model() -> Result<String> {
+pub(super) fn android_model() -> Result<String> {
     let prop = Command::new("/system/bin/getprop").arg("ro.product.model").output()?;
     ensure!(prop.status.success(), "model unavailable");
-    Ok(std::str::from_utf8(&prop.stdout)?.trim().to_owned())
+    let model = std::str::from_utf8(&prop.stdout)?.trim();
+    ensure!(!model.is_empty(), "model unavailable");
+    Ok(model.to_owned())
 }
 
-fn prepare_camera(stage: &Path, root: &Path, tmp: &Path) -> Result<()> {
+fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result<()> {
     let product = android_model()?;
     let model = product.as_str();
     let camctl = stage.join("runtime/bin/camctl");
     regular(&camctl)?;
     let inventory = Command::new("/system/bin/toybox")
         .args(["timeout", "-k", "1", "12"])
-        .arg(camctl)
+        .arg(&camctl)
         .args(["--backend", "hal", "inventory"])
         .output()?;
     ensure!(inventory.status.success(), "camera HAL inventory unavailable");
-    let lenses = camera_lens_map(model, CameraLenses::Auto, Some(std::str::from_utf8(&inventory.stdout)?))?;
+    let mut records = std::str::from_utf8(&inventory.stdout)?.to_owned();
+    if super::super::session_flag(config, "ikernel-camera-video-probe", false)? && model.starts_with("SM-S948") {
+        let probe = Command::new("/system/bin/toybox")
+            .args([
+                "sh",
+                "-c",
+                "if pidof xnuhost ikernel >/dev/null 2>&1; then exit 2; fi; exec timeout -k 1 17 \"$@\"",
+                "oneios-camera-probe",
+            ])
+            .arg(&camctl)
+            .args(["--backend", "ndk", "--camera", "wide", "--size", "3840x2160", "--fps", "60", "probe-video"])
+            .output()?;
+        ensure!(probe.status.success(), "4K60 wide-camera probe unavailable");
+        let probe_record = std::str::from_utf8(&probe.stdout)?;
+        records = merge_video_probe_record(&records, probe_record, "wide")?;
+    }
+    let driver = stage.join("runtime").join(pack::IKERNEL_GUEST).join(super::super::CAMERA_AUDIO_DRIVER);
+    let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
+        && fs::read(driver).is_ok_and(|bytes| super::super::driver_has_microphone(&bytes));
+    stage_camera_profile(root, tmp, model, &records, microphone)
+}
+
+fn stage_camera_profile(root: &Path, tmp: &Path, model: &str, records: &str, microphone: bool) -> Result<()> {
+    let lenses = camera_lens_map(model, CameraLenses::Auto, Some(records))?;
     let saved = optional(&root.join(CAM_ORIG))?.is_some();
     let source = root.join(if saved { CAM_ORIG } else { CAM });
     regular(&source)?;
     let original = fs::read(source)?;
-    let patched = camera::configure_camera_profile(&original, &lenses).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let input = camera::CameraMicrophone::idroid_pcm(microphone);
+    let patched = camera::configure_camera_profile_with_input(&original, &lenses, model, input)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     fs::create_dir_all(tmp.join(CAM).parent().unwrap())?;
     if !saved {
         fs::write(tmp.join(CAM_ORIG), original)?;
     }
     fs::write(tmp.join(CAM), patched)?;
     Ok(())
+}
+
+fn merge_video_probe_record(inventory: &str, probe: &str, role: &str) -> Result<String> {
+    fn fields(record: &str) -> Result<std::collections::HashMap<&str, &str>> {
+        let mut words = record.split_ascii_whitespace();
+        ensure!(words.next() == Some("oneios-camera-v1"), "invalid camera probe record");
+        let mut fields = std::collections::HashMap::new();
+        for word in words {
+            let (key, value) = word.split_once('=').context("invalid camera probe field")?;
+            ensure!(
+                !key.is_empty() && !value.is_empty() && fields.insert(key, value).is_none(),
+                "duplicate or empty camera probe field"
+            );
+        }
+        Ok(fields)
+    }
+
+    let probe = probe.trim();
+    ensure!(!probe.contains('\n'), "camera probe returned multiple records");
+    let probed_fields = fields(probe)?;
+    ensure!(probed_fields.get("role") == Some(&role), "camera probe returned an unexpected role");
+    ensure!(probed_fields.contains_key("measuredVideoModes"), "camera probe omitted measured modes");
+
+    let mut result = String::with_capacity(inventory.len() + probe.len());
+    let mut matched = false;
+    for line in inventory.lines() {
+        let current_fields = fields(line)?;
+        if current_fields.get("role") == Some(&role) {
+            ensure!(!matched, "HAL inventory contains a duplicate camera role");
+            matched = true;
+            let mut expected = current_fields.clone();
+            let mut actual = probed_fields.clone();
+            expected.remove("measuredVideoModes");
+            actual.remove("measuredVideoModes");
+            ensure!(actual == expected, "camera probe identity differs from HAL inventory");
+            let modes = probed_fields["measuredVideoModes"];
+            result.push_str(
+                line.split_ascii_whitespace()
+                    .filter(|word| !word.starts_with("measuredVideoModes="))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .as_str(),
+            );
+            result.push_str(" measuredVideoModes=");
+            result.push_str(modes);
+            result.push('\n');
+        } else {
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+    ensure!(matched, "HAL inventory has no requested camera role");
+    Ok(result)
 }
 
 // Only constant relative names enter here. Never create through a guest link.
@@ -464,20 +608,108 @@ mod tests {
         guest
     }
 
+    const INVENTORY: &str = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7 videoModes=- fpsRanges=-\noneios-camera-v1 role=front id_hex=31 parent_hex=- facing=front logical=0 orientation=270 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm=25 pixel_um=1.12 focal_mm=3.25 aperture=2.2 videoModes=- fpsRanges=-\n";
+
+    #[test]
+    fn camera_pcm_profile_refreshes_saved_and_fresh_roots() {
+        use oneios_fwprep::plistx::unmarshal;
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        member(&guest, pack::IKERNEL_CAMERA_ZOOM, b"camera zoom shim");
+        let stock = br#"<plist version="1.0"><dict><key>AVCaptureDevices</key><array>
+            <dict><key>uniqueName</key><string>Back Camera</string></dict>
+            <dict><key>uniqueName</key><string>Front Camera</string></dict>
+            <dict><key>uniqueName</key><string>Microphone</string>
+            <key>cinematicAudioCaptureSupported</key><true/>
+            <key>stereoAudioCaptureSupported</key><true/></dict></array></dict></plist>"#;
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        member(&root, CAM, stock);
+        let fresh = stage.join("fresh");
+        stage_camera_profile(&root, &fresh, "SM-S948B", INVENTORY, true).unwrap();
+        assert_eq!(fs::read(fresh.join(CAM_ORIG)).unwrap(), stock);
+        let output = fs::read(fresh.join(CAM)).unwrap();
+        let profile = unmarshal(&output).unwrap().into_dictionary().unwrap();
+        let mic = profile["AVCaptureDevices"].as_array().unwrap()[2].as_dictionary().unwrap();
+        assert_eq!(mic["cinematicAudioCaptureSupported"].as_boolean(), Some(false));
+        assert_eq!(mic["stereoAudioCaptureSupported"].as_boolean(), Some(true));
+
+        // Old roots can have a reduced profile with no microphone. Start from the saved stock file.
+        member(&root, CAM_ORIG, stock);
+        member(&root, CAM, b"previous profile");
+        for build in ["24B156", "24C69"] {
+            let payload = Payload::load(&stage, "", "SM-S928B", build).unwrap();
+            assert!(payload.stamp.contains(":cam3"));
+            member(&root, STAMP, payload.stamp.replace(":cam3", ":cam2").as_bytes());
+            assert!(!payload.current(&root).unwrap());
+            member(&root, STAMP, payload.stamp.as_bytes());
+            assert!(payload.current(&root).unwrap());
+        }
+        let updated = stage.join("updated");
+        stage_camera_profile(&root, &updated, "SM-S948B", INVENTORY, true).unwrap();
+        assert_eq!(fs::read(updated.join(CAM)).unwrap(), output);
+        assert!(!updated.join(CAM_ORIG).exists());
+    }
+
+    #[test]
+    fn camera_probe_replaces_only_matching_hal_role_evidence() {
+        let inventory = INVENTORY;
+        let probe = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7 videoModes=- fpsRanges=- measuredVideoModes=[{\"requestedWidth\":3840,\"requestedHeight\":2160,\"width\":3840,\"height\":2160,\"fps\":60,\"frameTimestampsNs\":[1,2],\"missedFrames\":0}]";
+        let merged = merge_video_probe_record(inventory, probe, "wide").unwrap();
+        assert!(merged.contains("role=wide"));
+        assert!(merged.contains("measuredVideoModes="));
+        assert!(merged.contains("role=front"));
+        assert!(merge_video_probe_record(inventory, &probe.replace("id_hex=30", "id_hex=32"), "wide").is_err());
+        assert!(merge_video_probe_record(inventory, probe, "tele3").is_err());
+    }
+
+    #[test]
+    fn camera_zoom_shim_is_prepared_only_for_s948_24b156() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        let camera_zoom_rel = pack::IKERNEL_CAMERA_ZOOM;
+        member(&guest, camera_zoom_rel, b"camera zoom shim");
+
+        let supported = Payload::load(&stage, "", "SM-S948B", "24B156").unwrap();
+        assert!(supported.camera_zoom);
+        assert!(supported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
+
+        let unsupported = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        assert!(!unsupported.camera_zoom);
+        assert!(!unsupported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
+        let newer_build = Payload::load(&stage, "", "SM-S948B", "24C69").unwrap();
+        assert!(!newer_build.camera_zoom);
+        assert!(newer_build.stamp.contains(":cam3"));
+        assert!(!newer_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
+
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        member(&root, STAMP, supported.stamp.as_bytes());
+        assert!(!supported.current(&root).unwrap());
+        member(&root, camera_zoom_rel, b"camera zoom shim");
+        fs::set_permissions(root.join(camera_zoom_rel), Permissions::from_mode(0o755)).unwrap();
+        assert!(supported.current(&root).unwrap());
+        assert!(!unsupported.current(&root).unwrap());
+
+        fs::remove_file(guest.join(camera_zoom_rel)).unwrap();
+        assert!(Payload::load(&stage, "", "SM-S948B", "24B156").is_err());
+        assert!(!Payload::load(&stage, "", "SM-S928B", "24B156").unwrap().camera_zoom);
+    }
+
     #[test]
     fn companion_upgrade_refuses_legacy_kit_if_app_would_be_lost() {
         let (stage, _guard) = super::super::tests::fixture();
         let old = stage.join("old");
         fs::create_dir(&old).unwrap();
         let guest = legacy_kit(&stage);
-        let payload = Payload::load(&stage, "").unwrap();
+        let payload = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
         assert!(payload.require_companion(&stage).is_err());
         payload.check_upgrade_kit(&stage, &old).unwrap();
         companion(&old);
         assert!(payload.check_upgrade_kit(&stage, &old).is_err());
         assert!(payload.verify_migrated_companion(&stage, &old, &stage.join("new")).is_err());
         member(&guest, "Applications/OneiOS.app/OneiOS", b"incomplete");
-        assert!(Payload::load(&stage, "").is_err());
+        assert!(Payload::load(&stage, "", "SM-S928B", "24B156").is_err());
         assert_eq!(fs::read(old.join("Applications/OneiOS.app/OneiOS")).unwrap(), b"guest");
     }
 
@@ -498,7 +730,7 @@ mod tests {
             sums.push_str(&format!("{hash}  {}/{rel}\n", pack::IKERNEL_GUEST));
         }
         fs::write(stage.join("runtime.sha256"), &sums).unwrap();
-        let payload = Payload::load(&stage, "").unwrap();
+        let payload = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
         // A matching digest alone cannot make this fake executable a signed app.
         assert!(payload.require_companion(&stage).is_err());
         let check = || payload.verify_migrated_companion(&stage, &old, &root);
@@ -521,11 +753,11 @@ mod tests {
     fn companion_uses_transport_names_for_checksums_and_uikit_names_on_disk() {
         let (stage, _guard) = super::super::tests::fixture();
         let guest = legacy_kit(&stage);
-        let legacy = Payload::load(&stage, "").unwrap();
+        let legacy = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
         for (rel, _) in pack::IKERNEL_APP_FILES {
             member(&guest, rel, b"guest");
         }
-        let payload = Payload::load(&stage, "").unwrap();
+        let payload = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
         assert_eq!(payload.files.len(), legacy.files.len() + 4);
         let root = stage.join("root");
         fs::create_dir(&root).unwrap();
@@ -639,7 +871,7 @@ mod tests {
         parent_dirs(&tmp, STAMP).unwrap();
         fs::write(tmp.join(AIRPLAY_PREFS), b"merged").unwrap();
         fs::write(tmp.join(STAMP), b"installed").unwrap();
-        let mut payload = Payload { files: Vec::new(), stamp: "installed".into() };
+        let mut payload = Payload { files: Vec::new(), stamp: "installed".into(), camera_zoom: false };
         assert!(!payload.current(&root).unwrap());
         publish(work, &root, &[(AIRPLAY_PREFS, 0o600), (STAMP, 0o600)]).unwrap();
         assert_eq!(fs::read(root.join(AIRPLAY_PREFS)).unwrap(), b"merged");

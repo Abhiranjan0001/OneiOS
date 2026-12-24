@@ -48,7 +48,7 @@ for kdir in "${kernel_dirs[@]}"; do
 done
 mkdir -p "$work/guest"
 tar --zstd -tf "$work/$asset" | grep -E '^(lib/guest/.+|kernel/([0-9A-Za-z._-]+/)?gpuaddon(\.cdhashes)?)$' |
-  grep -Ev '^lib/guest/reims-graphics\.(bundle(/|$)|build\.json$)' > "$work/guest-members"
+  grep -Ev '^lib/guest/(reims-graphics\.(bundle(/|$)|build\.json$)|ikernel(/|$))' > "$work/guest-members"
 tar --zstd -xf "$work/$asset" -C "$work/guest" --no-recursion --verbatim-files-from -T "$work/guest-members"
 # Keep exact upstream build records/addons and attribute the original plugin sources.
 printf '\nBinaries above are carried forward from OneiOS %s, source commit %s.\n' "$seed" "$seed_commit" >> "$work/guest/lib/guest/NOTICE"

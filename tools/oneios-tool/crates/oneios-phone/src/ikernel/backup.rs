@@ -575,6 +575,7 @@ const PARTS: &[&str] = &[
     "runtime/lib/LICENSES.ikernel-gpu.txt",
     "runtime/lib/guest/reims-graphics.bundle/Info.plist",
     "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib",
+    "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib",
     "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app/OneiOS",
     "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app/Info.plist",
     "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app/AppIcon60x60-2x.png",
@@ -595,6 +596,7 @@ const PARTS: &[&str] = &[
     "ikernel-root/private/var/db/com.apple.xpc.launchd/disabled.plist",
     "ikernel-root/usr/libexec/idroid-dns",
     "ikernel-root/usr/local/lib/liboneios-ultra-island.dylib",
+    "ikernel-root/usr/local/lib/liboneios-camera-zoom.dylib",
     "ikernel-root/Applications/OneiOS.app/OneiOS",
     "ikernel-root/Applications/OneiOS.app/Info.plist",
     "ikernel-root/Applications/OneiOS.app/AppIcon60x60@2x.png",
@@ -681,6 +683,7 @@ mod tests {
             "runtime/lib/LICENSES.ikernel-gpu.txt",
             "runtime/lib/guest/reims-graphics.bundle/Info.plist",
             "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib",
+            "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib",
         ] {
             assert!(PARTS.contains(&file));
         }

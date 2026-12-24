@@ -8,25 +8,57 @@ installation needs no new Data seed. The runtime package contains the startup co
 Mescal client and Apple assets remain local to the installed image or its add-on.
 
 1. Before launchd, xnuhost runs `oneios-tool sapd native` in the switch namespace. The image's
-   `kernel.kc.gpuaddon` takes precedence for SAPD. A GPU-only sidecar allows the local
-   `overlay/userland/sapd` kit. A disabled or incomplete SAPD sidecar prevents fallback.
-   The tool checks the enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
-   against the manifest-listed owner trust file or overlay file digests against the manifest,
-   and all four Apple asset sizes and SHA-256 pins. Preparation is offline.
+   `kernel.kc.gpuaddon` takes precedence for SAPD. A GPU-only sidecar (or no sidecar on an iKernel-only
+   build such as 24C69) allows the local `overlay/userland/sapd` kit or the owner-staged `/data/sapd-kit`
+   directory (mounted read-only by `oneios_switch.sh`). A disabled or incomplete SAPD sidecar prevents
+   fallback. An overlay containing the service configuration without its enable marker also blocks
+   a separately staged kit, preserving `--disable-sapd` across runtime updates. The tool checks the
+   enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
+   against the manifest-listed owner trust file or overlay file digests against the manifest (and rejects
+   symlinks in `sapd-kit`), and all four Apple asset sizes and SHA-256 pins. Preparation is offline. When
+   SAPD is disabled by boot-args or no staged kit is present, xnuhost logs an explicit `ikernel: sapd: off (...)`
+   line instead of skipping silently.
 2. The tool writes the six payload files and a copy of the current launchd cache under
    `<ikernel-scratch>/native-sapd`. Only those mounts are presented read-only to the guest at
    `/private/var/oneios/native-sapd` and `/System/Library/xpc/launchd.plist`.
    The session cache adds the `org.oneios.sapd` job as `mobile` with `SAPD_HOME`, launchd's bootstrap
    port, keepalive and a 30-second restart throttle. The original cache and its backup stay intact.
 3. After both mounts succeed, iKernel supplies only `libhakios-mescal.dylib` to the specific
-   App Store, Weather, Stocks, Music and related framework executables listed in `runtime/ikernel/src/proc.rs`
-   (`mescal_client`). Existing library entries are preserved. The runtime leaves account credentials,
-   activation, purchases, entitlements and protected playback to Apple's services.
+   App Store, Weather (`Weather`, `WeatherWidget`, `WeatherFace`, `weatherd`,
+   `com.apple.weatherkit.authservice`), Stocks, Music and related framework executables listed in
+   `runtime/ikernel/src/proc.rs` (`mescal_client`). Existing library entries are preserved. `fwprep`
+   (`p1-2-v30`, ported from iDroid `#2592`) also preserves `com.apple.weatherd`'s firmware `LaunchEvents`
+   on iOS (both fresh roots and upgraded existing roots) so `weatherd` can wake before Weather opens.
+   The runtime leaves account credentials, activation, purchases, entitlements and protected playback
+   to Apple's services.
 4. Session teardown removes the mounts. The next boot revalidates the source before reusing scratch
    files. Watch, macOS, custom initial programs, an existing or explicitly disabled `org.oneios.sapd`
-   job, and missing or invalid kits skip automatic startup. For rollback, set
-   `oneios-service-addon=0` in the effective boot arguments and restart. Native startup also honors
-   `oneios-sapd-inject=0`, `sheng-gpu-addon=0` and a kit staged with `--disable-sapd`.
+   job, and missing or invalid kits skip automatic startup. `oneios-tool image patches` recognizes
+   `image/overlay/userland/sapd`, `sapd-kit`, and native `ikernel: sapd: sapd-native: ready (` session log evidence
+   alongside hosted add-ons. For rollback, set `oneios-service-addon=0` in the effective boot arguments
+   and restart. Native startup also honors `oneios-sapd-inject=0`, `sheng-gpu-addon=0` and a kit staged
+   with `--disable-sapd`.
+   (2026-12-21, issue #464: `weatherd` `LaunchEvents` preservation, `/data/sapd-kit` fallback, non-silent
+   `ikernel: sapd: off` logging, `WeatherFace` Mescal client, and `image patches` iKernel recognition are
+   host-tested only, not yet phone-booted.)
+
+During the [S26 Ultra report](https://github.com/akshaynexus/OneiOS/issues/468), both 24C69
+sessions recorded `ikernel: sapd: off (no staged SAPD kit ...)`. On a host fixture the runtime's
+GPU-only add-on left `sapd-service` and `sapd-mescal` missing and `sapd-assets` unknown.
+An image with no add-on had all three unknown and `addon missing`. The verified sibling kit
+made all three applied and offline preparation reported `ready (staged kit)`. The existing
+`conf` row now flags `sheng-gpu-addon=0` and disabled service sidecars and overlays so that
+an automatic update can preserve those choices. Host-tested only. Check the ready line
+and a current forecast on the phone. A ready service alone does not prove Weather loaded.
+
+The [S23 Ultra report](https://github.com/akshaynexus/OneiOS/issues/469)
+on runtime 0.1.110 and OneOS 0.5.214 has the same missing-kit line and a
+separate [widget startup crash](native-runtime.md#chrono-startup-on-native-iphones).
+Install [OneOS 0.5.217 or later](https://github.com/akshaynexus/OneOS/pull/38)
+before staging the runtime so eligible phone-built images get the kit check.
+A host replay of the 24C69 GPU-only layout went from off to all three
+items applied and `ready (staged kit)`. The disabled overlay stayed off.
+The replay verified setup only. Check the forecast and widget on a phone.
 
 **Validation on 2026-12-14.** Host checks covered both kit sources, missing and damaged inputs,
 directory permissions, preservation of the stock cache, client selection and read-only mount teardown.
@@ -146,6 +178,15 @@ dipa-studio), which builds its own store chain on this crate: `Xar::open_file_at
 bzip2 stream with a direct mid-payload seek (one ranged request) where read-and-discard would pull every
 skipped byte through the reader. Their hardware-ID override patch is **not** taken: OneiOS's compiled-in
 `SAP_HARDWARE_ID` marker is the identity the working auth chain is bound to.
+
+## Memory during warm-up
+
+The engine requests a 64 MiB translation cache before initialization (Unicorn 2.1's `UC_CTL_TCG_BUFFER_SIZE`).
+This reduces the virtual range that changes between writable and executable on iOS from the arm64 default of
+1 GiB. Only touched pages count towards resident memory. The loader also compacts a verified universal binary in
+its own allocation before mapping the x86-64 slice, so it does not hold the fat CoreFP image and a full copy of its
+slice at the same time. The run deadline is the `Watchdog` thread in `src/unicorn.rs`. To roll back, restore the
+previous signed service add-on with `oneios-tool phone addon` before the next boot.
 
 ## The build
 
@@ -317,7 +358,7 @@ and its completion handler `@?`, `-[SSVFairPlaySAPSession signData:completionBlo
 and `+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]` carries three arguments (class,
 selector, task). Fixed on 2026-12-10; the hooks are still not phone-proven on 24B156. Every hook of an activator
 is tried whatever the others did (`oneios_try_hook`): a selector whose ABI a build does not have no longer keeps
-the remaining hooks of the same activator from being installed, and the activator reports the first refusal.
+the remaining hooks of the same activator from being installed, and the activator reports the first refusal. A refused hook is remembered for the life of the process (`oneios_refused_hooks`): the activator runs again on every dyld image add, and before 2026-12-12 it re-checked and re-logged the same refusal each time (4117 `Unexpected` lines in one 24A446 boot, 1578 of them from `AppStore`, for `reversePushSamplingPercentageForTask:`, whose 24A446 encoding `@24@0:8@16` returns an object where the table expects `d`).
 
 - `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
   `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as
@@ -367,6 +408,18 @@ committed — it is built from hakios's pinned sources, credited in docs/referen
 pinned commit is the guest builder's `HAKIOS_INJECT_COMMIT` / `--hakios-inject-commit` setting.
 
 ## Host tests
+
+For an offline startup benchmark with the verified assets already in `out/sapd`, run from
+`tools/sapd` in a fresh process:
+
+```sh
+cargo test --release --lib bench_offline_initialize -- --ignored --nocapture
+```
+
+The benchmark includes cache verification, machine setup, initialization and teardown. It reports
+process CPU, peak RSS and voluntary switches on Linux. Seven paired runs on 2026-12-12 (PR #274) gave median
+peak RSS of 60,400 KiB before and 56,684 KiB after. On the phone, check `oneios-top` and `sapd: signer ready`
+with a completed signature.
 
 `scripts/sapd/host-test.sh` runs on the build host:
 1. `cargo test` in `tools/sapd` — config/protocol validation, the cpio + XAR readers, the Mach-O loader

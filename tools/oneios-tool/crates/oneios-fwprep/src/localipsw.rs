@@ -89,7 +89,7 @@ fn directory(source: &dyn ReadAt, size: u64) -> Result<(u64, u64, u64, u64)> {
             read_at(source, &mut locator, locator_offset)?;
             if &locator[..4] == b"PK\x06\x07" && u32_at(&locator, 4) == 0 && u32_at(&locator, 16) <= 1 {
                 end_offset = u64_at(&locator, 8);
-                if end_offset > locator_offset {
+                if locator_offset.saturating_sub(end_offset) < 56 {
                     return Err(Error::msg(BAD_ZIP));
                 }
                 let mut record = [0; 56];
@@ -121,7 +121,7 @@ pub fn parse_local_ipsw(source: Arc<dyn ReadAt>, size: u64, members: &[IpswMembe
     let mut seen: HashMap<String, (Member, bool)> = HashMap::new();
     let mut read_count = 0u64;
     let mut fields = Vec::new();
-    while cursor + 46 <= end {
+    while end.saturating_sub(cursor) >= 46 {
         let mut header = [0; 46];
         read_at(source.as_ref(), &mut header, cursor)?;
         if &header[..4] != b"PK\x01\x02" {
@@ -131,10 +131,11 @@ pub fn parse_local_ipsw(source: Arc<dyn ReadAt>, size: u64, members: &[IpswMembe
         let extra_size = u16_at(&header, 30) as usize;
         let comment_size = u16_at(&header, 32) as u64;
         let field_offset = cursor + 46;
-        cursor = field_offset + (name_size + extra_size) as u64 + comment_size;
-        if cursor > end {
+        let length = (name_size + extra_size) as u64 + comment_size;
+        if length > end - field_offset {
             return Err(Error::msg("unexpected EOF"));
         }
+        cursor = field_offset + length;
         fields.resize(name_size + extra_size, 0);
         read_at(source.as_ref(), &mut fields, field_offset)?;
         read_count += 1;
@@ -207,7 +208,11 @@ impl LocalIpsw {
         if &header[..4] != b"PK\x03\x04" {
             return Err(Error::msg(BAD_ZIP));
         }
-        Ok(member.header + 30 + u16_at(&header, 26) as u64 + u16_at(&header, 28) as u64)
+        let variable = u64::from(u16_at(&header, 26)) + u64::from(u16_at(&header, 28));
+        (member.header + 30)
+            .checked_add(variable)
+            .filter(|&off| off <= self.size)
+            .ok_or_else(|| Error::msg("unexpected EOF"))
     }
 
     pub fn section(&self, name: &str) -> Result<(Arc<dyn ReadAt>, u64)> {
@@ -222,7 +227,12 @@ impl LocalIpsw {
     }
 
     pub fn tree(&self) -> Result<Vec<u8>> {
-        let member = &self.members[&self.tree_];
+        self.read_member(&self.tree_)
+    }
+
+    /// Reads and CRC-32 verifies any stored or deflated member of the IPSW (e.g. DeviceTree or App cryptex).
+    pub fn read_member(&self, name: &str) -> Result<Vec<u8>> {
+        let member = self.members.get(name).ok_or_else(|| errorf!("missing member: {name}"))?;
         let offset = self.data_offset(member)?;
         let end = offset
             .checked_add(member.compressed)
@@ -235,24 +245,33 @@ impl LocalIpsw {
             8 => Box::new(flate2::read::DeflateDecoder::new(stream)),
             _ => return Err(Error::msg("zip: unsupported compression algorithm")),
         };
-        let mut tree = Vec::new();
-        input.take(member.size.saturating_add(1)).read_to_end(&mut tree).map_err(|err| Error::msg(errno_text(&err)))?;
-        if tree.len() as u64 != member.size {
-            return Err(Error::msg("device tree size mismatch"));
+        let mut data = Vec::new();
+        input.take(member.size.saturating_add(1)).read_to_end(&mut data).map_err(|err| Error::msg(errno_text(&err)))?;
+        if data.len() as u64 != member.size {
+            return Err(errorf!("{name} size mismatch"));
         }
         if member.flags & 8 != 0 {
+            // An optional signature precedes the CRC and two size fields.
+            // The backing reader may also contain data past this archive.
+            let remaining = self.size - end;
+            if remaining < 12 {
+                return Err(Error::msg("unexpected EOF"));
+            }
             let mut descriptor = [0u8; 16];
             read_at(self.source.as_ref(), &mut descriptor[..4], end)?;
             let crc_at = if &descriptor[..4] == b"PK\x07\x08" { 4 } else { 0 };
+            if remaining < (crc_at + 12) as u64 {
+                return Err(Error::msg("unexpected EOF"));
+            }
             read_at(self.source.as_ref(), &mut descriptor[4..crc_at + 12], end + 4)?;
             if u32_at(&descriptor, crc_at) != member.crc {
                 return Err(Error::msg(BAD_CRC));
             }
         }
-        if crc32fast::hash(&tree) != member.crc {
+        if crc32fast::hash(&data) != member.crc {
             return Err(Error::msg(BAD_CRC));
         }
-        Ok(tree)
+        Ok(data)
     }
 }
 
@@ -395,6 +414,28 @@ mod tests {
                 "invalid archive accepted"
             );
         }
+    }
+
+    #[test]
+    fn local_headers_and_descriptors_cannot_cross_the_ipsw_boundary() {
+        let mut source = vec![0; 49];
+        source[..4].copy_from_slice(b"PK\x03\x04");
+        source[26] = 3;
+        source[33..37].copy_from_slice(b"PK\x07\x08");
+        let member = Member { method: 0, flags: 8, size: 0, compressed: 0, header: 0, crc: 0 };
+        let mut archive = LocalIpsw {
+            source: Arc::new(source),
+            size: 32,
+            members: HashMap::from([("tree".into(), member)]),
+            tree_: "tree".into(),
+        };
+        assert!(archive.data_offset(&archive.members["tree"]).is_err());
+        for size in [33, 44, 45, 48] {
+            archive.size = size;
+            assert!(archive.tree().unwrap_err().to_string().contains("unexpected EOF"));
+        }
+        archive.size = 49;
+        assert_eq!(archive.tree().unwrap(), Vec::<u8>::new());
     }
 
     #[test]

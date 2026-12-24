@@ -20,15 +20,149 @@ use std::process::Command;
 
 const TREE: &str = "DeviceTree.v54ap.im4p";
 pub(super) const TREE_SHA: &str = "deca7bb0a630db97c48b11bfc52df1c08142ace26780ae91405afb54e6bbe4d6";
-const PROFILE: &str = "runtime/lib/profiles/ios-27.2.1-iPhone18-2.toml";
+pub(super) const TREE_24C69_SIZE: u64 = 68_429;
+pub(super) const TREE_24C69_SHA: &str = "4f64b1ba878e9192bdcbd139d33b1ac18d4b084148ecad0d29a9ccdc44aabdc2";
+const PROFILE_24B156: &str = "runtime/lib/profiles/ios-27.2.1-iPhone18-2.toml";
+const PROFILE_24C69: &str = "runtime/lib/profiles/ios-27.3-iPhone18-2.toml";
 const BUNDLE: &str = "reims-graphics.bundle";
 const GIB: u64 = 1 << 30;
 // Known plain 24B156 images. Verify the actual inputs, even after a fast
 // image ID check. Guest newfs will run from the resulting System volume.
-const VOLUMES: [(&str, u64, &str); 2] = [
+const VOLUMES_24B156: [(&str, u64, &str); 2] = [
     ("os.img", 10_580_131_840, "dbd4bad7728c37d0ba727aa2001c9927d83f05aa8783837f63a70a1a6bff9be8"),
     ("systemos.img", 6_322_913_280, "351e055403cbdbc44f8908b8bb98d5104f3297a0054df21a875cdc4b48145bbb"),
 ];
+// Pinned root_hash SHA-384 digests from profiles/ios-27.3-iPhone18,2.toml.
+const ROOTHASH_24C69: [(&str, &str); 2] = [
+    (
+        "trust/os.root_hash",
+        "73772adf5776727bc74c58eed48952383f5782c78aedc5bf7d58b6d7fd86118ffa586a0e2ce557e0b6a729b968379086",
+    ),
+    (
+        "trust/system.root_hash",
+        "bf2cdee3bfa49d697eb92c2d79e8d7c8ac14be2ae78d421ff3d420d654cce35c105fc2c36bd2f3bc6aa8a1f8ed896255",
+    ),
+];
+
+#[derive(Clone, Copy)]
+pub(super) struct V54Build {
+    pub build: &'static str,
+    pub profile: &'static str,
+    pub tree_size: u64,
+    pub tree_sha: &'static str,
+}
+
+pub(super) fn supported_build(build: &str) -> Option<V54Build> {
+    match build {
+        "24B156" => Some(V54Build { build: "24B156", profile: PROFILE_24B156, tree_size: 68_474, tree_sha: TREE_SHA }),
+        "24C69" => Some(V54Build {
+            build: "24C69",
+            profile: PROFILE_24C69,
+            tree_size: TREE_24C69_SIZE,
+            tree_sha: TREE_24C69_SHA,
+        }),
+        _ => None,
+    }
+}
+
+pub(super) fn staged_image_build(stage: &Path) -> Result<V54Build> {
+    let info = stage.join("image.conf");
+    regular(&info)?;
+    let text = fs::read_to_string(&info)?;
+    let build = text.lines().find_map(|line| line.strip_prefix("build=")).unwrap_or("");
+    supported_build(build).ok_or_else(|| {
+        anyhow::anyhow!(
+            "automatic iKernel preparation needs iPhone18,2 build 24C69 or 24B156 (staged image is {}). Select XNU for other images",
+            if build.is_empty() { "unknown" } else { build }
+        )
+    })
+}
+
+fn sha384_hex(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha384};
+    let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+    let digest = Sha384::digest(&bytes);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn manifest_file_entry(manifest: &serde_json::Value, rel: &str) -> Result<(u64, String)> {
+    let files = manifest["files"].as_array().context("image/manifest.json has no files list")?;
+    let entry = files
+        .iter()
+        .find(|item| item["path"].as_str() == Some(rel))
+        .with_context(|| format!("image/manifest.json is missing {rel}"))?;
+    let size = entry["size"].as_u64().with_context(|| format!("image/manifest.json: invalid size for {rel}"))?;
+    let sha = entry["sha256"]
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .with_context(|| format!("image/manifest.json: invalid sha256 for {rel}"))?;
+    Ok((size, sha.to_ascii_lowercase()))
+}
+
+fn sums_file_sha(sums: &str, rel: &str) -> Option<String> {
+    let mut matches = sums.lines().filter_map(|line| {
+        let mut parts = line.splitn(2, "  ");
+        let sha = parts.next()?;
+        let path = parts.next()?;
+        (path == rel && sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sha.to_ascii_lowercase())
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+/// Resolve the expected (name, size, sha256) pins for a staged hosted image volume (`os.img` or `systemos.img`).
+/// 24B156 uses hardcoded plain volume digests; 24C69 verifies manifest.json, image.sha256 and Apple's pinned root_hash SHA-384s.
+pub(super) fn staged_volume_pins(stage: &Path, spec: V54Build) -> Result<[(String, u64, String); 2]> {
+    if spec.build == "24B156" {
+        return Ok(VOLUMES_24B156.map(|(n, s, h)| (n.to_owned(), s, h.to_owned())));
+    }
+    let image = stage.join("image");
+    let manifest_path = image.join("manifest.json");
+    regular(&manifest_path)?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path)?).context("parsing staged image/manifest.json")?;
+    ensure!(
+        manifest["name"].as_str() == Some("oneios-image") && manifest["format"].as_u64() == Some(1),
+        "unexpected staged image manifest format"
+    );
+    ensure!(
+        manifest["build"].as_str() == Some(spec.build) && manifest["device"].as_str() == Some("iPhone18,2"),
+        "staged image manifest is not iPhone18,2 {}",
+        spec.build
+    );
+    let sums_path = stage.join("image.sha256");
+    regular(&sums_path)?;
+    let sums = fs::read_to_string(&sums_path)?;
+    for (rel, want_sha384) in ROOTHASH_24C69 {
+        let path = image.join(rel);
+        let (exp_size, exp_sha) = manifest_file_entry(&manifest, rel)?;
+        ensure!(regular(&path)? == exp_size, "unexpected {rel} size in staged {} image", spec.build);
+        ensure!(
+            sums_file_sha(&sums, rel).as_deref() == Some(exp_sha.as_str()),
+            "image.sha256 does not match manifest.json for {rel}"
+        );
+        ensure!(
+            oneios_common::sha256_file(&path)?.1 == exp_sha,
+            "unexpected {rel} SHA-256 in staged {} image",
+            spec.build
+        );
+        ensure!(
+            sha384_hex(&path)? == want_sha384,
+            "staged {} image {rel} does not match Apple's pinned digest",
+            spec.build
+        );
+    }
+    let mut out = Vec::with_capacity(2);
+    for name in ["os.img", "systemos.img"] {
+        let (size, sha) = manifest_file_entry(&manifest, name)?;
+        ensure!(
+            sums_file_sha(&sums, name).as_deref() == Some(sha.as_str()),
+            "image.sha256 does not match manifest.json for {name}"
+        );
+        out.push((name.to_owned(), size, sha));
+    }
+    Ok([out.remove(0), out.remove(0)])
+}
 
 pub(super) fn remote(adb: &Adb, check: bool, repair: bool) -> Result<()> {
     adb.refuse_in_session()?;
@@ -124,28 +258,31 @@ fn disk_space(dir: &File, gib: u64) -> Result<()> {
     Ok(())
 }
 
-fn tree_source(stage: &Path) -> Result<Option<PathBuf>> {
+fn tree_source(stage: &Path, spec: V54Build) -> Result<Option<PathBuf>> {
     // On-phone image builds retain this member. Older IPSWs used the same name.
     let cached = stage.join("make/inputs").join(TREE);
-    if optional(&cached)?.is_some() && regular(&cached)? == 68_474 && oneios_common::sha256_file(&cached)?.1 == TREE_SHA
+    if optional(&cached)?.is_some()
+        && regular(&cached)? == spec.tree_size
+        && oneios_common::sha256_file(&cached)?.1 == spec.tree_sha
     {
         return Ok(Some(cached));
     }
-    let profile = stage.join(PROFILE);
-    regular(&profile).context("no cached V54 tree or bundled 24B156 profile. Update the runtime")?;
+    let profile = stage.join(spec.profile);
+    regular(&profile)
+        .with_context(|| format!("no cached V54 tree or bundled {} profile. Update the runtime", spec.build))?;
     ensure!(
         oneios_image::profile_os(profile.to_str().context("profile path")?)
-            .is_some_and(|os| os.build == "24B156" && os.device == "iPhone18,2"),
+            .is_some_and(|os| os.build == spec.build && os.device == "iPhone18,2"),
         "wrong V54 firmware profile"
     );
     Ok(None)
 }
 
-fn fetch_tree(stage: &Path, work: &Path) -> Result<PathBuf> {
-    println!("iKernel: fetching the 24B156 device tree from Apple's IPSW");
+fn fetch_tree(stage: &Path, work: &Path, spec: V54Build) -> Result<PathBuf> {
+    println!("iKernel: fetching the {} device tree from Apple's IPSW", spec.build);
     let dest = work.join("inputs");
     oneios_image::fetch(
-        stage.join(PROFILE).to_str().context("profile path")?,
+        stage.join(spec.profile).to_str().context("profile path")?,
         dest.to_str().context("inputs path")?,
         1,
         Some("devicetree"),
@@ -154,7 +291,11 @@ fn fetch_tree(stage: &Path, work: &Path) -> Result<PathBuf> {
     )
     .map_err(|e| anyhow::anyhow!("V54 device tree fetch: {e}"))?;
     let path = dest.join(TREE);
-    ensure!(regular(&path)? == 68_474 && oneios_common::sha256_file(&path)?.1 == TREE_SHA, "wrong 24B156 device tree");
+    ensure!(
+        regular(&path)? == spec.tree_size && oneios_common::sha256_file(&path)?.1 == spec.tree_sha,
+        "wrong {} device tree",
+        spec.build
+    );
     Ok(path)
 }
 
@@ -207,6 +348,19 @@ impl Drop for StageLock {
     }
 }
 
+pub(super) fn icons(stage: &Path, restore: bool) -> Result<()> {
+    ensure!(stage.canonicalize()? == stage, "refusing linked stage");
+    let fd = File::open(stage)?;
+    fd.try_lock().context("another iKernel preparation is running")?;
+    let _lock = StageLock(fd);
+    refuse_live_repair(stage)?;
+    ensure!(!upgrade::exchange::pending(stage)?, "complete interrupted V54 selection first");
+    let (root, _) = configured_root(stage)?;
+    ensure!(root == stage.join("ikernel-root") && root.canonicalize()? == root, "refusing custom or linked root");
+    ensure!(guest::v54(stage, &root)?, "icon recovery requires a verified V54 root");
+    repair::move_icons(stage, &root, restore)
+}
+
 pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Result<()> {
     let stage = &stage.canonicalize().context("opening OneiOS stage")?;
     if repair {
@@ -240,7 +394,9 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 repair_firmware(stage, &lock.0, &kernel, &root, &problem)?;
             }
             if root == stage.join("ikernel-root") && guest::v54(stage, &root)? {
-                let payload = guest::Payload::load(stage, &config)?;
+                let model = guest::android_model()?;
+                let os_build = install::root_build(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let payload = guest::Payload::load(stage, &config, &model, &os_build)?;
                 if !payload.current(&root)? {
                     if check {
                         println!("iKernel root needs preparation before takeover (V54 guest update)");
@@ -255,6 +411,10 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 }
                 if !check {
                     storage::prepare(&root)?;
+                    // A reported or uncertain live session keeps its old trees.
+                    if matches!(repair::live(stage), Ok(false)) {
+                        oneios_fwprep::data::clear_set_aside(&root);
+                    }
                 }
             }
             println!("iKernel root ready");
@@ -277,19 +437,18 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
         "an interrupted .ikernel-prepare directory exists. Inspect and move it aside before retrying"
     );
     let image = stage.join("image");
-    let info = fs::read_to_string(stage.join("image.conf"))?;
-    ensure!(
-        info.lines().any(|l| l == "build=24B156"),
-        "automatic iKernel preparation needs iPhone18,2 build 24B156. Select XNU for other images"
-    );
-    for (name, size, _) in VOLUMES {
+    let spec = staged_image_build(stage)?;
+    let volumes = staged_volume_pins(stage, spec)?;
+    for (name, size, _) in &volumes {
         ensure!(
-            regular(&image.join(name))? == size,
-            "unexpected {name} size. Install the original iPhone18,2 24B156 image"
+            regular(&image.join(name))? == *size,
+            "unexpected {name} size. Install the original iPhone18,2 {} image",
+            spec.build
         );
     }
-    let payload = guest::Payload::load(stage, &config)?;
-    let tree = tree_source(stage)?;
+    let model = guest::android_model()?;
+    let payload = guest::Payload::load(stage, &config, &model, spec.build)?;
+    let tree = tree_source(stage, spec)?;
     disk_space(&lock.0, 24)?;
     if check {
         println!(
@@ -298,11 +457,12 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
         );
         return Ok(());
     }
-    println!("iKernel: verifying the 24B156 system and OS cryptex");
-    for (name, _, hash) in VOLUMES {
+    println!("iKernel: verifying the {} system and OS cryptex", spec.build);
+    for (name, _, hash) in &volumes {
         ensure!(
-            oneios_common::sha256_file(image.join(name))?.1 == hash,
-            "unexpected 24B156 {name} SHA-256. Restore the original image"
+            oneios_common::sha256_file(image.join(name))?.1 == *hash,
+            "unexpected {} {name} SHA-256. Restore the original image",
+            spec.build
         );
     }
 
@@ -313,11 +473,16 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
     let _cleanup = oneios_common::job::temp(&work);
     let tree = match tree {
         Some(path) => path,
-        None => fetch_tree(stage, &work)?,
+        None => fetch_tree(stage, &work, spec)?,
     };
     let tmp = work.join("root");
     fs::create_dir(&tmp)?;
     install::install_v54_image(&image, &tree, &tmp, &kernel).map_err(|e| anyhow::anyhow!("preparing V54: {e}"))?;
+    ensure!(
+        install::root_build(&tmp).map_err(|e| anyhow::anyhow!("{e}"))? == spec.build,
+        "unexpected System build extracted from {} image",
+        spec.build
+    );
     configure(&tmp, &config)?;
     payload.install(stage, &tmp, &config)?;
     verify_root(&kernel, &tmp)?;
@@ -440,5 +605,67 @@ mod tests {
         assert_eq!(fs::read(root.join("user-data")).unwrap(), b"keep");
         assert_eq!(fs::read(work.join("disks/disk0s1")).unwrap(), b"new");
         assert!(!stage.join("disks").exists());
+    }
+
+    #[test]
+    fn staged_24c69_image_is_accepted_with_verified_manifest_and_sums() {
+        let (stage, _cleanup) = fixture();
+        fs::write(stage.join("image.conf"), "build=24C69\n").unwrap();
+        let spec = staged_image_build(&stage).unwrap();
+        assert_eq!(spec.build, "24C69");
+        assert_eq!(spec.tree_size, TREE_24C69_SIZE);
+        assert_eq!(spec.tree_sha, TREE_24C69_SHA);
+        assert_eq!(spec.profile, PROFILE_24C69);
+
+        // Without manifest.json or pinned root_hash files, 24C69 pins are refused.
+        assert!(staged_volume_pins(&stage, spec).is_err());
+
+        let image = stage.join("image");
+        fs::create_dir_all(image.join("trust")).unwrap();
+        fs::write(image.join("os.img"), b"os-bytes").unwrap();
+        fs::write(image.join("systemos.img"), b"sys-bytes").unwrap();
+        fs::write(image.join("trust/os.root_hash"), b"wrong").unwrap();
+        fs::write(image.join("trust/system.root_hash"), b"wrong").unwrap();
+        let os_sha = oneios_common::sha256_file(image.join("os.img")).unwrap().1;
+        let sys_sha = oneios_common::sha256_file(image.join("systemos.img")).unwrap().1;
+        let rh_os_sha = oneios_common::sha256_file(image.join("trust/os.root_hash")).unwrap().1;
+        let rh_sys_sha = oneios_common::sha256_file(image.join("trust/system.root_hash")).unwrap().1;
+        let files = serde_json::json!([
+            { "path": "os.img", "size": 8, "sha256": os_sha },
+            { "path": "systemos.img", "size": 9, "sha256": sys_sha },
+            { "path": "trust/os.root_hash", "size": 5, "sha256": rh_os_sha },
+            { "path": "trust/system.root_hash", "size": 5, "sha256": rh_sys_sha }
+        ]);
+        fs::write(
+            stage.join("image.sha256"),
+            format!(
+                "{os_sha}  os.img\n{sys_sha}  systemos.img\n{rh_os_sha}  trust/os.root_hash\n{rh_sys_sha}  trust/system.root_hash\n"
+            ),
+        )
+        .unwrap();
+
+        // A manifest missing top-level build/device (e.g. nested under "os" like a TOML profile) is refused.
+        let bad_schema = serde_json::json!({
+            "format": 1,
+            "name": "oneios-image",
+            "os": { "build": "24C69", "device": "iPhone18,2" },
+            "files": files,
+        });
+        fs::write(image.join("manifest.json"), serde_json::to_vec(&bad_schema).unwrap()).unwrap();
+        assert!(staged_volume_pins(&stage, spec).unwrap_err().to_string().contains("not iPhone18,2 24C69"));
+
+        // Real oneios-image manifest.json schema: string "os" and top-level "build" / "device".
+        // Wrong root_hash SHA-384 is refused even when manifest.json and image.sha256 match each other.
+        let manifest = serde_json::json!({
+            "format": 1,
+            "name": "oneios-image",
+            "os": "iOS",
+            "version": "27.3",
+            "build": "24C69",
+            "device": "iPhone18,2",
+            "files": files,
+        });
+        fs::write(image.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(staged_volume_pins(&stage, spec).unwrap_err().to_string().contains("pinned digest"));
     }
 }

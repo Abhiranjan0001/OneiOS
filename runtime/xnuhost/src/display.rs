@@ -671,6 +671,8 @@ struct Drm {
     /// Primary plane + property IDs for `Present::Atomic` (`None` when atomic is unavailable).
     atomic: Option<kms::AtomicTarget>,
     hdr: Option<kms::hdr::Output>,
+    /// Optional CRTC colour transformation matrix state (`"CTM"` or Qualcomm `"SDE_DSPP_PCC_V{5,4,3}"`, Night Shift / True Tone).
+    ctm: Option<kms::ctm::CtmState>,
     w: u32,
     h: u32,
     stride: u32,
@@ -1306,6 +1308,7 @@ mod kms {
     //! The few KMS ioctls of the DRM back end (drm/drm_mode.h's structures, by hand).
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use xh_core::ioctl::{io, ioctl};
+    pub(super) mod ctm;
     pub(super) mod hdr;
 
     const fn iow(nr: u8, size: usize) -> u32 {
@@ -1314,6 +1317,7 @@ mod kms {
     const fn iowr(nr: u8, size: usize) -> u32 {
         xh_core::ioctl::iowr(b'd', nr, size)
     }
+    pub const VERSION: u32 = iowr(0x00, std::mem::size_of::<DrmVersion>());
     pub const SET_CLIENT_CAP: u32 = iow(0x0d, std::mem::size_of::<SetClientCap>());
     const GEM_CLOSE: u32 = iow(0x09, std::mem::size_of::<GemClose>());
     const PRIME_HANDLE_TO_FD: u32 = iowr(0x2d, std::mem::size_of::<PrimeHandle>());
@@ -1360,7 +1364,9 @@ mod kms {
     pub const PROP_RANGE: u32 = 1 << 1;
     const PROP_IMMUTABLE: u32 = 1 << 2;
     const PROP_ENUM: u32 = 1 << 3;
-    /// `DRM_MODE_PROP_BITMASK` (`1 << 5 = 0x20`; `1 << 4 = 0x10` is `DRM_MODE_PROP_BLOB`).
+    /// `DRM_MODE_PROP_BLOB` (`1 << 4 = 0x10`).
+    pub const PROP_BLOB: u32 = 1 << 4;
+    /// `DRM_MODE_PROP_BITMASK` (`1 << 5 = 0x20`).
     pub const PROP_BITMASK: u32 = 1 << 5;
     pub const MODE_TYPE_PREFERRED: u32 = 1 << 3;
     /// drm_mode.h's DRM_MODE_PAGE_FLIP_EVENT: the flip's completion is read from the descriptor.
@@ -1481,6 +1487,55 @@ mod kms {
         pub kind: u32,
         pub name: [u8; 32],
     }
+    #[repr(C)]
+    pub struct DrmVersion {
+        pub version_major: i32,
+        pub version_minor: i32,
+        pub version_patchlevel: i32,
+        pub name_len: usize,
+        pub name: *mut u8,
+        pub date_len: usize,
+        pub date: *mut u8,
+        pub desc_len: usize,
+        pub desc: *mut u8,
+    }
+    impl Default for DrmVersion {
+        fn default() -> Self {
+            Self {
+                version_major: 0,
+                version_minor: 0,
+                version_patchlevel: 0,
+                name_len: 0,
+                name: std::ptr::null_mut(),
+                date_len: 0,
+                date: std::ptr::null_mut(),
+                desc_len: 0,
+                desc: std::ptr::null_mut(),
+            }
+        }
+    }
+
+    /// Reads the opened DRM driver's name via `DRM_IOCTL_VERSION` (e.g. `"msm_drm"`, `"exynos"`, `"amdgpu"`).
+    pub fn driver_name(raw: RawFd) -> Option<String> {
+        let mut buf = [0u8; 64];
+        let mut ver = DrmVersion { name_len: buf.len(), name: buf.as_mut_ptr(), ..Default::default() };
+        if !call(raw, VERSION, &mut ver) {
+            return None;
+        }
+        let n = ver.name_len.min(buf.len());
+        let slice = &buf[..n];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(n);
+        let name = String::from_utf8_lossy(&slice[..end]).trim().to_owned();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// True when the opened DRM KMS driver is Samsung's Exynos DPU (`exynos` / `exynos-drm`).
+    /// Keeps Qualcomm `msm_drm` / `msm` and other drivers untouched.
+    pub fn is_exynos_drm_driver(name: &str) -> bool {
+        let lower = name.trim().to_ascii_lowercase();
+        lower == "exynos" || lower.starts_with("exynos-") || lower.starts_with("exynos_") || lower == "exynosdrm"
+    }
+
     #[repr(C)]
     #[derive(Default)]
     pub struct Connector {
@@ -3557,50 +3612,88 @@ mod kms {
         open_path("/dev/dri/card0")
     }
 
-    /// Opens the KMS display card: `/dev/dri/card0` on the Samsung default (unchanged); in Treble mode probes
-    /// `/dev/dri/card0..card7` for a card with a connected built-in panel connector (`DSI`, `eDP`, `LVDS`, `DPI`),
-    /// falling back to `/dev/dri/card0`.
-    pub fn open_for_backend(treble: bool) -> Option<(std::os::fd::OwnedFd, String)> {
-        if !treble {
-            return open().map(|fd| (fd, "/dev/dri/card0".to_owned()));
+    fn has_connected_panel(raw: RawFd) -> bool {
+        let mut connectors = [0u32; 16];
+        let mut res =
+            CardRes { connector_id_ptr: connectors.as_mut_ptr() as u64, count_connectors: 16, ..Default::default() };
+        if !call(raw, GETRESOURCES, &mut res) || res.count_connectors == 0 {
+            return false;
         }
-        if let Some(info) = onebridges::hw::treble::discover_drm_card("") {
+        for &id in connectors.iter().take(res.count_connectors.min(16) as usize) {
+            let mut conn = Connector { connector_id: id, ..Default::default() };
+            if call(raw, GETCONNECTOR, &mut conn)
+                && conn.connection == 1
+                && crate::config::panel_connector(conn.connector_type)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn scan_panel_card(start_idx: u32) -> Option<(std::os::fd::OwnedFd, String)> {
+        if let Some(info) = onebridges::hw::treble::discover_drm_cards("")
+            .into_iter()
+            .find(|c| start_idx == 0 || c.card_path != "/dev/dri/card0")
+        {
             if let Some(fd) = open_path(&info.card_path) {
                 return Some((fd, info.card_path));
             }
         }
-        for idx in 0..8u32 {
+        for idx in start_idx..8u32 {
             let path = format!("/dev/dri/card{idx}");
             let Some(fd) = open_path(&path) else { continue };
-            let raw = fd.as_raw_fd();
-            let mut connectors = [0u32; 16];
-            let mut res = CardRes {
-                connector_id_ptr: connectors.as_mut_ptr() as u64,
-                count_connectors: 16,
-                ..Default::default()
-            };
-            if !call(raw, GETRESOURCES, &mut res) || res.count_connectors == 0 {
-                continue;
-            }
-            for &id in connectors.iter().take(res.count_connectors.min(16) as usize) {
-                let mut conn = Connector { connector_id: id, ..Default::default() };
-                if call(raw, GETCONNECTOR, &mut conn)
-                    && conn.connection == 1
-                    && crate::config::panel_connector(conn.connector_type)
-                {
-                    return Some((fd, path));
-                }
+            if has_connected_panel(fd.as_raw_fd()) {
+                return Some((fd, path));
             }
         }
-        open().map(|fd| (fd, "/dev/dri/card0".to_owned()))
+        None
+    }
+
+    /// Opens the KMS display card: `/dev/dri/card0` on the Samsung default (unchanged when `card0` has a panel or
+    /// `fallback` is off); in Treble mode probes `/dev/dri/card0..card7` for a card with a connected built-in panel
+    /// connector (`DSI`, `eDP`, `LVDS`, `DPI`), falling back to `/dev/dri/card0`. When `!treble && fallback`, checks
+    /// `card0` first and only scans other `/dev/dri/card*` nodes if `card0` has 0 connected panel connectors (zero
+    /// impact on S24 Ultra where `card0` exposes `DSI-1`).
+    pub fn open_for_backend(treble: bool, fallback: bool) -> Option<(std::os::fd::OwnedFd, String)> {
+        if treble {
+            if let Some(found) = scan_panel_card(0) {
+                return Some(found);
+            }
+            return open().map(|fd| (fd, "/dev/dri/card0".to_owned()));
+        }
+        let card0 = open();
+        if !fallback {
+            return card0.map(|fd| (fd, "/dev/dri/card0".to_owned()));
+        }
+        if let Some(fd) = card0 {
+            if has_connected_panel(fd.as_raw_fd()) {
+                return Some((fd, "/dev/dri/card0".to_owned()));
+            }
+            if let Some(other) = scan_panel_card(1) {
+                return Some(other);
+            }
+            return Some((fd, "/dev/dri/card0".to_owned()));
+        }
+        scan_panel_card(1)
+    }
+
+    #[test]
+    fn exynos_drm_driver_classifier_leaves_qualcomm_untouched() {
+        for name in ["exynos", "exynos-drm", "exynos_drm", "EXYNOS", "exynosdrm"] {
+            assert!(is_exynos_drm_driver(name), "expected exynos match for {name:?}");
+        }
+        for name in ["msm_drm", "msm", "amdgpu", "sgpu", "mediatek", "virtio_gpu", ""] {
+            assert!(!is_exynos_drm_driver(name), "unexpected exynos match for {name:?}");
+        }
     }
 }
 
 /// The panel's largest mode, without taking the display: the modes of the connected built-in panel's connector are
 /// read (no DRM master is needed for that, and nothing is set). Only a fallback in a session: this list need not hold
 /// the mode surfaceflinger runs (the helper's report does), and the Virtual connectors have to be skipped.
-fn panel_native(treble: bool) -> Option<PanelMode> {
-    let (fd, _) = kms::open_for_backend(treble)?;
+fn panel_native(treble: bool, fallback: bool) -> Option<PanelMode> {
+    let (fd, _) = kms::open_for_backend(treble, fallback)?;
     let raw = fd.as_raw_fd();
     let mut connectors = [0u32; 16];
     let mut res =
@@ -3867,14 +3960,20 @@ fn drm_src(wanted: bool, (fw, fh): (u32, u32), (w, h): (u32, u32)) -> (u32, u32)
 fn drm_init(c: &Config) -> Result<Drm, ()> {
     let treble = c.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
         == onebridges::hw::Backend::Treble;
-    let Some((fd, card_path)) = kms::open_for_backend(treble) else {
+    let fallback = c.hw.fallback_allowed();
+    let Some((fd, card_path)) = kms::open_for_backend(treble, fallback) else {
         loge!("display: /dev/dri/card0: {}", std::io::Error::last_os_error());
         return Err(());
     };
-    if treble && card_path != "/dev/dri/card0" {
-        logi!("display: treble: selected KMS card {card_path}");
+    if card_path != "/dev/dri/card0" {
+        if treble {
+            logi!("display: treble: selected KMS card {card_path}");
+        } else {
+            logi!("display: card0 had no connected panel; fallback selected KMS card {card_path}");
+        }
     }
     let raw = fd.as_raw_fd();
+    let drm_driver = kms::driver_name(raw).unwrap_or_default();
     if !kms::call::<u8>(raw, kms::SET_MASTER, std::ptr::null_mut()) {
         loge!(
             "display: not the DRM master (is surfaceflinger's composer still running?): {}",
@@ -4022,6 +4121,28 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         // `SETCRTC` can leave the DDIC stuck at idle One UI's 30 Hz/60 Hz VRR rate instead of switching to 120 Hz.
         // On Qualcomm 2-LM panels (`has_src_split=1`), `probe_atomic_modeset` also pairs two independent physical
         // SSPP planes (`0..w/2` + `w/2..w`) so single-SSPP 514 MHz fetch does not exceed the 8.32 ms 120 Hz TE.
+        // Galaxy S24 Exynos and other Exynos DPU hosts (exynos-drm, docs/s24-exynos.md): One UI's composer leaves the
+        // CRTC on with its layers on the other planes when the switch stops it, and the atomic modeset below sets only
+        // the primary plane. Without this the panel stayed black for a whole iKernel session with 60 frames a second
+        // committed (2026-12-20 04:42) until the power key cycled it; with it the first frame shows. The CRTC and every
+        // plane on it are turned off first (reset_crtc_for_modeset, the S26 Ultra's E2BIG recovery), then the modeset
+        // turns it on again. Keep Qualcomm `msm_drm` / S24 Ultra untouched.
+        let is_exynos_drm =
+            c.host.as_ref().is_some_and(|h| h.0.name == "galaxy-s24-exynos") || kms::is_exynos_drm_driver(&drm_driver);
+        if c.engine == config::Engine::Ikernel && is_exynos_drm && res.count_connectors as usize <= connectors.len() {
+            let ownership =
+                kms::exclusive_crtc_property(raw, *connector, crtc, &connectors[..res.count_connectors as usize]);
+            match ownership.and_then(|cc| kms::reset_crtc_for_modeset(raw, *connector, crtc, crtc_idx, cc)) {
+                Ok(()) => logi!(
+                    "display: Exynos ({}): CRTC {crtc} and its planes off before the modeset",
+                    if drm_driver.is_empty() { "exynos" } else { drm_driver.as_str() }
+                ),
+                Err(why) => loge!(
+                    "display: Exynos ({}): CRTC {crtc} not reset before the modeset: {why}",
+                    if drm_driver.is_empty() { "exynos" } else { drm_driver.as_str() }
+                ),
+            }
+        }
         match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb, src) {
             Ok((mut ms_props, primary_plane, split_note)) => {
                 if let Some(ref note) = split_note {
@@ -4319,8 +4440,36 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         } else {
             None
         };
+        let ctm = if present == Present::Atomic {
+            match kms::ctm::CtmState::discover_with_diag(raw, crtc) {
+                Ok(s) => {
+                    logi!(
+                        "display: KMS CRTC {} colour matrix property \"{}\" discovered (prop {})",
+                        crtc,
+                        s.prop_name(),
+                        s.prop_id()
+                    );
+                    Some(s)
+                }
+                Err(diag) if !diag.is_empty() => {
+                    logi!(
+                        "display: KMS CRTC {} has no supported colour matrix property (found: {}); hardware colour matrix disabled",
+                        crtc,
+                        diag.join(", ")
+                    );
+                    None
+                }
+                Err(_) => {
+                    logi!("display: KMS CRTC {} has no colour matrix property; hardware colour matrix disabled", crtc);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         return Ok(Drm {
             hdr,
+            ctm,
             fd,
             crtc,
             connector: *connector,
@@ -5322,6 +5471,40 @@ pub(crate) fn hdr_caps() -> u32 {
     drm.hdr.filter(|_| !drm.closed && drm.present == Present::Atomic).map_or(0, |state| state.caps)
 }
 
+/// Applies or clears a 3x3 row-major linear-RGB display colour transform (Night Shift / True Tone) on the active
+/// DRM/KMS CRTC colour-matrix property (`"CTM"` or Qualcomm `"SDE_DSPP_PCC_V{5,4,3}"`).
+///
+/// - `Some(matrix)`: encodes `matrix` into the discovered blob format (`struct drm_color_ctm` S31.32 sign-magnitude
+///   for `"CTM"`, or `struct drm_msm_pcc` S3.15 two's complement for Qualcomm SDE PCC), creates a `DRM_MODE_PROP_BLOB`,
+///   sets the CRTC property atomically, and destroys any previous blob after the commit succeeds.
+/// - `None`: sets the CRTC colour-matrix property to blob ID `0` (identity / disabled) and destroys any held blob.
+/// - Safe no-op when the display is uninitialized, non-DRM (`shm`/`none`), closed, non-atomic, or when the panel's
+///   CRTC does not expose a supported writable colour-matrix blob property.
+pub fn set_color_matrix(matrix: Option<[f32; 9]>) {
+    let Some(d) = DISPLAY.get() else { return };
+    let Some(m) = d.drm.as_ref() else { return };
+    let mut drm = lock_drm(m);
+    if drm.closed {
+        return;
+    }
+    if matrix.is_some() && drm.present != Present::Atomic {
+        return;
+    }
+    let raw = drm.fd.as_raw_fd();
+    if let Some(ctm) = drm.ctm.as_mut() {
+        let _ = ctm.apply(raw, matrix);
+    }
+}
+
+/// True when the active DRM/KMS CRTC exposes a supported writable colour-matrix property (`"CTM"` or Qualcomm
+/// `"SDE_DSPP_PCC_V{5,4,3}"`) and is open in atomic mode.
+pub fn color_matrix_supported() -> bool {
+    let Some(d) = DISPLAY.get() else { return false };
+    let Some(m) = d.drm.as_ref() else { return false };
+    let drm = lock_drm(m);
+    !drm.closed && drm.present == Present::Atomic && drm.ctm.is_some()
+}
+
 /// Imports a DMA-BUF fd as a DRM framebuffer on the active DRM device (`PRIME_FD_TO_HANDLE` + `ADDFB2`).
 /// For non-linear modifiers (e.g. Qualcomm UBWC `0x0500_0000_0000_0001`) under atomic KMS, validates the framebuffer
 /// with `DRM_MODE_ATOMIC_TEST_ONLY` across the active plane(s) (both `L` and `R` when dual-SSPP split is enabled),
@@ -6229,7 +6412,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
                 }
                 let treble = c.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
                     == onebridges::hw::Backend::Treble;
-                let native = panel_native(treble);
+                let native = panel_native(treble, c.hw.fallback_allowed());
                 (native, false, native.is_some())
             }
         }
@@ -6482,6 +6665,7 @@ pub fn close() {
         }
         {
             let mut drm = drm.lock().unwrap_or_else(|e| e.into_inner());
+            let aborted = drm.closed;
             drm.closed = true;
             drm.chain.clear_inflight();
             let deadline = now_us() + FLIP_WAIT_MS as i64 * 1000;
@@ -6506,6 +6690,10 @@ pub fn close() {
                         loge!("display: KMS HDR restore failed before DROP_MASTER: {e}");
                     }
                 }
+            }
+            let raw = drm.fd.as_raw_fd();
+            if let Some(ctm) = drm.ctm.as_mut() {
+                ctm.reset_on_close(raw, aborted);
             }
             if let Some(vrr) = drm.panel_vrr.as_mut() {
                 vrr.restore();
@@ -6718,5 +6906,13 @@ mod scanout_kms_tests {
         ));
         assert_eq!(cache.cached(single, UBWC), Some(false));
         assert_eq!(cache.cached(split, UBWC), Some(true));
+    }
+
+    #[test]
+    fn set_color_matrix_is_safe_noop_without_drm() {
+        assert!(!super::color_matrix_supported());
+        let warm = [1.0f32, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.55];
+        super::set_color_matrix(Some(warm));
+        super::set_color_matrix(None);
     }
 }

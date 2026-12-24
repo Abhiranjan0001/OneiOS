@@ -1813,6 +1813,7 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
     };
     let drm = Drm {
         hdr: None,
+        ctm: None,
         fd: dsys::memfd("test-drm-view", 1).unwrap(),
         crtc: 0,
         connector: 0,
@@ -2023,4 +2024,21 @@ fn sparse_tile_damage_does_not_arm_motion_bypass() {
     assert_eq!(changed_area, 9 * u64::from(DAMAGE_TILE).pow(2));
     track.note_diff(gap, changed_area);
     assert!(track.begin_frame(1_016_666).0, "sparse damage must keep hashing");
+}
+
+#[test]
+fn non_drm_display_ignores_color_matrix_and_closes_cleanly() {
+    in_child("non_drm_display_ignores_color_matrix_and_closes_cleanly", "none-backend-ctm-noop", |dir| {
+        let mut c = config(dir, Mode::Bench, (32, 32, 60), None);
+        c.display = DisplayBackend::None;
+        init(&c).expect("display init");
+        assert!(!color_matrix_supported());
+        let warm = [1.0f32, 0.0, 0.0, 0.0, 0.84, 0.0, 0.0, 0.0, 0.52];
+        set_color_matrix(Some(warm));
+        set_color_matrix(None);
+        close();
+        // Late updates after close remain safe no-ops.
+        set_color_matrix(Some(warm));
+        set_color_matrix(None);
+    });
 }

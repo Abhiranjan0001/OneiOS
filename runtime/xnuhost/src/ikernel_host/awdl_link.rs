@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use onebridges::proto::wire::Wire;
-use onebridges::wifi::awdl::{awdl_data_token, tx_outcome, AwdlSession};
+use onebridges::wifi::awdl::{awdl_data_token, tx_outcome, AwdlSession, SEQ_SLOTS};
 use onebridges::wifi::proto::{OwAwdlEnable, OwAwdlRx, OwAwdlTx, OW_AWDL_RX, OW_AWDL_RX_HAS_TSF};
 use onebridges::wifi::wlan::PhoneWonder;
 use onebridges::wifi::wonder::freq_ok;
@@ -157,12 +157,28 @@ struct Radio {
     coex: Arc<RadioCoex>,
 }
 
+/// Wonder's start channel: the AWDL primary social channel the radio allows (149, then 44, then 6), as hosted XNU
+/// opens it. Native sessions used to start on the station's channel (5220 MHz on the S24 Ultra's LAN) and every
+/// close record showed zero AWDL frames received, while hosted XNU started on 5745 MHz on the same phone and received
+/// a Mac's action frames and AirDrop SYNs. Google's channel schedule handler reports success without the provider's
+/// result, so a later retune is not proof that the radio left its start channel. Apple peers and Quick Share's AWDL
+/// engine both listen on the social channels; the scheduler still visits the station's channel.
+fn start_freq(channels: u16) -> u16 {
+    if channels & 4 != 0 {
+        5745
+    } else if channels & 2 != 0 {
+        5220
+    } else {
+        2437
+    }
+}
+
 // C calls these synchronously, exclusively on the worker, with the stable Box<Radio> pointer.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn native_awdl_radio_start(ctx: *mut Radio, air: *mut u8) -> i32 {
     // SAFETY: start passes the worker's live, exclusively borrowed radio for this callback.
     let radio = unsafe { &mut *ctx };
-    let requested = if freq_ok(u32::from(radio.infra)) { radio.infra } else { 5745 };
+    let requested = start_freq(radio.channels);
     let state = radio.wonder.enable(&OwAwdlEnable { enable: 1, freq_mhz: requested, mac: radio.mac, pad: 0 });
     if state.running == 0 {
         return if state.error == 0 { libc::EIO } else { -state.error };
@@ -207,6 +223,15 @@ unsafe extern "C" fn native_awdl_tune(ctx: *mut Radio, freq: u16, dwell_us: u32)
     if freq_ok(u32::from(freq)) && freq != radio.wonder.active_freq() {
         let _ = radio.wonder.set_channel_with_dwell(freq, dwell_us);
     }
+}
+
+/// Hand the radio the whole channel sequence. 0: it has no channel schedules and is tuned slot by slot.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn native_awdl_follow(ctx: *mut Radio, slots: *const [u16; SEQ_SLOTS], into_us: u64) -> i32 {
+    // SAFETY: The worker calls the timer with no outstanding borrows of its boxed radio, and slots is the
+    // timer's own initialized array.
+    let (radio, slots) = unsafe { (&mut *ctx, &*slots) };
+    i32::from(radio.wonder.follow_sequence(slots, into_us))
 }
 
 #[unsafe(no_mangle)]
@@ -901,6 +926,13 @@ fn subscribe(fd: OwnedFd, seq: &[u8], peers: &BTreeMap<[u8; 6], (u16, i8)>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wonder_starts_on_the_primary_social_channel_not_the_station_channel() {
+        assert_eq!(start_freq(7), 5745);
+        assert_eq!(start_freq(3), 5220);
+        assert_eq!(start_freq(1), 2437);
+    }
 
     #[test]
     fn awdl_station_transfer_uses_counter_deltas_and_recovers_from_resets() {

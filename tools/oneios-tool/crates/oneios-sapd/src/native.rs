@@ -74,8 +74,53 @@ fn listed(manifest: &json::Value, path: &str, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn read_under(base: &Path, rel: &str, limit: u64) -> Result<Vec<u8>> {
+    ensure!(
+        base.symlink_metadata().with_context(|| base.display().to_string())?.is_dir(),
+        "invalid directory {}",
+        base.display()
+    );
+    let mut cur = base.to_path_buf();
+    let parts: Vec<_> = Path::new(rel).components().collect();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let meta = cur.symlink_metadata().with_context(|| cur.display().to_string())?;
+        if idx + 1 < parts.len() {
+            ensure!(meta.is_dir(), "invalid subdirectory {}", cur.display());
+        } else {
+            ensure!(meta.is_file() && meta.len() <= limit, "invalid input {}", cur.display());
+        }
+    }
+    Ok(fs::read(&cur)?)
+}
+
+fn verify_binary(rel: &str, data: &[u8], trust: Option<&json::Value>) -> Result<()> {
+    let kind: u32 = if rel == SAPD_DAEMON { 2 } else { 6 };
+    let slices = macho::describe(data).map_err(anyhow::Error::msg)?;
+    ensure!(data.get(12..16) == Some(&kind.to_le_bytes()) && slices.len() == 1, "wrong Mach-O type for {rel}");
+    let slice = &slices[0];
+    ensure!(
+        matches!(slice.arch.as_str(), "arm64" | "arm64e") && slice.platform.as_deref() == Some("ios"),
+        "wrong platform for {rel}"
+    );
+    if let Some(trust) = trust {
+        let hashes = trust.get("cdhashes").and_then(json::Value::as_list).context("missing owner trust")?;
+        ensure!(
+            hashes.iter().filter_map(json::Value::as_str).any(|h| h.eq_ignore_ascii_case(&slice.cdhash)),
+            "untrusted {rel}"
+        );
+    }
+    Ok(())
+}
+
 // Only fixed names reach disk. Do not expand Metal, camera, auth or other service records.
-fn prepare(image: &Path, root: &Path, out: &Path, assets: &[kit::Asset]) -> Result<&'static str> {
+fn prepare(
+    image: &Path,
+    root: &Path,
+    out: &Path,
+    kit_dir: Option<&Path>,
+    assets: &[kit::Asset],
+) -> Result<&'static str> {
     let mut wanted = BTreeMap::from([(SAPD_DAEMON.to_owned(), BIN_LIMIT), (MESCAL_DYLIB.to_owned(), BIN_LIMIT)]);
     for asset in assets {
         wanted.insert(format!("{SAPD_ASSETS_DIR}/{}", asset.name), asset.size);
@@ -100,62 +145,74 @@ fn prepare(image: &Path, root: &Path, out: &Path, assets: &[kit::Asset]) -> Resu
     }
     let sidecar = !files.is_empty();
     let overlay = image.join(OVERLAY);
-    if (sidecar && !files.contains_key(MARKER)) || (!sidecar && !overlay.join(MARKER).try_exists()?) {
+    let overlay_enabled = !sidecar && overlay.join(MARKER).try_exists()?;
+    // --disable-sapd leaves the configuration without its marker in either the sidecar or the overlay.
+    // A separately downloaded kit must never undo that choice.
+    if !sidecar && !overlay_enabled && overlay.join(CONF).try_exists()? {
+        return Ok("off (no enabled service)");
+    }
+    let kit_fallback = !sidecar && !overlay_enabled && kit_dir.is_some_and(|dir| dir.join(SAPD_DAEMON).is_file());
+    if (sidecar && !files.contains_key(MARKER)) || (!sidecar && !overlay_enabled && !kit_fallback) {
         return Ok("off (no enabled service)");
     }
     let Some(cache) = session_cache(root)? else { return Ok("off (unsupported root or existing job policy)") };
-    let manifest = json::load(image.join("manifest.json"))?;
-    let trust = if sidecar {
-        let data = read(&image.join(TRUST), 8 << 20)?;
-        listed(&manifest, TRUST, &data)?;
-        Some(json::parse(std::str::from_utf8(&data)?).map_err(anyhow::Error::msg)?)
-    } else {
-        for (name, limit) in [(MARKER, 0), (CONF, 4096)] {
-            let data = read(&overlay.join(name), limit)?;
-            listed(&manifest, &format!("{OVERLAY}/{name}"), &data)?;
-            files.insert(name.into(), data);
-        }
-        None
-    };
-    ensure!(files.get(CONF).is_some_and(|data| !data.is_empty()), "missing sapd.conf");
     let mut payload = BTreeMap::new();
-    for (rel, limit) in wanted {
-        let name = format!("oneios/sapd/{rel}");
-        let data = if sidecar {
-            files.remove(&name).with_context(|| format!("missing {name}"))?
-        } else {
-            let data = read(&overlay.join(&name), limit)?;
-            listed(&manifest, &format!("{OVERLAY}/{name}"), &data)?;
-            data
-        };
-        if let Some(asset) = assets.iter().find(|a| rel == format!("{SAPD_ASSETS_DIR}/{}", a.name)) {
-            kit::check_asset(asset, data.len() as u64, &sha256_hex(&data))?;
-        } else {
-            let kind: u32 = if rel == SAPD_DAEMON { 2 } else { 6 };
-            let slices = macho::describe(&data).map_err(anyhow::Error::msg)?;
-            ensure!(data.get(12..16) == Some(&kind.to_le_bytes()) && slices.len() == 1, "wrong Mach-O type for {rel}");
-            let slice = &slices[0];
-            ensure!(
-                matches!(slice.arch.as_str(), "arm64" | "arm64e") && slice.platform.as_deref() == Some("ios"),
-                "wrong platform for {rel}"
-            );
-            if let Some(trust) = &trust {
-                let hashes = trust.get("cdhashes").and_then(json::Value::as_list).context("missing owner trust")?;
-                ensure!(
-                    hashes.iter().filter_map(json::Value::as_str).any(|h| h.eq_ignore_ascii_case(&slice.cdhash)),
-                    "untrusted {rel}"
-                );
+    let source = if kit_fallback {
+        let dir = kit_dir.expect("checked above");
+        for (rel, limit) in wanted {
+            let data = read_under(dir, &rel, limit)?;
+            if let Some(asset) = assets.iter().find(|a| rel == format!("{SAPD_ASSETS_DIR}/{}", a.name)) {
+                kit::check_asset(asset, data.len() as u64, &sha256_hex(&data))?;
+            } else {
+                verify_binary(&rel, &data, None)?;
             }
+            payload.insert(rel, data);
         }
-        payload.insert(rel, data);
-    }
+        "ready (staged kit)"
+    } else {
+        let manifest = json::load(image.join("manifest.json"))?;
+        let trust = if sidecar {
+            let data = read(&image.join(TRUST), 8 << 20)?;
+            listed(&manifest, TRUST, &data)?;
+            Some(json::parse(std::str::from_utf8(&data)?).map_err(anyhow::Error::msg)?)
+        } else {
+            for (name, limit) in [(MARKER, 0), (CONF, 4096)] {
+                let data = read(&overlay.join(name), limit)?;
+                listed(&manifest, &format!("{OVERLAY}/{name}"), &data)?;
+                files.insert(name.into(), data);
+            }
+            None
+        };
+        ensure!(files.get(CONF).is_some_and(|data| !data.is_empty()), "missing sapd.conf");
+        for (rel, limit) in wanted {
+            let name = format!("oneios/sapd/{rel}");
+            let data = if sidecar {
+                files.remove(&name).with_context(|| format!("missing {name}"))?
+            } else {
+                let data = read(&overlay.join(&name), limit)?;
+                listed(&manifest, &format!("{OVERLAY}/{name}"), &data)?;
+                data
+            };
+            if let Some(asset) = assets.iter().find(|a| rel == format!("{SAPD_ASSETS_DIR}/{}", a.name)) {
+                kit::check_asset(asset, data.len() as u64, &sha256_hex(&data))?;
+            } else {
+                verify_binary(&rel, &data, trust.as_ref())?;
+            }
+            payload.insert(rel, data);
+        }
+        if sidecar {
+            "ready (image add-on)"
+        } else {
+            "ready (image overlay)"
+        }
+    };
     // The caller mounts only after a successful ready response. Never activate a previous session on error.
     for (rel, data) in payload {
         let mode = if rel == SAPD_DAEMON || rel == MESCAL_DYLIB { 0o755 } else { 0o644 };
         install(out, &format!("payload/{rel}"), &data, mode)?;
     }
     install(out, "launchd.plist", &cache, 0o644)?;
-    Ok(if sidecar { "ready (image add-on)" } else { "ready (image overlay)" })
+    Ok(source)
 }
 
 fn install(out: &Path, rel: &str, data: &[u8], mode: u32) -> Result<()> {
@@ -187,11 +244,21 @@ fn install(out: &Path, rel: &str, data: &[u8], mode: u32) -> Result<()> {
 }
 
 pub fn main(args: &[String]) -> i32 {
-    let [a, image, b, root, c, out] = args else { return usage() };
-    if a != "--image" || b != "--root" || c != "--out" {
-        return usage();
+    let (mut image, mut root, mut out, mut kit_dir) = (None, None, None, None);
+    let mut i = 0;
+    while i < args.len() {
+        let Some(value) = args.get(i + 1) else { return usage() };
+        match args[i].as_str() {
+            "--image" => image = Some(Path::new(value)),
+            "--root" => root = Some(Path::new(value)),
+            "--out" => out = Some(Path::new(value)),
+            "--kit" => kit_dir = Some(Path::new(value)),
+            _ => return usage(),
+        }
+        i += 2;
     }
-    match prepare(Path::new(image), Path::new(root), Path::new(out), &kit::ASSETS) {
+    let (Some(image), Some(root), Some(out)) = (image, root, out) else { return usage() };
+    match prepare(image, root, out, kit_dir, &kit::ASSETS) {
         Ok(state) => {
             println!("sapd-native: {state}");
             0
@@ -204,7 +271,7 @@ pub fn main(args: &[String]) -> i32 {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR");
+    eprintln!("usage: oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR [--kit KIT_DIR]");
     2
 }
 
@@ -267,12 +334,12 @@ mod tests {
         let (dir, files) = fixture("enabled");
         let orig = fs::read(dir.join(CACHE)).unwrap();
         let out = dir.join("out");
-        assert_eq!(prepare(&dir, &dir, &out, &[ASSET]).unwrap(), "ready (image overlay)");
+        assert_eq!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap(), "ready (image overlay)");
         let bin = out.join("payload/sapd-ios");
         let ino = bin.metadata().unwrap().ino();
         fs::write(dir.join("kernel.kc.gpuaddon"), addon::pack(&files).unwrap()).unwrap();
         fs::set_permissions(out.join("payload"), fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(prepare(&dir, &dir, &out, &[ASSET]).unwrap(), "ready (image add-on)");
+        assert_eq!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap(), "ready (image add-on)");
         assert_eq!(bin.metadata().unwrap().ino(), ino);
         assert_eq!(out.join("payload").metadata().unwrap().mode() & 0o777, 0o755);
         assert!(!out.join("payload/lib/liboneios-activation.dylib").exists());
@@ -294,14 +361,14 @@ mod tests {
         let out = dir.join("out");
         let sidecar = dir.join("kernel.kc.gpuaddon");
         fs::write(&sidecar, addon::pack(&files[1..]).unwrap()).unwrap();
-        assert!(prepare(&dir, &dir, &out, &[ASSET]).unwrap().starts_with("off"));
+        assert!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap().starts_with("off"));
         files[4].2[0] = b'd';
         fs::write(&sidecar, addon::pack(&files).unwrap()).unwrap();
-        assert!(prepare(&dir, &dir, &out, &[ASSET]).unwrap_err().to_string().contains("SHA-256"));
+        assert!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap_err().to_string().contains("SHA-256"));
         files[4].2[0] = b'a';
         fs::write(&sidecar, addon::pack(&files).unwrap()).unwrap();
         fs::write(dir.join(TRUST), b"{}").unwrap();
-        assert!(prepare(&dir, &dir, &out, &[ASSET]).unwrap_err().to_string().contains("digest mismatch"));
+        assert!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap_err().to_string().contains("digest mismatch"));
         assert!(!out.exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -314,18 +381,70 @@ mod tests {
         let disabled = db.join("disabled.plist");
         fs::write(&disabled, b"<plist><dict><key>org.oneios.sapd</key><true/></dict></plist>").unwrap();
         let out = dir.join("out");
-        assert!(prepare(&dir, &dir, &out, &[ASSET]).unwrap().starts_with("off"));
+        assert!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap().starts_with("off"));
         fs::remove_file(disabled).unwrap();
         fs::create_dir(&out).unwrap();
         symlink(&dir, out.join("payload")).unwrap();
-        assert!(prepare(&dir, &dir, &out, &[ASSET]).is_err());
+        assert!(prepare(&dir, &dir, &out, None, &[ASSET]).is_err());
         assert!(!dir.join(SAPD_DAEMON).exists());
         fs::write(
             dir.join("System/Library/CoreServices/SystemVersion.plist"),
             b"<plist><dict><key>ProductName</key><string>Watch OS</string></dict></plist>",
         )
         .unwrap();
-        assert!(prepare(&dir, &dir, &out, &[ASSET]).unwrap().starts_with("off"));
+        assert!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap().starts_with("off"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staged_kit_fallback_supports_24c69_ikernel_sets_without_overriding_disabled_sidecar() {
+        let (dir, files) = fixture("kit-24c69");
+        // iKernel-only 24C69 set without kernel.kc.gpuaddon or overlay/userland/sapd.
+        fs::remove_dir_all(dir.join("overlay/userland/sapd")).unwrap();
+        fs::write(
+            dir.join("System/Library/CoreServices/SystemVersion.plist"),
+            b"<plist><dict><key>ProductName</key><string>iPhone OS</string><key>ProductBuildVersion</key><string>24C69</string></dict></plist>",
+        )
+        .unwrap();
+        let kit_dir = dir.join("sapd-kit");
+        fs::create_dir_all(kit_dir.join("lib")).unwrap();
+        fs::create_dir_all(kit_dir.join(SAPD_ASSETS_DIR)).unwrap();
+        fs::write(kit_dir.join(SAPD_DAEMON), &files[2].2).unwrap();
+        fs::write(kit_dir.join(MESCAL_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(SAPD_ASSETS_DIR).join("sample"), &files[4].2).unwrap();
+
+        let out = dir.join("out");
+        assert_eq!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap(), "ready (staged kit)");
+        assert!(out.join("payload/sapd-ios").is_file());
+        assert!(out.join("payload/lib/libhakios-mescal.dylib").is_file());
+        assert!(out.join("launchd.plist").is_file());
+
+        // A disabled SAPD sidecar (--disable-sapd) must never fall back to the staged kit folder.
+        let sidecar = dir.join("kernel.kc.gpuaddon");
+        fs::write(&sidecar, addon::pack(&files[1..]).unwrap()).unwrap();
+        assert!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap().starts_with("off"));
+        fs::remove_file(&sidecar).unwrap();
+
+        // The same --disable-sapd choice can be stored in the image overlay.
+        let conf = dir.join(OVERLAY).join(CONF);
+        fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        fs::write(&conf, b"configuration without an enable marker").unwrap();
+        assert!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap().starts_with("off"));
+        fs::remove_file(conf).unwrap();
+
+        // Symlinks inside the kit folder are rejected.
+        let bad_kit = dir.join("bad-kit");
+        fs::create_dir_all(&bad_kit).unwrap();
+        fs::write(bad_kit.join(SAPD_DAEMON), &files[2].2).unwrap();
+        symlink(kit_dir.join("lib"), bad_kit.join("lib")).unwrap();
+        assert!(prepare(&dir, &dir, &dir.join("out-bad"), Some(&bad_kit), &[ASSET]).is_err());
+
+        // Corrupted Apple asset in the kit folder is rejected.
+        fs::write(kit_dir.join(SAPD_ASSETS_DIR).join("sample"), b"xyz").unwrap();
+        assert!(prepare(&dir, &dir, &dir.join("out-corrupt"), Some(&kit_dir), &[ASSET])
+            .unwrap_err()
+            .to_string()
+            .contains("SHA-256"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

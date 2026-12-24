@@ -5,6 +5,7 @@
         "e3q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -27,6 +28,7 @@
         "pa3q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -50,6 +52,7 @@
         "pa1q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -73,6 +76,7 @@
         "pa2q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -96,6 +100,7 @@
         "m3q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -119,6 +124,7 @@
         "m1q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -145,6 +151,7 @@
         "m1s"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -213,6 +220,7 @@
         "laurel_sprout"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -236,6 +244,7 @@
         "b6q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -259,6 +268,7 @@
         "dm1q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -267,7 +277,7 @@
         "SM-S911"
       ],
       "name": "galaxy-s23",
-      "note": "On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550 — the S23+ and S23 Ultra have no OneiOS host row yet); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI.",
+      "note": "On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550; the S23+ and S23 Ultra use their own galaxy-s23-plus and galaxy-s23-ultra host rows); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI.",
       "platforms": [
         "kalama"
       ],
@@ -282,6 +292,7 @@
         "g0q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -328,6 +339,7 @@
         "dm2q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -336,8 +348,12 @@
         "SM-S916"
       ],
       "name": "galaxy-s23-plus",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -346,6 +362,7 @@
         "dm3q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -354,8 +371,13 @@
         "SM-S918"
       ],
       "name": "galaxy-s23-ultra",
-      "platforms": [],
-      "socs": [],
+      "note": "On the Galaxy S23 Ultra (SM-S918 / dm3q, SM8550, 1440x3088@120 fallback), a report on SM-S918U1 (issue #531) booted iOS 27.3 (24C69) in iKernel with Home Screen, display, touch, and hardware GPU acceleration verified at 120 Hz. Post-0.1.114 App Store stability and clean in-place return to One UI are still being confirmed, so this profile stays experimental. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -364,6 +386,7 @@
         "b5q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -372,17 +395,23 @@
         "SM-F731"
       ],
       "name": "galaxy-flip5",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
       "takeover": false,
       "tested": false
     },
     {
       "devices": [
         "b7r",
+        "b7s",
         "b7q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -391,8 +420,14 @@
         "SM-F766"
       ],
       "name": "galaxy-flip7",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "s5e9955",
+        "sun"
+      ],
+      "socs": [
+        "s5e9955",
+        "SM8750"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -401,6 +436,7 @@
         "q5q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -409,8 +445,12 @@
         "SM-F946"
       ],
       "name": "galaxy-fold5",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -419,6 +459,7 @@
         "q6q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -427,8 +468,12 @@
         "SM-F956"
       ],
       "name": "galaxy-fold6",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "pineapple"
+      ],
+      "socs": [
+        "SM8650"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -437,6 +482,7 @@
         "q7q"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -445,8 +491,57 @@
         "SM-F966"
       ],
       "name": "galaxy-fold7",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "sun"
+      ],
+      "socs": [
+        "SM8750"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "r13s"
+      ],
+      "images": [
+        "24B156"
+      ],
+      "label": "Galaxy S25 FE (SM-S731B, Exynos 2400)",
+      "models": [
+        "SM-S731B"
+      ],
+      "name": "galaxy-s25-fe",
+      "note": "Experimental hosted-only Galaxy S25 FE (SM-S731B / r13s, Exynos 2400 / s5e9945): iOS 27.2.1 (24B156), 2D display (720x1560 @2x, 60 Hz; 1080x2340@120 fallback). Boot, touch, hardware bridges, and in-place return to One UI are not yet verified on mainline; takeover and 3D acceleration are not supported. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "erd9945"
+      ],
+      "socs": [
+        "s5e9945"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "e1s"
+      ],
+      "images": [
+        "24C69",
+        "24B156"
+      ],
+      "label": "Galaxy S24 Exynos (SM-S921B, s5e9945)",
+      "models": [
+        "SM-S921B"
+      ],
+      "name": "galaxy-s24-exynos",
+      "note": "Experimental iKernel profile for SM-S921B (e1s / s5e9945), offering iOS 27.3 (24C69) and 27.2.1 (24B156). A contributor reported Home Screen, touch and in-place return on prior builds including a separate memory-reclaim experiment; this compatibility-only branch has not been phone-tested. Camera remains unverified; hosted XNU stays 2D. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "erd9945"
+      ],
+      "socs": [
+        "s5e9945"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -455,6 +550,7 @@
         "raven"
       ],
       "images": [
+        "24C69",
         "24B156",
         "24A446"
       ],
@@ -463,7 +559,9 @@
         "Pixel 6 Pro"
       ],
       "name": "pixel-6-pro",
-      "platforms": [],
+      "platforms": [
+        "gs101"
+      ],
       "socs": [
         "Tensor"
       ],
@@ -472,6 +570,15 @@
     }
   ],
   "images": [
+    {
+      "build": "24C69",
+      "download_bytes": 11921783934,
+      "kernel_build": "24C69",
+      "not_booted": false,
+      "profile": "runtime/lib/profiles/ios-27.3-iPhone18-2.toml",
+      "room_bytes": 38654705664,
+      "version": "27.3"
+    },
     {
       "build": "24B156",
       "download_bytes": 11718249424,

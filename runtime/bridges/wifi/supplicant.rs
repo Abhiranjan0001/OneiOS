@@ -114,6 +114,13 @@ pub struct Security {
     pub pmf_required: bool,
 }
 
+impl Security {
+    /// A WPA2 PMK cannot authenticate to this AP. SAE needs the password itself.
+    pub fn sae_only(&self) -> bool {
+        self.sae && !self.psk && !self.psk_sha256
+    }
+}
+
 fn suites(p: &[u8], wpa1: bool, out: &mut Security, akm: bool) {
     const RSN_OUI: [u8; 3] = [0x00, 0x0f, 0xac];
     const WPA_OUI: [u8; 3] = [0x00, 0x50, 0xf2];
@@ -237,7 +244,7 @@ pub fn plan_join(join: &OwJoin, seen: Option<&Security>) -> Result<Plan, i32> {
     plan.proto = PROTO_RSN;
     plan.pairwise = PC_CCMP | PC_GCMP_128 | PC_GCMP_256;
     plan.group = GC_CCMP | GC_GCMP_128 | GC_GCMP_256;
-    let sae_only = seen.is_some_and(|s| s.sae && !s.psk && !s.psk_sha256);
+    let sae_only = seen.is_some_and(Security::sae_only);
     if join.key_raw != 0 {
         if join.key_length != 32 || sae_only || join.security == OW_SECURITY_SAE {
             return Err(-libc::EINVAL); // WPA3 needs the password itself
@@ -260,6 +267,10 @@ pub fn plan_join(join: &OwJoin, seen: Option<&Security>) -> Result<Plan, i32> {
         };
     }
     plan.key_mgmt = KM_WPA_PSK | KM_WPA_PSK_SHA256;
+    if seen.is_some_and(|s| s.pmf_required) {
+        plan.set_pmf = true;
+        plan.require_pmf = true;
+    }
     if seen.is_none_or(|s| s.wpa || s.tkip) {
         // an old network, or one not seen: WPA and TKIP allowed too
         plan.proto |= PROTO_WPA;
@@ -383,6 +394,8 @@ pub enum Event {
     Died,
 }
 pub type EventFn = Box<dyn Fn(Event) + Send + Sync>;
+/// A worker can receive a previous result after starting another selection.
+pub type SelectionEventFn = Box<dyn Fn(u64, Event) + Send + Sync>;
 
 const CALLBACK_OBJECT: u64 = 0x4f57_434b; // "OWCB": our one object
 const DEATH_COOKIE: u64 = 0x4f57_5350;
@@ -390,6 +403,8 @@ const DEATH_COOKIE: u64 = 0x4f57_5350;
 #[derive(Default)]
 struct JoinState {
     dead: bool,
+    selection: u64,
+    network_id: Option<i32>,
     joining: bool,
     joined: bool,
     keyed: bool,
@@ -397,14 +412,22 @@ struct JoinState {
     not_found: u32,
     shown: u32,
     frequency: i32,
+    bssid: [u8; 6],
 }
 
 impl JoinState {
+    fn association(&self) -> Option<([u8; 6], u32)> {
+        self.joined.then_some((self.bssid, self.frequency.max(0) as u32))
+    }
+
     fn start_selection(&mut self) {
+        self.selection = self.selection.wrapping_add(1);
         self.joining = true;
         self.joined = false;
         self.reached = 0;
         self.not_found = 0;
+        self.bssid = [0; 6];
+        self.frequency = 0;
     }
 
     // The worker can retry a scan timeout or the two no-network callbacks.
@@ -481,7 +504,7 @@ impl BssidPin {
 /// What the looper's callbacks share with the calls.
 struct Shared {
     state: Mutex<JoinState>,
-    events: Option<EventFn>,
+    events: Option<SelectionEventFn>,
     quiet: AtomicBool, // closing: no more events
 }
 
@@ -489,9 +512,9 @@ impl Shared {
     fn lock(&self) -> MutexGuard<'_, JoinState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    fn emit(&self, e: Event) {
+    fn emit(&self, selection: u64, e: Event) {
         if let (Some(f), false) = (&self.events, self.quiet.load(Ordering::Relaxed)) {
-            f(e)
+            f(selection, e)
         }
     }
 
@@ -510,7 +533,9 @@ impl Shared {
             "completed",
         ];
         let mut event = None;
-        {
+        // Capture the selection with the state transition, before releasing
+        // the lock to call the event consumer. A retry can start in between.
+        let selection = {
             let mut s = self.lock();
             let show = s.shown < 200;
             if show {
@@ -518,6 +543,14 @@ impl Shared {
             }
             match e.kind {
                 CB_STATE_CHANGED | CB_SUPPLICANT_STATE_CHANGED => {
+                    // A late state callback for the removed network can arrive
+                    // after NET_SELECT. Negative IDs mean no network ID was supplied.
+                    if e.id >= 0 && s.network_id.is_some_and(|id| id != e.id) {
+                        return;
+                    }
+                    if e.state >= ST_ASSOCIATED && e.bssid != [0; 6] && e.bssid[0] & 1 == 0 {
+                        s.bssid = e.bssid;
+                    }
                     if e.frequency > 0 {
                         s.frequency = e.frequency;
                     }
@@ -593,9 +626,10 @@ impl Shared {
                 }
                 _ => {}
             }
-        }
+            s.selection
+        };
         if let Some(e) = event {
-            self.emit(e);
+            self.emit(selection, e);
         }
     }
 
@@ -627,14 +661,15 @@ impl Shared {
         if cookie != DEATH_COOKIE {
             return;
         }
-        {
+        let selection = {
             let mut s = self.lock();
             s.dead = true;
             s.joining = false;
             s.joined = false;
-        }
+            s.selection
+        };
         br_error!("wifi: supplicant: its process died (init starts it again on the next lookup)");
-        self.emit(Event::Died);
+        self.emit(selection, Event::Died);
     }
 }
 
@@ -693,6 +728,11 @@ impl Supplicant {
     /// `events` None: a look only (the tool beside One UI): nothing is added, registered or removed. None when any
     /// step fails; the reason is logged.
     pub fn open(ifname: &str, wait_ms: u32, events: Option<EventFn>) -> Option<Supplicant> {
+        Self::open_for_joins(ifname, wait_ms, events.map(|f| Box::new(move |_, e| f(e)) as SelectionEventFn))
+    }
+
+    /// Same as `open`, with a selection number for asynchronous event queues.
+    pub fn open_for_joins(ifname: &str, wait_ms: u32, events: Option<SelectionEventFn>) -> Option<Supplicant> {
         let shared = Arc::new(Shared {
             state: Mutex::new(JoinState { dead: true, ..Default::default() }),
             events,
@@ -850,6 +890,7 @@ impl Supplicant {
     pub fn leave(&mut self) -> Result<(), i32> {
         let dead = {
             let mut s = self.shared.lock();
+            s.network_id = None;
             s.joining = false;
             s.joined = false;
             s.dead
@@ -976,6 +1017,7 @@ impl Supplicant {
         if rc.is_ok() {
             {
                 let mut s = self.shared.lock();
+                s.network_id = Some(self.network_id);
                 s.start_selection();
                 s.keyed = plan.key_mgmt != KM_NONE && plan.key_mgmt != KM_OWE;
             }
@@ -997,6 +1039,17 @@ impl Supplicant {
 
     pub fn frequency(&self) -> u32 {
         self.shared.lock().frequency.max(0) as u32
+    }
+
+    /// Changes on every selection, even when reusing the same network ID.
+    pub fn selection(&self) -> u64 {
+        self.shared.lock().selection
+    }
+
+    /// The selected AP as soon as the vendor reports COMPLETED. No Binder or
+    /// netlink query on the path from the callback to the guest's ASSOC_DONE.
+    pub fn association(&self) -> Option<([u8; 6], u32)> {
+        self.shared.lock().association()
     }
 
     /// The interface's address, its networks' ids (at most `max`) and the signal poll; for the tool.
@@ -1336,6 +1389,30 @@ mod tests {
         assert!(s.sae && s.psk && s.pmf_capable && !s.pmf_required);
         let plan = plan_join(&pass, Some(&s)).unwrap();
         assert!(plan.psk_passphrase && plan.key_mgmt == KM_WPA_PSK | KM_WPA_PSK_SHA256 && !plan.set_pmf);
+        // WPA2-PSK-SHA256 with mandatory PMF: both raw 32-byte PMK and passphrase require PMF.
+        let s = security_parse(&ies(&rsn(&[4], &[6], 0x00cc)));
+        assert!(s.rsn && !s.psk && s.psk_sha256 && !s.sae && s.pmf_capable && s.pmf_required);
+        for (req, is_raw) in [(&raw, true), (&pass, false)] {
+            let plan = plan_join(req, Some(&s)).unwrap();
+            assert_eq!(plan.key_mgmt, KM_WPA_PSK | KM_WPA_PSK_SHA256);
+            assert_eq!((plan.psk_raw, plan.psk_passphrase), (is_raw, !is_raw));
+            assert!(plan.set_pmf && plan.require_pmf);
+        }
+        // WPA2/WPA3 transition with mandatory PMF: sets require_pmf on PSK joins too.
+        let s = security_parse(&ies(&rsn(&[4], &[2, 6, 8], 0x00cc)));
+        assert!(s.rsn && s.psk && s.psk_sha256 && s.sae && s.pmf_required);
+        for req in [&raw, &pass] {
+            let plan = plan_join(req, Some(&s)).unwrap();
+            assert_eq!(plan.key_mgmt, KM_WPA_PSK | KM_WPA_PSK_SHA256);
+            assert!(plan.set_pmf && plan.require_pmf);
+        }
+        // Standard WPA2-PSK with PMF optional (capable only, not required) keeps set_pmf false.
+        let s = security_parse(&ies(&rsn(&[4], &[2], 0x008c)));
+        assert!(s.pmf_capable && !s.pmf_required);
+        let plan = plan_join(&pass, Some(&s)).unwrap();
+        assert!(!plan.set_pmf && !plan.require_pmf);
+        let plan = plan_join(&raw, Some(&s)).unwrap();
+        assert!(!plan.set_pmf && !plan.require_pmf);
         // WPA (version 1) with TKIP beside WPA2: both protocols and TKIP allowed.
         let wpa1 = [
             221u8, 22, 0x00, 0x50, 0xf2, 1, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50,
@@ -1364,6 +1441,59 @@ mod tests {
         e[6 + 2 + 6] = 200; // a pairwise count past the element
         let s = security_parse(&e);
         assert!(s.rsn && !s.psk && !s.ccmp);
+    }
+
+    #[test]
+    fn only_the_current_network_can_complete_a_selection() {
+        let mut shared = joining();
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.events = Some(Box::new(move |selection, e| tx.send((selection, e)).unwrap()));
+        {
+            let mut s = shared.lock();
+            s.network_id = Some(7);
+            s.start_selection();
+        }
+        for kind in [CB_STATE_CHANGED, CB_SUPPLICANT_STATE_CHANGED] {
+            let late = SupEvent { kind, id: 5, state: ST_COMPLETED, bssid: [2; 6], ..Default::default() };
+            shared.callback(&late);
+        }
+        assert!(shared.lock().can_reselect());
+        assert!(rx.try_recv().is_err());
+        let current = SupEvent { kind: CB_STATE_CHANGED, id: 7, state: ST_COMPLETED, ..Default::default() };
+        shared.callback(&current);
+        shared.callback(&current);
+        assert_eq!(shared.lock().association(), Some(([0; 6], 0)));
+        shared.lock().start_selection();
+        shared.callback(&current);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(1, Event::Joined), (2, Event::Joined)]);
+    }
+
+    #[test]
+    fn association_snapshot_uses_only_the_current_completed_selection() {
+        let mut shared = joining();
+        let (tx, rx) = std::sync::mpsc::channel();
+        shared.events = Some(Box::new(move |_, e| tx.send(e).unwrap()));
+        let mut event = SupEvent {
+            kind: CB_SUPPLICANT_STATE_CHANGED,
+            state: ST_ASSOCIATED,
+            bssid: [2; 6],
+            frequency: 5220,
+            ..Default::default()
+        };
+        shared.callback(&event);
+        assert!(shared.lock().association().is_none());
+        event.state = ST_COMPLETED;
+        event.frequency = 0; // older callback contains no frequency
+        event.bssid = [0; 6];
+        shared.callback(&event);
+        shared.callback(&event);
+        assert_eq!(shared.lock().association(), Some(([2; 6], 5220)));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Joined]);
+        shared.callback(&SupEvent { kind: CB_DISCONNECTED, code: 3, ..Default::default() });
+        assert!(shared.lock().association().is_none());
+        shared.lock().start_selection();
+        shared.callback(&event);
+        assert_eq!(shared.lock().association(), Some(([0; 6], 0)), "no stale AP or band");
     }
 
     // test_wifi.c test_callbacks: the supplicant's callbacks decoded

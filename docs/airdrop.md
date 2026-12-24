@@ -47,6 +47,92 @@ a one-second deadline while the peer remains reachable. Subscribers see presence
 after successful installation. Peer loss cancels retries and removes a possibly installed
 neighbor even if its ACK never arrived.
 
+## Routing awdl0 under Android's rules
+
+Native AWDL traffic leaves iOS through ordinary Linux sockets on the
+`awdl0` TAP. Linux puts the TAP's `fe80::/64` route in the `main` table.
+Android's `netd` rules never consult `main`: unmarked traffic falls through
+to rule 32000, `unreachable`. The ikernel uplink rule (table 208, pref
+16015) carries `fe80::/64` and `ff00::/8` only for `wlan0`, and only while
+Wi-Fi is associated. A guest socket scoped to `awdl0` therefore got
+`ENETUNREACH` for every link-local destination. That covers the TCP reply
+to an AirDrop sender, a connection to a receiver, and unicast mDNS. Peers
+could not complete a transfer in either direction, with a Mac or with an
+Android phone using Quick Share's AirDrop mode. Hosted XNU has its own
+network stack and is not affected.
+
+`AwdlTap::open` now installs `fe80::/64` and `ff00::/8` on `awdl0` in table
+209 and the rule `oif awdl0 lookup 209 pref 16014`. The rule applies only to
+traffic whose output interface is `awdl0`. It does not change `wlan0`,
+cellular or `netd` routing. The routes disappear with the TAP. Dropping the
+TAP removes the rule, and opening it first removes any rule left by a
+killed session. Host tests check the neighbor, route and rule messages and
+the ACK handling. This build environment has no IPv6 network stack, so the
+routing itself is not yet exercised outside the phone.
+
+### Wonder receive counters
+
+Every native Wonder close record so far reports zero received AWDL frames
+while thousands of transmissions succeed. Hosted XNU on the same phone
+received 208 AWDL action frames from a Mac in Batch 10b. The cause is not
+established. The 60 s `awdl:` line and the close record now also report
+`frames`, `own` and `other`. `frames` counts every frame from Wonder's
+`AF_PACKET` socket, `own` our echoed transmissions, and `other` 802.11
+frames that are not AWDL. If `frames` equals `own`, the radio delivered
+nothing. If `other` rises without AWDL frames, the radio receives but no
+AWDL peer was heard on the channels visited.
+
+Native sessions opened Wonder on the station's channel (5220 MHz in Boot 44)
+and heard nothing. Hosted XNU opened it on 5745 MHz and received. Google's
+channel schedule handler reports success without the provider's result, so
+a retune does not prove that the radio left its start channel. Native Wonder
+now starts on the primary social channel the radio allows (149, then 44,
+then 6), as hosted XNU does. Apple devices and Quick Share's AWDL engine use
+these channels. The scheduler still visits the station's channel, and the
+existing fallback to the station channel remains when a same-band start is
+refused.
+
+### The radio was always 50 ms late
+
+AWDL changes channel in fixed slots of 65.5 ms. The bridge asked Wonder for each change when the slot began, as a
+schedule with one entry. Wonder 1.6 starts a schedule at the radio's clock plus the driver's
+`maximum_channel_switch_time_us`, and Qualcomm's driver reports 50000
+([Wonder](https://android.googlesource.com/kernel/common-modules/wonder/+/refs/heads/android14-6.1/nl80211_ven_cmd.c),
+[`wlan_hdd_wondertap.c`](https://github.com/LineageOS/android_kernel_qcom_sm8850-modules/blob/lineage-24.0/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c)).
+So the radio sat on the previous channel for most of every slot. We sent on the wrong channel and heard almost nothing.
+The S24 Ultra in report #415 heard 3 frames in 60 s and sent 1586, with no error. Those two sources are public
+relatives of the phone's own driver, not its exact source.
+
+The bridge now gives the firmware the whole sequence of 16 slots, with the radio time at which the next slot begins
+(`follow_sequence` in `runtime/bridges/wifi/awdl.rs`). Google's own test tool builds its request the same way. The
+firmware then changes channel by itself. A new request goes out only when the sequence or its radio roles change, when its phase moves by
+more than 3 ms, and every 30 s for clock drift. Slots without AWDL are marked as the station's. When Wi-Fi is on an AWDL
+channel itself, the usual station windows are slots 4 to 7 and 12 to 15. Split discovery alternates them as described below.
+
+A radio without schedules or without a readable clock is tuned slot by slot as before. So is a session whose request
+fails; it logs `the radio is tuned slot by slot`. Wonder's handler drops the driver's own result, so a refusal by the
+firmware shows only as an `rx act` count that stays near zero.
+
+Host-tested only. It needs a new `xnuhost` and no image or settings change. On a phone, look for
+`awdl: the radio follows the whole sequence: N of 16 slots AWDL`, then a growing `rx act` in the `awdl: 60 s` line.
+
+### Listening on the station channel
+
+In [report 467](https://github.com/akshaynexus/OneiOS/issues/467), the S24 Ultra used Wi-Fi channel 44.
+A passive survey sent 658 action frames, reported 22 successful schedule changes and received zero frames.
+The shared scheduler visits complementary slot pairs in two passes. Wonder previously gave the same
+eight home-channel slots to the station on both passes, even when the channel list was identical.
+Peers transmitting only in those slots could be missed. Away visits on the second pass also consumed
+extra station time.
+
+The native adapter now selects the radio role with the search pass. A split sweep listens across all
+16 phases on each allowed social channel, with eight station slots per sequence. Peer schedules and
+the slot-by-slot fallback keep their previous timing. The C host test inspects the requested listening
+slots independently of transmissions. The Rust test checks both schedules on the wire.
+Host-tested only. Stage `bin/xnuhost` and check `rx act` and peer presence with a discoverable
+AirDrop-compatible Quick Share peer. Confirm a transfer in both directions and Wi-Fi throughput.
+The radio counters alone cannot establish that the peer was advertising or that firmware followed the plan.
+
 ## AirPlay discovery
 
 Boot 35 recorded Wi-Fi scans and the `wifip2pd` query. Boot 36 on 2026-12-14
@@ -170,7 +256,9 @@ Forget Network and power off separately. A `guest leave` records the executable 
 Apple80211 request (22 disassociate or 29 deauthenticate).
 
 For AirDrop, look for `awdl: Wonder wonder0 up` and an `AWDL: peer` line marked
-`reachable`. Verify visibility on an Apple peer, accept a file in each direction and
+`reachable`. During the session, `ip -6 rule` must show
+`16014: from all oif awdl0 lookup 209` and `ip -6 route show table 209` the two
+`awdl0` routes. After the return to One UI, neither the rule nor `awdl0` remains. Verify visibility on an Apple peer, accept a file in each direction and
 compare checksums. Repeat after toggling Wi-Fi. Check that returning to One UI removes
 the session TAP and restores station connectivity.
 

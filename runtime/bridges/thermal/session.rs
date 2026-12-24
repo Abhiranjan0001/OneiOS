@@ -597,6 +597,23 @@ impl Thermal {
     pub fn close(self) {}
 }
 
+// Native S25 scheduling filters the background clamp downstream. The bridge
+// must still publish each transition, including a battery trip during a burst.
+#[test]
+fn report_60_soc_spike_and_battery_trip_reach_the_session_immediately() {
+    use super::{CAP_CRITICAL, HEAVY, NOMINAL, TRAPPING};
+    let read =
+        |soc, battery, prev| decide(&Limits::default(), &Raw { skin: 345, soc, battery, ..Raw::default() }, prev);
+    let cool = read(749, 280, None);
+    let spike = read(969, 280, Some(&cool));
+    let recovered = read(691, 280, Some(&spike));
+    assert_eq!((cool.level, spike.level, recovered.level), (NOMINAL, HEAVY, NOMINAL));
+    assert!(cool.changed(&spike, 1000) && spike.changed(&recovered, 1000));
+    let trip = read(969, 550, Some(&spike));
+    assert_eq!((trip.battery_level, trip.cap), (TRAPPING, CAP_CRITICAL));
+    assert!(spike.changed(&trip, 1));
+}
+
 fn empty_run() -> Run {
     Run {
         quit: false,

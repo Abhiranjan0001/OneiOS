@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::registry::{
-    battery_service, motion_services, node_value, ringer_service, v_str, write_registry_and_stamp, Ids, Kv, VArray,
-    VDict, Value, REGISTRY_FILE, REGISTRY_VERSION, S_ARRAY, S_BOOL, S_DATA, S_DICT, S_END, S_NUMBER, S_STRING,
-    S_SYMBOL,
+    battery_service, light_service, motion_services, node_value, ringer_service, v_str, write_registry_and_stamp, Ids,
+    Kv, VArray, VDict, Value, REGISTRY_FILE, REGISTRY_VERSION, REMOVED, S_ARRAY, S_BOOL, S_DATA, S_DICT, S_END,
+    S_NUMBER, S_STRING, S_SYMBOL,
 };
 use crate::util::{errorf, read_file, Result};
 
@@ -172,6 +172,7 @@ pub fn migrate_registry(dir: &Path) -> Result<()> {
                 for mut n in motion_services(&mut Ids::default())
                     .into_iter()
                     .chain(std::iter::once(ringer_service(&mut Ids::default())))
+                    .chain(std::iter::once(light_service(&mut Ids::default())))
                 {
                     if !names.contains(n.name.as_bytes()) {
                         n.id = next.take();
@@ -184,9 +185,34 @@ pub fn migrate_registry(dir: &Path) -> Result<()> {
         }
     }
     if found {
+        remove_device_tree_nodes(&mut v);
         return write_registry_and_stamp(dir, &v, REGISTRY_VERSION);
     }
     Err(errorf!("registry has no AppleARMPE node"))
+}
+
+// remove_device_tree_nodes strips removed DeviceTree nodes (e.g. ane) from legacy
+// registries migrated without a retained DeviceTree.
+fn remove_device_tree_nodes(v: &mut Value) {
+    let Value::Dict(node) = v else {
+        return;
+    };
+    let Some(Value::Array(children)) = node.get_mut("children") else {
+        return;
+    };
+    children.retain_mut(|child| {
+        if let Value::Dict(cn) = child {
+            if cn.get("planes") == Some(&Value::Num(2)) {
+                if let Some(Value::Str(name)) = cn.get("name") {
+                    if REMOVED.iter().any(|r| r.as_bytes() == name.as_slice()) {
+                        return false;
+                    }
+                }
+            }
+        }
+        remove_device_tree_nodes(child);
+        true
+    });
 }
 
 pub fn read_registry(path: &Path) -> Result<Value> {

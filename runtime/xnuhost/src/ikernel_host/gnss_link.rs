@@ -85,6 +85,8 @@ pub const HAS_HORIZONTAL_ACCURACY: u32 = 0x0010;
 pub const HAS_VERTICAL_ACCURACY: u32 = 0x0020;
 pub const HAS_SPEED_ACCURACY: u32 = 0x0040;
 pub const HAS_BEARING_ACCURACY: u32 = 0x0080;
+/// The slowest a phone moves (about a slow walk) for its bearing to be a course.
+const COURSE_MIN_SPEED_MPS: f64 = 1.0;
 
 // IGnssCallback.GnssSvFlags.
 pub const SV_FLAG_USED_IN_FIX: i32 = 1 << 2;
@@ -179,6 +181,18 @@ impl GnssFix {
             bearing_accuracy_deg: f64_at(72)?,
             timestamp_ms: i64_at(80)?,
         })
+    }
+
+    /// Takes back a speed that is none and a course the phone does not have: a receiver keeps saying its last bearing
+    /// while the phone stands still, and map apps then turn the map between it and the compass.
+    pub fn settle_course(&mut self) {
+        if !(self.speed_mps.is_finite() && self.speed_mps >= 0.0) {
+            self.flags &= !(HAS_SPEED | HAS_SPEED_ACCURACY);
+        }
+        let moving = self.flags & HAS_SPEED != 0 && self.speed_mps >= COURSE_MIN_SPEED_MPS;
+        if !moving || !self.bearing_deg.is_finite() {
+            self.flags &= !(HAS_BEARING | HAS_BEARING_ACCURACY);
+        }
     }
 
     /// True if latitude and longitude are marked valid and finite within WGS-84 bounds.
@@ -396,6 +410,15 @@ pub fn format_gpgga(fix: &GnssFix) -> String {
     format_nmea(&body)
 }
 
+/// The course field of `$GPRMC` and `$GPVTG`: empty without one (0 would be north).
+fn format_track(fix: &GnssFix) -> String {
+    if (fix.flags & HAS_BEARING) != 0 && fix.bearing_deg.is_finite() {
+        format!("{:.2}", fix.bearing_deg.rem_euclid(360.0))
+    } else {
+        String::new()
+    }
+}
+
 /// Formats `$GPRMC` (Recommended Minimum Specific GNSS Data) with valid XOR checksum.
 pub fn format_gprmc(fix: &GnssFix) -> String {
     let (year, month, day, hh, mm, ss, cs) = utc_from_unix_ms(fix.timestamp_ms);
@@ -408,16 +431,12 @@ pub fn format_gprmc(fix: &GnssFix) -> String {
     } else {
         0.0
     };
-    let track = if (fix.flags & HAS_BEARING) != 0 && fix.bearing_deg.is_finite() {
-        fix.bearing_deg.rem_euclid(360.0)
-    } else {
-        0.0
-    };
+    let track = format_track(fix);
     let body = if valid {
         let (lat, ns) = format_lat_nmea(fix.latitude_deg);
         let (lon, ew) = format_lon_nmea(fix.longitude_deg);
         format!(
-            "GPRMC,{hh:02}{mm:02}{ss:02}.{cs:02},{status},{lat},{ns},{lon},{ew},{knots:.2},{track:.2},{day:02}{month:02}{yy:02},,,{mode}"
+            "GPRMC,{hh:02}{mm:02}{ss:02}.{cs:02},{status},{lat},{ns},{lon},{ew},{knots:.2},{track},{day:02}{month:02}{yy:02},,,{mode}"
         )
     } else {
         format!("GPRMC,{hh:02}{mm:02}{ss:02}.{cs:02},V,,,,,0.00,0.00,{day:02}{month:02}{yy:02},,,N")
@@ -429,11 +448,7 @@ pub fn format_gprmc(fix: &GnssFix) -> String {
 pub fn format_gpvtg(fix: &GnssFix) -> String {
     let valid = fix.has_valid_position();
     let mode = if valid { 'A' } else { 'N' };
-    let track = if (fix.flags & HAS_BEARING) != 0 && fix.bearing_deg.is_finite() {
-        fix.bearing_deg.rem_euclid(360.0)
-    } else {
-        0.0
-    };
+    let track = format_track(fix);
     let speed = if (fix.flags & HAS_SPEED) != 0 && fix.speed_mps.is_finite() && fix.speed_mps >= 0.0 {
         fix.speed_mps
     } else {
@@ -441,7 +456,7 @@ pub fn format_gpvtg(fix: &GnssFix) -> String {
     };
     let knots = speed * (3600.0 / 1852.0);
     let kmh = speed * 3.6;
-    let body = format!("GPVTG,{track:.2},T,,M,{knots:.2},N,{kmh:.2},K,{mode}");
+    let body = format!("GPVTG,{track},T,,M,{knots:.2},N,{kmh:.2},K,{mode}");
     format_nmea(&body)
 }
 
@@ -1214,7 +1229,59 @@ fn serve_loop(
             break;
         }
 
-        // 1. Accept new guest clients (same UID only) and lazily start the GNSS HAL on 0 -> 1 transition.
+        // 1. Service existing polled clients FIRST while `fds[3 + idx]` matches `clients[idx]` 1-to-1
+        //    (before accept or broadcast `swap_remove`/`clear` can shift or remove slots).
+        let polled_clients = fds.len().saturating_sub(3);
+        let mut remove_indices = Vec::new();
+        for idx in 0..polled_clients {
+            let rev = fds[3 + idx].revents;
+            if rev == 0 {
+                continue;
+            }
+            let mut drop_client = false;
+            if rev & libc::POLLOUT != 0 && !clients[idx].flush_nonblocking() {
+                drop_client = true;
+            }
+            if !drop_client && (rev & libc::POLLIN != 0) {
+                // SAFETY: non-blocking read on guest client stream fd.
+                let n =
+                    unsafe { libc::read(clients[idx].fd.as_raw_fd(), read_buf.as_mut_ptr().cast(), read_buf.len()) };
+                if n == 0 {
+                    drop_client = true;
+                } else if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::Interrupted {
+                        drop_client = true;
+                    }
+                } else {
+                    let frames = clients[idx].rx_framer.feed(&read_buf[..n as usize]);
+                    for (kind, _flags, payload) in frames {
+                        if kind == WIRE_KIND_CTRL && payload.len() >= 4 {
+                            let req = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                                .clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
+                            if req != current_interval_ms {
+                                current_interval_ms = req;
+                                if hal_active {
+                                    if let Err(why) = backend.set_interval_ms(current_interval_ms) {
+                                        loge!("ikernel: gnss: interval update failed: {}", why);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !drop_client && (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0) {
+                drop_client = true;
+            }
+            if drop_client {
+                remove_indices.push(idx);
+            }
+        }
+        for idx in remove_indices.into_iter().rev() {
+            clients.remove(idx);
+        }
+
+        // 2. Accept new guest clients (same UID only) and lazily start the GNSS HAL on 0 -> 1 transition.
         if fds[0].revents & libc::POLLIN != 0 {
             loop {
                 // SAFETY: non-blocking accept4 with SOCK_CLOEXEC | SOCK_NONBLOCK.
@@ -1271,7 +1338,7 @@ fn serve_loop(
             }
         }
 
-        // 2. Drain asynchronous HAL events and broadcast structured fix + NMEA sentences to all clients.
+        // 3. Drain asynchronous HAL events and broadcast structured fix + NMEA sentences to all clients.
         if fds[1].revents != 0 {
             drain_eventfd(rx_wake_fd);
             let pending: Vec<GnssEvent> = {
@@ -1309,6 +1376,7 @@ fn serve_loop(
                         }
                     }
                     GnssEvent::Location(mut fix) => {
+                        fix.settle_course();
                         if fix.timestamp_ms <= 0 {
                             let (utc_ms, _) = host_gnss_time_ms();
                             if utc_ms > 0 {
@@ -1354,58 +1422,6 @@ fn serve_loop(
                     }
                 }
             }
-        }
-
-        // 3. Service per-client readability (control frames / EOF) and writability (pending TX drain).
-        let polled_clients = fds.len().saturating_sub(3);
-        let mut remove_indices = Vec::new();
-        for idx in 0..polled_clients.min(clients.len()) {
-            let rev = fds[3 + idx].revents;
-            if rev == 0 {
-                continue;
-            }
-            let mut drop_client = false;
-            if rev & libc::POLLOUT != 0 && !clients[idx].flush_nonblocking() {
-                drop_client = true;
-            }
-            if !drop_client && (rev & libc::POLLIN != 0) {
-                // SAFETY: non-blocking read on guest client stream fd.
-                let n =
-                    unsafe { libc::read(clients[idx].fd.as_raw_fd(), read_buf.as_mut_ptr().cast(), read_buf.len()) };
-                if n == 0 {
-                    drop_client = true;
-                } else if n < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::Interrupted {
-                        drop_client = true;
-                    }
-                } else {
-                    let frames = clients[idx].rx_framer.feed(&read_buf[..n as usize]);
-                    for (kind, _flags, payload) in frames {
-                        if kind == WIRE_KIND_CTRL && payload.len() >= 4 {
-                            let req = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-                                .clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS);
-                            if req != current_interval_ms {
-                                current_interval_ms = req;
-                                if hal_active {
-                                    if let Err(why) = backend.set_interval_ms(current_interval_ms) {
-                                        loge!("ikernel: gnss: interval update failed: {}", why);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if !drop_client && (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0) {
-                drop_client = true;
-            }
-            if drop_client {
-                remove_indices.push(idx);
-            }
-        }
-
-        for idx in remove_indices.into_iter().rev() {
-            clients.remove(idx);
         }
 
         // 4. Cleanly stop & close Android GNSS HAL as soon as the last guest disconnects.
@@ -1560,6 +1576,29 @@ mod tests {
             bearing_accuracy_deg: 3.0,
             timestamp_ms: 1_797_172_245_500,
         }
+    }
+
+    #[test]
+    fn a_phone_that_stands_still_has_no_course() {
+        let course = |flags: u32, speed_mps: f64, bearing_deg: f64| {
+            let mut fix = GnssFix { speed_mps, bearing_deg, ..sample_fix_ne() };
+            fix.flags |= HAS_SPEED | HAS_SPEED_ACCURACY | HAS_BEARING | HAS_BEARING_ACCURACY;
+            fix.flags &= !flags;
+            fix.settle_course();
+            fix
+        };
+        let both = HAS_BEARING | HAS_BEARING_ACCURACY;
+        assert_eq!(course(0, 1.0, 90.0).flags & both, both, "a walk");
+        for (off, speed, bearing) in
+            [(0, 0.99, 90.0), (0, 0.0, 90.0), (HAS_SPEED, 5.0, 90.0), (0, f64::NAN, 90.0), (0, 5.0, f64::NAN)]
+        {
+            assert_eq!(course(off, speed, bearing).flags & both, 0, "{off:#x} {speed} {bearing}");
+        }
+        assert_ne!(course(0, 0.0, 90.0).flags & HAS_SPEED, 0, "standing still is a speed");
+        assert_eq!(course(0, -1.0, 90.0).flags & (HAS_SPEED | HAS_SPEED_ACCURACY), 0);
+        let still = course(0, 0.5, 270.5);
+        assert!(format_gprmc(&still).contains(",W,0.97,,131226,"), "{}", format_gprmc(&still));
+        assert!(format_gpvtg(&still).starts_with("$GPVTG,,T,"), "{}", format_gpvtg(&still));
     }
 
     #[test]

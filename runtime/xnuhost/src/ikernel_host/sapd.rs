@@ -9,11 +9,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use xh_core::{loge, logi};
 
+fn disabled_by_boot_arg(args: &str) -> Option<&'static str> {
+    ["oneios-service-addon", "oneios-sapd-inject", "sheng-gpu-addon"]
+        .into_iter()
+        .find(|key| crate::config::boot_arg_is_zero(args, key))
+}
+
+#[cfg(test)]
 fn enabled(program: &str, args: &str) -> bool {
-    program == super::options::DEFAULT_PROGRAM
-        && !["oneios-service-addon", "oneios-sapd-inject", "sheng-gpu-addon"]
-            .iter()
-            .any(|key| crate::config::boot_arg_is_zero(args, key))
+    program == super::options::DEFAULT_PROGRAM && disabled_by_boot_arg(args).is_none()
+}
+
+fn staged_kit_dir(image: &Path) -> Option<PathBuf> {
+    let kit = image.parent()?.join("sapd-kit");
+    kit.join("sapd-ios").is_file().then_some(kit)
+}
+
+fn has_any_source(image: &Path, kit: Option<&Path>) -> bool {
+    image.join("kernel.kc.gpuaddon").is_file()
+        || image.join("overlay/userland/sapd/oneios/enabled/sapd").is_file()
+        || kit.is_some()
 }
 
 pub(super) fn start(config: &Config) -> Option<Session> {
@@ -21,8 +36,15 @@ pub(super) fn start(config: &Config) -> Option<Session> {
     if std::env::var("ONEIOS_MODE").as_deref() != Ok("ikernel")
         || config.runtime != "/data/runtime"
         || config.image != "/data/image"
-        || !enabled(&config.ikernel.program, &config.boot_args)
     {
+        return None;
+    }
+    if config.ikernel.program != super::options::DEFAULT_PROGRAM {
+        logi!("ikernel: sapd: off (custom program {})", config.ikernel.program);
+        return None;
+    }
+    if let Some(key) = disabled_by_boot_arg(&config.boot_args) {
+        logi!("ikernel: sapd: off (disabled by {key}=0)");
         return None;
     }
     match prepare(config) {
@@ -36,22 +58,23 @@ pub(super) fn start(config: &Config) -> Option<Session> {
 
 fn prepare(config: &Config) -> io::Result<Option<Session>> {
     let image = Path::new(&config.image);
-    if !image.join("kernel.kc.gpuaddon").is_file() && !image.join("overlay/userland/sapd/oneios/enabled/sapd").is_file()
-    {
+    let kit = staged_kit_dir(image);
+    if !has_any_source(image, kit.as_deref()) {
+        logi!(
+            "ikernel: sapd: off (no staged SAPD kit in {}/kernel.kc.gpuaddon, {}/overlay/userland/sapd, or /data/sapd-kit)",
+            image.display(),
+            image.display()
+        );
         return Ok(None);
     }
     let root = Path::new(&config.ikernel.root).canonicalize()?;
     let out = Path::new(&config.ikernel.scratch).join("native-sapd");
-    let result = Command::new(Path::new(&config.runtime).join("bin/oneios-tool"))
-        .arg("sapd")
-        .arg("native")
-        .arg("--image")
-        .arg(image)
-        .arg("--root")
-        .arg(&root)
-        .arg("--out")
-        .arg(&out)
-        .output()?;
+    let mut cmd = Command::new(Path::new(&config.runtime).join("bin/oneios-tool"));
+    cmd.arg("sapd").arg("native").arg("--image").arg(image).arg("--root").arg(&root).arg("--out").arg(&out);
+    if let Some(kit) = &kit {
+        cmd.arg("--kit").arg(kit);
+    }
+    let result = cmd.output()?;
     if !result.status.success() {
         return Err(io::Error::other(format!("{} {}", result.status, String::from_utf8_lossy(&result.stderr).trim())));
     }
@@ -127,8 +150,35 @@ mod tests {
         assert!(!enabled("/usr/local/bin/test", ""));
         for arg in ["oneios-service-addon", "oneios-sapd-inject", "sheng-gpu-addon"] {
             assert!(!enabled("/sbin/launchd", &format!("{arg}=1 {arg}=0")));
+            assert_eq!(disabled_by_boot_arg(&format!("{arg}=1 {arg}=0")), Some(arg));
             assert!(enabled("/sbin/launchd", &format!("{arg}=0 {arg}=1")));
+            assert_eq!(disabled_by_boot_arg(&format!("{arg}=0 {arg}=1")), None);
         }
+    }
+
+    #[test]
+    fn native_sapd_detects_sidecar_overlay_and_sibling_sapd_kit() {
+        let base = std::env::temp_dir().join(format!("xh-sapd-src-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let image = base.join("image");
+        fs::create_dir_all(&image).unwrap();
+        assert!(staged_kit_dir(&image).is_none());
+        assert!(!has_any_source(&image, None));
+
+        // Sibling sapd-kit directory (e.g. /data/sapd-kit next to /data/image).
+        let kit = base.join("sapd-kit");
+        fs::create_dir_all(&kit).unwrap();
+        fs::write(kit.join("sapd-ios"), b"bin").unwrap();
+        assert_eq!(staged_kit_dir(&image).as_deref(), Some(kit.as_path()));
+        assert!(has_any_source(&image, Some(kit.as_path())));
+
+        // Removing sapd-kit leaves no source until overlay or sidecar is present.
+        fs::remove_dir_all(&kit).unwrap();
+        assert!(!has_any_source(&image, staged_kit_dir(&image).as_deref()));
+        fs::create_dir_all(image.join("overlay/userland/sapd/oneios/enabled")).unwrap();
+        fs::write(image.join("overlay/userland/sapd/oneios/enabled/sapd"), b"").unwrap();
+        assert!(has_any_source(&image, None));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -410,6 +410,15 @@ pub fn hook_defines(hooks: &serde_json::Value) -> Result<String> {
     Ok(out)
 }
 
+/// Render the `#define ONEIOS_CA_*` header from `userland/metal/hooks/<target>.json` so
+/// `userland/metal/nativemetal/OneiOSHooks.mm` can compile OneiOS's runtime-independent iOS hooks
+/// beside `UniXNU/NativeMetal` without patching upstream `NativeAdrenoMetalV2.mm`.
+pub fn hooks_header(hooks_path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(hooks_path).with_context(|| hooks_path.display().to_string())?;
+    let hooks: serde_json::Value = serde_json::from_str(&text).with_context(|| hooks_path.display().to_string())?;
+    hook_defines(&hooks)
+}
+
 /// What the camera's pipeline (cameracaptured: CMCapture, CMImaging) needs of the frontend at b0d6a07, as text edits of
 /// the staged copy (fix-camera-preview-stream, 2026-11-23; docs/gpu.md, "What the camera needs"):
 /// - MTLResourceOptions bits that are neither Metal's three fields (bits 0-9) nor its private bit 24 are taken off
@@ -1952,7 +1961,10 @@ fn env(k: &str) -> Result<String> {
 /// the sizes and the CDHashes (the environment is scripts/ios/env.sh's).
 pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &str) -> Result<()> {
     let mut files = Map::new();
-    for name in ["NativeAdrenoMetal", "libvulkan_freedreno.dylib"] {
+    let has_turnip = bundle.join("libvulkan_freedreno.dylib").is_file();
+    let names: &[&str] =
+        if has_turnip { &["NativeAdrenoMetal", "libvulkan_freedreno.dylib"] } else { &["NativeAdrenoMetal"] };
+    for &name in names {
         let path = bundle.join(name);
         let data = std::fs::read(&path).with_context(|| path.display().to_string())?;
         let info = oneios_tweaks::macho::describe(&data)
@@ -1982,10 +1994,20 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
     sdk.insert("path".into(), Value::String(env("IOS_SDK")?));
     sdk.insert("version".into(), Value::String(env("IOS_SDK_VERSION")?));
     let mut sources = Map::new();
-    for name in ["NativeMetal", "metal2vulkan", "mesa-droidvm", "Droid-VM-UniXNU", "NativeAdreno", "AdrenoPM4"] {
+    let source_names: &[&str] = if has_turnip {
+        &["NativeMetal", "metal2vulkan", "mesa-droidvm", "Droid-VM-UniXNU", "NativeAdreno", "AdrenoPM4"]
+    } else {
+        &["UniXNU-NativeMetal", "mesa-unixnu"]
+    };
+    for &name in source_names {
         sources.insert(name.into(), Value::String(git_head(&root.join("external").join(name))));
     }
     let ld_version = std::env::var("IOS_LD_VERSION").unwrap_or_default();
+    let rustc_version = if has_turnip {
+        first_line(&["rustc", "+1.98.0", "--version"], false)
+    } else {
+        first_line(&["rustc", "--version"], false)
+    };
     let mut r = Map::new();
     r.insert("bundle".into(), Value::String("NativeAdrenoMetal.bundle".into()));
     r.insert("target".into(), Value::String(target.into()));
@@ -1997,7 +2019,7 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
     r.insert("clang".into(), Value::String(first_line(&[&env("IOS_CLANG")?, "--version"], false)));
     r.insert("ld64".into(), if ld_version.is_empty() { Value::Null } else { Value::String(ld_version) });
     r.insert("linker".into(), Value::String(first_line(&[&env("IOS_LD")?, "-v"], true)));
-    r.insert("rustc".into(), Value::String(first_line(&["rustc", "+1.98.0", "--version"], false)));
+    r.insert("rustc".into(), Value::String(rustc_version));
     r.insert("sources".into(), Value::Object(sources));
     let hooks_rel =
         hooks.strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_else(|_| hooks.display().to_string());
@@ -2412,14 +2434,14 @@ mod tests {
     /// Both hooks files against the plug-in of the pinned NativeMetal (when external/ has it): every address and option
     /// the arm64e code uses is named, and what stage_edit makes of it holds only the target's.
     #[test]
-    fn both_hooks_files_fit_the_pinned_plugin() {
+    fn every_hooks_file_fits_the_pinned_plugin() {
         let upstream =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
         let Ok(text) = std::fs::read_to_string(&upstream) else {
             eprintln!("skipped: no {} (scripts/setup/get-references.sh NativeMetal)", upstream.display());
             return;
         };
-        for target in ["iPhone18,2 24A446", "iPhone18,2 24B156"] {
+        for target in ["iPhone18,2 24A446", "iPhone18,2 24B156", "iPhone18,2 24C69"] {
             let hooks = hooks_file(target);
             let (mut t, _) = hook_options(&text, &hooks).unwrap();
             let mut items = vec![hooks["anchor"].clone()];
@@ -2430,7 +2452,7 @@ mod tests {
                 t = new;
             }
             assert!(t.contains(&format!("{} + slide", hooks["branch"]["address"].as_str().unwrap())), "{target}");
-            if target.ends_with("24B156") {
+            if !target.ends_with("24A446") {
                 for gone in [
                     "0x1846dce88",
                     "0x184461928",
@@ -2444,7 +2466,10 @@ mod tests {
                 ] {
                     assert!(!t.contains(gone), "{target}: {gone} is still there");
                 }
-                assert!(t.contains("0x1edf3e5cc + 159 + slide") && t.contains("0x1edf3e5cc + 129 + gSlide"));
+                let options = hooks["replace"][2]["value"].as_str().unwrap();
+                assert!(
+                    t.contains(&format!("{options} + 159 + slide")) && t.contains(&format!("{options} + 129 + gSlide"))
+                );
             }
         }
     }

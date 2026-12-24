@@ -91,8 +91,9 @@ unsafe fn uncap_rlimit_best_effort(resource: libc::c_int) {
 /// - `PR_SET_TIMERSLACK = 1` ns (inherited across `execve`, `fork`, `clone` for 120 Hz pacing);
 /// - `PR_SET_THP_DISABLE = 0` (allows 2 MiB transparent huge pages);
 /// - full online CPU affinity mask (all cores, intersected by kernel with cpuset);
-/// - best-effort uncap of `RLIMIT_AS`, `RLIMIT_DATA`, and `RLIMIT_MEMLOCK` (zero artificial RAM caps).
-unsafe fn apply_child_tuning(cpu_mask: Option<&libc::cpu_set_t>) {
+/// - best-effort uncap of `RLIMIT_AS`, `RLIMIT_DATA`, and `RLIMIT_MEMLOCK` (zero artificial RAM caps);
+/// - optional boot-window inherited `uclamp.max` ceiling (lifted back to 1024 by `ThermalAlsLink` after boot).
+unsafe fn apply_child_tuning(cpu_mask: Option<&libc::cpu_set_t>, boot_uclamp_max: Option<u32>) {
     // SAFETY: prctl with integer arguments.
     unsafe {
         libc::prctl(libc::PR_SET_TIMERSLACK, CHILD_TIMER_SLACK_NS, 0, 0, 0);
@@ -109,6 +110,12 @@ unsafe fn apply_child_tuning(cpu_mask: Option<&libc::cpu_set_t>) {
         uncap_rlimit_best_effort(libc::RLIMIT_AS as libc::c_int);
         uncap_rlimit_best_effort(libc::RLIMIT_DATA as libc::c_int);
         uncap_rlimit_best_effort(libc::RLIMIT_MEMLOCK as libc::c_int);
+    }
+    if let Some(cap) = boot_uclamp_max {
+        // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MAX (0x40).
+        // Applied before `apply_in_child` drops `CAP_SYS_NICE` so every forked boot thread inherits it from ms 0.
+        const UCLAMP_MAX_ONLY: u64 = 0x08 | 0x10 | 0x40;
+        let _ = crate::task::sched_setattr_uclamp(0, UCLAMP_MAX_ONLY, 0, cap);
     }
 }
 
@@ -150,6 +157,7 @@ pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Chi
     let (w, parent) = (write.as_raw_fd(), std::process::id() as libc::pid_t);
     let policy = *policy;
     let cpu_mask = prepare_all_cpus_mask();
+    let boot_uclamp_max = realtime::boot_init_uclamp_max();
     // SAFETY: fork; the child makes only async-signal-safe calls until execve or _exit.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -168,7 +176,7 @@ pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Chi
             if libc::getppid() != parent {
                 libc::_exit(127); // xnuhost ended between fork and here
             }
-            apply_child_tuning(cpu_mask.as_ref());
+            apply_child_tuning(cpu_mask.as_ref(), boot_uclamp_max);
             if realtime::apply_in_child(&policy).is_err() {
                 libc::_exit(126);
             }
@@ -323,8 +331,18 @@ fn reap_one() -> Option<(libc::pid_t, i32)> {
     }
 }
 
+/// Tells `ikernel-gpuhost` return to One UI has started so it closes its Power HAL frame hint sessions before
+/// `kill_all` terminates children.
+fn notify_gpu_stop(gpu_pid: Option<libc::pid_t>) {
+    if let Some(pid) = gpu_pid {
+        // SAFETY: `pid` is our live child `ikernel-gpuhost`, which blocks and handles SIGHUP before listening.
+        unsafe { libc::kill(pid, libc::SIGHUP) };
+    }
+}
+
 /// Blocks until launchd ends, the required GPU host exits, or the stop signals and deadline end the session.
-/// `on_stop` runs at the first stop signal (the adapters' graceful part).
+/// `on_stop` runs at the first stop signal (the adapters' graceful part), and `SIGHUP` is sent to `gpu_pid` so
+/// `ikernel-gpuhost` closes its frame hint sessions before One UI returns.
 pub fn wait(
     signals: &OwnedFd,
     first: libc::pid_t,
@@ -368,6 +386,7 @@ pub fn wait(
                 StopAction::Graceful => {
                     xh_core::logi!("ikernel: stop asked (signal {sig}): SIGTERM to launchd, up to {graceful_ms} ms");
                     on_stop();
+                    notify_gpu_stop(gpu_pid);
                     // SAFETY: kill of our child.
                     unsafe { libc::kill(first, libc::SIGTERM) };
                     arm(timer.as_raw_fd(), graceful_ms);
@@ -376,6 +395,7 @@ pub fn wait(
                     xh_core::logi!("ikernel: stop asked (signal {sig}): stopping now");
                     if state.asked == 1 {
                         on_stop();
+                        notify_gpu_stop(gpu_pid);
                     }
                     return Ok(End::Stopped);
                 }
@@ -590,5 +610,46 @@ mod tests {
         assert_eq!(slack, CHILD_TIMER_SLACK_NS, "1 ns timer slack must survive execve");
         let cpus_line = lines.next().expect("Cpus_allowed_list line");
         assert!(cpus_line.starts_with("Cpus_allowed_list:"), "got {cpus_line}");
+    }
+
+    #[test]
+    fn notify_gpu_stop_sends_sighup_to_gpu_child() {
+        let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
+        let argv = [
+            "/bin/sh",
+            "-c",
+            "trap 'kill $p 2>/dev/null; echo got-sighup; exit 0' HUP; echo ready; sleep 30 & p=$!; wait",
+        ]
+        .map(String::from);
+        let child = spawn(&argv, &["PATH=/bin:/usr/bin".to_owned()], &policy).expect("spawn");
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            // SAFETY: reads one byte from our pipe fd until the child prints "ready\n".
+            let n = unsafe { libc::read(child.log.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+            assert_eq!(n, 1);
+            line.push(byte[0]);
+            if byte[0] == b'\n' {
+                break;
+            }
+        }
+        assert_eq!(std::str::from_utf8(&line).unwrap(), "ready\n");
+        notify_gpu_stop(None);
+        notify_gpu_stop(Some(child.pid));
+        let mut rest = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: reads from our pipe fd until EOF.
+            let n = unsafe { libc::read(child.log.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            rest.extend_from_slice(&buf[..n as usize]);
+        }
+        let mut status = 0;
+        // SAFETY: reaps our child.
+        assert_eq!(unsafe { libc::waitpid(child.pid, &mut status, 0) }, child.pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status:#x}");
+        assert_eq!(std::str::from_utf8(&rest).unwrap(), "got-sighup\n");
     }
 }

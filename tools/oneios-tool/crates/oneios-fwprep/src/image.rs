@@ -746,6 +746,9 @@ impl ApfsReader {
         if file.size == 0 {
             return Ok(());
         }
+        if buf.is_empty() {
+            return Err(errorf!("apfs: empty extent read buffer"));
+        }
         let mut extents = self.extents(file.private_id)?;
         extents.sort_by_key(|e| e.0);
         let block = self.meta.block as u64;
@@ -776,6 +779,9 @@ impl ApfsReader {
                 .checked_add(phys_block.checked_mul(block).ok_or_else(|| errorf!("apfs: extent offset overflow"))?)
                 .and_then(|o| o.checked_add(skip))
                 .ok_or_else(|| errorf!("apfs: extent offset overflow"))?;
+            if src_off.checked_add(rem).is_none_or(|end| end > self.size) {
+                return Err(errorf!("apfs: extent outside image"));
+            }
             while rem > 0 {
                 let n = rem.min(buf.len() as u64) as usize;
                 read_exact(self.source.as_ref(), &mut buf[..n], src_off)?;
@@ -1820,6 +1826,28 @@ mod tests {
         assert_eq!(fs::read(image.join("os.img")).unwrap(), raw);
         assert_eq!(fs::read(image.join("systemos.img")).unwrap(), raw);
         assert_eq!(fs::read(tree).unwrap(), b"short");
+    }
+
+    #[test]
+    fn extent_end_must_fit_before_streaming_a_partial_file() {
+        let raw = build_test_apfs_image();
+        let size = raw.len() as u64;
+        let img = open_image_source("synthetic.dmg", Arc::new(raw), size).unwrap();
+        let mut reader = img.reader().unwrap();
+        let file = reader.open_file_id(10).unwrap();
+        let mut out = Vec::new();
+        let count = AtomicI64::new(0);
+        assert!(reader.write_file_contents(&file, &mut [], &mut out, &count).is_err());
+        // The fixture's 12-byte file starts at block 7. The backing source
+        // still contains all the bytes, but the image boundary does not.
+        reader.size = 7 * 4096 + 11;
+        let err = reader.write_file_contents(&file, &mut [0; 4], &mut out, &count).unwrap_err();
+        assert!(err.to_string().contains("extent outside image"), "{err}");
+        assert!(out.is_empty());
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        reader.size += 1;
+        reader.write_file_contents(&file, &mut [0; 4], &mut out, &count).unwrap();
+        assert_eq!(out, b"hello world\n");
     }
 
     #[test]

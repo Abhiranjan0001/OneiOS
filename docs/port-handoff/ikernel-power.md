@@ -28,10 +28,22 @@ isolate the cost of boosts from rendering or memory pressure, or explain the GPU
   `IDPW` mode transition discards pending busy requests. Isolated AOD updates more
   than 250 ms apart cannot start a hold. Animations, accepted wake gestures and the
   lock transition retain their boost paths. Scheduler work counts toward the deadline.
+- [Report 467](https://github.com/akshaynexus/OneiOS/issues/467) showed repeated bursts on the
+  S24 Ultra during continuous 120 Hz redraws. One late commit no longer clears the two-second
+  steady state. A gap of more than 250 ms since the most recent fast flip ends it. A busy GPU
+  can renew its own hold or re-enter during steady redraws without raising the UI thread
+  minima. Only measured load qualifies. Touch restores those minima immediately when cool.
 - The existing critical threshold of 49 °C case or 52 °C battery releases the host's
   CPU boost along with KGSL's floor. The existing 2 °C hysteresis governs recovery.
   A failed KGSL release remains pending for the next watchdog event or shutdown.
   CPU-only boosting also checks enclosure temperatures with `gpu-level=governor`.
+- Follow-up thermal and efficiency pass ([ikernel-thermal-efficiency.md](ikernel-thermal-efficiency.md)):
+  eliminates 20 Hz PMIC thermal sysfs reads during continuous touch drags by consuming
+  `ThermalAlsLink`'s cached readings atomically, adds SoC-aware KGSL floor relaxation
+  at 78 / 85 / 90 °C (5 °C hysteresis, never capping `max_gpuclk`), raises idle slow-frame
+  `BUSY_KEEP_PCT` from 10% to 25%, excludes `rvg-compile-*` and `ikernel-gpuhost`
+  housekeeping workers from `UiClamp`, and disables `UiClamp` and `BgThermalBackoff`
+  permanently on `E2BIG`/`EOPNOTSUPP`/`EINVAL`. Host-tested only.
 
 These changes use the existing display, frame and scheduling signals. The iOS
 Low Power Mode switch has no new protocol here. Maximum frequency, available cores,
@@ -54,6 +66,11 @@ All three new regressions failed before the change. The repaired suite passed 64
 tests with three ignored, including the 22 KGSL and UI tests. The Android target
 check and host Clippy passed. Host-tested only. The separate graphics-library phone
 test did not exercise this change.
+
+The later report 467 replay failed on the previous host when the first 29.081 ms gap
+restarted the boost. It passes with six recorded gaps, a missing busy sample and a fresh
+animation after quiet ticks. Host-tested only. Compare several four-second intervals of
+untouched continuous redraws for recurring boosts, then check touch during GPU load.
 
 Stage only the updated `bin/xnuhost`. Compare `oneios-tool phone ikernel bench --seconds 30`
 at comparable case temperatures, followed by idle, lock, AOD clock updates and wake.

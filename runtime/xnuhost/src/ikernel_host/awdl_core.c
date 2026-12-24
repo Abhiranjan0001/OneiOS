@@ -26,6 +26,7 @@ extern void native_awdl_radio_stop(void *);
 extern int native_awdl_shared_phy(void *);
 extern int native_awdl_station_busy(void *, uint64_t);
 extern void native_awdl_tune(void *, uint16_t, uint32_t);
+extern int native_awdl_follow(void *, const uint16_t [AWDL_SEQ_SLOTS], uint64_t);
 extern void native_awdl_peer(void *, const uint8_t [6], int, int8_t);
 extern void native_awdl_event(void *, uint32_t, const void *, uint32_t);
 extern int native_awdl_transmit(void *, const uint8_t *, size_t, uint16_t, uint64_t, int);
@@ -227,8 +228,21 @@ uint64_t oneios_native_awdl_timer(struct native_awdl *a, uint64_t now)
     // tunes synchronously. For listening, follow the newly installed sequence.
     uint64_t deadline = awdl_core_timer(&a->core, now);
     if (switch_awdl_core_ready(&a->core)) {
-        uint64_t end = awdl_eaw_start(&a->core, now) + AWDL_EAW_US;
-        native_awdl_tune(a->ctx, awdl_chan_freq(awdl_core_channel_at(&a->core, now)), (uint32_t)(end - now));
+        const uint64_t slot = awdl_eaw_start(&a->core, now), end = slot + AWDL_EAW_US;
+        const unsigned index = awdl_core_aw_seq(&a->core, now) / AWDL_EAW_AWS % AWDL_SEQ_SLOTS;
+        uint16_t slots[AWDL_SEQ_SLOTS];
+        // The second half of a split search visits slots 4..7 and 12..15.
+        // A fixed home-channel mask stranded those phases on the station
+        // and consumed extra Wi-Fi slots on away visits (#467). Rotate both
+        // roles with the search pair. Peer schedules keep the usual windows.
+        const unsigned listen_half = a->core.switch_search_part == 2;
+        for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i) {
+            const uint16_t freq = awdl_chan_freq(a->core.cfg.seq[i]);
+            slots[i] = freq == a->core.infra_mhz && (i / 4) % 2 != listen_half ? 0 : freq;
+        }
+        // A radio with channel schedules changes channel by itself. Others are tuned here, slot by slot.
+        if (!native_awdl_follow(a->ctx, slots, now - slot + index * AWDL_EAW_US))
+            native_awdl_tune(a->ctx, awdl_chan_freq(awdl_core_channel_at(&a->core, now)), (uint32_t)(end - now));
     }
     switch_a80211_awdl_refresh(&a->control);
     return deadline;

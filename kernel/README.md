@@ -1,5 +1,10 @@
 # kernel/: the OneiOS XNU
 
+The optional Galaxy S25 Gunyah guest kit uses `oneios-tool build gunyah kernel-seed`. It builds the native
+24A446 kernel with the pinned storage submodules, requires a distributable kernel build record, and stages
+the matching native prelink inputs. The phone assembles the final guest collection. See the
+[Gunyah setup guide](../docs/gunyah.md#on-phone-setup-with-the-guest-kit).
+
 Owner: release-kernel. The XNU that xnuhost runs: **xnu-12377.121.6, arm64e with PAC, 4 KiB pages, iOS 27.0.1 /
 iPhone18,2 profile**, built from Apple's open source with UniXNU's and Droid-VM's patches.
 
@@ -91,7 +96,7 @@ The driver stops before the prelink (`--skip-prelink`): no kernelcache is read.
 
 ### Linux (`build-linux.sh`)
 
-Host packages: `clang lld llvm git make cmake ninja python3 flex bison m4 autoconf automake pkg-config bubblewrap libncurses-dev`,
+Host packages: `clang lld llvm git make cmake ninja python3 flex bison m4 autoconf automake pkg-config libncurses-dev`,
 libdispatch with BlocksRuntime (Arch: `swift` or `libdispatch`; Debian: `libdispatch-dev libblocksruntime-dev`;
 Ubuntu 26.04: `swiftlang libblocksruntime-dev`, its libdispatch under `/usr/libexec/swift`),
 `libbsd`, `libuuid`, and Rust (`cargo`, for `tools/oneios-tool`). No root, no SDK, no KDK. `python3` is for other
@@ -116,8 +121,9 @@ projects' scripts the build runs as they are (UniXNU's `./unixnu` driver and its
   (`-fptrauth-intrinsics -fptrauth-calls -fptrauth-returns`, from the A56 fork, 2026-11-21) are explicit: clang 23
   implies them for the arm64e triple (the cc1 line is the same with or without them), an older clang [I] may not;
   `kernel/tests/host.sh` checks that they reach cc1.
-- xnu's makefiles call `/usr/bin/xcrun`, `/usr/bin/plutil`, `/usr/bin/codesign` and `/bin/csh`. The build runs inside
-  bubblewrap with a temporary overlay on `/usr/bin` that has them; nothing on disk changes.
+- The XNU series resolves host `xcrun`, `plutil`, `pax` and `codesign` on PATH and runs `doconf` with `HOST_CSH`.
+  The Linux driver checks its staged `bin/xcrun`; its PATH supplies the shims and tcsh. No root, bind mount or
+  bubblewrap is needed. Apple tool and guest signing steps are unchanged.
 
 What differs from a build with Apple's clang (recorded in the build record's `host`):
 

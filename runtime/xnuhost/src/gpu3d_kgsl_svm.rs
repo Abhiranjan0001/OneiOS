@@ -4834,7 +4834,6 @@ mod tests {
         retired
     }
 
-
     #[test]
     fn a_blob_the_host_cannot_back_keeps_the_context_off_the_gpu() {
         let dev = MockKgsl::new();

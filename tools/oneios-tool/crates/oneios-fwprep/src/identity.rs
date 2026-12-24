@@ -147,25 +147,46 @@ pub fn derive_baseband_board_snum(seed: &[u8]) -> [u8; 4] {
     v.to_le_bytes()
 }
 
-/// Removes stale `com.apple.MobileGestalt.plist` caches inside a guest rootfs (both the fixed
-/// `systemgroup.com.apple.mobilegestaltcache` container and any UUID-named `Shared/SystemGroup`
-/// container) so `libMobileGestalt` re-queries `IODeviceTree:/baseband` on the next boot.
+pub(crate) fn real_dir(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
+    let mut dir = root.to_path_buf();
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    for part in relative.split('/') {
+        dir.push(part);
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// Invalidate only regular MobileGestalt cache files under real guest directories.
+/// The guest is stopped for registry preparation. Keep symlinks, including a
+/// symlink in any parent directory, untouched.
 pub fn invalidate_mobilegestalt_cache(root: impl AsRef<Path>) -> Result<bool> {
+    fn invalidate(parent: &Path) -> Result<bool> {
+        let Some(dir) = real_dir(parent, "Library/Caches") else { return Ok(false) };
+        let file = dir.join("com.apple.MobileGestalt.plist");
+        match file.symlink_metadata() {
+            Ok(m) if m.is_file() => (),
+            Ok(m) if m.is_symlink() => return Ok(false),
+            Ok(_) => return Err(crate::util::errorf!("{}: expected a regular cache file", file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(crate::util::path_err("stat", &file)(e)),
+        }
+        remove(file)?;
+        Ok(true)
+    }
+
     let root = root.as_ref();
     let mut removed = false;
-    let fixed = root.join(MOBILEGESTALT_CACHE_REL);
-    if fixed.exists() {
-        remove(&fixed)?;
-        removed = true;
+    if let Some(mobile) = real_dir(root, "private/var/mobile") {
+        removed = invalidate(&mobile)?;
     }
-    let sg_root = root.join("private/var/containers/Shared/SystemGroup");
-    if let Ok(entries) = std::fs::read_dir(&sg_root) {
-        for entry in entries.flatten() {
-            let candidate = entry.path().join("Library/Caches/com.apple.MobileGestalt.plist");
-            if candidate.exists() {
-                remove(&candidate)?;
-                removed = true;
-            }
+    if let Some(groups) = real_dir(root, "private/var/containers/Shared/SystemGroup") {
+        for group in std::fs::read_dir(&groups).map_err(crate::util::path_err("read_dir", &groups))?.flatten() {
+            removed |= invalidate(&group.path())?;
         }
     }
     Ok(removed)
@@ -328,6 +349,26 @@ mod tests {
         assert!(text.contains("supports_esim=1\n"));
         // Never write a personal IMEI or subscriber ID into static identity files.
         assert!(!text.contains("imei="));
+    }
+
+    #[test]
+    fn gestalt_cleanup_leaves_symlinks_and_external_caches_untouched() {
+        use std::os::unix::fs::symlink;
+        let guest = TempDir::new();
+        let outside = TempDir::new();
+        let external = outside.join("Library/Caches/com.apple.MobileGestalt.plist");
+        std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+        std::fs::write(&external, b"keep").unwrap();
+        let groups = guest.join("private/var/containers/Shared/SystemGroup");
+        std::fs::create_dir_all(groups.join("nested")).unwrap();
+        symlink(outside.path(), groups.join("linked")).unwrap();
+        symlink(outside.join("Library"), groups.join("nested/Library")).unwrap();
+        let mobile = guest.join("private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist");
+        std::fs::create_dir_all(mobile.parent().unwrap()).unwrap();
+        symlink(&external, &mobile).unwrap();
+        assert!(!invalidate_mobilegestalt_cache(guest.path()).unwrap());
+        assert!(mobile.is_symlink());
+        assert_eq!(std::fs::read(external).unwrap(), b"keep");
     }
 
     #[test]

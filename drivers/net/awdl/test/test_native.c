@@ -9,6 +9,7 @@ struct radio {
     uint16_t freq;
     int peers;
     unsigned retunes, mifs, away, visits[3];
+    unsigned listen[3];
     int busy;
     unsigned starts, stops;
     int shared, fail_start;
@@ -88,6 +89,30 @@ void native_awdl_tune(void *ctx, uint16_t freq, uint32_t dwell)
         r->freq = freq;
         r->retunes++;
     }
+}
+
+// Inspect the actual 16-slot request separately from outgoing MIFs. An action frame
+// accepted by the socket does not mean the radio listens in that slot (#467).
+int native_awdl_follow(void *ctx, const uint16_t slots[AWDL_SEQ_SLOTS], uint64_t into)
+{
+    struct radio *r = ctx;
+    const struct awdl_core *c = &r->link->core;
+    assert(into < AWDL_SEQ_US);
+    unsigned own = 0;
+    for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i) {
+        const uint16_t freq = awdl_chan_freq(c->cfg.seq[i]);
+        if (!slots[i]) {
+            assert(!freq || freq == c->infra_mhz);
+            continue;
+        }
+        assert(slots[i] == freq);
+        ++own;
+        r->listen[freq == 2437 ? 0 : freq == 5220 ? 1 : 2] |= 1u << i;
+    }
+    if (c->switch_search_part)
+        assert(own == AWDL_SEQ_SLOTS / 2);
+    // Also exercise the slot-by-slot fallback in the same simulation.
+    return 0;
 }
 
 int native_awdl_transmit(void *ctx, const uint8_t *frame, size_t len, uint16_t freq, uint64_t dwell, int no_ack)
@@ -170,6 +195,9 @@ static void sweep(uint16_t mask, uint16_t home, int explicit_activation, int bus
     const uint64_t end = spread ? 2 * sweep_us : sweep_us;
     for (unsigned i = 0; i < 3; ++i)
         assert(r.visits[i] == ((mask & (1u << i)) ? 0xffffu : 0u));
+    if (!explicit_activation && bands > 1)
+        for (unsigned i = 0; i < 3; ++i)
+            assert(r.listen[i] == r.visits[i]);
     assert(r.mifs == end / AWDL_EAW_US);
     assert(r.away == away);
     assert(r.freq == home && r.retunes == 2u * r.away);
@@ -329,8 +357,10 @@ static void shared_passive_lifetime(void)
     const uint64_t sweep = 24 * AWDL_SEQ_US;
     advance(&r, 0, sweep - 1000);
     assert(r.starts == 1 && !r.stops && r.mifs == 384);
-    for (unsigned i = 0; i < 3; ++i)
+    for (unsigned i = 0; i < 3; ++i) {
         assert(r.visits[i] == 0xffffu);
+        assert(r.listen[i] == 0xffffu);
+    }
     const uint64_t next = oneios_native_awdl_timer(r.link, sweep);
     assert(r.stops == 1 && !switch_a80211_awdl_active(&r.link->control));
     assert(next > sweep && next < sweep + 120000000);

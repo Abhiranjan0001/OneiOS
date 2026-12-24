@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use memmap2::MmapMut;
+use sha2::{Digest, Sha256};
 
 use crate::flags::FlagSet;
 use crate::util::{
@@ -27,6 +28,7 @@ const MOV_FROM_X18: u32 = 0xaa12_03e0;
 pub(crate) struct CodePatch {
     pub(crate) addr: u64,
     pub(crate) expect: &'static [u32],
+    pub(crate) sum: &'static str,
     pub(crate) words: &'static [u32],
 }
 
@@ -38,16 +40,26 @@ const fn branch(from: u64, to: u64) -> u32 {
 // list replaces are kept beside the cache (RESTORE_FILE), and ikernel puts them back at load
 // where the GPU's host runs.
 const WATCH_CODE_PATCHES: &[CodePatch] = &[
-    CodePatch { addr: 0x183aca964, expect: &[0xd503_237f], words: &[branch(0x183aca964, 0x183db7730)] },
-    CodePatch { addr: 0x183e08b14, expect: &[], words: &[0xd280_0000, 0xd65f_03c0] },
+    CodePatch { addr: 0x183aca964, expect: &[0xd503_237f], sum: "", words: &[branch(0x183aca964, 0x183db7730)] },
+    CodePatch { addr: 0x183e08b14, expect: &[], sum: "", words: &[0xd280_0000, 0xd65f_03c0] },
     // NanoTimeKit: empty face gallery when no Metal device exists.
-    CodePatch { addr: 0x1c3c03cfc, expect: &[0xd503_237f], words: &[0xd65f_03c0] },
+    CodePatch { addr: 0x1c3c03cfc, expect: &[0xd503_237f], sum: "", words: &[0xd65f_03c0] },
 ];
 
-// macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc xzone KERN_NO_SPACE fallback.
-// Required with and without a GPU and never restored.
-pub(crate) const MAC_CODE_PATCHES: &[CodePatch] =
-    &[CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], words: &[0x5280_0008] }];
+// macOS 27.2.1 (26B131, MacBookAir10,1):
+// 1. libsystem_malloc xzone KERN_NO_SPACE fallback (required with and without a GPU, never restored).
+// 2. CoreUI metric-centred symbol glyphs: use the native-size rasterizer for small glyphs too
+//    (mov w26, #0) so IconServices does not cache transparent downsampled glyphs on the guest Metal path.
+pub(crate) const MAC_NATIVE_GLYPH_ADDR: u64 = 0x18f2_f57ec;
+pub(crate) const MAC_CODE_PATCHES: &[CodePatch] = &[
+    CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], sum: "", words: &[0x5280_0008] },
+    CodePatch {
+        addr: MAC_NATIVE_GLYPH_ADDR,
+        expect: &[],
+        sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0",
+        words: &[0x5280_001a],
+    },
+];
 
 // iOS 27.2.1 (24B156, iPhone18,2 / V54AP): shares QuartzCore's AccelServer::renderer and
 // CAMetalContextCreate addresses with iPhone14,7 and iPad14,1 (24B156) — restored in memory by ikernel's
@@ -57,12 +69,12 @@ pub(crate) const MAC_CODE_PATCHES: &[CodePatch] =
 pub const IPHONE18_2_24B156_CACHE_UUID: &str = "78b55cff20f43a3981afb6530b7e9789";
 pub(crate) const IPHONE18_2_24B156_CODE_PATCHES: &[CodePatch] = &[
     // QuartzCore CPU fallback when --gpu is absent (undone in memory by restore_metal_compositor()).
-    CodePatch { addr: 0x184301bb4, expect: &[0xd503_237f], words: &[branch(0x184301bb4, 0x1846713d8)] },
-    CodePatch { addr: 0x1846ba540, expect: &[0xd503_237f, 0xa9be_4ff4], words: &[0xd280_0000, 0xd65f_03c0] },
+    CodePatch { addr: 0x184301bb4, expect: &[0xd503_237f], sum: "", words: &[branch(0x184301bb4, 0x1846713d8)] },
+    CodePatch { addr: 0x1846ba540, expect: &[0xd503_237f, 0xa9be_4ff4], sum: "", words: &[0xd280_0000, 0xd65f_03c0] },
     // -[CADisplayMode preferredScale] @3x fixup: mov w9, #2 -> mov w9, #3
-    CodePatch { addr: 0x1_8439_d744, expect: &[0x5280_0049], words: &[0x5280_0069] },
+    CodePatch { addr: 0x1_8439_d744, expect: &[0x5280_0049], sum: "", words: &[0x5280_0069] },
     // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
-    CodePatch { addr: 0x1_8439_d758, expect: &[0x5280_0028, 0x9a88_9508], words: &[0x5280_0068, INSN_NOP] },
+    CodePatch { addr: 0x1_8439_d758, expect: &[0x5280_0028, 0x9a88_9508], sum: "", words: &[0x5280_0068, INSN_NOP] },
 ];
 
 const WATCH_CACHE_UUID: &str = "5d2c3c24243038ad87c8de1e45cab89c";
@@ -184,12 +196,11 @@ fn plain_mappings(b: &[u8]) -> Result<Vec<Mapping>> {
 }
 
 fn apply_slide_v5(b: &mut [u8], m: Mapping) -> Result<usize> {
-    let len = b.len() as u64;
-    if m.sfoff > len {
+    if !m.in_file(b) {
         return Err(errorf!("slide info out of range (mapping at {:#x})", m.addr));
     }
     let s_off = m.sfoff as usize;
-    let s_len = b.len() - s_off;
+    let s_len = m.sfsize;
     if s_len < 24 {
         return Err(errorf!("short slide info (mapping at {:#x})", m.addr));
     }
@@ -199,10 +210,15 @@ fn apply_slide_v5(b: &mut [u8], m: Mapping) -> Result<usize> {
     if version != 5 {
         return Err(errorf!("slide info v{version} not handled (mapping at {:#x})", m.addr));
     }
-    if u64::from(count) * 2 + 24 > s_len as u64 {
+    if page_size == 0 {
+        return Err(errorf!("slide info page size is zero (mapping at {:#x})", m.addr));
+    }
+    if u64::from(count) * 2 + 24 > s_len {
         return Err(errorf!("slide info page table out of range (mapping at {:#x})", m.addr));
     }
     let value_add = u64_le(b, s_off + 16);
+    // A malformed chain must never write through to the next mapping or slide table.
+    let end = m.foff + m.size;
     let mut fixed = 0usize;
     for page in 0..count {
         let start = u16_le(b, s_off + 24 + (page as usize) * 2);
@@ -215,7 +231,7 @@ fn apply_slide_v5(b: &mut [u8], m: Mapping) -> Result<usize> {
             return Err(errorf!("rebase chain out of range (mapping at {:#x})", m.addr));
         };
         loop {
-            if loc > len || len - loc < 8 {
+            if loc > end || end - loc < 8 {
                 return Err(errorf!("rebase chain out of range (mapping at {:#x})", m.addr));
             }
             let raw = u64_le(b, loc as usize);
@@ -362,7 +378,9 @@ fn install_name(b: &[u8], cmds: &[[u64; 3]]) -> String {
     String::new()
 }
 
-fn rewrite_code(b: &mut [u8], m: Mapping, o: Options) -> usize {
+// The reads of TPIDRRO_EL0 in pure code, as (address << 5 | register), go into `tsd`: after rewrite_tpidrro nothing
+// tells them from the cache's own moves.
+fn rewrite_code(b: &mut [u8], m: Mapping, o: Options, tsd: &mut Vec<u64>) -> usize {
     let mut n = 0;
     let mut images = 0usize;
     let end = m.foff + m.size;
@@ -401,6 +419,9 @@ fn rewrite_code(b: &mut [u8], m: Mapping, o: Options) -> usize {
             if cmd != u64::from(LC_SEGMENT_64) || size < 72 {
                 continue;
             }
+            let seg = u64_le(b, (lc + 24) as usize);
+            let seg_size = u64_le(b, (lc + 32) as usize);
+            let executable = u32_le(b, (lc + 60) as usize) & 4 != 0;
             let mut nsects = u64::from(u32_le(b, (lc + 64) as usize));
             let mut s = lc + 72;
             while s + 80 <= lc + size && nsects > 0 {
@@ -411,11 +432,18 @@ fn rewrite_code(b: &mut [u8], m: Mapping, o: Options) -> usize {
                     && addr >= m.addr
                     && addr.checked_add(ssize).is_some_and(|e| e <= m.addr + m.size)
                 {
+                    let record = executable
+                        && flags & SECT_INSTR_PURE != 0
+                        && addr & 3 == 0
+                        && addr.checked_sub(seg).is_some_and(|at| at <= seg_size && ssize <= seg_size - at);
                     let from = (m.foff + addr - m.addr) as usize;
                     let sect_end = from + ssize as usize;
                     let mut off = from;
                     while off + 4 <= sect_end {
                         let w = u32_le(b, off);
+                        if record && w & MRS_TPIDRRO_MASK == MRS_TPIDRRO && w & 0x1f != 0x1f {
+                            tsd.push((addr + (off - from) as u64) << 5 | u64::from(w & 0x1f));
+                        }
                         let mut p = plain_pauth(w);
                         if p == 0 && o.no_pauth && w & XPACD_MASK == XPACI {
                             p = INSN_NOP;
@@ -493,6 +521,12 @@ impl PatchContext {
                         let have = u32_le(b, off + i * 4);
                         if have != w {
                             return Err(errorf!("patch at {:#x}: found {have:#x}, not {w:#x}", p.addr));
+                        }
+                    }
+                    if !p.sum.is_empty() {
+                        let have = hex(&Sha256::digest(&b[off..off + p.words.len() * 4]));
+                        if have != p.sum {
+                            return Err(errorf!("patch at {:#x}: not the code it was made for", p.addr));
                         }
                     }
                     todo.push((p, off));
@@ -767,8 +801,10 @@ fn prepare_cache_file_with(path: &Path, o: Options, ctx: Option<&PatchContext>) 
         let plain = plain_mappings(b)?;
         for m in plain {
             if m.initp & 4 != 0 {
+                let mut sites = Vec::new();
+                rewrite_code(b, m, o, &mut sites);
+                write_tsd_index(path.parent().unwrap_or(Path::new(".")), &b[0x58..0x68], m.addr, sites)?;
                 rewrite_tpidrro(b, m);
-                rewrite_code(b, m, o);
             }
         }
         if let Some(ctx) = ctx {
@@ -776,6 +812,26 @@ fn prepare_cache_file_with(path: &Path, o: Options, ctx: Option<&PatchContext>) 
         }
         Ok(())
     })
+}
+
+// The index of an executable mapping's TPIDRRO_EL0 reads, for iKernel (runtime/ikernel/src/loader/tsd.rs): "TSD1", the
+// count, the subcache's own UUID (its files are prepared in any order), the mapping's address, and the sorted entries.
+// A mapping without reads has one too: then no move from x18 in it is a read. A cache prepared already has no MRS left
+// and keeps the index it has.
+fn write_tsd_index(dir: &Path, uuid: &[u8], addr: u64, mut sites: Vec<u64>) -> Result<()> {
+    let path = dir.join(format!("idroid-tsd-{addr:x}"));
+    if sites.is_empty() && read_file(&path).is_ok_and(|old| old.len() > 32 && old[8..24] == *uuid) {
+        return Ok(());
+    }
+    sites.sort_unstable();
+    sites.dedup();
+    let mut buf = Vec::with_capacity(32 + 8 * sites.len());
+    buf.extend_from_slice(b"TSD1");
+    buf.extend_from_slice(&(sites.len() as u32).to_le_bytes());
+    buf.extend_from_slice(uuid);
+    buf.extend_from_slice(&addr.to_le_bytes());
+    sites.iter().for_each(|site| buf.extend_from_slice(&site.to_le_bytes()));
+    write_file_atomic(path, &buf)
 }
 
 // map_file gives fn the file, mapped shared and writable: what fn changes is the file's.
@@ -885,8 +941,59 @@ pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
     write_file_atomic(stamp, WATCH_CACHE_PATCH_VERSION.as_bytes())
 }
 
-// mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
-const MAC_CACHE_PATCH_VERSION: &str = "mac-2\n";
+// mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
+// mac-3: display/cursor prefs; mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
+pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-5\n";
+
+/// Drops only the generated IconServices `store.index` files under `private/var/folders/??/*/C/com.apple.iconservices/`
+/// after upgrading CoreUI's native-size glyph fix. Leaves symlinks and unrelated icon caches untouched.
+pub fn clear_mac_icon_indexes(root: &Path) -> Result<()> {
+    let Some(folders) = crate::identity::real_dir(root, "private/var/folders") else {
+        return Ok(());
+    };
+    let mut first_err: Option<Error> = None;
+    let Ok(buckets) = fs::read_dir(&folders) else {
+        return Ok(());
+    };
+    for bucket in buckets.flatten() {
+        let bname = bucket.file_name();
+        let Some(bstr) = bname.to_str() else { continue };
+        if bstr.chars().count() != 2 {
+            continue;
+        }
+        let bpath = bucket.path();
+        if !bpath.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(subs) = fs::read_dir(&bpath) else { continue };
+        for sub in subs.flatten() {
+            let spath = sub.path();
+            if !spath.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let cdir = spath.join("C");
+            if !cdir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let icondir = cdir.join("com.apple.iconservices");
+            if !icondir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let index = icondir.join("store.index");
+            if index.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                if let Err(err) = remove(&index) {
+                    if !err.is_not_exist() && first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
 
 pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
     if !crate::launchd::is_mac(root) {
@@ -904,13 +1011,23 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
         return Ok(());
     };
     let stamp = root.join("System/Library/Caches/idroid/cache-patches.version");
-    if let Ok(b) = read_file(&stamp) {
-        if b == MAC_CACHE_PATCH_VERSION.as_bytes() {
-            return Ok(());
+    let previous = read_file(&stamp).unwrap_or_default();
+    if previous == MAC_CACHE_PATCH_VERSION.as_bytes() {
+        return Ok(());
+    }
+    let ctx = PatchContext::select_code_patches(&dir);
+    let has_glyph_fix = ctx.patches.iter().any(|p| p.addr == MAC_NATIVE_GLYPH_ADDR);
+    patch_cache_with(&dir, ctx)?;
+    // mac-4 already has the data repairs. The icon-only upgrade need not
+    // rewrite preferences or rebuild the launchd directories a second time.
+    if previous != b"mac-4\n" {
+        crate::macos::repair_macos_data(root)?;
+    }
+    if matches!(previous.as_slice(), b"" | b"mac-1\n" | b"mac-2\n" | b"mac-3\n" | b"mac-4\n") && has_glyph_fix {
+        if let Err(err) = clear_mac_icon_indexes(root) {
+            eprintln!("fwprep: cannot refresh macOS icon indexes: {err}");
         }
     }
-    patch_cache(&dir)?;
-    crate::macos::repair_macos_data(root)?;
     if let Some(parent) = stamp.parent() {
         mkdir_all(parent, 0o755)?;
     }
@@ -980,6 +1097,41 @@ mod tests {
     use super::*;
     use crate::util::testutil::TempDir;
     use crate::util::write_file;
+
+    #[test]
+    fn slide_v5_stays_inside_its_mapping_and_slide_table() {
+        // Both mappings and extra table bytes are inside the file. The first
+        // mapping must never treat any of those neighbouring bytes as its own.
+        let m = Mapping { foff: 32, size: 16, sfoff: 0, sfsize: 26, ..Mapping::default() };
+        let mut file = [0u8; 80];
+        put_u32_le(&mut file, 0, 5);
+        put_u32_le(&mut file, 4, 16);
+        put_u32_le(&mut file, 8, 1);
+        put_u64_le(&mut file, 16, 0x1000);
+        put_u64_le(&mut file, 32, (1 << 52) | 5);
+        put_u64_le(&mut file, 40, (1 << 63) | 12);
+        file[48..].fill(0xff);
+        let mut valid = file;
+        assert_eq!(apply_slide_v5(&mut valid, m).unwrap(), 2);
+        assert_eq!(u64_le(&valid, 32), 0x1005);
+        assert_eq!(u64_le(&valid, 40), 0x100c);
+        for (field, value) in [(4, 0), (8, 2), (24, 9), (24, 16)] {
+            let mut bad = file;
+            put_u32_le(&mut bad, field, value);
+            let before = bad;
+            assert!(apply_slide_v5(&mut bad, m).is_err());
+            assert_eq!(bad, before);
+        }
+        let mut jumped = file;
+        put_u64_le(&mut jumped, 32, 2 << 52);
+        assert!(apply_slide_v5(&mut jumped, m).is_err());
+        assert_eq!(jumped[48..], file[48..]);
+        let mut page = file;
+        put_u32_le(&mut page, 8, 2);
+        put_u32_le(&mut page, 24, u32::from(PAGE_ATTR_NO_REBASE));
+        assert!(apply_slide_v5(&mut page, Mapping { sfsize: 28, ..m }).is_err());
+        assert_eq!(page[32..], file[32..]);
+    }
 
     // Encodings from the assembler (clang -arch arm64e).
     const PAUTH_CASES: &[(&str, u32, u32)] = &[
@@ -1064,10 +1216,63 @@ mod tests {
     #[test]
     fn test_rewrite_pauth_sections() {
         let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
-        assert_eq!(rewrite_code(&mut b, m, Options::default()), 2);
+        assert_eq!(rewrite_code(&mut b, m, Options::default(), &mut Vec::new()), 2);
         let foff = m.foff as usize;
         assert_eq!(words(&b, &[foff + 0x1000, foff + 0x1004, foff + 0x2000]), vec![INSN_RET, INSN_NOP, 0xdac1_01a9]);
-        assert_eq!(rewrite_code(&mut b, m, Options::default()), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options::default(), &mut Vec::new()), 0);
+    }
+
+    #[test]
+    fn the_index_has_the_thread_pointer_reads_and_no_other_move() {
+        const PC: u64 = 0x1_8000_1000;
+        let uuid = *b"0123456789abcdef";
+        let example = "/usr/lib/libexample.dylib";
+        for (case, lib, want) in [
+            ("reads", example, vec![PC << 5 | 8, (PC + 8) << 5 | 18]),
+            ("ordinary moves", example, vec![]),
+            ("self-checked", "/usr/lib/system/libcorecrypto.dylib", vec![]),
+            ("non-executable", example, vec![]),
+            ("short segment", example, vec![]),
+            ("overflow", example, vec![]),
+        ] {
+            let (mut b, m) = pauth_image(lib);
+            b[..15].copy_from_slice(b"dyld_v1  arm64e");
+            b[0x58..0x68].copy_from_slice(&uuid);
+            put_u32_le(&mut b, 0x10, 0x200);
+            put_u32_le(&mut b, 0x14, 1);
+            put_u64_le(&mut b, 0x200, m.addr);
+            put_u64_le(&mut b, 0x208, m.size);
+            put_u64_le(&mut b, 0x210, m.foff);
+            put_u32_le(&mut b, 0x21c, m.initp);
+            let seg = m.foff as usize + 32;
+            put_u64_le(&mut b, seg + 24, m.addr);
+            put_u64_le(&mut b, seg + 32, if case == "short segment" { 0x1004 } else { m.size });
+            put_u32_le(&mut b, seg + 60, if case == "non-executable" { 1 } else { m.initp });
+            put_u64_le(&mut b, seg + 72 + 40, if case == "overflow" { u64::MAX } else { 16 });
+            put_u32_le(&mut b, seg + 152 + 64, SECT_INSTR_SOME); // code and data
+            put_u32_le(&mut b, m.foff as usize + 0x2000, MRS_TPIDRRO | 9);
+            let op = if case == "ordinary moves" { MOV_FROM_X18 } else { MRS_TPIDRRO };
+            let at = m.foff as usize + 0x1000;
+            for (i, w) in [op | 8, MOV_FROM_X18 | 8, op | 18, op | 31].into_iter().enumerate() {
+                put_u32_le(&mut b, at + 4 * i, w);
+            }
+            let dir = TempDir::new();
+            let path = dir.path().join("dyld_shared_cache_arm64e.01");
+            write_file(&path, &b, 0o644).unwrap();
+            let index = dir.path().join("idroid-tsd-180000000");
+            // The second pass finds a prepared cache.
+            for _ in 0..2 {
+                prepare_cache_file(&path, Options::default(), false).unwrap();
+                let idx = read_file(&index).unwrap();
+                assert_eq!((&idx[..4], u32_le(&idx, 4) as usize), (&b"TSD1"[..], want.len()), "{case}");
+                assert_eq!((&idx[8..24], u64_le(&idx, 24), idx.len()), (&uuid[..], m.addr, 32 + 8 * want.len()));
+                assert_eq!((0..want.len()).map(|i| u64_le(&idx, 32 + 8 * i)).collect::<Vec<_>>(), want, "{case}");
+            }
+            if !want.is_empty() {
+                let got = words(&read_file(&path).unwrap(), &[at, at + 4, at + 8]);
+                assert_eq!(got, [MOV_FROM_X18 | 8, MOV_FROM_X18 | 8, MOV_FROM_X18 | 18]);
+            }
+        }
     }
 
     #[test]
@@ -1104,13 +1309,13 @@ mod tests {
         unchanged[3] = STUB_BRANCH;
         let read9 = |b: &[u8]| (0..9).map(|i| u32_le(b, FOFF + 0x800 + i * 4)).collect::<Vec<_>>();
 
-        assert_eq!(rewrite_code(&mut b, m, Options::default()), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options::default(), &mut Vec::new()), 0);
         assert_eq!(read9(&b), unchanged);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }, &mut Vec::new()), 0);
         assert_eq!(read9(&b), unchanged);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }), 1);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 1);
         assert_eq!(read9(&b), stubs);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 0);
         assert_eq!(read9(&b), stubs);
     }
 
@@ -1121,7 +1326,7 @@ mod tests {
             let foff = m.foff as usize;
             put_u32_le(&mut b, foff + 0x1000, 0xdac1_43f1); // xpaci x17
             put_u32_le(&mut b, foff + 0x1004, 0xd503_20ff); // xpaclri
-            rewrite_code(&mut b, m, o);
+            rewrite_code(&mut b, m, o, &mut Vec::new());
             let want = if o.no_pauth { vec![INSN_NOP, 0xd503_20ff] } else { vec![0xdac1_43f1, 0xd503_20ff] };
             assert_eq!(words(&b, &[foff + 0x1000, foff + 0x1004]), want);
         }
@@ -1133,7 +1338,7 @@ mod tests {
         let foff = m.foff as usize;
         put_u32_le(&mut b, foff + 0x2000, STUB_LOAD);
         put_u32_le(&mut b, foff + 0x2004, STUB_BRANCH);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }), 2);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 2);
         assert_eq!(words(&b, &[foff + 0x2000, foff + 0x2004]), vec![STUB_LOAD, STUB_BRANCH]);
     }
 
@@ -1159,7 +1364,7 @@ mod tests {
             let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
             let foff = m.foff as usize;
             put_u32_le(&mut b, foff + 0x1004, 0xf8bf_c020); // ldapr x0, [x1]
-            rewrite_code(&mut b, m, o);
+            rewrite_code(&mut b, m, o, &mut Vec::new());
             let want = if o.ldar { 0xc8df_fc20 } else { 0xf8bf_c020 };
             assert_eq!(u32_le(&b, foff + 0x1004), want);
         }
@@ -1168,7 +1373,7 @@ mod tests {
     #[test]
     fn test_rewrite_pauth_keeps_corecrypto() {
         let (mut b, m) = pauth_image("/usr/lib/system/libcorecrypto.dylib");
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }, &mut Vec::new()), 0);
     }
 
     #[test]
@@ -1245,8 +1450,13 @@ mod tests {
     #[test]
     fn test_apply_code_patches() {
         static TEST_PATCHES: &[CodePatch] = &[
-            CodePatch { addr: 0x10040, expect: &[0x1111_1111], words: &[0xaaaa_aaaa] },
-            CodePatch { addr: 0x20040, expect: &[0x2222_2222, 0x3333_3333], words: &[0xbbbb_bbbb, 0xcccc_cccc] },
+            CodePatch { addr: 0x10040, expect: &[0x1111_1111], sum: "", words: &[0xaaaa_aaaa] },
+            CodePatch {
+                addr: 0x20040,
+                expect: &[0x2222_2222, 0x3333_3333],
+                sum: "",
+                words: &[0xbbbb_bbbb, 0xcccc_cccc],
+            },
         ];
         let ctx_with = |uuid: &str| PatchContext {
             patches: TEST_PATCHES,
@@ -1535,5 +1745,79 @@ mod tests {
         assert_eq!(u32_le(&patched, 0x1758), 0x5280_0068);
         assert_eq!(u32_le(&patched, 0x175c), INSN_NOP);
         assert!(!dir.join(RESTORE_FILE).exists(), "preferredScale @3x patch must not be undone for GPU");
+    }
+
+    #[test]
+    fn test_mac5_coreui_glyph_patch_and_clear_icon_indexes() {
+        let _umask_lock = crate::util::testutil::lock_umask();
+        let tmp = TempDir::new();
+        let root = tmp.path();
+
+        // SystemVersion.plist identifying macOS
+        let cs = root.join("System/Library/CoreServices");
+        mkdir_all(&cs, 0o755).unwrap();
+        write_file(
+            cs.join("SystemVersion.plist"),
+            &crate::plistx::marshal_xml(&crate::plistx::dict([("ProductName", crate::plistx::s("macOS"))])).unwrap(),
+            0o644,
+        )
+        .unwrap();
+
+        // Create a macOS cache with MAC_CACHE_UUID and a mapping containing MAC_NATIVE_GLYPH_ADDR
+        // already patched (so sum verification passes without needing Apple's original bytes).
+        let dyld_dir = root.join("System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld");
+        mkdir_all(&dyld_dir, 0o755).unwrap();
+        let uuid_bytes = decode_hex(MAC_CACHE_UUID);
+        let mut b = vec![0u8; 0x3000];
+        b[..15].copy_from_slice(b"dyld_v1  arm64e");
+        b[0x58..0x58 + uuid_bytes.len()].copy_from_slice(&uuid_bytes);
+        const TBL: usize = 0x100;
+        put_u32_le(&mut b, 0x10, TBL as u32);
+        put_u32_le(&mut b, 0x14, 2);
+        // Mapping 0: libmalloc patch
+        put_u64_le(&mut b, TBL, 0x181e8c000);
+        put_u64_le(&mut b, TBL + 8, 0x1000);
+        put_u64_le(&mut b, TBL + 16, 0x1000);
+        put_u32_le(&mut b, 0x100c, 0x3955_6108);
+        // Mapping 1: CoreUI glyph patch (already at patched word 0x5280_001a)
+        put_u64_le(&mut b, TBL + 32, MAC_NATIVE_GLYPH_ADDR & !0xfff);
+        put_u64_le(&mut b, TBL + 40, 0x1000);
+        put_u64_le(&mut b, TBL + 48, 0x2000);
+        let glyph_off = 0x2000 + (MAC_NATIVE_GLYPH_ADDR & 0xfff) as usize;
+        put_u32_le(&mut b, glyph_off, 0x5280_001a);
+        write_file(dyld_dir.join("dyld_shared_cache_arm64e"), &b, 0o555).unwrap();
+        chmod(dyld_dir.join("dyld_shared_cache_arm64e"), 0o555).unwrap();
+
+        // Wrong word at MAC_NATIVE_GLYPH_ADDR must be rejected by the SHA-256 sum check.
+        let mut bad = b.clone();
+        put_u32_le(&mut bad, glyph_off, 0xdead_beef);
+        let ctx = PatchContext::select_code_patches(&dyld_dir);
+        assert!(ctx.apply_code_patches(&mut bad).is_err());
+
+        // Seed IconServices store.index + unrelated file + symlink to verify clear_mac_icon_indexes.
+        let icon_dir = root.join("private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C/com.apple.iconservices");
+        mkdir_all(&icon_dir, 0o755).unwrap();
+        let store_index = icon_dir.join("store.index");
+        let other_file = icon_dir.join("store.data");
+        write_file(&store_index, b"old-index", 0o644).unwrap();
+        write_file(&other_file, b"keep-data", 0o644).unwrap();
+        // Stamp at mac-4 so mac-5 upgrade skips repair_macos_data and clears store.index.
+        let stamp_path = root.join("System/Library/Caches/idroid/cache-patches.version");
+        mkdir_all(stamp_path.parent().unwrap(), 0o755).unwrap();
+        write_file(&stamp_path, b"mac-4\n", 0o644).unwrap();
+
+        refresh_mac_cache_patches(root).unwrap();
+
+        assert_eq!(read_file(&stamp_path).unwrap(), MAC_CACHE_PATCH_VERSION.as_bytes());
+        assert!(!store_index.exists(), "store.index must be cleared on mac-5 upgrade");
+        assert!(other_file.exists(), "unrelated icon store files must be preserved");
+        let after = read_file(dyld_dir.join("dyld_shared_cache_arm64e")).unwrap();
+        assert_eq!(u32_le(&after, 0x100c), 0x5280_0008);
+        assert_eq!(u32_le(&after, glyph_off), 0x5280_001a);
+
+        // Recreating store.index and re-running refresh is a no-op once stamped mac-5.
+        write_file(&store_index, b"rebuilt", 0o644).unwrap();
+        refresh_mac_cache_patches(root).unwrap();
+        assert_eq!(read_file(&store_index).unwrap(), b"rebuilt");
     }
 }

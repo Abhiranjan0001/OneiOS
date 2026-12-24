@@ -92,6 +92,9 @@ struct Options {
     /// Build and stage both Rust iKernel ports, the GPU stack and 24B156 native guest services.
     #[arg(long)]
     with_ikernel: bool,
+    /// Include the Gunyah host stack and phone setup kit in a 24A446 runtime package.
+    #[arg(long, requires = "profile", conflicts_with = "no_package")]
+    with_gunyah_guest_kit: bool,
     /// Omit the camera plugin from the guest kit and image.
     #[arg(long)]
     no_camera: bool,
@@ -104,9 +107,27 @@ struct Options {
     /// Omit the local FairPlay/CoreFP kit and image patch.
     #[arg(long)]
     no_fairplay: bool,
-    /// Explicitly use the legacy 624bab3 Metal bridge instead of metal2vulkan-rt.
+    /// Metal runtime backend for xnuhost (default: UniXNU/NativeMetal).
+    #[arg(long, default_value = "nativemetal", value_parser = ["nativemetal", "rt", "624bab3"], conflicts_with_all = ["metal_rt", "no_metal_rt"])]
+    metal_runtime: String,
+    /// Explicitly select the metal2vulkan-rt + Turnip fallback instead of UniXNU/NativeMetal.
+    #[arg(long, conflicts_with = "no_metal_rt")]
+    metal_rt: bool,
+    /// Explicitly use the legacy 624bab3 Metal bridge instead of UniXNU/NativeMetal.
     #[arg(long)]
     no_metal_rt: bool,
+}
+
+impl Options {
+    fn resolved_metal_runtime(&self) -> &str {
+        if self.no_metal_rt {
+            "624bab3"
+        } else if self.metal_rt {
+            "rt"
+        } else {
+            self.metal_runtime.as_str()
+        }
+    }
 }
 
 struct Plan {
@@ -121,6 +142,7 @@ struct Plan {
     kit: PathBuf,
     radeon: PathBuf,
     ikernel: PathBuf,
+    gunyah: PathBuf,
     image_out: PathBuf,
     runtime_stage: PathBuf,
 }
@@ -128,7 +150,11 @@ struct Plan {
 impl Plan {
     fn new(root: &Path, options: Options) -> Self {
         let build = options.profile.build();
-        let suffix = if options.no_metal_rt { "-legacy" } else { "" };
+        let suffix = match options.resolved_metal_runtime() {
+            "624bab3" => "-legacy",
+            "rt" => "-rt",
+            _ => "",
+        };
         let image_out = options.image_out.clone().unwrap_or_else(|| root.join("out/image").join(build));
         let runtime_stage = root.join("out/runtime").join(&options.package_version);
         Self {
@@ -143,6 +169,7 @@ impl Plan {
             kit: root.join("out/kit").join(&options.package_version),
             radeon: root.join("out/metal-amd"),
             ikernel: root.join("out/ikernel"),
+            gunyah: root.join("out/gunyah"),
             image_out,
             runtime_stage,
             options,
@@ -227,8 +254,10 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
     if plan.options.no_fairplay {
         guest_args.push("--no-fairplay".into());
     }
-    if plan.options.no_metal_rt {
-        guest_args.push("--no-metal-rt".into());
+    match plan.options.resolved_metal_runtime() {
+        "624bab3" => guest_args.push("--no-metal-rt".into()),
+        "rt" => guest_args.push("--metal-rt".into()),
+        _ => {}
     }
     let guest = Lane::new("guest", jobs, guest_args);
     let helpers = Lane::new("helpers", jobs, vec!["helpers".into(), "core".into(), text(&plan.helpers)]);
@@ -244,6 +273,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         let mut package_args = vec!["package".into()];
         if plan.options.with_ikernel {
             package_args.push("--with-ikernel".into());
+        }
+        if plan.options.with_gunyah_guest_kit {
+            package_args.push("--with-gunyah".into());
         }
         package_args.extend(["all".into(), plan.options.package_version.clone()]);
         let mut package = Lane::new("package", jobs, package_args)
@@ -264,9 +296,25 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         if plan.options.with_ikernel {
             package = package.env("IKERNEL_DIR", text(&plan.ikernel));
         }
+        if plan.options.with_gunyah_guest_kit {
+            package = package
+                .env("GUNYAH_HOST_DIR", text(&plan.gunyah.join("host")))
+                .env("GUNYAH_LOADERS_DIR", text(&plan.gunyah.join("loaders")))
+                .env("GUNYAH_KERNEL_SEED_DIR", text(&plan.gunyah.join("kernel-seed")));
+        }
         package
     };
     let mut lanes = vec![kernel, guest, helpers];
+    if plan.options.with_gunyah_guest_kit {
+        lanes.push(
+            Lane::new(
+                "gunyah",
+                jobs,
+                vec!["gunyah".into(), "host".into(), "guest-kit".into(), "--build".into(), build.into()],
+            )
+            .env("ONEIOS_GUNYAH_OUT", text(&plan.gunyah)),
+        );
+    }
     if plan.options.with_radeon {
         lanes.push(Lane::new(
             "radeon",
@@ -719,6 +767,16 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         eprintln!("build all: --package-version must not be empty");
         return 2;
     }
+    if options.with_gunyah_guest_kit && crate::build_gunyah::ios_build(options.profile.build()).is_none() {
+        eprintln!("build all: the Gunyah guest kit has no kernel for this profile");
+        return 2;
+    }
+    if options.with_gunyah_guest_kit {
+        if let Err(error) = crate::build_gunyah::ensure_build_dependencies(true, true, true) {
+            eprintln!("build all: {error}");
+            return 1;
+        }
+    }
     let top_level = job::jobs_given().then(job::jobs);
     let jobs = match resolve_jobs(
         options.jobs,
@@ -897,7 +955,7 @@ mod tests {
                 "gpu",
                 "guest",
                 "--guest-parts",
-                "audio,camera,dns,gpsd,ultra-island,oneios-app,netbench",
+                "audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app,netbench",
                 "--gpu-parts",
                 "lib,driver,bundle",
                 "--out",
@@ -1035,6 +1093,20 @@ mod tests {
             .windows(2)
             .any(|args| args == ["--metal-plugin", "/repo/out/guest-24B156-legacy/NativeAdrenoMetal.bundle"]));
         assert!(!image.iter().any(|arg| arg == "--camera-plugin"));
+    }
+
+    #[test]
+    fn metal_runtime_defaults_to_nativemetal_with_rt_fallback() {
+        let default_plan = Plan::new(Path::new("/repo"), parse(&[]).unwrap());
+        assert_eq!(default_plan.guest, Path::new("/repo/out/guest-24B156"));
+        let default_lanes = build_lanes(&default_plan, 4);
+        assert!(!default_lanes[1].args.contains(&"--metal-rt".into()));
+        assert!(!default_lanes[1].args.contains(&"--no-metal-rt".into()));
+
+        let rt_plan = Plan::new(Path::new("/repo"), parse(&["--metal-rt"]).unwrap());
+        assert_eq!(rt_plan.guest, Path::new("/repo/out/guest-24B156-rt"));
+        let rt_lanes = build_lanes(&rt_plan, 4);
+        assert!(rt_lanes[1].args.contains(&"--metal-rt".into()));
     }
 
     #[test]
