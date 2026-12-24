@@ -32,6 +32,7 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -315,6 +316,10 @@ impl NetUplink {
         let sock_path = format!("{scratch_trimmed}/{CTL_SOCK_NAME}");
         let radio: Box<dyn Radio> = Box::new(RealRadio {
             ifname: ifname.to_owned(),
+            pdn_path: format!("{scratch_trimmed}/{PDN_DNS_STATE_NAME}"),
+            pdn_marker: None,
+            resolv_marker: file_marker(&restore.resolv_conf),
+            next_pdn_check: Instant::now() + PDN_CHECK_PERIOD,
             restore,
             supplicant,
             sink: sink.clone(),
@@ -2462,6 +2467,8 @@ const AP_SEARCH: Duration = Duration::from_secs(6);
 const SIGNAL_PERIOD: Duration = Duration::from_secs(3);
 /// A new RSSI_CHANGED record when the RSSI moved by this many dB (or the rate by a quarter).
 const RSSI_STEP_DB: i32 = 3;
+/// Check for modem bearer changes even when Wi-Fi is idle.
+const PDN_CHECK_PERIOD: Duration = Duration::from_secs(2);
 
 fn put_u16(b: &mut Vec<u8>, v: u16) {
     b.extend_from_slice(&v.to_le_bytes());
@@ -2887,6 +2894,10 @@ trait Radio: Send {
     fn refresh_lease(&mut self, _state: &LiveWifi, _wait: &LeaseWait) -> Option<Option<InterfaceLink>> {
         None
     }
+    fn pdn_deadline(&self) -> Option<Instant> {
+        None
+    }
+    fn refresh_pdn(&mut self) {}
     /// Leaves the network (or the join under way) and drops the address and route.
     fn leave(&mut self);
     /// The link went away by itself: drop the address and route.
@@ -3346,6 +3357,7 @@ impl Worker {
                 self.reuse_done_at,
                 self.next_sample,
                 self.radio.lease_deadline(),
+                self.radio.pdn_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -3430,6 +3442,9 @@ impl Worker {
             if let Some(link) = self.radio.refresh_lease(&st, &self.ctl.lease_wait) {
                 self.update_address(link.as_ref());
             }
+        }
+        if self.radio.pdn_deadline().is_some_and(|t| t <= now) {
+            self.radio.refresh_pdn();
         }
     }
 
@@ -4127,9 +4142,33 @@ impl SupSink {
     }
 }
 
+type FileMarker = (u64, u64, i64, i64);
+
+fn file_marker(path: &str) -> Option<FileMarker> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino(), metadata.mtime(), metadata.mtime_nsec()))
+}
+
+fn pdn_refresh_needed(
+    previous_pdn: Option<FileMarker>,
+    current_pdn: Option<FileMarker>,
+    previous_resolv: Option<FileMarker>,
+    current_resolv: Option<FileMarker>,
+    cell_present: bool,
+    cell_changed: bool,
+) -> bool {
+    previous_pdn != current_pdn
+        || cell_changed
+        || (current_pdn.is_some() && (!cell_present || previous_resolv != current_resolv))
+}
+
 /// The phone's radio: wlan0 through nl80211, the vendor's supplicant, our DHCP client and table 208.
 struct RealRadio {
     ifname: String,
+    pdn_path: String,
+    pdn_marker: Option<FileMarker>,
+    resolv_marker: Option<FileMarker>,
+    next_pdn_check: Instant,
     restore: RestorePlan,
     supplicant: Option<Supplicant>,
     sink: Arc<SupSink>,
@@ -4241,6 +4280,27 @@ impl RealRadio {
 }
 
 impl Radio for RealRadio {
+    fn pdn_deadline(&self) -> Option<Instant> {
+        Some(self.next_pdn_check)
+    }
+
+    fn refresh_pdn(&mut self) {
+        self.next_pdn_check = Instant::now() + PDN_CHECK_PERIOD;
+        let pdn = file_marker(&self.pdn_path);
+        let resolv = file_marker(&self.restore.resolv_conf);
+        let cell_changed = self.plan.cell.as_ref().is_some_and(|link| {
+            !iface_is_admin_up(&link.ifname) || query_iface_ipv4(&link.ifname).is_none_or(|(ip, _, _)| ip != link.ip)
+        });
+        if pdn_refresh_needed(self.pdn_marker, pdn, self.resolv_marker, resolv, self.plan.cell.is_some(), cell_changed)
+        {
+            self.pdn_marker = pdn;
+            self.replan(self.plan.wifi.clone());
+            self.resolv_marker = file_marker(&self.restore.resolv_conf);
+        } else {
+            self.resolv_marker = resolv;
+        }
+    }
+
     fn power(&mut self, on: bool) -> Result<(), i32> {
         if on {
             return if iface_is_admin_up(&self.ifname) { Ok(()) } else { set_iface_up(&self.ifname) };
@@ -4533,6 +4593,50 @@ mod tests {
         assert!(cell_cmds.iter().any(|l| l.contains("default dev rmnet_data0 src 10.42.0.5 metric 100 table 208")));
         assert!(!cell_cmds.iter().any(|l| l.contains("224.0.0.0/4")));
         assert!(plan_ip6_commands(&cell_only).is_empty());
+    }
+
+    #[test]
+    fn pdn_refresh_restores_modem_dns_after_resolver_is_replaced() {
+        let pdn = Some((1, 2, 3, 4));
+        let resolv = Some((1, 5, 6, 7));
+        let replaced_resolv = Some((1, 8, 9, 0));
+        let cell = InterfaceLink {
+            ifname: "rmnet_data7".into(),
+            ip: Ipv4Addr::new(10, 42, 0, 5),
+            prefix: 30,
+            netmask: Ipv4Addr::new(255, 255, 255, 252),
+            gateway: None,
+            mac: None,
+            mtu: 1420,
+            dns: Vec::new(),
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        let sidecar = "ifname=rmnet_data7\nipv4=10.42.0.5\ndns1=10.42.0.1\n";
+        let mut plan = build_route_plan(None, None, &[]);
+        assert!(!format_resolv_conf(&plan.dns).contains("nameserver"));
+
+        if pdn_refresh_needed(None, pdn, resolv, resolv, false, false) {
+            let mut active = Some(cell.clone());
+            assert!(apply_pdn_dns_state(&mut active, sidecar));
+            plan = build_route_plan(None, active, &[]);
+        }
+        assert_eq!(format_resolv_conf(&plan.dns), "# Generated by OneiOS ikernel net_uplink\nnameserver 10.42.0.1\n");
+        assert!(!pdn_refresh_needed(pdn, pdn, resolv, resolv, true, false));
+
+        let mut published = String::new();
+        if pdn_refresh_needed(pdn, pdn, resolv, replaced_resolv, true, false) {
+            let mut active = Some(cell);
+            assert!(apply_pdn_dns_state(&mut active, sidecar));
+            plan = build_route_plan(None, active, &[]);
+            published = format_resolv_conf(&plan.dns);
+        }
+        assert!(published.contains("nameserver 10.42.0.1\n"));
+        assert!(pdn_refresh_needed(pdn, None, resolv, resolv, true, false));
+        assert!(pdn_refresh_needed(pdn, pdn, resolv, resolv, true, true));
     }
 
     #[test]
