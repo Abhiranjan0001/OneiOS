@@ -1,0 +1,104 @@
+From b7735aaeb618f21a71a15253f705c2fc2fa02035 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 11:15:51 +0530
+Subject: [PATCH] v2: a draw sampling a landscape shadow reads the panel
+ surface, brought up to date before the pass
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 59 +++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0d94b1f..bcf4c2a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -24244,6 +24244,8 @@ static void nm_v2_two_plane_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDe
+ static void nm_v2_rotated_note_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *desc);
+ static void nm_v2_rotated_flush(id<MTLCommandBuffer> cb);
+ static NMV2Texture *nm_v2_rotated_phys_for_read(NMV2CommandBuffer *cb, id<MTLTexture> tex);
++static void nm_v2_rotated_sync_before_pass(NMV2CommandBuffer *cb, MTLRenderPassDescriptor *desc);
++static NMV2Texture *nm_v2_rotated_phys_for_fragment(id<MTLTexture> tex, NMV2Texture *const attachments[8]);
+ static std::atomic<uint32_t> g_nm_v2_rot_count{0};
+ 
+ @implementation NMV2CommandBuffer
+@@ -28334,6 +28336,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+     }
+ 
+     nm_v2_two_plane_note_render((id<MTLCommandBuffer>)self, desc);
++    nm_v2_rotated_sync_before_pass(self, desc);
+     nm_v2_rotated_note_render((id<MTLCommandBuffer>)self, desc);
+     NmV2RenderPassDesc rp{};
+     // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
+@@ -35656,6 +35659,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_relaxed) != 0u, 0)) {
++        // A draw sampling a landscape shadow it does not draw into reads the panel surface (portrait), as a compute
++        // read does (nm_v2_rotated_phys_for_read); the pass began after the panel was brought up to date.
++        NMV2Texture *phys = nm_v2_rotated_phys_for_fragment(texture, _colorAttachments);
++        if (phys) t = phys;
++    }
+     if (_slots->fragmentTextures[index] == t) return;
+     _slots->fragmentTextures[index] = t;
+     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
+@@ -38862,6 +38871,56 @@ static NMV2Texture *nm_v2_rotated_phys_for_read(NMV2CommandBuffer *cb, id<MTLTex
+     return t->_surface;
+ }
+ 
++// Before a render pass that does not draw into a landscape shadow this command buffer drew into since its last copy:
++// the copy to the panel is made first, so a draw of the pass sampling the shadow reads the panel surface up to date
++// (nm_v2_rotated_phys_for_fragment). Off with NM_V2_ROT_PHYS_READS=0. The first 8 such copies are logged.
++static void nm_v2_rotated_sync_before_pass(NMV2CommandBuffer *cb, MTLRenderPassDescriptor *desc) {
++    if (__builtin_expect(g_nm_v2_rot_count.load(std::memory_order_acquire) == 0u, 1)) return;
++    const char *env = getenv("NM_V2_ROT_PHYS_READS");
++    if ((env && env[0] == '0') || !cb || !cb->_batch || !desc) return;
++    NSMutableArray<id<MTLTexture>> *sync = nil;
++    @synchronized(cb) {
++        NSMutableSet *pending = objc_getAssociatedObject(cb, &kNmV2RotPendingKey);
++        if (pending.count == 0) return;
++        for (id<MTLTexture> shadow in pending) {
++            BOOL drawn = NO;
++            for (NSUInteger i = 0; i < 8 && !drawn; ++i) drawn = (desc.colorAttachments[i].texture == shadow);
++            if (drawn) continue;
++            if (!sync) sync = [NSMutableArray array];
++            [sync addObject:shadow];
++        }
++        for (id<MTLTexture> shadow in sync) [pending removeObject:shadow];
++    }
++    for (id<MTLTexture> shadow in sync) {
++        if (!nm_v2_rotated_copy_one(cb, shadow)) return;
++        static std::atomic<uint32_t> logged{0};
++        if (logged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
++            nm_v2_oslog_err("rotated shadow: copied to the panel before a pass that does not draw into it");
++        }
++    }
++}
++
++// The texture a draw sampling `tex` takes: the panel surface when `tex` is a landscape shadow the pass does not draw
++// into (its attachments), nil otherwise. The first 8 are logged.
++static NMV2Texture *nm_v2_rotated_phys_for_fragment(id<MTLTexture> tex, NMV2Texture *const attachments[8]) {
++    const char *env = getenv("NM_V2_ROT_PHYS_READS");
++    if ((env && env[0] == '0') || !tex) return nil;
++    NMV2RotatedTarget *t = nil;
++    {
++        std::lock_guard<std::mutex> lock(g_nm_v2_rot_mu);
++        t = [g_nm_v2_rot_targets objectForKey:tex];
++    }
++    if (!t) return nil;
++    for (NSUInteger i = 0; i < 8; ++i) {
++        if ((id<MTLTexture>)attachments[i] == tex) return nil;
++    }
++    static std::atomic<uint32_t> logged{0};
++    if (logged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
++        nm_v2_oslog_err("rotated shadow: a draw samples it; it reads the panel surface");
++    }
++    return t->_surface;
++}
++
+ static std::mutex g_nm_v2_two_plane_mu;
+ static NSMapTable<id<MTLTexture>, NMV2TwoPlaneSource *> *g_nm_v2_two_plane_sources;
+ 
+-- 
+2.56.1.windows.2
+

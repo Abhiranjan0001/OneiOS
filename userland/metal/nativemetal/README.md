@@ -142,6 +142,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 37. `0037-rot-phys-reads.patch`: a compute read of a landscape shadow takes the panel surface under it (portrait, as
    a turned texture reads on Apple GPUs), copied up to date first; off with `NM_V2_ROT_PHYS_READS=0`. Booted on the
    Tab S9 (land-physreads): the landscape clock widget's glass matches Reims (mean diff 0.1, was 25.8).
+38. `0038-rot-phys-fragment.patch`: a draw sampling a landscape shadow it does not draw into reads the panel surface,
+   as a compute read does (0037); the shadow is copied to the panel before such a pass. Off with 0037's switch.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
