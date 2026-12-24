@@ -84,8 +84,12 @@ pub(crate) fn clip(at: u64, lo: &mut u64, hi: &mut u64) {
     }
 }
 
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn only_unchanged_ranges_of_the_right_origin_hit() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let a = 0x7000_0000_0000_0000;
     add(a, 16384, false);
     assert_eq!(find(a + 4096, 12288, false), Some((a, a + 16384)));
@@ -100,6 +104,7 @@ fn only_unchanged_ranges_of_the_right_origin_hit() {
 
 #[test]
 fn vm_allocate_churn_does_not_evict_ool_or_mmap_notes() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ool = 0x7100_0000_0000_0000;
     add(ool, 16384, true);
     // Churn more than COUNT vm_allocate notes at non-overlapping addresses.
