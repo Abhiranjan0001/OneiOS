@@ -877,3 +877,7 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   refusal the swap goes the old way; an "unsupported" answer turns it off for the process. iKernel refuses
   method 22 from iOS's clients, tunnelled or not. Off switch: `IKERNEL_PANEL_COPY=0` (both iKernel and the GPU
   host read it). 717 iKernel host tests (1 new).
+- First boot of steps 2-3 (iKernel 67c9c9d3583c, GPU host 24c6ed8c7dce): the ring made no buffers, because the
+  Tab S9's gralloc pads a linear 2560-pixel RGBA8 row to 11264 bytes and the copy was built for 10240; every frame
+  went the old way (drags 43/73/75 fps, flings 64/47/81, as before), so the fallback works. The copy's words are now
+  built for the 11264-byte rows (one pitch word changed).

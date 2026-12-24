@@ -20,7 +20,9 @@
 namespace {
 
 constexpr uint32_t kSrcW = 1600, kSrcH = 2560, kSrcStride = kSrcW * 4;
-constexpr uint32_t kDstW = 2560, kDstH = 1600, kDstStride = kDstW * 4;
+// The panel buffers' rows: the Tab S9's gralloc pads a linear 2560-pixel RGBA8 row to 2816 pixels (11264 bytes; seen in
+// the panel ring's refusal on the first boot). The ring refuses buffers of any other stride.
+constexpr uint32_t kDstW = 2560, kDstH = 1600, kDstStride = 2816 * 4;
 
 NmResourceDescriptor surface(uint64_t id, uint64_t va, uint32_t w, uint32_t h, uint32_t stride, uint16_t fmt) {
     NmResourceDescriptor d{};
