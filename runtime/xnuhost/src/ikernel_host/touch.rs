@@ -56,6 +56,8 @@ const WIRE_MODE_TOUCH_180: u8 = 7;
 const WIRE_MODE_TOUCH_270: u8 = 8;
 
 static ACTIVE_WIRE_MODE: AtomicU8 = AtomicU8::new(WIRE_MODE_TOUCH_0);
+/// An iOS touch angle picked during the session (u32::MAX: none; cleared when a session sets its wire mode).
+static LIVE_ROTATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// Sets the active touchscreen wire encoding for newly opened `ikernel` input readers.
 pub fn set_wire_mode(mode: TouchWireMode) {
@@ -71,6 +73,7 @@ pub fn set_wire_mode(mode: TouchWireMode) {
         TouchWireMode::TouchMouse { .. } => WIRE_MODE_MOUSE_0,
     };
     ACTIVE_WIRE_MODE.store(encoded, Ordering::Release);
+    LIVE_ROTATE.store(u32::MAX, Ordering::Release);
 }
 
 pub fn active_wire_mode() -> TouchWireMode {
@@ -85,6 +88,80 @@ pub fn active_wire_mode() -> TouchWireMode {
         WIRE_MODE_TOUCH_270 => TouchWireMode::Touch { rotate_deg: 270 },
         _ => TouchWireMode::Touch { rotate_deg: 0 },
     }
+}
+
+/// The iOS touch angle in effect (`Touch { rotate_deg }`), or None in a macOS trackpad or pointer mode.
+pub fn touch_rotate() -> Option<u32> {
+    match active_wire_mode() {
+        TouchWireMode::Touch { rotate_deg } => Some(rotate_deg),
+        _ => None,
+    }
+}
+
+/// Turns iOS touch to `deg` (0, 90, 180 or 270) during the session: the open readers take it at their next frame.
+/// False (nothing changed) for another angle or outside the iOS touch mode.
+pub fn set_touch_rotate(deg: u32) -> bool {
+    if !matches!(deg, 0 | 90 | 180 | 270) || touch_rotate().is_none() {
+        return false;
+    }
+    set_wire_mode(TouchWireMode::Touch { rotate_deg: deg });
+    LIVE_ROTATE.store(deg, Ordering::Release);
+    true
+}
+
+/// The config file an angle picked in iOS is saved to (the separate `config/xnuhost.conf`), set per iOS session.
+static PERSIST_PATH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Sets (or clears) where [`save_touch_rotate`] writes.
+pub fn set_persist_path(path: Option<String>) {
+    *PERSIST_PATH.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// `text` (an xnuhost.conf) with its `touch-rotate` line set to `deg`: the first such line is replaced in place, later
+/// ones dropped, else one is added at the end. Comments and every other line stay as they are.
+pub fn conf_with_touch_rotate(text: &str, deg: u32) -> String {
+    let line = format!("touch-rotate={deg}");
+    let mut out = String::with_capacity(text.len() + line.len() + 1);
+    let mut done = false;
+    for l in text.lines() {
+        let t = l.trim_start();
+        if !t.starts_with('#') && t.split('=').next().unwrap_or("").trim() == "touch-rotate" {
+            if !done {
+                out.push_str(&line);
+                out.push('\n');
+                done = true;
+            }
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    if !done {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Saves `deg` as `touch-rotate` in the session's config so the next session starts with it (a temp file and a rename:
+/// a cut write leaves the old file). Returns the file written.
+pub fn save_touch_rotate(deg: u32) -> Result<String, String> {
+    let Some(path) = PERSIST_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return Err("no separate config file in this layout".into());
+    };
+    let old = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    let tmp = format!("{path}.touch-rotate.tmp");
+    std::fs::write(&tmp, conf_with_touch_rotate(&old, deg)).and_then(|_| std::fs::rename(&tmp, &path)).map_err(
+        |e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{path}: {e}")
+        },
+    )?;
+    Ok(path)
 }
 
 /// Rotates normalized `(x, y)` in `0..=1` by `rotate_deg` (matching `ikernel/src/iokit.rs`'s `--touch-rotate`).
@@ -258,6 +335,8 @@ pub struct Touch {
     pub ay: Axis,
     rim: Option<Rim>,
     mode: TouchWireMode,
+    /// Takes an angle set during the session (the session's readers only, see [`set_touch_rotate`]).
+    follow_live: bool,
     protocol: MtProtocol,
     slots: [Slot; SLOTS],
     cur: usize,
@@ -285,6 +364,7 @@ impl Touch {
             ay,
             rim: if matches!(mode, TouchWireMode::Touch { .. }) { rim } else { None },
             mode,
+            follow_live: false,
             protocol: MtProtocol::B,
             slots: [Slot::default(); SLOTS],
             cur: 0,
@@ -295,6 +375,12 @@ impl Touch {
             // One time record and at most an up/down pair per slot.
             records: Vec::with_capacity((1 + 2 * SLOTS) * wire::time(0).len()),
         }
+    }
+
+    /// The same machine following the angle the OneiOS app sets during the session.
+    pub fn following_live(mut self) -> Touch {
+        self.follow_live = true;
+        self
     }
 
     /// The same machine for a device that reports with `protocol`.
@@ -421,6 +507,11 @@ impl Touch {
     }
 
     fn frame(&mut self, ns: u64) -> &[u8] {
+        // iOS touch follows the angle set in the session (the OneiOS app's Touch rotation); one atomic load a frame.
+        let live = LIVE_ROTATE.load(Ordering::Acquire);
+        if self.follow_live && live != u32::MAX && matches!(self.mode, TouchWireMode::Touch { .. }) {
+            self.mode = TouchWireMode::Touch { rotate_deg: live };
+        }
         let out = &mut self.records;
         out.clear();
         for (i, s) in self.slots.iter_mut().enumerate() {
@@ -909,7 +1000,7 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
                 wire_mode,
                 idc_orientation_line(&dev.name)
             );
-            Some(Touch::with_mode(ax, ay, rim, wire_mode).with_protocol(dev.protocol))
+            Some(Touch::with_mode(ax, ay, rim, wire_mode).with_protocol(dev.protocol).following_live())
         } else {
             logi!("ikernel: input {} \"{}\" keys, not grabbed", dev.path, dev.name);
             None
@@ -1299,8 +1390,76 @@ fn read_main(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Tests that change the global wire mode or the live angle take this.
+    pub(crate) static WIRE_MODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn wire_mode_lock() -> std::sync::MutexGuard<'static, ()> {
+        WIRE_MODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn conf_touch_rotate_line_is_replaced_or_added_and_the_rest_kept() {
+        assert_eq!(conf_with_touch_rotate("", 90), "touch-rotate=90\n");
+        assert_eq!(
+            conf_with_touch_rotate("# mine\nengine=ikernel\ntouch-rotate=0\nram=all", 270),
+            "# mine\nengine=ikernel\ntouch-rotate=270\nram=all\n"
+        );
+        assert_eq!(
+            conf_with_touch_rotate("# touch-rotate=90 was wrong\ntouch-rotate = 90\nx=1\ntouch-rotate=180\n", 0),
+            "# touch-rotate=90 was wrong\ntouch-rotate=0\nx=1\n"
+        );
+        assert_eq!(conf_with_touch_rotate("x=1\n", 180), "x=1\ntouch-rotate=180\n");
+    }
+
+    #[test]
+    fn the_session_reader_follows_the_angle_set_in_ios_and_saves_it() {
+        let _g = wire_mode_lock();
+        let mut none = || None;
+        let axis = Axis { min: 0, max: 1000 };
+        let down = |t: &mut Touch, none: &mut dyn FnMut() -> Option<[(i32, i32, i32); SLOTS]>| {
+            t.event(&ev(EV_ABS, ABS_MT_SLOT, 0), none);
+            t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 1), none);
+            t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), none);
+            t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 400), none);
+            let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), none));
+            t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), none);
+            t.event(&ev(EV_SYN, SYN_REPORT, 0), none);
+            r[1]
+        };
+        set_wire_mode(TouchWireMode::Touch { rotate_deg: 0 });
+        let mut session = Touch::with_mode(axis, axis, None, active_wire_mode()).following_live();
+        let mut other = Touch::with_mode(axis, axis, None, TouchWireMode::Touch { rotate_deg: 0 });
+        assert_eq!(down(&mut session, &mut none), wire::ClientMsg::Touch { finger: 0, phase: 0, x: 0.25, y: 0.4 });
+
+        assert!(!set_touch_rotate(45));
+        assert!(set_touch_rotate(90));
+        assert_eq!(touch_rotate(), Some(90));
+        let wire::ClientMsg::Touch { x, y, .. } = down(&mut session, &mut none) else { panic!() };
+        assert!((x - 0.6).abs() < 1e-5 && (y - 0.25).abs() < 1e-5, "({x}, {y})");
+        // A reader made outside the session keeps its own angle.
+        assert_eq!(down(&mut other, &mut none), wire::ClientMsg::Touch { finger: 0, phase: 0, x: 0.25, y: 0.4 });
+
+        let dir = std::env::temp_dir().join(format!("xh-touch-rotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("xnuhost.conf");
+        std::fs::write(&conf, "engine=ikernel\ntouch-rotate=0\n").unwrap();
+        set_persist_path(None);
+        assert!(save_touch_rotate(90).is_err());
+        set_persist_path(Some(conf.to_string_lossy().into_owned()));
+        assert_eq!(save_touch_rotate(90).unwrap(), conf.to_string_lossy());
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), "engine=ikernel\ntouch-rotate=90\n");
+        set_persist_path(None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A macOS pointer mode has no touch angle to set.
+        set_wire_mode(TouchWireMode::Trackpad);
+        assert_eq!(touch_rotate(), None);
+        assert!(!set_touch_rotate(90));
+        set_wire_mode(TouchWireMode::default());
+    }
 
     fn ev(kind: u16, code: u16, value: i32) -> InputEvent {
         InputEvent { sec: 1, usec: 500, kind, code, value }
@@ -1917,6 +2076,7 @@ mod tests {
         let up = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
         assert_eq!(up[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.5, y: 0.0 });
 
+        let _g = wire_mode_lock();
         for deg in [0, 90, 180, 270] {
             set_wire_mode(TouchWireMode::Touch { rotate_deg: deg });
             assert_eq!(active_wire_mode(), TouchWireMode::Touch { rotate_deg: deg });

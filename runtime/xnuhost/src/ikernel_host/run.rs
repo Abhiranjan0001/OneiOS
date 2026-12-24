@@ -692,6 +692,10 @@ pub fn main(config: &Config) -> i32 {
     let mut hid = is_macos.then(|| super::hid::spawn(bridge.panel.clone())).flatten();
     let usb_mux = if is_macos { None } else { super::usb_mux::start(config) };
     let resolved_gpu = if s.gpu_engine == GpuEngine::NativeMetal {
+    // The OneiOS app's Touch rotation saves the angle it picks here (issue #520); not in a macOS session.
+    super::touch::set_persist_path(
+        (guest_os == GuestOs::Ios).then(|| crate::config::separate_config_path(&config.image, &config.data)).flatten(),
+    );
         let has_bundle = options::nativemetal_bundle_path(Path::new(&s.root), guest_os).is_file();
         options::resolve_gpu_engine(s.gpu_engine, probe_kgsl_chip_id(), &facts.soc_model, &facts.platform, has_bundle)
     } else {
@@ -724,6 +728,7 @@ pub fn main(config: &Config) -> i32 {
     }
     display::close();
     code
+    super::touch::set_persist_path(None);
 }
 
 fn configure_hw_backends(hw: &onebridges::hw::HwSettings) {

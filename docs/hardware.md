@@ -5235,6 +5235,11 @@ on each newly eligible hardware family.
   touch.orientation=ORIENTATION_N|PATH sets no touch.orientation|no NAME.idc in Android's idc folders` (read only,
   from Android's `.idc` folders by device name). A Fold8 report with that line, or with the angle that works, gives
   the per-device default.
+  To find the angle on the phone, open the OneiOS app in iOS, Overview, "Touch & S Pen", Touch Rotation, and pick 0, 90,
+  180 or 270: the app writes `touch_rotate.request`, xnuhost turns the session's touch at once (`LIVE_ROTATE`, read
+  once a frame by the session's readers) and saves `touch-rotate=N` in the separate `config/xnuhost.conf` so the next
+  session starts with it; a tracker report then carries it in its switches. Line: `ikernel: control: touch rotate set
+  to N deg from the OneiOS app (saved as touch-rotate=N in PATH|not saved: ...)`. Host-tested only.
 - **Exynos / multi-card DRM (`runtime/bridges/hw/host_device.rs`, `runtime/xnuhost/src/display.rs`)**: when
   `hw-backend-fallback=1` and `/dev/dri/card0` exposes 0 connected panel connectors (such as Exynos Xclipse where
   `card0` is `sgpu`/`amdgpu` and `exynos-drm` exposes `DSI-1` on `card1`; issues #498, #504), `kms::open_for_backend`

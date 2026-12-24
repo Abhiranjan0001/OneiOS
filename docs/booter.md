@@ -2794,6 +2794,10 @@ ignore replies from earlier updates.
 
 The native control link also accepts `pen_button.request` (`action: pen_button`, required `mapping`
 one of `none`, `action_button`, `media_play_pause`, `media_next`, `media_previous`, `volume_up`,
+The native control link accepts `touch_rotate.request` (`action: touch_rotate`, `degrees` 0, 90, 180 or 270,
+optional `request_id`; issue #520) in an iOS touch session: xnuhost turns the session's touch to that angle at once
+and saves `touch-rotate=N` in the separate `config/xnuhost.conf`, then writes `touch_rotate.response.json` (`ok`,
+`degrees`, `saved`, `message`, echoed `request_id`). `telemetry.json` publishes `touch_rotate` (`available`, `degrees`).
 `volume_down`, `mute`, optional `request_id`) and writes `pen_button.response.json` (`ok`, `mapping`,
 `message`, echoed `request_id`). The host publishes the current state as `pen_button` in
 `telemetry.json` (`available`, `action`). The mapping is kept for the current session (starts at
