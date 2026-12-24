@@ -132,6 +132,8 @@ Each logical change is kept in its own reviewable patch applied in filename orde
 32. `0032-ir3-trees-within-budget.patch`: runtime-indexed local arrays become if-else trees only while the shader stays
    within the spill-matrix budget; otherwise they stay register-indexed (the camera's `huemap`, 3940 blocks, was refused).
 33. `0033-air-unsigned-saturating.patch`: `llvm.usub.sat` and `llvm.uadd.sat` (the camera's `imbMapReduction`).
+34. `0034-tex-layout-diag-log.patch`: `NATIVE_METAL_LOG_TEX_LAYOUT` lines go through the diag log, so with
+   `NATIVE_METAL_DIAG_LOG` set they reach a file a daemon such as backboardd can write (its stderr goes nowhere).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

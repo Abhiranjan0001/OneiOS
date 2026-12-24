@@ -1,0 +1,32 @@
+From c35b8b57767ab08113b788b47c8f3aa115161e48 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 24 Dec 2026 06:22:23 +0530
+Subject: [PATCH] metal: texture-layout log through the diag log
+
+NATIVE_METAL_LOG_TEX_LAYOUT printed with fprintf to stderr only, which launchd sends nowhere for backboardd and the
+other daemons. It now goes through nm_v2_diag_logf: stderr as before, and the NATIVE_METAL_DIAG_LOG file when one
+is set, so the textures a compositor makes (their shape, layout and mips) can be read back from the device.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9df6290..3edc120 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -17355,8 +17355,10 @@ static inline void nm_v2_log_tex_layout(const char *src,
+     if (desc.width < 32 && desc.height < 32) return;
+     const char *layStr = (layout == NM_LAYOUT_UBWC_4) ? "UBWC"
+                        : (layout == NM_LAYOUT_TILED_6_3) ? "T63" : "LIN";
+-    fprintf(stderr,
+-            "[NM-TEX-LAY] %s lay=%s %lux%lux%lu m=%lu arr=%lu type=%lu fmt=%u stg=%lu usg=0x%lx bytes=%llu\n",
++    // Through the diag log: with NATIVE_METAL_DIAG_LOG set it also reaches a file, where launchd daemons (whose stderr
++    // goes nowhere) can be read back.
++    nm_v2_diag_logf(
++            "[NM-TEX-LAY] %s lay=%s %lux%lux%lu m=%lu arr=%lu type=%lu fmt=%u stg=%lu usg=0x%lx bytes=%llu",
+             src, layStr,
+             (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth,
+             (unsigned long)(desc.mipmapLevelCount ? desc.mipmapLevelCount : 1),
+-- 
+2.56.1.windows.2
+
