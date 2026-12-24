@@ -30,7 +30,9 @@ use crate::ndk::{
 };
 use crate::rvg;
 use crate::scanout::{self, Layout, Scanout};
-use crate::scanout_window::{gralloc_modifier, scanout_usage, ScanoutWindow};
+use crate::scanout_window::{
+    gralloc_modifier_with_mapper, query_gralloc_pixel_format_modifier, scanout_usage, ScanoutWindow,
+};
 
 /// 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images in flight at once
 /// (`app/jni/display.c` caches up to `kBuffers = 16`).
@@ -238,7 +240,7 @@ enum Backend {
         scanout: Arc<Scanout>,
         modifier: Option<u64>,
         last_swap_ns: Arc<AtomicU64>,
-        _direct_window: Option<ScanoutWindow>,
+        direct_window: Mutex<Option<ScanoutWindow>>,
         lock: Mutex<ScanoutState>,
     },
 }
@@ -662,8 +664,7 @@ impl DisplayOut {
         // `SurfaceFlinger` while SurfaceFlinger is stopped in OneiOS takeover mode.
         if let Ok(direct_win) = ScanoutWindow::new(
             ndk,
-            width,
-            height,
+            (width, height),
             images as usize,
             scanout.clone(),
             modifier,
@@ -684,11 +685,17 @@ impl DisplayOut {
                     scanout: scanout.clone(),
                     modifier,
                     last_swap_ns,
-                    _direct_window: Some(direct_win),
+                    direct_window: Mutex::new(Some(direct_win)),
                     lock: Mutex::new(ScanoutState { reader: std::ptr::null_mut(), failures: 0, dmabuf_failures: 0 }),
                 },
             });
             Self::attach_scanout_pace(&out, &scanout);
+            let weak_out = Arc::downgrade(&out);
+            scanout.set_on_linear_fallback(Box::new(move || {
+                if let Some(out) = weak_out.upgrade() {
+                    out.replace_direct_window_linear();
+                }
+            }));
             scanout.ensure_link();
             return Some(out);
         }
@@ -705,7 +712,7 @@ impl DisplayOut {
                 scanout: scanout.clone(),
                 modifier,
                 last_swap_ns,
-                _direct_window: None,
+                direct_window: Mutex::new(None),
                 lock: Mutex::new(ScanoutState { reader: std::ptr::null_mut(), failures: 0, dmabuf_failures: 0 }),
             },
         });
@@ -812,8 +819,34 @@ impl DisplayOut {
     #[cfg(target_os = "android")]
     pub fn direct_hdr_caps(&self) -> u32 {
         match &self.backend {
-            Backend::Scanout { _direct_window: Some(window), .. } => window.hdr_caps(),
+            Backend::Scanout { direct_window, .. } => {
+                direct_window.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, ScanoutWindow::hdr_caps)
+            }
             _ => 0,
+        }
+    }
+
+    /// Replaces the active `ScanoutWindow` with a linear-modifier window when KMS rejects a non-linear modifier.
+    /// Runs on a helper thread spawned by `Scanout` so `scanout-link` stays unblocked to deliver `RELEASED` packets.
+    fn replace_direct_window_linear(&self) {
+        let Backend::Scanout { ref scanout, ref last_swap_ns, ref direct_window, .. } = self.backend else { return };
+        let Some(replace) = rvg::loaded().and_then(|r| r.android_replace_native_window) else { return };
+        let Ok(next_win) = ScanoutWindow::new(
+            self.ndk,
+            (self.width, self.height),
+            scanout.images(),
+            scanout.clone(),
+            Some(scanout::DRM_FORMAT_MOD_LINEAR),
+            last_swap_ns.clone(),
+            self.say,
+        ) else {
+            return;
+        };
+        let replaced = unsafe { replace(next_win.as_native_window()) };
+        if replaced {
+            let mut guard = direct_window.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(next_win);
+            (self.say)("the scanout: replaced direct Vulkan window with linear fallback");
         }
     }
 
@@ -840,8 +873,10 @@ impl DisplayOut {
     }
 
     pub fn compare_frames(&self) {
-        if let Backend::Scanout { scanout, _direct_window: Some(_), .. } = &self.backend {
-            scanout.compare_frames();
+        if let Backend::Scanout { scanout, direct_window, .. } = &self.backend {
+            if direct_window.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                scanout.compare_frames();
+            }
         }
     }
 
@@ -871,6 +906,13 @@ impl DisplayOut {
     }
 
     fn make_reader(self: &Arc<Self>, max_images: i32) -> Option<(*mut AImageReader, *mut ANativeWindow)> {
+        let ir = match self.ndk.image_reader() {
+            Ok(ir) => ir,
+            Err(e) => {
+                (self.say)(&format!("the display: {e}"));
+                return None;
+            }
+        };
         let base_usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
         let usage = match &self.backend {
             Backend::Relay { panvk, .. } => relay_reader_usage(*panvk),
@@ -881,7 +923,7 @@ impl DisplayOut {
         };
         let mut reader: *mut AImageReader = std::ptr::null_mut();
         let result = unsafe {
-            (self.ndk.image_reader_new_with_usage)(
+            (ir.image_reader_new_with_usage)(
                 self.width as i32,
                 self.height as i32,
                 AIMAGE_FORMAT_RGBA_8888,
@@ -899,11 +941,11 @@ impl DisplayOut {
             context: Arc::as_ptr(self) as *mut c_void,
             on_image_available: Some(on_image_available_trampoline),
         };
-        let win_res = unsafe { (self.ndk.image_reader_get_window)(reader, &mut window) };
-        let lst_res = unsafe { (self.ndk.image_reader_set_image_listener)(reader, &mut listener) };
+        let win_res = unsafe { (ir.image_reader_get_window)(reader, &mut window) };
+        let lst_res = unsafe { (ir.image_reader_set_image_listener)(reader, &mut listener) };
         if win_res != AMEDIA_OK || window.is_null() || lst_res != AMEDIA_OK {
             (self.say)("the display: cannot set up the image reader");
-            unsafe { (self.ndk.image_reader_delete)(reader) };
+            unsafe { (ir.image_reader_delete)(reader) };
             return None;
         }
         Some((reader, window))
@@ -912,6 +954,7 @@ impl DisplayOut {
     /// The old images are still acquired. Once the window thread has destroyed its producer, deleting that reader
     /// cannot return them to a live swapchain.
     fn replace_reader(self: &Arc<Self>) -> bool {
+        let Ok(ir) = self.ndk.image_reader() else { return false };
         let Backend::Relay { ref lock, ref image_released, .. } = self.backend else { return false };
         let Some((next, next_window)) = self.make_reader(K_RELAY_IMAGES) else { return false };
         {
@@ -921,7 +964,7 @@ impl DisplayOut {
             .and_then(|r| r.android_replace_native_window)
             .is_some_and(|f| unsafe { f(next_window as *mut c_void) });
         let discard = finish_replace_reader(lock, image_released, next, replaced);
-        unsafe { (self.ndk.image_reader_delete)(discard) };
+        unsafe { (ir.image_reader_delete)(discard) };
         replaced
     }
 
@@ -935,11 +978,12 @@ impl DisplayOut {
     /// The reader's thread (`--scanout`): acquire the next `AImage` (waiting on `scanout.wait_slot()` if the whole
     /// ring is held by xnuhost) and hand its dma-buf + acquire fence to `scanout::Scanout::present` with no copy.
     fn image_available_scanout(&self, source: *mut AImageReader) {
+        let Ok(ir) = self.ndk.image_reader() else { return };
         let Backend::Scanout { ref scanout, modifier, ref last_swap_ns, ref lock, .. } = self.backend else { return };
         scanout.wait_slot();
         let mut image: *mut AImage = std::ptr::null_mut();
         let mut fence: c_int = -1;
-        let r = unsafe { (self.ndk.image_reader_acquire_next_image_async)(source, &mut image, &mut fence) };
+        let r = unsafe { (ir.image_reader_acquire_next_image_async)(source, &mut image, &mut fence) };
         if r != AMEDIA_OK || image.is_null() {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             s.failures += 1;
@@ -949,9 +993,9 @@ impl DisplayOut {
             return;
         }
         let mut buffer: *mut AHardwareBuffer = std::ptr::null_mut();
-        let got_buf = unsafe { (self.ndk.image_get_hardware_buffer)(image, &mut buffer) };
+        let got_buf = unsafe { (ir.image_get_hardware_buffer)(image, &mut buffer) };
         if got_buf != AMEDIA_OK || buffer.is_null() {
-            unsafe { (self.ndk.image_delete_async)(image, fence) };
+            unsafe { (ir.image_delete_async)(image, fence) };
             return;
         }
         let get_handle = self.ndk.ahb_get_native_handle.unwrap();
@@ -963,23 +1007,26 @@ impl DisplayOut {
             if s.dmabuf_failures <= 5 {
                 (self.say)("the scanout: buffer has no dma-buf fd in its native handle");
             }
-            unsafe { (self.ndk.image_delete_async)(image, fence) };
+            unsafe { (ir.image_delete_async)(image, fence) };
             return;
         };
         let handle_ubwc = unsafe { ndk::native_handle_qcom_ubwc(handle) };
+        let mapper_mod =
+            if handle_ubwc.is_none() { unsafe { query_gralloc_pixel_format_modifier(handle) } } else { None };
         let mut id: u64 = 0;
         let mut desc = AHardwareBufferDesc::default();
         unsafe {
             (self.ndk.ahb_get_id)(buffer, &mut id);
             (self.ndk.ahb_describe)(buffer, &mut desc);
         }
-        let Some(modifier) = gralloc_modifier(desc.usage, handle_ubwc, modifier) else {
+        let eff_modifier = if scanout.require_linear() { Some(scanout::DRM_FORMAT_MOD_LINEAR) } else { modifier };
+        let Some(modifier) = gralloc_modifier_with_mapper(desc.usage, handle_ubwc, mapper_mod, eff_modifier) else {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             s.dmabuf_failures += 1;
             if s.dmabuf_failures == 1 {
                 (self.say)("the scanout: image reader returned an incompatible gralloc layout");
             }
-            unsafe { (self.ndk.image_delete_async)(image, fence) };
+            unsafe { (ir.image_delete_async)(image, fence) };
             return;
         };
         let Some(layout) = Layout::from_sdr_buffer(id, &desc, modifier) else {
@@ -991,17 +1038,18 @@ impl DisplayOut {
                     desc.format
                 ));
             }
-            unsafe { (self.ndk.image_delete_async)(image, fence) };
+            unsafe { (ir.image_delete_async)(image, fence) };
             return;
         };
         let acquire = if fence >= 0 { Some(unsafe { OwnedFd::from_raw_fd(fence) }) } else { None };
         let swap_ns = last_swap_ns.swap(0, Ordering::AcqRel);
-        let boxed = Box::new(ScanoutImage { image, delete_async: self.ndk.image_delete_async });
+        let boxed = Box::new(ScanoutImage { image, delete_async: ir.image_delete_async });
         let _ = scanout.present(&layout, dmabuf, acquire, boxed, swap_ns);
     }
 
     /// The reader's thread (`--display`): a frame the library presented, sent to iDroid's Android app.
     fn image_available_relay(&self, source: *mut AImageReader) {
+        let Ok(ir) = self.ndk.image_reader() else { return };
         let Backend::Relay { panvk, ref lock, ref image_released, .. } = self.backend else { return };
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         if source == s.reader && s.held.len() == K_RELAY_IMAGES as usize {
@@ -1018,7 +1066,7 @@ impl DisplayOut {
         }
         let mut image: *mut AImage = std::ptr::null_mut();
         let mut fence: c_int = -1;
-        let r = unsafe { (self.ndk.image_reader_acquire_next_image_async)(source, &mut image, &mut fence) };
+        let r = unsafe { (ir.image_reader_acquire_next_image_async)(source, &mut image, &mut fence) };
         if r != AMEDIA_OK || image.is_null() {
             s.failures += 1;
             if s.failures <= 5 {
@@ -1044,22 +1092,22 @@ impl DisplayOut {
                     if s.failures <= 5 {
                         (self.say)(&format!("the display: PanVK acquire fence did not signal ({waited})"));
                     }
-                    unsafe { (self.ndk.image_delete_async)(image, fence) };
+                    unsafe { (ir.image_delete_async)(image, fence) };
                     s.dropped += 1;
                     return;
                 }
                 PanvkPollOutcome::ReaderRetired => {
                     unsafe { libc::close(fence) };
-                    unsafe { (self.ndk.image_delete_async)(image, -1) };
+                    unsafe { (ir.image_delete_async)(image, -1) };
                     s.dropped += 1;
                     return;
                 }
             }
         }
         let mut buffer: *mut AHardwareBuffer = std::ptr::null_mut();
-        let got_buf = unsafe { (self.ndk.image_get_hardware_buffer)(image, &mut buffer) };
+        let got_buf = unsafe { (ir.image_get_hardware_buffer)(image, &mut buffer) };
         if s.link < 0 || !s.showing || got_buf != AMEDIA_OK || buffer.is_null() {
-            unsafe { (self.ndk.image_delete_async)(image, fence) };
+            unsafe { (ir.image_delete_async)(image, fence) };
             s.dropped += 1;
             return;
         }
@@ -1091,7 +1139,7 @@ impl DisplayOut {
             // An IDBF header may have arrived without its handle. Restart the packet stream.
             unsafe {
                 libc::shutdown(s.link, libc::SHUT_RDWR);
-                (self.ndk.image_delete_async)(image, fence);
+                (ir.image_delete_async)(image, fence);
             }
             s.dropped += 1;
             return;
@@ -1183,8 +1231,10 @@ impl DisplayOut {
                     let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
                     if released {
                         if let Some(img) = s.held.remove(&p.a) {
-                            unsafe { (self.ndk.image_delete_async)(img, fence) };
-                            fence = -1;
+                            if let Ok(ir) = self.ndk.image_reader() {
+                                unsafe { (ir.image_delete_async)(img, fence) };
+                                fence = -1;
+                            }
                             image_released.notify_one();
                             s.released += 1;
                         }

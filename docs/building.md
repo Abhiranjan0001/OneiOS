@@ -1587,6 +1587,59 @@ writes private `ioslog.txt`, `ioslog-health.txt`, `ioslog-keyboard.txt` and `ios
 `--keep` retains the completed raw transfer in `native/db/` for the second command even if
 decoding fails. Without it the CLI deletes the raw transfer. Keep reports and traces private.
 
+On a flashed standalone iKernel GSI, run `$T phone pull-log out/private/gsi-boot --keep`
+with a fresh directory. For the latest boot this selects native traces automatically, including
+after the Treble service exits. The stopped check matches the PID in `logs/xnuhost.log`
+and the exit in `logs/treble-init.log`. A boot that ended before logd flushed may have
+no current traces. Save the runtime log with `$T phone log --save out/private/gsi-host.log`.
+
+Use `$T phone gsi service status` on the booted GSI to read the init state, slot,
+uptime and boot reasons.
+`$T phone gsi service stop` and `$T phone gsi service start` request that Android init
+stop or start `oneios_treble`. Both require `ro.oneios.treble.standalone=1` and leave
+slot selection and rollback intact. Requests are asynchronous. Confirm the service
+has stopped before replacing runtime files. Follow a start with `$T phone log --follow`.
+
+The Mi A3 GSI defaults to uncompressed Turnip and a conventional notch. To revert,
+set `ikernel-turnip-uncompressed=0` and/or `ikernel-dynamic-island=1` in
+`xnuhost.conf` before the next start. For one uncompressed launch while opted out,
+stage the matching runtime
+and use `$T phone gsi service start --turnip-sysmem-once` on the stopped iKernel GSI on B.
+Confirm `TU_DEBUG=sysmem,noubwc` in the GPU log. An explicit `TU_DEBUG` takes precedence.
+The request expires on consumption or a Linux reboot and leaves boot retries unchanged.
+
+For one comparison with Turnip's automatic tile selection, use
+`$T phone gsi service start --turnip-auto-once` under the same conditions.
+Verify `TU_DEBUG=noubwc` in the log. Use only one preset per launch. A hardware
+reset can still trigger the bootloader's normal fallback to the other slot.
+
+For a reboot loop use `$T phone -s SERIAL gsi recover --slot b --pstore out/console.log`.
+The command waits once for the named root ADB device, or acts immediately if online.
+It checks the running slot and the `oneios_treble` service before requesting a stop.
+If the standalone property is still absent during early init, recovery also requires
+the exact service entry in `/system/etc/init/oneios-treble.rc`. It reports uptime,
+boot reasons and the immediate service state. Check `gsi service status` to confirm
+the asynchronous stop. This does not prevent a later init trigger or the next boot
+from starting the service. The optional `--pstore` saves up to 4 MiB of the previous
+console to a new mode-0600 file if available. Keep the file private.
+
+When `phone log` shows `GSI held after TZ-xpu-uio reset`, use
+`$T phone -s SERIAL pull-log out/previous-guest --native --stopped` before starting the service.
+The guard has a new PID but no guest. The reader checks the previous iKernel log and the two
+adjacent launch records in `treble-init.log`, then selects trace files modified between the
+interrupted launch and the guard. Logs buffered at reset can be lost.
+
+For a stall on the flashed GSI, identify the host Linux PID with `$T phone procs --seconds 0`.
+Session rows such as `SpringBoard [ikernel]` use the guest name from the process sample.
+Linux limits the name to 15 bytes, so use the PID to distinguish duplicate names.
+Use `$T phone procs --seconds 2` for CPU shares. Each guest's percentage counts its own
+user and system time. The session total excludes children that exit before the second
+reading because their lifetime CPU time cannot be assigned to that interval reliably.
+Replaying a saved `--raw` capture with `--from` applies the same accounting.
+Run `$T phone gsi stacks HOST_PID` for launchd or a direct iKernel child. It shows thread waits
+where available and requests a guest stack dump through the process's SIGPWR handler. Look for
+`ikernel: thread` in `$T phone log` and keep the log private.
+
 For a playback stall, run [`$T phone media-waits`](port-handoff/media-waits.md) once before
 the route change and again during the stall. The command reports selected media services'
 wait classes and I/O counts. Match the process start time as well as PID before comparing
@@ -1631,6 +1684,35 @@ Only requested entries are printed. Page, Dock and folder positions are one-base
 `mixed-layout` indicates a non-icon entry earlier on the page, so entry numbers
 are unsuitable as grid coordinates. A missing placement does not establish
 whether an app is installed. The command makes no layout changes.
+
+### Native companion icon
+
+With `ANDROID_SERIAL` set to the intended device, check the companion on the flashed GSI.
+The first command is read-only and works during a session. The remaining commands are for
+a missing placement when a verified system companion exists and iOS has saved Home pages.
+
+```sh
+oneios-tool phone ikernel companion --allow-treble
+oneios-tool phone gsi service stop
+oneios-tool phone ikernel companion --allow-treble --pin out/ikernel/guest
+oneios-tool phone gsi service start
+oneios-tool phone ikernel companion --allow-treble
+```
+
+Before writing, the tool validates the local guest kit and compares the executable,
+Info.plist and both icons to the installed system app by SHA-256. It checks
+`IconState.plist` and `DesiredIconState.plist` when present, retains existing Dock,
+folder and page placements and appends a page only to layouts missing the icon.
+The report covers `/Applications/OneiOS.app` and `OneiOS.app` under the guest's
+`/private/var/containers/Bundle/Application/<UUID>/` with matching container metadata.
+It cannot confirm LaunchServices registration or change an app into a user installation.
+
+Keep the printed `backup=companion-home.XXXXXXXX` value. To undo the pin, stop iOS
+and run `oneios-tool phone ikernel companion --allow-treble --restore companion-home.XXXXXXXX`
+with that exact name. The backups remain private on the phone under
+`/data/local/tmp/oneios/`. Restore refuses to overwrite a layout that has changed since
+the pin. Start the GSI service again after checking the result. The host simulation used
+the built guest kit and a synthetic Home Screen layout.
 
 ### Native display and service diagnostics
 
@@ -1695,8 +1777,17 @@ timestamp locates it in the log. Drops and release waits cover the same complete
 Use `oneios-tool phone ikernel bench --seconds 15 --hz 120 --step 18` and
 repeat with `--step 36` (default) and `--step 54` to vary reversal cadence
 at the same input rate. Each move advances 1–2900 raw horizontal touch
-units, clipping at 600 and 3500. After the initial leg from 3400, the
+units. On Samsung's 0–4095 axes the drag clips at 600 and 3500. After the initial leg from 3400, the
 three steps take 162, 81 and 54 moves per traversal respectively.
+
+On a flashed GSI with a live iKernel session, use a named device and opt in
+with `--allow-treble` or a model prefix such as `ONEIOS_IKERNEL_MODELS=Mi`.
+For the Mi A3's 0–720 X axis, try
+`oneios-tool phone -s SERIAL ikernel bench --allow-treble --seconds 15 --hz 120 --step 6 --save drag.log`.
+The benchmark checks the session PID, reads the chosen touch device and both ranges
+from the current runtime log and checks the device name against sysfs before opening it.
+It scales the start, reversal points and optional `--unlock` swipe to those axes.
+The requested input rate is independent of measured display FPS.
 
 The host injector reports reversals, worst write lateness and full input
 slots missed. Writes over half a period late reset the next deadline
@@ -1784,6 +1875,15 @@ guest. Use `--restore` while stopped to roll back.
 For repeated ClockPoster ambient descriptor crashes on V54, stop iOS and run
 `oneios-tool phone ikernel repair-ambient-clock` before the next switch. Save the printed
 backup path. See [ambient clock recovery](userland.md#ambient-clock-recovery) for checks and rollback.
+
+If first-boot migration replaced the setup seed, stop iOS and use
+`oneios-tool phone -s SERIAL ikernel repair-setup-seed --allow-treble` on the flashed GSI.
+The command checks the prepared root and accepts only a 90-byte binary
+`com.apple.purplebuddy.plist` containing just `lastPrepareLaunchSentinel` with a date
+and integer 1. It keeps that marker, reapplies the installer's setup keys and preserves
+guest ownership and mode metadata. Other preferences, activation and lock settings
+stay unchanged. Save the printed on-device backup path. The command checks the old
+and replacement hashes and refuses to replace a changed or already repaired file.
 
 ### Staging and session settings
 
@@ -2763,6 +2863,16 @@ Native `phone ikernel prepare-v54` and `sync-v54` select the microphone profile
 from the installed or incoming audio driver. See [phone setup](#6-on-the-phone).
 Offline `fwprep camera -microphone` still preserves the original firmware entry.
 
+When preparing a new V54 root from host firmware, the phone tool accounts for
+each volume's optional regular `.key` sidecar in the storage check and transfer.
+Keep all firmware inputs private and outside version control. Existing roots
+continue to use on-device preparation.
+
+For `oneios-tool build gsi image`, install `fakeroot` and `e2fsdroid` alongside
+`mke2fs` on Linux. When available, the builder uses them for root ownership
+and Android filesystem metadata, including SELinux labels from the base GSI.
+Check the resulting image before flashing if either tool is missing.
+
 `oneios-tool build guest sapd --component host,ios` builds both binaries without fetching storefront assets.
 Use `--unicorn-tarball FILE` for a local copy of the pinned Unicorn 2.1.4 source archive. Both source builds
 use the same verified archive. `--unicorn-src DIR` sets the extraction directory (default `out/unicorn-src`).
@@ -3196,9 +3306,11 @@ workspace, kept out of `tools/oneios-tool/Cargo.toml`, and carries Rune's requir
 It has five pages (`mod+1`..`mod+5`, `mod` = Ctrl on Linux and Windows, Cmd on macOS): **Home** (the connected phone's
 mode, classified as Treble Boot (iOS), Samsung / OneOS, Treble / Android One or Fastboot, one sentence on what to do
 next and that action as the prominent button), **Samsung / OneOS** (switch, return, status, staging, the OneOS app,
-the `xnuhost.conf` switch table), **Treble / Android One** (live card, hardware probe, non-PAC
-`a64-patch-table.bin`, `treble-standalone.sh`, and the slot `_b` GSI behind an arm switch), **Build** (the targets,
-a non-default `HOSTED_OUT` required for kernel builds, and the fast host tests without QEMU) and **Logs** (live
+the `xnuhost.conf` switch table), **Treble / Android One** (live card, `phone gsi probe`, iOS 27.3 `24C69` iKernel
+staging, standalone `build gsi image`, Fastboot/Fastbootd flashing and slot `_b` management behind an arm switch, live
+iKernel standalone launcher, and optional legacy non-PAC `a64-patch-table.bin`), **Build** (the targets including
+`build all --profile 24C69 --with-ikernel`, `build ikernel`, and `build gsi image`, a non-default `HOSTED_OUT`
+required for kernel builds, and the fast host tests without QEMU) and **Logs** (live
 on-phone logs from `logs/` and `session/`, pulls, saved sessions, analyzers, a virtualized viewer, copy and Markdown
 bug reports). `mod+k` opens the command palette, `mod+b` the sidebar, `mod+j` the console drawer, `mod+r` rescans,
 `mod+shift+t` switches dark and light. Device scans, file reads, pulls and snapshots run on worker threads; live log
