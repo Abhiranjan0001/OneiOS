@@ -1045,3 +1045,10 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   SwapEnd with the glass 1-2 ms after; backboardd's CPU (simpleperf) is under one core with no hot spot.
 - Patch 0051: the copy waits for a draw that samples the shadow and goes just before that draw's pass. Host-tested:
   metal-plan 51 passed (a new test puts the copy before the open pass). Not booted yet.
+- Booted (pulls-p30-lazycopy, V2 addon b6d95c11916d with 0051): landscape drags 29/41/44 fps, flings 49/59/51, about
+  the same as before. The pass profile still has 7-11 turned copies a frame (GPU 8.2-14 ms, 4.9-8.6 ms of it copies):
+  CoreAnimation really samples its target that often in landscape (its glass and blur backdrops), with draws into it
+  in between. Portrait, same boot: drags 50/95/91, flings 107/100/104 (cold, as p27). 0051 stays: it drops the copies
+  no draw needs. What is left: each copy turns the whole screen; only what was drawn since the last copy needs it, or,
+  deeper, drawing landscape frames turned straight into the panel surface (vertex positions, viewport and scissor
+  turned) so no shadow and no copy exist, as Apple's GPUs do for a texture's `rotation`.
