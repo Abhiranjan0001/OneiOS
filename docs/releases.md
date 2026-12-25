@@ -1,5 +1,30 @@
 # Releases
 
+## v0.1.116
+
+Stop iOS and install **OneOS 0.5.239** (versionCode **368**, [OneOS #47](https://github.com/akshaynexus/OneOS/pull/47), [app pin `5fa8769f`](https://github.com/akshaynexus/OneOS/commit/5fa8769f)) together with **OneiOS runtime 0.1.116** and **SAPD kit 0.1.116**. Keep your existing iKernel image and data.
+
+> **Validation status:** **Host-tested only (not yet phone-booted on S24 Ultra).** All changes below were verified with host Rust unit tests, shell switch tests, and release package/invariant checks. Note: `lib/guest-mac/` is not included in this build because no full `MacOSX*.sdk` is installed on the local Linux build host yet (once unpacked under `out/macos-sdk/`, `oneios-tool` cross-compiles and stages `lib/guest-mac/` automatically).
+
+### Display, Thermals & Boot Splash ([#563](https://github.com/akshaynexus/OneiOS/issues/563), [#564](https://github.com/akshaynexus/OneiOS/pull/564), [#566](https://github.com/akshaynexus/OneiOS/pull/566))
+
+- **Restore native panel resolution by default on iOS ([#563](https://github.com/akshaynexus/OneiOS/issues/563))** ([`0db14f70`](https://github.com/akshaynexus/OneiOS/commit/0db14f70), [#566](https://github.com/akshaynexus/OneiOS/pull/566)) — Stops forcing `--phone-display 1179x2556@3` on every iOS iKernel boot so phones run at their native panel geometry (`1440x3120@3` on Galaxy S24 Ultra) unless `phone-display=` is explicitly set, eliminating the display-mode mismatch and post-boot icon/poster/widget thermal spike introduced in `v0.1.115`.
+- **Retire DRM boot splash on NativeMetal frames & advance iKernel progress ([#564](https://github.com/akshaynexus/OneiOS/pull/564))** ([`0b86f262`](https://github.com/akshaynexus/OneiOS/commit/0b86f262)) — Retires `BOOT_SPLASH_ACTIVE` atomically inside `drm_frame_locked()` (covering NativeMetal / panel-link dumb-buffer frames) as well as `flip_dmabuf()` and `display::close()`, guards splash draws against active `drm.chain` guest frames, and updates `oneios_switch.sh --bootui` to track iKernel log milestones (`Starting iKernel`, progressing past 0% to 100% on first frame) instead of stalling at `0% / Starting xnuhost`.
+
+### Apple ID / Anisette on iKernel ([#563](https://github.com/akshaynexus/OneiOS/issues/563), [#566](https://github.com/akshaynexus/OneiOS/pull/566))
+
+- **Prefer staged `sapd-kit` with `oneios-anisetted` & `mobile`-owned ADI directories** ([`7a0ee09a`](https://github.com/akshaynexus/OneiOS/commit/7a0ee09a), [#566](https://github.com/akshaynexus/OneiOS/pull/566)) — `oneios-sapd` now checks `/data/sapd-kit` before older `image/kernel.kc.gpuaddon` so `oneios-anisetted` is staged instead of shadowed, and `xnuhost` / `ikernel` pre-create and assign `mobile` (`501:501`) ownership to `/private/var/oneios/adi` and `/private/var/oneios/fairplay` so `oneios-anisetted` can write provisioning state without `EACCES`.
+
+### OneOS App & Linux Build Tooling (OneOS [#47](https://github.com/akshaynexus/OneOS/pull/47), [#566](https://github.com/akshaynexus/OneiOS/pull/566))
+
+- **Remove macOS setup row from the iOS 27 page** ([OneOS #47](https://github.com/akshaynexus/OneOS/pull/47), [`a949e161`](https://github.com/akshaynexus/OneOS/commit/a949e161), [`5fa8769f`](https://github.com/akshaynexus/OneOS/commit/5fa8769f)) — Removes the macOS setup row from `OneiosActivity` (macOS remains on its own card in `SystemsActivity`).
+- **Linux cross-compilation of `guest-mac/` bundles** ([`8f9d74ce`](https://github.com/akshaynexus/OneiOS/commit/8f9d74ce), [#566](https://github.com/akshaynexus/OneiOS/pull/566)) — Adds Linux cross-compilation of `reims-graphics.bundle` (`arm64e` + `arm64`), `iDroidAudio.driver`, `idroid-dns`, and `idroid-mac-input` in `oneios-tool` against a full `MacOSX*.sdk` (`MACOS_SDK=` or `out/macos-sdk/`) using `clang`/`clang++`, Apple `ld64`, `lipo`, generated macOS `IOGPU.tbd`, and Rust ad-hoc signing.
+- **CI guest seed refresh** ([`20d73fd0`](https://github.com/akshaynexus/OneiOS/commit/20d73fd0)) — Refreshed `.github/release-guest-pin.txt` to `v0.1.115` so Actions `runtime-package` accepts the pinned `0136`–`0139` hosted kernels and auth add-ons.
+
+### Validation
+
+Passed host checks (`cargo fmt --all --check`, `xnuhost` Clippy `-D warnings`, `xnuhost` `display::` 87/87 + `ikernel_host::{options,sapd,run}` 41/41, `ikernel` `darwin::` 4/4, `oneios-sapd` 55/55, `oneios-tool` `build_ikernel` 48/48, `test-cpu-cap.sh` 28/28, `test-return-failsafes.sh`, `.github/scripts/check-invariants.sh`, `.github/scripts/check-tracked-files.sh`) and verified the runtime package, OneOS APK, and SAPD kit archives via `oneios-tool release 0.1.116 --skip-tests`. Not yet phone-booted.
+
 ## v0.1.115
 
 Stop iOS and install **OneOS 0.5.237** (versionCode **366**, [app pin `dedfa04c`](https://github.com/akshaynexus/OneOS/commit/dedfa04cc7ad46647b1df5de55e717df28776e54)) together with **OneiOS runtime 0.1.115** and **SAPD kit 0.1.115**. Keep your existing iKernel image and data (hosted XNU users who want the new `0136`–`0139` kernel patches should run **Update the kernel** in OneOS).
