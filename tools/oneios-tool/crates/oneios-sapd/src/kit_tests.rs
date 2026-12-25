@@ -259,7 +259,13 @@ fn apple_package(tamper: bool) -> Option<(Vec<Asset>, AppleSource, Vec<u8>)> {
         });
     }
     // The cpio archive follows `cpio_skip` bytes of the decompressed stream.
-    let source = AppleSource { url: "https://example.invalid/OSXUpd.pkg", bz_offset: 16, cpio_skip: 0x3A4 };
+    let source = AppleSource {
+        url: "https://example.invalid/OSXUpd.pkg",
+        bz_offset: 16,
+        cpio_skip: 0x3A4,
+        aoskit_bz_offset: None,
+        aoskit_sha256: None,
+    };
     let mut plain = vec![0u8; source.cpio_skip as usize];
     plain.extend_from_slice(&archive);
     let stream = bzip2_body(&plain)?;
@@ -299,6 +305,7 @@ fn a_kit_holds_what_verify_materials_needs_and_nothing_of_apples() {
     let members = kit_members();
     for required in [
         crate::SAPD_DAEMON,
+        crate::ANISETTE_DAEMON,
         crate::MESCAL_DYLIB,
         crate::STORE_DYLIB,
         crate::FAIRPLAY_DYLIB,

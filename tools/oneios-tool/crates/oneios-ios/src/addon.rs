@@ -387,17 +387,12 @@ pub fn check_release(stage: &Path, source: &Path) -> Result<()> {
             }
             Ok((read(&bytes)?, fs::read_to_string(dir.join("gpuaddon.cdhashes"))?))
         })();
-        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB]) {
+        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON]) {
             let result = bundle
                 .as_ref()
                 .map_err(|e| anyhow!("invalid add-on pair: {e:#}"))
                 .and_then(|(files, ledger)| require_cdhash(files, ledger, &format!("addons/{name}")));
             report(name, result);
-        }
-        if let Ok((files, ledger)) = bundle.as_ref() {
-            if files.iter().any(|(path, _, _)| path == &format!("addons/{ANISETTE_DAEMON}")) {
-                report(ANISETTE_DAEMON, require_cdhash(files, ledger, &format!("addons/{ANISETTE_DAEMON}")));
-            }
         }
     }
     println!(
@@ -627,7 +622,7 @@ mod tests {
         .collect();
         let files: Vec<_> = COMPAT_DYLIBS
             .into_iter()
-            .chain([FAIRPLAY_COMPAT_DYLIB])
+            .chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON])
             .map(|name| file(&format!("addons/{name}"), &signed_macho(true)))
             .collect();
         let bytes = pack(&files).unwrap();
