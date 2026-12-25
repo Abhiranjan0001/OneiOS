@@ -964,8 +964,8 @@ pub(crate) fn patch_installed_cache(dir: &Path, device: &str, root: &Path) -> Re
 }
 
 // Discover only the two methods whose complete local control-flow signatures were
-// audited. Branch immediates and the call target are deliberately masked; register
-// setup, method-specific surrounding instructions and the target instruction are not.
+// audited. Only the immediate bits of the BL at -4 are masked; register setup,
+// method-specific surrounding instructions and the target instruction are exact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeDualSimPatch {
     CoreTelephony,
@@ -973,6 +973,13 @@ enum NativeDualSimPatch {
 }
 
 impl NativeDualSimPatch {
+    fn index(self) -> usize {
+        match self {
+            Self::CoreTelephony => 0,
+            Self::SystemStatus => 1,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::CoreTelephony => "CoreTelephonyClient.getDualSimCapability",
@@ -990,7 +997,15 @@ impl NativeDualSimPatch {
     fn patched(self) -> u32 {
         match self {
             Self::CoreTelephony => INSN_NOP,
-            Self::SystemStatus => 0xfa55_02a0, // ccmp x21, #2, #0, al
+            // ccmp x21, x21, #0, eq keeps the preceding successful-query check.
+            Self::SystemStatus => 0xfa55_02a0,
+        }
+    }
+
+    fn trailing_bytes(self) -> usize {
+        match self {
+            Self::CoreTelephony => 0,
+            Self::SystemStatus => 4, // cset w9, eq
         }
     }
 
@@ -1050,7 +1065,7 @@ impl NativeDualSimPatch {
             }
             Self::SystemStatus => {
                 // ldr x8,[x19,#40]; cbz x8,+136; ldr x0,[x8,#32];
-                // cmp x20,#0; ccmp x21,#2,#0,eq; cset w9,eq.
+                // cmp x20,#0; ccmp x21,x21,#0,eq; cset w9,eq.
                 at.checked_add(8).is_some_and(|end| end <= bytes.len())
                     && u32_le(bytes, at - 16) == 0xf940_1668
                     && u32_le(bytes, at - 12) == 0xb400_0448
@@ -1134,7 +1149,7 @@ fn native_dual_sim_cache_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(dirs)
 }
-fn native_dual_sim_image_address(main: &[u8], patch: NativeDualSimPatch) -> Result<Option<u64>> {
+fn native_dual_sim_image_addresses(main: &[u8]) -> Result<[Option<u64>; 2]> {
     if main.len() < 0x20 {
         return Err(errorf!("short dyld cache header"));
     }
@@ -1148,7 +1163,8 @@ fn native_dual_sim_image_address(main: &[u8], patch: NativeDualSimPatch) -> Resu
         .and_then(|size| offset.checked_add(size))
         .filter(|end| *end <= main.len())
         .ok_or_else(|| errorf!("dyld cache image table is out of range"))?;
-    let mut found = None;
+    let mut found = [None; 2];
+    let mut ambiguous = [false; 2];
     for entry in (offset..end).step_by(32) {
         let address = u64_le(main, entry);
         let path_offset = u32_le(main, entry + 24) as usize;
@@ -1162,13 +1178,16 @@ fn native_dual_sim_image_address(main: &[u8], patch: NativeDualSimPatch) -> Resu
             .ok_or_else(|| errorf!("unterminated dyld cache image path"))?;
         let name =
             std::str::from_utf8(&main[path_offset..path_end]).map_err(|_| errorf!("invalid dyld cache image path"))?;
-        if patch.image_name_matches(name) {
-            if found.replace(address).is_some() {
-                return Ok(None);
+        for patch in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
+            let index = patch.index();
+            if patch.image_name_matches(name) {
+                if found[index].replace(address).is_some() {
+                    ambiguous[index] = true;
+                }
             }
         }
     }
-    Ok(found)
+    Ok(std::array::from_fn(|index| (!ambiguous[index]).then_some(found[index]).flatten()))
 }
 
 fn native_dual_sim_sections(
@@ -1252,8 +1271,11 @@ fn native_dual_sim_sections(
     Ok(sections)
 }
 
-fn native_dual_sim_site(root: &Path, patch: NativeDualSimPatch) -> Result<Option<NativeDualSimSite>> {
-    let mut found = None;
+fn native_dual_sim_sites(root: &Path) -> Result<[Option<NativeDualSimSite>; 2]> {
+    let patches = [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus];
+    let mut found: [Option<NativeDualSimSite>; 2] = [None, None];
+    let mut ambiguous = [false; 2];
+
     for cache_dir in native_dual_sim_cache_dirs(root)? {
         let main = cache_dir.join("dyld_shared_cache_arm64e");
         let main_file = fs::File::open(&main).map_err(path_err("open", &main))?;
@@ -1263,52 +1285,88 @@ fn native_dual_sim_site(root: &Path, patch: NativeDualSimPatch) -> Result<Option
             return Err(errorf!("{} is not a dyld shared cache", main.display()));
         }
         let uuid = hex(&main_map[0x58..0x68]);
-        let Some(image_addr) = native_dual_sim_image_address(&main_map, patch)? else {
+        let image_addrs = native_dual_sim_image_addresses(&main_map)?;
+        if image_addrs.iter().all(Option::is_none) {
             continue;
-        };
+        }
 
         let cache_files = glob_cache_files(&cache_dir)?
             .into_iter()
             .filter(|path| path.file_name().and_then(|s| s.to_str()).is_some_and(is_cache_file_name))
             .collect::<Vec<_>>();
-        let mut sections = None;
-        for path in &cache_files {
-            let metadata = fs::symlink_metadata(path).map_err(path_err("lstat", path))?;
+        let mut file_mappings = Vec::with_capacity(cache_files.len());
+        let mut sections: [Option<Vec<(u64, u64)>>; 2] = [None, None];
+
+        // Find both image headers while each cache file is mapped only once.
+        for path in cache_files {
+            let metadata = fs::symlink_metadata(&path).map_err(path_err("lstat", &path))?;
             if !metadata.file_type().is_file() {
                 return Err(errorf!("{} is not a regular dyld cache file", path.display()));
             }
-            let file = fs::File::open(path).map_err(path_err("open", path))?;
+            let file = fs::File::open(&path).map_err(path_err("open", &path))?;
             // SAFETY: read-only mapping of this regular dyld cache file.
-            let mapped = unsafe { Mmap::map(&file) }.map_err(path_err("mmap", path))?;
-            for mapping in plain_mappings(&mapped)? {
-                if image_addr >= mapping.addr && image_addr < mapping.addr.saturating_add(mapping.size) {
-                    sections = Some(native_dual_sim_sections(&mapped, mapping, image_addr, patch)?);
-                    break;
+            let mapped = unsafe { Mmap::map(&file) }.map_err(path_err("mmap", &path))?;
+            let mappings = plain_mappings(&mapped)?;
+            for patch in patches {
+                let index = patch.index();
+                let Some(image_addr) = image_addrs[index] else {
+                    continue;
+                };
+                if sections[index].is_some() {
+                    continue;
+                }
+                for mapping in &mappings {
+                    let mapping_end = mapping
+                        .addr
+                        .checked_add(mapping.size)
+                        .ok_or_else(|| errorf!("cache mapping address overflow"))?;
+                    if image_addr >= mapping.addr && image_addr < mapping_end {
+                        sections[index] = Some(native_dual_sim_sections(&mapped, *mapping, image_addr, patch)?);
+                        break;
+                    }
                 }
             }
-            if sections.is_some() {
-                break;
-            }
+            file_mappings.push((path, mappings));
         }
-        let Some(sections) = sections else {
-            return Ok(None);
-        };
-        let mut image_found = false;
-        for path in &cache_files {
+
+        // Only cache files containing executable sections need to be mapped again.
+        for (path, mappings) in &file_mappings {
+            let relevant = patches.iter().any(|patch| {
+                sections[patch.index()].as_ref().is_some_and(|sections| {
+                    sections.iter().any(|&(address, size)| {
+                        address.checked_add(size).is_some_and(|end| {
+                            mappings.iter().any(|mapping| {
+                                mapping.addr <= address
+                                    && mapping.addr.checked_add(mapping.size).is_some_and(|map_end| end <= map_end)
+                            })
+                        })
+                    })
+                })
+            });
+            if !relevant {
+                continue;
+            }
             let file = fs::File::open(path).map_err(path_err("open", path))?;
             // SAFETY: read-only mapping of this regular dyld cache file.
             let mapped = unsafe { Mmap::map(&file) }.map_err(path_err("mmap", path))?;
-            for mapping in plain_mappings(&mapped)? {
-                let mapping_end =
-                    mapping.addr.checked_add(mapping.size).ok_or_else(|| errorf!("cache mapping address overflow"))?;
-                for &(section_addr, section_size) in &sections {
-                    let Some(section_end) = section_addr.checked_add(section_size) else {
-                        return Err(errorf!("{} executable section address overflow", patch.label()));
-                    };
-                    if section_addr < mapping.addr || section_end > mapping_end {
+            for patch in patches {
+                let index = patch.index();
+                if ambiguous[index] {
+                    continue;
+                }
+                let Some(sections) = sections[index].as_ref() else {
+                    continue;
+                };
+                for &(section_addr, section_size) in sections {
+                    let section_end = section_addr
+                        .checked_add(section_size)
+                        .ok_or_else(|| errorf!("{} executable section address overflow", patch.label()))?;
+                    let Some(mapping) = mappings.iter().find(|mapping| {
+                        mapping.addr <= section_addr
+                            && mapping.addr.checked_add(mapping.size).is_some_and(|end| section_end <= end)
+                    }) else {
                         continue;
-                    }
-                    image_found = true;
+                    };
                     let start = mapping
                         .foff
                         .checked_add(section_addr - mapping.addr)
@@ -1323,32 +1381,40 @@ fn native_dual_sim_site(root: &Path, patch: NativeDualSimPatch) -> Result<Option
                         NativeDualSimPatch::SystemStatus => 16,
                     };
                     let mut offset = start.saturating_add(context);
-                    while offset.checked_add(4).is_some_and(|word_end| word_end <= end) {
+                    while offset
+                        .checked_add(4 + patch.trailing_bytes())
+                        .is_some_and(|signature_end| signature_end <= end)
+                    {
                         if patch.matches(&mapped, offset) {
                             let address = section_addr
                                 .checked_add((offset - start) as u64)
                                 .ok_or_else(|| errorf!("native dual-SIM address overflow"))?;
-                            if found.replace((cache_dir.clone(), path.clone(), offset, address, uuid.clone())).is_some()
-                            {
-                                return Ok(None);
+                            if found[index].is_some() {
+                                ambiguous[index] = true;
+                                found[index] = None;
+                                break;
                             }
+                            found[index] = Some(NativeDualSimSite {
+                                cache_dir: cache_dir.clone(),
+                                file: path.clone(),
+                                offset,
+                                address,
+                                uuid: uuid.clone(),
+                            });
                         }
                         offset += 4;
                     }
                 }
             }
         }
-        if !image_found {
-            continue;
+    }
+
+    for index in 0..found.len() {
+        if ambiguous[index] {
+            found[index] = None;
         }
     }
-    Ok(found.map(|(cache_dir, file, offset, address, uuid)| NativeDualSimSite {
-        cache_dir,
-        file,
-        offset,
-        address,
-        uuid,
-    }))
+    Ok(found)
 }
 
 fn native_dual_sim_word(site: &NativeDualSimSite) -> Result<u32> {
@@ -1403,15 +1469,13 @@ fn native_dual_sim_marker(site: &NativeDualSimSite, patch: NativeDualSimPatch) -
     v54_patch_marker_fields(fields, &path, true).map(Some)
 }
 
-fn native_dual_sim_current(root: &Path, patch: NativeDualSimPatch, enabled: bool) -> Result<bool> {
-    let Some(site) = native_dual_sim_site(root, patch)? else {
-        if native_dual_sim_owned(root, patch)? {
-            return Err(errorf!("owned {} patch has no verified method signature", patch.label()));
-        }
-        return Ok(!enabled);
-    };
-    let owner = native_dual_sim_marker(&site, patch)?;
-    let word = native_dual_sim_word(&site)?;
+fn native_dual_sim_current_at(
+    site: &NativeDualSimSite,
+    patch: NativeDualSimPatch,
+    owner: Option<V54DualSimMarker>,
+    enabled: bool,
+) -> Result<bool> {
+    let word = native_dual_sim_word(site)?;
     let mode = stat(&site.file)?.permissions().mode() & 0o777;
     match (enabled, owner, word) {
         (true, Some(marker), word) if word == patch.patched() => {
@@ -1427,40 +1491,49 @@ fn native_dual_sim_current(root: &Path, patch: NativeDualSimPatch, enabled: bool
     }
 }
 
-fn sync_native_dual_sim_patch(root: &Path, patch: NativeDualSimPatch, enabled: bool) -> Result<()> {
-    if native_dual_sim_current(root, patch, enabled)? {
-        return Ok(());
-    }
-    let site = native_dual_sim_site(root, patch)?
-        .ok_or_else(|| errorf!("verified {} method signature not found", patch.label()))?;
-    let owner = native_dual_sim_marker(&site, patch)?;
-    let word = native_dual_sim_word(&site)?;
+fn sync_native_dual_sim_patch(
+    site: &NativeDualSimSite,
+    patch: NativeDualSimPatch,
+    owner: Option<V54DualSimMarker>,
+    enabled: bool,
+) -> Result<()> {
+    let word = native_dual_sim_word(site)?;
     let marker = site.cache_dir.join(patch.marker());
-    let marker_prefix = native_dual_sim_marker_prefix(patch, &site);
+    let marker_prefix = native_dual_sim_marker_prefix(patch, site);
     if enabled {
         if word == patch.patched() && owner.is_none() {
             return Err(errorf!("unowned native dual-SIM patch at {:#x}", site.address));
         }
-        let owner = match owner {
-            Some(owner) => owner,
-            None => {
-                let mode = stat(&site.file)?.permissions().mode() & 0o777;
-                write_file_atomic(&marker, &v54_patch_marker_contents(&marker_prefix, mode, false))?;
-                V54DualSimMarker { mode, applied: false, legacy: false }
+        if let Some(owner) = owner {
+            let mode = stat(&site.file)?.permissions().mode() & 0o777;
+            if word == patch.patched() && owner.applied && !owner.legacy && owner.mode == mode {
+                return Ok(());
             }
-        };
-        if stat(&site.file)?.permissions().mode() & 0o777 != owner.mode {
-            chmod(&site.file, owner.mode)?;
+            if mode != owner.mode {
+                chmod(&site.file, owner.mode)?;
+            }
+            map_file(&site.file, |mapped| {
+                if u32_le(mapped, site.offset) != patch.original() && u32_le(mapped, site.offset) != patch.patched() {
+                    return Err(errorf!("unexpected {} instruction", patch.label()));
+                }
+                put_u32_le(mapped, site.offset, patch.patched());
+                Ok(())
+            })?;
+            fs::File::open(&site.file).and_then(|file| file.sync_all()).map_err(path_err("sync", &site.file))?;
+            write_file_atomic(&marker, &v54_patch_marker_contents(&marker_prefix, owner.mode, true))
+        } else {
+            let mode = stat(&site.file)?.permissions().mode() & 0o777;
+            write_file_atomic(&marker, &v54_patch_marker_contents(&marker_prefix, mode, false))?;
+            map_file(&site.file, |mapped| {
+                if u32_le(mapped, site.offset) != patch.original() {
+                    return Err(errorf!("unexpected {} instruction", patch.label()));
+                }
+                put_u32_le(mapped, site.offset, patch.patched());
+                Ok(())
+            })?;
+            fs::File::open(&site.file).and_then(|file| file.sync_all()).map_err(path_err("sync", &site.file))?;
+            write_file_atomic(&marker, &v54_patch_marker_contents(&marker_prefix, mode, true))
         }
-        map_file(&site.file, |mapped| {
-            if u32_le(mapped, site.offset) != patch.original() && u32_le(mapped, site.offset) != patch.patched() {
-                return Err(errorf!("unexpected {} instruction", patch.label()));
-            }
-            put_u32_le(mapped, site.offset, patch.patched());
-            Ok(())
-        })?;
-        fs::File::open(&site.file).and_then(|file| file.sync_all()).map_err(path_err("sync", &site.file))?;
-        write_file_atomic(&marker, &v54_patch_marker_contents(&marker_prefix, owner.mode, true))
     } else if let Some(owner) = owner {
         if stat(&site.file)?.permissions().mode() & 0o777 != owner.mode {
             chmod(&site.file, owner.mode)?;
@@ -1500,87 +1573,82 @@ fn native_dual_sim_marker_present(root: &Path, patch: NativeDualSimPatch) -> Res
     Ok(false)
 }
 
-fn native_dual_sim_owned(root: &Path, patch: NativeDualSimPatch) -> Result<bool> {
-    if !native_dual_sim_marker_present(root, patch)? {
-        return Ok(false);
-    }
-    let site = native_dual_sim_site(root, patch)?
-        .ok_or_else(|| errorf!("owned {} patch has no verified method signature", patch.label()))?;
-    Ok(native_dual_sim_marker(&site, patch)?.is_some())
-}
-
 pub fn sync_v54_native_cellular_dual_sim_patch(root: &Path, enabled: bool) -> Result<bool> {
     let patches = [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus];
+    let sites = native_dual_sim_sites(root)?;
     if !enabled {
         for patch in patches.into_iter().rev() {
-            if native_dual_sim_owned(root, patch)? {
-                sync_native_dual_sim_patch(root, patch, false)?;
+            if let Some(site) = sites[patch.index()].as_ref() {
+                if let Some(owner) = native_dual_sim_marker(site, patch)? {
+                    sync_native_dual_sim_patch(site, patch, Some(owner), false)?;
+                }
+            } else if native_dual_sim_marker_present(root, patch)? {
+                return Err(errorf!("owned {} patch has no verified method signature", patch.label()));
             }
         }
         return Ok(true);
     }
 
     let mut supported = true;
-    let mut owned = Vec::with_capacity(patches.len());
+    let mut owners = [None, None];
     for patch in patches {
-        let site = native_dual_sim_site(root, patch)?;
-        let Some(site) = site else {
+        let Some(site) = sites[patch.index()].as_ref() else {
             if native_dual_sim_marker_present(root, patch)? {
                 return Err(errorf!("owned {} patch has no verified method signature", patch.label()));
             }
             supported = false;
-            owned.push((patch, false));
             continue;
         };
-        let owner = native_dual_sim_marker(&site, patch)?;
-        let word = native_dual_sim_word(&site)?;
+        let owner = native_dual_sim_marker(site, patch)?;
+        let word = native_dual_sim_word(site)?;
         if (owner.is_none() && word != patch.original())
             || (owner.is_some() && word != patch.original() && word != patch.patched())
         {
             return Err(errorf!("unexpected {} patch state", patch.label()));
         }
-        owned.push((patch, owner.is_some()));
+        owners[patch.index()] = owner;
     }
     if !supported {
-        for (patch, is_owned) in owned.into_iter().rev() {
-            if is_owned {
-                sync_native_dual_sim_patch(root, patch, false)?;
+        for patch in patches.into_iter().rev() {
+            if let (Some(site), Some(owner)) = (sites[patch.index()].as_ref(), owners[patch.index()]) {
+                sync_native_dual_sim_patch(site, patch, Some(owner), false)?;
             }
         }
         return Ok(false);
     }
     for patch in patches {
-        sync_native_dual_sim_patch(root, patch, true)?;
+        let site = sites[patch.index()].as_ref().expect("supported patch has a verified site");
+        sync_native_dual_sim_patch(site, patch, owners[patch.index()], true)?;
     }
     Ok(true)
 }
 
 pub fn v54_native_cellular_dual_sim_patch_is_current(root: &Path, enabled: bool) -> Result<bool> {
-    if enabled {
-        for patch in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
-            if native_dual_sim_site(root, patch)?.is_none() {
-                for owner in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
-                    if native_dual_sim_marker_present(root, owner)? {
-                        return Err(errorf!("owned native dual-SIM patch has no verified method signature"));
-                    }
-                }
-                // This read-only eligibility check is part of prepare-v54 --check's
-                // single-line status protocol (stdout + stderr). The installer
-                // reports an unsupported adaptation when it actually syncs the kit.
-                return Ok(true);
+    let patches = [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus];
+    let sites = native_dual_sim_sites(root)?;
+    if enabled && sites.iter().any(Option::is_none) {
+        for patch in patches {
+            if native_dual_sim_marker_present(root, patch)? {
+                return Err(errorf!("owned native dual-SIM patch has no verified method signature"));
             }
         }
-    }
-    if !enabled {
-        for patch in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
-            if native_dual_sim_owned(root, patch)? && !native_dual_sim_current(root, patch, false)? {
-                return Ok(false);
-            }
-        }
+        // This read-only eligibility check is part of prepare-v54 --check's
+        // single-line status protocol (stdout + stderr). The installer
+        // reports an unsupported adaptation when it actually syncs the kit.
         return Ok(true);
     }
-    for patch in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
-        if !native_dual_sim_current(root, patch, enabled)? {
+    for patch in patches {
+        let Some(site) = sites[patch.index()].as_ref() else {
+            if native_dual_sim_marker_present(root, patch)? {
+                return Err(errorf!("owned {} patch has no verified method signature", patch.label()));
+            }
+            continue;
+        };
+        let owner = native_dual_sim_marker(site, patch)?;
+        if !enabled && owner.is_none() {
+            continue;
+        }
+        if !native_dual_sim_current_at(site, patch, owner, enabled)? {
             return Ok(false);
         }
     }
@@ -2761,14 +2829,18 @@ mod tests {
         assert!(!v54_native_cellular_dual_sim_patch_is_current(&root, true).unwrap());
         sync_v54_native_cellular_dual_sim_patch(&root, true).unwrap();
         assert!(v54_native_cellular_dual_sim_patch_is_current(&root, true).unwrap());
-        let core = native_dual_sim_site(&root, NativeDualSimPatch::CoreTelephony).unwrap().unwrap();
-        let status = native_dual_sim_site(&root, NativeDualSimPatch::SystemStatus).unwrap().unwrap();
-        assert_eq!(native_dual_sim_word(&core).unwrap(), INSN_NOP);
-        assert_eq!(native_dual_sim_word(&status).unwrap(), NativeDualSimPatch::SystemStatus.patched());
+        let sites = native_dual_sim_sites(&root).unwrap();
+        for patch in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
+            assert!(!native_dual_sim_marker(sites[patch.index()].as_ref().unwrap(), patch).unwrap().unwrap().legacy);
+        }
+        let core = sites[NativeDualSimPatch::CoreTelephony.index()].as_ref().unwrap();
+        let status = sites[NativeDualSimPatch::SystemStatus.index()].as_ref().unwrap();
+        assert_eq!(native_dual_sim_word(core).unwrap(), INSN_NOP);
+        assert_eq!(native_dual_sim_word(status).unwrap(), NativeDualSimPatch::SystemStatus.patched());
         sync_v54_native_cellular_dual_sim_patch(&root, false).unwrap();
         assert!(v54_native_cellular_dual_sim_patch_is_current(&root, false).unwrap());
-        assert_eq!(native_dual_sim_word(&core).unwrap(), NativeDualSimPatch::CoreTelephony.original());
-        assert_eq!(native_dual_sim_word(&status).unwrap(), NativeDualSimPatch::SystemStatus.original());
+        assert_eq!(native_dual_sim_word(core).unwrap(), NativeDualSimPatch::CoreTelephony.original());
+        assert_eq!(native_dual_sim_word(status).unwrap(), NativeDualSimPatch::SystemStatus.original());
     }
 
     #[test]
@@ -2817,6 +2889,39 @@ mod tests {
         assert!(!sync_v54_native_cellular_dual_sim_patch(&root, true).unwrap());
         assert_eq!(u32_le(&read_file(&core_path).unwrap(), 0x2214), NativeDualSimPatch::CoreTelephony.original());
     }
+    #[test]
+    fn native_dual_sim_status_signature_must_fit_inside_its_code_section() {
+        let (_temp, root) = dual_sim_fixture("fedcba98765432100123456789abcdef", 0x18a000, 0x19b000);
+        let cache = native_dual_sim_cache_dirs(&root).unwrap().remove(0);
+        let status_path = cache.join("dyld_shared_cache_arm64e.71");
+        let mut status = read_file(&status_path).unwrap();
+
+        // Put the target at the last word of __text and its required cset just
+        // outside the section. Bytes beyond the section must not complete it.
+        put_u32_le(&mut status, 0x2210, 0xfeed_beef);
+        for (index, word) in [
+            0xf940_1668,
+            0xb400_0448,
+            0xf940_1100,
+            0xf100_029f,
+            NativeDualSimPatch::SystemStatus.original(),
+            0x1a9f_17e9,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put_u32_le(&mut status, 0x22ec + index * 4, word);
+        }
+        write_file(&status_path, &status, 0o644).unwrap();
+
+        let sites = native_dual_sim_sites(&root).unwrap();
+        assert!(sites[NativeDualSimPatch::SystemStatus.index()].is_none());
+        assert!(!sync_v54_native_cellular_dual_sim_patch(&root, true).unwrap());
+        assert_eq!(u32_le(&read_file(&status_path).unwrap(), 0x22fc), NativeDualSimPatch::SystemStatus.original());
+        assert!(!cache.join(NativeDualSimPatch::CoreTelephony.marker()).exists());
+        assert!(!cache.join(NativeDualSimPatch::SystemStatus.marker()).exists());
+    }
+
     fn legacy_native_marker(patch: NativeDualSimPatch, mode: u32, applied: bool) -> Vec<u8> {
         let heading = match patch {
             NativeDualSimPatch::CoreTelephony => "oneios native cellular dual-sim patch v1\n",
@@ -2834,6 +2939,34 @@ mod tests {
         .into_bytes()
     }
 
+    fn status_ccmp_sets_equal(query_result: u64, capability: u64, instruction: u32) -> bool {
+        assert_eq!((instruction >> 12) & 0xf, 0); // EQ
+        assert_eq!((instruction >> 5) & 0x1f, 21); // Xn
+        if query_result != 0 {
+            return instruction & 4 != 0; // fallback NZCV #0 has Z clear
+        }
+        let operand = if instruction & (1 << 11) != 0 {
+            u64::from((instruction >> 16) & 0x1f)
+        } else {
+            assert_eq!((instruction >> 16) & 0x1f, 21); // X21
+            capability
+        };
+        capability == operand
+    }
+
+    #[test]
+    fn native_dual_sim_status_patch_preserves_query_failure_and_normalizes_success() {
+        let patch = NativeDualSimPatch::SystemStatus;
+        assert_eq!(patch.original(), 0xfa42_0aa0);
+        assert_eq!(patch.patched(), 0xfa55_02a0);
+        assert!(status_ccmp_sets_equal(0, 2, patch.original()));
+        assert!(!status_ccmp_sets_equal(0, 1, patch.original()));
+        for capability in [0, 1, 2, u64::MAX] {
+            assert!(status_ccmp_sets_equal(0, capability, patch.patched()));
+            assert!(!status_ccmp_sets_equal(1, capability, patch.patched()));
+        }
+    }
+
     #[test]
     fn native_dual_sim_patch_migrates_and_restores_exact_legacy_markers() {
         let (_temp, root) = dual_sim_fixture_with_sections(
@@ -2849,11 +2982,12 @@ mod tests {
         }
 
         sync_v54_native_cellular_dual_sim_patch(&root, true).unwrap();
+        let sites = native_dual_sim_sites(&root).unwrap();
         for patch in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
-            let site = native_dual_sim_site(&root, patch).unwrap().unwrap();
-            let owner = native_dual_sim_marker(&site, patch).unwrap().unwrap();
+            let site = sites[patch.index()].as_ref().unwrap();
+            let owner = native_dual_sim_marker(site, patch).unwrap().unwrap();
             assert!(!owner.legacy, "legacy marker was not upgraded");
-            assert_eq!(native_dual_sim_word(&site).unwrap(), patch.patched());
+            assert_eq!(native_dual_sim_word(site).unwrap(), patch.patched());
         }
 
         let (_temp, root) = dual_sim_fixture_with_sections(
@@ -2864,8 +2998,9 @@ mod tests {
             0x20c,
         );
         let cache = native_dual_sim_cache_dirs(&root).unwrap().remove(0);
+        let sites = native_dual_sim_sites(&root).unwrap();
         for patch in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
-            let site = native_dual_sim_site(&root, patch).unwrap().unwrap();
+            let site = sites[patch.index()].as_ref().unwrap();
             map_file(&site.file, |bytes| {
                 put_u32_le(bytes, site.offset, patch.patched());
                 Ok(())
@@ -2874,10 +3009,11 @@ mod tests {
             write_file(cache.join(patch.marker()), &legacy_native_marker(patch, 0o644, true), 0o600).unwrap();
         }
         sync_v54_native_cellular_dual_sim_patch(&root, false).unwrap();
+        let sites = native_dual_sim_sites(&root).unwrap();
         for patch in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
-            let site = native_dual_sim_site(&root, patch).unwrap().unwrap();
-            assert_eq!(native_dual_sim_word(&site).unwrap(), patch.original());
-            assert!(native_dual_sim_marker(&site, patch).unwrap().is_none());
+            let site = sites[patch.index()].as_ref().unwrap();
+            assert_eq!(native_dual_sim_word(site).unwrap(), patch.original());
+            assert!(native_dual_sim_marker(site, patch).unwrap().is_none());
         }
     }
     #[test]
