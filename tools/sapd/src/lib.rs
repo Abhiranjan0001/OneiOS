@@ -36,6 +36,7 @@
 //! - [`service`]: the HTTP surface (`POST /sign`, `GET /healthz`) on
 //!   `127.0.0.1:8099` only.
 
+pub mod android_sap;
 pub mod assets;
 pub mod cpio;
 pub mod engines;

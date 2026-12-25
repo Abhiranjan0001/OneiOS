@@ -69,10 +69,12 @@ fn main() {
         .warnings(true)
         .compile("oneios_nac");
 
-    // Portable C++17 ARM64 engine (linked against the dual-arch x86;aarch64
+    // Portable C++17 ARM64 engines (linked against the same dual-arch x86;aarch64
     // Unicorn library):
     // - corefp/nac_arm64.cpp (GPL-3.0-or-later, from tiann/iauth@88c16e9 +
-    //   WindySha/iOSStore@9883225 MIT): macOS 27.0.1 AppleAccount ARM64 NAC engine.
+    //   WindySha/iOSStore@9883225 MIT): macOS 27.0.1 AppleAccount ARM64 NAC engine;
+    // - corefp/android_sap_arm64.cpp (MIT, from UniXNU/AppleAuthStore@ceacc01):
+    //   Android arm64-v8a libCoreFP.so + libstoreapi.so SAP v1 engine.
     println!("cargo:rerun-if-changed=corefp/nac_arm64.cpp");
     println!("cargo:rerun-if-changed=corefp/nac_arm64.h");
     cc::Build::new()
@@ -82,4 +84,14 @@ fn main() {
         .flag_if_supported("-std=c++17")
         .warnings(true)
         .compile("oneios_nac_arm64");
+
+    println!("cargo:rerun-if-changed=corefp/android_sap_arm64.cpp");
+    println!("cargo:rerun-if-changed=corefp/android_sap_arm64.h");
+    cc::Build::new()
+        .cpp(true)
+        .file("corefp/android_sap_arm64.cpp")
+        .include("corefp")
+        .flag_if_supported("-std=c++17")
+        .warnings(true)
+        .compile("oneios_android_sap");
 }

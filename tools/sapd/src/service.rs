@@ -91,6 +91,10 @@ impl Service {
         self.state.lock().map(|g| g.signer.is_some()).unwrap_or(false)
     }
 
+    fn sap_flavor(&self) -> Option<crate::engines::Flavor> {
+        self.state.lock().ok().and_then(|g| g.signer.as_ref().map(Signer::flavor))
+    }
+
     /// Ensure the signer is built without holding the state mutex across the
     /// slow Unicorn/network SAP setup handshake. Concurrent callers coalesce
     /// onto `ready` instead of spawning duplicate Unicorn instances or stalling
@@ -224,6 +228,12 @@ impl Service {
     /// A one-line JSON health summary of both engines for `/health`.
     fn health_json(&self) -> String {
         let sap_ready = self.is_ready();
+        let sap_flavor =
+            self.sap_flavor().or_else(|| crate::android_sap::resolve_flavor().ok()).map(crate::engines::Flavor::as_str);
+        let sap_status = match sap_flavor {
+            Some(flavor) => format!("\"ready\":{sap_ready},\"flavor\":{}", json_quote(flavor)),
+            None => format!("\"ready\":{sap_ready}"),
+        };
         let nac_ready = self.nac_ready();
         let nac_reason = self.nac_degraded();
         let nac_status = if nac_ready {
@@ -233,7 +243,7 @@ impl Service {
         } else {
             "\"ready\":false,\"available\":true".to_string()
         };
-        format!("{{\"mandatory\":true,\"sap\":{{\"ready\":{sap_ready}}},\"nac\":{{{nac_status}}}}}\n")
+        format!("{{\"mandatory\":true,\"sap\":{{{sap_status}}},\"nac\":{{{nac_status}}}}}\n")
     }
 
     /// On iOS, `getaddrinfo()` blocks for 60 s inside `dnssd_clientstub` if called
@@ -268,7 +278,8 @@ impl Service {
             for attempt in 1..=90u32 {
                 match service.ensure_signer_warm(WARM_WAIT_TIMEOUT) {
                     Ok(()) => {
-                        log("sapd: signer ready");
+                        let flavor = service.sap_flavor().map(crate::engines::Flavor::as_str).unwrap_or("unknown");
+                        log(&format!("sapd: signer ready (flavor={flavor})"));
                         return;
                     }
                     Err(SignError::Warming) => {
@@ -525,6 +536,15 @@ mod tests {
         assert_eq!(status_reason(200), "OK");
         assert_eq!(status_reason(503), "Service Unavailable");
         assert_eq!(status_reason(500), "Internal Server Error");
+    }
+
+    #[test]
+    fn health_json_reports_sap_flavor() {
+        let svc = Service::new(Config::oneios(), None);
+        let json = svc.health_json();
+        assert!(json.contains("\"mandatory\":true"), "{json}");
+        assert!(json.contains("\"sap\":{\"ready\":false"), "{json}");
+        assert!(json.contains("\"nac\":{"), "{json}");
     }
 
     #[test]
