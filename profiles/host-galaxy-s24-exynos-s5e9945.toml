@@ -18,7 +18,7 @@ fallback = "1080x2340@120"
 display_backend = "treble"
 
 [memory]
-# [F] 8 GB (MemTotal 7397292 kB), zram 8 GiB in One UI. Normal iKernel memory policy is unchanged.
+# [F] 8 GB (MemTotal 7397292 kB), zram 8 GiB: proactive reclaim in iKernel sessions (ONEIOS_PROACTIVE_RECLAIM=1).
 ram = "auto"
 
 [gpu]

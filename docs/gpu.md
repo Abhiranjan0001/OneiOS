@@ -16,10 +16,16 @@ launching iKernel. Failure ends setup and the normal return path restores Androi
 
 Check for `reims-vgpu: hardware Metal via Vulkan on`, `gpu-host: hardware Metal ready on @oneios-ikernel-gpu`
 and `ikernel: scanout: first flip committed`. A GPU node or a standalone self-test cannot prove a working
-guest display. Confirm usable frames, input and return separately. Host-tested only.
+guest display. On the Galaxy S25 Ultra (`SM-S938B`), a macOS iKernel boot reached the visible desktop; WindowServer
+started, the first KMS flip committed, and the scanout log reported 0 dropped frames. This does not validate the S24
+Ultra or establish a performance baseline.
+
+The native GSI scanout window reserves eight callback slots after the standard
+64-bit ANativeWindow operations. Unsupported vendor queries return `-ENOSYS`.
+The host layout test checks the callback offset and total size. An OEM loader
+calling these slots still needs validation on that device.
 
 ## Hosted XNU graphics
-
 **Hosted XNU default Metal runtime: `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, 2026-12-20).**
 `oneios-tool build guest metal`, `build all`, and `release` now default to
 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) (`24d15979`) for hosted XNU (`xnuhost`),
@@ -36,12 +42,58 @@ tests, and `arm64e-apple-ios27.0` `24B156` cross-build + `ios macho-check`: 603/
 Ultra (an A/B phone boot comparing `frame:`, `touch:`, and `thermal:` lines is required before tagging a
 release with this default).
 
+**Native iKernel opt-in `UniXNU/NativeMetal` (`ikernel-gpu-engine=nativemetal`).**
+Native iKernel keeps Metal2Vulkan + Reims (`reims-graphics.bundle` + `ikernel-gpuhost`) as the main
+default (`ikernel-gpu-engine=reims`), while every `--with-ikernel` build, runtime package, release, and
+`prepare-v54` run mandatorily includes a verified [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)
+bundle alongside `reims-graphics.bundle` so users can switch freely between engines without rebuilding.
+On supported Adreno 740/750 GPUs (SM8550/SM8650), setting `ikernel-gpu-engine=nativemetal` (exposed in
+OneOS -> Switches -> iKernel GPU engine) opts into `UniXNU/NativeMetal` directly inside `ikernel`: `xnuhost` probes
+`/dev/kgsl-3d0` `KGSL_PROP_DEVICE_INFO` and verifies that the guest bundle is staged in `ikernel-root`,
+then starts `ikernel --gpu-engine nativemetal` without `ikernel-gpuhost`. `ikernel` publishes
+`AGXAccelerator` (`MetalPluginName = NativeAdrenoMetal`, `MetalPluginClassName = NativeAdrenoMetalDevice`)
+and serves `NativeAdrenoABI` v2 (open type `0x4147`, tunnel magic `0x4E544E4C`) directly over
+`/dev/kgsl-3d0` with 32 GiB VBO headroom probing and zero-copy `/dev/udmabuf` IOSurface imports
+(parallel CPU shadow sync fallback for non-IOSurface buffers). Unsupported GPUs/models fall back
+automatically to `reims`. Proof lines on a phone boot:
+`ikernel: gpu engine: nativemetal (Adreno 740|750, chip_id=0x...)` and
+`ikernel: gpu engine nativemetal ready (...)`, or
+`ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims`.
+Host-tested only (not yet phone-booted).
+
 For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.
 For a [bulk-only surface](../runtime/ikernel/PORTING.md#iosurface-attachment-publication),
 QuartzCore can copy an empty attachment dictionary before the first keyed
 write. The Rust IOSurface and IOKit host suites passed. Not booted.
+
+On the Xiaomi Mi A3 the iDroid graphics bundle uses the wire v3 Reims GPU host.
+The flashed GSI with the staged Turnip driver defaults to iDroid's
+`TU_DEBUG=sysmem,noubwc` on this profile. Both one-shot tests reached Home on 24C69.
+Explicit `TU_DEBUG` values take precedence. Set `ikernel-turnip-uncompressed=0`
+to restore `nocb,sysmem` or `TU_DEBUG=nocb` in the supervisor environment for
+automatic tile selection. The earlier compressed system-memory run reached
+SpringBoard launch and Setup, then the phone reset with
+`TZ-xpu-uio`. The reset cause remains open. UniXNU's native PM4 path described above
+targets other GPU generations and uses a different transport.
+
+With the rollback setting, `phone gsi service start --turnip-sysmem-once`
+requests iDroid's `TU_DEBUG=sysmem,noubwc` preset. This prevents Turnip from choosing
+UBWC for internal images and leaves Metal and Vulkan acceleration enabled. It also
+omits `nocb`, so this comparison cannot isolate compression as the cause of a reset.
+
+For a one-launch comparison, `phone gsi service start --turnip-auto-once`
+selects iDroid's `TU_DEBUG=noubwc` on the stopped Mi A3 GSI on B. The same
+Turnip driver can choose GMEM or system memory for each pass. This does not
+force tiling or change the persistent preset. Compare a sustained drag's
+guest SwapEnd gaps and KMS intervals with the same input and panel settings.
+
+Standalone GSIs with a staged driver now use the same unfenced SwapBegin
+pacing as the S24 Ultra. It bounds work before rendering when a previous
+frame is still queued. Event-bearing swaps keep their fence handling.
+Compare `SwapBegin` paced and timed-out counts, coalesced swaps and KMS
+intervals. Use `ikernel-swap-pacing=0` to restore unrestricted submission.
 
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
@@ -1157,10 +1209,13 @@ the pageout and the unmap storm on every core) and UniXNU-zizhan's measured chan
   block). 624bab3 add-on only. Proof: the GM rows' `p` nearer `u`, `oneios-mem: free` higher, fewer
   `VM_pageout_scan` and `VM_compressor` us in `oneios-perf: kernel_task`.
 - **The compile deadline.** metal2vulkan's `Budget::standard` (20 s) failed cameracaptured's compute pipelines
-  (`Compile(Budget(Time))`) with every core busy. `userland/metal/m2v-compile-deadline.patch` reads
-  `METAL2VULKAN_COMPILE_DEADLINE_S` (1-600), which `CompileDeadline.inc` sets to 120 in every client but backboardd
-  (a frame of the render server waits for its compiles; another client waits at its pipeline's creation, off the frame
-  path). Switch `oneios-compile-s=0`. 624bab3 add-on only.
+  (`Compile(Budget(Time))`) with every core busy, and on slower GPUs (Adreno 730, Galaxy S22+ SM-S906U1, issue #485)
+  `backboardd` pipelines can also exceed 20 s. Both `userland/metal/rt/patches/0076-compile-deadline-from-env.patch`
+  (`metal2vulkan-rt`) and `userland/metal/m2v-compile-deadline.patch` (legacy `624bab3`) read
+  `METAL2VULKAN_COMPILE_DEADLINE_S` (1-600). `CompileDeadline.inc` sets it to 120 s in non-`backboardd` clients by
+  default while keeping `backboardd` at 20 s (preserving S24 Ultra's default frame-path behavior). Passing an explicit
+  `boot-args-add=oneios-compile-s=SECONDS` (1-600) applies to all Metal clients including `backboardd`;
+  `oneios-compile-s=0` keeps 20 s everywhere. Host-tested only (not phone-booted).
 - **The display helper's buffers write-only** (the second round, from `docs/ports-2026-11-25-gpu.md` G1). The window's
   buffers are CPU-cached, and each `ANativeWindow_lock` and post cleaned and invalidated the CPU's caches over the whole
   18 MB buffer (YumikoHayamato/OneiOS cdb297bbf measured 85% of the helper's time in that maintenance on the S25, the
@@ -3769,4 +3824,4 @@ gralloc gives with 64-pixel-aligned rows (stride 4352 for 1080). The DPP then re
 bytes a row whatever its pitch, so the `galaxy-s24-exynos` row's `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1` makes the
 framebuffer as wide as the pitch (1088) and lets the plane's 1080-wide source rectangle crop the padding. Before the
 modeset the row also turns off the CRTC and the planes One UI's composer left on it. Phone-booted on an SM-S921B:
-a clean picture at 120 Hz on contributor builds that also included a separate memory experiment. This compatibility-only integration is not yet phone-tested.
+a clean picture at 120 Hz.

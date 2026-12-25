@@ -3,11 +3,13 @@
 // LSApplicationWorkspace installer, and dynamic TrustCache daemon + HTTP server.
 
 #import <Foundation/Foundation.h>
+#import <objc/message.h>
 
 #include "oneios_adhocsign.h"
 #include "oneios_codesign_core.h"
 #include "oneios_ipainstall.h"
 
+#include <dlfcn.h>
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -1397,14 +1399,100 @@ static int cmd_watch(uint16_t port) {
 // CLI entry point
 // ---------------------------------------------------------------------------
 
+static int mount_package_app(const char *name) {
+    size_t len = strlen(name);
+    uint8_t request[2 + 255];
+    if (len <= sizeof(".app") - 1 || len > sizeof(request) - 2 ||
+        strchr(name, '/') || strcmp(name + len - 4, ".app") != 0) {
+        fprintf(stderr, "oneios-ipa: expected a package .app basename\n");
+        return 2;
+    }
+
+    int fd = open("/dev/oneios-appmount", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "oneios-ipa: opening iKernel package app mounts: %s\n", strerror(errno));
+        return 1;
+    }
+    request[0] = (uint8_t)len;
+    request[1] = 0;
+    memcpy(request + 2, name, len);
+    size_t sent = 0;
+    while (sent < len + 2) {
+        ssize_t n = write(fd, request + sent, len + 2 - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            fprintf(stderr, "oneios-ipa: writing package mount request: %s\n", n == 0 ? "short write" : strerror(errno));
+            close(fd);
+            return 1;
+        }
+        sent += (size_t)n;
+    }
+
+    uint8_t result;
+    ssize_t n;
+    do {
+        n = read(fd, &result, sizeof(result));
+    } while (n < 0 && errno == EINTR);
+    int error = errno;
+    close(fd);
+    if (n != 1) {
+        fprintf(stderr, "oneios-ipa: reading package mount result: %s\n", n == 0 ? "service closed" : strerror(error));
+        return 1;
+    }
+    if (result != 0) {
+        fprintf(stderr, "oneios-ipa: iKernel could not mount %s, see the session log\n", name);
+        return 1;
+    }
+    return 0;
+}
+
+// Restarts SpringBoard and the render server, like uicache -r: the same
+// SBSRelaunchAction (RestartRenderServer | FadeToBlackTransition) through
+// FBSSystemService that the original sends.
+static int respring_springboard(void) {
+    @autoreleasepool {
+        dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
+        dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
+        Class fbsCls = NSClassFromString(@"FBSSystemService");
+        Class actionCls = NSClassFromString(@"SBSRelaunchAction");
+        if (!fbsCls || !actionCls) {
+            fprintf(stderr, "oneios-ipa: FBSSystemService/SBSRelaunchAction unavailable\n");
+            return 1;
+        }
+        id service = [fbsCls performSelector:@selector(sharedService)];
+        if (!service) {
+            fprintf(stderr, "oneios-ipa: FBSSystemService sharedService is nil\n");
+            return 1;
+        }
+        // SBSRelaunchActionOptionsRestartRenderServer (1) | SBSRelaunchActionOptionsFadeToBlackTransition (4)
+        id action = ((id (*)(id, SEL, id, NSUInteger, id))objc_msgSend)(actionCls,
+                                                                        @selector(actionWithReason:options:targetURL:),
+                                                                        @"uicache-respring",
+                                                                        (NSUInteger)5,
+                                                                        nil);
+        if (!action) {
+            fprintf(stderr, "oneios-ipa: could not build the respring action\n");
+            return 1;
+        }
+        ((void (*)(id, SEL, id, id))objc_msgSend)(service, @selector(sendActions:withResult:), [NSSet setWithObject:action], nil);
+        return 0;
+    }
+}
+
 static void usage(void) {
     fprintf(stderr,
             "usage:\n"
             "  oneios-ipa trust-reload\n"
             "  oneios-ipa install <path.ipa> [--strip-encrypted-plugins]\n"
             "  oneios-ipa sign-bundle <path/to/App.app> [--strip-encrypted-plugins]\n"
+            "  oneios-ipa register <path/to/App.app> [...]\n"
+            "  oneios-ipa unregister <path/to/App.app | bundleId>\n"
+            "  oneios-ipa mount-package-app <App.app basename>\n"
             "  oneios-ipa uninstall <bundleId>\n"
             "  oneios-ipa list\n"
+            "  oneios-ipa list-text\n"
+            "  oneios-ipa info <bundleId>\n"
+            "  oneios-ipa respring\n"
             "  oneios-ipa watch [--port 8098]\n");
 }
 
@@ -1478,6 +1566,21 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(cmd, "mount-package-app") == 0) {
+        if (argc != 3) { usage(); return 2; }
+        return mount_package_app(argv[2]);
+    }
+
+    if (strcmp(cmd, "register") == 0) {
+        if (argc < 3) { usage(); return 2; }
+        if (oneios_iparegister_apps((size_t)(argc - 2), argv + 2, err, sizeof(err)) != 0) {
+            fprintf(stderr, "oneios-ipa: register failed: %s\n", err);
+            return 1;
+        }
+        for (int i = 2; i < argc; ++i) printf("registered %s\n", argv[i]);
+        return 0;
+    }
+
     if (strcmp(cmd, "uninstall") == 0) {
         if (argc != 3) {
             usage();
@@ -1489,6 +1592,49 @@ int main(int argc, char **argv) {
         }
         printf("uninstalled %s\n", argv[2]);
         return 0;
+    }
+
+    if (strcmp(cmd, "unregister") == 0) {
+        if (argc != 3) {
+            usage();
+            return 2;
+        }
+        if (oneios_ipaunregister_app_path(argv[2], err, sizeof(err)) != 0) {
+            fprintf(stderr, "oneios-ipa: unregister failed: %s\n", err);
+            return 1;
+        }
+        printf("unregistered %s\n", argv[2]);
+        return 0;
+    }
+
+    if (strcmp(cmd, "list-text") == 0) {
+        char *text = oneios_ipalist_apps_text(err, sizeof(err));
+        if (!text) {
+            fprintf(stderr, "oneios-ipa: list failed: %s\n", err);
+            return 1;
+        }
+        fputs(text, stdout);
+        free(text);
+        return 0;
+    }
+
+    if (strcmp(cmd, "info") == 0) {
+        if (argc != 3) {
+            usage();
+            return 2;
+        }
+        char *text = oneios_ipainfo_app(argv[2], err, sizeof(err));
+        if (!text) {
+            fprintf(stderr, "oneios-ipa: info failed: %s\n", err);
+            return 1;
+        }
+        fputs(text, stdout);
+        free(text);
+        return 0;
+    }
+
+    if (strcmp(cmd, "respring") == 0) {
+        return respring_springboard();
     }
 
     if (strcmp(cmd, "list") == 0) {

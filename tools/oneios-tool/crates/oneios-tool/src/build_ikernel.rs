@@ -61,6 +61,7 @@ pub enum GpuPart {
     Driver,
     Bundle,
     BundleMac,
+    NativeMetal,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -73,6 +74,7 @@ pub enum GuestPart {
     UltraIsland,
     CameraZoom,
     OneiosApp,
+    Oneinstaller,
     Installer,
     Tests,
     Netbench,
@@ -104,10 +106,10 @@ pub struct Args {
     /// Leave a target out (repeatable)
     #[arg(long, value_enum)]
     skip: Vec<Target>,
-    /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac; default: iOS parts)
+    /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac,native-metal; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
@@ -749,6 +751,91 @@ fn validate_bundle(bundle: &Path) -> Result<()> {
     Ok(())
 }
 
+const NATIVEMETAL_BUNDLE: &str = "lib/guest/NativeAdrenoMetal.bundle";
+const NATIVEMETAL_RECORD: &str = "lib/guest/NativeAdrenoMetal.build.json";
+
+/// Verify that a staged runtime carries a verified UniXNU/NativeMetal bundle alongside Reims so
+/// users can switch freely between `ikernel-gpu-engine=reims` (default) and `nativemetal`.
+pub(crate) fn validate_nativemetal_bundle(stage: &Path) -> Result<()> {
+    let bundle = stage.join(NATIVEMETAL_BUNDLE);
+    let record = stage.join(NATIVEMETAL_RECORD);
+    for rel in ["NativeAdrenoMetal", "Info.plist", "oneios-target"] {
+        let path = bundle.join(rel);
+        if !path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Err(format!(
+                "--with-ikernel requires {} (build UniXNU/NativeMetal with `oneios-tool build guest metal` or `oneios-tool build ikernel gpu --gpu-parts native-metal`)",
+                path.display()
+            ));
+        }
+    }
+    if !record.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Err(format!("--with-ikernel requires {}", record.display()));
+    }
+    let root = oneios_json::read(&record.to_string_lossy())
+        .map_err(|e| format!("{}: invalid build record ({e})", record.display()))?;
+    let has_unixnu =
+        oneios_json::select(&root, "sources.UniXNU-NativeMetal").ok().is_some_and(|items| !items.is_empty());
+    let has_m2v = oneios_json::select(&root, "sources.metal2vulkan").ok().is_some_and(|items| !items.is_empty());
+    if !has_unixnu || has_m2v {
+        return Err(format!(
+            "--with-ikernel requires UniXNU/NativeMetal in {} (not legacy metal2vulkan)",
+            record.display()
+        ));
+    }
+    Ok(())
+}
+
+fn metal_dir_has_nativemetal() -> bool {
+    let Some(dir) = std::env::var_os("METAL_DIR").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let dir = PathBuf::from(dir);
+    let record = dir.join("NativeAdrenoMetal.build.json");
+    let bundle = dir.join("NativeAdrenoMetal.bundle");
+    if !bundle.join("NativeAdrenoMetal").is_file()
+        || !bundle.join("Info.plist").is_file()
+        || !bundle.join("oneios-target").is_file()
+        || !record.is_file()
+    {
+        return false;
+    }
+    let Ok(root) = oneios_json::read(&record.to_string_lossy()) else {
+        return false;
+    };
+    let has_unixnu =
+        oneios_json::select(&root, "sources.UniXNU-NativeMetal").ok().is_some_and(|items| !items.is_empty());
+    let has_m2v = oneios_json::select(&root, "sources.metal2vulkan").ok().is_some_and(|items| !items.is_empty());
+    has_unixnu && !has_m2v
+}
+
+fn stage_nativemetal_from_dir(dir: &Path, out: &Path) -> Result<()> {
+    let dest_bundle = out.join(NATIVEMETAL_BUNDLE);
+    let dest_record = out.join(NATIVEMETAL_RECORD);
+    if dest_bundle.join("NativeAdrenoMetal").is_file() && dest_record.is_file() {
+        return Ok(());
+    }
+    let candidates = [
+        (
+            dir.join("gpu/nativemetal/NativeAdrenoMetal.bundle"),
+            dir.join("gpu/nativemetal/NativeAdrenoMetal.build.json"),
+        ),
+        (dir.join(NATIVEMETAL_BUNDLE), dir.join(NATIVEMETAL_RECORD)),
+    ];
+    for (src_bundle, src_record) in candidates {
+        if !src_bundle.join("NativeAdrenoMetal").is_file() || !src_record.is_file() {
+            continue;
+        }
+        if dest_bundle.exists() && src_bundle.canonicalize().ok() == dest_bundle.canonicalize().ok() {
+            return Err("IKERNEL_DIR and runtime output must be different directories".into());
+        }
+        copy_bundle_dir(&src_bundle, &dest_bundle)?;
+        copy_into_place(&src_record, &dest_record, 0o644)?;
+        println!("build ikernel: {}", dest_bundle.display());
+        return validate_nativemetal_bundle(out);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_gpu_stack(stage: &Path) -> Result<()> {
     for (_, dest) in gpu_files() {
         let path = stage.join(dest);
@@ -825,6 +912,7 @@ fn stage_gpu_stack_from_dir(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         fs::set_permissions(&dest_record, fs::Permissions::from_mode(0o644))
             .map_err(|e| format!("{}: {e}", dest_record.display()))?;
     }
+    stage_nativemetal_from_dir(dir, out)?;
     validate_gpu_stack(out)
 }
 
@@ -940,15 +1028,11 @@ pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
     if let Some(dir) = std::env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()) {
         return stage_runtime_from_dir(root, Path::new(&dir), out);
     }
-    let ctx = Ctx::new(
-        root,
-        root.join("out/ikernel"),
-        jobs()?,
-        None,
-        vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle],
-        runtime_guest_parts(),
-        false,
-    );
+    let mut gpu_parts = vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle];
+    if !metal_dir_has_nativemetal() {
+        gpu_parts.push(GpuPart::NativeMetal);
+    }
+    let ctx = Ctx::new(root, root.join("out/ikernel"), jobs()?, None, gpu_parts, runtime_guest_parts(), false);
     for bin in ["ikernel", "ikernel-gpuhost"] {
         build_and_stage_port(&ctx, bin)?;
     }
@@ -1157,7 +1241,37 @@ fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 
 fn build_jailbreak(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     job::step("assemble opt-in rootless jailbreak bootstrap (Procursus + Sileo)");
-    let opts = crate::jailbreak::BuildOptions::default();
+    let store_dir = ctx.root.join("out/userland/store");
+    fs::create_dir_all(&store_dir).map_err(|e| format!("mkdir {}: {e}", store_dir.display()))?;
+    let ipa_tool = store_dir.join("oneios-ipa");
+    let store = ctx.root.join("userland/store");
+    let clang = ctx.root.join("scripts/ios/ios-clang");
+    let mut compile = Command::new(&clang);
+    compile
+        .current_dir(&ctx.root)
+        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-Iuserland/store"])
+        .arg(store.join("oneios_codesign_core.c"))
+        .arg(store.join("oneios_adhocsign.m"))
+        .arg(store.join("oneios_ipainstall.m"))
+        .arg(store.join("oneios_ipa.m"))
+        .args(["-framework", "Foundation", "-lz", "-o"])
+        .arg(&ipa_tool);
+    let status = compile.status().map_err(|e| format!("run {}: {e}", clang.display()))?;
+    if !status.success() {
+        return Err(format!("oneios-ipa compile failed: {status}"));
+    }
+    let entitlements = store.join("oneios-ipa.entitlements");
+    let status = Command::new("ldid")
+        .arg(format!("-S{}", entitlements.display()))
+        .arg("-Icom.oneios.ipa")
+        .arg(&ipa_tool)
+        .status()
+        .map_err(|e| format!("run ldid: {e}"))?;
+    if !status.success() {
+        return Err(format!("ldid failed to sign oneios-ipa: {status}"));
+    }
+    let mut opts = crate::jailbreak::BuildOptions::default();
+    opts.oneios_ipa = Some(ipa_tool);
     let manifest = crate::jailbreak::build_jailbreak_bundle(&ctx.root, &opts)?;
     let dir = ctx.root.join(crate::jailbreak::CACHE_REL_DIR);
     Ok(vec![dir.join(&manifest.archive_name), dir.join("manifest.json"), dir.join("manifest.txt")])

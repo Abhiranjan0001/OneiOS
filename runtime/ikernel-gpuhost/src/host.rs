@@ -271,13 +271,25 @@ pub struct HostConfig {
     pub trace_draws: bool,
     pub batch: bool,
     pub frame_hint: bool,
+    /// Guest virtual display mode in the orientation presented to iOS/macOS.
+    pub mode_width: u32,
+    pub mode_height: u32,
     /// Degrees clockwise the picture is turned in the scanout's window (0, 90, 270).
     pub scanout_turn: u32,
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        Self { verbose: false, trace: false, trace_draws: false, batch: true, frame_hint: true, scanout_turn: 0 }
+        Self {
+            verbose: false,
+            trace: false,
+            trace_draws: false,
+            batch: true,
+            frame_hint: true,
+            mode_width: 1170,
+            mode_height: 2532,
+            scanout_turn: 0,
+        }
     }
 }
 
@@ -1280,10 +1292,8 @@ impl Host {
         let mut config =
             RvgGraphicsDeviceConfig { callbacks: &cb, guest_arch: RVG_GUEST_ARCH_ARM64, ..Default::default() };
         if let Some(ref d) = display {
-            let (width, height) =
-                if self.config.scanout_turn == 0 { (d.width(), d.height()) } else { (d.height(), d.width()) };
-            window.mode_width = width as u16;
-            window.mode_height = height as u16;
+            window.mode_width = self.config.mode_width as u16;
+            window.mode_height = self.config.mode_height as u16;
             if let Some(set_win) = rvg.android_set_native_window {
                 unsafe { set_win(d.window()) };
             }
@@ -1846,7 +1856,7 @@ impl Host {
         }
         let Ok(blocks) = self.blocks_lock.try_lock() else { return false };
         let spare = blocks.free.last_key_value().map_or(0, |(_, n)| *n);
-        let alignment = offset & offset.wrapping_neg();
+        let alignment = offset.isolate_lowest_one();
         if spare < (RETURN_LIMIT * u64::from(RETURN_SLOTS + 1)).saturating_add(alignment) {
             return false;
         }

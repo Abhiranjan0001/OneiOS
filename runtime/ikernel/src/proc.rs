@@ -201,7 +201,10 @@ fn fork_guest() -> libc::pid_t {
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
     let gnss = crate::gnss::before_fork();
+    // Snapshot branch sites, RX permissions and their shared-cache pools together.
+    let patches = crate::loader::PacgaLockGuard::lock();
     let (child, saved_errno) = aio.fork();
+    drop(patches);
     gnss.after_fork(child == 0);
     drop(grants);
     drop(placement);
@@ -1803,6 +1806,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         }
         log_program(base_cstr);
     }
+    threads::select_process_tier(path_cstr.to_bytes());
     apply_ui_sched_tier(path_cstr.to_bytes());
 
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.
@@ -2298,23 +2302,15 @@ fn shed_under_pressure() {
 
     let mut total_kb: c_long = 0;
     let mut avail_kb: c_long = -1;
-    // SAFETY: standard fopen/fgets/fclose on /proc/meminfo with a local buffer.
-    unsafe {
-        let f = libc::fopen(c"/proc/meminfo".as_ptr(), c"r".as_ptr());
-        if !f.is_null() {
-            let mut line = [0u8; 128];
-            while !libc::fgets(line.as_mut_ptr().cast(), line.len() as c_int, f).is_null() {
-                let bytes = cbuf(&line).to_bytes();
-                if let Some(v) = parse_meminfo_kb(bytes, b"MemTotal:") {
-                    total_kb = v;
-                    continue;
-                }
-                if let Some(v) = parse_meminfo_kb(bytes, b"MemAvailable:") {
-                    avail_kb = v;
-                    break;
-                }
+    // Avoid holding the C FILE lock while launchd forks a child.
+    if let Ok(info) = std::fs::read("/proc/meminfo") {
+        for bytes in info.split(|b| *b == 10) {
+            if let Some(v) = parse_meminfo_kb(bytes, b"MemTotal:") {
+                total_kb = v;
+            } else if let Some(v) = parse_meminfo_kb(bytes, b"MemAvailable:") {
+                avail_kb = v;
+                break;
             }
-            libc::fclose(f);
         }
     }
     if total_kb <= 0 || avail_kb < 0 {
@@ -5257,7 +5253,6 @@ pub(crate) mod tests {
         fs::create_dir_all(&libexec).unwrap();
         path::set_root(&CString::new(root.as_os_str().as_encoded_bytes()).unwrap());
         let sock = base.join("gnss.sock");
-        crate::gnss::set_socket(&CString::new(sock.as_os_str().as_encoded_bytes()).unwrap());
 
         let stock = libexec.join("gpsd");
         let bridge = libexec.join("ikernel-gpsd");
@@ -5267,7 +5262,17 @@ pub(crate) mod tests {
         }
         let checked_exec_path = |path: &CStr| exec_target(path, None).map(|t| t.path);
         assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
+        crate::gnss::set_socket(&CString::new(sock.as_os_str().as_encoded_bytes()).unwrap());
+        assert!(!crate::gnss::is_available());
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
+        assert_eq!(crate::gnss::gpsd_exec_override(c"/other/gpsd"), None);
+        fs::set_permissions(&bridge, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
+        fs::set_permissions(&bridge, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::gnss::set_socket(c"");
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
         let _listener = UnixListener::bind(&sock).unwrap();
+        assert!(crate::gnss::is_available());
         assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
         fs::remove_file(stock).unwrap();
         assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));

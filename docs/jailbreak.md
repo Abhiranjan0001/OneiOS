@@ -40,9 +40,12 @@ OneiOS does not commit Procursus, Sileo, ElleKit, or Apple binaries to git. Once
 CLI downloads and verifies artifacts on demand into `out/ikernel-cache/jailbreak/`:
 
 ```sh
-# Download Procursus iphoneos-arm64 bootstrap + Sileo 2.5.1, verify SHA-256,
-# assemble jb.tar.gz with virtual dpkg packages and iOS 27 launchctl/uicache shims:
+# Download Procursus iphoneos-arm64 bootstrap + Sileo 2.5.1, build/sign the
+# LaunchServices helper, and assemble jb.tar.gz with virtual dpkg packages:
 oneios-tool build ikernel jailbreak
+
+# After returning to One UI, install the archive into the prepared iKernel guest root:
+oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbreak/jb.tar.gz
 
 # Or unpack a user-supplied archive safely into a local staging directory:
 oneios-tool phone ikernel jailbreak unpack --archive /path/to/jb.tar.gz --dest /path/to/root/private/var/jb
@@ -63,8 +66,72 @@ The pure-Rust tar extractor (`tools/oneios-tool/crates/oneios-tool/src/jailbreak
 - Validation of hardlink targets inside the destination root, with an atomic regular-file copy fallback when Android
   SELinux denies hard links
 - Stripping of setuid (`04000`) and setgid (`02000`) mode bits on extraction
+
+The bootstrap includes `oneios-ipa` and the OneiOS `uicache` shim; the installer app itself is not part of it —
+see OneInstaller below. `uicache` is a drop-in replacement for Procursus uikittools-ng's `uicache` (same options
+`-a -f -p -s -u -r -l -i -v -h`, same order of operations): `-p` mounts a `/var/jb/Applications` bundle
+read-only at `/Applications` through the root-only `/dev/oneios-appmount` endpoint when xnuhost asks for
+it, then every requested bundle is registered by forcing a LaunchServices rescan and verifying it is
+listed at its path; `-u` unregisters, `-a` registers everything under `/Applications` and
+`/var/jb/Applications`, `-l`/`-i` list and inspect, `-r` resprings. The original bundle stays under dpkg
+ownership. Verify on a booted guest with:
+
+```sh
+/var/jb/usr/bin/uicache -a
+```
+
+On iKernel with iOS 27.2.1 (24B156), TrollStore Lite itself was registered at boot. Installing Happ from
+inside TrollStore Lite returned error 181. Its helper created the app container, then LaunchServices
+rejected registration through the legacy `registerApplicationDictionary:` API. TrollStore Lite calls LaunchServices
+separately for its own IPA installs. The original Procursus `uikittools` 2.1.7 executable also references that API.
+The bootstrap build writes the OneiOS shim over the executable at `/var/jb/usr/bin/uicache`.
+
+Phone-proven on the S25 Ultra (SM-S938B, iOS 27.2.1 24B156) on 2026-12-23: the bootstrap's `uicache` shim
+mounted the installer and Sileo read-only at `/Applications` at boot, and an IPA installed from
+inside the installer completed (no error 181).
+
+Two source changes on top of upstream 2.1.1, both carried by the OneInstaller fork (next section):
+
+- `RootHelper/uicache.m`, `registerPath()`: replace the retired `registerApplicationDictionary:` call with
+  creating the app's MCM data container, forcing a LaunchServices rescan
+  (`_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:` — the mechanism `oneios-ipa register`
+  uses successfully on this build), and verifying the app is listed at its bundle path before reporting success.
+  This is what removes error 181 from TrollStore Lite's own IPA installs.
+- `RootHelper/devmode.m`: the iOS SDK stubs hide `xpc_connection_create_mach_service` (Apple marks it
+  macOS-only); resolve it with `dlsym(RTLD_DEFAULT, ...)` at runtime instead of linking it.
+
+Build the fork with Theos as described in the OneInstaller section below; its `trollstorehelper` carries
+the patched registration path.
+
 - Upgrade-safe preservation of user `Library/dpkg/status`, `Library/dpkg/info/*`, `etc/apt/sources.list*`,
   `etc/apt/sileo.list.d/*`, `etc/apt/trusted.gpg.d/*`, and `var/lib/apt/{lists,sileolists}/*`
+
+## OneInstaller (the TrollStore Lite fork, as a guest part)
+
+[OneInstaller](https://github.com/denis0001-dev/OneInstaller) is a fork of TrollStore Lite kept as a submodule at
+`userland/OneInstaller` and built like the OneiOS guest app. It carries the registration fix below plus the
+SwiftUI UI work (HIG sheets, glass install progress, simulated installs) and ships as the same bundle id
+`com.opa334.TrollStoreLite`, so installing it replaces the bootstrap's TrollStore Lite on the phone.
+
+Build (opt-in guest part, not in the default list; needs the jailbreak bootstrap first):
+
+```sh
+oneios-tool build ikernel jailbreak                                  # once, produces out/ikernel-cache/jailbreak/jb.tar.gz
+git submodule update --init userland/OneInstaller
+oneios-tool build ikernel guest --guest-parts oneinstaller           # -> out/ikernel/guest/Applications/OneInstaller.app
+```
+
+Install onto the phone without an image rebuild (refused while a session is open; accepts an `.app` bundle or
+an `.ipa`, whose `Payload/*.app` is unpacked):
+
+```sh
+oneios-tool phone ikernel install-guest-app out/ikernel/guest/Applications/OneInstaller.app
+oneios-tool phone switch                  # the boot-time com.oneios.uicache job registers it
+```
+
+The command copies the bundle into the staged root's `/var/jb/Applications` (replacing any existing
+`TrollStoreLite.app` when installing `OneInstaller.app`); registration happens at the next guest start, not
+at copy time. The bootstrap's patched `uicache` (see above) is what the app's own installs rely on.
 
 ## ElleKit Tweak Injection and Automatic SpringBoard Safe Mode
 

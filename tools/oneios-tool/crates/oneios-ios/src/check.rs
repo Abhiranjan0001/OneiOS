@@ -273,8 +273,10 @@ pub struct Options {
 
 /// The SDK's folder as scripts/ios/env.sh finds it.
 fn sdk_root(repo: &Path) -> Result<String> {
-    let env = repo.join("scripts/ios/env.sh");
+    let ios_dir = repo.join("scripts/ios");
+    let env = ios_dir.join("env.sh");
     let out = std::process::Command::new("sh")
+        .env("IOS_DIR", &ios_dir)
         .arg("-c")
         .arg(". \"$1\" && printf %s \"$IOS_SDK\"")
         .arg("sh")

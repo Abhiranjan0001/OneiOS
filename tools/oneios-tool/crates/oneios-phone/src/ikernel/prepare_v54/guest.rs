@@ -18,6 +18,8 @@ use std::process::Command;
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 pub(super) const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
 const LAUNCHD: &str = "System/Library/xpc/launchd.plist";
+const UICACHE: &str = "/var/jb/usr/bin/uicache";
+const UICACHE_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.uicache.plist";
 const STOCK: &str = "System/Library/xpc/launchd.plist.orig";
 const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
 const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
@@ -51,11 +53,158 @@ pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
     upgrade::matches_tree(stage, root, size, &hash)
 }
 
+const NATIVEMETAL_PUBLISH: &str = "System/Library/Extensions/NativeAdrenoMetal.publish";
+
 pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
     stamp: String,
     camera_zoom: bool,
     native_cellular_dual_sim_patch: Option<bool>,
+    jailbreak: bool,
+    nativemetal: bool,
+    synthesized_sums: bool,
+}
+
+fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
+    use oneios_fwprep::plistx::{b, dict, marshal_binary, s, strs, unmarshal};
+    let mut doc = unmarshal(&fs::read(cache)?).map_err(|e| anyhow::anyhow!("reading launchd.plist: {e}"))?;
+    let jobs = doc
+        .as_dictionary_mut()
+        .and_then(|d| d.get_mut("LaunchDaemons"))
+        .and_then(|v| v.as_dictionary_mut())
+        .context("missing LaunchDaemons")?;
+    let job = dict([
+        ("Label", s("com.oneios.uicache")),
+        ("ProgramArguments", strs(&[UICACHE, "-a"])),
+        ("UserName", s("mobile")),
+        ("RunAtLoad", b(true)),
+        ("ProcessType", s("Background")),
+        ("StandardErrorPath", s("/private/var/tmp/oneios-uicache.log")),
+        ("StandardOutPath", s("/private/var/tmp/oneios-uicache.log")),
+    ]);
+    if enabled {
+        if jobs.get(UICACHE_JOB) == Some(&job) {
+            return Ok(());
+        }
+        ensure!(
+            !jobs.contains_key(UICACHE_JOB)
+                || jobs
+                    .get(UICACHE_JOB)
+                    .and_then(|v| v.as_dictionary())
+                    .and_then(|d| d.get("Label"))
+                    .and_then(|v| v.as_string())
+                    == Some("com.oneios.uicache"),
+            "conflicting com.oneios.uicache launchd job"
+        );
+        jobs.insert(UICACHE_JOB.into(), job);
+    } else if jobs.get(UICACHE_JOB).is_some_and(|v| {
+        v.as_dictionary().and_then(|d| d.get("Label")).and_then(|v| v.as_string()) == Some("com.oneios.uicache")
+    }) {
+        jobs.remove(UICACHE_JOB);
+    } else {
+        return Ok(());
+    }
+    fs::write(cache, marshal_binary(&doc).map_err(|e| anyhow::anyhow!("writing launchd.plist: {e}"))?)?;
+    Ok(())
+}
+
+/// Locate the mandatory verified UniXNU/NativeMetal bundle in the staged runtime matching `os_build`
+/// (rejecting missing bundles or legacy `metal2vulkan` bundles so Reims and NativeMetal are both
+/// always staged and never conflated).
+fn require_nativemetal_bundle(runtime: &Path, os_build: &str) -> Result<PathBuf> {
+    let guest_root = runtime.join("lib/guest");
+    let candidates = [
+        (
+            guest_root.join(os_build).join("NativeAdrenoMetal.bundle"),
+            guest_root.join(os_build).join("NativeAdrenoMetal.build.json"),
+        ),
+        (guest_root.join("NativeAdrenoMetal.bundle"), guest_root.join("NativeAdrenoMetal.build.json")),
+    ];
+    for (bundle, record) in candidates {
+        if optional(&bundle)?.is_none() || optional(&record)?.is_none() {
+            continue;
+        }
+        let target_path = bundle.join("oneios-target");
+        let bin_path = bundle.join("NativeAdrenoMetal");
+        let plist_path = bundle.join("Info.plist");
+        if optional(&target_path)?.is_none() || optional(&bin_path)?.is_none() || optional(&plist_path)?.is_none() {
+            continue;
+        }
+        regular(&record)?;
+        regular(&target_path)?;
+        regular(&bin_path)?;
+        regular(&plist_path)?;
+        let target = fs::read_to_string(&target_path)?;
+        let target_build = target.trim().split_once(' ').map(|(_, b)| b).unwrap_or("");
+        if target_build != os_build {
+            continue;
+        }
+        let rec_bytes = fs::read(&record)?;
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&rec_bytes) else {
+            continue;
+        };
+        let sources = json.get("sources").and_then(|s| s.as_object());
+        let is_unixnu =
+            sources.is_some_and(|m| m.contains_key("UniXNU-NativeMetal") && !m.contains_key("metal2vulkan"));
+        if is_unixnu {
+            return Ok(bundle);
+        }
+    }
+    anyhow::bail!(
+        "UniXNU/NativeMetal bundle for {os_build} is missing or invalid in runtime. Update the OneiOS runtime"
+    )
+}
+
+/// Compute the `runtime.sha256` manifest text (`<sha256>  <rel>\n`, sorted) for every regular
+/// file inside `runtime_dir`. Refuses symlinks at `runtime_dir` or anywhere within it.
+pub fn compute_runtime_sha256(runtime_dir: &Path) -> Result<String> {
+    let meta = runtime_dir.symlink_metadata().with_context(|| runtime_dir.display().to_string())?;
+    ensure!(meta.is_dir(), "expected a runtime directory at {}", runtime_dir.display());
+    let canonical = runtime_dir.canonicalize().with_context(|| runtime_dir.display().to_string())?;
+    fn walk(top: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
+        let here = if rel.is_empty() { top.to_path_buf() } else { top.join(rel) };
+        for entry in fs::read_dir(&here).with_context(|| here.display().to_string())? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|n| anyhow::anyhow!("{}: non-UTF-8 runtime entry {n:?}", here.display()))?;
+            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            let kind = entry.file_type()?;
+            ensure!(!kind.is_symlink(), "refusing symlink in staged runtime: {path}");
+            if kind.is_dir() {
+                walk(top, &path, out)?;
+            } else if kind.is_file() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut rels = Vec::new();
+    walk(&canonical, "", &mut rels)?;
+    rels.sort();
+    ensure!(!rels.is_empty(), "staged runtime directory {} is empty", runtime_dir.display());
+    let mut sums = String::new();
+    for rel in rels {
+        let hash = oneios_common::sha256_file(canonical.join(&rel))?.1;
+        sums.push_str(&format!("{hash}  {rel}\n"));
+    }
+    Ok(sums)
+}
+
+/// Compute and atomically write `runtime.sha256` (mode 0600) for `runtime_dir` to `sha_path`.
+/// Used by `phone ikernel stage`, `phone gsi stage`, and Treble runtime staging so `prepare-v54`
+/// always has a verified manifest beside `runtime/`. Returns the written manifest text.
+pub fn write_runtime_sha256(runtime_dir: &Path, sha_path: &Path) -> Result<String> {
+    let sums = compute_runtime_sha256(runtime_dir)?;
+    let parent = sha_path.parent().context("runtime.sha256 path has no parent")?;
+    ensure!(parent.symlink_metadata()?.is_dir(), "expected a directory at {}", parent.display());
+    if let Some(m) = optional(sha_path)? {
+        ensure!(m.is_file(), "refusing non-regular file at {}", sha_path.display());
+    }
+    oneios_fwprep::util::write_file_atomic(sha_path, sums.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    fs::set_permissions(sha_path, Permissions::from_mode(0o600))?;
+    Ok(sums)
 }
 
 fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
@@ -97,11 +246,33 @@ impl Payload {
             let mode = if name == "reims-graphics" { 0o755 } else { 0o644 };
             files.push((bundle.join(name), format!("System/Library/Extensions/reims-graphics.bundle/{name}"), mode));
         }
+        let nm = require_nativemetal_bundle(&runtime, os_build)?;
+        let nativemetal = true;
+        files.push((
+            nm.join("Info.plist"),
+            "System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist".to_owned(),
+            0o644,
+        ));
+        files.push((
+            nm.join("NativeAdrenoMetal"),
+            "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal".to_owned(),
+            0o755,
+        ));
         let sums = stage.join("runtime.sha256");
-        regular(&sums)?;
-        let mut stamp = oneios_common::sha256_file(sums)?.1;
+        let (mut stamp, synthesized_sums) = if optional(&sums)?.is_some() {
+            regular(&sums)?;
+            (oneios_common::sha256_file(sums)?.1, false)
+        } else {
+            // Treble / GSI staging may omit stage/runtime.sha256; compute a deterministic
+            // manifest over the staged runtime directory without modifying the stage.
+            let computed = compute_runtime_sha256(&runtime)?;
+            (oneios_common::sha256_hex(computed.as_bytes()), true)
+        };
         // Regenerate V54 profiles that still advertise the iPhone recording array on the PCM bridge.
         stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam3-muted" } else { ":cam3" });
+        if nativemetal {
+            stamp.push_str(":nm");
+        }
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
@@ -109,13 +280,22 @@ impl Payload {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
-        Ok(Self { files, stamp, camera_zoom, native_cellular_dual_sim_patch })
+        let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
+        let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
+        Ok(Self { files, stamp, camera_zoom, native_cellular_dual_sim_patch, jailbreak, nativemetal, synthesized_sums })
     }
 
     fn runtime_sums(&self, stage: &Path) -> Result<String> {
         let path = stage.join("runtime.sha256");
-        regular(&path)?;
-        let sums = fs::read_to_string(path)?;
+        let sums = if optional(&path)?.is_some() {
+            regular(&path)?;
+            fs::read_to_string(path)?
+        } else if self.synthesized_sums {
+            compute_runtime_sha256(&stage.join("runtime"))?
+        } else {
+            regular(&path)?;
+            unreachable!()
+        };
         ensure!(
             self.stamp.split(':').next() == Some(oneios_common::sha256_hex(sums.as_bytes()).as_str()),
             "runtime changed during iOS preparation. Try again"
@@ -210,7 +390,10 @@ impl Payload {
         // A restored System tree can retain the stamp without the companion.
         // Legacy kits have no app members, so leave their manual installs alone.
         for (src, rel, mode) in &self.files {
-            if Path::new(rel).starts_with(pack::IKERNEL_APP) || rel == pack::IKERNEL_CAMERA_ZOOM {
+            if Path::new(rel).starts_with(pack::IKERNEL_APP)
+                || rel == pack::IKERNEL_CAMERA_ZOOM
+                || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+            {
                 let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
                 if !installed.is_file()
                     || installed.len() != regular(src)?
@@ -220,6 +403,9 @@ impl Payload {
                     return Ok(false);
                 }
             }
+        }
+        if self.nativemetal && optional(&root.join(NATIVEMETAL_PUBLISH))?.is_none() {
+            return Ok(false);
         }
         if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
             return Ok(false);
@@ -273,6 +459,12 @@ impl Payload {
             super::super::sync_native_cellular_for_host(config, super::super::current_s26_ultra_host_match())?;
         launchd::restore_pruned_jobs(&tmp, native_cellular).map_err(|e| anyhow::anyhow!("{e}"))?;
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let uicache = root.join(format!("private{UICACHE}"));
+        let uicache_enabled = self.jailbreak
+            && optional(&uicache)?.is_some_and(|m| {
+                m.is_file() && m.mode() & 0o111 != 0 && uicache.canonicalize().is_ok_and(|p| p == uicache)
+            });
+        configure_uicache(&tmp.join(LAUNCHD), uicache_enabled)?;
         let grid = tmp.join(pack::IKERNEL_ISLAND);
         let model = if grid.is_file() && super::super::session_flag(config, "ikernel-home-grid", true)? {
             Some(android_model()?)
@@ -285,7 +477,7 @@ impl Payload {
             installed: optional(&root.join(pack::IKERNEL_ISLAND))?.is_some(),
         };
         let layout = super::super::configure_island(&fs::read(&job)?, change)?;
-        if layout.is_none() || !model.as_deref().is_some_and(|m| m.starts_with("SM-S928")) {
+        if layout.is_none() || !model.as_deref().is_some_and(super::super::home_grid_model) {
             updates.retain(|(path, _)| *path != pack::IKERNEL_ISLAND);
         }
         if let Some(bytes) = layout {
@@ -321,6 +513,12 @@ impl Payload {
             Err(e) => eprintln!("iKernel: retaining current camera profile ({e})"),
         }
         updates.push((LAUNCHD, 0o644));
+        if self.nativemetal {
+            let marker = tmp.join(NATIVEMETAL_PUBLISH);
+            fs::create_dir_all(marker.parent().unwrap())?;
+            fs::write(&marker, b"1\n")?;
+            updates.push((NATIVEMETAL_PUBLISH, 0o644));
+        }
         updates.extend(companion_registration(root, &tmp, root, &tmp)?);
         fs::create_dir_all(tmp.join(STAMP).parent().unwrap())?;
         fs::write(tmp.join(STAMP), &self.stamp)?;
@@ -421,11 +619,28 @@ fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32
 }
 
 pub(super) fn android_model() -> Result<String> {
-    let prop = Command::new("/system/bin/getprop").arg("ro.product.model").output()?;
-    ensure!(prop.status.success(), "model unavailable");
-    let model = std::str::from_utf8(&prop.stdout)?.trim();
-    ensure!(!model.is_empty(), "model unavailable");
-    Ok(model.to_owned())
+    for prop_name in ["ro.product.model", "ro.product.vendor.model", "ro.product.odm.model", "ro.product.device"] {
+        match Command::new("/system/bin/getprop").arg(prop_name).output() {
+            Ok(prop) if prop.status.success() => {
+                let model = std::str::from_utf8(&prop.stdout)?.trim();
+                if !model.is_empty() {
+                    return Ok(model.to_owned());
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(model) = std::env::var("ONEIOS_HOST_MODEL") {
+                    let trimmed = model.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed.to_owned());
+                    }
+                }
+                return Ok("treble-gsi".to_owned());
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok("treble-gsi".to_owned())
 }
 
 fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result<()> {
@@ -646,6 +861,20 @@ mod tests {
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
             member(stage, &format!("runtime/lib/guest/reims-graphics.bundle/{name}"), b"guest");
         }
+        for (dir, build) in [("runtime/lib/guest", "24B156"), ("runtime/lib/guest/24C69", "24C69")] {
+            member(stage, &format!("{dir}/NativeAdrenoMetal.bundle/Info.plist"), b"plist");
+            member(stage, &format!("{dir}/NativeAdrenoMetal.bundle/NativeAdrenoMetal"), b"macho");
+            member(
+                stage,
+                &format!("{dir}/NativeAdrenoMetal.bundle/oneios-target"),
+                format!("iPhone18,2 {build}\n").as_bytes(),
+            );
+            member(
+                stage,
+                &format!("{dir}/NativeAdrenoMetal.build.json"),
+                br#"{"sources":{"UniXNU-NativeMetal":"24d15979","mesa-unixnu":"85fda3b3"}}"#,
+            );
+        }
         fs::write(stage.join("runtime.sha256"), b"test").unwrap();
         guest
     }
@@ -682,6 +911,14 @@ mod tests {
         for build in ["24B156", "24C69"] {
             let payload = Payload::load(&stage, "", "SM-S928B", build).unwrap();
             assert!(payload.stamp.contains(":cam3"));
+            assert!(payload.nativemetal && payload.stamp.contains(":nm"));
+            member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+            fs::set_permissions(
+                root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+                Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            member(&root, NATIVEMETAL_PUBLISH, b"1\n");
             member(&root, STAMP, payload.stamp.replace(":cam3", ":cam2").as_bytes());
             assert!(!payload.current(&root).unwrap());
             member(&root, STAMP, payload.stamp.as_bytes());
@@ -727,6 +964,13 @@ mod tests {
         let root = stage.join("root");
         fs::create_dir(&root).unwrap();
         member(&root, STAMP, supported.stamp.as_bytes());
+        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+        fs::set_permissions(
+            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+            Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
         assert!(!supported.current(&root).unwrap());
         member(&root, camera_zoom_rel, b"camera zoom shim");
         fs::set_permissions(root.join(camera_zoom_rel), Permissions::from_mode(0o755)).unwrap();
@@ -736,6 +980,37 @@ mod tests {
         fs::remove_file(guest.join(camera_zoom_rel)).unwrap();
         assert!(Payload::load(&stage, "", "SM-S948B", "24B156").is_err());
         assert!(!Payload::load(&stage, "", "SM-S928B", "24B156").unwrap().camera_zoom);
+    }
+
+    #[test]
+    fn nativemetal_bundle_is_mandatory_and_must_be_verified_unixnu_matching_build() {
+        let (stage, _guard) = super::super::tests::fixture();
+        legacy_kit(&stage);
+
+        // Verified UniXNU-NativeMetal bundle for 24B156 is staged alongside reims-graphics.bundle.
+        let matched = Payload::load(&stage, "", "SM-S928B", "24B156").unwrap();
+        assert!(matched.nativemetal);
+        assert!(matched.stamp.contains(":nm"));
+        assert!(matched
+            .files
+            .iter()
+            .any(|(_, rel, mode)| rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+                && *mode == 0o755));
+
+        // Missing build target is refused.
+        assert!(Payload::load(&stage, "", "SM-S928B", "24A446").is_err());
+
+        // Legacy metal2vulkan NativeAdrenoMetal.bundle is refused (never installed as NativeMetal).
+        member(
+            &stage,
+            "runtime/lib/guest/NativeAdrenoMetal.build.json",
+            br#"{"sources":{"metal2vulkan":"abc","NativeMetal":"def"}}"#,
+        );
+        assert!(Payload::load(&stage, "", "SM-S928B", "24B156").is_err());
+
+        // Missing NativeAdrenoMetal.bundle altogether is refused.
+        fs::remove_dir_all(stage.join("runtime/lib/guest/NativeAdrenoMetal.bundle")).unwrap();
+        assert!(Payload::load(&stage, "", "SM-S928B", "24B156").is_err());
     }
 
     #[test]
@@ -804,6 +1079,13 @@ mod tests {
         let root = stage.join("root");
         fs::create_dir(&root).unwrap();
         member(&root, STAMP, payload.stamp.as_bytes());
+        member(&root, "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"macho");
+        fs::set_permissions(
+            root.join("System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"),
+            Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        member(&root, NATIVEMETAL_PUBLISH, b"1\n");
         assert!(legacy.current(&root).unwrap());
         assert!(!payload.current(&root).unwrap());
         for (rel, mode) in pack::IKERNEL_APP_FILES {
@@ -938,6 +1220,9 @@ mod tests {
             stamp: "installed".into(),
             camera_zoom: false,
             native_cellular_dual_sim_patch: None,
+            jailbreak: false,
+            nativemetal: false,
+            synthesized_sums: false,
         };
         assert!(!payload.current(&root).unwrap());
         publish(work, &root, &[(AIRPLAY_PREFS, 0o600), (STAMP, 0o600)], &[]).unwrap();
@@ -946,5 +1231,40 @@ mod tests {
         assert!(payload.current(&root).unwrap());
         payload.stamp = "upgrade".into();
         assert!(!payload.current(&root).unwrap());
+    }
+
+    #[test]
+    fn write_runtime_sha256_and_absent_sums_fallback_work_cleanly_for_treble() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let _guest = legacy_kit(&stage);
+        let sums_path = stage.join("runtime.sha256");
+        fs::remove_file(&sums_path).unwrap();
+
+        // Without runtime.sha256 (Treble / GSI stage), Payload::load synthesizes a deterministic
+        // manifest over stage/runtime/ without modifying disk and still detects mid-run tampering.
+        let payload = Payload::load(&stage, "", "Pixel 9 Pro", "24C69").unwrap();
+        assert!(payload.synthesized_sums);
+        assert!(!sums_path.exists());
+        let sums = payload.runtime_sums(&stage).unwrap();
+        assert!(sums.contains("  lib/guest/reims-graphics.bundle/reims-graphics\n"));
+
+        // Modifying a runtime file after load is caught even without runtime.sha256 on disk.
+        let bundle_bin = stage.join("runtime/lib/guest/reims-graphics.bundle/reims-graphics");
+        let saved = fs::read(&bundle_bin).unwrap();
+        fs::write(&bundle_bin, b"tampered").unwrap();
+        assert!(payload.runtime_sums(&stage).unwrap_err().to_string().contains("runtime changed"));
+        fs::write(&bundle_bin, &saved).unwrap();
+
+        // write_runtime_sha256 produces the exact same manifest at mode 0600.
+        let written = write_runtime_sha256(&stage.join("runtime"), &sums_path).unwrap();
+        assert_eq!(written, sums);
+        assert_eq!(fs::metadata(&sums_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let from_file = Payload::load(&stage, "", "Pixel 9 Pro", "24C69").unwrap();
+        assert!(!from_file.synthesized_sums);
+        assert_eq!(from_file.stamp, payload.stamp);
+
+        // Symlinks inside runtime/ are rejected.
+        symlink(stage.join("runtime/bin/ikernel"), stage.join("runtime/bad-link")).unwrap();
+        assert!(compute_runtime_sha256(&stage.join("runtime")).unwrap_err().to_string().contains("symlink"));
     }
 }

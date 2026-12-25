@@ -298,6 +298,24 @@ fn locals() -> &'static mut BTreeMap<u32, Local> {
     unsafe { &mut *g_local.get() }
 }
 
+/// Maps a guest address range `[addr, addr + bytes)` inside a live `surface_ram`-backed IOSurface
+/// mapping back to its byte offset inside the shared `surface_ram` file (used by the opt-in
+/// NativeMetal KGSL backend for zero-copy `udmabuf` imports).
+pub fn find_ram_range(addr: u64, bytes: u64) -> Option<u64> {
+    let end = addr.checked_add(bytes)?;
+    let _hold = local_hold();
+    for l in locals().values() {
+        if !l.in_ram {
+            continue;
+        }
+        let l_end = l.addr.checked_add(l.len)?;
+        if addr >= l.addr && end <= l_end {
+            return l.ram_at.checked_add(addr - l.addr);
+        }
+    }
+    None
+}
+
 fn file_of(id: u32, out: &mut [u8]) {
     // SAFETY: a NUL-terminated format and C arguments, into out's bytes.
     unsafe {

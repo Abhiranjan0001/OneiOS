@@ -1263,11 +1263,13 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
 - **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, `refs_key` (the
   pinned `virglrenderer` + `XnuPrelink` commits for reference caching), and the per-pool runner split (`fast_runner`,
   `shard_a_runner`, `shard_b_runner`, `linux_runner`, `heavy_runner`, `reims_runner`) via
-  `.github/scripts/select-linux-runner.sh`. GitHub-hosted `ubuntu-24.04` slots are filled first (up to
-  `ONEIOS_GH_CONCURRENCY_LIMIT`, default `18`, or until `ONEIOS_GH_QUEUED_THRESHOLD`, default `4`, GitHub-hosted jobs
-  are queued), and any remaining owner Linux job pools in the same run spill onto the self-hosted ARC scale set
-  `vars.ONEIOS_LINUX_IOS_RUNNER` so GitHub-hosted and ARC run in parallel (`ONEIOS_PREFER_ARC=true` routes all owner
-  pools except Docker-requiring `gunyah-host` to ARC; external/fork PRs always stay 100% on `ubuntu-24.04`). For a pull
+  `.github/scripts/select-linux-runner.sh`. GitHub-hosted `ubuntu-24.04` slots are used first while open headroom
+  exists (below `ONEIOS_GH_CONCURRENCY_LIMIT`, default `16`, and `ONEIOS_GH_QUEUED_THRESHOLD`, default `4`); once
+  GitHub is busy, pools are balanced proportionally across GitHub-hosted (`ONEIOS_GH_CAPACITY`, default `20`) and the
+  self-hosted ARC scale set (`vars.ONEIOS_LINUX_IOS_RUNNER`, `ONEIOS_ARC_CAPACITY`, default `8`) so neither pool sits
+  idle while the other builds a backlog (owner `reims` uses ARC for instant 30s `xcode-27` -> Linux `clang-23`/`ld64`
+  fallback; `ONEIOS_PREFER_ARC=true` routes all owner pools except Docker-requiring `gunyah-host` to ARC; external/fork
+  PRs always stay 100% on `ubuntu-24.04`). For a pull
   request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
   changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
@@ -1281,12 +1283,14 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   with a 30-second runner-acquisition timeout. If `xcode-27` acquires the job within 30 seconds and succeeds, the Rust
   builder uses Xcode to compile the native guest and signs the Mach-O ad hoc; the job checks `CFBundleExecutable`,
   arm64e and the wire marker, runs `codesign --verify` on a standalone copy, and forwards `ikernel-reims` and
-  `ikernel-guest` (plus `guest_toolchain` for main cache seeding). On `main`, the `xcode-27` job also seeds
-  `iPhoneOS*.sdk` into private GitHub Actions cache (`ci-ios-sdk-v1-<sdk_build>`) so subsequent runs can fall back to
+  `ikernel-guest` (plus `guest_toolchain` for main cache seeding). On `main`, both the `xcode-27` job and
+  trusted Linux `reims` fallback runs seed `iPhoneOS*.sdk` (with the CoreAudio HAL headers) into private GitHub Actions
+  cache (`ci-ios-sdk-v2-<sdk_build>` using the OS-independent `.ci-ios-sdk` path and `enableCrossOsArchive: true`) and
+  seed `ci-ios-toolchain-ld64-v2-*` so subsequent runs (including approved fork PRs on `ubuntu-24.04`) can fall back to
   Linux cross-compilation without ever committing SDK files to git, uploading them as workflow artifacts, or shipping
   them in releases.
   If `xcode-27` does not acquire the job within 30 seconds and a Linux iPhoneOS SDK is available (from the private
-  `ci-ios-sdk-v1-*` Actions cache, `xtool` on a self-hosted Linux runner, `vars.ONEIOS_IOS_SDK_DIR`, or private
+  `ci-ios-sdk-v2-*` Actions cache, `xtool` on a self-hosted Linux runner, `vars.ONEIOS_IOS_SDK_DIR`, or private
   `secrets.ONEIOS_IOS_SDK_URL`), the queued macOS run is cancelled immediately and `reims` falls back directly on Linux
   (if no SDK is cached or configured yet, it waits for `xcode-27` once to seed the cache). Fork and non-owner PRs never
   schedule onto a self-hosted `ONEIOS_LINUX_IOS_RUNNER` (they stay on GitHub-hosted `ubuntu-24.04`). On Linux it reuses
@@ -1385,7 +1389,8 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   two slow root-script test classes; each checks Gradle's results for exactly its assigned tests, failing
   on missing, repeated, failed or unexpectedly skipped cases. The same three fixture-gated integrations may
   skip when their real tool or firmware profile is absent. The main Linux APK build still runs every other unit test,
-  builds and verifies the APK, and publishes only if the combined APK verdict passes.
+  builds and verifies the APK, and publishes only if the combined APK verdict passes. Each shard installs any missing
+  `mksh`, `busybox` or `nodejs` (the shard list and verify step run under Node) so it also runs on the ARC image.
 - **apk-macos**: select `macos_apk_tests` when manually dispatching an APK build to investigate host
   compatibility. It is not part of normal PR/push CI and does not change the Reims Mac build.
 

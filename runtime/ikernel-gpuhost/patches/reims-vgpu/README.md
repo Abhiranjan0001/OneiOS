@@ -23,7 +23,11 @@ with `oneios-tool build ikernel gpuhost gpu --gpu-parts sources,lib`.
 | [0010](https://github.com/akshaynexus/OneiOS/commit/217a6cfc) | Reims implements Main10 sampling and checks Metal's recorded bounds. The remaining local patch requires exactly two planes for format 505 and tests full-range BT.709 and malformed surfaces. |
 | [0020](https://github.com/akshaynexus/OneiOS/commit/e3f99e25) | Reims already uses 64-bit allocation IDs throughout the pool and fault records, including an atomic 64-bit test allocator. It also uses the surface constructor and staging-region counters. |
 
-Patches 0003 and 0013 retain KMS refresh and the per-draw transfer tag. Patches 0006 and
+Patches 0003 and 0013 retain KMS refresh and the per-draw transfer tag. Patch
+[0002](0002-ios-withhold-xr10-from-render-server.patch) withholds `supportsExtendedXR10Formats`
+only from `backboardd` (keeping the render server off two-plane XR10 blends on Turnip while
+allowing `Weather`, poster extensions, and other apps to use supported XR10 formats; host-tested
+only, not phone-booted). Patches 0006 and
 0007 preserve the guest queue count and the host's extra command-buffer slots for all priority
 classes. Upstream thread initialization runs before OneiOS assigns `rgfx-*` names and CFS
 priorities to Android control, queue and lane workers. The frame scheduler uses those names to

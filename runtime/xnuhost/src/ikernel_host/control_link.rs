@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use onebridges::battery::Units;
 use onebridges::thermal::{
     cpu_list, cpu_ticks, decide as thermal_decide, level_name as thermal_level_name, Limits as ThermalLimits,
-    Sensors as ThermalSensors, UNKNOWN as THERMAL_UNKNOWN,
+    Sensors as ThermalSensors, TrebleZones, UNKNOWN as THERMAL_UNKNOWN,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -185,6 +185,9 @@ struct HostSample {
     policies: Vec<Policy>,
     /// Lazily probed only when no `ThermalAlsLink` reporter supplies thermal readings.
     thermal_sensors: Option<Option<ThermalSensors>>,
+    /// Lazily probed Treble thermal zones fallback when `thermal_sensors` is absent.
+    treble_zones: Option<Option<TrebleZones>>,
+    battery_supply: String,
     thermal_state: Option<&'static str>,
     soc_c: Option<f64>,
     case_c: Option<f64>,
@@ -242,6 +245,13 @@ impl HostSample {
         }
         policies.sort_unstable_by_key(|policy| policy.cpus[0]);
         let gpu_max = number::<u64>(&root.join("sys/class/kgsl/kgsl-3d0/max_gpuclk")).map(|hz| hz / 1_000_000);
+        let battery_supply = if root.join("sys/class/power_supply/battery/capacity").is_file() {
+            "battery".to_owned()
+        } else {
+            onebridges::hw::treble::discover_power_supplies(&root.join("sys/class/power_supply"))
+                .battery
+                .unwrap_or_else(|| "battery".to_owned())
+        };
         Self {
             last: None,
             ticks: Vec::new(),
@@ -251,6 +261,8 @@ impl HostSample {
             memory: Memory::default(),
             policies,
             thermal_sensors: None,
+            treble_zones: None,
+            battery_supply,
             thermal_state: None,
             soc_c: None,
             case_c: None,
@@ -304,14 +316,19 @@ impl HostSample {
             .and_then(|s| s.split_whitespace().next()?.trim_end_matches('%').parse::<u32>().ok())
             .filter(|&percent| percent <= 100)
             .map(f64::from);
-        let battery = root.join("sys/class/power_supply/battery");
+        let battery = root.join("sys/class/power_supply").join(&self.battery_supply);
         self.battery_pct = number::<u32>(&battery.join("capacity")).filter(|&pct| pct <= 100);
         self.battery_ma = number::<i64>(&battery.join("current_now")).map(|value| self.battery_units.current_ma(value));
         if read_thermal {
             let thermal_root = if root == Path::new("/") { "" } else { root.to_str().unwrap_or("") };
             let sensors = self.thermal_sensors.get_or_insert_with(|| ThermalSensors::find(thermal_root));
-            if let Some(sensors) = sensors.as_ref() {
-                let raw = sensors.read();
+            let raw_opt = if let Some(sensors) = sensors.as_ref() {
+                Some(sensors.read())
+            } else {
+                let zones = self.treble_zones.get_or_insert_with(|| TrebleZones::find(thermal_root));
+                zones.as_ref().map(|tz| tz.read().0)
+            };
+            if let Some(raw) = raw_opt {
                 let temp = |v: i32| (v != THERMAL_UNKNOWN).then(|| f64::from(v) / 10.0);
                 self.soc_c = temp(raw.soc);
                 self.case_c = temp(raw.skin);
@@ -1384,6 +1401,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
+    /// `telemetry.json` carries the process-wide pen button state (`pen_link` statics). Tests that change it or
+    /// assert that telemetry stays byte-identical hold this lock so parallel test threads cannot race.
+    static PEN_BUTTON_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn pen_button_state() -> std::sync::MutexGuard<'static, ()> {
+        PEN_BUTTON_STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn sha256_vectors() {
         assert_eq!(sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -1595,6 +1620,7 @@ mod tests {
 
     #[test]
     fn pen_button_request_sets_mapping_and_publishes_it() {
+        let _pen = pen_button_state();
         let fixture = Fixture::new();
         let _link = fixture.start(None);
 
@@ -2030,6 +2056,7 @@ mod tests {
 
     #[test]
     fn control_link_skips_duplicate_thermal_reads_and_unchanged_telemetry_writes() {
+        let _pen = pen_button_state();
         let fixture = Fixture::new();
         let tz0 = fixture.0.join("sys/class/thermal/thermal_zone0");
         fs::create_dir_all(&tz0).unwrap();
@@ -2053,5 +2080,34 @@ mod tests {
         link.reporter().report(|r| r.display.fps = Some(119.4));
         link.stop();
         assert_eq!(fs::metadata(&telemetry).unwrap().ino(), first_ino);
+    }
+
+    #[test]
+    fn host_sample_falls_back_to_treble_zones_and_power_supply() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let tz0 = root.join("sys/class/thermal/thermal_zone0");
+        let tz1 = root.join("sys/class/thermal/thermal_zone1");
+        let bat = root.join("sys/class/power_supply/mtk-gauge");
+        for dir in [&tz0, &tz1, &bat] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(tz0.join("type"), "BIG\n").unwrap();
+        fs::write(tz0.join("temp"), "62000\n").unwrap();
+        fs::write(tz1.join("type"), "virtual-skin\n").unwrap();
+        fs::write(tz1.join("temp"), "40500\n").unwrap();
+        fs::write(bat.join("type"), "Battery\n").unwrap();
+        fs::write(bat.join("capacity"), "84\n").unwrap();
+        fs::write(bat.join("current_now"), "-500000\n").unwrap();
+        fs::write(bat.join("temp"), "335\n").unwrap();
+
+        let mut host = HostSample::new(root);
+        host.refresh(root, Instant::now(), 4);
+        assert_eq!(host.soc_c, Some(62.0));
+        assert_eq!(host.case_c, Some(40.5));
+        assert_eq!(host.battery_c, Some(33.5));
+        assert_eq!(host.battery_pct, Some(84));
+        assert_eq!(host.battery_ma, Some(-500));
+        assert_eq!(host.thermal_state, Some("light"));
     }
 }

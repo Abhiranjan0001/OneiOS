@@ -538,6 +538,65 @@ fn sync_svm_to_guest_range(
     (copied, scanned, inv_us, dl_us)
 }
 
+/// What each context's submits scan, summed over 10 s: the `scan-diag` line. `sync-diag` gives the total; this names
+/// the contexts and the largest BOs behind it.
+struct ScanAcc {
+    submits: u64,
+    up: (u64, u64),
+    dl: (u64, u64),
+    big: Vec<(u64, u32, u8)>,
+}
+
+static SCAN_ACC: std::sync::Mutex<Option<(u64, std::collections::HashMap<String, ScanAcc>)>> =
+    std::sync::Mutex::new(None);
+
+fn scan_diag(ctx: &str, up: (u64, u64), dl: (u64, u64), big: &mut Vec<(u64, u32, u8)>) -> Option<Vec<String>> {
+    let now = now_us();
+    let mut guard = SCAN_ACC.lock().ok()?;
+    let (since, map) = guard.get_or_insert_with(|| (now, std::collections::HashMap::new()));
+    let acc =
+        map.entry(ctx.to_owned()).or_insert_with(|| ScanAcc { submits: 0, up: (0, 0), dl: (0, 0), big: Vec::new() });
+    acc.submits += 1;
+    acc.up.0 += up.0;
+    acc.up.1 += up.1;
+    acc.dl.0 += dl.0;
+    acc.dl.1 += dl.1;
+    big.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    big.truncate(4);
+    acc.big = std::mem::take(big);
+    if now.saturating_sub(*since) < 10_000_000 {
+        return None;
+    }
+    let secs = now.saturating_sub(*since) / 1_000_000;
+    *since = now;
+    let mut lines = Vec::new();
+    for (name, a) in map.drain() {
+        if a.submits == 0 {
+            continue;
+        }
+        let mut line = format!(
+            "gpu: kgsl-svm: scan-diag: {secs} s: {name}: submits {}, per submit: upload-scan {} BOs {} MiB, download-scan {} BOs {} MiB; biggest:",
+            a.submits,
+            a.up.1 / a.submits,
+            (a.up.0 / a.submits) >> 20,
+            a.dl.1 / a.submits,
+            (a.dl.0 / a.submits) >> 20
+        );
+        for (sz, res, fl) in &a.big {
+            line.push_str(&format!(
+                " res {res} {} KiB{}{}{}{};",
+                sz >> 10,
+                if fl & 1 != 0 { " up" } else { "" },
+                if fl & 2 != 0 { " dl" } else { "" },
+                if fl & 4 != 0 { " cmd" } else { "" },
+                if fl & 8 != 0 { " shared" } else { "" }
+            ));
+        }
+        lines.push(line);
+    }
+    Some(lines)
+}
+
 // ---- Persistent 4-thread SyncPool ------------------------------------------------------------------------------------
 #[derive(Clone, Copy)]
 struct SyncSlice {
@@ -2642,6 +2701,9 @@ impl KgslSvm {
             let mut uploads = Vec::with_capacity(c.objects.len());
             let mut write_bos = Vec::with_capacity(c.objects.len());
             let mut keep_alive = Vec::with_capacity(c.objects.len());
+            let mut scan_up = (0u64, 0u64);
+            let mut scan_dl = (0u64, 0u64);
+            let mut scan_big: Vec<(u64, u32, u8)> = Vec::new();
 
             for (&res_id, bo) in c.objects.iter_mut() {
                 let Some(svm) = bo.svm.clone() else { continue };
@@ -2661,16 +2723,32 @@ impl KgslSvm {
                 let ResKind::Guest { entries, .. } = &r.kind else { continue };
 
                 let needs_sync = bo.mappable || r.shared || is_cmd_bo;
+                let scan_sz = svm.size;
+                let mut scan_flags = (u8::from(is_cmd_bo) << 2) | (u8::from(r.shared) << 3);
                 if needs_sync {
                     let force_full = !bo.uploaded_once && !svm.use_writeback;
                     uploads.push(UploadBo { svm: svm.clone(), entries: entries.clone(), force_full });
                     bo.uploaded_once = true;
+                    scan_up.0 += scan_sz;
+                    scan_up.1 += 1;
+                    scan_flags |= 1;
                 }
                 if (bo.mappable || r.shared) && !bo.gpu_readonly {
                     write_bos.push(DownloadBo { svm, entries: entries.clone(), life: bo.life.clone() });
+                    scan_dl.0 += scan_sz;
+                    scan_dl.1 += 1;
+                    scan_flags |= 2;
+                }
+                if scan_flags & 3 != 0 && scan_sz >= (1 << 20) {
+                    scan_big.push((scan_sz, res_id, scan_flags));
                 }
             }
 
+            if let Some(lines) = scan_diag(&c.name, scan_up, scan_dl, &mut scan_big) {
+                for line in lines {
+                    (self.log)(1, &line);
+                }
+            }
             (ring_idx, c.report_resets, kcmds, uploads, write_bos, keep_alive)
         };
 

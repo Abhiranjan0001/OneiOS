@@ -350,12 +350,42 @@ fn read_i32_sysfs(path: &str) -> Option<i32> {
     String::from_utf8_lossy(&raw).trim().parse::<i32>().ok()
 }
 
-fn enclosure_sample() -> ThermalSample {
-    ThermalSample {
-        case_deci_c: CASE_TEMP_PATHS.iter().find_map(|p| read_i32_sysfs(p)),
-        batt_deci_c: read_i32_sysfs(BATT_TEMP_PATH),
-        ..ThermalSample::default()
+fn cached_treble_zones() -> Option<&'static onebridges::thermal::TrebleZones> {
+    static ZONES: std::sync::OnceLock<Option<onebridges::thermal::TrebleZones>> = std::sync::OnceLock::new();
+    ZONES.get_or_init(|| onebridges::thermal::TrebleZones::find("")).as_ref()
+}
+
+fn enclosure_sample_in(root: &str, treble: Option<&onebridges::thermal::TrebleZones>) -> ThermalSample {
+    let join = |rel: &str| if root.is_empty() { rel.to_owned() } else { format!("{root}{rel}") };
+    let mut case_deci_c = CASE_TEMP_PATHS.iter().find_map(|p| read_i32_sysfs(&join(p)));
+    let mut batt_deci_c = read_i32_sysfs(&join(BATT_TEMP_PATH));
+    if case_deci_c.is_none() || batt_deci_c.is_none() {
+        if let Some(tz) = treble {
+            let (raw, _) = tz.read();
+            if case_deci_c.is_none() && raw.skin != onebridges::thermal::UNKNOWN {
+                case_deci_c = Some(raw.skin);
+            }
+            if batt_deci_c.is_none() && raw.battery != onebridges::thermal::UNKNOWN {
+                batt_deci_c = Some(raw.battery);
+            }
+        }
+        if batt_deci_c.is_none() {
+            let ps_dir = std::path::PathBuf::from(join("/sys/class/power_supply"));
+            if let Some(bat) = onebridges::hw::treble::discover_power_supplies(&ps_dir).battery {
+                batt_deci_c = read_i32_sysfs(&join(&format!("/sys/class/power_supply/{bat}/temp")));
+            }
+        }
     }
+    ThermalSample { case_deci_c, batt_deci_c, ..ThermalSample::default() }
+}
+
+fn enclosure_sample() -> ThermalSample {
+    let case_deci_c = CASE_TEMP_PATHS.iter().find_map(|p| read_i32_sysfs(p));
+    let batt_deci_c = read_i32_sysfs(BATT_TEMP_PATH);
+    if case_deci_c.is_some() && batt_deci_c.is_some() {
+        return ThermalSample { case_deci_c, batt_deci_c, ..ThermalSample::default() };
+    }
+    enclosure_sample_in("", cached_treble_zones())
 }
 
 struct RealSysfs {
@@ -1772,12 +1802,15 @@ impl UiClamp {
                         }
                     }
                 }
-                Err(e @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP)) => {
+                // A pre-uclamp sched_attr is only 48 bytes. On the Mi A3
+                // the kernel rejects a nonzero util_min with E2BIG. There
+                // is no point rescanning thousands of tasks every burst.
+                Err(err @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP | libc::ENOSYS)) => {
                     st.disabled = true;
                     self.last_scan_ns.store(u64::MAX, Ordering::Relaxed);
                     logi!(
-                        "ikernel: ui uclamp: refused (errno {}: unsupported or no CAP_SYS_NICE): off for this session",
-                        e
+                        "ikernel: ui uclamp: kernel refused utilization clamps (errno {}), keeping CFS nice priorities and GPU floor",
+                        err
                     );
                     return ControlFlow::Break(());
                 }
@@ -2618,6 +2651,18 @@ mod tests {
     }
 
     #[test]
+    fn no_repeated_ui_walk_when_legacy_kernel_rejects_utilization_fields() {
+        let (ui, _, sets) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0), t(101, SCHED_OTHER, -4, 0)], Some(libc::E2BIG));
+        ui.set(true, 1);
+        let attempts = sets.lock().unwrap().len();
+        assert!(ui.set(true, 2 * UI_REFRESH_NS).is_none());
+        assert_eq!(sets.lock().unwrap().len(), attempts);
+        let (transient, _, _) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], Some(libc::ESRCH));
+        transient.set(true, 1);
+        assert!(transient.set(true, 2 * UI_REFRESH_NS).is_some());
+    }
+
+    #[test]
     fn floor_changes_do_not_wait_for_the_thread_walk_or_unclamp() {
         struct OrderedSysfs(MockThreads);
         impl Sysfs for OrderedSysfs {
@@ -3208,5 +3253,28 @@ mod tests {
             // Drop must restore One UI's original min_pwrlevel (13) cleanly.
         }
         assert_eq!(*writes.0.lock().unwrap(), vec![1, 13, 1, 13]);
+    }
+
+    #[test]
+    fn enclosure_sample_falls_back_to_treble_zones_and_power_supply() {
+        let dir = std::env::temp_dir().join(format!("oneios-kgsl-treble-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tz = dir.join("sys/class/thermal/thermal_zone0");
+        let bat = dir.join("sys/class/power_supply/mtk-gauge");
+        std::fs::create_dir_all(&tz).unwrap();
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::write(tz.join("type"), "virtual-skin\n").unwrap();
+        std::fs::write(tz.join("temp"), "43500\n").unwrap();
+        std::fs::write(bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(bat.join("capacity"), "70\n").unwrap();
+        std::fs::write(bat.join("temp"), "365\n").unwrap();
+
+        let root = dir.display().to_string();
+        let treble = onebridges::thermal::TrebleZones::find(&root);
+        let sample = enclosure_sample_in(&root, treble.as_ref());
+        assert_eq!(sample.case_deci_c, Some(435));
+        assert_eq!(sample.batt_deci_c, Some(365));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

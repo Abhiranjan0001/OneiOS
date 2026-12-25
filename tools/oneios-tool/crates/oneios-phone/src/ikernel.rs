@@ -21,7 +21,9 @@
 //! - `diff PROGRAM [ARGS]`: `run` with the reference, then with the port; their logs compared on this computer.
 //! - `status`: what is staged, the root, the running processes.
 //! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
-//! - `bench --hz 120 --step 36`: drag with independent touch rate and distance per move.
+//! - `bench --hz 120 --step 36`: drag on the live runtime's touch axes. Use `--allow-treble` on a GSI.
+//! - `repair-setup-seed`: restore the install seed only for a stopped, migrated sentinel-only guest.
+//! - `companion`: locate the native app, optionally pin its icon or restore a saved layout while stopped.
 //! - `log`: the boot's (or a run's, or the root preparation's) log, through `phone log`'s reader.
 //!
 //! The rules (`adb.rs`'s and these): the phone is named (`--serial` or ANDROID_SERIAL; never the only one attached)
@@ -33,20 +35,25 @@
 
 use crate::adb::{last_lines, Adb};
 use crate::log;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use oneios_fwprep::data::{airplay_clock_default, replaykit_codec_default, AIRPLAY_PREFS, REPLAYKIT_PREFS};
 pub use oneios_fwprep::launchd::DNS_UDP_MARKER;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 mod backup;
+mod bench_input;
 mod clockcheck;
+mod companion;
 mod home;
 mod mercury_cache;
 mod netbench;
 mod prepare_macos;
 mod prepare_v54;
+mod setup_seed;
 mod transitions;
+
+pub use prepare_v54::guest::{compute_runtime_sha256, write_runtime_sha256};
 
 /// Where ikernel lives on the phone.
 pub const IK_DIR: &str = "/data/local/tmp/oneios/ikernel";
@@ -127,6 +134,12 @@ pub enum Command {
         #[arg(long, hide = true)]
         local: bool,
     },
+    /// Restore the install-time setup seed after first-boot migration left only its launch sentinel
+    RepairSetupSeed {
+        /// Allow a named Treble phone outside the default model list
+        #[arg(long)]
+        allow_treble: bool,
+    },
     /// Park takeover Mesa and Reims caches for a cold boot, or restore them after return.
     ColdGpuCache {
         /// Put the original caches back and retain the test caches separately.
@@ -143,6 +156,18 @@ pub enum Command {
     Home {
         #[arg(required = true, value_name = "BUNDLE_ID")]
         bundles: Vec<String>,
+    },
+    /// Locate OneiOS.app and its saved Home icon. No install or registration changes.
+    Companion {
+        /// While stopped, verify the installed system app against a built guest kit and pin its icon
+        #[arg(long, value_name = "GUEST_DIR", conflicts_with = "restore")]
+        pin: Option<PathBuf>,
+        /// While stopped, undo a pin if the affected layouts have not since changed
+        #[arg(long, value_name = "BACKUP")]
+        restore: Option<String>,
+        /// Allow a named Treble phone outside the default model list
+        #[arg(long)]
+        allow_treble: bool,
     },
     /// Save and verify the installed V54 runtime and guest update files before changing a stopped root
     Backup {
@@ -244,8 +269,23 @@ pub enum Command {
         /// The build's output folder
         #[arg(default_value = "out/ikernel")]
         dir: PathBuf,
+        /// Allow staging on any Project Treble / GSI Android device (bypassing the default SM-S928 model guard)
+        #[arg(long)]
+        allow_treble: bool,
     },
-    /// Prepare the native takeover root from an installed iPhone18,2 24B156 image, without switching
+    /// Install a verified rootless Procursus/Sileo archive and its included apps into the staged iKernel root.
+    InstallJailbreak {
+        /// Built `jb.tar.gz` from `oneios-tool build ikernel jailbreak`
+        #[arg(long)]
+        archive: PathBuf,
+    },
+    /// Copy a built guest app bundle into the staged root's /var/jb/Applications (no image rebuild; the
+    /// boot-time uicache job registers it on the next guest start).
+    InstallGuestApp {
+        /// Local .app bundle, e.g. out/ikernel/guest/Applications/OneInstaller.app
+        app: PathBuf,
+    },
+    /// Prepare the native takeover root from an installed iPhone18,2 image or directly from a 24C69 firmware directory
     PrepareV54 {
         /// Only check the existing root or prerequisites. No writes, downloads or guest execution.
         #[arg(long)]
@@ -256,6 +296,16 @@ pub enum Command {
         /// Work on this machine's OneiOS stage directly instead of using adb (used by the phone switch)
         #[arg(long, value_name = "STAGE")]
         local: Option<PathBuf>,
+        /// Local directory containing V54 firmware files (AEA archives, decrypted .dmg, or plain .img + DeviceTree)
+        /// for fresh first-time root preparation without a hosted image/manifest.json
+        #[arg(long, value_name = "DIR", conflicts_with = "repair")]
+        firmware: Option<PathBuf>,
+        /// Target iPhone18,2 Apple build identifier (defaults to 24C69 with --firmware; supports 24C69 and 24B156)
+        #[arg(long, value_name = "BUILD", conflicts_with = "repair", value_parser = prepare_v54::upgrade::build_arg)]
+        build: Option<String>,
+        /// Allow preparing on any Project Treble / GSI Android device (bypassing the default SM-S928 model guard)
+        #[arg(long)]
+        allow_treble: bool,
     },
     /// Make the standalone iPhone14,7 root: download iDroid's IPSW members there and run fwprep install (detached; follow
     /// it with `phone ikernel log --file prepare --follow`)
@@ -431,6 +481,9 @@ pub enum Command {
     /// Drive a true high-rate (default 120 Hz) continuous touch-drag benchmark on a live ikernel session with zero
     /// phone-side usleep forks, and report scanout FPS, delivery latency, KGSL clock, and temperatures
     Bench {
+        /// Permit a named Treble phone outside the Samsung model list. Still requires a live iKernel session.
+        #[arg(long)]
+        allow_treble: bool,
         /// Duration of the continuous oscillating drag in seconds (default 6)
         #[arg(long, default_value_t = 6)]
         seconds: u64,
@@ -544,8 +597,15 @@ fn ikernel_args(opts: &RunOpts) -> Result<String> {
 }
 
 /// The phone, named and checked: a serial given (never "the only one attached"), not denied, adb ready, root, the
-/// model one of ONEIOS_IKERNEL_MODELS (prefixes; default SM-S928).
+/// model one of ONEIOS_IKERNEL_MODELS (prefixes; default SM-S928; `*` matches any non-empty model).
 pub fn connect(serial: Option<&str>) -> Result<Adb> {
+    connect_with_treble(serial, false)
+}
+
+/// Like [`connect`], optionally bypassing the default `SM-S928` model guard when `allow_treble` is true
+/// (used by `phone gsi` and `phone ikernel --allow-treble`). Serial selection, `ONEIOS_ADB_DENY`, adb
+/// connectivity, and root are still enforced.
+pub fn connect_with_treble(serial: Option<&str>, allow_treble: bool) -> Result<Adb> {
     let wanted = serial
         .map(str::to_string)
         .or_else(|| std::env::var("ANDROID_SERIAL").ok().filter(|s| !s.trim().is_empty()))
@@ -561,21 +621,32 @@ pub fn connect(serial: Option<&str>) -> Result<Adb> {
     let model = adb.shell("getprop ro.product.model")?.out.trim().to_string();
     let models = std::env::var("ONEIOS_IKERNEL_MODELS").ok().filter(|m| !m.trim().is_empty());
     let models = models.as_deref().unwrap_or(DEFAULT_MODELS);
-    if !model_allowed(&model, models) {
-        bail!(
-            "{wanted} says it is \"{model}\", not one of {models} (ONEIOS_IKERNEL_MODELS names other models): nothing was done"
-        );
-    }
+    check_model_or_treble(&wanted, &model, models, allow_treble)?;
     Ok(adb)
 }
 
+/// Check whether `model` is permitted by `models` (`ONEIOS_IKERNEL_MODELS`, default `SM-S928`, or `*`
+/// for any non-empty model) or an explicit `allow_treble` opt-in for Project Treble / GSI devices.
+pub fn check_model_or_treble(serial: &str, model: &str, models: &str, allow_treble: bool) -> Result<()> {
+    if model.trim().is_empty() {
+        bail!("{serial} returned an empty ro.product.model: nothing was done");
+    }
+    if allow_treble || model_allowed(model, models) {
+        return Ok(());
+    }
+    bail!(
+        "{serial} says it is \"{model}\", not one of {models} (use --allow-treble or ONEIOS_IKERNEL_MODELS=* for Project Treble / GSI devices): nothing was done"
+    );
+}
+
 pub fn model_allowed(model: &str, models: &str) -> bool {
-    !model.is_empty() && models.split([',', ' ']).any(|m| !m.is_empty() && model.starts_with(m))
+    !model.is_empty() && models.split([',', ' ']).any(|m| !m.is_empty() && (m == "*" || model.starts_with(m)))
 }
 
 // ---------------------------------------------------------------- stage
 
 /// What `stage` pushes: the build's output folder's files below bin/, guest/ and gpu/, with their sizes and SHA-256.
+#[derive(Debug)]
 pub struct StageFile {
     pub rel: String,
     pub size: u64,
@@ -657,9 +728,259 @@ pub fn stage_script(files: &[StageFile]) -> String {
     for f in files {
         s += &format!("echo '{}  {}'\n", f.sha256, f.rel);
     }
-    s += "} > \"$I/stage.sha256\"\n";
+    s += "} > \"$I/stage.sha256.new\"\n";
+    s += "chmod 0600 \"$I/stage.sha256.new\" && cp \"$I/stage.sha256.new\" \"$I/runtime.sha256.new\" && chmod 0600 \"$I/runtime.sha256.new\" && mv -f \"$I/stage.sha256.new\" \"$I/stage.sha256\" && mv -f \"$I/runtime.sha256.new\" \"$I/runtime.sha256\"\n";
     s += &format!("rm -rf \"$P\"; echo \"@@STAGED {}\"\n", files.len());
     s
+}
+
+fn install_guest_app(adb: &Adb, app: &Path) -> Result<()> {
+    adb.refuse_in_session()?;
+    refuse_running(adb)?;
+    // An IPA is unpacked to its Payload app.
+    let app = if app.extension().is_some_and(|e| e.eq_ignore_ascii_case("ipa")) {
+        let tmp = std::env::temp_dir().join(format!("oneios-guest-ipa-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp)?;
+        let status = std::process::Command::new("/usr/bin/unzip")
+            .arg("-qq")
+            .arg(app)
+            .arg("-d")
+            .arg(&tmp)
+            .status()
+            .context("run unzip")?;
+        ensure!(status.success(), "unzip of {} failed", app.display());
+        let payload = tmp.join("Payload");
+        fs::read_dir(&payload)
+            .with_context(|| format!("{} has no Payload directory", app.display()))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.is_dir() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("app")))
+            .context("the IPA contains no .app in Payload")?
+    } else {
+        fs::canonicalize(app).with_context(|| format!("app {}", app.display()))?
+    };
+    ensure!(app.is_dir() && app.join("Info.plist").is_file(), "{} is not an .app bundle", app.display());
+    let name = app.file_name().and_then(|n| n.to_str()).context("app name is not UTF-8")?.to_owned();
+    let parent = app.parent().context("app has no parent")?;
+    let tarball = std::env::temp_dir().join("oneios-guest-app.tgz");
+    let _ = fs::remove_file(&tarball);
+    let status = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(parent)
+        .arg(&name)
+        .status()
+        .context("run tar")?;
+    ensure!(status.success(), "tar failed");
+    let remote = "/data/local/tmp/oneios-guest-app.tgz";
+    adb.push(tarball.to_str().context("tarball path is not UTF-8")?, remote)?;
+    let script = format!(
+        "set -eu\nR=/data/local/tmp/oneios/ikernel-root/private/var/jb/Applications\ncd \"$R\"\n[ -d \"$R\" ] || {{ echo 'ikernel root has no /var/jb/Applications'; exit 1; }}\nrm -rf '{name}'\n[ '{name}' = 'OneInstaller.app' ] && rm -rf TrollStoreLite.app\ntar -xzf '{remote}'\n[ -f '{name}/Info.plist' ] || {{ echo 'extraction incomplete'; exit 1; }}\necho 'installed {name} into /var/jb/Applications (registered by the uicache job on the next boot)'\n",
+    );
+    print!("{}", adb.root_ok(&script, "installing guest app")?);
+    Ok(())
+}
+
+fn install_jailbreak(adb: &Adb, archive: &Path) -> Result<()> {
+    adb.refuse_in_session()?;
+    refuse_running(adb)?;
+    let archive = fs::canonicalize(archive).with_context(|| format!("archive {}", archive.display()))?;
+    ensure!(archive.is_file(), "{} is not a regular file", archive.display());
+    let digest = oneios_common::sha256_file(&archive)?.1;
+    let remote = "/data/local/tmp/oneios-jailbreak-install.tar.gz".to_owned();
+    adb.push(archive.to_str().context("archive path is not UTF-8")?, &remote)?;
+    let root = format!("{}/ikernel-root", crate::adb::STAGE);
+    let jb = format!("{root}/private/var/jb");
+    let temp = format!("{root}/private/var/.jb-bootstrap-new");
+    let script = format!(
+        "set -eu\narchive='{remote}'\nroot='{root}'\njb='{jb}'\ntmp='{temp}'\nbusybox='{busybox}'\n\
+         [ -d \"$root/private/var\" ] || {{ echo 'iKernel root is not prepared'; exit 1; }}\n\
+         [ ! -e \"$jb\" ] || [ -f \"$jb/.oneios_jb_enabled\" ] || {{ echo 'refusing to overwrite an existing /var/jb without its OneiOS marker'; exit 1; }}\n\
+         got=\"$($busybox sha256sum \"$archive\" | cut -d' ' -f1)\"\n\
+         [ \"$got\" = '{digest}' ] || {{ echo 'bootstrap archive SHA-256 mismatch'; exit 1; }}\n\
+         rm -rf \"$tmp\"; mkdir -p \"$tmp\"\n\
+         $busybox tar -xzf \"$archive\" -C \"$tmp\"\n\
+         [ -d \"$tmp/Applications/Sileo.app\" ] || {{ echo 'bootstrap app payload incomplete'; exit 1; }}\n\
+         [ -x \"$tmp/usr/bin/oneios-ipa\" ] && [ -x \"$tmp/usr/bin/uicache\" ] || {{ echo 'bootstrap registration tools missing'; exit 1; }}\n\
+         mkdir -p \"$jb/Applications\" \"$jb/usr/bin\"; for app in Sileo; do rm -rf \"$jb/Applications/$app.app\"; $busybox cp -a \"$tmp/Applications/$app.app\" \"$jb/Applications/$app.app\"; done; for tool in oneios-ipa uicache; do cp -f \"$tmp/usr/bin/$tool\" \"$jb/usr/bin/$tool\"; chmod 0755 \"$jb/usr/bin/$tool\"; done; printf '1\\n' > \"$jb/.oneios_jb_enabled\"\n\
+         rm -rf \"$tmp\" \"$archive\"\n\
+         echo 'installed Sileo under /var/jb/Applications (OneInstaller goes in with phone ikernel install-guest-app)'\n",
+        busybox = crate::adb::BUSYBOX,
+    );
+    print!("{}", adb.root_ok(&script, "installing rootless bootstrap and apps")?);
+    Ok(())
+}
+
+/// Temporary push staging folder for `stage_runtime_for_gsi`.
+const GSI_RUNTIME_PUSH: &str = "/data/local/tmp/oneios-gsi-runtime-push";
+
+/// Collect every regular file under a built OneiOS runtime directory (such as `out/runtime`)
+/// for Treble / GSI staging into `/data/local/tmp/oneios/runtime`. Requires `bin/xnuhost` and
+/// `bin/ikernel`, refuses symlinks, and honors executable modes from `runtime.json` when present.
+pub fn gsi_runtime_files(dir: &Path) -> Result<Vec<StageFile>> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = dir.symlink_metadata().with_context(|| dir.display().to_string())?;
+    if !meta.is_dir() {
+        bail!("{} is not a runtime directory", dir.display());
+    }
+    let mut manifest_exec: HashMap<String, bool> = HashMap::new();
+    let manifest_path = dir.join("runtime.json");
+    if manifest_path.is_file() {
+        if let Ok(raw) = fs::read(&manifest_path) {
+            if let Ok(j) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                if let Some(entries) = j.get("files").and_then(|v| v.as_array()) {
+                    for entry in entries {
+                        if let (Some(path), Some(mode)) =
+                            (entry.get("path").and_then(|v| v.as_str()), entry.get("mode").and_then(|v| v.as_str()))
+                        {
+                            let is_exec = u32::from_str_radix(mode.trim_start_matches('0'), 8)
+                                .map(|m| m & 0o111 != 0)
+                                .unwrap_or(false);
+                            manifest_exec.insert(path.to_owned(), is_exec);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk(top: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
+        let here = if rel.is_empty() { top.to_path_buf() } else { top.join(rel) };
+        for entry in fs::read_dir(&here).with_context(|| here.display().to_string())? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|n| anyhow!("{}: the name {n:?} is not UTF-8", here.display()))?;
+            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                bail!("refusing symlink in GSI runtime directory: {path}");
+            }
+            if kind.is_dir() {
+                walk(top, &path, out)?;
+            } else if kind.is_file() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    let mut rels = Vec::new();
+    walk(dir, "", &mut rels)?;
+    rels.sort();
+    for required in ["bin/xnuhost", "bin/ikernel"] {
+        if !rels.iter().any(|r| r == required) {
+            bail!(
+                "{} is missing {required}: build the OneiOS runtime with iKernel first (oneios-tool build runtime)",
+                dir.display()
+            );
+        }
+    }
+    let mut files = Vec::with_capacity(rels.len());
+    for rel in rels {
+        crate::adb::plain(&rel, "a GSI runtime file's name")?;
+        let full = dir.join(&rel);
+        let (size, sha256) = oneios_common::sha256_file(&full)?;
+        let mode = fs::metadata(&full)?.permissions().mode();
+        let exec = manifest_exec.get(&rel).copied().unwrap_or_else(|| {
+            rel.starts_with("bin/")
+                || rel.ends_with(".so")
+                || rel.contains(".so.")
+                || rel.ends_with("/reims-graphics")
+                || mode & 0o111 != 0
+        });
+        files.push(StageFile { rel, size, sha256, exec });
+    }
+    Ok(files)
+}
+
+/// Root shell script for staging a standalone OneiOS iKernel runtime into
+/// `/data/local/tmp/oneios/runtime` without requiring `oneios_root.sh`. Verifies every file by
+/// size and SHA-256 before swapping `runtime.new` into `runtime` and atomically writes both
+/// `runtime.sha256` and `runtime.ids` (mode 0600).
+pub fn gsi_runtime_stage_script(files: &[StageFile]) -> String {
+    let stage = crate::adb::STAGE;
+    let mut s = format!("set -e\nS={stage}; R=\"$S/runtime\"; P={GSI_RUNTIME_PUSH}\n");
+    s += "mkdir -p \"$S\"\n";
+    for f in files {
+        s += &format!(
+            "[ \"$(stat -c %s \"$P/{rel}\")\" = {size} ] && [ \"$(sha256sum < \"$P/{rel}\" | cut -d' ' -f1)\" = {sha} ] || {{ echo \"@@BAD {rel}: not the file sent\"; exit 3; }}\n",
+            rel = f.rel,
+            size = f.size,
+            sha = f.sha256
+        );
+    }
+    s += "rm -rf \"$R.new\" \"$R.prev\" && mkdir -p \"$R.new\"\n";
+    for f in files {
+        let mode = if f.exec { "0755" } else { "0644" };
+        s += &format!(
+            "mkdir -p \"$(dirname \"$R.new/{rel}\")\" && cp \"$P/{rel}\" \"$R.new/{rel}\" && chmod {mode} \"$R.new/{rel}\"\n",
+            rel = f.rel
+        );
+    }
+    s += "{\n";
+    for f in files {
+        s += &format!("echo '{}  {}'\n", f.sha256, f.rel);
+    }
+    s += "} > \"$S/runtime.sha256.new\"\n";
+    s += "{\n";
+    for f in files {
+        s += &format!("echo \"$(stat -c '%d:%i:%s:%Y' \"$R.new/{rel}\") {rel}\"\n", rel = f.rel);
+    }
+    s += "} > \"$S/runtime.ids.new\"\n";
+    s += "chmod 0600 \"$S/runtime.sha256.new\" \"$S/runtime.ids.new\"\n";
+    s += "if [ -d \"$R\" ]; then mv \"$R\" \"$R.prev\"; fi\n";
+    s += "mv \"$R.new\" \"$R\"\n";
+    s += "mv -f \"$S/runtime.sha256.new\" \"$S/runtime.sha256\" && mv -f \"$S/runtime.ids.new\" \"$S/runtime.ids\"\n";
+    s += &format!("rm -rf \"$R.prev\" \"$P\"; echo \"@@STAGED {}\"\n", files.len());
+    s
+}
+
+/// Stage a OneiOS runtime directory (`bin/xnuhost`, `bin/ikernel`, `bin/oneios-tool`, guest kits,
+/// libraries, profiles) onto any rooted Project Treble / GSI Android device at
+/// `/data/local/tmp/oneios/runtime`, writing verified `runtime.sha256` and `runtime.ids` alongside
+/// it with zero `oneios_root.sh` or `SM-S928` model restriction.
+pub fn stage_runtime_for_gsi(adb: &Adb, runtime_dir: &Path) -> Result<()> {
+    let files = gsi_runtime_files(runtime_dir)?;
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    refuse_running(adb)?;
+    let r = adb.shell(&format!("rm -rf {GSI_RUNTIME_PUSH}"))?;
+    if !r.ok() {
+        bail!("cannot clear {GSI_RUNTIME_PUSH} on the phone: {}", last_lines(&format!("{}{}", r.out, r.err), 2));
+    }
+    let dir_str = runtime_dir.display().to_string();
+    adb.push(dir_str.trim_end_matches('/'), GSI_RUNTIME_PUSH)?;
+    let out = adb.root_ok(&gsi_runtime_stage_script(&files), "staging GSI iKernel runtime")?;
+    for line in out.lines() {
+        println!("{line}");
+    }
+    println!("staged {} runtime files in {}/runtime (runtime.sha256 written)", files.len(), crate::adb::STAGE);
+    Ok(())
+}
+
+/// Prepare a fresh first-time iOS 27.3 (`24C69`, iPhone18,2 / V54AP) iKernel root + sibling APFS
+/// metadata disk (`disks/disk0s1`) on any rooted Project Treble / GSI Android device over ADB.
+///
+/// - When `firmware_dir` is `Some(dir)`: verifies and transfers the local 24C69 firmware files
+///   (AEA archives, decrypted `.dmg`s, or plain `.img`s + DeviceTree) and builds `ikernel-root`
+///   directly on the phone with zero hosted `image/manifest.json` or prior `24B156` root.
+/// - When `firmware_dir` is `None`: uses an existing root or staged 24C69 image if present, or
+///   downloads 24C69 directly on-device using the embedded profile.
+pub fn prepare_24c69_root_for_gsi(adb: &Adb, firmware_dir: Option<&Path>, check: bool) -> Result<()> {
+    adb.need_root()?;
+    prepare_v54::remote_with_options(adb, firmware_dir, Some(oneios_fwprep::install::V54_24C69_BUILD), check, false)
+}
+
+/// On-device / local entrypoint for preparing a fresh first-time iOS 27.3 (`24C69`) iKernel root
+/// inside `stage` (used by `phone gsi` local flows and host integration tests).
+pub fn prepare_24c69_root_local_for_gsi(stage: &Path, firmware_dir: Option<&Path>, check: bool) -> Result<()> {
+    prepare_v54::local_for_build(stage, firmware_dir, Some(oneios_fwprep::install::V54_24C69_BUILD), check, false)
 }
 
 pub fn stage(adb: &Adb, dir: &Path) -> Result<()> {
@@ -1780,14 +2101,8 @@ pub fn diag(adb: &Adb, stacks: bool, save: Option<&Path>) -> Result<()> {
 }
 
 fn pack_evdev_octal(kind: u16, code: u16, value: i32) -> String {
-    let mut b = [0u8; 24];
-    b[16..18].copy_from_slice(&kind.to_le_bytes());
-    b[18..20].copy_from_slice(&code.to_le_bytes());
-    b[20..24].copy_from_slice(&value.to_le_bytes());
     let mut out = String::with_capacity(24 * 4);
-    for x in b {
-        out.push_str(&format!("\\0{x:o}"));
-    }
+    crate::session::event(&mut out, kind, code, value);
     out
 }
 
@@ -1965,9 +2280,9 @@ fn present_warnings(log: &str) -> usize {
     log.lines().filter(|line| present_warning(line)).collect::<std::collections::HashSet<_>>().len()
 }
 
-fn drag_move(x: &mut i32, delta: &mut i32) -> bool {
-    *x = (*x + *delta).clamp(600, 3500);
-    if *x == 600 || *x == 3500 {
+fn drag_move(x: &mut i32, delta: &mut i32, (left, right): (i32, i32)) -> bool {
+    *x = (*x + *delta).clamp(left, right);
+    if *x == left || *x == right {
         *delta = -*delta;
         return true;
     }
@@ -1988,23 +2303,15 @@ fn drag_rebase(late: std::time::Duration, interval: std::time::Duration) -> bool
 
 pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, unlock: bool) -> Result<()> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     let seconds = seconds.clamp(1, 30);
     let hz = hz.clamp(10, 240);
-    let probe = adb.root_ok(
-        "for n in /sys/class/input/event*; do \
-           if grep -q 'sec_touchscreen' \"$n/device/name\" 2>/dev/null; then \
-             echo \"/dev/input/${n##*/}\"; break; \
-           fi; \
-         done\n",
-        "finding touchscreen evdev node",
-    )?;
-    let dev = probe.trim();
-    if !dev.starts_with("/dev/input/event") {
-        bail!("touchscreen evdev node not found (got {dev:?})");
-    }
+    let log_path = log::resolve_path(adb, "xnuhost")?;
+    let touch = bench_input::Touch::current(adb, &log_path)?;
+    let edges = (touch.x(600), touch.x(3500));
+    println!("bench: {touch:?}, drag x {}..{}, log {log_path}", edges.0, edges.1);
 
     let read_hw = || -> String {
         adb.root(
@@ -2021,9 +2328,10 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
     println!("before: {}", read_hw());
 
     // Stream pre-packed frames into a single mksh loop (zero phone-side forks: only builtin `read` + `print`).
-    let remote = format!("su -c 'exec 3>{dev} || exit 2; while IFS= read -r f; do print -nu3 \"$f\"; done; exec 3>&-'");
-    let mut child = Command::new("adb")
-        .args(["-s", &adb.serial, "shell", &remote])
+    let remote = adb.root_cmd(&touch.injector());
+    let mut child = adb
+        .adb()
+        .args(["shell", &remote])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -2036,8 +2344,8 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
             "{}{}{}{}{}{}{}{}\n",
             pack_evdev_octal(3, 47, 0),
             pack_evdev_octal(3, 57, 4241),
-            pack_evdev_octal(3, 53, 2048),
-            pack_evdev_octal(3, 54, 4080),
+            pack_evdev_octal(3, 53, touch.x(2048)),
+            pack_evdev_octal(3, 54, touch.y(4080)),
             pack_evdev_octal(3, 48, 8),
             pack_evdev_octal(1, 330, 1),
             pack_evdev_octal(1, 325, 1),
@@ -2047,7 +2355,7 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
         stdin.flush()?;
         for step in 1..=20i32 {
             std::thread::sleep(Duration::from_millis(8));
-            let uy = 4080 - step * 180;
+            let uy = touch.y(4080 - step * 180);
             let mv = format!("{}{}\n", pack_evdev_octal(3, 54, uy), pack_evdev_octal(0, 0, 0));
             stdin.write_all(mv.as_bytes())?;
             stdin.flush()?;
@@ -2064,12 +2372,12 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
         std::thread::sleep(Duration::from_millis(900));
     }
 
-    let position = format!("stat -c \"%i %s\" {BENCH_LOG}");
+    let position = format!("stat -c \"%i %s\" {log_path}");
     let before = log_position(&adb.root_ok(&format!("{position}\n"), "reading benchmark boundary")?)?;
     let total_steps = (seconds as usize).saturating_mul(hz as usize);
     let interval = Duration::from_nanos(1_000_000_000 / u64::from(hz));
-    let y = 2048i32;
-    let mut x = 3400i32;
+    let y = touch.y(2048);
+    let mut x = touch.x(3400);
     let mut dir = -step;
     let mut reversals = 0;
     let mut rebases = 0;
@@ -2094,7 +2402,7 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
     let start = Instant::now();
     let mut target = start + interval;
     for _ in 0..total_steps {
-        if drag_move(&mut x, &mut dir) {
+        if drag_move(&mut x, &mut dir, edges) {
             reversals += 1;
         }
         let mv = format!("{}{}\n", pack_evdev_octal(3, 53, x), pack_evdev_octal(0, 0, 0));
@@ -2135,7 +2443,7 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
     );
     println!("host injector: step {step}, {reversals} reversals, {missed} missed slots, {rebases} rebases, max late {:.3} ms", max_late.as_secs_f64()*1000.0);
 
-    let snapshot = adb.exec_out(&adb.root_cmd(&format!("{position} && cat {BENCH_LOG}")))?.wait_with_output()?;
+    let snapshot = adb.exec_out(&adb.root_cmd(&format!("{position} && cat {log_path}")))?.wait_with_output()?;
     if !snapshot.status.success() {
         bail!("reading benchmark log failed with {}", snapshot.status);
     }
@@ -2227,11 +2535,11 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         }
         return prepare_v54::icons(Path::new(crate::adb::STAGE), *restore).map(|_| 0);
     }
-    if let Command::PrepareV54 { local: Some(stage), check, repair } = &command {
+    if let Command::PrepareV54 { local: Some(stage), check, repair, firmware, build, .. } = &command {
         if serial.is_some() {
             bail!("choose --local or --serial");
         }
-        return prepare_v54::local_with_repair(stage, *check, *repair).map(|_| 0);
+        return prepare_v54::local_for_build(stage, firmware.as_deref(), build.as_deref(), *check, *repair).map(|_| 0);
     }
     if let Command::PrepareMacos { local: Some(stage), ipsw, root, scratch, guest_mac, force } = &command {
         if serial.is_some() {
@@ -2247,7 +2555,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         )
         .map(|_| 0);
     }
-    if let Command::Stage { dir } = &command {
+    if let Command::Stage { dir, .. } = &command {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
     }
@@ -2273,17 +2581,29 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
     } else {
         None
     };
-    let adb = connect(serial)?;
+    let allow_treble = matches!(
+        &command,
+        Command::Stage { allow_treble: true, .. }
+            | Command::PrepareV54 { allow_treble: true, .. }
+            | Command::Bench { allow_treble: true, .. }
+            | Command::RepairSetupSeed { allow_treble: true }
+            | Command::Companion { allow_treble: true, .. }
+    );
+    let adb = connect_with_treble(serial, allow_treble)?;
     match command {
         Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
         Command::OldV54 { .. } => unreachable!("on-device cleanup handled before connecting to adb"),
-        Command::Stage { dir } => stage(&adb, &dir).map(|_| 0),
+        Command::Stage { dir, .. } => stage(&adb, &dir).map(|_| 0),
+        Command::InstallJailbreak { archive } => install_jailbreak(&adb, &archive).map(|_| 0),
+        Command::InstallGuestApp { app } => install_guest_app(&adb, &app).map(|_| 0),
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
         Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
         Command::Ipccheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Ipc).map(|_| 0),
         Command::Backportcheck { from } => clockcheck::backports(&adb, &from).map(|_| 0),
         Command::Netbench { from } => netbench::run(&adb, &from).map(|_| 0),
-        Command::PrepareV54 { check, repair, .. } => prepare_v54::remote(&adb, check, repair).map(|_| 0),
+        Command::PrepareV54 { check, repair, firmware, build, .. } => {
+            prepare_v54::remote_with_options(&adb, firmware.as_deref(), build.as_deref(), check, repair).map(|_| 0)
+        }
         Command::Backup { out } => backup::run(&adb, &out).map(|_| 0),
         Command::FirmwareBackup { out, .. } => backup::firmware(&adb, &out.context("missing --out")?).map(|_| 0),
         Command::FirmwareOffload { archive, restore, check, .. } => {
@@ -2316,6 +2636,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             Ok(0)
         }
         Command::Home { bundles } => home::run(&adb, &bundles).map(|_| 0),
+        Command::Companion { pin, restore, .. } => companion::run(&adb, pin.as_deref(), restore.as_deref()).map(|_| 0),
         Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {
             prepare_root(&adb, ipsw.as_deref(), rust, min_free_gb, force).map(|_| 0)
         }
@@ -2338,6 +2659,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             print!("{}", adb.root_ok(&cmd, "moving the V54 icon cache")?);
             Ok(0)
         }
+        Command::RepairSetupSeed { .. } => setup_seed::repair(&adb).map(|_| 0),
         Command::RepairAmbientClock => {
             adb.refuse_in_session()?;
             let reply = adb.root_ok(AMBIENT_CLOCK_REPAIR, "quarantining invalid ambient clock cache")?;
@@ -2373,7 +2695,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
         Command::Transitions(opts) => transitions::run(&adb, opts).map(|_| 0),
         Command::TransitionEvidence { .. } => unreachable!(),
-        Command::Bench { seconds, hz, step, save, unlock } => {
+        Command::Bench { seconds, hz, step, save, unlock, .. } => {
             bench(&adb, seconds, hz, step, save.as_deref(), unlock).map(|_| 0)
         }
         Command::SyncV54 {
@@ -2814,6 +3136,10 @@ enum IslandInstall<'a> {
     Home { model: Option<&'a str>, installed: bool },
 }
 
+fn home_grid_model(model: &str) -> bool {
+    model.starts_with("SM-S928") || model == "Mi A3"
+}
+
 // A runtime may supply the same signed helper for the Home grid alone.
 // Never take ownership of a user's separately installed Island or preferences.
 fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<Vec<u8>>> {
@@ -2846,7 +3172,7 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
     let model = match install {
         IslandInstall::Manual(model) => Some(model),
         IslandInstall::Home { model, installed } => {
-            let eligible = model.filter(|m| m.starts_with("SM-S928"));
+            let eligible = model.filter(|m| home_grid_model(m));
             if !managed
                 && (eligible.is_none()
                     || installed
@@ -3548,7 +3874,8 @@ if [ "$W1" = "69008052" ] && [ "$W2" = "680080521f2003d5" ]; then
     echo "@@CACHE_OK already-patched"
     exit 0
 fi
-if [ "$W1" != "49008052" ] || [ "$W2" != "280080520895889a" ]; then
+if { [ "$W1" != "49008052" ] || [ "$W2" != "280080520895889a" ]; } && \
+   { [ "$W1" != "49008052" ] || [ "$W2" != "280080521f2003d5" ]; }; then
     echo "@@CACHE_MISMATCH w1=$W1 w2=$W2"
     exit 1
 fi
@@ -3638,7 +3965,7 @@ mod tests {
         for (step, first, traverse) in [(18, 156, 162), (36, 78, 81), (54, 52, 54), (2900, 1, 1)] {
             let (mut x, mut delta) = (3400, -step);
             for n in 1..=first + traverse {
-                assert_eq!(super::drag_move(&mut x, &mut delta), n == first || n == first + traverse);
+                assert_eq!(super::drag_move(&mut x, &mut delta, (600, 3500)), n == first || n == first + traverse);
                 if n == first {
                     assert_eq!((x, delta), (600, step));
                 }
@@ -4048,6 +4375,10 @@ mod tests {
             assert_eq!(env["ONEIOS_HOME_GRID"], s(flag));
         };
         check(&active, &format!("/other:{ISLAND_LIB}"), "1");
+        let compact = home(&original, Some("Mi A3"), false).unwrap();
+        check(&compact, &format!("/other:{ISLAND_LIB}"), "1");
+        assert!(home(&original, Some("Mi A3 Lite"), false).is_none());
+        check(&home(&compact, None, true).unwrap(), "/other", "0");
         let stock = home(&active, None, true).unwrap();
         check(&stock, "/other", "0");
         assert_eq!(home(&stock, model, true).unwrap(), active);
@@ -4090,6 +4421,27 @@ mod tests {
         assert!(!model_allowed("iPhone", "SM-S928"));
         assert!(!model_allowed("", "SM-S928"));
         assert!(!model_allowed("SM-S918B", "SM-S928"));
+        // Wildcard `*` allows any non-empty Project Treble / GSI model.
+        assert!(model_allowed("Pixel 9 Pro", "*"));
+        assert!(model_allowed("CPH2581", "SM-S928,*"));
+        assert!(!model_allowed("", "*"));
+    }
+
+    #[test]
+    fn check_model_or_treble_keeps_s24_default_guard_and_supports_opt_in() {
+        // Default SM-S928 guard stays strict when allow_treble is false.
+        check_model_or_treble("SER1", "SM-S928B", DEFAULT_MODELS, false).unwrap();
+        let err = check_model_or_treble("SER1", "Pixel 9 Pro", DEFAULT_MODELS, false).unwrap_err();
+        assert!(err.to_string().contains("--allow-treble"));
+        assert!(err.to_string().contains("ONEIOS_IKERNEL_MODELS=*"));
+
+        // Explicit --allow-treble or ONEIOS_IKERNEL_MODELS=* unlocks Treble / GSI devices.
+        check_model_or_treble("SER1", "Pixel 9 Pro", DEFAULT_MODELS, true).unwrap();
+        check_model_or_treble("SER1", "Pixel 9 Pro", "*", false).unwrap();
+
+        // Empty model is always rejected.
+        assert!(check_model_or_treble("SER1", "", DEFAULT_MODELS, true).is_err());
+        assert!(check_model_or_treble("SER1", "   ", "*", true).is_err());
     }
 
     #[test]
@@ -4193,9 +4545,84 @@ mod tests {
         assert!(files[0].exec);
         let s = stage_script(&files);
         assert!(s.contains(&files[0].sha256) && s.contains("@@STAGED 2"));
+        assert!(s.contains("stage.sha256") && s.contains("runtime.sha256"));
         fs::write(dir.join("guest/usr/local/bin/a b"), b"x").unwrap();
         assert!(stage_files(&dir).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gsi_runtime_staging_writes_runtime_sha256_and_ids_without_oneios_root_sh() {
+        let dir = std::env::temp_dir().join(format!("oneios-gsi-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("lib/guest/reims-graphics.bundle")).unwrap();
+        fs::write(dir.join("bin/ikernel"), b"ikernel").unwrap();
+        // Missing bin/xnuhost must fail.
+        assert!(gsi_runtime_files(&dir).unwrap_err().to_string().contains("bin/xnuhost"));
+
+        fs::write(dir.join("bin/xnuhost"), b"xnuhost").unwrap();
+        fs::write(dir.join("lib/libreims_vgpu.so"), b"so").unwrap();
+        fs::write(dir.join("lib/guest/reims-graphics.bundle/reims-graphics"), b"reims").unwrap();
+        fs::write(dir.join("lib/guest/reims-graphics.bundle/Info.plist"), b"<plist/>").unwrap();
+        fs::write(
+            dir.join("runtime.json"),
+            r#"{"files":[{"path":"bin/xnuhost","mode":"0755"},{"path":"lib/guest/reims-graphics.bundle/Info.plist","mode":"0644"}]}"#,
+        )
+        .unwrap();
+
+        let files = gsi_runtime_files(&dir).unwrap();
+        assert!(files.iter().any(|f| f.rel == "bin/xnuhost" && f.exec));
+        assert!(files.iter().any(|f| f.rel == "bin/ikernel" && f.exec));
+        assert!(files.iter().any(|f| f.rel == "lib/libreims_vgpu.so" && f.exec));
+        assert!(files.iter().any(|f| f.rel == "lib/guest/reims-graphics.bundle/reims-graphics" && f.exec));
+        assert!(files.iter().any(|f| f.rel == "lib/guest/reims-graphics.bundle/Info.plist" && !f.exec));
+
+        let script = gsi_runtime_stage_script(&files);
+        assert!(script.contains("/data/local/tmp/oneios"));
+        assert!(script.contains("runtime.sha256"));
+        assert!(script.contains("runtime.ids"));
+        assert!(!script.contains("oneios_root.sh"));
+        assert!(!script.contains("/sys/power"));
+
+        // Symlinks in runtime directory are refused.
+        std::os::unix::fs::symlink(dir.join("bin/ikernel"), dir.join("bin/link")).unwrap();
+        assert!(gsi_runtime_files(&dir).unwrap_err().to_string().contains("symlink"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_v54_and_stage_cli_support_firmware_build_and_allow_treble() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let parsed = Cli::try_parse_from([
+            "ikernel",
+            "prepare-v54",
+            "--firmware",
+            "/tmp/fw-24c69",
+            "--build",
+            "24C69",
+            "--allow-treble",
+            "--check",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Command::PrepareV54 { check: true, repair: false, local: None, firmware, build, allow_treble: true } => {
+                assert_eq!(firmware.as_deref(), Some(Path::new("/tmp/fw-24c69")));
+                assert_eq!(build.as_deref(), Some("24C69"));
+            }
+            _ => panic!("expected PrepareV54"),
+        }
+        // --repair conflicts with --firmware and --build.
+        assert!(Cli::try_parse_from(["ikernel", "prepare-v54", "--repair", "--firmware", "/tmp/fw"]).is_err());
+        assert!(Cli::try_parse_from(["ikernel", "prepare-v54", "--repair", "--build", "24C69"]).is_err());
+        // Stage --allow-treble parses cleanly.
+        let stage_parsed = Cli::try_parse_from(["ikernel", "stage", "--allow-treble", "out/ikernel"]).unwrap();
+        assert!(matches!(stage_parsed.cmd, Command::Stage { allow_treble: true, .. }));
     }
 
     #[test]
