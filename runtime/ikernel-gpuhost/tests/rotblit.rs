@@ -8,12 +8,17 @@ use std::process::Command;
 
 #[test]
 fn rotblit_matches_emitter() {
-    let nm = std::env::var_os("NATIVE_METAL_SRC")
-        .map(PathBuf::from)
+    let named = std::env::var_os("NATIVE_METAL_SRC").map(PathBuf::from);
+    let nm = named
+        .clone()
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../external/UniXNU-NativeMetal"));
     let pm4 = nm.join("cpp/pm4-a740");
     if !pm4.join("src/emitter.cpp").exists() {
-        panic!("no NativeMetal source at {} (set NATIVE_METAL_SRC)", nm.display());
+        // A named source that is missing is an error; the default one is only there once
+        // scripts/setup/get-references.sh has fetched it (CI lanes that build no GPU code do not).
+        assert!(named.is_none(), "no NativeMetal source at {} (NATIVE_METAL_SRC)", nm.display());
+        eprintln!("rotblit_matches_emitter: skipped, no NativeMetal source at {}", nm.display());
+        return;
     }
     let exe = std::env::current_exe().unwrap().with_file_name(format!("rotblit-words-{}", std::process::id()));
     let mut cxx = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()));
