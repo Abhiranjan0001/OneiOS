@@ -258,30 +258,37 @@ engine through `oneios_nac_engine_create_id` (`corefp/nac_uc_api.c`); a field th
 the engine default. A no-provisioning build still constructs (identity falls back to the default). The log
 line `sapd[nac]: per-device identity bound (uuid=… serial=…)` records it.
 
-### The no-Mac arm64 AppleAccount source (`src/ipsw.rs`)
+### The no-Mac arm64 AppleAccount source (`src/ipsw.rs`, `nac_fetch.rs`, `corefp/nac_arm64.cpp`)
 
 `tiann/iauth`'s standalone `idroid-nacd` proves iCloud NAC can be signed on the phone with **zero Mac and no
 tethered relay** by running the *arm64* `AppleAccount` (macOS 27.0.1 `26A434`) under Unicorn ARM64, with the
 arm64 `AppleAccount` extracted directly from Apple's public restore IPSW over HTTP Range (no Apple file ever
-committed, CLAUDE.md). `src/ipsw.rs` is OneiOS's Rust port of that acquisition path on top of sapd's existing
-range client (`httpc::RangedFile`):
+committed, CLAUDE.md). OneiOS implements both halves natively:
 
-- Pins the extracted `AppleAccount` by **SHA-256** (`3ce4f8ab…`, `4,771,992 B`) — the real integrity gate,
-  independent of which mirror served the IPSW — and the pinned `UniversalMac_27.0.1_26A434_Restore.ipsw`
-  (`docs/references.md`).
-- `ensure_appleaccount` resolves the verified image in order: the cache in the state dir
-  (`AppleAccount_26A434`) → a verified staged copy in an `fp-engines` directory (the build/kit stages it,
-  still no Mac) → a live fetch+extract from the pinned IPSW.
-- The live fetch's **locate** step (open the remote IPSW as a zip over Range, read its central directory,
-  pick the System `*.dmg`) is implemented and host-tested. The **extraction** back-half (AEA-decrypt → APFS
-  → dyld-shared-cache export of `AppleAccount`) and the **arm64 NAC engine** that would consume it are the
-  remaining pieces (`ExtractError::NotImplemented`; see `docs/research/stream-F-notes.md`). Until they land,
-  the phone loads a staged/cached `AppleAccount_26A434` and the shipping NAC engine keeps using the x86-64
-  AOSKit slice above (no capability downgrade).
+- **Extraction (`oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]`):** lives in
+  `tools/oneios-tool/crates/oneios-sapd/src/nac_fetch.rs` and reuses `oneios-image`'s HTTP Range ZIP64,
+  WKMS FCS HPKE P-256 AEA key unwrap, APFS, and LZBITMAP primitives plus dyld shared cache v5 slide decoding
+  and `__LINKEDIT` export (ported from `WindySha/iOSStore@9883225`, MIT). It verifies the exported Mach-O
+  against its exact pinned size (`4,771,992` B) and SHA-256 (`3ce4f8ab…`) and atomically installs
+  `DIR/AppleAccount_26A434` (mode `0600`).
+- **Execution (`tools/sapd/corefp/nac_arm64.{h,cpp}`, `src/nac.rs`):** portable C++17 port of
+  `tiann/iauth@88c16e9`'s `Arm64NacEngine` + `NacExtraShims` (GPL-3.0-or-later) and `WindySha/iOSStore`'s
+  arm64e Mach-O loader / PAC stripper / prelinked trampolines (MIT) running inside dual-arch Unicorn
+  (`-DUNICORN_ARCH=x86;aarch64`), bound to the per-device `NacIdentity` (`boot_uuid`, `ecid_le`,
+  `unique_device_id`). `NacSigner::new` selects `AppleAccount_26A434` automatically when staged and falls
+  back cleanly to the x86-64 `AOSKit` engine when absent. `sapd nac-image fetch` delegates live extraction to
+  `oneios-tool sapd nac-fetch`.
+- **Android CoreFP runtime (`tools/sapd/corefp/android_sap_arm64.{h,cpp}`, `src/android_sap.rs`):** portable
+  C++17 port of `UniXNU/AppleAuthStore@ceacc01`'s Unicorn ARM64 ELF64 loader + bionic stub dispatcher (MIT),
+  driving Apple Music's `libCoreFP.so` + `libstoreapi.so` (`N8jdR29h`, `cp2g1b9ro`, `Mib5yocT`, `Fc3vhtJDvr`,
+  `IPaI1oem5iL`) for `--flavor android` / `SAPD_FLAVOR=android` (and automatic fallback when macOS CoreFP
+  assets are absent). `/health` reports the active SAP flavor in `"sap":{"flavor":"macos"|"android"}`.
+  Host-tested offline only; phone-boot validation pending.
 
 ```sh
+oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]  # extract & verify AppleAccount_26A434
 sapd nac-image status [--state-dir DIR]   # is the arm64 AppleAccount available (cache or staged)? + the pins
-sapd nac-image fetch  [--state-dir DIR]   # cache -> staged -> live IPSW extract; verify; report what is missing
+sapd nac-image fetch  [--state-dir DIR]   # cache -> staged -> oneios-tool sapd nac-fetch; verify
 ```
 
 ## Memory during warm-up
@@ -316,11 +323,12 @@ is `host,assets`. `build guest all` requires the **complete** kit (`host,ios,ass
 `--no-sapd` is explicit. Normal builds do not run test suites.
 
 1. **Unicorn 2.1.4** — Linux x86-64 uses the verified host wheel. On macOS, CMake and Ninja build
-   `out/unicorn/host/libunicorn.a` against the macOS SDK. Both macOS and iOS read one SHA-256-verified
-   archive (`out/unicorn.tar.gz`, or a read-only input from `--unicorn-tarball` / `UNICORN_TARBALL`).
-   iOS extracts into `out/unicorn-src/unicorn-2.1.4` and macOS uses `out/unicorn-src/macos/unicorn-2.1.4`.
-   Override `out/unicorn-src` with `--unicorn-src` or `UNICORN_SRC`. Only the iOS copy receives ipatool's patch
-   (`tools/sapd/patches/unicorn-ios.patch`, MIT). Its archive is `out/unicorn/ios/libunicorn.a`.
+   `out/unicorn/host/libunicorn.a` (`-DUNICORN_ARCH=x86;aarch64`) against the macOS SDK. Both macOS and iOS
+   read one SHA-256-verified archive (`out/unicorn.tar.gz`, or a read-only input from `--unicorn-tarball` /
+   `UNICORN_TARBALL`). iOS extracts into `out/unicorn-src/unicorn-2.1.4` and macOS uses
+   `out/unicorn-src/macos/unicorn-2.1.4`. Override `out/unicorn-src` with `--unicorn-src` or `UNICORN_SRC`.
+   Only the iOS copy receives ipatool's patch (`tools/sapd/patches/unicorn-ios.patch`, MIT) and builds with
+   `-DUNICORN_ARCH=x86;aarch64`. Its archive is `out/unicorn/ios/libunicorn.a`.
 2. **The Rust crate** — `cargo build` for the host and/or `--target aarch64-apple-ios` for the phone; the
    iOS binary is signed with ldid + `tools/sapd/sapd-ent.plist` when ldid is available. The complete
    default kit also requires ldid for its injection libraries and fails clearly when it is absent.

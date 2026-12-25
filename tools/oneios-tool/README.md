@@ -291,9 +291,14 @@ latter: every check is one atomic load.
 
 `oneios-tool build guest sapd --component host,ios` builds both signers without fetching storefront assets.
 Pass `--flavor macos|android` (default `macos`, which fetches the AOSKit NAC slice alongside the four CoreFP
-storefront files; `android` fetches and verifies the arm64-v8a `fp-engines` from Apple Music for Android).
+storefront files; `android` fetches and verifies the arm64-v8a `fp-engines` from Apple Music for Android,
+executed at runtime by `sapd`'s Unicorn ARM64 ELF64 engine).
+`oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]` extracts and SHA-256-verifies
+macOS 27.0.1 (`26A434`) arm64e `AppleAccount` (`AppleAccount_26A434`, `4,771,992` B) from Apple's official
+restore IPSW over HTTP Range (AEA1 HPKE -> APFS -> LZBITMAP -> split dyld shared cache v5 -> `__LINKEDIT`
+export) for `sapd`'s `Arm64NacEngine`.
 Linux x86-64 uses the pinned Unicorn wheel. The macOS and iOS builds share a verified Unicorn 2.1.4
-source archive, with a separate extraction for each target. Supply a local archive via
+source archive built with `-DUNICORN_ARCH=x86;aarch64`, with a separate extraction for each target. Supply a local archive via
 `--unicorn-tarball FILE` or `UNICORN_TARBALL`. Set `--unicorn-src DIR` or `UNICORN_SRC` to override
 `out/unicorn-src`. iOS patches `DIR/unicorn-2.1.4` and macOS uses `DIR/macos/unicorn-2.1.4` unchanged.
 See [the SAPD build](../../docs/sapd.md#the-build) for the complete kit.
