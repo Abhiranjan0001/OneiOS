@@ -10,6 +10,8 @@ use oneios_common::job;
 use oneios_ios::{macho::MachO, metal, sign};
 use rayon::prelude::*;
 
+#[path = "build_anisette.rs"]
+mod anisette_build;
 #[path = "build_fairplay.rs"]
 mod fairplay_build;
 #[path = "build_metal.rs"]
@@ -239,6 +241,8 @@ enum Action {
     Sapd(sapd_build::Options),
     /// Validate and manifest local FairPlay/CoreFP materials (no network).
     Fairplay(fairplay_build::Options),
+    /// Build the on-device Anisette/ADI provider oneios-anisetted (+ fpdec).
+    Anisette(anisette_build::Options),
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
@@ -280,6 +284,10 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     if let Action::Fairplay(options) = &action {
         return fairplay_build::prepare(root, options.source.as_deref(), options.out.as_deref()).map(|_| ());
     }
+    if let Action::Anisette(options) = &action {
+        anisette_build::build(root, options)?;
+        return Ok(());
+    }
 
     let settings = match &action {
         Action::All(settings) => &settings.guest,
@@ -291,6 +299,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         | Action::MetalRt(_)
         | Action::Sapd(_)
         | Action::Fairplay(_)
+        | Action::Anisette(_)
         | Action::Radeon { .. } => {
             unreachable!()
         }

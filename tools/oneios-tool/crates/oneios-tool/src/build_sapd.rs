@@ -15,6 +15,9 @@ use rayon::prelude::*;
 
 use super::{build_jobs, checked, output_checked, IosEnv, Result};
 
+#[path = "build_sapd_android.rs"]
+mod android;
+
 const UNICORN_SHA: &str = "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4";
 const UNICORN_HOST_SHA: &str = "ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c";
 const UNICORN_HOST_WHEEL_SHA: &str = "9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239";
@@ -33,11 +36,22 @@ pub enum Component {
     Inject,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum SapdFlavor {
+    /// macOS x86-64 CoreFP SAP engine + AOSKit NAC slice (default; runs end to end).
+    Macos,
+    /// Also stage and verify the Android arm64-v8a CoreFP engines into fp-engines.
+    Android,
+}
+
 #[derive(Args)]
 pub struct Options {
     /// Output kit directory (default: out/sapd; OUT is also accepted).
     #[arg(long)]
     out: Option<PathBuf>,
+    /// CoreFP engine flavor to stage: macos (default) or android.
+    #[arg(long, value_enum, default_value = "macos")]
+    flavor: SapdFlavor,
     /// Components to build (repeat or comma-separate). Default: host,assets.
     #[arg(long, value_enum, value_delimiter = ',')]
     component: Vec<Component>,
@@ -1103,6 +1117,7 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
 pub fn full_kit(root: &Path, out: Option<PathBuf>) -> Result<PathBuf> {
     let options = Options {
         out,
+        flavor: SapdFlavor::Macos,
         component: vec![Component::Host, Component::Ios, Component::Assets, Component::Inject],
         host: false,
         no_host: false,
@@ -1188,6 +1203,13 @@ pub fn build(root: &Path, options: &Options) -> Result<PathBuf> {
         let binary = build.host_binary(selected.contains(&Component::Host), jobs)?;
         if selected.contains(&Component::Assets) {
             build.assets(&binary)?;
+            // The signer is mandatory and its NAC engine is on by default, so the
+            // AOSKit slice is fetched beside the four CoreFP files (cache reused).
+            let home = build.out.join("sapd-home");
+            android::fetch_macos(&binary, &home)?;
+            if matches!(options.flavor, SapdFlavor::Android) {
+                android::fetch_android(&home.join("fp-engines"), android::DEFAULT_APK_URL, &[])?;
+            }
         }
         Ok(selected.contains(&Component::Host).then_some(binary))
     };
