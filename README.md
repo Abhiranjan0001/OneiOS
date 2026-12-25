@@ -30,8 +30,8 @@ The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone 
 
 Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS userland requires Darwin / XNU syscalls and Mach IPC. `runtime/xnuhost` (written in Rust) supports **two runtime engines** selectable via `engine=` in `xnuhost.conf`:
 
-1. **Hosted XNU (`engine=xnu`, default / stable):** Runs a source-built **XNU 12377** kernel as a userspace Linux process (`xnuhost`) with `virtio-mmio` devices. Slower due to full kernel emulation, but has the most mature hardware coverage across supported phones.
-2. **Native iKernel (`engine=ikernel`, Alpha — based on the iDroid runtime):** Runs iOS processes natively as Linux processes under `ikernel` (`runtime/ikernel`, with `runtime/ikernel-gpuhost` using Turnip / Vulkan + `reims-vgpu` + `metal2vulkan`) supervised and bridged by `xnuhost` and `onebridges`. Significantly faster with lower thermals and zero-copy KMS scanout; currently in Alpha / active development.
+1. **Hosted XNU (`engine=xnu`, stable; set `engine=xnu` to use it):** Runs a source-built **XNU 12377** kernel as a userspace Linux process (`xnuhost`) with `virtio-mmio` devices. Slower due to full kernel emulation, but has the most mature hardware coverage across supported phones.
+2. **Native iKernel (`engine=ikernel`, the default on every phone when `engine=` is unset; Alpha, based on the iDroid runtime):** Runs iOS processes natively as Linux processes under `ikernel` (`runtime/ikernel`, with `runtime/ikernel-gpuhost` using Turnip / Vulkan + `reims-vgpu` + `metal2vulkan`) supervised and bridged by `xnuhost` and `onebridges`. Significantly faster with lower thermals and zero-copy KMS scanout; currently in Alpha / active development.
 
 Both engines share:
 

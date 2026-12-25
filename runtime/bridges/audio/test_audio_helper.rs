@@ -124,8 +124,18 @@ struct Knobs {
     mic_stopped: Option<mpsc::Sender<()>>,
     mic_closed: Option<mpsc::Sender<bool>>,
     mic_start_fails_once: bool,
+    /// requestStart calls on input streams (a lingering microphone needs none at its next START).
+    mic_starts: u32,
     /// An input open takes this long inside AAudio (S24 Ultra Boot 15b: about 5 s in a session).
     mic_open_delay_s: f64,
+    /// #551: a speaker open takes this long inside AAudio (takeover with audioserver's services missing), then gives
+    /// the next of `out_open_fail` (front first) instead of a stream while there is one.
+    out_open_delay_s: f64,
+    out_open_fail: VecDeque<i32>,
+    /// What servicemanager says (None: not known).
+    services: Option<AudioServices>,
+    /// Opens of the speaker that returned an error.
+    out_open_failures: u32,
 }
 
 impl Knobs {
@@ -174,7 +184,12 @@ impl Knobs {
             mic_stopped: None,
             mic_closed: None,
             mic_start_fails_once: false,
+            mic_starts: 0,
             mic_open_delay_s: 0.0,
+            out_open_delay_s: 0.0,
+            out_open_fail: VecDeque::new(),
+            services: None,
+            out_open_failures: 0,
         }
     }
 }
@@ -368,6 +383,7 @@ impl AStream for FakeStream {
         if self.channels == 1 {
             let (starting, gate) = {
                 let mut k = self.fake.k();
+                k.mic_starts += 1;
                 (k.mic_starting.take(), k.mic_start_gate.take())
             };
             if let Some(tx) = starting {
@@ -619,6 +635,18 @@ impl AAudio for FakeAAudio {
             nap_s(delay); // the knobs' lock is not held: the speaker's opens go on meanwhile
         }
         let mut k = self.0.k();
+        if r.output {
+            drop(k);
+            let delay = self.0.k().out_open_delay_s;
+            if delay > 0.0 {
+                nap_s(delay); // as AAudio inside libaudioclient's service lookups, the knobs' lock not held
+            }
+            k = self.0.k();
+            if let Some(rc) = k.out_open_fail.pop_front() {
+                k.out_open_failures += 1;
+                return Err(rc);
+            }
+        }
         if !r.output {
             if let Some(tx) = &k.mic_opened {
                 let _ = tx.send(*r);
@@ -697,6 +725,9 @@ impl AAudio for FakeAAudio {
         }
         Some(k.mmap_policy_rc)
     }
+    fn audio_services(&self) -> Option<AudioServices> {
+        self.0.k().services
+    }
     fn volume_calls(&self) -> VolumeCalls {
         // the Android 16 form of the set, as on the phone; initStreamVolume in libaudiobase.so (the S25 Ultra's)
         VolumeCalls { get: true, max: true, set: false, set_muted: true, init: true }
@@ -749,8 +780,15 @@ fn send(fd: RawFd, bytes: &[u8]) {
 }
 
 impl Run {
+    /// The microphone's STOP stops and parks its stream (ONEIOS_AUDIO_MIC_LINGER_S=0): the cases written before the
+    /// microphone linger. `up_mic_linger` gives it.
     fn up(fake: &Arc<Fake>, linger: &str) -> Run {
+        Run::up_mic_linger(fake, linger, "0")
+    }
+
+    fn up_mic_linger(fake: &Arc<Fake>, linger: &str, mic_linger: &str) -> Run {
         std::env::set_var("ONEIOS_AUDIO_LINGER_S", linger);
+        std::env::set_var("ONEIOS_AUDIO_MIC_LINGER_S", mic_linger);
         let (guest, theirs) = pair();
         let helper = Helper::new(theirs, Arc::new(FakeAAudio(Arc::clone(fake))));
         let h = Arc::clone(&helper);
@@ -2451,6 +2489,182 @@ fn mic_native_cancel_during_open_or_start_parks_stream_for_reuse() {
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
 }
 
+/// Waits up to `within_s` for `cond`; whether it came true.
+fn wait_for(within_s: f64, cond: impl Fn() -> bool) -> bool {
+    let deadline = time::monotonic_s() + within_s;
+    while time::monotonic_s() < deadline {
+        if cond() {
+            return true;
+        }
+        nap_s(0.002);
+    }
+    cond()
+}
+
+/// No microphone PCM in the socket for `quiet_s` (the helper drops a lingering input's periods).
+fn no_mic_pcm_for(fd: RawFd, quiet_s: f64) -> bool {
+    let mut buf = vec![0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
+    let deadline = time::monotonic_s() + quiet_s;
+    while time::monotonic_s() < deadline {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut pfd, 1, 20) } <= 0 {
+            continue;
+        }
+        // SAFETY: a valid buffer of its length.
+        let got = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        if got >= AU_HEADER as isize {
+            let h = AuHeader::read_from(&buf);
+            if h.kind == AU_PCM && h.output == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Issues #483 and #484 (0.1.114, Fold5 and S26 Ultra): `requestStart` of the prepared, stopped AudioRecord took
+/// 5.0-5.2 s at every recording, so a 3.9 s clip got no sound and each video lost its first 5 s. The native STOP now
+/// keeps the started stream running (its periods dropped) and the next START sends at once: no open, no
+/// `requestStart`, and the packets carry the new recording's number (xnuhost drops any other).
+#[test]
+fn mic_native_stop_keeps_the_started_input_running_and_the_next_start_needs_no_request_start() {
+    use super::{AudioBackend, AudioHelper};
+    use std::time::{Duration, Instant};
+    let _env = env_lock();
+    let (opened, requests) = mpsc::channel();
+    let (stopped, stops) = mpsc::channel();
+    let knobs =
+        Knobs { hal: Hal::MmapExclusive, mic_opened: Some(opened), mic_stopped: Some(stopped), ..Knobs::base() };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up_mic_linger(&fake, "0", "60");
+    assert_eq!(run.helper.settings.mic_linger_s, 60);
+    let backend = AudioHelper::from_fd(run.guest.try_clone().unwrap()).prepare_native_mic().unwrap();
+    requests.recv_timeout(Duration::from_secs(3)).unwrap();
+    let stream = fake.k().first_in.clone().unwrap();
+    backend.start(false, RATE, 1).unwrap();
+    assert_eq!(backend.read(&mut [0; 240]), 240);
+    assert_eq!(fake.k().mic_starts, 1);
+    for _ in 0..3 {
+        backend.stop(false).unwrap();
+        assert!(wait_for(2.0, || run.helper.mic_lingering()), "the STOP must keep the started input running");
+        assert!(stops.try_recv().is_err(), "a lingering input is not stopped");
+        assert!(run.helper.streams_open().1 && !stream.closed.load(Ordering::Acquire));
+        assert!(no_mic_pcm_for(run.guest.as_raw_fd(), 0.15), "a lingering input's periods are dropped");
+        let started = Instant::now();
+        backend.start(false, RATE, 1).unwrap();
+        let mut pcm = [0; 240];
+        assert_eq!(backend.read(&mut pcm), 240, "the new recording's number on the running stream's periods");
+        assert!(started.elapsed() < Duration::from_millis(300), "first period {:?} after START", started.elapsed());
+        assert!(!run.helper.mic_lingering());
+        let k = fake.k();
+        assert_eq!((k.in_opens, k.mic_starts), (1, 1), "no open and no requestStart at a START within the linger");
+    }
+    backend.stop(false).unwrap();
+    drop(backend);
+    run.down(); // the way back closes a lingering input too
+    assert!(stream.closed.load(Ordering::Acquire));
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+    std::env::remove_var("ONEIOS_AUDIO_MIC_LINGER_S");
+}
+
+/// The linger is bounded: past ONEIOS_AUDIO_MIC_LINGER_S the input is stopped and parked as a plain STOP does (not
+/// closed: the next START still needs no open), even while the speaker's periods keep the receive loop busy.
+#[test]
+fn mic_native_linger_ends_with_stop_and_park_even_while_the_speaker_plays() {
+    use super::{AudioBackend, AudioHelper};
+    use std::time::Duration;
+    let _env = env_lock();
+    let (opened, requests) = mpsc::channel();
+    let (stopped, stops) = mpsc::channel();
+    let knobs = Knobs { hal: Hal::NoMmap, mic_opened: Some(opened), mic_stopped: Some(stopped), ..Knobs::base() };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up_mic_linger(&fake, "0", "1");
+    let backend = AudioHelper::from_fd(run.guest.try_clone().unwrap()).prepare_native_mic().unwrap();
+    requests.recv_timeout(Duration::from_secs(3)).unwrap();
+    let stream = fake.k().first_in.clone().unwrap();
+    backend.start(false, RATE, 1).unwrap();
+    assert_eq!(backend.read(&mut [0; 240]), 240);
+    backend.stop(false).unwrap();
+    assert!(wait_for(2.0, || run.helper.mic_lingering()));
+    // The speaker's packets every 5 ms: the receive loop never has a quiet second.
+    run.header(AU_START, true, 2, RATE);
+    let mut pkt = vec![0u8; AU_HEADER + 240 * 4];
+    pkt[..AU_HEADER].copy_from_slice(
+        &AuHeader { kind: AU_PCM, output: 1, channels: 2, value: 240, ..Default::default() }.to_bytes(),
+    );
+    let t0 = time::monotonic_s();
+    while run.helper.mic_lingering() && time::monotonic_s() - t0 < 3.0 {
+        send(run.guest.as_raw_fd(), &pkt);
+        nap_s(0.005);
+    }
+    let lingered = time::monotonic_s() - t0;
+    assert!(!run.helper.mic_lingering(), "the linger must end while the speaker plays");
+    assert!(lingered < 2.0, "ended {lingered:.2} s after the speaker started (linger 1 s)");
+    stops.recv_timeout(Duration::from_secs(1)).expect("stopped and parked");
+    assert!(!run.helper.streams_open().1 && !stream.closed.load(Ordering::Acquire));
+    // The parked input: one more requestStart, still no open.
+    backend.start(false, RATE, 1).unwrap();
+    assert_eq!(backend.read(&mut [0; 240]), 240);
+    {
+        let k = fake.k();
+        assert_eq!((k.in_opens, k.mic_starts), (1, 2));
+    }
+    backend.stop(false).unwrap();
+    drop(backend);
+    run.down();
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+    std::env::remove_var("ONEIOS_AUDIO_MIC_LINGER_S");
+}
+
+/// Fold5 #484: the guest's STOP came 3.9 s into a 5 s `requestStart` ("opened and started in 5011 ms, after the
+/// guest's STOP: closed"). The paid start is now kept running for the next START instead of stopped again.
+#[test]
+fn mic_native_start_that_returns_after_the_stop_is_kept_running_for_the_next_start() {
+    use super::{AudioBackend, AudioHelper};
+    use std::time::{Duration, Instant};
+    let _env = env_lock();
+    let (opened, requests) = mpsc::channel();
+    let (stopped, stops) = mpsc::channel();
+    let (starting, start_reached) = mpsc::channel();
+    let (release_start, start_gate) = mpsc::channel();
+    let knobs = Knobs {
+        hal: Hal::MmapExclusive,
+        mic_opened: Some(opened),
+        mic_stopped: Some(stopped),
+        mic_starting: Some(starting),
+        mic_start_gate: Some(start_gate),
+        ..Knobs::base()
+    };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up_mic_linger(&fake, "0", "60");
+    let backend = AudioHelper::from_fd(run.guest.try_clone().unwrap()).prepare_native_mic().unwrap();
+    requests.recv_timeout(Duration::from_secs(3)).unwrap();
+    let stream = fake.k().first_in.clone().unwrap();
+    backend.start(false, RATE, 1).unwrap();
+    start_reached.recv_timeout(Duration::from_secs(3)).unwrap();
+    backend.stop(false).unwrap(); // the short clip ends inside requestStart
+    nap_s(0.05);
+    release_start.send(()).unwrap();
+    assert!(wait_for(2.0, || run.helper.mic_lingering()), "the late start must be kept running");
+    assert!(stops.try_recv().is_err() && !stream.closed.load(Ordering::Acquire));
+    let started = Instant::now();
+    backend.start(false, RATE, 1).unwrap();
+    assert_eq!(backend.read(&mut [0; 240]), 240);
+    assert!(started.elapsed() < Duration::from_millis(300), "first period {:?} after START", started.elapsed());
+    {
+        let k = fake.k();
+        assert_eq!((k.in_opens, k.mic_starts), (1, 1));
+    }
+    backend.stop(false).unwrap();
+    assert!(wait_for(2.0, || run.helper.mic_lingering()));
+    drop(backend);
+    run.down();
+    assert!(stream.closed.load(Ordering::Acquire));
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+    std::env::remove_var("ONEIOS_AUDIO_MIC_LINGER_S");
+}
+
 #[test]
 fn mic_native_cancel_during_prepare_cannot_start_capture_or_hold_up_shutdown() {
     use super::{AudioBackend, AudioHelper};
@@ -2785,4 +2999,125 @@ fn a_refused_media_pin_is_asked_for_again_at_the_next_open() {
     run.down();
     assert_eq!(fake.k().media_index, 7, "and put back when the helper ended");
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+}
+
+// ---- #551: the speaker's open off the receive loop, its retries, the drop count -----------------------------------
+
+/// The backoff: 0.5 s doubling to 30 s; a due try with the services missing opens nothing and looks again in 1 s.
+#[test]
+fn open_retry_backs_off_and_waits_for_the_audio_services() {
+    let mut r = OpenRetry::default();
+    let delays: Vec<f64> = (0..9).map(|_| r.failed(100.0)).collect();
+    assert_eq!(delays, [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]);
+    let mut r = OpenRetry::default();
+    r.failed(0.0);
+    assert!(!r.due(0.4, None), "not before its time");
+    let missing = AudioServices { flinger: true, policy: false, aaudio: false };
+    assert!(!r.due(0.5, Some(missing)), "no open while media.audio_policy is missing");
+    assert_eq!(r.next_at, 0.5 + OpenRetry::SERVICES_S);
+    assert!(!r.due(1.2, Some(AudioServices { flinger: true, policy: true, aaudio: false })), "the next look is at 1.5");
+    let ready = AudioServices { flinger: true, policy: true, aaudio: false };
+    assert!(ready.ready(), "media.aaudio is MMAP's only: not needed");
+    assert!(r.due(1.5, Some(ready)));
+    assert!(r.due(1.5, None), "not known: open as before");
+    assert!(open_error_retryable(AAUDIO_ERROR_NO_SERVICE));
+    assert!(open_error_retryable(AAUDIO_ERROR_DISCONNECTED));
+    assert!(!open_error_retryable(-896), "AAUDIO_ERROR_INTERNAL is not tried again");
+    assert_eq!(missing.line(), "media.audio_flinger registered, media.audio_policy missing, media.aaudio missing");
+}
+
+fn native_start(run: &Run) {
+    let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved: AU_START_PASSTHROUGH, value: RATE };
+    send(run.guest.as_raw_fd(), &start.to_bytes());
+}
+
+fn native_periods(run: &Run, n: usize) {
+    let pcm = [1000i16; 480];
+    let h = AuHeader { kind: AU_PCM, output: 1, channels: 2, value: 240, ..Default::default() };
+    for _ in 0..n {
+        send(run.guest.as_raw_fd(), &au_message(h, &pcm));
+    }
+}
+
+/// #517/#486/#503/#524 (report 91: 1,258,816 frames rejected on the Nubia): AAudio's speaker open sat in
+/// libaudioclient's service lookups, then failed with AAUDIO_ERROR_NO_SERVICE. The receive loop must go on reading
+/// periods while it is inside AAudio, open nothing again while servicemanager lacks the services, and open the speaker
+/// as soon as they are registered.
+#[test]
+fn a_blocked_speaker_open_keeps_the_loop_reading_and_retries_once_the_services_appear() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    std::env::set_var("ONEIOS_AUDIO_OPEN_WAIT_MS", "100");
+    let missing = AudioServices { flinger: true, policy: false, aaudio: false };
+    let knobs = Knobs {
+        out_open_delay_s: 0.8,
+        out_open_fail: VecDeque::from([AAUDIO_ERROR_NO_SERVICE]),
+        services: Some(missing),
+        ..Knobs::base()
+    };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up(&fake, "60");
+    native_start(&run);
+    // While the open is inside AAudio the loop takes the periods (before #551 nothing read them until it returned).
+    native_periods(&run, 40);
+    assert!(wait_for(0.5, || run.stats().r#in >= 40 * 240), "the receive loop waited for the speaker's open");
+    assert_eq!(fake.k().out_open_failures, 0, "the open is still inside AAudio");
+    assert!(!run.helper.streams_open().0);
+    assert!(run.helper.ring().count <= ms_frames(250), "only the newest 250 ms are kept for the stream");
+    // It fails with NO_SERVICE; the retry is due 0.5 s later, but servicemanager still lacks media.audio_policy.
+    assert!(wait_for(2.0, || fake.k().out_open_failures == 1));
+    fake.k().out_open_delay_s = 0.0;
+    native_periods(&run, 20);
+    nap_s(1.5);
+    assert_eq!(fake.k().out_opens, 0, "an open while the services are missing would only wait in AAudio again");
+    assert!(run.helper.out_dropped_frames() > 0, "periods with no stream are counted");
+    // The services come up: the speaker opens at the next look (at most 1 s).
+    fake.k().services = Some(AudioServices { flinger: true, policy: true, aaudio: true });
+    assert!(wait_for(2.0, || run.helper.streams_open().0), "the speaker did not open once the services appeared");
+    assert_eq!(fake.k().out_opens, 1);
+    native_periods(&run, 20);
+    assert!(wait_for(1.0, || run.stats().r#in >= 20 * 240));
+    run.header(AU_STOP, true, 0, 0);
+    run.down();
+    std::env::remove_var("ONEIOS_AUDIO_OPEN_WAIT_MS");
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+/// #551: a failure that is not retryable is given up (no retry loop) and its periods are only counted; a slow open
+/// that does return is taken by the loop, with what it kept meanwhile.
+#[test]
+fn a_slow_open_is_taken_when_it_returns_and_a_final_failure_only_counts_periods() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    std::env::set_var("ONEIOS_AUDIO_OPEN_WAIT_MS", "50");
+    // 1. Slow, then a stream: taken off the loop.
+    let knobs = Knobs { out_open_delay_s: 0.4, ..Knobs::base() };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up(&fake, "60");
+    native_start(&run);
+    native_periods(&run, 10);
+    assert!(wait_for(0.3, || run.stats().r#in >= 10 * 240), "the loop waited for the open");
+    assert!(!run.helper.streams_open().0);
+    assert!(wait_for(2.0, || run.helper.streams_open().0), "the stream was not taken when the open returned");
+    assert_eq!(fake.k().out_opens, 1);
+    run.header(AU_STOP, true, 0, 0);
+    run.down();
+
+    // 2. AAUDIO_ERROR_INTERNAL: no retry, every period counted.
+    // (Both paths: the MMAP open, then the mixer track it falls back to.)
+    let knobs = Knobs { out_open_fail: VecDeque::from([-896, -896]), ..Knobs::base() };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up(&fake, "60");
+    native_start(&run);
+    assert!(wait_for(1.0, || fake.k().out_open_failures == 2));
+    native_periods(&run, 30);
+    assert!(wait_for(1.0, || run.helper.out_dropped_frames() >= 30 * 240));
+    nap_s(0.7);
+    assert_eq!(fake.k().out_open_failures, 2, "a non-retryable failure was tried again");
+    assert_eq!(fake.k().out_opens, 0);
+    run.down();
+    std::env::remove_var("ONEIOS_AUDIO_OPEN_WAIT_MS");
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
 }

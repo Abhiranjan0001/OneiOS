@@ -1134,6 +1134,20 @@ pub fn write_held(addr: u64) -> bool {
     monotonic_ns() - g_released_ns.load(Ordering::SeqCst) < 2 * 1000000000
 }
 
+/// Test hook: holds (or lets go of) writers to [lo, hi) as make_shareable does.
+#[cfg(test)]
+pub fn test_hold(lo: u64, hi: u64, holding: bool) {
+    g_held_lo.store(lo, Ordering::SeqCst);
+    g_held_hi.store(hi, Ordering::SeqCst);
+    if !holding {
+        g_released_ns.store(monotonic_ns(), Ordering::SeqCst);
+    }
+    g_holding.store(u32::from(holding), Ordering::SeqCst);
+    if !holding {
+        shm::futex_wake_all(&g_holding);
+    }
+}
+
 /// One zeroed page of this process's memory inside the guest's address range, for a test that passes guest pointers.
 #[cfg(test)]
 pub fn test_guest_page() -> u64 {

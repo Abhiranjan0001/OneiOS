@@ -43,6 +43,7 @@ static NSString *const kOneiOSImportWifiReqFile = @"import_wifi.request";
 static NSString *const kOneiOSImportWifiRespFile = @"import_wifi.response.json";
 static NSString *const kOneiOSPrivacyDisplayReqFile = @"privacy_display.request";
 static NSString *const kOneiOSPenButtonReqFile = @"pen_button.request";
+static NSString *const kOneiOSTouchRotateReqFile = @"touch_rotate.request";
 static NSString *const kOneiOSRecentLogFile = @"recent.log";
 
 /* Exact path, keys, and Darwin notification read by userland/ultra-island/UltraIslandTweak.m */
@@ -411,6 +412,32 @@ static NSString *oneios_trigger_pen_button(NSString *mapping, NSString *requestI
     return nil;
 }
 
+static NSString *oneios_trigger_touch_rotate(NSInteger degrees, NSString *requestID) {
+    NSDictionary *request = @{
+        @"action": @"touch_rotate",
+        @"degrees": @(degrees),
+        @"request_id": requestID ?: @"",
+        @"source": @"org.oneios.ControlCenter",
+        @"version": @1,
+    };
+    NSError *jsonError = nil;
+    NSData *payload = [NSJSONSerialization dataWithJSONObject:request options:0 error:&jsonError];
+    if (!payload) {
+        return [NSString stringWithFormat:@"Touch rotation request failed (%@).",
+                                          jsonError.localizedDescription ?: @"JSON error"];
+    }
+    NSString *reqPath = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSTouchRotateReqFile];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:reqPath]) {
+        return @"Host has not collected the previous touch rotation request.";
+    }
+    NSString *fileErr = nil;
+    if (!oneios_atomic_write_data(reqPath, payload, &fileErr)) {
+        return [NSString stringWithFormat:@"Host control bridge unavailable (%@).",
+                                          fileErr ?: @"no active OneiOS session"];
+    }
+    return nil;
+}
+
 static NSString *oneios_pen_action_label(NSString *action) {
     NSString *value = action.length ? action.lowercaseString : @"none";
     if ([value isEqualToString:@"action_button"]) return @"Action Button";
@@ -631,6 +658,10 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     NSString *_penRequestID;
     NSString *_penError;
     NSString *_penPendingAction;
+    NSString *_touchRequestID;
+    NSString *_touchError;
+    NSString *_touchNote;
+    NSNumber *_touchPendingDegrees;
 }
 
 - (instancetype)init {
@@ -864,6 +895,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     [self updateHeaderMetrics];
     if (_privacyRequestID) [self checkPrivacyReply];
     if (_penRequestID) [self checkPenReply];
+    if (_touchRequestID) [self checkTouchReply];
     if (!self.tableView.isDragging && !self.tableView.isDecelerating) {
         [self.tableView reloadData];
     }
@@ -882,7 +914,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         case 0: return 7; /* Live Telemetry */
         case 1: return (NSInteger)_bridgeDefs.count; /* Hardware Bridges */
         case 2: return 2; /* Display */
-        case 3: return 1; /* S Pen */
+        case 3: return 2; /* Touch & S Pen: side button, touch rotation */
         case 4: return 2; /* Session Actions */
         default: return 0;
     }
@@ -894,7 +926,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         case 0: return @"Live Telemetry";
         case 1: return @"Hardware Bridges";
         case 2: return @"Display";
-        case 3: return @"S Pen";
+        case 3: return @"Touch & S Pen";
         case 4: return @"Session Actions";
         default: return nil;
     }
@@ -903,7 +935,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
     if (section == 2) return _privacyError ?: @"S26 Ultra panel privacy control.";
-    if (section == 3) return _penError ?: @"Action Button follows the side button's press-and-hold; other actions trigger on press.";
+    if (section == 3) return _touchError ?: _penError ?: _touchNote ?: @"Action Button follows the side button's press-and-hold; other actions trigger on press.";
     if (section == 4) return _actionStatusText;
     return nil;
 }
@@ -1142,6 +1174,40 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         return cell;
     }
 
+    if (indexPath.section == 3 && indexPath.row == 1) {
+        static NSString *const kTouchRotateId = @"TouchRotateCell";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kTouchRotateId];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kTouchRotateId];
+            cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+            cell.textLabel.adjustsFontForContentSizeCategory = YES;
+            cell.detailTextLabel.font = oneios_font(UIFontTextStyleSubheadline);
+            cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
+        NSDictionary *touch = as_dict(snap[@"touch_rotate"]);
+        BOOL available = connected && touch != nil && [as_number(touch[@"available"]) boolValue];
+        NSInteger degrees = _touchPendingDegrees ? _touchPendingDegrees.integerValue
+                                                 : [as_number(touch[@"degrees"]) integerValue];
+        cell.textLabel.text = @"Touch Rotation";
+        cell.imageView.image = oneios_symbol(@"rotate.right", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemOrangeColor;
+        if (!connected) {
+            cell.detailTextLabel.text = @"Waiting for host";
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else if (!available) {
+            cell.detailTextLabel.text = @"Unavailable";
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else {
+            cell.detailTextLabel.text = degrees == 0 ? @"0 deg (default)"
+                                                     : [NSString stringWithFormat:@"%ld deg", (long)degrees];
+            cell.detailTextLabel.textColor = degrees == 0 ? UIColor.secondaryLabelColor : UIColor.systemOrangeColor;
+        }
+        cell.selectionStyle = (available && !_touchRequestID)
+            ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+
     if (indexPath.section == 3) {
         static NSString *const kPenActionId = @"PenActionCell";
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kPenActionId];
@@ -1210,6 +1276,14 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 3 && indexPath.row == 1) {
+        NSDictionary *snap = [OneiOSTelemetryStore sharedStore].snapshot;
+        BOOL connected = [OneiOSTelemetryStore sharedStore].hostConnected && snap != nil;
+        NSDictionary *touch = as_dict(snap[@"touch_rotate"]);
+        if (!connected || touch == nil || ![as_number(touch[@"available"]) boolValue] || _touchRequestID) return;
+        [self promptTouchRotateFromCell:[tableView cellForRowAtIndexPath:indexPath]];
+        return;
+    }
     if (indexPath.section == 3) {
         NSDictionary *snap = [OneiOSTelemetryStore sharedStore].snapshot;
         BOOL connected = [OneiOSTelemetryStore sharedStore].hostConnected && snap != nil;
@@ -1337,6 +1411,89 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 
 - (void)onPrivacyMaximumChanged:(UISwitch *)sender {
     [self sendPrivacyRequestWithEnable:nil level:@(sender.on ? 1 : 0)];
+}
+
+- (void)finishTouchRequest:(NSString *)requestID error:(NSString *)error note:(NSString *)note {
+    if (![_touchRequestID isEqualToString:requestID]) return;
+    _touchRequestID = nil;
+    _touchPendingDegrees = nil;
+    _touchError = error;
+    _touchNote = error ? nil : note;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
+    [[OneiOSTelemetryStore sharedStore] refreshNow];
+}
+
+- (void)checkTouchReply {
+    NSString *requestID = _touchRequestID;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *path = [oneios_active_run_dir() stringByAppendingPathComponent:@"touch_rotate.response.json"];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) return;
+        NSDictionary *reply = as_dict([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
+        if (![requestID isEqualToString:as_string(reply[@"request_id"])]) return;
+        BOOL ok = [as_number(reply[@"ok"]) boolValue];
+        NSString *message = as_string(reply[@"message"]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishTouchRequest:requestID
+                               error:ok ? nil : (message ?: @"Touch rotation update failed.")
+                                note:message];
+        });
+    });
+}
+
+- (void)sendTouchRotateRequest:(NSInteger)degrees {
+    if (_touchRequestID) return;
+    NSString *requestID = NSUUID.UUID.UUIDString;
+    _touchRequestID = requestID;
+    _touchPendingDegrees = @(degrees);
+    _touchError = nil;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *error = oneios_trigger_touch_rotate(degrees, requestID);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error) {
+                [self finishTouchRequest:requestID error:error note:nil];
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                [self finishTouchRequest:requestID error:@"Host did not confirm the touch rotation." note:nil];
+            });
+        });
+    });
+}
+
+/* Issue #520: a phone whose touchscreen is turned against its panel (Galaxy Z Fold, report 92). The angle applies at
+ * once, so a wrong pick is fixed by tapping where the row now appears; the host saves it as touch-rotate for the next
+ * session, and tracker reports carry it in their switches. */
+- (void)promptTouchRotateFromCell:(UITableViewCell *)sourceCell {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"Touch Rotation"
+                         message:@"Pick the angle where a tap lands under your finger. It applies at once and is "
+                                 @"kept for the next session. Then send a report so this phone gets it by default."
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSArray *> *choices = @[
+        @[ @0, @"0 degrees (no turn)" ],
+        @[ @90, @"90 degrees clockwise" ],
+        @[ @180, @"180 degrees" ],
+        @[ @270, @"270 degrees clockwise" ],
+    ];
+    __weak typeof(self) weakSelf = self;
+    for (NSArray *choice in choices) {
+        NSInteger degrees = [choice[0] integerValue];
+        [sheet addAction:[UIAlertAction actionWithTitle:choice[1]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            (void)action;
+            [weakSelf sendTouchRotateRequest:degrees];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    UIPopoverPresentationController *popover = sheet.popoverPresentationController;
+    if (popover) {
+        popover.sourceView = sourceCell ?: self.view;
+        popover.sourceRect = sourceCell ? sourceCell.bounds : self.view.bounds;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)finishPenRequest:(NSString *)requestID error:(NSString *)error {

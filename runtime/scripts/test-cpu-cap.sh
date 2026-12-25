@@ -364,7 +364,9 @@ printf 'host-info: device=galaxy-s25-ultra takeover=yes (matched)\n' > "$FIXTURE
 if OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail 'automatic switch accepted a changed identity'; fi
 contains 'the automatic profile was not detected'
 contains 'host-info: device=galaxy-s25-ultra'
-OUTPUT=$(mode_check hosted)
+OUTPUT=$(mode_check hosted 2>&1) || :
+contains 'iKernel on every phone'
+OUTPUT=$(ONEIOS_ENGINE=xnu mode_check hosted)
 contains 'MODE OK hosted'
 contains 'Host profile: host-info: device=galaxy-s25-ultra'
 echo 'automatic profile preflight test: pass (iKernel, DRM, Metal, conflicting engines, missing GPU host, host-device=none, named phone)'

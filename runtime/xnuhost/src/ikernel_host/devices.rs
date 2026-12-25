@@ -18,7 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use onebridges::audio::{proto::AU_MAX_FRAMES, AudioBackend, AudioHelper};
+use onebridges::audio::{proto::AU_MAX_FRAMES, AudioBackend, AudioHelper, RejectSummary, RejectTally};
 use onebridges::battery::{self as bat, Sample};
 use onecamera::link::Camera;
 use xh_core::{loge, logi};
@@ -317,6 +317,23 @@ fn pump_pcm(
     }
 }
 
+/// One line for a run of speaker periods the helper's socket did not take (#551).
+fn log_rejects(s: &RejectSummary, tail: &str) {
+    if s.first {
+        loge!("ikernel: audio: speaker packet rejected (errno {})", s.error);
+    } else {
+        loge!(
+            "ikernel: audio: {} speaker frames in {} packets rejected in {} ms (errno {}, {} in all){}",
+            s.frames,
+            s.packets,
+            s.window_ms,
+            s.error,
+            s.total_frames,
+            tail
+        );
+    }
+}
+
 /// Spawn the helper at format negotiation, but open AAudio only on the first complete PCM frame.
 /// IDAU can sit idle for minutes after its header. Opening on the header made the MMAP
 /// watchdog demote the stream before a single sample arrived on Boot 36.
@@ -361,7 +378,9 @@ pub fn audio_main(
     }
     let passthrough = f.rate == 48_000 && f.channels == 2 && f.bits == 16;
     let mut started = false;
-    let mut failed_frames = 0u64;
+    // #551: a helper stuck in AAudio's open filled its socket and every period after was rejected: one line at the
+    // first, then one summary per 10 s and one when packets are taken again, never one per packet.
+    let mut rejects = RejectTally::new(10.0);
     let mut queued_frames = 0u64;
     let handoff = passthrough
         && std::env::var("ONEIOS_AUDIO_HOST_VOLUME").as_deref() == Ok("ios")
@@ -391,15 +410,21 @@ pub fn audio_main(
                     }
                 }
                 queued_frames += frames;
+                if let Some(s) = rejects.flush(xh_core::time::monotonic_s()) {
+                    log_rejects(&s, " (taken again)");
+                }
             }
             Err(e) => {
-                if failed_frames == 0 {
-                    loge!("ikernel: audio: speaker packet rejected (errno {})", e);
+                if let Some(s) = rejects.add(frames, e, xh_core::time::monotonic_s()) {
+                    log_rejects(&s, "");
                 }
-                failed_frames += frames;
             }
         }
     });
+    if let Some(s) = rejects.flush(xh_core::time::monotonic_s()) {
+        log_rejects(&s, "");
+    }
+    let failed_frames = rejects.total_frames();
     if started {
         if let Some(a) = helper.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = a.stop(true);
