@@ -708,6 +708,10 @@ fn do_mmap(a: &[u64]) -> Sys {
             }
             return Sys::fail(d::err(e));
         }
+        if !anon {
+            // Library and data file pages stay droppable under the RAM lock (memfd memory stays pinned).
+            crate::proc::unlock_file_mapping(fd, r, len as usize);
+        }
         // The file's bytes from `off` on, for a private mapping of a regular file.
         let mut in_file = 0;
         if !anon && !shared && off >= 0 {

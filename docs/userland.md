@@ -1466,8 +1466,23 @@ WebContent stayed: host CPU reached 674% of 800 (470% system, kswapd at 57%) and
 - daemons and WebKit helpers under 8 MB private are not shed (a relaunch costs what the kill gives back);
 - a tick stops once the memory freed is expected to bring availability back to 12%.
 
-Each kill logs `ikernel: jetsam: pid N (PATH, host H, K kB private) shed at memory level L (...)`. Host-tested
-only until the next Tab S9 boot.
+Each kill logs `ikernel: jetsam: pid N (PATH, host H, K kB private) shed at memory level L (...)`. Running on the Tab S9
+since 2026-12-25; not yet seen under memory pressure there.
+
+### Native RAM lock (`ikernel-ram-lock`, Tab S9)
+
+In iKernel mode every iOS process is a Linux process beside One UI, with no RAM block, so One UI's kswapd
+compressed iOS pages into zram under pressure. iKernel now pins iOS's anonymous memory as it is touched:
+`proc::lock_guest_memory` calls `mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)` in launchd at its first fork and
+in every forked guest child (fork drops the lock; a guest exec stays in the same host process and keeps it). File
+mappings are unlocked again (after each exec's image, dyld and shared cache are mapped, and on each guest mmap of a
+named file), so library pages stay droppable; memfd memory stays pinned. Default on for `iPad17,3`;
+`ikernel-ram-lock=0` (`IKERNEL_RAM_LOCK=0`) turns it off, `IKERNEL_RAM_LOCK=1` turns it on elsewhere. The start
+logs `ikernel: ram lock: iOS anonymous memory pinned as it is touched (...)`.
+
+Tab S9 (2026-12-25), after boot at the lock screen: locking everything first pinned 3.26 GB and left 647 MB
+available (22 jetsam kills, One UI's page cache at 250 MB, `low file detected`); with file maps unlocked, 1.79 GB
+pinned, 2.03 GB available, no jetsam kills, swap out 0 KiB/s.
 
 S24 Ultra Boot 32 recorded `SIGKILL requested by guest pid 26 (runningboardd)
 namespace 20 code 0x3e9` at 318038.334 and 318051.501 for the two Passbook

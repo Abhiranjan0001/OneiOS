@@ -355,6 +355,8 @@ pub struct Settings {
     pub vsync: bool,
     /// ikernel-swap-release=1|0 (1): swap-release pacing in `ikernel` (`0` sets `IKERNEL_SWAP_RELEASE=0`)
     pub swap_release: bool,
+    /// ikernel-ram-lock=1|0 (1): pin iOS memory against swap in `ikernel` on the Tab S9 (`0` sets `IKERNEL_RAM_LOCK=0`)
+    pub ram_lock: bool,
     /// ikernel-features=LIST: what ikernel took over from iDroid, `name` on and `-name` off, by commas (docs/booter.md)
     pub features: String,
     /// ikernel-swap-pacing=1|0 (1): limit compositor lead on the S24 Ultra and Tab S9 with the staged GPU driver.
@@ -417,6 +419,7 @@ const KEYS: &[&str] = &[
     "ikernel-log",
     "ikernel-vsync",
     "ikernel-swap-release",
+    "ikernel-ram-lock",
     "ikernel-features",
     "ikernel-swap-pacing",
     "ikernel-home-grid",
@@ -458,6 +461,7 @@ impl Default for Settings {
             log: String::new(),
             vsync: true,
             swap_release: true,
+            ram_lock: true,
             features: String::new(),
             swap_pacing: true,
             home_grid: true,
@@ -565,6 +569,7 @@ impl Settings {
             }
             "ikernel-vsync" => self.vsync = parse_bool(value)?,
             "ikernel-swap-release" => self.swap_release = parse_bool(value)?,
+            "ikernel-ram-lock" => self.ram_lock = parse_bool(value)?,
             "ikernel-features" => {
                 if !value.is_empty() && !value.split(',').all(|w| oneios_switches::IKERNEL_FEATURES.contains(&w.trim()))
                 {
@@ -659,6 +664,7 @@ impl Settings {
                 "ikernel-log" => self.log.clone_from(&lower.log),
                 "ikernel-vsync" => self.vsync = lower.vsync,
                 "ikernel-swap-release" => self.swap_release = lower.swap_release,
+                "ikernel-ram-lock" => self.ram_lock = lower.ram_lock,
                 "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
@@ -1421,6 +1427,7 @@ mod tests {
         let mut s = Settings::default();
         assert!(s.vsync);
         assert!(s.swap_release);
+        assert!(s.ram_lock);
         assert!(s.swap_pacing);
         assert!(s.home_grid);
         assert_eq!(s.refresh_source, RefreshSource::Kms);
@@ -1434,6 +1441,7 @@ mod tests {
         // Invalid values are rejected without mutating defaults.
         assert_eq!(s.set("ikernel-vsync", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-swap-release", "maybe"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-ram-lock", "maybe"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-swap-pacing", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-home-grid", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-refresh-source", "vrr"), Err(KeyError::Bad));

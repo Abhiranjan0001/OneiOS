@@ -1136,6 +1136,7 @@ pub const KEYS: &[Key] = &[
     int("ikernel-ppi", 120, 1000),
     flag("ikernel-vsync"),
     flag("ikernel-swap-release"),
+    flag("ikernel-ram-lock"),
     flag("ikernel-swap-pacing"),
     flag("ikernel-home-grid"),
     flag("ikernel-dynamic-island"),

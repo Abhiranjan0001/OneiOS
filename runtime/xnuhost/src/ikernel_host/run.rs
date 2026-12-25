@@ -412,6 +412,9 @@ pub fn ikernel_env(
     if !settings.swap_release {
         set_env_var(&mut out, "IKERNEL_SWAP_RELEASE", "0");
     }
+    if !settings.ram_lock {
+        set_env_var(&mut out, "IKERNEL_RAM_LOCK", "0");
+    }
     if settings.jailbreak {
         set_env_var(&mut out, "ONEIOS_IKERNEL_JAILBREAK", "1");
     } else if settings.was_set("ikernel-jailbreak") {

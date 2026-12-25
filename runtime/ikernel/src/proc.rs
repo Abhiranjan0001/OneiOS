@@ -226,8 +226,117 @@ fn fork_guest() -> libc::pid_t {
     crate::baseband::after_fork(child == 0);
     battery::after_fork(child == 0);
     crate::bsd::exec_pipes::after_fork(pipes, child == 0);
+    if child == 0 {
+        // fork does not pass memory locks on; a guest exec keeps them (it stays in this host process).
+        g_ram_locked.store(false, Ordering::Relaxed);
+        g_ram_held.store(false, Ordering::Relaxed);
+    }
+    lock_guest_memory();
     set_errno(saved_errno);
     child
+}
+
+/// Whether this host process has tried to pin its memory (`lock_guest_memory`).
+static g_ram_locked: AtomicBool = AtomicBool::new(false);
+/// Whether it holds the pin (mlockall succeeded).
+static g_ram_held: AtomicBool = AtomicBool::new(false);
+/// Set once the lock was reported (failed or pinned); children inherit it, so each is told once.
+static g_ram_lock_failed: AtomicBool = AtomicBool::new(false);
+/// Linux `MCL_ONFAULT`: lock pages as they are touched rather than faulting every mapping in.
+const kMclOnFault: c_int = 4;
+
+/// Whether iOS memory is pinned against swap: on the Tab S9 unless `IKERNEL_RAM_LOCK=0` (`ikernel-ram-lock=0`), and
+/// on any device with `IKERNEL_RAM_LOCK=1`. Without it, One UI's kswapd compressed iOS pages into zram under
+/// pressure and the screen stalled for seconds (Tab S9 2026-12-25).
+fn ram_lock_wanted(env: Option<&[u8]>, tablet: bool) -> bool {
+    match env {
+        Some(b"0") => false,
+        Some(b"1") => true,
+        _ => tablet,
+    }
+}
+
+/// Pins this guest process's memory, present and future, as it is touched (`mlockall` with `MCL_ONFAULT`), once per
+/// host process: the parent at its first fork, every child right after it. Locked pages leave reclaim to One UI's
+/// own memory and to iKernel's jetsam (`shed_under_pressure`), which keeps the return reserve.
+fn lock_guest_memory() {
+    if g_ram_locked.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    let wanted = *WANTED.get_or_init(|| {
+        ram_lock_wanted(std::env::var_os("IKERNEL_RAM_LOCK").as_deref().map(|v| v.as_encoded_bytes()), tablet_runtime())
+    });
+    if !wanted {
+        return;
+    }
+    // SAFETY: mlockall only changes this process's memory locking.
+    let rc = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | kMclOnFault) };
+    if rc != 0 && !g_ram_lock_failed.swap(true, Ordering::Relaxed) {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        logf!("ikernel: ram lock: mlockall failed (errno %d); iOS memory stays swappable", err);
+    } else if rc == 0 && self_pid() == 1 && !g_ram_lock_failed.swap(true, Ordering::Relaxed) {
+        logf!("ikernel: ram lock: iOS anonymous memory pinned as it is touched (mlockall MCL_ONFAULT, file maps unlocked; ikernel-ram-lock=0 to undo)");
+    }
+    if rc == 0 {
+        g_ram_held.store(true, Ordering::Relaxed);
+        unlock_file_maps();
+    }
+}
+
+/// Whether this process holds the RAM lock now (`lock_guest_memory` succeeded).
+fn ram_locked() -> bool {
+    g_ram_held.load(Ordering::Relaxed)
+}
+
+/// Whether a /proc/self/maps path names a real file, whose clean pages the kernel may drop and read again: not memfd
+/// or shared memory (`/memfd:`, `/dev/`, deleted), which is the guest's anonymous memory by another name.
+fn droppable_file(path: &[u8]) -> bool {
+    path.starts_with(b"/")
+        && !path.starts_with(b"/memfd:")
+        && !path.starts_with(b"/dev/")
+        && !path.ends_with(b"(deleted)")
+}
+
+/// Unlocks every file-backed mapping of this process: under the RAM lock, pinning the 2 GB shared cache and the
+/// libraries left One UI 250 MB of page cache (Tab S9 2026-12-25, `low file detected`). Only anonymous memory, what
+/// zram swapped, stays pinned.
+fn unlock_file_maps() {
+    if !ram_locked() {
+        return;
+    }
+    let Ok(maps) = std::fs::read("/proc/self/maps") else { return };
+    for line in maps.split(|&b| b == b'\n') {
+        // start-end perms offset dev inode path
+        let mut cols = line.splitn(6, |&b| b == b' ');
+        let Some(range) = cols.next() else { continue };
+        let path = cols.nth(4).map(|p| p.trim_ascii()).unwrap_or(b"");
+        if !droppable_file(path) {
+            continue;
+        }
+        let mut ends = range.split(|&b| b == b'-');
+        let hex = |s: Option<&[u8]>| {
+            s.and_then(|s| std::str::from_utf8(s).ok()).and_then(|s| usize::from_str_radix(s, 16).ok())
+        };
+        if let (Some(lo), Some(hi)) = (hex(ends.next()), hex(ends.next())) {
+            // SAFETY: munlock only clears the lock on this process's own mapping.
+            unsafe { libc::munlock(lo as *const c_void, hi - lo) };
+        }
+    }
+}
+
+/// Unlocks a guest file mapping just made (`do_mmap`) when `fd` is a named regular file; memfd memory stays pinned.
+pub fn unlock_file_mapping(fd: c_int, addr: *mut c_void, len: usize) {
+    if !ram_locked() {
+        return;
+    }
+    // SAFETY: fstat writes the stat buffer for a descriptor of ours; munlock touches only this mapping.
+    unsafe {
+        let mut st = core::mem::zeroed::<libc::stat>();
+        if libc::fstat(fd, &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_nlink > 0 {
+            libc::munlock(addr, len);
+        }
+    }
 }
 
 // The guest can inspect whole initial arguments through KERN_PROCARGS2.
@@ -2126,6 +2235,8 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     loader::airplay::prepare(path_cstr);
     loader::radio::prepare(path_cstr);
     wait_for_backboard(path_cstr);
+    // The image, dyld and the shared cache were just mapped under MCL_FUTURE: keep only anonymous memory pinned.
+    unlock_file_maps();
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
     enter_guest(&r);
@@ -5157,6 +5268,21 @@ pub(crate) mod tests {
         victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
         order_victims(&mut victims);
         assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 1]);
+    }
+
+    #[test]
+    fn ios_memory_is_pinned_on_the_tablet_unless_switched_off() {
+        assert!(ram_lock_wanted(None, true));
+        assert!(!ram_lock_wanted(None, false));
+        assert!(!ram_lock_wanted(Some(b"0"), true));
+        assert!(ram_lock_wanted(Some(b"1"), false));
+        assert!(ram_lock_wanted(Some(b"yes"), true));
+        assert!(droppable_file(b"/data/ikernel-root/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e"));
+        assert!(!droppable_file(b"/memfd:iosurface (deleted)"));
+        assert!(!droppable_file(b"/dev/ashmem/x"));
+        assert!(!droppable_file(b"/data/x (deleted)"));
+        assert!(!droppable_file(b"[anon:scudo]"));
+        assert!(!droppable_file(b""));
     }
 
     #[test]
