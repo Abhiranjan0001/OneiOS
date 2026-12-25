@@ -1290,6 +1290,7 @@ trail.
   | `NATIVE_METAL_SCHEDULED_PRESENT=1` | 73.4 | 137 | 81.8 |
   | `NM_V2_CA_TRIPLE_BUFFER=1` | 92.4 | 85 | 81.9 |
   | `NM_V2_CA_TRIPLE_BUFFER=1`, again | 85.9 | 144 | 98.9 |
+  | both switches | 65.6 | 269 | 78.3 |
 
   Scheduled present (off by default on A740 for ring-preemption safety) sped up the compositor but not the bench, and
   stays off.
