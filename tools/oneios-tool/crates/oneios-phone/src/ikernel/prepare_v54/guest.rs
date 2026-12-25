@@ -54,6 +54,7 @@ pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
 }
 
 const NATIVEMETAL_PUBLISH: &str = "System/Library/Extensions/NativeAdrenoMetal.publish";
+const LEGACY_CELL_DATA: &str = "usr/libexec/ikernel-cell-data";
 
 pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
@@ -410,6 +411,9 @@ impl Payload {
         if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
             return Ok(false);
         }
+        if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
+            return Ok(false);
+        }
         if let Some(enabled) = self.native_cellular_dual_sim_patch {
             if !oneios_fwprep::cache::v54_native_cellular_dual_sim_patch_is_current(root, enabled)? {
                 return Ok(false);
@@ -525,7 +529,7 @@ impl Payload {
         updates.push((STAMP, 0o600));
 
         oneios_fwprep::data::restore_wallpapers(root)?;
-        publish(cleanup, root, &updates, &["usr/libexec/ikernel-cell-data"])?;
+        publish(cleanup, root, &updates, &[LEGACY_CELL_DATA])?;
         if let Some(enabled) = self.native_cellular_dual_sim_patch {
             let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, enabled)
                 .map_err(|e| anyhow::anyhow!("native dual-SIM capability: {e}"))?;
@@ -1164,15 +1168,27 @@ mod tests {
         let work = setup_work(&stage);
         let root = stage.join("ikernel-root");
         fs::create_dir(&root).unwrap();
-        member(&root, "usr/libexec/ikernel-cell-data", b"obsolete helper");
+        member(&root, LEGACY_CELL_DATA, b"obsolete helper");
         member(&root, "usr/libexec/idroid-dns", b"unrelated helper");
+        let payload = Payload {
+            files: Vec::new(),
+            stamp: "current-runtime".into(),
+            camera_zoom: false,
+            native_cellular_dual_sim_patch: None,
+            jailbreak: false,
+            nativemetal: false,
+            synthesized_sums: false,
+        };
+        member(&root, STAMP, payload.stamp.as_bytes());
+        assert!(!payload.current(&root).unwrap());
 
-        publish(work, &root, &[], &["usr/libexec/ikernel-cell-data"]).unwrap();
+        publish(work, &root, &[], &[LEGACY_CELL_DATA]).unwrap();
 
-        assert!(!root.join("usr/libexec/ikernel-cell-data").exists());
+        assert!(!root.join(LEGACY_CELL_DATA).exists());
+        assert!(payload.current(&root).unwrap());
         assert_eq!(fs::read(root.join("usr/libexec/idroid-dns")).unwrap(), b"unrelated helper");
         let repeat = setup_work(&stage);
-        publish(repeat, &root, &[], &["usr/libexec/ikernel-cell-data"]).unwrap();
+        publish(repeat, &root, &[], &[LEGACY_CELL_DATA]).unwrap();
     }
 
     #[test]
