@@ -2826,6 +2826,10 @@ The change takes effect at the next V54 switch. A separately installed Island
 library remains owner-managed.
 An older prebuilt with none of them requires the guest build tools. Manual
 `sync-v54` remains available for development and optional Island controls.
+For S26 Ultra native cellular, run `prepare-v54` after a full sync: the sync
+removes the obsolete cell-data launchd job, but does not remove its executable
+or synchronize the guarded dual-SIM cache adaptations. An obsolete executable
+also makes `prepare-v54 --check` request a guest refresh.
 
 `oneios-tool phone --serial SERIAL ikernel prepare-v54 --check` checks the takeover
 root or the inputs for its first install. Omit `--check` to prepare a missing or empty

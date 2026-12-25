@@ -1428,7 +1428,10 @@ Keep matching versions for rollback. Check `$T phone sums` after updating.
 On the S24 Ultra, the following builds and installs the DNS, camera and Island updates together.
 Omit unneeded guest parts and their matching file options. Running just `$T phone ikernel sync-v54`
 refreshes the existing root's policy, registry, identity and preferences, and applies 24B156's verified 3x
-`CADisplayMode preferredScale` patch for iKernel.
+`CADisplayMode preferredScale` patch for iKernel. For the S26 Ultra native cellular migration, also run
+`$T phone ikernel prepare-v54`: `sync-v54` removes the obsolete cell-data launchd job but does not remove its
+executable or synchronize the guarded dual-SIM cache adaptations. An obsolete executable also makes
+`prepare-v54 --check` request a guest refresh.
 
 ```sh
 $T build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app

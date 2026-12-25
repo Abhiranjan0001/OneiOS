@@ -32,8 +32,8 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
@@ -46,6 +46,7 @@ use onebridges::wifi::nl;
 use onebridges::wifi::proto::{OwJoin, OW_SECURITY_AUTO, OW_SECURITY_OPEN};
 use onebridges::wifi::supplicant::{security_parse, Event as SupEvent, SelectionEventFn, Supplicant};
 use onebridges::wifi::{chip, wlan};
+use onecell::data::HostLink;
 use onecell::uplink::{kind_of, Kind as UplinkKind};
 use xh_core::{loge, logi};
 
@@ -70,6 +71,7 @@ pub const NETDEV_BACKLOG_MIN: u64 = 4096;
 /// unlinked immediately on start and again on `NetUplink::stop` / `Drop` without ever reading them.
 const SCRATCH_CRED_FILES: [&str; 4] =
     ["WifiConfigStore.xml", "WifiConfigStore-legacy.xml", "wpa_supplicant.conf", "host-wifi-snapshot"];
+const PDN_DNS_STATE_NAME: &str = "pdn-dns.state";
 
 // Generic netlink / nl80211 constants (<linux/netlink.h>, <linux/genetlink.h>, <linux/nl80211.h>).
 const NETLINK_GENERIC: i32 = 16;
@@ -136,6 +138,9 @@ const DHCP_NAK: u8 = 6;
 
 const SIOCGIFFLAGS: u32 = 0x8913;
 const SIOCSIFFLAGS: u32 = 0x8914;
+// <linux/sockios.h>: bionic and glibc share Linux's ifreq ABI.
+const SIOCGIFADDR: u32 = 0x8915;
+const SIOCGIFNETMASK: u32 = 0x891b;
 
 /// Active IPv4 link parameters of one Linux network interface (`wlan0` or `rmnet_data*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,14 +214,31 @@ pub struct RestorePlan {
 /// Tells the uplink's worker that the cellular bearer changed (one command, no polling). Weak: a notifier kept by
 /// the cellular link never keeps a stopped control alive, and after the stop it does nothing.
 #[derive(Clone)]
-pub struct CellNotifier(Weak<Ctl>);
+pub struct CellNotifier(CellNotifyTarget);
+#[derive(Clone)]
+enum CellNotifyTarget {
+    Wifi(Weak<Ctl>),
+    CellularOnly(Weak<PdnSignal>, std::thread::Thread),
+}
 
 impl CellNotifier {
     /// The bearer is up (or changed) with these IPv4 resolvers: replan routes, DNS and the guest's files.
-    pub fn bearer_changed(&self, dns: Vec<Ipv4Addr>) {
-        if let Some(ctl) = self.0.upgrade() {
-            if !ctl.stop.load(Ordering::Acquire) {
-                ctl.enqueue(Cmd::Cell(dns));
+    pub fn bearer_changed(&self, bearer: HostLink) {
+        match &self.0 {
+            CellNotifyTarget::Wifi(weak) => {
+                if let Some(ctl) = weak.upgrade() {
+                    if !ctl.stop.load(Ordering::Acquire) {
+                        ctl.enqueue(Cmd::Cell(bearer));
+                    }
+                }
+            }
+            CellNotifyTarget::CellularOnly(weak, worker) => {
+                if let Some(signal) = weak.upgrade() {
+                    if !signal.stop.load(Ordering::Acquire) {
+                        *signal.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(bearer);
+                        worker.unpark();
+                    }
+                }
             }
         }
     }
@@ -232,8 +254,37 @@ pub struct NetUplink {
     uplink_state: String,
     control: Option<WifiControl>,
     awdl: Option<AwdlLink>,
-    radio: Option<Box<dyn Radio>>,
+    pdn_only: Option<PdnOnly>,
     stopped: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CellOwner {
+    Legacy,
+    NativePdn,
+    IRadio,
+}
+
+impl CellOwner {
+    fn select_legacy_after_iradio_start_failure(&mut self, live_bearer: bool) -> bool {
+        if *self != Self::IRadio || live_bearer {
+            return false;
+        }
+        *self = Self::Legacy;
+        true
+    }
+}
+
+struct UplinkStart {
+    ifname: String,
+    owner: CellOwner,
+}
+
+impl UplinkStart {
+    fn discover(root: &str, owner: CellOwner) -> Self {
+        let ifname = onebridges::hw::treble::discover_wifi_iface(root).unwrap_or_else(|| "wlan0".to_owned());
+        Self { ifname, owner }
+    }
 }
 
 impl NetUplink {
@@ -241,12 +292,30 @@ impl NetUplink {
     /// writing `<scratch>/resolv.conf` and `<scratch>/uplink.state` (and `<root_parent>/network-v4` when
     /// `root_parent` is given).
     pub fn start(scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
-        let iface = onebridges::hw::treble::discover_wifi_iface("").unwrap_or_else(|| "wlan0".to_owned());
-        Self::start_with_iface(&iface, scratch, root_parent, s24_ultra)
+        Self::start_with_policy(scratch, root_parent, s24_ultra, CellOwner::Legacy)
+    }
+
+    pub(super) fn start_with_policy(
+        scratch: &str,
+        root_parent: Option<&str>,
+        s24_ultra: bool,
+        owner: CellOwner,
+    ) -> Option<Self> {
+        Self::start_resolved(UplinkStart::discover("", owner), scratch, root_parent, s24_ultra)
     }
 
     /// Starts the takeover uplink manager for a specific Wi-Fi interface name (normally `"wlan0"`).
     pub fn start_with_iface(ifname: &str, scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
+        Self::start_resolved(
+            UplinkStart { ifname: ifname.to_owned(), owner: CellOwner::Legacy },
+            scratch,
+            root_parent,
+            s24_ultra,
+        )
+    }
+
+    fn start_resolved(start: UplinkStart, scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
+        let ifname = start.ifname.as_str();
         if scratch.is_empty() {
             return None;
         }
@@ -256,6 +325,10 @@ impl NetUplink {
         }
 
         let scratch_trimmed = scratch.trim_end_matches('/');
+        if let Err(e) = clear_pdn_dns_state(scratch_trimmed) {
+            loge!("ikernel: net uplink: cannot clear stale PDN DNS state: {e}");
+            return None;
+        }
         let mut restore = RestorePlan {
             scratch: scratch_trimmed.to_owned(),
             resolv_conf: format!("{scratch_trimmed}/resolv.conf"),
@@ -296,15 +369,14 @@ impl NetUplink {
         }
 
         // 3. Discover any active Cellular data interface (`rmnet_data*` / `v4-rmnet_data*`).
-        let cell_link = discover_cellular_link();
+        let pdn_path = format!("{scratch_trimmed}/{PDN_DNS_STATE_NAME}");
+        let (cell_link, discovery) = session_cellular_link(&pdn_path, start.owner, false, None);
 
         // 4. Collect Cellular DNS props (if active) and build the route/DNS plan (Wi-Fi starts idle for iOS).
-        let extra_dns = if cell_link.is_some() {
-            collect_android_dns_props(&["net.dns1", "net.dns2", "net.dns3", "net.dns4"])
-        } else {
-            Vec::new()
-        };
-        let plan = build_route_plan(None, cell_link, &extra_dns);
+        let extra_dns = cell_link.as_ref().filter(|_| !discovery.modem_record()).map(|c| {
+            (c.ifname.clone(), c.ip, collect_android_dns_props(&["net.dns1", "net.dns2", "net.dns3", "net.dns4"]))
+        });
+        let plan = build_route_plan(None, cell_link, extra_dns.as_ref().map_or(&[][..], |(_, _, dns)| dns));
 
         // 5. Apply non-destructive TCP/socket throughput tuning (saved for restore on stop).
         let (saved_sysctls, tcp_tuned) = tune_tcp_sysctls();
@@ -312,12 +384,10 @@ impl NetUplink {
 
         // 6. Install dedicated policy routing (table 208, pref 16015) if Cellular is active now (re-applied when iOS
         //    joins Wi-Fi).
-        if plan.cell.is_some() && apply_route_plan(&plan) {
-            restore.installed_rule_v4 = true;
-        }
+        let (installed, routes_ok) = reconcile_v4(&plan, &mut restore.installed_rule_v4, apply_route_plan, withdraw_v4);
 
         // 7. Write `<scratch>/resolv.conf`, `<scratch>/uplink.state`, and `<root_parent>/network-v4`.
-        let info = write_plan_files(&plan, &mut restore, root_parent);
+        let (info, files_ok) = write_plan_files(&installed, &mut restore, root_parent);
         log_uplink_summary(&info, wlan_exists, &ps, tcp_tuned, rtpm);
 
         // 8. Start `<scratch>/wifi.sock` immediately with `wlan0` powered ON and unassociated (`LINK_IDLE`) so iOS
@@ -328,6 +398,17 @@ impl NetUplink {
         let sock_path = format!("{scratch_trimmed}/{CTL_SOCK_NAME}");
         let radio: Box<dyn Radio> = Box::new(RealRadio {
             ifname: ifname.to_owned(),
+            pdn_path,
+            owner: start.owner,
+            iradio_bearer: None,
+            discovery,
+            pdn_marker: None,
+            resolv_marker: file_marker(&restore.resolv_conf),
+            uplink_marker: file_marker(&restore.uplink_state),
+            retry_routes: !routes_ok,
+            retry_files: !files_ok,
+            installed,
+            next_pdn_check: Instant::now() + PDN_CHECK_PERIOD,
             restore,
             supplicant,
             sink: sink.clone(),
@@ -338,15 +419,24 @@ impl NetUplink {
             plan,
             torn_down: false,
         });
-        let (control, radio) = match WifiControl::start(&sock_path, radio, initial, Vec::new()) {
+        let (control, pdn_only) = match WifiControl::start(&sock_path, radio, initial, Vec::new()) {
             Ok(c) => {
                 sink.forward_to(&c.ctl);
                 logi!("ikernel: wifi control: listening on {} (power, scan, join, leave, 802.11 events)", sock_path);
                 (Some(c), None)
             }
             Err((e, radio)) => {
-                loge!("ikernel: wifi control: cannot listen on {}: {} (iOS sees the link read-only)", sock_path, e);
-                (None, Some(radio))
+                // The Wi-Fi command socket is optional; a late native PDN still needs
+                // its sole plan publisher. Never pass a resolver file back to baseband.
+                loge!("ikernel: wifi control: cannot listen on {}: {}; using cellular-only replanner", sock_path, e);
+                match PdnOnly::start(radio) {
+                    Ok(poller) => (None, Some(poller)),
+                    Err(e) => {
+                        // Dropping the unstarted RealRadio restores its partial setup.
+                        loge!("ikernel: net uplink: cannot start cellular replanner: {e}; no uplink published");
+                        return None;
+                    }
+                }
             }
         };
 
@@ -382,7 +472,7 @@ impl NetUplink {
             }
         });
 
-        Some(Self { resolv_conf, uplink_state, control, awdl, radio, stopped: AtomicBool::new(false) })
+        Some(Self { resolv_conf, uplink_state, control, awdl, pdn_only, stopped: AtomicBool::new(false) })
     }
 
     /// The live Wi-Fi state iOS sees (power, link, network, address).
@@ -403,9 +493,26 @@ impl NetUplink {
         &self.uplink_state
     }
 
-    /// A handle `cell_link.rs` tells when the session's own cellular bearer comes up (None without the control).
+    /// A handle `cell_link.rs` tells when the session's own cellular bearer comes up, including with only the cellular replanner.
     pub fn cell_notifier(&self) -> Option<CellNotifier> {
-        self.control.as_ref().map(|c| CellNotifier(Arc::downgrade(&c.ctl)))
+        self.control
+            .as_ref()
+            .map(|c| CellNotifier(CellNotifyTarget::Wifi(Arc::downgrade(&c.ctl))))
+            .or_else(|| self.pdn_only.as_ref().map(PdnOnly::notifier))
+    }
+
+    /// Replans through legacy discovery only if IRadio failed before owning a live bearer.
+    pub(super) fn iradio_start_failed(&self) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(control) = &self.control {
+            if !control.ctl.stop.load(Ordering::Acquire) {
+                control.ctl.enqueue(Cmd::IRadioStartFailed);
+            }
+        } else if let Some(poller) = &self.pdn_only {
+            poller.iradio_start_failed();
+        }
     }
 
     /// Cleanly restores every route, `ip rule`, power-save setting, sysctl, and supplicant handle so One UI
@@ -417,10 +524,10 @@ impl NetUplink {
         drop(self.awdl.take());
         // The control first: its worker owns the radio while it runs (and may be in a scan or a DHCP exchange).
         if let Some(control) = self.control.take() {
-            self.radio = Some(control.stop());
+            control.stop().teardown();
         }
-        if let Some(mut radio) = self.radio.take() {
-            radio.teardown();
+        if let Some(poller) = self.pdn_only.take() {
+            poller.stop();
         }
         logi!("ikernel: net uplink: restored host routes, sysctls, and Wi-Fi state");
     }
@@ -597,7 +704,8 @@ fn acquire_wifi_link(
 
 /// Writes `<scratch>/resolv.conf`, `<scratch>/uplink.state` and `<root_parent>/network-v4` for `plan`; returns the
 /// matching [`UplinkInfo`].
-fn write_plan_files(plan: &RoutePlan, restore: &mut RestorePlan, root_parent: Option<&str>) -> UplinkInfo {
+fn write_plan_files(plan: &RoutePlan, restore: &mut RestorePlan, root_parent: Option<&str>) -> (UplinkInfo, bool) {
+    let mut ok = true;
     let info = UplinkInfo {
         wifi: plan.wifi.clone(),
         cell: plan.cell.clone(),
@@ -607,9 +715,11 @@ fn write_plan_files(plan: &RoutePlan, restore: &mut RestorePlan, root_parent: Op
         uplink_state: restore.uplink_state.clone(),
     };
     if let Err(e) = write_atomic(&info.resolv_conf, format_resolv_conf(&info.dns).as_bytes()) {
+        ok = false;
         loge!("ikernel: net uplink: failed writing {}: {}", info.resolv_conf, e);
     }
     if let Err(e) = write_atomic(&info.uplink_state, format_uplink_state(&info).as_bytes()) {
+        ok = false;
         loge!("ikernel: net uplink: failed writing {}: {}", info.uplink_state, e);
     }
     if let Some(parent) = root_parent.filter(|p| !p.is_empty()) {
@@ -617,13 +727,38 @@ fn write_plan_files(plan: &RoutePlan, restore: &mut RestorePlan, root_parent: Op
         let blob = encode_network_v4(plan);
         if blob.is_empty() {
             if restore.wrote_network_v4.is_some() {
-                let _ = std::fs::remove_file(&net_v4_path);
+                match std::fs::remove_file(&net_v4_path) {
+                    Ok(()) => restore.wrote_network_v4 = None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => restore.wrote_network_v4 = None,
+                    Err(e) => {
+                        ok = false;
+                        loge!("ikernel: net uplink: could not unlink network-v4: {e}");
+                    }
+                }
             }
-        } else if write_atomic(&net_v4_path, &blob).is_ok() {
-            restore.wrote_network_v4 = Some(net_v4_path);
+        } else {
+            match write_atomic(&net_v4_path, &blob) {
+                Ok(()) => restore.wrote_network_v4 = Some(net_v4_path),
+                Err(e) => {
+                    ok = false;
+                    loge!("ikernel: net uplink: failed writing network-v4: {e}");
+                }
+            }
         }
     }
-    info
+    if ok {
+        // Record what we actually wrote, not what DHCP/QMI desired. Do not log addresses,
+        // network identities, or lookup names. This does not imply a successful guest lookup.
+        let primary = if plan.wifi.is_some() {
+            "wifi"
+        } else if plan.cell.is_some() {
+            "cellular"
+        } else {
+            "none"
+        };
+        logi!("ikernel: net uplink: published primary={primary} nameservers={}", info.dns.len());
+    }
+    (info, ok)
 }
 
 /// The regulatory country iOS is told (APPLE80211_IOC_COUNTRY_CODE): the vendor's Wi-Fi country property, else US.
@@ -782,6 +917,26 @@ pub fn netmask_to_prefix(mask: Ipv4Addr) -> u8 {
     u32::from(mask).leading_ones() as u8
 }
 
+fn cell_route_command(c: &InterfaceLink, standby: bool) -> Vec<String> {
+    let metric = if standby { CELL_ROUTE_METRIC } else { WIFI_ROUTE_METRIC };
+    let mut def = vec!["-4".into(), "route".into(), "replace".into(), "default".into()];
+    if let Some(gw) = c.gateway {
+        def.push("via".into());
+        def.push(gw.to_string());
+    }
+    def.extend([
+        "dev".into(),
+        c.ifname.clone(),
+        "src".into(),
+        c.ip.to_string(),
+        "metric".into(),
+        metric.to_string(),
+        "table".into(),
+        TABLE_IKERNEL.to_string(),
+    ]);
+    def
+}
+
 /// Produces the exact `ip` invocations to install policy routing for `plan` into [`TABLE_IKERNEL`].
 pub fn plan_ip_commands(plan: &RoutePlan) -> Vec<Vec<String>> {
     let table = TABLE_IKERNEL.to_string();
@@ -846,23 +1001,7 @@ pub fn plan_ip_commands(plan: &RoutePlan) -> Vec<Vec<String>> {
     }
 
     if let Some(c) = &plan.cell {
-        let metric = if plan.wifi.is_some() { CELL_ROUTE_METRIC } else { WIFI_ROUTE_METRIC };
-        let mut def = vec!["-4".into(), "route".into(), "replace".into(), "default".into()];
-        if let Some(gw) = c.gateway {
-            def.push("via".into());
-            def.push(gw.to_string());
-        }
-        def.extend([
-            "dev".into(),
-            c.ifname.clone(),
-            "src".into(),
-            c.ip.to_string(),
-            "metric".into(),
-            metric.to_string(),
-            "table".into(),
-            table.clone(),
-        ]);
-        cmds.push(def);
+        cmds.push(cell_route_command(c, plan.wifi.is_some()));
     }
 
     if plan.wifi.is_some() || plan.cell.is_some() {
@@ -1275,7 +1414,7 @@ fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin)
+    let out = super::supervisor::worker_command(bin)
         .env("PATH", "/system/bin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin")
         .args(args)
         .output()
@@ -1284,7 +1423,7 @@ fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
 }
 
 pub(super) fn run_ip(args: &[String]) -> bool {
-    Command::new("ip")
+    super::supervisor::worker_command("ip")
         .env("PATH", "/system/bin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin")
         .args(args)
         .output()
@@ -1303,6 +1442,155 @@ fn getprop_ipv4(name: &str) -> Option<Ipv4Addr> {
 
 fn collect_android_dns_props(names: &[&str]) -> Vec<Ipv4Addr> {
     names.iter().filter_map(|n| getprop_ipv4(n)).collect()
+}
+
+/// Removes a prior session's modem DNS record before this session can publish its own.
+fn clear_pdn_dns_state(scratch: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(format!("{}/{PDN_DNS_STATE_NAME}", scratch.trim_end_matches('/'))) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Modem observations, not proof that a route exists. Only an exact live bearer may use these DNS servers.
+#[derive(Debug)]
+struct PdnDns<'a> {
+    ifname: &'a str,
+    ip: Ipv4Addr,
+    dns: Vec<Ipv4Addr>,
+}
+
+fn valid_netdev_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < libc::IFNAMSIZ
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        && name != "."
+        && name != ".."
+}
+
+fn usable_cell_ip(ip: Ipv4Addr) -> bool {
+    is_usable_dns(ip) && !ip.is_link_local() && ip.octets()[0] != 0
+}
+
+/// A malformed record is ignored as a whole; absent DNS fields are valid and provide no override.
+fn parse_pdn_dns_state(text: &str) -> Option<PdnDns<'_>> {
+    let mut recorded_ifname = None;
+    let mut recorded_ip = None;
+    let mut dns = Vec::new();
+    let mut seen_dns1 = false;
+    let mut seen_dns2 = false;
+
+    for line in text.lines() {
+        let (key, value) = line.split_once('=')?;
+        if value.is_empty() {
+            return None;
+        }
+        match key {
+            "ifname" if recorded_ifname.is_none() => recorded_ifname = Some(value),
+            "ipv4" if recorded_ip.is_none() => recorded_ip = Some(value.parse::<Ipv4Addr>().ok()?),
+            "dns1" if !seen_dns1 => {
+                seen_dns1 = true;
+                dns.push(value.parse::<Ipv4Addr>().ok().filter(|ip| is_usable_dns(*ip))?);
+            }
+            "dns2" if !seen_dns2 => {
+                seen_dns2 = true;
+                dns.push(value.parse::<Ipv4Addr>().ok().filter(|ip| is_usable_dns(*ip))?);
+            }
+            _ => return None,
+        }
+    }
+
+    Some(PdnDns {
+        ifname: recorded_ifname.filter(|name| valid_netdev_name(name))?,
+        ip: recorded_ip.filter(|ip| usable_cell_ip(*ip))?,
+        dns,
+    })
+}
+
+/// Legacy discovery is for sessions with no modem-owned record. A present, unreadable,
+/// malformed or stale record must not select an unrelated PDN (e.g. IMS or the second SIM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellDiscovery {
+    Legacy { dump_errno: Option<i32> },
+    IRadio { matched: bool },
+    BadRecord,
+    AwaitingPdn,
+    ReadFailed { errno: Option<i32> },
+    WrongClass,
+    PdnDump,
+    PdnIoctl { dump_errno: Option<i32> },
+    NoMatchingPdn { dump_errno: Option<i32>, probe_errno: Option<i32> },
+}
+impl CellDiscovery {
+    fn modem_record(self) -> bool {
+        !matches!(self, Self::Legacy { .. } | Self::IRadio { .. })
+    }
+
+    fn confirmed_pdn(self) -> bool {
+        matches!(self, Self::PdnDump | Self::PdnIoctl { .. })
+    }
+}
+
+/// The IRadio producer is separate from the native QMI sidecar: never let either
+/// select the other owner's rmnet, and never attach DNS to a similar-looking bearer.
+fn session_cellular_link(
+    path: &str,
+    owner: CellOwner,
+    previous_native: bool,
+    bearer: Option<&HostLink>,
+) -> (Option<InterfaceLink>, CellDiscovery) {
+    match owner {
+        CellOwner::IRadio => verified_iradio_link(bearer, discover_cellular_link, query_iface_gateway),
+        CellOwner::NativePdn => current_cellular_link(path, true),
+        CellOwner::Legacy => current_cellular_link(path, previous_native),
+    }
+}
+
+fn verified_iradio_link(
+    bearer: Option<&HostLink>,
+    locate: impl FnOnce(Option<&PdnDns<'_>>) -> (Option<InterfaceLink>, CellDiscovery),
+    gateway: impl FnOnce(&str) -> Option<Ipv4Addr>,
+) -> (Option<InterfaceLink>, CellDiscovery) {
+    let Some(b) = bearer else { return (None, CellDiscovery::IRadio { matched: false }) };
+    // Same name-scoped UP, address and mask proof (including ioctl fallback) as QMI,
+    // but RIL supplies its own per-call DNS; an empty list replaces an old one.
+    let proof = PdnDns { ifname: &b.ifname, ip: b.ipv4, dns: b.dns.clone() };
+    let (cell, _) = locate(Some(&proof));
+    let cell = cell.filter(|c| c.ifname == b.ifname && c.ip == b.ipv4).map(|mut c| {
+        c.gateway = gateway(&b.ifname);
+        c.dns = b.dns.clone();
+        c
+    });
+    let matched = cell.is_some();
+    (cell, CellDiscovery::IRadio { matched })
+}
+
+// Once a verified link disappears its resolver identity must not be resurrected
+// by an unrelated call reusing the very same name and address in a later poll.
+fn forget_withdrawn_iradio(bearer: &mut Option<HostLink>, previous: CellDiscovery, next: CellDiscovery) {
+    if matches!((previous, next), (CellDiscovery::IRadio { matched: true }, CellDiscovery::IRadio { matched: false })) {
+        *bearer = None;
+    }
+}
+
+fn current_cellular_link(path: &str, managed: bool) -> (Option<InterfaceLink>, CellDiscovery) {
+    resolve_cellular_record(std::fs::read_to_string(path), managed, discover_cellular_link)
+}
+
+fn resolve_cellular_record(
+    record: std::io::Result<String>,
+    managed: bool,
+    discover: impl FnOnce(Option<&PdnDns<'_>>) -> (Option<InterfaceLink>, CellDiscovery),
+) -> (Option<InterfaceLink>, CellDiscovery) {
+    match record {
+        Ok(text) => parse_pdn_dns_state(&text).map_or((None, CellDiscovery::BadRecord), |pdn| discover(Some(&pdn))),
+        // Before the first managed call and after teardown, an UP sibling can be IMS,
+        // or the address can still belong to a previous call. Neither selects cellular.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && managed => (None, CellDiscovery::AwaitingPdn),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => discover(None),
+        Err(e) => (None, CellDiscovery::ReadFailed { errno: e.raw_os_error() }),
+    }
 }
 
 /// Unlinks any copied host Wi-Fi credential/snapshot files from `scratch`. Safe and idempotent.
@@ -1471,14 +1759,86 @@ fn flush_iface_ipv4(ifname: &str) {
     }
 }
 
-fn discover_cellular_link() -> Option<InterfaceLink> {
-    let data_prefix = getprop("ril.data.intfprefix");
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CellAddress {
+    ifname: String,
+    ip: Ipv4Addr,
+    mask: Ipv4Addr,
+}
+
+fn valid_cell_mask(mask: Ipv4Addr) -> bool {
+    !mask.is_unspecified() && prefix_to_netmask(netmask_to_prefix(mask)) == mask
+}
+
+/// Prefer the live PDN identity over sorting every UP rmnet/CLAT link. Never transfer a
+/// stale modem record to another address, even on the same interface.
+fn choose_cell_address(
+    mut live: Vec<CellAddress>,
+    pdn: Option<&PdnDns<'_>>,
+    dump_errno: Option<i32>,
+    probe: impl FnOnce(&str) -> std::io::Result<Option<CellAddress>>,
+) -> (Option<CellAddress>, CellDiscovery) {
+    if let Some(pdn) = pdn {
+        let matches = |c: &CellAddress| c.ifname == pdn.ifname && c.ip == pdn.ip && valid_cell_mask(c.mask);
+        if let Some(c) = live.into_iter().find(&matches) {
+            return (Some(c), CellDiscovery::PdnDump);
+        }
+        return match probe(pdn.ifname) {
+            Ok(Some(c)) if matches(&c) => (Some(c), CellDiscovery::PdnIoctl { dump_errno }),
+            result => (
+                None,
+                CellDiscovery::NoMatchingPdn { dump_errno, probe_errno: result.err().and_then(|e| e.raw_os_error()) },
+            ),
+        };
+    }
+    // Preserve CLAT precedence on legacy/IPv6-only setups without an explicit modem PDN.
+    live.sort_by(|a, b| {
+        b.ifname.starts_with("v4-").cmp(&a.ifname.starts_with("v4-")).then_with(|| a.ifname.cmp(&b.ifname))
+    });
+    (live.into_iter().next(), CellDiscovery::Legacy { dump_errno })
+}
+
+/// Some Android processes cannot get a complete RTM_GET* dump via bionic getifaddrs.
+/// A read-only, name-scoped IPv4 ioctl can still prove that the PDN is UP with its real
+/// address and mask. Never construct a route using only the sidecar. Linux ifreq starts
+/// with IFNAMSIZ bytes, followed by its union (sockaddr_in for address operations).
+fn probe_cell_address(name: &str) -> std::io::Result<Option<CellAddress>> {
+    if !valid_netdev_name(name) {
+        return Ok(None);
+    }
+    let fd = open_sock(libc::AF_INET, libc::SOCK_DGRAM, 0).map_err(|e| std::io::Error::from_raw_os_error(-e))?;
+    let get = |op: u32| {
+        let mut req = [0u8; 40];
+        req[..name.len()].copy_from_slice(name.as_bytes());
+        // SAFETY: the kernel copies the ifreq to/from this buffer; the interface name is terminated.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), op as _, req.as_mut_ptr()) } == 0 {
+            Ok(req)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    let flags = get(SIOCGIFFLAGS)?;
+    if i32::from(i16::from_ne_bytes([flags[16], flags[17]])) & libc::IFF_UP == 0 {
+        return Ok(None);
+    }
+    let addr = |op| -> std::io::Result<Option<Ipv4Addr>> {
+        let req = get(op)?;
+        // sockaddr_in: sa_family, port, then the four network-order address bytes.
+        Ok((i32::from(u16::from_ne_bytes([req[16], req[17]])) == libc::AF_INET)
+            .then(|| Ipv4Addr::new(req[20], req[21], req[22], req[23])))
+    };
+    let Some(ip) = addr(SIOCGIFADDR)?.filter(|ip| usable_cell_ip(*ip)) else { return Ok(None) };
+    let Some(mask) = addr(SIOCGIFNETMASK)?.filter(|mask| valid_cell_mask(*mask)) else { return Ok(None) };
+    Ok(Some(CellAddress { ifname: name.to_owned(), ip, mask }))
+}
+
+fn enumerate_cell_addresses(data_prefix: Option<&str>) -> std::io::Result<Vec<CellAddress>> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `getifaddrs` initializes `list`; freed before returning.
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
-    let mut candidates: Vec<(String, Ipv4Addr, Ipv4Addr, u8)> = Vec::new();
+    let mut candidates = Vec::new();
     let mut cur = list;
     while !cur.is_null() {
         // SAFETY: valid node in `getifaddrs` list.
@@ -1492,7 +1852,7 @@ fn discover_cellular_link() -> Option<InterfaceLink> {
         }
         // SAFETY: `ifa_name` is a NUL-terminated kernel string.
         let name = unsafe { CStr::from_ptr(ia.ifa_name) }.to_str().unwrap_or("");
-        if kind_of(name, data_prefix.as_deref()) != UplinkKind::Cellular {
+        if !valid_netdev_name(name) || kind_of(name, data_prefix) != UplinkKind::Cellular {
             continue;
         }
         // SAFETY: `ifa_addr` is non-null.
@@ -1504,55 +1864,215 @@ fn discover_cellular_link() -> Option<InterfaceLink> {
         // SAFETY: `AF_INET` netmask has `sockaddr_in` layout.
         let mask_sin = unsafe { &*(ia.ifa_netmask.cast::<libc::sockaddr_in>()) };
         let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-        if ip.is_unspecified() || ip.is_loopback() || ip.is_link_local() {
+        if !usable_cell_ip(ip) {
             continue;
         }
         let mask = Ipv4Addr::from(u32::from_be(mask_sin.sin_addr.s_addr));
-        candidates.push((name.to_owned(), ip, mask, netmask_to_prefix(mask)));
+        if valid_cell_mask(mask) {
+            candidates.push(CellAddress { ifname: name.to_owned(), ip, mask });
+        }
     }
     // SAFETY: matches the successful `getifaddrs` call above.
     unsafe { libc::freeifaddrs(list) };
 
-    // Prefer CLAT `v4-rmnet*` if present (provides IPv4 on IPv6-only carriers), otherwise lowest-numbered rmnet.
-    candidates.sort_by(|a, b| {
-        let a_clat = a.0.starts_with("v4-");
-        let b_clat = b.0.starts_with("v4-");
-        b_clat.cmp(&a_clat).then_with(|| a.0.cmp(&b.0))
-    });
-    let (ifname, ip, netmask, prefix) = candidates.into_iter().next()?;
-    let gateway = query_iface_gateway(&ifname);
-    let dns = collect_android_dns_props(&[
-        &format!("net.{ifname}.dns1"),
-        &format!("net.{ifname}.dns2"),
-        "vendor.ril.data.dns1",
-        "vendor.ril.data.dns2",
-    ]);
-    Some(InterfaceLink {
-        mtu: read_mtu(&ifname).unwrap_or(1500),
-        ifname,
-        ip,
-        prefix,
-        netmask,
-        gateway,
-        mac: None,
-        dns,
-        ssid: None,
-        bssid: None,
-        freq_mhz: None,
-        rssi_dbm: None,
-        rate_mbps: None,
-    })
+    Ok(candidates)
+}
+
+fn discover_cellular_link(pdn: Option<&PdnDns<'_>>) -> (Option<InterfaceLink>, CellDiscovery) {
+    let data_prefix = getprop("ril.data.intfprefix");
+    if pdn.is_some_and(|p| {
+        p.ifname == "lo"
+            || kind_of(p.ifname, None) == UplinkKind::Wifi
+            || kind_of(p.ifname, data_prefix.as_deref()) != UplinkKind::Cellular
+    }) {
+        return (None, CellDiscovery::WrongClass);
+    }
+    let (live, dump_errno) = match enumerate_cell_addresses(data_prefix.as_deref()) {
+        Ok(rows) => (rows, None),
+        Err(e) => (Vec::new(), e.raw_os_error()),
+    };
+    let (addr, discovery) = choose_cell_address(live, pdn, dump_errno, probe_cell_address);
+    let Some(CellAddress { ifname, ip, mask: netmask }) = addr else { return (None, discovery) };
+    let prefix = netmask_to_prefix(netmask);
+    // Native QMI provisions a direct device default. Do not copy a stale gateway from
+    // an Android or previous table, nor invent a peer for a /30 or /32 bearer.
+    let (gateway, dns) = match pdn {
+        Some(p) => (None, p.dns.clone()),
+        None => (
+            query_iface_gateway(&ifname),
+            collect_android_dns_props(&[
+                &format!("net.{ifname}.dns1"),
+                &format!("net.{ifname}.dns2"),
+                "vendor.ril.data.dns1",
+                "vendor.ril.data.dns2",
+            ]),
+        ),
+    };
+    (
+        Some(InterfaceLink {
+            mtu: read_mtu(&ifname).unwrap_or(1500),
+            ifname,
+            ip,
+            prefix,
+            netmask,
+            gateway,
+            mac: None,
+            dns,
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        }),
+        discovery,
+    )
+}
+
+/// The first installation can encounter an absent table and an absent selector. Only those
+/// documented "nothing to remove" responses are success; do not turn I/O/permission errors
+/// into a published, but unreachable, cellular network.
+fn checked_v4_plan_op(cmd: &[String]) -> Option<(&str, &str)> {
+    let kind = cmd.get(1)?.as_str();
+    let operation = cmd.get(2)?.as_str();
+    if cmd.first()?.as_str() != "-4" {
+        return None;
+    }
+    let has = |key, value| cmd.windows(2).any(|w| w[0] == key && w[1] == value);
+    let table208 = cmd.windows(2).any(|w| w[0] == "table" && w[1].parse::<u32>().ok() == Some(TABLE_IKERNEL));
+    let rule208 = has("from", "all")
+        && cmd.windows(2).any(|w| w[0] == "lookup" && w[1].parse::<u32>().ok() == Some(TABLE_IKERNEL))
+        && cmd.windows(2).any(|w| w[0] == "pref" && w[1].parse::<u32>().ok() == Some(RULE_PRIORITY));
+    let route_replace = cmd.get(3).is_some_and(|target| {
+        !target.is_empty() && !matches!(target.as_str(), "dev" | "via" | "src" | "metric" | "table" | "proto" | "scope")
+    }) && cmd.windows(2).any(|w| w[0] == "dev" && !w[1].is_empty())
+        && table208;
+    let scoped = match (kind, operation) {
+        ("route", "flush") => table208,
+        ("route", "replace") => route_replace,
+        ("rule", "add" | "del") => rule208,
+        _ => false,
+    };
+    scoped.then_some((kind, operation))
+}
+
+fn run_v4_plan_op(cmd: &[String]) -> bool {
+    let Some((kind, operation)) = checked_v4_plan_op(cmd) else {
+        loge!(
+            "ikernel: net uplink: refusing malformed table208 command kind={} operation={} argc={}",
+            cmd.get(1).map(String::as_str).unwrap_or("<missing>"),
+            cmd.get(2).map(String::as_str).unwrap_or("<missing>"),
+            cmd.len()
+        );
+        return false;
+    };
+    let out = super::supervisor::worker_command("ip")
+        .env("PATH", "/system/bin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin")
+        .args(cmd)
+        .output();
+    let (status, errno) = match out {
+        Ok(out) => {
+            if out.status.success() {
+                return true;
+            }
+            let err = String::from_utf8_lossy(&out.stderr);
+            let missing = match (kind, operation) {
+                ("route", "flush") => {
+                    err.contains("FIB table does not exist") || err.contains("No such file or directory")
+                }
+                ("rule", "del") => err.contains("No such file or directory") || err.contains("No such process"),
+                _ => false,
+            };
+            if missing {
+                return true;
+            }
+            (out.status.code(), None)
+        }
+        Err(e) => (None, e.raw_os_error()),
+    };
+    static FAILURES: AtomicU64 = AtomicU64::new(0);
+    let n = FAILURES.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if n <= 4 || n.is_power_of_two() {
+        let class = cmd.windows(2).find(|w| w[0] == "dev").map(|w| kind_of(&w[1], None));
+        loge!(
+            "ikernel: net uplink: table208 {} {} class={class:?} exit={status:?} errno={errno:?} failures={n}",
+            kind,
+            operation
+        );
+    }
+    false
 }
 
 fn apply_route_plan(plan: &RoutePlan) -> bool {
-    let mut ok = true;
     for cmd in plan_ip_commands(plan) {
-        let is_del = cmd.get(1).map(String::as_str) == Some("rule") && cmd.get(2).map(String::as_str) == Some("del");
-        if !run_ip(&cmd) && !is_del {
-            ok = false;
+        if !run_v4_plan_op(&cmd) {
+            return false;
         }
     }
-    ok
+    true
+}
+
+fn withdraw_v4() -> bool {
+    let cmds = plan_cleanup_commands(&RestorePlan { installed_rule_v4: true, ..RestorePlan::default() });
+    // Always try both operations; both are scoped to our table/rule only.
+    cmds.iter().map(|c| run_v4_plan_op(c)).fold(true, |ok, done| ok & done)
+}
+
+/// DNS-only updates on *already installed* routes must not flush table 208. Changing the
+/// network (even an AP with the same IPv4), address, mask, gateway, or selected interface
+/// still reconciles normally, as do an earlier failure and an incomplete withdrawal.
+fn dns_only_refresh(installed: &RoutePlan, desired: &RoutePlan, rule_installed: bool, pending: bool) -> bool {
+    if pending
+        || !rule_installed
+        || installed.primary_ifname.is_none()
+        || installed.primary_ifname != desired.primary_ifname
+    {
+        return false;
+    }
+    fn same_link(old: Option<&InterfaceLink>, new: Option<&InterfaceLink>) -> bool {
+        match (old, new) {
+            (Some(old), Some(new)) => {
+                // Compare the entire link so a new routing field cannot accidentally be ignored.
+                old == new || old == &InterfaceLink { dns: old.dns.clone(), ..new.clone() }
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    same_link(installed.wifi.as_ref(), desired.wifi.as_ref())
+        && same_link(installed.cell.as_ref(), desired.cell.as_ref())
+}
+
+fn standby_addition(installed: &RoutePlan, desired: &RoutePlan) -> Option<Vec<String>> {
+    let cell = desired.cell.as_ref()?;
+    (installed.cell.is_none() && installed.wifi.is_some() && installed.wifi == desired.wifi)
+        .then(|| cell_route_command(cell, true))
+}
+
+/// Return what we actually installed. Keep the desired Wi-Fi lease separately for
+/// DHCP/retry. An unavailable standby PDN must not take down a working Wi-Fi primary.
+fn reconcile_v4(
+    desired: &RoutePlan,
+    touched: &mut bool,
+    mut apply: impl FnMut(&RoutePlan) -> bool,
+    withdraw: impl FnOnce() -> bool,
+) -> (RoutePlan, bool) {
+    let active = desired.primary_ifname.is_some();
+    if active {
+        *touched = true; // a failed sequence can still have changed a route or the selector
+        if apply(desired) {
+            return (desired.clone(), true);
+        }
+        if desired.wifi.is_some() && desired.cell.is_some() {
+            let wifi_only = build_route_plan(desired.wifi.clone(), None, &[]);
+            if apply(&wifi_only) {
+                return (wifi_only, false);
+            }
+        }
+    }
+    if *touched {
+        *touched = !withdraw();
+    }
+    (build_route_plan(None, None, &[]), !active && !*touched)
 }
 
 fn apply_ip6_route_plan(plan: &RoutePlan) -> bool {
@@ -2429,6 +2949,8 @@ const AP_SEARCH: Duration = Duration::from_secs(6);
 const SIGNAL_PERIOD: Duration = Duration::from_secs(3);
 /// A new RSSI_CHANGED record when the RSSI moved by this many dB (or the rate by a quarter).
 const RSSI_STEP_DB: i32 = 3;
+/// Check for modem bearer changes even when Wi-Fi is idle.
+const PDN_CHECK_PERIOD: Duration = Duration::from_secs(2);
 
 fn put_u16(b: &mut Vec<u8>, v: u16) {
     b.extend_from_slice(&v.to_le_bytes());
@@ -2854,6 +3376,10 @@ trait Radio: Send {
     fn refresh_lease(&mut self, _state: &LiveWifi, _wait: &LeaseWait) -> Option<Option<InterfaceLink>> {
         None
     }
+    fn pdn_deadline(&self) -> Option<Instant> {
+        None
+    }
+    fn refresh_pdn(&mut self) {}
     /// Leaves the network (or the join under way) and drops the address and route.
     fn leave(&mut self);
     /// The link went away by itself: drop the address and route.
@@ -2862,7 +3388,9 @@ trait Radio: Send {
     fn sample(&mut self) -> (bool, NlLinkInfo);
     /// The session's own cellular bearer came up (`cell_link.rs`): its resolvers, then the plan again with the
     /// cellular link as it is now (the start found none).
-    fn cell_changed(&mut self, _dns: Vec<Ipv4Addr>) {}
+    fn cell_changed(&mut self, _bearer: HostLink) {}
+    /// IRadio did not start; only an idle IRadio-owned route may switch to legacy discovery.
+    fn iradio_start_failed(&mut self) {}
     /// The way back to One UI: restores everything this session changed.
     fn teardown(&mut self);
 }
@@ -2875,7 +3403,9 @@ enum Cmd {
     Disconnect,
     Sup(u64, SupEvent),
     /// The cellular bearer changed ([`CellNotifier`]).
-    Cell(Vec<Ipv4Addr>),
+    Cell(HostLink),
+    /// IRadio failed before taking ownership; allow only an idle IRadio plan to discover legacy cellular.
+    IRadioStartFailed,
 }
 
 impl Cmd {
@@ -3295,7 +3825,13 @@ impl Worker {
         loop {
             let Some(cmd) = self.next_command() else { break };
             match cmd {
-                Some(c) => self.handle(c),
+                Some(c) => {
+                    self.handle(c);
+                    // A busy command queue must not postpone cellular handoff indefinitely.
+                    if self.radio.pdn_deadline().is_some_and(|t| t <= Instant::now()) {
+                        self.radio.refresh_pdn();
+                    }
+                }
                 None => self.timers(),
             }
         }
@@ -3318,6 +3854,7 @@ impl Worker {
                 self.reuse_done_at,
                 self.next_sample,
                 self.radio.lease_deadline(),
+                self.radio.pdn_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -3360,7 +3897,8 @@ impl Worker {
             }
             Cmd::Join(req) => self.join(req),
             Cmd::Disconnect => self.disconnect(),
-            Cmd::Cell(dns) => self.radio.cell_changed(dns),
+            Cmd::Cell(bearer) => self.radio.cell_changed(bearer),
+            Cmd::IRadioStartFailed => self.radio.iradio_start_failed(),
             Cmd::Sup(selection, ev) => {
                 if selection != self.radio.selection() {
                     return;
@@ -3403,6 +3941,9 @@ impl Worker {
             if let Some(link) = self.radio.refresh_lease(&st, &self.ctl.lease_wait) {
                 self.update_address(link.as_ref());
             }
+        }
+        if self.radio.pdn_deadline().is_some_and(|t| t <= now) {
+            self.radio.refresh_pdn();
         }
     }
 
@@ -4100,14 +4641,103 @@ impl SupSink {
     }
 }
 
+/// When the Wi-Fi control socket cannot start, the cellular-only worker keeps
+/// the same single-writer and return semantics. No netlink/DNS/route work runs
+/// on the shutdown caller until the poller has joined.
+#[derive(Default)]
+struct PdnSignal {
+    stop: AtomicBool,
+    iradio_start_failed: AtomicBool,
+    pending: Mutex<Option<HostLink>>,
+}
+struct PdnOnly {
+    signal: Arc<PdnSignal>,
+    handle: JoinHandle<Box<dyn Radio>>,
+}
+
+impl PdnOnly {
+    fn start(mut radio: Box<dyn Radio>) -> std::io::Result<Self> {
+        let signal = Arc::new(PdnSignal::default());
+        let done = signal.clone();
+        let handle = std::thread::Builder::new().name("pdn-uplink".into()).spawn(move || {
+            while !done.stop.load(Ordering::Acquire) {
+                if done.iradio_start_failed.swap(false, Ordering::AcqRel) {
+                    radio.iradio_start_failed();
+                }
+                let bearer = done.pending.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(bearer) = bearer {
+                    radio.cell_changed(bearer);
+                }
+                radio.refresh_pdn();
+                std::thread::park_timeout(PDN_CHECK_PERIOD);
+            }
+            radio
+        })?;
+        Ok(Self { signal, handle })
+    }
+
+    fn notifier(&self) -> CellNotifier {
+        CellNotifier(CellNotifyTarget::CellularOnly(Arc::downgrade(&self.signal), self.handle.thread().clone()))
+    }
+
+    fn iradio_start_failed(&self) {
+        if !self.signal.stop.load(Ordering::Acquire) {
+            self.signal.iradio_start_failed.store(true, Ordering::Release);
+            self.handle.thread().unpark();
+        }
+    }
+
+    fn stop(self) {
+        self.signal.stop.store(true, Ordering::Release);
+        self.handle.thread().unpark();
+        if let Ok(mut radio) = self.handle.join() {
+            radio.teardown();
+        }
+    }
+}
+
+type FileMarker = (u64, u64, i64, i64);
+
+fn file_marker(path: &str) -> Option<FileMarker> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino(), metadata.mtime(), metadata.mtime_nsec()))
+}
+
+fn pdn_refresh_needed(
+    previous_pdn: Option<FileMarker>,
+    current_pdn: Option<FileMarker>,
+    previous_resolv: Option<FileMarker>,
+    current_resolv: Option<FileMarker>,
+    cell_present: bool,
+    cell_changed: bool,
+) -> bool {
+    previous_pdn != current_pdn
+        || cell_changed
+        || previous_resolv != current_resolv
+        || (current_pdn.is_some() && !cell_present)
+}
+
 /// The phone's radio: wlan0 through nl80211, the vendor's supplicant, our DHCP client and table 208.
 struct RealRadio {
     ifname: String,
+    pdn_path: String,
+    owner: CellOwner,
+    iradio_bearer: Option<HostLink>,
+    discovery: CellDiscovery,
+    pdn_marker: Option<FileMarker>,
+    resolv_marker: Option<FileMarker>,
+    uplink_marker: Option<FileMarker>,
+    retry_routes: bool,
+    retry_files: bool,
+    installed: RoutePlan,
+    next_pdn_check: Instant,
     restore: RestorePlan,
     supplicant: Option<Supplicant>,
     sink: Arc<SupSink>,
     root_parent: Option<String>,
-    extra_dns: Vec<Ipv4Addr>,
+    // Legacy takeover DNS belongs only to the captured interface AND address.
+    extra_dns: Option<(String, Ipv4Addr, Vec<Ipv4Addr>)>,
+    // Desired live interfaces (used for lease renewal/cleanup); only installed routes are published.
     plan: RoutePlan,
     lease: Option<LeaseTimer>,
     acquiring: Option<AcquireRetry>,
@@ -4131,31 +4761,61 @@ impl RealRadio {
 
     /// Rebuilds the route plan with `wifi` (and the cellular link as it is now) and writes table 208 and the files.
     fn replan(&mut self, wifi: Option<InterfaceLink>) {
-        let cell = discover_cellular_link();
-        let plan = build_route_plan(wifi, cell, &self.extra_dns);
-        if plan.wifi.is_some() || plan.cell.is_some() {
-            if apply_route_plan(&plan) {
-                self.restore.installed_rule_v4 = true;
-            }
-        } else if self.restore.installed_rule_v4 {
-            let table = TABLE_IKERNEL.to_string();
-            let pref = RULE_PRIORITY.to_string();
-            run_ip(&[
-                "-4".into(),
-                "rule".into(),
-                "del".into(),
-                "from".into(),
-                "all".into(),
-                "lookup".into(),
-                table.clone(),
-                "pref".into(),
-                pref,
-            ]);
-            run_ip(&["-4".into(), "route".into(), "flush".into(), "table".into(), table]);
-            self.restore.installed_rule_v4 = false;
+        // Wi-Fi callbacks may reconcile a PDN between poll ticks, so each read snapshots
+        // its marker before reading. The next tick also checks for a confirmed record
+        // gone even if it appeared and disappeared between two marker samples.
+        self.pdn_marker = file_marker(&self.pdn_path);
+        let (cell, discovery) = session_cellular_link(
+            &self.pdn_path,
+            self.owner,
+            self.discovery.modem_record(),
+            self.iradio_bearer.as_ref(),
+        );
+        forget_withdrawn_iradio(&mut self.iradio_bearer, self.discovery, discovery);
+        if discovery != self.discovery {
+            // Only report transitions, including failed system-call errno; never include the PDN's address or DNS.
+            logi!("ikernel: net uplink: cellular discovery {discovery:?}");
+            self.discovery = discovery;
         }
+        let extra_dns = self
+            .extra_dns
+            .as_ref()
+            .filter(|(name, ip, _)| {
+                !discovery.modem_record() && cell.as_ref().is_some_and(|c| &c.ifname == name && c.ip == *ip)
+            })
+            .map_or(&[][..], |(_, _, dns)| dns);
+        let plan = build_route_plan(wifi, cell, extra_dns);
+        let changed = self.plan != plan;
+        let files_changed = self.resolv_marker.is_none()
+            || self.uplink_marker.is_none()
+            || self.resolv_marker != file_marker(&self.restore.resolv_conf)
+            || self.uplink_marker != file_marker(&self.restore.uplink_state);
+        if !changed && !self.retry_routes && !self.retry_files && !files_changed {
+            return; // e.g. a stale sidecar; continue checking it without republishing
+        }
+        let dns_only =
+            changed && dns_only_refresh(&self.installed, &plan, self.restore.installed_rule_v4, self.retry_routes);
+        let (installed, routes_ok) = if dns_only {
+            (plan.clone(), true) // republish the changed DNS; both route and selected bearer are unchanged
+        } else if changed || self.retry_routes {
+            // A new or not-yet-routable standby bearer is a single atomic route replace;
+            // never flush the installed Wi-Fi default / selector or interrupt live sockets.
+            if let Some(cmd) = standby_addition(&self.installed, &plan) {
+                if run_v4_plan_op(&cmd) {
+                    (plan.clone(), true)
+                } else {
+                    (self.installed.clone(), false)
+                }
+            } else {
+                reconcile_v4(&plan, &mut self.restore.installed_rule_v4, apply_route_plan, withdraw_v4)
+            }
+        } else {
+            (self.installed.clone(), true) // only a generated file failed/was replaced
+        };
         if plan.wifi.is_some() {
-            if apply_ip6_route_plan(&plan) {
+            if ((!dns_only && self.plan.wifi != plan.wifi) || !self.restore.installed_rule_v6)
+                && apply_ip6_route_plan(&plan)
+            {
                 self.restore.installed_rule_v6 = true;
             }
         } else if self.restore.installed_rule_v6 {
@@ -4175,8 +4835,14 @@ impl RealRadio {
             run_ip(&["-6".into(), "route".into(), "flush".into(), "table".into(), table]);
             self.restore.installed_rule_v6 = false;
         }
-        let parent = self.root_parent.clone();
-        write_plan_files(&plan, &mut self.restore, parent.as_deref());
+        if self.installed != installed || self.retry_files || files_changed {
+            let (_, files_ok) = write_plan_files(&installed, &mut self.restore, self.root_parent.as_deref());
+            self.retry_files = !files_ok;
+            self.resolv_marker = file_marker(&self.restore.resolv_conf);
+            self.uplink_marker = file_marker(&self.restore.uplink_state);
+        }
+        self.retry_routes = !routes_ok;
+        self.installed = installed;
         self.plan = plan;
     }
 
@@ -4210,6 +4876,39 @@ impl RealRadio {
 }
 
 impl Radio for RealRadio {
+    fn pdn_deadline(&self) -> Option<Instant> {
+        Some(self.next_pdn_check)
+    }
+
+    fn refresh_pdn(&mut self) {
+        self.next_pdn_check = Instant::now() + PDN_CHECK_PERIOD;
+        let pdn = file_marker(&self.pdn_path);
+        let resolv = file_marker(&self.restore.resolv_conf);
+        let cell_changed = self.plan.cell.as_ref().is_some_and(|link| {
+            let matching = |c: &CellAddress| c.ifname == link.ifname && c.ip == link.ip && c.mask == link.netmask;
+            !probe_cell_address(&link.ifname).ok().flatten().as_ref().is_some_and(matching)
+                && !enumerate_cell_addresses(Some(&link.ifname)).is_ok_and(|rows| rows.iter().any(matching))
+        });
+        if self.retry_routes
+            || self.retry_files
+            || resolv.is_none()
+            || self.uplink_marker.is_none()
+            || (pdn.is_none() && self.discovery.confirmed_pdn())
+            || (self.iradio_bearer.is_some() && self.plan.cell.is_none())
+            || self.uplink_marker != file_marker(&self.restore.uplink_state)
+            || pdn_refresh_needed(
+                self.pdn_marker,
+                pdn,
+                self.resolv_marker,
+                resolv,
+                self.plan.cell.is_some(),
+                cell_changed,
+            )
+        {
+            self.replan(self.plan.wifi.clone());
+        }
+    }
+
     fn power(&mut self, on: bool) -> Result<(), i32> {
         if on {
             return if iface_is_admin_up(&self.ifname) { Ok(()) } else { set_iface_up(&self.ifname) };
@@ -4368,14 +5067,13 @@ impl Radio for RealRadio {
         (carrier, info)
     }
 
-    fn cell_changed(&mut self, dns: Vec<Ipv4Addr>) {
-        if self.torn_down {
+    fn cell_changed(&mut self, bearer: HostLink) {
+        if self.torn_down || self.owner != CellOwner::IRadio {
             return;
         }
-        // The bearer's own resolvers replace the Android properties captured at the start (none then).
-        if !dns.is_empty() {
-            self.extra_dns = dns;
-        }
+        self.iradio_bearer = Some(bearer);
+        // Fresh notification: the address may still be becoming visible.
+        self.discovery = CellDiscovery::IRadio { matched: false };
         self.replan(self.plan.wifi.clone());
         if let Some(cell) = &self.plan.cell {
             logi!(
@@ -4389,6 +5087,15 @@ impl Radio for RealRadio {
         } else {
             logi!("ikernel: net uplink: cellular bearer reported, but no cellular interface carries an IPv4 address");
         }
+    }
+
+    fn iradio_start_failed(&mut self) {
+        let live_bearer = self.iradio_bearer.is_some() || self.plan.cell.is_some();
+        if self.torn_down || !self.owner.select_legacy_after_iradio_start_failure(live_bearer) {
+            return;
+        }
+        logi!("ikernel: net uplink: IRadio failed to start; falling back to legacy cellular discovery");
+        self.replan(self.plan.wifi.clone());
     }
 
     fn teardown(&mut self) {
@@ -4429,6 +5136,34 @@ impl Radio for RealRadio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply_pdn_dns_state(cell: &mut Option<InterfaceLink>, text: &str) -> bool {
+        let Some(p) = parse_pdn_dns_state(text) else { return false };
+        let Some(link) = cell.as_mut() else { return false };
+        let row = CellAddress { ifname: link.ifname.clone(), ip: link.ip, mask: link.netmask };
+        if choose_cell_address(vec![row], Some(&p), None, |_| Ok(None)).0.is_none() {
+            return false;
+        }
+        link.dns = p.dns;
+        true
+    }
+
+    #[test]
+    fn primary_wifi_discovery_keeps_native_pdn_policy_on_alternate_sta_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("oneios-uplink-sta-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+        let check = |name: &str| {
+            for owner in [CellOwner::Legacy, CellOwner::NativePdn, CellOwner::IRadio] {
+                let start = UplinkStart::discover(root, owner);
+                assert_eq!((start.ifname.as_str(), start.owner), (name, owner));
+            }
+        };
+        check("wlan0");
+        std::fs::create_dir_all(dir.join("sys/class/net/swlan0/wireless")).unwrap();
+        check("swlan0");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn initial_dhcp_retry_is_prompt_bounded_and_independent_of_renewal() {
@@ -4527,6 +5262,323 @@ mod tests {
         assert!(plan_ip6_commands(&cell_only).is_empty());
     }
 
+    #[test]
+    fn pdn_bearer_identity_precedes_clat_and_sibling_and_can_recover_from_denied_dump() {
+        let p = parse_pdn_dns_state("ifname=rmnet_data7\nipv4=192.0.2.2\ndns1=192.0.2.53\n").unwrap();
+        let data = CellAddress { ifname: p.ifname.into(), ip: p.ip, mask: prefix_to_netmask(30) };
+        let clat = CellAddress { ifname: "v4-rmnet_data0".into(), ip: Ipv4Addr::new(192, 0, 0, 4), ..data.clone() };
+        let ims = CellAddress { ifname: "rmnet_data0".into(), ip: Ipv4Addr::new(198, 51, 100, 1), ..data.clone() };
+        let rows = vec![clat.clone(), ims.clone(), data.clone()];
+        assert_eq!(
+            choose_cell_address(rows.clone(), Some(&p), None, |_| panic!("matched in live dump")),
+            (Some(data.clone()), CellDiscovery::PdnDump)
+        );
+        assert_eq!(choose_cell_address(rows, None, None, |_| panic!("no modem record")).0, Some(clat));
+        let (matched, reason) = choose_cell_address(Vec::new(), Some(&p), Some(libc::EPERM), |name| {
+            assert_eq!(name, "rmnet_data7");
+            Ok(Some(data.clone()))
+        });
+        assert_eq!(matched, Some(data.clone()));
+        assert_eq!(reason, CellDiscovery::PdnIoctl { dump_errno: Some(libc::EPERM) });
+
+        for mismatch in [
+            CellAddress { ifname: "rmnet_data0".into(), ..data.clone() },
+            CellAddress { ip: Ipv4Addr::new(192, 0, 2, 6), ..data.clone() },
+            CellAddress { mask: Ipv4Addr::new(255, 0, 255, 0), ..data },
+        ] {
+            assert!(choose_cell_address(vec![ims.clone()], Some(&p), None, |_| Ok(Some(mismatch))).0.is_none());
+        }
+        assert_eq!(
+            choose_cell_address(vec![ims], Some(&p), Some(libc::EPERM), |_| Err(std::io::Error::from_raw_os_error(
+                libc::EACCES
+            )))
+            .1,
+            CellDiscovery::NoMatchingPdn { dump_errno: Some(libc::EPERM), probe_errno: Some(libc::EACCES) }
+        );
+    }
+
+    #[test]
+    fn native_boot_without_pdn_does_not_select_preexisting_sibling_but_legacy_keeps_discovery() {
+        let sibling = InterfaceLink {
+            ifname: "rmnet_data0".into(),
+            ip: Ipv4Addr::new(198, 51, 100, 2),
+            netmask: prefix_to_netmask(30),
+            prefix: 30,
+            mtu: 1500,
+            gateway: None,
+            dns: vec![],
+            mac: None,
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        let missing = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let lookup = |record: Option<&PdnDns<'_>>| {
+            assert!(record.is_none());
+            (Some(sibling.clone()), CellDiscovery::Legacy { dump_errno: None })
+        };
+        assert_eq!(resolve_cellular_record(missing(), true, lookup), (None, CellDiscovery::AwaitingPdn));
+        assert_eq!(resolve_cellular_record(missing(), false, lookup).0, Some(sibling));
+    }
+
+    #[test]
+    fn withdrawn_pdn_does_not_adopt_legacy_or_invent_dns() {
+        let dir = std::env::temp_dir().join(format!("oneios-pdn-state-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(PDN_DNS_STATE_NAME);
+        let path = path.to_str().unwrap();
+        assert_eq!(current_cellular_link(path, true), (None, CellDiscovery::AwaitingPdn));
+        std::fs::write(path, "ifname=../../wlan0\nipv4=192.0.2.2\n").unwrap();
+        assert_eq!(current_cellular_link(path, true), (None, CellDiscovery::BadRecord));
+        std::fs::write(path, "ifname=wlan0\nipv4=192.0.2.2\n").unwrap();
+        assert_eq!(current_cellular_link(path, true), (None, CellDiscovery::WrongClass));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_pdn_route_cannot_publish_resolver_and_retry_can_recover() {
+        let cell = InterfaceLink {
+            ifname: "rmnet_data7".into(),
+            ip: Ipv4Addr::new(192, 0, 2, 2),
+            netmask: prefix_to_netmask(30),
+            prefix: 30,
+            mtu: 1420,
+            gateway: None,
+            dns: vec![Ipv4Addr::new(192, 0, 2, 53)],
+            mac: None,
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        let want = build_route_plan(None, Some(cell.clone()), &[]);
+        let mut touched = false;
+        let (installed, ok) = reconcile_v4(&want, &mut touched, |_| false, || true);
+        assert!(!ok && !touched && installed.primary_ifname.is_none());
+        assert!(!format_resolv_conf(&installed.dns).contains("nameserver"));
+        assert!(encode_network_v4(&installed).is_empty());
+        let (installed, ok) = reconcile_v4(&want, &mut touched, |_| true, || panic!("no withdrawal on success"));
+        assert!(ok && touched);
+        assert_eq!(installed, want);
+        let mut tries = Vec::new();
+        let wifi = InterfaceLink { ifname: "wlan0".into(), dns: vec![Ipv4Addr::new(203, 0, 113, 53)], ..cell.clone() };
+        let both = build_route_plan(Some(wifi.clone()), Some(cell), &[]);
+        let (installed, ok) = reconcile_v4(
+            &both,
+            &mut touched,
+            |p| {
+                tries.push(p.cell.is_some());
+                p.cell.is_none()
+            },
+            || panic!("Wi-Fi worked"),
+        );
+        assert_eq!(tries, [true, false]);
+        assert!(!ok && touched);
+        assert_eq!(installed, build_route_plan(Some(wifi), None, &[]));
+        let only_change = standby_addition(&installed, &both).unwrap();
+        assert_eq!(
+            only_change.join(" "),
+            "-4 route replace default dev rmnet_data7 src 192.0.2.2 metric 200 table 208"
+        );
+        assert!(standby_addition(&both, &want).is_none(), "Wi-Fi loss must replan the primary");
+
+        let (offline, ok) =
+            reconcile_v4(&build_route_plan(None, None, &[]), &mut touched, |_| panic!("no links"), || false);
+        assert!(!ok && touched && offline.primary_ifname.is_none(), "failed cleanup remains pending");
+        let (_, ok) = reconcile_v4(&offline, &mut touched, |_| panic!("no links"), || true);
+        assert!(ok && !touched);
+    }
+
+    #[test]
+    fn routed_dns_refresh_does_not_reinstall_same_table_or_skip_a_handoff_or_retry() {
+        let cell = InterfaceLink {
+            ifname: "rmnet_data7".into(),
+            ip: Ipv4Addr::new(192, 0, 2, 2),
+            netmask: prefix_to_netmask(30),
+            prefix: 30,
+            mtu: 1420,
+            gateway: None,
+            dns: vec![Ipv4Addr::new(192, 0, 2, 53)],
+            mac: None,
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        let cell_only = build_route_plan(None, Some(cell.clone()), &[]);
+        let wifi = InterfaceLink {
+            ifname: "wlan0".into(),
+            ip: Ipv4Addr::new(198, 51, 100, 2),
+            netmask: prefix_to_netmask(24),
+            prefix: 24,
+            dns: vec![Ipv4Addr::new(198, 51, 100, 53)],
+            gateway: Some(Ipv4Addr::new(198, 51, 100, 1)),
+            bssid: Some([2; 6]),
+            ..cell.clone()
+        };
+        let joined = build_route_plan(Some(wifi.clone()), Some(cell.clone()), &[]);
+        let mut changed_wifi = wifi;
+        changed_wifi.dns = vec![Ipv4Addr::new(198, 51, 100, 54)];
+        let updated = build_route_plan(Some(changed_wifi.clone()), Some(cell.clone()), &[]);
+        assert!(!dns_only_refresh(&cell_only, &joined, true, false), "joining Wi-Fi requires routes");
+        assert!(dns_only_refresh(&joined, &updated, true, false));
+        assert_eq!(plan_ip_commands(&joined), plan_ip_commands(&updated));
+        assert_eq!(plan_ip6_commands(&joined), plan_ip6_commands(&updated));
+        assert_eq!(updated.dns, changed_wifi.dns, "the published resolver comes from the renewed DHCP lease");
+        assert!(!dns_only_refresh(&joined, &updated, false, false), "an uninstalled rule must not be assumed");
+        assert!(!dns_only_refresh(&joined, &updated, true, true), "a pending operation is still verified");
+        assert!(!dns_only_refresh(&updated, &cell_only, true, false), "disconnect cannot keep a Wi-Fi resolver");
+        let mut touched = true;
+        let failed = reconcile_v4(&cell_only, &mut touched, |_| false, || true).0;
+        assert!(failed.dns.is_empty() && !dns_only_refresh(&failed, &cell_only, touched, true));
+        let recovered = reconcile_v4(&cell_only, &mut touched, |_| true, || panic!("unexpected withdrawal")).0;
+        assert_eq!(recovered.dns, cell.dns, "a retry restores the exact bearer DNS");
+
+        // Assert actual generated files on the same Wi-Fi -> offline/failure -> cellular sequence.
+        let out = std::env::temp_dir().join(format!("oneios-dns-only-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let mut files = RestorePlan {
+            resolv_conf: out.join("resolv.conf").to_str().unwrap().into(),
+            uplink_state: out.join("uplink.state").to_str().unwrap().into(),
+            ..RestorePlan::default()
+        };
+        for current in [&updated, &failed, &recovered] {
+            assert!(write_plan_files(current, &mut files, Some(out.to_str().unwrap())).1);
+            let actual = std::fs::read_to_string(&files.resolv_conf).unwrap();
+            assert_eq!(
+                actual.lines().skip(1).collect::<Vec<_>>(),
+                current.dns.iter().map(|ip| format!("nameserver {ip}")).collect::<Vec<_>>()
+            );
+            let state = std::fs::read_to_string(&files.uplink_state).unwrap();
+            assert_eq!(state.lines().find_map(|l| l.strip_prefix("primary=")), current.primary_ifname.as_deref());
+            assert_eq!(out.join("network-v4").exists(), current.primary_ifname.is_some());
+        }
+        std::fs::remove_dir_all(out).unwrap();
+        changed_wifi.bssid = Some([3; 6]);
+        let roam = build_route_plan(Some(changed_wifi), Some(cell), &[]);
+        assert!(!dns_only_refresh(&updated, &roam, true, false), "equal IP on another AP is not DNS-only");
+    }
+
+    #[test]
+    fn pdn_refresh_restores_modem_dns_after_resolver_is_replaced() {
+        let pdn = Some((1, 2, 3, 4));
+        let resolv = Some((1, 5, 6, 7));
+        let replaced_resolv = Some((1, 8, 9, 0));
+        let cell = InterfaceLink {
+            ifname: "rmnet_data7".into(),
+            ip: Ipv4Addr::new(10, 42, 0, 5),
+            prefix: 30,
+            netmask: Ipv4Addr::new(255, 255, 255, 252),
+            gateway: None,
+            mac: None,
+            mtu: 1420,
+            dns: Vec::new(),
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        let sidecar = "ifname=rmnet_data7\nipv4=10.42.0.5\ndns1=10.42.0.1\n";
+        let mut plan = build_route_plan(None, None, &[]);
+        assert!(!format_resolv_conf(&plan.dns).contains("nameserver"));
+
+        if pdn_refresh_needed(None, pdn, resolv, resolv, false, false) {
+            let mut active = Some(cell.clone());
+            assert!(apply_pdn_dns_state(&mut active, sidecar));
+            plan = build_route_plan(None, active, &[]);
+        }
+        assert_eq!(format_resolv_conf(&plan.dns), "# Generated by OneiOS ikernel net_uplink\nnameserver 10.42.0.1\n");
+        assert!(!pdn_refresh_needed(pdn, pdn, resolv, resolv, true, false));
+
+        let mut published = String::new();
+        if pdn_refresh_needed(pdn, pdn, resolv, replaced_resolv, true, false) {
+            let mut active = Some(cell);
+            assert!(apply_pdn_dns_state(&mut active, sidecar));
+            plan = build_route_plan(None, active, &[]);
+            published = format_resolv_conf(&plan.dns);
+        }
+        assert!(published.contains("nameserver 10.42.0.1\n"));
+        assert!(pdn_refresh_needed(pdn, None, resolv, resolv, true, false));
+        assert!(pdn_refresh_needed(pdn, pdn, resolv, resolv, true, true));
+    }
+
+    #[test]
+    fn pdn_dns_sidecar_tracks_cell_only_transitions_without_overriding_wifi() {
+        let cell = InterfaceLink {
+            ifname: "rmnet_data7".into(),
+            ip: Ipv4Addr::new(10, 42, 0, 5),
+            prefix: 30,
+            netmask: Ipv4Addr::new(255, 255, 255, 252),
+            gateway: None,
+            mac: None,
+            mtu: 1420,
+            dns: Vec::new(),
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        let modem_dns = Ipv4Addr::new(10, 42, 0, 1);
+        let sidecar = format!("ifname=rmnet_data7\nipv4=10.42.0.5\ndns1={modem_dns}\n");
+
+        let mut current_cell = Some(cell.clone());
+        assert!(apply_pdn_dns_state(&mut current_cell, &sidecar));
+        assert_eq!(build_route_plan(None, current_cell, &[]).dns, vec![modem_dns]);
+
+        let wifi_dns = Ipv4Addr::new(192, 168, 1, 1);
+        let wifi = InterfaceLink { dns: vec![wifi_dns], ..cell.clone() };
+        let mut current_cell = Some(cell.clone());
+        assert!(apply_pdn_dns_state(&mut current_cell, &sidecar));
+        assert_eq!(build_route_plan(Some(wifi), current_cell, &[]).dns, vec![wifi_dns]);
+
+        let mut current_cell = Some(cell);
+        assert!(apply_pdn_dns_state(&mut current_cell, &sidecar));
+        assert_eq!(build_route_plan(None, current_cell, &[]).dns, vec![modem_dns]);
+    }
+
+    #[test]
+    fn pdn_dns_sidecar_rejects_unrelated_malformed_or_mismatched_records() {
+        let link = InterfaceLink {
+            ifname: "rmnet_data7".into(),
+            ip: Ipv4Addr::new(10, 42, 0, 5),
+            prefix: 30,
+            netmask: Ipv4Addr::new(255, 255, 255, 252),
+            gateway: None,
+            mac: None,
+            mtu: 1420,
+            dns: Vec::new(),
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        let invalid_records = [
+            "ifname=rmnet_data6\nipv4=10.42.0.5\ndns1=10.42.0.1\n",
+            "ifname=rmnet_data7\nipv4=10.42.0.6\ndns1=10.42.0.1\n",
+            "ifname=rmnet_data7\nipv4=10.42.0.5\ndns1=not-an-ip\n",
+            "ifname=rmnet_data7\nipv4=10.42.0.5\ndns1=127.0.0.1\n",
+            "ifname=rmnet_data7\nipv4=10.42.0.5\ndns1=10.42.0.1\ndns1=10.42.0.2\n",
+            "ifname=rmnet_data7\nipv4=10.42.0.5\nother=10.42.0.1\n",
+        ];
+        for record in invalid_records {
+            let mut cell = Some(link.clone());
+            assert!(!apply_pdn_dns_state(&mut cell, record));
+            assert!(cell.unwrap().dns.is_empty());
+        }
+
+        let matching_without_dns = "ifname=rmnet_data7\nipv4=10.42.0.5\n";
+        let mut cell = Some(InterfaceLink { dns: vec![Ipv4Addr::new(10, 42, 0, 53)], ..link });
+        assert!(apply_pdn_dns_state(&mut cell, matching_without_dns));
+        assert!(cell.unwrap().dns.is_empty());
+    }
     #[test]
     fn dhcp_frame_round_trip_extracts_lease_and_dns() {
         let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
@@ -5136,9 +6188,40 @@ mod tests {
         fn sample(&mut self) -> (bool, NlLinkInfo) {
             (true, NlLinkInfo { rssi_dbm: Some(-40), rate_mbps: Some(1200), ..Default::default() })
         }
+        fn refresh_pdn(&mut self) {
+            self.note("pdn".into());
+        }
+        fn cell_changed(&mut self, b: HostLink) {
+            self.note(format!("iradio {}", b.ifname));
+        }
         fn teardown(&mut self) {
             self.note("teardown".into());
         }
+    }
+
+    #[test]
+    fn pdn_only_worker_refreshes_without_wifi_control_and_stops_before_restore() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let radio =
+            FakeRadio { log: log.clone(), sink: SupSink::new(), scan: Vec::new(), selection: 0, address_ready: None };
+        let poller = PdnOnly::start(Box::new(radio)).expect("start PDN-only worker");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while log.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let notifier = poller.notifier();
+        notifier.bearer_changed(iradio_fixture());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !log.lock().unwrap().iter().any(|v| v == "iradio rmnet_data7") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        poller.stop();
+        notifier.bearer_changed(iradio_fixture());
+        let log = log.lock().unwrap();
+        assert_eq!(log.iter().filter(|s| *s == "iradio rmnet_data7").count(), 1);
+        assert_eq!(log.first().map(String::as_str), Some("pdn"));
+        assert_eq!(log.last().map(String::as_str), Some("teardown"));
+        assert_eq!(log.iter().filter(|s| *s == "teardown").count(), 1);
     }
 
     #[test]
@@ -5246,22 +6329,138 @@ mod tests {
         }
     }
 
+    fn iradio_fixture() -> HostLink {
+        HostLink {
+            ifname: "rmnet_data7".into(),
+            ipv4: Ipv4Addr::new(192, 0, 2, 2),
+            prefix: 30,
+            dns: vec![Ipv4Addr::new(192, 0, 2, 53)],
+            mtu: None,
+        }
+    }
+
+    #[test]
+    fn iradio_requires_live_name_and_ip_but_uses_kernel_prefix_and_call_dns() {
+        let mut b = iradio_fixture();
+        let l = InterfaceLink {
+            ifname: b.ifname.clone(),
+            ip: b.ipv4,
+            prefix: 24,
+            netmask: prefix_to_netmask(24),
+            mtu: 1500,
+            gateway: None,
+            dns: vec![Ipv4Addr::new(198, 51, 100, 53)],
+            mac: None,
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        for wrong in [
+            InterfaceLink { ifname: "rmnet_data0".into(), ..l.clone() },
+            InterfaceLink { ip: Ipv4Addr::new(192, 0, 2, 1), ..l.clone() },
+        ] {
+            assert_eq!(
+                verified_iradio_link(
+                    Some(&b),
+                    |_| (Some(wrong), CellDiscovery::PdnDump),
+                    |_| panic!("not the notified live bearer")
+                ),
+                (None, CellDiscovery::IRadio { matched: false })
+            );
+        }
+        b.dns.clear();
+        let (chosen, reason) = verified_iradio_link(
+            Some(&b),
+            |p| {
+                let p = p.unwrap();
+                assert_eq!((p.ifname, p.ip), (b.ifname.as_str(), b.ipv4));
+                (Some(l), CellDiscovery::PdnDump)
+            },
+            |name| {
+                assert_eq!(name, b.ifname);
+                None
+            },
+        );
+        assert_eq!(reason, CellDiscovery::IRadio { matched: true });
+        let chosen = chosen.unwrap();
+        assert_eq!(chosen.prefix, 24, "the kernel's actual prefix is authoritative");
+        assert!(chosen.dns.is_empty());
+    }
+
+    #[test]
+    fn late_iradio_address_may_appear_but_withdrawn_identity_cannot_be_reused() {
+        let waiting = CellDiscovery::IRadio { matched: false };
+        let found = CellDiscovery::IRadio { matched: true };
+        let mut bearer = Some(iradio_fixture());
+        forget_withdrawn_iradio(&mut bearer, waiting, waiting);
+        assert!(bearer.is_some(), "an early notification is held until the link gets its address");
+        forget_withdrawn_iradio(&mut bearer, found, waiting);
+        assert!(bearer.is_none(), "a later call needs its own notification, even with the same address");
+    }
+
+    #[test]
+    fn failed_iradio_start_falls_back_only_before_ownership() {
+        let mut owner = CellOwner::IRadio;
+        assert!(owner.select_legacy_after_iradio_start_failure(false));
+        assert_eq!(owner, CellOwner::Legacy);
+
+        let mut working = CellOwner::IRadio;
+        assert!(!working.select_legacy_after_iradio_start_failure(true));
+        assert_eq!(working, CellOwner::IRadio);
+
+        let mut native = CellOwner::NativePdn;
+        assert!(!native.select_legacy_after_iradio_start_failure(false));
+        assert_eq!(native, CellOwner::NativePdn);
+    }
+
+    #[test]
+    fn invalid_v4_commands_are_rejected_without_running_ip() {
+        assert!(checked_v4_plan_op(&[]).is_none());
+        assert!(checked_v4_plan_op(&["-4".into(), "route".into()]).is_none());
+        assert!(checked_v4_plan_op(&["-4".into(), "route".into(), "flush".into()]).is_none());
+        assert!(checked_v4_plan_op(&["-4".into(), "route".into(), "replace".into(), "table".into(), "208".into()])
+            .is_none());
+        assert!(
+            checked_v4_plan_op(&["-4".into(), "route".into(), "flush".into(), "table".into(), "main".into()]).is_none()
+        );
+        assert!(!run_v4_plan_op(&[]));
+        assert!(!run_v4_plan_op(&["-4".into(), "route".into()]));
+    }
+
+    #[test]
+    fn native_pdn_ignores_iradio_event_and_iradio_awaits_explicit_bearer() {
+        let b = iradio_fixture();
+        let missing = std::env::temp_dir().join(format!("oneios-iradio-missing-{}-{}", std::process::id(), line!()));
+        let path = missing.to_str().unwrap();
+        assert_eq!(
+            session_cellular_link(path, CellOwner::NativePdn, false, Some(&b)),
+            (None, CellDiscovery::AwaitingPdn)
+        );
+        assert_eq!(
+            session_cellular_link(path, CellOwner::IRadio, false, None),
+            (None, CellDiscovery::IRadio { matched: false })
+        );
+    }
+
     #[test]
     fn cell_notifier_queues_one_replan_and_is_inert_after_the_stop() {
         // Report 68: the uplink started with cell=[down]; the IRadio link's bearer must reach the worker afterwards.
         let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
-        let notifier = CellNotifier(Arc::downgrade(&ctl));
-        notifier.bearer_changed(vec![Ipv4Addr::new(10, 177, 0, 34)]);
+        let notifier = CellNotifier(CellNotifyTarget::Wifi(Arc::downgrade(&ctl)));
+        let b = iradio_fixture();
+        notifier.bearer_changed(b.clone());
         {
             let q = ctl.queue.lock().unwrap();
             assert_eq!(q.len(), 1);
-            assert!(matches!(q.front(), Some(Cmd::Cell(dns)) if dns == &[Ipv4Addr::new(10, 177, 0, 34)]));
+            assert!(matches!(q.front(), Some(Cmd::Cell(link)) if link == &b));
         }
         ctl.stop.store(true, Ordering::Release);
-        notifier.bearer_changed(Vec::new());
+        notifier.bearer_changed(b.clone());
         assert_eq!(ctl.queue.lock().unwrap().len(), 1, "no command after the stop");
         drop(ctl);
-        notifier.bearer_changed(Vec::new()); // the control is gone: nothing, no panic
+        notifier.bearer_changed(b.clone()); // the control is gone: nothing, no panic
     }
 
     #[test]

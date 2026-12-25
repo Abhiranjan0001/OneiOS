@@ -346,17 +346,22 @@ Two separate things blocked the native radio on iOS 27.2.1 (24B156); neither is 
 ### Opt-in native radio on the Galaxy S26 Ultra
 
 Adapted from [BlueOutside’s S26 Ultra baseband bring-up](https://github.com/BlueOutside/OneiOS-S26U/commit/8d61213ec801843d4fb48c3345998dba81678fc6). This experiment is specific to the physical
-SM-S948B / m3q / SM8850 on Android 17, exclusive Takeover, iOS 24B156 and a matching rebuilt baseband kernel.
+SM-S948B / m3q / SM8850 on Android 17 and exclusive Takeover. The original hosted descriptor
+candidate used iOS 24B156 and a matching rebuilt baseband kernel. The iKernel native PDN
+path has no iOS-version whitelist; guest adaptations require their own verified signatures.
 The session setting `s26-cellular=1` (also exposed in OneOS -> Switches -> Cellular) requests it; the default is off
 and `native-cellular=0` always wins. In iKernel mode, `sync-v54` / `prepare-v54` honors `s26-cellular=1` when restoring
-`CommCenter` and cellular daemons (with explicit `native-cellular=0` still winning), so re-run `sync-v54` after
-enabling it. For other devices the existing cellular defaults and options are unchanged.
+`CommCenter` and cellular daemons (with explicit `native-cellular=0` still winning). Run
+`prepare-v54` after enabling it to synchronize the guarded dual-SIM adaptations and remove
+the obsolete cell-data helper. For other devices the existing cellular defaults and options are unchanged.
 `wifi=cell` selects the separate existing data path and cannot run alongside this native bridge.
 
 The guest gets one baseband descriptor, with the additional scalar fields and version expected for this candidate,
 only after the existing host worker starts. It does not load copied firmware, boot blobs or hardware-tree pointers,
 and does not read the Samsung handset's IMEI. The existing control/request policy is unchanged.
-This is host-tested only: guest modem open, carrier registration, mobile data, ordinary SMS and calls are not verified.
+On iOS 27.3 (`24C69`), the S26 Ultra opened the modem channel, brought up a host bearer and
+published DNS while switching between Wi-Fi and cellular. Successful Safari page loads, ordinary
+SMS and calls are not established by that log; review fixes after `5471fd9b` are host-tested only.
 On a test phone, confirm that the guest opens its modem channel, then check registration and data without Wi-Fi and
 ordinary calls/texts on a consenting test line. Verify the same functions after returning to One UI. Do not use the
 experiment for emergency or critical calls. To revert, set `s26-cellular=0` and start a new session.
@@ -373,8 +378,8 @@ Report 68 ([issue #474](https://github.com/akshaynexus/OneiOS/issues/474), SM-S9
 The SIM was ready and registered for data, yet `rild` had no data call and no `rmnet_data*` carried an address. The
 cause is in our code: with `system_server` and `com.android.phone` stopped nobody asks `rild` for a call or gives the
 interface its address (section 4 item 2, the framework's job), and the base S26 row's `cell-iradio=1` client only
-read the state. The native modem bridge was off (it is opt-in outside the S24 and S25 Ultra), and the QMI host PDN of
-the S25 Ultra (and of the S26 Ultra in draft PR #546) does not cover the base S26. `radio unavailable` was also wrong:
+read the state. The native modem bridge was off (it is opt-in outside the hosted S24 and S25 Ultra defaults), and the
+S25/S26 Ultra QMI host PDN does not cover the base S26. `radio unavailable` was also wrong:
 it was the client's default before any `radioStateChanged` indication, not a reading.
 
 What changed (host-tested only, not booted):
@@ -704,7 +709,7 @@ Boot 38 live check returned `guest_qmux=bidirectional` and `add_esim=blocked`.
 This run did not test carrier registration, calls, data or satellite messages.
 No profile was changed.
 
-### S25 Ultra native packet data
+### Native packet data on S25 Ultra and S26 Ultra
 
 [PR #334](https://github.com/akshaynexus/OneiOS/pull/334) adds a host fallback
 for the case where the modem reports an attach APN but CommCenter never asks
@@ -712,12 +717,15 @@ WDS to start a data call. An attach indication alone does not establish a
 bearer. The contributor saw this with an MTS SIM, including after toggling
 cellular data in Settings.
 
-The fallback requires the native modem bridge in Android Takeover, the
-`galaxy-s25-ultra` profile and live SM-S938, pa3q and SM8750 hardware.
-Simulation, hosted XNU, `wifi=cell`, other profiles and `native-cellular=0`
-leave it off. Set `ONEIOS_S25_PDN=0` before launching xnuhost to keep the
-native modem bridge without this fallback. An environment override cannot
-opt another phone in.
+The fallback requires iKernel Takeover, an enabled native modem bridge and a
+matching physical phone and profile: SM-S938 / pa3q / SM8750 for S25 Ultra,
+or SM-S948B / m3q / SM8850 for S26 Ultra. On S26 Ultra, set
+`s26-cellular=1`; explicit `native-cellular=0` wins. Simulation, hosted XNU,
+`wifi=cell`, other profiles and disabled native cellular leave the fallback
+off. `ONEIOS_S25_PDN=0` disables it without disabling the modem bridge.
+An environment override cannot opt another phone in. The host PDN path has
+no iOS-version whitelist; individual guest adaptations still require a verified
+code signature.
 
 **Subscription and ownership**
 
@@ -728,25 +736,32 @@ opt another phone in.
 - A guest proxy retries the UIM read at most six times while a present SIM
   starts. It can refresh missing identities at BSP activation. Only a ready
   provisioning application maps a physical slot to a GW subscription.
-- `ONEIOS_CELL_SLOT=1` or `2` supplies the initial physical slot. A guest
-  data request can select a different slot. Zero retains the current
-  selection. Without a selection, automatic startup requires one unambiguous
-  card. The attach APN comes from TLV 0x10 of the bound WDS 0xa5 indication.
-  Single names such as `internet` and dotted names are valid. The proxy
-  keeps each APN with its slot and confirmed subscription.
+- `ONEIOS_CELL_SLOT=1` or `2` supplies the initial physical slot. On S26 Ultra,
+  the guest's cellular data preference updates the selected slot while iOS is
+  running. Without a selection, automatic startup requires one verified,
+  unambiguous card; two SIMs are never guessed. The proxy accepts the attach
+  APN in TLV 0x10 of a valid bound WDS `0x00c6` LTE attach-parameters
+  indication. If none is cached, it makes the read-only `0x0085` Get LTE
+  Attach Parameters query on the selected subscription. WDS `0x00a5` is a
+  throughput indication, not an APN. The APN stays with its slot and confirmed
+  subscription and is not written to normal logs.
 - The [WDS bind](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-wds.json#L2310-L2320)
   uses the [subscription ID](https://github.com/linux-mobile-broadband/libqmi/blob/main/src/libqmi-glib/qmi-enums.h#L229-L245)
   for primary or secondary. A failed bind aborts that attempt. No default-SIM
   retry is permitted. The host uses its own client for StartNetwork, settings
   and StopNetwork, including on partial failure.
 - The worker cancels a pending or live call on data-off, radio-off or a
-  selection change. A competing guest StartNetwork takes priority. The
-  proxy waits for the host to release mux 8 before forwarding the request
-  and refuses a handoff if StopNetwork failed. Once the guest claims the
-  bearer the host stays out for the rest of the generation.
-- Normal logs contain results and error codes. Full WDS frames require the
-  proxy's explicit private `trace_path` diagnostic. The shipping shim leaves
-  it unset.
+  selection change. Radio-off clears cached APNs and marks the subscription
+  mapping unverified. On radio-on, existing guest proxies refresh UIM card
+  status; if no proxy is open, its next open reads card status. A missing
+  fresh mapping cannot start the host bearer. A competing guest StartNetwork
+  takes priority. The proxy waits for the host to release mux 8 before
+  forwarding the request and refuses a handoff if StopNetwork failed. Once
+  the guest claims the bearer the host stays out for the rest of the generation.
+- Normal logs contain results and error codes, not SIM identities or APNs.
+  Full WDS frames require the proxy's explicit private `trace_path` diagnostic;
+  the shipping shim leaves it unset. The former one-shot `.wds-trace-once`
+  marker is no longer supported.
 
 **Network changes and return**
 
@@ -756,24 +771,57 @@ records the interface index, UP bit, address, netmask and MTU. It leaves an
 existing matching address in place and refuses to overwrite a different or
 dormant Android address. The worker adds the bearer address, main-table
 default route and IPv4 rule at priority 30500 with exclusive netlink requests.
-When `uplink.state` already names a Wi-Fi primary, the rule matches only
-traffic bound to `rmnet_data7`. Other traffic keeps Android's Wi-Fi route.
+The priority-30500 rule always matches traffic bound to `rmnet_data7`;
+`NetUplink` owns unbound traffic's table-208 routing and Wi-Fi preference.
 Only acknowledged creations are removed. A matching pre-existing rule or
 route stays in place. Cleanup checks the link identity and preserves later
 address or MTU changes.
 
-The session scratch directory supplies `uplink.state` and `resolv.conf`.
-The worker preserves a Wi-Fi primary and restores only files it published
-and that another writer has not replaced. The guest shares a single
-`pdp_ip0` address and mask across processes, uses `rmnet_data7` for that
-mapping and ignores a late deletion of the preceding address. Data-off,
-radio-off and line changes retire stale guest state.
+The host worker writes the modem's DNS and bearer identity to a
+session-owned `pdn-dns.state` sidecar and removes only its own unchanged
+sidecar on release. `NetUplink` alone publishes `uplink.state` and
+`resolv.conf`, after matching the sidecar to the active interface and
+address. Wi-Fi DNS takes precedence while Wi-Fi is primary; no public DNS
+is invented when the modem does not supply one. Route or rule installation
+failure does not publish an unreachable cellular plan. The guest shares a
+single `pdp_ip0` address and mask across processes and ignores a late
+deletion of the preceding address. Data-off, radio-off and line changes
+retire stale guest state. Network helper processes have private process groups
+so the session supervisor cannot reap their exit status before `NetUplink`
+reads it; a genuine command failure remains a failure.
+
+**S26 Ultra guest adaptation**
+
+`prepare-v54` synchronizes two guarded dyld cache adaptations when native
+cellular is enabled on the matched S26 Ultra. The CoreTelephony adaptation
+lets the existing capability query run. The SystemStatus adaptation reports
+dual-SIM capability only when the query succeeds; the stock per-slot state
+remains authoritative. Both are discovered by method-specific instruction
+context, not a fixed iOS build, cache UUID or address. Unknown or ambiguous
+signatures are left untouched. Ownership markers allow known patches to be
+restored or migrated; an owned patch with an unverified signature is an
+error rather than an unowned write. A successful 24C69 boot does not establish
+compatibility with future iOS updates.
+
+During a guest refresh, `prepare-v54` removes the obsolete `ikernel-cell-data`
+executable and its launchd job; an existing obsolete executable also makes
+the current-runtime check request a refresh. A manual `sync-v54` removes the
+launchd job but does not remove that executable or synchronize the cache
+adaptations; run `prepare-v54` after a full sync. Neither path changes physical
+SIM or eSIM provisioning.
+For connected cellular TCP, iKernel publishes NECP flow metadata only after
+verifying the socket owner, peer and unique source on the selected bearer.
+Wi-Fi-only WebKit QUIC policy remains unchanged.
 
 **Validation**
 
 The contributor [reported Safari and DNS traffic on the earlier S25 Ultra build](https://github.com/akshaynexus/OneiOS/pull/334)
-with Wi-Fi off. Those results predate these ownership changes. The revised
-code is host-tested only, **not booted**. Run `sh runtime/tests/pdn.sh`
+with Wi-Fi off. Those results predate these ownership changes. On an S26 Ultra
+with iOS 27.3 (`24C69`), commit `5471fd9b` was booted and published two DNS
+servers on both Wi-Fi-to-cellular and cellular-to-Wi-Fi transitions. Safari
+network errors in that session had unresolved log strings; successful page
+loads, calls and SMS are not established by those logs. Review fixes after
+that commit are host-tested only, not phone-booted. Run `sh runtime/tests/pdn.sh`
 for the isolated network, SIM selection, QMUX and handoff fixtures.
 `runtime/host-tests.sh` also runs them. The iKernel workspace has separate
 tests for replacement addresses and data control acknowledgements.

@@ -6,9 +6,7 @@ use super::super::{
     airplay_clock_default, camera_lens_map, pin_bundle_in_icon_state, CameraLenses, AIRPLAY_PREFS, CAMERA_PREFS,
     ONEIOS_APP_BUNDLE_ID,
 };
-use super::{
-    check_bundle, optional, regular, sync_native_cellular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA,
-};
+use super::{check_bundle, optional, regular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA};
 use anyhow::{ensure, Context, Result};
 use oneios_fwprep::{camera, launchd};
 use oneios_package::pack;
@@ -56,11 +54,13 @@ pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
 }
 
 const NATIVEMETAL_PUBLISH: &str = "System/Library/Extensions/NativeAdrenoMetal.publish";
+const LEGACY_CELL_DATA: &str = "usr/libexec/ikernel-cell-data";
 
 pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
     stamp: String,
     camera_zoom: bool,
+    native_cellular_dual_sim_patch: Option<bool>,
     jailbreak: bool,
     nativemetal: bool,
     synthesized_sums: bool,
@@ -224,6 +224,9 @@ impl Payload {
         let runtime = stage.join("runtime");
         let bundle = check_bundle(stage)?;
         let camera_zoom = model.starts_with("SM-S948") && os_build == "24B156";
+        let s26_ultra_host = super::super::current_s26_ultra_host_match();
+        let native_cellular = super::super::sync_native_cellular_for_host(config, s26_ultra_host)?;
+        let native_cellular_dual_sim_patch = s26_ultra_host.then_some(native_cellular);
         let mut files = Vec::new();
         let mut camera_zoom_found = false;
         for (rel, mode) in pack::ikernel_guest_files_in(&runtime.join(pack::IKERNEL_GUEST)) {
@@ -280,7 +283,7 @@ impl Payload {
         }
         let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
         let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
-        Ok(Self { files, stamp, camera_zoom, jailbreak, nativemetal, synthesized_sums })
+        Ok(Self { files, stamp, camera_zoom, native_cellular_dual_sim_patch, jailbreak, nativemetal, synthesized_sums })
     }
 
     fn runtime_sums(&self, stage: &Path) -> Result<String> {
@@ -408,6 +411,14 @@ impl Payload {
         if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
             return Ok(false);
         }
+        if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
+            return Ok(false);
+        }
+        if let Some(enabled) = self.native_cellular_dual_sim_patch {
+            if !oneios_fwprep::cache::v54_native_cellular_dual_sim_patch_is_current(root, enabled)? {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
@@ -448,7 +459,9 @@ impl Payload {
             }
         }
         ensure!(tmp.join(LAUNCHD).is_file(), "missing native launchd cache");
-        launchd::restore_pruned_jobs(&tmp, sync_native_cellular(config)?).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let native_cellular =
+            super::super::sync_native_cellular_for_host(config, super::super::current_s26_ultra_host_match())?;
+        launchd::restore_pruned_jobs(&tmp, native_cellular).map_err(|e| anyhow::anyhow!("{e}"))?;
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
         let uicache = root.join(format!("private{UICACHE}"));
         let uicache_enabled = self.jailbreak
@@ -516,7 +529,14 @@ impl Payload {
         updates.push((STAMP, 0o600));
 
         oneios_fwprep::data::restore_wallpapers(root)?;
-        publish(cleanup, root, &updates)?;
+        publish(cleanup, root, &updates, &[LEGACY_CELL_DATA])?;
+        if let Some(enabled) = self.native_cellular_dual_sim_patch {
+            let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, enabled)
+                .map_err(|e| anyhow::anyhow!("native dual-SIM capability: {e}"))?;
+            if enabled && !supported {
+                eprintln!("iKernel: native cellular dual-SIM adaptation unsupported; continuing without cache patch");
+            }
+        }
         oneios_fwprep::data::seed_screen_recording(root);
         Ok(())
     }
@@ -583,10 +603,12 @@ pub(super) fn register_migrated_companion(old: &Path, root: &Path, work: &Path) 
     publish_files(work, root, &updates, &mut Vec::new())
 }
 
-fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32)]) -> Result<()> {
+fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32)], removals: &[&str]) -> Result<()> {
     let base = cleanup.path();
     let mut applied = Vec::new();
-    if let Err(error) = publish_files(base, root, updates, &mut applied) {
+    let result = remove_files(base, root, removals, &mut applied)
+        .and_then(|()| publish_files(base, root, updates, &mut applied));
+    if let Err(error) = result {
         for (dst, old) in applied.into_iter().rev() {
             let rollback = if let Some(src) = old { fs::rename(src, dst) } else { fs::remove_file(dst) };
             if let Err(e) = rollback {
@@ -784,6 +806,30 @@ fn publish_files(
         };
         fs::rename(&src, &dst)?;
         applied.push((dst, old));
+    }
+    Ok(())
+}
+
+fn remove_files(
+    base: &Path,
+    root: &Path,
+    removals: &[&str],
+    applied: &mut Vec<(PathBuf, Option<PathBuf>)>,
+) -> Result<()> {
+    for &rel in removals {
+        let dst = root.join(rel);
+        let metadata = match fs::symlink_metadata(&dst) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(metadata.file_type().is_file(), "expected a regular file at {}", dst.display());
+        regular(&dst)?;
+        let backup = base.join("old").join(rel);
+        fs::create_dir_all(backup.parent().unwrap())?;
+        fs::hard_link(&dst, &backup)?;
+        fs::remove_file(&dst)?;
+        applied.push((dst, Some(backup)));
     }
     Ok(())
 }
@@ -1117,6 +1163,35 @@ mod tests {
     }
 
     #[test]
+    fn existing_guest_migration_removes_only_obsolete_cell_data_helper() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let work = setup_work(&stage);
+        let root = stage.join("ikernel-root");
+        fs::create_dir(&root).unwrap();
+        member(&root, LEGACY_CELL_DATA, b"obsolete helper");
+        member(&root, "usr/libexec/idroid-dns", b"unrelated helper");
+        let payload = Payload {
+            files: Vec::new(),
+            stamp: "current-runtime".into(),
+            camera_zoom: false,
+            native_cellular_dual_sim_patch: None,
+            jailbreak: false,
+            nativemetal: false,
+            synthesized_sums: false,
+        };
+        member(&root, STAMP, payload.stamp.as_bytes());
+        assert!(!payload.current(&root).unwrap());
+
+        publish(work, &root, &[], &[LEGACY_CELL_DATA]).unwrap();
+
+        assert!(!root.join(LEGACY_CELL_DATA).exists());
+        assert!(payload.current(&root).unwrap());
+        assert_eq!(fs::read(root.join("usr/libexec/idroid-dns")).unwrap(), b"unrelated helper");
+        let repeat = setup_work(&stage);
+        publish(repeat, &root, &[], &[LEGACY_CELL_DATA]).unwrap();
+    }
+
+    #[test]
     fn late_failure_restores_prior_files_and_does_not_publish_version() {
         let (stage, _guard) = super::super::tests::fixture();
         let work = setup_work(&stage);
@@ -1126,13 +1201,16 @@ mod tests {
         fs::write(root.join("existing"), b"old").unwrap();
         fs::write(tmp.join("existing"), b"new").unwrap();
         fs::write(tmp.join("helper"), b"new").unwrap();
+        member(&root, "usr/libexec/ikernel-cell-data", b"obsolete helper");
         symlink(&stage, root.join("escape")).unwrap();
         assert!(publish(
             work,
             &root,
-            &[("existing", 0o755), ("helper", 0o755), ("escape/file", 0o644), (STAMP, 0o600)]
+            &[("existing", 0o755), ("helper", 0o755), ("escape/file", 0o644), (STAMP, 0o600)],
+            &["usr/libexec/ikernel-cell-data"]
         )
         .is_err());
+        assert_eq!(fs::read(root.join("usr/libexec/ikernel-cell-data")).unwrap(), b"obsolete helper");
         assert_eq!(fs::read(root.join("existing")).unwrap(), b"old");
         assert!(!root.join("helper").exists());
         assert!(!root.join(STAMP).exists());
@@ -1157,12 +1235,13 @@ mod tests {
             files: Vec::new(),
             stamp: "installed".into(),
             camera_zoom: false,
+            native_cellular_dual_sim_patch: None,
             jailbreak: false,
             nativemetal: false,
             synthesized_sums: false,
         };
         assert!(!payload.current(&root).unwrap());
-        publish(work, &root, &[(AIRPLAY_PREFS, 0o600), (STAMP, 0o600)]).unwrap();
+        publish(work, &root, &[(AIRPLAY_PREFS, 0o600), (STAMP, 0o600)], &[]).unwrap();
         assert_eq!(fs::read(root.join(AIRPLAY_PREFS)).unwrap(), b"merged");
         assert_eq!(fs::metadata(root.join(AIRPLAY_PREFS)).unwrap().permissions().mode() & 0o777, 0o640);
         assert!(payload.current(&root).unwrap());

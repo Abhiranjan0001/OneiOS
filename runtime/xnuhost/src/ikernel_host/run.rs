@@ -465,8 +465,11 @@ fn baseband_disabled_reason(config: &Config, env_requested: bool) -> Option<&'st
     })
 }
 
-fn s25_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
-    enabled && !simulated && profile == "galaxy-s25-ultra" && crate::session::native_cellular_host(profile, facts)
+fn native_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
+    enabled
+        && !simulated
+        && matches!(profile, "galaxy-s25-ultra" | "galaxy-s26-ultra")
+        && crate::session::native_cellular_host(profile, facts)
 }
 
 fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
@@ -780,7 +783,7 @@ pub fn main(config: &Config) -> i32 {
         && !std::env::var("ONEIOS_S25_PDN").is_ok_and(|v| v == "0")
         && config.host.as_ref().is_some_and(|host| {
             host_read("", "")
-                .is_ok_and(|physical| s25_pdn_allowed(host.0.name, &physical, baseband_enabled, baseband_sim))
+                .is_ok_and(|physical| native_pdn_allowed(host.0.name, &physical, baseband_enabled, baseband_sim))
         });
     // iOS's microphone (mic_link.rs): on by default; ONEIOS_IKERNEL_MIC=0 is the rollback (iOS then has no input).
     let mic_dir = if is_macos || std::env::var("ONEIOS_IKERNEL_MIC").is_ok_and(|v| v == "0") {
@@ -824,6 +827,9 @@ pub fn main(config: &Config) -> i32 {
         baseband_enabled,
         baseband_sim,
         s25_pdn,
+        s26_slot_preferences_root: (s25_pdn
+            && config.host.as_ref().is_some_and(|host| host.0.name == "galaxy-s26-ultra"))
+        .then(|| s.root.clone()),
         codec_socket: s.codec_socket(),
         carplay_enabled: !is_macos && (s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1")),
         carplay_socket: if is_macos { String::new() } else { s.carplay_socket() },
@@ -1402,23 +1408,37 @@ mod tests {
     }
 
     #[test]
-    fn host_pdn_is_exclusive_to_a_matched_native_s25_ultra() {
+    fn host_pdn_is_exclusive_to_matched_native_s25_and_s26_ultra() {
         let mut facts = onebridges::hw::HostFacts {
             model: "SM-S938B".into(),
             device: "pa3q".into(),
             soc_model: "SM8750".into(),
             ..Default::default()
         };
-        let profile = "galaxy-s25-ultra";
-        assert!(s25_pdn_allowed(profile, &facts, true, false));
-        assert!(!s25_pdn_allowed(profile, &facts, false, false));
-        assert!(!s25_pdn_allowed(profile, &facts, true, true));
-        assert!(!s25_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+        assert!(native_pdn_allowed("galaxy-s25-ultra", &facts, true, false));
+        assert!(!native_pdn_allowed("galaxy-s25-ultra", &facts, false, false));
+        assert!(!native_pdn_allowed("galaxy-s25-ultra", &facts, true, true));
+        assert!(!native_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+
+        facts.model = "SM-S948B".into();
+        facts.device = "m3q".into();
+        facts.soc_model = "SM8850".into();
+        assert!(native_pdn_allowed("galaxy-s26-ultra", &facts, true, false));
+        assert!(!native_pdn_allowed("galaxy-s26-ultra", &facts, false, false));
+        assert!(!native_pdn_allowed("galaxy-s26-ultra", &facts, true, true));
+        assert!(!native_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+
         facts.model = "SM-S928B".into();
         facts.device = "e3q".into();
         facts.soc_model = "SM8650".into();
-        assert!(!s25_pdn_allowed(profile, &facts, true, false));
-        assert!(!s25_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+        assert!(!native_pdn_allowed("galaxy-s26-ultra", &facts, true, false));
+        facts.model = "SM-S948B".into();
+        facts.device = "m1q".into();
+        facts.soc_model = "SM8850".into();
+        assert!(!native_pdn_allowed("galaxy-s26-ultra", &facts, true, false));
+        facts.device = "m3q".into();
+        facts.soc_model = "SM8650".into();
+        assert!(!native_pdn_allowed("galaxy-s26-ultra", &facts, true, false));
     }
 
     #[test]

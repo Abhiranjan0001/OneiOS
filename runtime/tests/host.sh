@@ -41,6 +41,9 @@ if [ "$mode" = all ] || [ "$mode" = lint ]; then
   cargo fmt --all --check
   cargo clippy --workspace --all-targets --locked -- -D warnings
   if [ -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" ]; then
+    # The bare triple that cc-rs passes must not erase the wrapper's API 30.
+    printf '%s\n' '#include <android/api-level.h>' '#if __ANDROID_MIN_SDK_VERSION__ != 30' '#error expected Android API 30' '#endif' |
+      ./ndk-cc --target=aarch64-linux-android -x c -fsyntax-only -
     cargo clippy --workspace --all-targets --locked --target aarch64-linux-android -- -D warnings
   fi
 fi

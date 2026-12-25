@@ -3404,12 +3404,13 @@ releases its clients without repeating the NAS startup request on reopen. Power-
 releases the watcher. A rejected power request returns `-EAGAIN` without changing
 the power preference. See the [Boot 37 QMUX lifetime analysis](port-handoff/qmux-lifetime.md).
 
-For [S25 Ultra packet data](cellular.md#s25-ultra-native-packet-data), xnuhost
-checks the live board and the selected host profile before passing
-`ONEIOS_S25_PDN=1` to iKernel. All other launches receive zero. The two
-guest proxies share the backend session's bearer. Data and radio requests
-use the same worker queue as channel operations. The baseband server joins
-the worker and releases the bearer before the network manager stops.
+For [S25 Ultra and S26 Ultra packet data](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra),
+xnuhost checks the live board and selected host profile before passing
+`ONEIOS_S25_PDN=1` to iKernel. Despite its name, the flag also covers the
+matched S26 Ultra. Other launches receive zero. The two guest proxies share
+the backend session's bearer. Data and radio requests use the same worker
+queue as channel operations. The baseband server joins the worker and
+releases the bearer before the network manager stops.
 
 ### S26 Ultra baseband descriptor
 
