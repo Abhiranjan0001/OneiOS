@@ -143,6 +143,13 @@ On a root the V54 guest kit does not cover (the Galaxy Tab S9's iPadOS root), `p
 `com.oneios.uicache` launchd job to the root's launchd cache itself when the jailbreak is on, and removes it when it
 is off, so Sileo is registered at every guest start.
 
+xnuhost mounts each `/var/jb/Applications` bundle read-only at `/Applications/NAME.app` at boot, on an empty mountpoint
+it makes and removes again at the end of the session. A session that ended without that cleanup (xnuhost killed) left
+the empty directories behind, and every later boot failed with `uicache: could not mount Sileo.app: File exists`: no
+Sileo and no installer on the Home Screen (Tab S9, 2026-12-26). xnuhost now takes over an existing empty directory
+(`claim_mountpoint` in `runtime/xnuhost/src/ikernel_host/package_apps.rs`; `remove_dir` refuses one with contents,
+and a link or a file is left alone) and logs `took over the empty mountpoint`.
+
 Packages' launchd daemons (`/var/jb/Library/LaunchDaemons/*.plist`, which a jailbreak's launchd hook loads on
 other ports) are mirrored into the same launchd cache at each switch while the jailbreak is on. Each job goes in
 under the key `/System/Library/LaunchDaemons/oneios-jb.FILE`: launchd ignored keys under `/var/jb` (Tab S9

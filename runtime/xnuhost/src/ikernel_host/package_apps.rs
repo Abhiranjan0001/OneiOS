@@ -64,6 +64,24 @@ fn open_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)
 }
 
+/// Make an app's empty mountpoint under `/Applications`. A session that ended without its drops (xnuhost killed)
+/// leaves the empty directory behind, and every later boot then failed with EEXIST and mounted no package app
+/// (Tab S9 2026-12-26: `could not mount Sileo.app: File exists`). An existing empty directory, not a link, is taken
+/// over; `remove_dir` refuses anything with contents, so a real app at that path is never touched.
+fn claim_mountpoint(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+                return Err(e);
+            }
+            fs::remove_dir(path)?;
+            logi!("ikernel: uicache: took over the empty mountpoint {} an earlier session left", path.display());
+            fs::create_dir(path)
+        }
+        other => other,
+    }
+}
+
 fn check_name(name: &str) -> io::Result<()> {
     if name.len() > 255
         || !name.ends_with(".app")
@@ -138,7 +156,7 @@ impl Views {
         // dpkg may replace the whole bundle directory. Retire only a view this session owns, after the new
         // clone is ready. This leaves the previous view intact when mount preparation fails.
         drop(self.mounts.remove(name));
-        fs::create_dir(&target_path)?;
+        claim_mountpoint(&target_path)?;
         let target = Target { identity: inode(&fs::symlink_metadata(&target_path)?), path: target_path };
         let mut mount = Session(Vec::new());
         if let Some(detached) = detached {
@@ -333,4 +351,42 @@ pub(super) fn start(config: &Config) -> Option<Apps> {
         }
     };
     Some(Apps { _worker: worker, _views: views })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mountpoint_left_by_an_earlier_session_is_taken_over_and_nothing_else_is() {
+        let dir = std::env::temp_dir().join(format!("oneios-appmount-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fresh = dir.join("Fresh.app");
+        claim_mountpoint(&fresh).unwrap();
+        assert!(fresh.is_dir(), "a new mountpoint is made");
+
+        let stale = dir.join("Sileo.app");
+        fs::create_dir(&stale).unwrap();
+        claim_mountpoint(&stale).expect("an empty directory an earlier session left is taken over");
+        assert!(stale.is_dir() && fs::read_dir(&stale).unwrap().next().is_none());
+
+        let real = dir.join("Real.app");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("Info.plist"), b"x").unwrap();
+        assert!(claim_mountpoint(&real).is_err(), "a directory with contents is never removed");
+        assert!(real.join("Info.plist").is_file());
+
+        let file = dir.join("File.app");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(claim_mountpoint(&file).unwrap_err().kind(), io::ErrorKind::AlreadyExists, "a file stays");
+
+        let link = dir.join("Link.app");
+        std::os::unix::fs::symlink(&stale, &link).unwrap();
+        assert_eq!(claim_mountpoint(&link).unwrap_err().kind(), io::ErrorKind::AlreadyExists, "a link is not followed");
+        assert!(stale.is_dir(), "the link's target stays");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
