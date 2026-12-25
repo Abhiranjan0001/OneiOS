@@ -722,6 +722,18 @@ fn write_plan_files(plan: &RoutePlan, restore: &mut RestorePlan, root_parent: Op
             }
         }
     }
+    if ok {
+        // Record what we actually wrote, not what DHCP/QMI desired. Do not log addresses,
+        // network identities, or lookup names. This does not imply a successful guest lookup.
+        let primary = if plan.wifi.is_some() {
+            "wifi"
+        } else if plan.cell.is_some() {
+            "cellular"
+        } else {
+            "none"
+        };
+        logi!("ikernel: net uplink: published primary={primary} nameservers={}", info.dns.len());
+    }
     (info, ok)
 }
 
@@ -1944,6 +1956,31 @@ fn withdraw_v4() -> bool {
     let cmds = plan_cleanup_commands(&RestorePlan { installed_rule_v4: true, ..RestorePlan::default() });
     // Always try both operations; both are scoped to our table/rule only.
     cmds.iter().map(|c| run_v4_plan_op(c)).fold(true, |ok, done| ok & done)
+}
+
+/// DNS-only updates on *already installed* routes must not flush table 208. Changing the
+/// network (even an AP with the same IPv4), address, mask, gateway, or selected interface
+/// still reconciles normally, as do an earlier failure and an incomplete withdrawal.
+fn dns_only_refresh(installed: &RoutePlan, desired: &RoutePlan, rule_installed: bool, pending: bool) -> bool {
+    if pending
+        || !rule_installed
+        || installed.primary_ifname.is_none()
+        || installed.primary_ifname != desired.primary_ifname
+    {
+        return false;
+    }
+    fn same_link(old: Option<&InterfaceLink>, new: Option<&InterfaceLink>) -> bool {
+        match (old, new) {
+            (Some(old), Some(new)) => {
+                // Compare the entire link so a new routing field cannot accidentally be ignored.
+                old == new || old == &InterfaceLink { dns: old.dns.clone(), ..new.clone() }
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    same_link(installed.wifi.as_ref(), desired.wifi.as_ref())
+        && same_link(installed.cell.as_ref(), desired.cell.as_ref())
 }
 
 fn standby_addition(installed: &RoutePlan, desired: &RoutePlan) -> Option<Vec<String>> {
@@ -4681,7 +4718,11 @@ impl RealRadio {
         if !changed && !self.retry_routes && !self.retry_files && !files_changed {
             return; // e.g. a stale sidecar; continue checking it without republishing
         }
-        let (installed, routes_ok) = if changed || self.retry_routes {
+        let dns_only =
+            changed && dns_only_refresh(&self.installed, &plan, self.restore.installed_rule_v4, self.retry_routes);
+        let (installed, routes_ok) = if dns_only {
+            (plan.clone(), true) // republish the changed DNS; both route and selected bearer are unchanged
+        } else if changed || self.retry_routes {
             // A new or not-yet-routable standby bearer is a single atomic route replace;
             // never flush the installed Wi-Fi default / selector or interrupt live sockets.
             if let Some(cmd) = standby_addition(&self.installed, &plan) {
@@ -4697,7 +4738,9 @@ impl RealRadio {
             (self.installed.clone(), true) // only a generated file failed/was replaced
         };
         if plan.wifi.is_some() {
-            if (self.plan.wifi != plan.wifi || !self.restore.installed_rule_v6) && apply_ip6_route_plan(&plan) {
+            if ((!dns_only && self.plan.wifi != plan.wifi) || !self.restore.installed_rule_v6)
+                && apply_ip6_route_plan(&plan)
+            {
                 self.restore.installed_rule_v6 = true;
             }
         } else if self.restore.installed_rule_v6 {
@@ -5264,6 +5307,77 @@ mod tests {
         assert!(!ok && touched && offline.primary_ifname.is_none(), "failed cleanup remains pending");
         let (_, ok) = reconcile_v4(&offline, &mut touched, |_| panic!("no links"), || true);
         assert!(ok && !touched);
+    }
+
+    #[test]
+    fn routed_dns_refresh_does_not_reinstall_same_table_or_skip_a_handoff_or_retry() {
+        let cell = InterfaceLink {
+            ifname: "rmnet_data7".into(),
+            ip: Ipv4Addr::new(192, 0, 2, 2),
+            netmask: prefix_to_netmask(30),
+            prefix: 30,
+            mtu: 1420,
+            gateway: None,
+            dns: vec![Ipv4Addr::new(192, 0, 2, 53)],
+            mac: None,
+            ssid: None,
+            bssid: None,
+            freq_mhz: None,
+            rssi_dbm: None,
+            rate_mbps: None,
+        };
+        let cell_only = build_route_plan(None, Some(cell.clone()), &[]);
+        let wifi = InterfaceLink {
+            ifname: "wlan0".into(),
+            ip: Ipv4Addr::new(198, 51, 100, 2),
+            netmask: prefix_to_netmask(24),
+            prefix: 24,
+            dns: vec![Ipv4Addr::new(198, 51, 100, 53)],
+            gateway: Some(Ipv4Addr::new(198, 51, 100, 1)),
+            bssid: Some([2; 6]),
+            ..cell.clone()
+        };
+        let joined = build_route_plan(Some(wifi.clone()), Some(cell.clone()), &[]);
+        let mut changed_wifi = wifi;
+        changed_wifi.dns = vec![Ipv4Addr::new(198, 51, 100, 54)];
+        let updated = build_route_plan(Some(changed_wifi.clone()), Some(cell.clone()), &[]);
+        assert!(!dns_only_refresh(&cell_only, &joined, true, false), "joining Wi-Fi requires routes");
+        assert!(dns_only_refresh(&joined, &updated, true, false));
+        assert_eq!(plan_ip_commands(&joined), plan_ip_commands(&updated));
+        assert_eq!(plan_ip6_commands(&joined), plan_ip6_commands(&updated));
+        assert_eq!(updated.dns, changed_wifi.dns, "the published resolver comes from the renewed DHCP lease");
+        assert!(!dns_only_refresh(&joined, &updated, false, false), "an uninstalled rule must not be assumed");
+        assert!(!dns_only_refresh(&joined, &updated, true, true), "a pending operation is still verified");
+        assert!(!dns_only_refresh(&updated, &cell_only, true, false), "disconnect cannot keep a Wi-Fi resolver");
+        let mut touched = true;
+        let failed = reconcile_v4(&cell_only, &mut touched, |_| false, || true).0;
+        assert!(failed.dns.is_empty() && !dns_only_refresh(&failed, &cell_only, touched, true));
+        let recovered = reconcile_v4(&cell_only, &mut touched, |_| true, || panic!("unexpected withdrawal")).0;
+        assert_eq!(recovered.dns, cell.dns, "a retry restores the exact bearer DNS");
+
+        // Assert actual generated files on the same Wi-Fi -> offline/failure -> cellular sequence.
+        let out = std::env::temp_dir().join(format!("oneios-dns-only-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let mut files = RestorePlan {
+            resolv_conf: out.join("resolv.conf").to_str().unwrap().into(),
+            uplink_state: out.join("uplink.state").to_str().unwrap().into(),
+            ..RestorePlan::default()
+        };
+        for current in [&updated, &failed, &recovered] {
+            assert!(write_plan_files(current, &mut files, Some(out.to_str().unwrap())).1);
+            let actual = std::fs::read_to_string(&files.resolv_conf).unwrap();
+            assert_eq!(
+                actual.lines().skip(1).collect::<Vec<_>>(),
+                current.dns.iter().map(|ip| format!("nameserver {ip}")).collect::<Vec<_>>()
+            );
+            let state = std::fs::read_to_string(&files.uplink_state).unwrap();
+            assert_eq!(state.lines().find_map(|l| l.strip_prefix("primary=")), current.primary_ifname.as_deref());
+            assert_eq!(out.join("network-v4").exists(), current.primary_ifname.is_some());
+        }
+        std::fs::remove_dir_all(out).unwrap();
+        changed_wifi.bssid = Some([3; 6]);
+        let roam = build_route_plan(Some(changed_wifi), Some(cell), &[]);
+        assert!(!dns_only_refresh(&updated, &roam, true, false), "equal IP on another AP is not DNS-only");
     }
 
     #[test]
