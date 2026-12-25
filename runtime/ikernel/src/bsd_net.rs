@@ -4953,19 +4953,21 @@ fn verified_stream_interface(src: u32, routes: NecpRoutes, cell_evidence: impl F
 fn verified_cell_endpoint(fd: c_int, src: u32, dst: u32, expected: &[u8; IFNAMSIZ]) -> bool {
     let Ok(bound) = socket_bound_device(fd) else { return false };
     let expected = cbuf(expected).to_bytes();
-    if !cell_binding_matches(cbuf(&bound).to_bytes(), expected)
-        || src == dst
-        || dst == 0
-        || Ipv4Addr::from(dst.to_ne_bytes()).is_loopback()
-    {
+    if !cell_binding_matches(cbuf(&bound).to_bytes(), expected) || !cell_peer_is_valid(src, dst) {
         return false;
     }
-    // SAFETY: the iterator only borrows live AF_INET records and names in this list.
-    // Consume it before freeing the head; do not keep any of its pointers.
+    // SAFETY: the iterator borrows live AF_INET records and names from this list. Consume it
+    // before freeing the head; if bionic returns no IPv4 records, use the ioctl-only walk.
     unsafe {
         let mut list = ptr::null_mut();
         if getifaddrs(&mut list) != 0 {
-            return false;
+            return cell_addresses_or_fallback(
+                expected,
+                src,
+                dst,
+                None::<std::iter::Empty<(&[u8], u32, bool)>>,
+                || cell_ioctl_addresses_match(expected, src, dst),
+            );
         }
         let mut cursor = list;
         let addresses = std::iter::from_fn(|| {
@@ -4982,7 +4984,9 @@ fn verified_cell_endpoint(fd: c_int, src: u32, dst: u32, expected: &[u8; IFNAMSI
             }
             None
         });
-        let verified = cell_addresses_match(expected, src, dst, addresses);
+        let verified = cell_addresses_or_fallback(expected, src, dst, Some(addresses), || {
+            cell_ioctl_addresses_match(expected, src, dst)
+        });
         freeifaddrs(list);
         verified
     }
@@ -4990,6 +4994,11 @@ fn verified_cell_endpoint(fd: c_int, src: u32, dst: u32, expected: &[u8; IFNAMSI
 
 fn cell_binding_matches(bound: &[u8], expected: &[u8]) -> bool {
     !expected.is_empty() && (bound.is_empty() || bound == expected)
+}
+
+fn cell_peer_is_valid(src: u32, dst: u32) -> bool {
+    let dst_ip = Ipv4Addr::from(dst.to_ne_bytes());
+    src != 0 && src != dst && dst != 0 && !dst_ip.is_loopback() && !dst_ip.is_multicast() && !dst_ip.is_broadcast()
 }
 
 // A local destination routes through the host, even when its address belongs to rmnet.
@@ -5000,6 +5009,9 @@ fn cell_addresses_match<'a>(
     dst: u32,
     addresses: impl Iterator<Item = (&'a [u8], u32, bool)>,
 ) -> bool {
+    if expected.is_empty() || !cell_peer_is_valid(src, dst) {
+        return false;
+    }
     let mut owned = false;
     for (name, addr, up) in addresses {
         if addr == dst || (up && addr == src && name != expected) {
@@ -5008,6 +5020,123 @@ fn cell_addresses_match<'a>(
         owned |= up && addr == src && name == expected;
     }
     owned
+}
+
+fn cell_addresses_or_fallback<'a, I>(
+    expected: &[u8],
+    src: u32,
+    dst: u32,
+    addresses: Option<I>,
+    fallback: impl FnOnce() -> bool,
+) -> bool
+where
+    I: Iterator<Item = (&'a [u8], u32, bool)>,
+{
+    let Some(mut addresses) = addresses.map(|iter| iter.peekable()) else { return fallback() };
+    if addresses.peek().is_some() {
+        cell_addresses_match(expected, src, dst, addresses)
+    } else {
+        fallback()
+    }
+}
+
+const LINUX_SIOCGIFCONF: c_int = 0x8912;
+const LINUX_SIOCGIFFLAGS: c_int = 0x8913;
+const LINUX_SIOCGIFADDR: c_int = 0x8915;
+const LINUX_IFREQ_BYTES: usize = size_of::<libc::ifreq>();
+const _: () = assert!(LINUX_IFREQ_BYTES >= 24);
+
+#[repr(C)]
+struct LinuxIfconf {
+    len: c_int,
+    buf: *mut c_char,
+}
+
+fn linux_ifreq_ioctl(fd: c_int, request: c_int, name: &[u8]) -> Option<[u8; LINUX_IFREQ_BYTES]> {
+    if name.is_empty() || name.len() >= IFNAMSIZ {
+        return None;
+    }
+    let mut ifreq = [0u8; LINUX_IFREQ_BYTES];
+    ifreq[..name.len()].copy_from_slice(name);
+    // SAFETY: Linux accepts an architecture-sized ifreq for these SIOCGIF* requests.
+    (unsafe { ioctl(fd, request as _, ifreq.as_mut_ptr()) } == 0).then_some(ifreq)
+}
+
+fn linux_ifreq_is_up(fd: c_int, name: &[u8]) -> Option<bool> {
+    let flags = linux_ifreq_ioctl(fd, LINUX_SIOCGIFFLAGS, name)?;
+    Some(i16::from_ne_bytes([flags[16], flags[17]]) & IFF_UP as i16 != 0)
+}
+
+fn linux_ifreq_ipv4(fd: c_int, name: &[u8]) -> Option<u32> {
+    let address = linux_ifreq_ioctl(fd, LINUX_SIOCGIFADDR, name)?;
+    (i16::from_ne_bytes([address[16], address[17]]) as c_int == AF_INET)
+        .then(|| u32::from_ne_bytes([address[20], address[21], address[22], address[23]]))
+}
+
+fn linux_ifconf_list(fd: c_int) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; LINUX_IFREQ_BYTES * 16];
+    loop {
+        let capacity = c_int::try_from(buffer.len()).ok()?;
+        let mut ifconf = LinuxIfconf { len: capacity, buf: buffer.as_mut_ptr().cast() };
+        // SAFETY: ifconf points at a writable, architecture-sized ifreq array.
+        if unsafe { ioctl(fd, LINUX_SIOCGIFCONF as _, ptr::from_mut(&mut ifconf)) } != 0
+            || ifconf.len < 0
+            || ifconf.len as usize > buffer.len()
+        {
+            return None;
+        }
+        let listed = ifconf.len as usize;
+        if listed < buffer.len() {
+            if listed % LINUX_IFREQ_BYTES != 0 {
+                return None;
+            }
+            buffer.truncate(listed);
+            return Some(buffer);
+        }
+        let capacity = buffer.len().checked_mul(2).filter(|n| *n <= 1024 * 1024)?;
+        buffer.resize(capacity, 0);
+    }
+}
+
+fn linux_ifconf_addresses_match(fd: c_int, expected: &[u8], src: u32, dst: u32) -> bool {
+    let Some(buffer) = linux_ifconf_list(fd) else { return false };
+    let mut flags_failed = false;
+    let addresses = buffer.chunks_exact(LINUX_IFREQ_BYTES).filter_map(|entry| {
+        if i16::from_ne_bytes([entry[16], entry[17]]) as c_int != AF_INET {
+            return None;
+        }
+        let name = before_nul(&entry[..IFNAMSIZ]);
+        let address = u32::from_ne_bytes([entry[20], entry[21], entry[22], entry[23]]);
+        let up = if address != src || name == expected {
+            address == src && name == expected
+        } else if let Some(up) = linux_ifreq_is_up(fd, name) {
+            up
+        } else {
+            flags_failed = true;
+            false
+        };
+        Some((name, address, up))
+    });
+    cell_addresses_match(expected, src, dst, addresses) && !flags_failed
+}
+
+// ioctl covers the selected native link even on bionic builds whose getifaddrs list is empty.
+// SIOCGIFCONF must be complete before its addresses can establish uniqueness.
+fn cell_ioctl_addresses_match(expected: &[u8], src: u32, dst: u32) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    // SAFETY: a private AF_INET datagram socket is used only for read-only interface ioctls.
+    let fd = unsafe { socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return false;
+    }
+    let verified = linux_ifreq_is_up(fd, expected) == Some(true)
+        && linux_ifreq_ipv4(fd, expected) == Some(src)
+        && linux_ifconf_addresses_match(fd, expected, src, dst);
+    // SAFETY: fd is the socket opened above.
+    unsafe { close(fd) };
+    verified
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8011,6 +8140,31 @@ mod tests {
         assert!(!ok(&[up, (b"rmnet_data3", 2, true)]) && !ok(&[(b"tun0", 2, true), up]));
         assert!(!ok(&[up, (b"eth0", 3, true)]) && !ok(&[up, (rmnet, 3, true)]));
         assert!(!cell_addresses_match(rmnet, 2, 2, [up].into_iter()));
+        assert!(!cell_addresses_match(rmnet, 2, u32::from_ne_bytes([224, 0, 0, 1]), [up].into_iter())); // multicast peer
+        let ioctl_owner = || cell_addresses_match(rmnet, 2, 3, [up].into_iter());
+        assert!(cell_addresses_or_fallback(rmnet, 2, 3, None::<std::iter::Empty<(&[u8], u32, bool)>>, ioctl_owner)); // getifaddrs failure
+        assert!(cell_addresses_or_fallback(rmnet, 2, 3, Some(std::iter::empty()), ioctl_owner)); // empty list
+        assert!(cell_addresses_or_fallback(rmnet, 2, 3, Some([up].into_iter()), || {
+            panic!("non-empty getifaddrs is authoritative")
+        }));
+        assert!(!cell_addresses_or_fallback(rmnet, 2, 3, Some(std::iter::empty()), || cell_addresses_match(
+            rmnet,
+            2,
+            3,
+            [up, (b"rmnet_data3", 2, true)].into_iter()
+        )));
+        assert!(!cell_addresses_or_fallback(rmnet, 2, 3, Some(std::iter::empty()), || cell_addresses_match(
+            rmnet,
+            2,
+            3,
+            [(b"rmnet_data3".as_slice(), 2, true)].into_iter()
+        )));
+        assert!(!cell_peer_is_valid(0, 3) && !cell_peer_is_valid(2, 0));
+        assert!(!cell_peer_is_valid(2, u32::from_ne_bytes([127, 0, 0, 1])));
+        assert!(!cell_peer_is_valid(2, u32::from_ne_bytes([224, 0, 0, 1])));
+        assert!(!cell_addresses_or_fallback(rmnet, 2, 3, Some(std::iter::empty()), || {
+            cell_addresses_match(rmnet, 2, 3, [(rmnet, 4, true)].into_iter())
+        }));
         // A new SIM/PDN reusing an IPv4 address never relabels an existing stream.
         let device = *b"rmnet_data7\0\0\0\0\0";
         let routes = NecpRoutes {
@@ -8129,6 +8283,41 @@ mod tests {
         let stream = std::net::TcpStream::connect_timeout(&peer, std::time::Duration::from_secs(2)).unwrap();
         assert_eq!(stream.local_addr().unwrap().ip(), IpAddr::V4(ip));
         verify_necp_tcp_assignment(&stream, routes, CELL_INTERFACE_INDEX);
+    }
+
+    // Opt-in read-only ioctl fallback regression. Run in an isolated netns containing
+    // rmnet_data7=198.51.100.1/30; its peer need not listen because this tests SIOCGIF* directly.
+    #[test]
+    #[ignore = "requires isolated rmnet_data7 veth namespace"]
+    fn necp_cellular_ioctl_fallback_requires_real_selected_unique_address() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        let source = u32::from_ne_bytes(Ipv4Addr::new(198, 51, 100, 1).octets());
+        let peer = u32::from_ne_bytes(Ipv4Addr::new(198, 51, 100, 2).octets());
+        assert!(cell_ioctl_addresses_match(b"rmnet_data7", source, peer));
+        assert!(!cell_ioctl_addresses_match(b"rmnet_data7", source.wrapping_add(1), peer));
+        assert!(!cell_ioctl_addresses_match(b"rmnet_data6", source, peer));
+    }
+
+    // Opt-in ambiguity regression. In addition to rmnet_data7's /30 veth and peer,
+    // create an UP rmnet_data8 dummy link with 198.51.100.1/32 in the same namespace.
+    #[test]
+    #[ignore = "requires isolated rmnet_data7 veth plus live rmnet_data8 duplicate-address link"]
+    fn necp_cellular_ioctl_fallback_rejects_duplicate_live_source() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        let source = u32::from_ne_bytes(Ipv4Addr::new(198, 51, 100, 1).octets());
+        let peer = u32::from_ne_bytes(Ipv4Addr::new(198, 51, 100, 2).octets());
+        // SAFETY: a private AF_INET datagram socket is used to confirm the fixture link.
+        let fd = unsafe { socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0);
+        assert_eq!(linux_ifreq_is_up(fd, b"rmnet_data8"), Some(true));
+        assert_eq!(linux_ifreq_ipv4(fd, b"rmnet_data8"), Some(source));
+        // SAFETY: fd is the socket opened above.
+        unsafe { close(fd) };
+        assert!(!cell_ioctl_addresses_match(b"rmnet_data7", source, peer));
     }
 
     fn verify_necp_tcp_assignment(stream: &std::net::TcpStream, routes: NecpRoutes, expected_if: u32) {
