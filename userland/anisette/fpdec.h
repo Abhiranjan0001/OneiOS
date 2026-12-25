@@ -216,6 +216,8 @@ rw_fpdec_err_t rw_fpdec_extract_ent_teamid(const uint8_t *buf, size_t len,
     char *team_out, size_t team_cap);
 rw_fpdec_err_t rw_fpdec_stamp_cd_teamid_file(const char *macho_path,
     const char *teamid);
+/* Built-in pure-C ad-hoc CodeDirectory page re-hasher (fallback when liboneios-ldid.dylib / ldid is absent). */
+rw_fpdec_err_t rw_fpdec_rehash_adhoc_file(const char *macho_path);
 
 /* Backend selection & AUTO->OFFLINE fallback decision helpers (pure, thread-safe) */
 rw_fpdec_backend_t rw_fpdec_resolve_backend(const char *env_val);
