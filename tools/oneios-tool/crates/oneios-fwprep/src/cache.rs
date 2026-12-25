@@ -1500,7 +1500,9 @@ pub fn v54_native_cellular_dual_sim_patch_is_current(root: &Path, enabled: bool)
                         return Err(errorf!("owned native dual-SIM patch has no verified method signature"));
                     }
                 }
-                eprintln!("native cellular dual-SIM adaptation unsupported: audited method context not found");
+                // This read-only eligibility check is part of prepare-v54 --check's
+                // single-line status protocol (stdout + stderr). The installer
+                // reports an unsupported adaptation when it actually syncs the kit.
                 return Ok(true);
             }
         }
@@ -2721,5 +2723,33 @@ mod tests {
         assert_eq!(u32_le(&read_file(&status_path).unwrap(), 0x2210), NativeDualSimPatch::SystemStatus.original());
         assert!(!cache.join(NativeDualSimPatch::CoreTelephony.marker()).exists());
         assert!(!cache.join(NativeDualSimPatch::SystemStatus.marker()).exists());
+
+        // Silence is allowed only for a clean unsupported adaptation. If an older
+        // owned patch remains, the missing context must still refuse preparation.
+        let marker = cache.join(NativeDualSimPatch::CoreTelephony.marker());
+        let contents = legacy_native_marker(NativeDualSimPatch::CoreTelephony, 0o644, true);
+        write_file(&marker, &contents, 0o600).unwrap();
+        assert!(v54_native_cellular_dual_sim_patch_is_current(&root, true).is_err());
+        assert!(sync_v54_native_cellular_dual_sim_patch(&root, true).is_err());
+        assert_eq!(read_file(&marker).unwrap(), contents);
+        assert_eq!(read_file(&core_path).unwrap(), core);
+    }
+
+    #[test]
+    fn native_dual_sim_unknown_context_check_keeps_status_channel_clean() {
+        // The switch expects exactly one combined status line from prepare-v54 --check.
+        // Run the real unknown-context fixture without libtest's output capture so a
+        // diagnostic from the cache eligibility check cannot be hidden by the harness.
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cache::tests::native_dual_sim_unknown_context_is_nonblocking_and_never_patches_a_decoy",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed"));
+        assert!(result.stderr.is_empty(), "unexpected check output: {}", String::from_utf8_lossy(&result.stderr));
     }
 }
