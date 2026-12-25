@@ -7,7 +7,7 @@
 diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
 --- a/bsd/kern/kern_proc.c
 +++ b/bsd/kern/kern_proc.c
-@@ -3910,6 +3910,94 @@ csops_copy_token(void *start, size_t length, user_size_t usize, user_addr_t uadd
+@@ -3692,6 +3692,94 @@ csops_copy_token(const void *start, size_t length, user_size_t usize, user_addr_
  	return copyout(start, uaddr, length);
  }
  
@@ -100,9 +100,9 @@ diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
 +#endif /* XNU_HOSTED */
 +
  static int
- csops_internal(
- 	pid_t pid,
-@@ -3949,18 +4019,45 @@ csops_internal(
+ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user_addr_t uaudittoken)
+ {
+@@ -3920,18 +4008,45 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
  		}
  
  		void* osent = csblob_os_entitlements_get(blob);
@@ -148,7 +148,7 @@ diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
  		goto out;
 +#endif /* XNU_HOSTED */
  	}
-@@ -4121,6 +4210,9 @@ csops_internal(
+@@ -4096,6 +4211,9 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
  		uint8_t fakeheader[8];
  		uint32_t idlen;
  		size_t length;
@@ -158,7 +158,7 @@ diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
  
  		/*
  		 * Make identity have a blob header to make it
-@@ -4142,6 +4234,21 @@ csops_internal(
+@@ -4118,6 +4236,21 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
  		identity = ops == CS_OPS_TEAMID ? csproc_get_teamid(pt) : cs_identity_get(pt);
  		proc_unlock(pt);
  

@@ -39,7 +39,13 @@
 
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include <kern/page_decrypt.h>
+#ifdef __cplusplus
+}
+#endif
 #include <kern/startup.h>
 #include <libkern/libkern.h>
 #include <mach/kern_return.h>
@@ -420,6 +426,9 @@ SYSCTL_PROC(_kern, OID_AUTO, oneios_fp_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLF
  * Boot Initialization Entry Point (called from kernel startup)
  * ============================================================================ */
 
+#ifdef __cplusplus
+extern "C"
+#endif
 void
 oneios_fairplay_pager_init(void)
 {
