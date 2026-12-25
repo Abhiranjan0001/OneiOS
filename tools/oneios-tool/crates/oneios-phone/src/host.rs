@@ -366,6 +366,7 @@ pub const TABLE: &[HostDevice] = &[
             "corner-radius=34",
             "gpu=auto",
             "session-mode=hosted",
+            "boot-args-add=oneios-compile-s=120",
         ],
         env: &[],
         takeover: false,
@@ -538,21 +539,19 @@ pub const TABLE: &[HostDevice] = &[
     },
     HostDevice {
         name: "galaxy-s25-fe",
-        label: "Galaxy S25 FE (SM-S731B, Exynos 2400)",
-        models: &["SM-S731B"],
+        label: "Galaxy S25 FE (SM-S731, Exynos 2400)",
+        models: &["SM-S731"],
         devices: &["r13s"],
         socs: &["s5e9945"],
         platforms: &["erd9945"],
         config: &[
             "gpu=2d",
-            "session-mode=hosted",
             "panel-fallback=1080x2340@120",
-            "width=720",
-            "height=1560",
-            "scale=2",
-            "hz=60",
+            "hw-backend-display=treble",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
         ],
-        env: &[],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"],
         takeover: false,
     },
     HostDevice {
@@ -672,11 +671,11 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    // S25 FE defaults require the exact SM-S731B + r13s + s5e9945 tuple so other Exynos 2400 phones
+    // S25 FE defaults require the SM-S731* model prefix + r13s + s5e9945 tuple together so other Exynos 2400 phones
     // (S24/S24+/S24 FE/Flip7 FE) and the documented A56 model spoof (SM-S731B on a56x/s5e8855) never match it.
     if let Some(e) = TABLE.iter().find(|e| {
         e.name == "galaxy-s25-fe"
-            && any_case(e.models, &f.model)
+            && e.models.iter().any(|m| f.model.len() >= m.len() && f.model[..m.len()].eq_ignore_ascii_case(m))
             && any_case(e.devices, &f.device)
             && any_case(e.socs, &f.soc_model)
     }) {
@@ -959,31 +958,33 @@ mod tests {
     }
 
     #[test]
-    fn s25_fe_matches_exact_tuple_and_rejects_spoofs() {
+    fn s25_fe_matches_sm_s731_tuple_and_rejects_spoofs() {
         let good = facts("SM-S731B", "r13s", "erd9945", "s5e9945");
-        let (row, why) = matched(&good).expect("exact S25 FE tuple must match");
+        let (row, why) = matched(&good).expect("S25 FE tuple must match");
         assert_eq!(row.name, "galaxy-s25-fe");
         assert_eq!(why, "ro.product.model=SM-S731B");
         assert!(!row.takeover);
         assert!(row.config.contains(&"gpu=2d"));
-        assert!(row.config.contains(&"session-mode=hosted"));
         assert!(row.config.contains(&"panel-fallback=1080x2340@120"));
-        assert!(row.config.contains(&"width=720"));
-        assert!(row.config.contains(&"height=1560"));
-        assert!(row.config.contains(&"scale=2"));
-        assert!(row.config.contains(&"hz=60"));
-
-        // Case-insensitive exact tuple match.
+        assert!(row.config.contains(&"hw-backend-display=treble"));
+        assert!(row.config.contains(&"hw-backend-haptics=treble"));
+        assert!(row.config.contains(&"hw-backend-fallback=1"));
         assert_eq!(
-            matched(&facts("sm-s731b", "R13S", "ERD9945", "S5E9945")).map(|(r, _)| r.name),
-            Some("galaxy-s25-fe")
+            row.env,
+            &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"]
         );
 
-        // Missing fields, other suffixes, and other Exynos 2400 phones must not match.
+        // Case-insensitive and regional SM-S731* variants with r13s + s5e9945 match too.
+        for model in ["sm-s731b", "SM-S731U", "SM-S731U1", "SM-S731E", "SM-S731W"] {
+            assert_eq!(
+                matched(&facts(model, "R13S", "ERD9945", "S5E9945")).map(|(r, _)| r.name),
+                Some("galaxy-s25-fe"),
+                "expected S25 FE match for {model}"
+            );
+        }
+
+        // Missing fields and other Exynos 2400 phones must not match.
         for (model, device, platform, soc) in [
-            ("SM-S731U", "r13s", "erd9945", "s5e9945"),
-            ("SM-S731E", "r13s", "erd9945", "s5e9945"),
-            ("SM-S731B-test", "r13s", "erd9945", "s5e9945"),
             ("SM-S731B", "", "erd9945", "s5e9945"),
             ("SM-S731B", "r13s", "erd9945", ""),
             ("", "r13s", "erd9945", "s5e9945"),
