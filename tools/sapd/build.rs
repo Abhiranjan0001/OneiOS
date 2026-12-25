@@ -68,4 +68,18 @@ fn main() {
         .flag_if_supported("-std=c11")
         .warnings(true)
         .compile("oneios_nac");
+
+    // Portable C++17 ARM64 engine (linked against the dual-arch x86;aarch64
+    // Unicorn library):
+    // - corefp/nac_arm64.cpp (GPL-3.0-or-later, from tiann/iauth@88c16e9 +
+    //   WindySha/iOSStore@9883225 MIT): macOS 27.0.1 AppleAccount ARM64 NAC engine.
+    println!("cargo:rerun-if-changed=corefp/nac_arm64.cpp");
+    println!("cargo:rerun-if-changed=corefp/nac_arm64.h");
+    cc::Build::new()
+        .cpp(true)
+        .file("corefp/nac_arm64.cpp")
+        .include("corefp")
+        .flag_if_supported("-std=c++17")
+        .warnings(true)
+        .compile("oneios_nac_arm64");
 }

@@ -10,28 +10,18 @@
 //! binary is ever committed or shipped (CLAUDE.md): the file is fetched on first
 //! use (or staged at build/kit time into `fp-engines`) into a git-ignored cache.
 //!
-//! This module is OneiOS's Rust port of that acquisition path, on top of sapd's
-//! existing HTTP/range client ([`crate::httpc`]). It owns the pins, the
-//! cache-load + SHA-256 verification + atomic write (ported from
+//! This module is OneiOS's Rust port of that acquisition path. It owns the
+//! pins, the cache-load + SHA-256 verification + atomic write (ported from
 //! `idroid_nacd.mm` `load_or_fetch_image_locked`), the staged-copy lookup across
-//! the `fp-engines` directories, and the remote-IPSW locate step (zip central
-//! directory scan over a [`crate::httpc::RangedFile`]).
-//!
-//! Scope note (honest): the heavy AEA-decrypt -> APFS -> dyld-shared-cache
-//! extraction of the arm64 `AppleAccount` out of the located System dmg, and the
-//! arm64 NAC *engine* that consumes it, are the remaining large pieces (see
-//! `ExtractError::NotImplemented` and the module tests). Until they land in sapd,
-//! the phone loads a staged/cached `AppleAccount_26A434` (fetched+extracted at
-//! build/kit time from the same public IPSW — still no Mac), which this module
-//! verifies before it is ever mapped. The current shipping NAC engine keeps using
-//! the x86-64 AOSKit slice ([`crate::nac`]); this module adds the arm64/no-AOSKit
-//! source without downgrading it.
+//! the `fp-engines` and state directories ([`find_staged_appleaccount`]), the
+//! remote-IPSW locate step (zip central directory scan), and invoking
+//! `oneios-tool sapd nac-fetch` when on-demand extraction is requested.
 
-use crate::httpc::RangedFile;
 use anyhow::{bail, Context};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The build the arm64 `AppleAccount` NAC routines come from (macOS 27.0.1).
 pub const APPLE_ACCOUNT_BUILD: &str = "26A434";
@@ -120,21 +110,67 @@ pub fn load_staged(home: Option<&Path>) -> Option<Vec<u8>> {
     None
 }
 
-/// Why on-device extraction is not available yet.
+/// Find a verified `AppleAccount_26A434` from either the state cache directory
+/// (defaulting to `$ONEIOS_ADI_DIR` or [`crate::nac::ADI_STATE_DIR`]) or a
+/// staged `fp-engines` directory. Returns `None` if no verified image is found.
+pub fn find_staged_appleaccount(home: Option<&Path>, state_dir: Option<&Path>) -> Option<Vec<u8>> {
+    let dir = state_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("ONEIOS_ADI_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(crate::nac::ADI_STATE_DIR));
+    if let Ok(Some(data)) = load_cached(&dir) {
+        return Some(data);
+    }
+    load_staged(home)
+}
+
+/// Locate the `oneios-tool` binary via `$ONEIOS_TOOL`, sibling of the current
+/// executable, or `PATH`.
+pub fn locate_oneios_tool() -> Option<PathBuf> {
+    if let Some(env) = std::env::var_os("ONEIOS_TOOL") {
+        if !env.is_empty() {
+            let p = PathBuf::from(env);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("oneios-tool");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("oneios-tool");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Why on-demand extraction could not run.
 #[derive(Debug)]
 pub enum ExtractError {
-    /// The AEA-decrypt -> APFS -> dyld-cache extraction backend is not yet ported
-    /// into sapd. The phone uses a staged/cached `AppleAccount_26A434`.
+    /// `oneios-tool` was not found via `$ONEIOS_TOOL`, beside `sapd`, or on `PATH`.
+    ToolUnavailable,
+    /// Legacy variant retained for compatibility.
     NotImplemented,
 }
 
 impl std::fmt::Display for ExtractError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ExtractError::NotImplemented => write!(
+            ExtractError::ToolUnavailable | ExtractError::NotImplemented => write!(
                 f,
-                "on-device IPSW extraction (AEA/APFS/dyld-cache) is not yet implemented in sapd; \
-                 stage a verified {APPLE_ACCOUNT_CACHE_NAME} in an fp-engines directory or the state dir"
+                "oneios-tool is unavailable to fetch and extract {APPLE_ACCOUNT_CACHE_NAME}; \
+                 run `oneios-tool sapd nac-fetch --out <dir>` and stage the verified \
+                 {APPLE_ACCOUNT_CACHE_NAME} in an fp-engines directory or the state dir"
             ),
         }
     }
@@ -147,8 +183,8 @@ impl std::error::Error for ExtractError {}
 /// Resolution order (first that works):
 ///   1. the verified cache in `state_dir` ([`load_cached`]);
 ///   2. a verified staged copy in `fp-engines` ([`load_staged`]) -> cached;
-///   3. a live fetch+extract from the pinned IPSW ([`fetch_and_extract`]) ->
-///      cached (currently returns [`ExtractError::NotImplemented`]).
+///   3. invoke `oneios-tool sapd nac-fetch --out <dir>` ([`fetch_and_extract`])
+///      -> verified & cached.
 pub fn ensure_appleaccount(state_dir: &Path, home: Option<&Path>) -> crate::Result<Vec<u8>> {
     if let Some(data) = load_cached(state_dir)? {
         return Ok(data);
@@ -162,24 +198,49 @@ pub fn ensure_appleaccount(state_dir: &Path, home: Option<&Path>) -> crate::Resu
     Ok(data)
 }
 
-/// Fetch and extract the arm64 `AppleAccount` from the pinned public IPSW over
-/// HTTP Range, verifying it against the pin.
-///
-/// The locate step (open the remote IPSW as a [`RangedFile`], read its zip
-/// central directory, find the System `*.dmg`) is implemented and tested
-/// ([`locate_system_dmg`] / [`find_largest_dmg`]). The AEA decrypt of that dmg,
-/// the APFS walk to the dyld shared cache, and the dyld-cache export of the
-/// `AppleAccount` image are the remaining port (tracked as
-/// [`ExtractError::NotImplemented`]); they need the crypto + filesystem layers
-/// `oneios-image`/`oneios-a64` already have on the host, brought into sapd's iOS
-/// target. See `docs/research/stream-F-notes.md`.
+/// Fetch and extract the arm64 `AppleAccount` from the pinned public IPSW by
+/// locating `oneios-tool` (`$ONEIOS_TOOL`, sibling of `current_exe()`, or
+/// `PATH`) and running `oneios-tool sapd nac-fetch --out <cache_dir>`, then
+/// verifying the produced `AppleAccount_26A434` against the pinned SHA-256.
 pub fn fetch_and_extract() -> crate::Result<Vec<u8>> {
-    // The locate step is wired so the fetch front-half is exercised the moment a
-    // network run is attempted; the back-half is the documented remainder.
-    let mut remote = RangedFile::new(IPSW_URL).context("open pinned IPSW over HTTP Range")?;
-    let dmg = locate_system_dmg(&mut remote).context("locate System dmg in IPSW")?;
-    let _ = dmg; // handed to the AEA/APFS/dsc extractor once ported.
-    Err(ExtractError::NotImplemented.into())
+    let tool = locate_oneios_tool();
+    fetch_and_extract_with_tool(tool.as_deref())
+}
+
+fn fetch_and_extract_with_tool(tool: Option<&Path>) -> crate::Result<Vec<u8>> {
+    let Some(tool) = tool else {
+        return Err(ExtractError::ToolUnavailable.into());
+    };
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let out_dir = std::env::temp_dir().join(format!("sapd-nac-fetch-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&out_dir).with_context(|| format!("create {}", out_dir.display()))?;
+
+    let run = Command::new(tool)
+        .args(["sapd", "nac-fetch", "--out"])
+        .arg(&out_dir)
+        .output()
+        .with_context(|| format!("spawn {} sapd nac-fetch", tool.display()));
+
+    let output = match run {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&out_dir);
+            return Err(e);
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        bail!("{} sapd nac-fetch failed ({}): {}", tool.display(), output.status, stderr.trim());
+    }
+
+    let produced = out_dir.join(APPLE_ACCOUNT_CACHE_NAME);
+    let data = std::fs::read(&produced).with_context(|| format!("read {}", produced.display()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let data = data?;
+    verify_appleaccount(&data).context("verify fetched AppleAccount_26A434")?;
+    Ok(data)
 }
 
 // ----------------------------------------------------------------------------
@@ -485,9 +546,23 @@ mod tests {
 
     #[test]
     fn fetch_backend_reports_not_implemented() {
-        // The extraction back-half is a documented remainder: it must error clearly,
-        // never silently return a wrong/placeholder image.
-        let e = ExtractError::NotImplemented.to_string();
-        assert!(e.contains("not yet implemented"), "{e}");
+        // When `oneios-tool` is unavailable, fetch_and_extract must fail cleanly
+        // with instructions pointing at `oneios-tool sapd nac-fetch`.
+        let err = fetch_and_extract_with_tool(None).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("oneios-tool sapd nac-fetch"), "{msg}");
+        assert!(msg.contains(APPLE_ACCOUNT_CACHE_NAME), "{msg}");
+    }
+
+    #[test]
+    fn find_staged_returns_none_when_absent_or_invalid() {
+        let dir = std::env::temp_dir().join(format!("sapd-ipsw-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(find_staged_appleaccount(Some(&dir), Some(&dir)).is_none());
+        // Tampered cache file is ignored by find_staged_appleaccount.
+        std::fs::write(cache_path(&dir), b"not-appleaccount").unwrap();
+        assert!(find_staged_appleaccount(Some(&dir), Some(&dir)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,23 +1,27 @@
 //! The Absinthe / NAC signer: the second engine behind sapd's loopback service.
 //!
 //! Where [`crate::signer`] runs Apple's x86-64 CoreFP to produce the App Store
-//! Mescal `X-Apple-ActionSignature`, this module runs Apple's OS X 10.9 AOSKit
-//! x86-64 slice (the "whitebox NAC") in the same Unicorn x86-64 engine to
-//! produce the iCloud *Absinthe* (NAC) session request and signatures that
-//! AuthKit's Anisette v3 / GrandSlam validation-data flow needs.
+//! Mescal `X-Apple-ActionSignature`, this module produces the iCloud *Absinthe*
+//! (NAC) session request and signatures that AuthKit's Anisette v3 / GrandSlam
+//! validation-data flow needs.
 //!
-//! The emulator and Mach-O work live in the vendored, platform-neutral C engine
-//! (`tools/sapd/corefp/absinthe_nac.c`, MPL-2.0); the Unicorn vtable and
-//! platform callbacks are the small OneiOS C shim (`corefp/nac_uc_api.c`). This
-//! Rust module is the safe wrapper plus the live handshake against
-//! `setup.icloud.com/setup/qualify/{cert,session}` (the reference
-//! `unixnu_sapd.mm` NacService, ported).
+//! Two NAC backends are supported (selected automatically in [`NacSigner::new`]):
+//! - **arm64 `AppleAccount_26A434`** (preferred when staged/cached): runs macOS
+//!   27.0.1 (`26A434`) `AppleAccount.framework` inside Unicorn ARM64 via
+//!   `tools/sapd/corefp/nac_arm64.cpp` (GPL-3.0-or-later, ported from
+//!   `tiann/iauth@88c16e9` and `WindySha/iOSStore@9883225`).
+//! - **x86-64 `AOSKit`** (fallback): runs OS X 10.9 `AOSKit` inside Unicorn
+//!   x86-64 via `tools/sapd/corefp/absinthe_nac.c` (MPL-2.0) and
+//!   `corefp/nac_uc_api.c`.
+//!
+//! This Rust module is the safe wrapper plus the live handshake against
+//! `setup.icloud.com/setup/qualify/{cert,session}`.
 //!
 //! The engine is a *signer*: it makes the validation data a recognized Mac
 //! would make. It is not a DRM bypass — content decryption stays in fpdec/the
-//! kernel pager (docs/sapd.md). No Apple code is committed: the AOSKit slice is
-//! fetched at build/kit time into git-ignored `fp-engines` directories and
-//! verified by SHA-256 here before it is ever mapped.
+//! kernel pager (docs/sapd.md). No Apple code is committed: the engine binaries
+//! are fetched at build/kit time into git-ignored `fp-engines` or state
+//! directories and verified by SHA-256 here before they are ever mapped.
 
 use crate::engines;
 use anyhow::{bail, Context};
@@ -62,17 +66,68 @@ pub struct NacIdentityFields {
     has_mac: u8,
 }
 
+/// Synthetic Apple Silicon identity passed to `corefp/nac_arm64.cpp`
+/// (`oneios_nac_arm64_identity_t` in `corefp/nac_arm64.h`).
+#[repr(C)]
+#[derive(Clone)]
+pub struct NacArm64Identity {
+    os_version: [c_char; 32],
+    os_revision: u32,
+    hw_model: [c_char; 32],
+    platform_uuid: [c_char; 64],
+    boot_uuid: [c_char; 64],
+    serial_number: [c_char; 32],
+    mlb: [c_char; 32],
+    board_id: [u8; 4],
+    wifi_mac: [u8; 6],
+    ecid_le: [u8; 8],
+    unique_device_id: [c_char; 40],
+}
+
 extern "C" {
-    /// OneiOS shim (`corefp/nac_uc_api.c`): build the engine with sapd's Unicorn
-    /// vtable, platform callbacks and either a per-device identity (`fields`) or
-    /// the engine default (`fields` null).
+    /// ARM64 AppleAccount 26A434 engine (`corefp/nac_arm64.cpp`).
+    fn oneios_nac_arm64_create(
+        image: *const u8,
+        image_len: usize,
+        identity: *const NacArm64Identity,
+        out: *mut *mut c_void,
+    ) -> c_int;
+    fn oneios_nac_arm64_destroy(eng: *mut c_void);
+    fn oneios_nac_arm64_init(
+        eng: *mut c_void,
+        cert: *const u8,
+        cert_len: usize,
+        out_ctx: *mut u64,
+        out_req: *mut *mut u8,
+        out_req_len: *mut usize,
+    ) -> c_int;
+    fn oneios_nac_arm64_key_establishment(
+        eng: *mut c_void,
+        ctx: u64,
+        session_info: *const u8,
+        session_info_len: usize,
+    ) -> c_int;
+    fn oneios_nac_arm64_sign(
+        eng: *mut c_void,
+        ctx: u64,
+        data: *const u8,
+        data_len: usize,
+        out_sig: *mut *mut u8,
+        out_sig_len: *mut usize,
+    ) -> c_int;
+    fn oneios_nac_arm64_dispose(eng: *mut c_void, ctx: u64) -> c_int;
+    fn oneios_nac_arm64_free_buf(buf: *mut u8);
+
+    /// OneiOS shim (`corefp/nac_uc_api.c`): build the x86-64 engine with sapd's
+    /// Unicorn vtable, platform callbacks and either a per-device identity
+    /// (`fields`) or the engine default (`fields` null).
     fn oneios_nac_engine_create_id(
         aoskit: *const u8,
         aoskit_len: usize,
         fields: *const NacIdentityFields,
         out: *mut *mut c_void,
     ) -> c_int;
-    /// Vendored engine (`corefp/absinthe_nac.c`).
+    /// Vendored x86-64 engine (`corefp/absinthe_nac.c`).
     fn fuxi_nac_engine_destroy(eng: *mut c_void);
     fn fuxi_nac_init(
         eng: *mut c_void,
@@ -125,16 +180,44 @@ pub const ADI_STATE_DIR: &str = "/private/var/oneios/adi";
 const SERIAL_ALPHA: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// A per-device NAC identity derived from oneios-anisetted's provisioned state.
+/// Matches `SyntheticIdentity` in `tiann/iauth@88c16e9` (`src/idroid_nacd.mm`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NacIdentity {
     /// `IOPlatformUUID` == `X-Mme-Device-Id` (the provisioned `device_id`).
     pub platform_uuid: String,
+    /// Deterministic UUIDv4 for `IODeviceTree:/chosen boot-uuid`.
+    pub boot_uuid: String,
     /// A 10-character Apple-silicon serial.
     pub serial_number: String,
     /// A 17-character MLB serial.
     pub mlb: String,
     /// A locally-administered Wi-Fi MAC.
     pub mac_address: [u8; 6],
+    /// Consistent 56-bit ECID in little-endian (`IODeviceTree:/chosen unique-chip-id`).
+    pub ecid_le: [u8; 8],
+    /// `MGCopyAnswer("UniqueDeviceID")` (`"00008112-<16-hex-ECID>"`).
+    pub unique_device_id: String,
+}
+
+fn format_uuid_v4(bytes: &[u8]) -> String {
+    let mut u = [0u8; 16];
+    u.copy_from_slice(&bytes[..16]);
+    u[6] = (u[6] & 0x0f) | 0x40;
+    u[8] = (u[8] & 0x3f) | 0x80;
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
+    )
+}
+
+fn copy_c_array<const N: usize>(s: &str) -> ([c_char; N], u8) {
+    let mut buf = [0 as c_char; N];
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(N - 1);
+    for (i, &b) in bytes.iter().take(n).enumerate() {
+        buf[i] = b as c_char;
+    }
+    (buf, u8::from(n > 0))
 }
 
 impl NacIdentity {
@@ -151,6 +234,8 @@ impl NacIdentity {
         let d1 = Sha256::digest(seed.as_bytes());
         let d2 = Sha256::digest(format!("{seed}:2").as_bytes());
 
+        let boot_uuid = format_uuid_v4(&d1[..16]);
+
         let mut serial = String::with_capacity(10);
         for i in 0..10 {
             serial.push(SERIAL_ALPHA[(d1[16 + i] & 31) as usize] as char);
@@ -161,22 +246,32 @@ impl NacIdentity {
             mlb.push(SERIAL_ALPHA[(d2[i] & 31) as usize] as char);
         }
         let mac = [0x02, d2[14], d2[15], d2[16], d2[17], d2[18]];
-        NacIdentity { platform_uuid: device_id.to_string(), serial_number: serial, mlb, mac_address: mac }
+
+        let mut ecid: u64 = 0;
+        for &b in &d2[19..26] {
+            ecid = (ecid << 8) | (b as u64);
+        }
+        if ecid == 0 {
+            ecid = 0x0011_2233_4455_6677u64;
+        }
+        let ecid_le = ecid.to_le_bytes();
+        let unique_device_id = format!("00008112-{ecid:016X}");
+
+        NacIdentity {
+            platform_uuid: device_id.to_string(),
+            boot_uuid,
+            serial_number: serial,
+            mlb,
+            mac_address: mac,
+            ecid_le,
+            unique_device_id,
+        }
     }
 
     fn to_fields(&self) -> NacIdentityFields {
-        fn copy<const N: usize>(s: &str) -> ([c_char; N], u8) {
-            let mut buf = [0 as c_char; N];
-            let bytes = s.as_bytes();
-            let n = bytes.len().min(N - 1);
-            for (i, &b) in bytes.iter().take(n).enumerate() {
-                buf[i] = b as c_char;
-            }
-            (buf, u8::from(n > 0))
-        }
-        let (serial_number, has_serial) = copy::<32>(&self.serial_number);
-        let (mlb, has_mlb) = copy::<32>(&self.mlb);
-        let (platform_uuid, has_uuid) = copy::<64>(&self.platform_uuid);
+        let (serial_number, has_serial) = copy_c_array::<32>(&self.serial_number);
+        let (mlb, has_mlb) = copy_c_array::<32>(&self.mlb);
+        let (platform_uuid, has_uuid) = copy_c_array::<64>(&self.platform_uuid);
         NacIdentityFields {
             serial_number,
             mlb,
@@ -186,6 +281,29 @@ impl NacIdentity {
             has_mlb,
             has_uuid,
             has_mac: 1,
+        }
+    }
+
+    fn to_arm64_identity(&self) -> NacArm64Identity {
+        let (os_version, _) = copy_c_array::<32>(crate::ipsw::APPLE_ACCOUNT_BUILD);
+        let (hw_model, _) = copy_c_array::<32>("Mac14,2");
+        let (platform_uuid, _) = copy_c_array::<64>(&self.platform_uuid);
+        let (boot_uuid, _) = copy_c_array::<64>(&self.boot_uuid);
+        let (serial_number, _) = copy_c_array::<32>(&self.serial_number);
+        let (mlb, _) = copy_c_array::<32>(&self.mlb);
+        let (unique_device_id, _) = copy_c_array::<40>(&self.unique_device_id);
+        NacArm64Identity {
+            os_version,
+            os_revision: 199_506,
+            hw_model,
+            platform_uuid,
+            boot_uuid,
+            serial_number,
+            mlb,
+            board_id: [0x04, 0x00, 0x00, 0x00],
+            wifi_mac: self.mac_address,
+            ecid_le: self.ecid_le,
+            unique_device_id,
         }
     }
 }
@@ -208,23 +326,27 @@ pub fn load_identity(state_dir: Option<&Path>) -> Option<NacIdentity> {
     Some(NacIdentity::derive(&device_id, &hw_hex))
 }
 
-/// A live NAC engine (opaque C handle). Used from one thread at a time behind
-/// the service lock; `Send` lets the warm-up build it on a background thread.
-pub struct NacEngine {
-    handle: *mut c_void,
+/// A live NAC engine (opaque C/C++ handle): either the ARM64 `AppleAccount_26A434`
+/// backend (`corefp/nac_arm64.cpp`) or the legacy x86-64 `AOSKit` backend
+/// (`corefp/absinthe_nac.c`). Used from one thread at a time behind the service
+/// lock; `Send` lets the warm-up build it on a background thread.
+pub enum NacEngine {
+    Arm64(*mut c_void),
+    X86_64(*mut c_void),
 }
 
 unsafe impl Send for NacEngine {}
 
 impl NacEngine {
-    /// Load, verify and map the AOSKit slice into a fresh Unicorn engine with the
-    /// engine's default identity.
+    /// Load, verify and map the AOSKit x86-64 slice into a fresh Unicorn engine
+    /// with the engine's default identity.
     pub fn new(aoskit: &[u8]) -> crate::Result<NacEngine> {
         NacEngine::new_with_identity(aoskit, None)
     }
 
-    /// Load, verify and map the AOSKit slice, binding `identity` (per-device) when
-    /// present, else the engine's default (MacBookPro13,3) identity.
+    /// Load, verify and map the AOSKit x86-64 slice, binding `identity`
+    /// (per-device) when present, else the engine's default (MacBookPro13,3)
+    /// identity.
     pub fn new_with_identity(aoskit: &[u8], identity: Option<&NacIdentity>) -> crate::Result<NacEngine> {
         verify_aoskit(aoskit)?;
         let fields = identity.map(NacIdentity::to_fields);
@@ -235,7 +357,28 @@ impl NacEngine {
         if rc != 0 || handle.is_null() {
             bail!("NAC engine create failed (rc={rc})");
         }
-        Ok(NacEngine { handle })
+        Ok(NacEngine::X86_64(handle))
+    }
+
+    /// Load, verify and map the macOS 27.0.1 (`26A434`) arm64e `AppleAccount`
+    /// binary into a fresh Unicorn ARM64 engine, binding `identity` when
+    /// present, else the engine's default (Mac14,2) synthetic identity.
+    pub fn new_arm64(image: &[u8], identity: Option<&NacIdentity>) -> crate::Result<NacEngine> {
+        crate::ipsw::verify_appleaccount(image)?;
+        let arm_id = identity.map(NacIdentity::to_arm64_identity);
+        let id_ptr = arm_id.as_ref().map(|id| id as *const NacArm64Identity).unwrap_or(ptr::null());
+        let mut handle: *mut c_void = ptr::null_mut();
+        // SAFETY: image and arm_id live for the call; handle is written on success only.
+        let rc = unsafe { oneios_nac_arm64_create(image.as_ptr(), image.len(), id_ptr, &mut handle) };
+        if rc != 0 || handle.is_null() {
+            bail!("ARM64 NAC engine create failed (rc={rc})");
+        }
+        Ok(NacEngine::Arm64(handle))
+    }
+
+    /// True if this engine is backed by the arm64 `AppleAccount_26A434` runtime.
+    pub fn is_arm64(&self) -> bool {
+        matches!(self, NacEngine::Arm64(_))
     }
 
     /// `NACInit(cert)` -> `(ctx, sessionInfoRequest)`.
@@ -247,17 +390,23 @@ impl NacEngine {
         let mut req: *mut u8 = ptr::null_mut();
         let mut req_len: usize = 0;
         // SAFETY: all buffers live for the call; the engine writes req/req_len on success.
-        let rc = unsafe { fuxi_nac_init(self.handle, cert.as_ptr(), cert.len(), &mut ctx, &mut req, &mut req_len) };
+        let rc = match *self {
+            NacEngine::Arm64(h) => unsafe {
+                oneios_nac_arm64_init(h, cert.as_ptr(), cert.len(), &mut ctx, &mut req, &mut req_len)
+            },
+            NacEngine::X86_64(h) => unsafe {
+                fuxi_nac_init(h, cert.as_ptr(), cert.len(), &mut ctx, &mut req, &mut req_len)
+            },
+        };
         if rc != 0 || ctx == 0 || req.is_null() || req_len == 0 {
             if !req.is_null() {
-                // SAFETY: req was allocated by the engine.
-                unsafe { fuxi_nac_free_buf(req) };
+                self.free_buf(req);
             }
             bail!("NACInit failed (rc={rc}, req_len={req_len})");
         }
         // SAFETY: req points to req_len bytes the engine allocated; copy then free.
         let out = unsafe { std::slice::from_raw_parts(req, req_len).to_vec() };
-        unsafe { fuxi_nac_free_buf(req) };
+        self.free_buf(req);
         Ok((ctx, out))
     }
 
@@ -267,7 +416,14 @@ impl NacEngine {
             bail!("NAC key establishment: bad arguments");
         }
         // SAFETY: session_info lives for the call.
-        let rc = unsafe { fuxi_nac_key_establishment(self.handle, ctx, session_info.as_ptr(), session_info.len()) };
+        let rc = match *self {
+            NacEngine::Arm64(h) => unsafe {
+                oneios_nac_arm64_key_establishment(h, ctx, session_info.as_ptr(), session_info.len())
+            },
+            NacEngine::X86_64(h) => unsafe {
+                fuxi_nac_key_establishment(h, ctx, session_info.as_ptr(), session_info.len())
+            },
+        };
         if rc != 0 {
             bail!("NACKeyEstablishment failed (rc={rc})");
         }
@@ -282,17 +438,21 @@ impl NacEngine {
         let mut sig: *mut u8 = ptr::null_mut();
         let mut sig_len: usize = 0;
         // SAFETY: data lives for the call; the engine writes sig/sig_len on success.
-        let rc = unsafe { fuxi_nac_sign(self.handle, ctx, data.as_ptr(), data.len(), &mut sig, &mut sig_len) };
+        let rc = match *self {
+            NacEngine::Arm64(h) => unsafe {
+                oneios_nac_arm64_sign(h, ctx, data.as_ptr(), data.len(), &mut sig, &mut sig_len)
+            },
+            NacEngine::X86_64(h) => unsafe { fuxi_nac_sign(h, ctx, data.as_ptr(), data.len(), &mut sig, &mut sig_len) },
+        };
         if rc != 0 || sig.is_null() || sig_len == 0 {
             if !sig.is_null() {
-                // SAFETY: sig was allocated by the engine.
-                unsafe { fuxi_nac_free_buf(sig) };
+                self.free_buf(sig);
             }
             bail!("NACSign failed (rc={rc}, sig_len={sig_len})");
         }
         // SAFETY: sig points to sig_len bytes the engine allocated; copy then free.
         let out = unsafe { std::slice::from_raw_parts(sig, sig_len).to_vec() };
-        unsafe { fuxi_nac_free_buf(sig) };
+        self.free_buf(sig);
         Ok(out)
     }
 
@@ -300,17 +460,43 @@ impl NacEngine {
     pub fn dispose(&mut self, ctx: u64) {
         if ctx != 0 {
             // SAFETY: handle is valid; ctx is a session the engine owns.
-            unsafe { fuxi_nac_dispose(self.handle, ctx) };
+            match *self {
+                NacEngine::Arm64(h) => unsafe {
+                    oneios_nac_arm64_dispose(h, ctx);
+                },
+                NacEngine::X86_64(h) => unsafe {
+                    fuxi_nac_dispose(h, ctx);
+                },
+            }
+        }
+    }
+
+    fn free_buf(&self, buf: *mut u8) {
+        // SAFETY: buf was allocated by the matching engine backend.
+        match *self {
+            NacEngine::Arm64(_) => unsafe { oneios_nac_arm64_free_buf(buf) },
+            NacEngine::X86_64(_) => unsafe { fuxi_nac_free_buf(buf) },
         }
     }
 }
 
 impl Drop for NacEngine {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
-            // SAFETY: handle was produced by oneios_nac_engine_create and is dropped once.
-            unsafe { fuxi_nac_engine_destroy(self.handle) };
-            self.handle = ptr::null_mut();
+        match *self {
+            NacEngine::Arm64(ref mut h) => {
+                if !h.is_null() {
+                    // SAFETY: handle was produced by oneios_nac_arm64_create and is dropped once.
+                    unsafe { oneios_nac_arm64_destroy(*h) };
+                    *h = ptr::null_mut();
+                }
+            }
+            NacEngine::X86_64(ref mut h) => {
+                if !h.is_null() {
+                    // SAFETY: handle was produced by oneios_nac_engine_create_id and is dropped once.
+                    unsafe { fuxi_nac_engine_destroy(*h) };
+                    *h = ptr::null_mut();
+                }
+            }
         }
     }
 }
@@ -324,11 +510,11 @@ pub struct NacSigner {
 }
 
 impl NacSigner {
-    /// Build the signer: resolve and verify the AOSKit slice, then create the
-    /// engine. The iCloud handshake is deferred to the first `sign` (or the
-    /// warm-up) so a build with no network still constructs.
+    /// Build the signer: prefer a verified staged/cached arm64 `AppleAccount_26A434`
+    /// binary when present, falling back cleanly to the x86-64 `AOSKit` slice.
+    /// The iCloud handshake is deferred to the first `sign` (or the warm-up) so
+    /// a build with no network still constructs.
     pub fn new(home_override: Option<&Path>) -> crate::Result<NacSigner> {
-        let aoskit = engines::load_aoskit(home_override)?;
         // Bind the NAC identity to oneios-anisetted's provisioned state when present; otherwise
         // the engine keeps its default identity (a no-provisioning build still constructs).
         let identity = load_identity(None);
@@ -338,6 +524,12 @@ impl NacSigner {
                 id.platform_uuid, id.serial_number
             ));
         }
+        if let Some(bytes) = crate::ipsw::find_staged_appleaccount(home_override, None) {
+            let engine = NacEngine::new_arm64(&bytes, identity.as_ref())?;
+            crate::service::log("NAC engine ready (arm64 AppleAccount 26A434)");
+            return Ok(NacSigner { engine, ctx: 0, established: None, cached_cert: Vec::new() });
+        }
+        let aoskit = engines::load_aoskit(home_override)?;
         let engine = NacEngine::new_with_identity(&aoskit, identity.as_ref())?;
         Ok(NacSigner { engine, ctx: 0, established: None, cached_cert: Vec::new() })
     }
@@ -597,8 +789,34 @@ mod tests {
         }
         // Locally-administered unicast Wi-Fi MAC (bit 1 set, bit 0 clear in the first octet).
         assert_eq!(a.mac_address[0], 0x02);
+        // Boot UUID is a valid uppercase UUIDv4.
+        assert_eq!(a.boot_uuid.len(), 36, "{}", a.boot_uuid);
+        assert_eq!(&a.boot_uuid[14..15], "4", "{}", a.boot_uuid);
+        assert!(matches!(&a.boot_uuid[19..20], "8" | "9" | "A" | "B"), "{}", a.boot_uuid);
+        // Consistent 56-bit ECID shared between ecid_le and UniqueDeviceID.
+        assert_eq!(a.ecid_le[7], 0);
+        let ecid = u64::from_le_bytes(a.ecid_le);
+        assert_eq!(a.unique_device_id, format!("00008112-{ecid:016X}"));
         // A different device id yields a different identity.
         assert_ne!(NacIdentity::derive("00000000-0000-4000-8000-000000000000", hw).serial_number, a.serial_number);
+    }
+
+    #[test]
+    fn arm64_identity_abi_layout_and_nul_termination() {
+        assert_eq!(std::mem::size_of::<NacArm64Identity>(), 320);
+        let id = NacIdentity::derive("A1B2C3D4-E5F6-4789-ABCD-EF0123456789", "deadbeef");
+        let arm = id.to_arm64_identity();
+        assert_eq!(arm.os_revision, 199_506);
+        assert_eq!(arm.board_id, [0x04, 0x00, 0x00, 0x00]);
+        assert_eq!(arm.wifi_mac, id.mac_address);
+        assert_eq!(arm.ecid_le, id.ecid_le);
+        assert!(arm.os_version.iter().any(|&c| c == 0));
+        assert!(arm.hw_model.iter().any(|&c| c == 0));
+        assert!(arm.platform_uuid.iter().any(|&c| c == 0));
+        assert!(arm.boot_uuid.iter().any(|&c| c == 0));
+        assert!(arm.serial_number.iter().any(|&c| c == 0));
+        assert!(arm.mlb.iter().any(|&c| c == 0));
+        assert!(arm.unique_device_id.iter().any(|&c| c == 0));
     }
 
     #[test]
