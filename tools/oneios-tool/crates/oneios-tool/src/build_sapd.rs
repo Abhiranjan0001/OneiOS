@@ -15,6 +15,9 @@ use rayon::prelude::*;
 
 use super::{build_jobs, checked, output_checked, IosEnv, Result};
 
+#[path = "build_sapd_android.rs"]
+mod android;
+
 const UNICORN_SHA: &str = "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4";
 const UNICORN_HOST_SHA: &str = "ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c";
 const UNICORN_HOST_WHEEL_SHA: &str = "9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239";
@@ -33,11 +36,22 @@ pub enum Component {
     Inject,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum SapdFlavor {
+    /// macOS x86-64 CoreFP SAP engine + AOSKit NAC slice (default; runs end to end).
+    Macos,
+    /// Also stage and verify the Android arm64-v8a CoreFP engines into fp-engines.
+    Android,
+}
+
 #[derive(Args)]
 pub struct Options {
     /// Output kit directory (default: out/sapd; OUT is also accepted).
     #[arg(long)]
     out: Option<PathBuf>,
+    /// CoreFP engine flavor to stage: macos (default) or android.
+    #[arg(long, value_enum, default_value = "macos")]
+    flavor: SapdFlavor,
     /// Components to build (repeat or comma-separate). Default: host,assets.
     #[arg(long, value_enum, value_delimiter = ',')]
     component: Vec<Component>,
@@ -178,7 +192,7 @@ impl<'a> SapdBuild<'a> {
             "Ninja",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DBUILD_SHARED_LIBS=OFF",
-            "-DUNICORN_ARCH=x86",
+            "-DUNICORN_ARCH=x86;aarch64",
             "-DUNICORN_BUILD_TESTS=OFF",
             "-DUNICORN_INSTALL=OFF",
             &format!("-DCMAKE_OSX_SYSROOT={}", sdk),
@@ -246,7 +260,7 @@ impl<'a> SapdBuild<'a> {
                 "-DCMAKE_INSTALL_NAME_TOOL=/usr/bin/llvm-install-name-tool",
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DBUILD_SHARED_LIBS=OFF",
-                "-DUNICORN_ARCH=x86",
+                "-DUNICORN_ARCH=x86;aarch64",
                 "-DUNICORN_BUILD_TESTS=OFF",
                 "-DUNICORN_INSTALL=OFF",
                 "-DCMAKE_SYSTEM_NAME=Darwin",
@@ -446,6 +460,8 @@ impl<'a> SapdBuild<'a> {
 
 struct CompatSpec {
     source: &'static str,
+    /// Additional source files linked into the SAME dylib as `source` (same compile flags).
+    extra_sources: &'static [&'static str],
     dylib: &'static str,
     identifier: &'static str,
     frameworks: &'static [&'static str],
@@ -457,6 +473,9 @@ struct CompatSpec {
 const COMPAT_SPECS: [CompatSpec; 4] = [
     CompatSpec {
         source: "OneiOSAppleID.mm",
+        // The iOS-27 clean sign-in/sign-out hooks (GPL-3.0, ported from tiann/iauth) ship in the
+        // same AppleID shim; they call thin bridges exported from OneiOSAppleID.mm.
+        extra_sources: &["OneiOSSignInCompat.mm"],
         dylib: "liboneios-appleid.dylib",
         identifier: "org.oneios.compat.appleid",
         frameworks: &["CoreFoundation", "Foundation", "Security"],
@@ -465,6 +484,7 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
     },
     CompatSpec {
         source: "OneiOSActivation.mm",
+        extra_sources: &[],
         dylib: "liboneios-activation.dylib",
         identifier: "org.oneios.compat.activation",
         frameworks: &["CoreFoundation", "Foundation"],
@@ -473,6 +493,7 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
     },
     CompatSpec {
         source: "OneiOSLocation.mm",
+        extra_sources: &[],
         dylib: "liboneios-location.dylib",
         identifier: "org.oneios.compat.location",
         frameworks: &["Foundation"],
@@ -481,6 +502,7 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
     },
     CompatSpec {
         source: "../fairplay_serve.c",
+        extra_sources: &[],
         dylib: oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB,
         identifier: "org.oneios.compat.fairplay",
         frameworks: &["CoreFoundation", "IOKit"],
@@ -516,6 +538,12 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
         let src = compat_dir.join(spec.source);
         if !src.is_file() {
             return Err(format!("compat: missing {}", src.display()).into());
+        }
+        for extra in spec.extra_sources {
+            let esrc = compat_dir.join(extra);
+            if !esrc.is_file() {
+                return Err(format!("compat: missing {}", esrc.display()).into());
+            }
         }
     }
 
@@ -562,7 +590,11 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
                 }
                 clang.arg("-lMobileGestalt");
             }
-            clang.arg(compat_dir.join(spec.source)).arg("-o").arg(&output);
+            clang.arg(compat_dir.join(spec.source));
+            for extra in spec.extra_sources {
+                clang.arg(compat_dir.join(extra));
+            }
+            clang.arg("-o").arg(&output);
             ios.apply(&mut clang);
             checked(&mut clang, &format!("compile {}", spec.dylib))
         })
@@ -1103,6 +1135,7 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
 pub fn full_kit(root: &Path, out: Option<PathBuf>) -> Result<PathBuf> {
     let options = Options {
         out,
+        flavor: SapdFlavor::Macos,
         component: vec![Component::Host, Component::Ios, Component::Assets, Component::Inject],
         host: false,
         no_host: false,
@@ -1188,6 +1221,13 @@ pub fn build(root: &Path, options: &Options) -> Result<PathBuf> {
         let binary = build.host_binary(selected.contains(&Component::Host), jobs)?;
         if selected.contains(&Component::Assets) {
             build.assets(&binary)?;
+            // The signer is mandatory and its NAC engine is on by default, so the
+            // AOSKit slice is fetched beside the four CoreFP files (cache reused).
+            let home = build.out.join("sapd-home");
+            android::fetch_macos(&binary, &home)?;
+            if matches!(options.flavor, SapdFlavor::Android) {
+                android::fetch_android(&home.join("fp-engines"), android::DEFAULT_APK_URL, &[])?;
+            }
         }
         Ok(selected.contains(&Component::Host).then_some(binary))
     };

@@ -51,6 +51,8 @@ pub const KIT_TAG_PREFIX: &str = "sapd-kit-";
 pub const SERVICE_MANAGER: &str = "oneios-init";
 /// The live os_log helper beside it; the kit carries it when the build made one.
 pub const SERVICE_OSLOG: &str = "oneios-oslog";
+/// The on-device Anisette/ADI provider (Stream A), carried when the build made one; consumed by `native.rs`.
+pub const ANISETTE_DAEMON: &str = "oneios-anisetted";
 /// The licence notice every kit carries.
 pub const KIT_NOTICE: &str = "NOTICE";
 /// Apple's update package the four pinned files are taken from (the reference's `updateURL`).
@@ -127,6 +129,8 @@ pub fn kit_members() -> Vec<Member> {
     }
     members.push(Member { path: SERVICE_MANAGER, required: true, executable: true });
     members.push(Member { path: SERVICE_OSLOG, required: false, executable: true });
+    // The on-device Anisette provider is optional: older kits predate it, and the build adds it when present.
+    members.push(Member { path: ANISETTE_DAEMON, required: false, executable: true });
     members.push(Member { path: KIT_NOTICE, required: true, executable: false });
     members
 }

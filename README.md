@@ -1,9 +1,9 @@
 # OneiOS
 
 > [!WARNING]
-> **Known limitation: Apple ID sign-in and FairPlay do not work.**
-> Only basic App Store browsing while signed out works. Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay-protected content are not supported.
-> **Please don't open issues for these known limitations.** Report unrelated bugs separately.
+> **In progress (host-tested only, not yet phone-booted): Apple ID sign-in, App Store, and FairPlay.**
+> The on-device Anisette/ADI provider (`oneios-anisetted` with `fpdec`), mandatory SAP/Absinthe/NAC signer (`sapd`), iOS 27 sign-in/sign-out compat hooks, hosted XNU FairPlay pager (`0136`–`0139`), and native iKernel FairPlayIOKit bridge are integrated in source and host-tested, but not yet validated on a phone boot. Signed-in Apple ID, App Store downloads, and FairPlay-protected apps are not yet proven on hardware.
+> **Please don't open issues for unbooted Apple ID or FairPlay flows yet.** Report unrelated bugs separately.
 
 [![Join the OneiOS Discord](https://img.shields.io/badge/Discord-Join%20community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/wpWrNSDP7v)
 [![CI status on main](https://img.shields.io/github/actions/workflow/status/akshaynexus/OneiOS/release.yml?branch=main&event=push&label=CI&style=flat-square&logo=githubactions&logoColor=white)](https://github.com/akshaynexus/OneiOS/actions/workflows/release.yml?query=branch%3Amain+event%3Apush)
@@ -196,7 +196,7 @@ Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/on
 | Area | Current status | Details |
 |---|---|---|
 | **Camera** | Working for still photos on the S24 Ultra, iOS 27.3. All four rear cameras and the front saved JPEGs. Apple RAW development was verified on wide and ultrawide. | [Phone evidence](docs/port-handoff/rear-hal.md) and [remaining checks](docs/camera-todo.md) |
-| **App Store, Apple ID, and FairPlay** | Only basic App Store browsing while signed out works. Apple ID (Apple Account) sign-in and verification do not work yet. FairPlay is not fully working; App Store downloads, purchases, and protected content are not supported. | [docs/userland.md](docs/userland.md) |
+| **App Store, Apple ID, and FairPlay** | In progress (host-tested only, not yet phone-booted). On-device `oneios-anisetted` (`:6969`, with `fpdec`), mandatory `sapd` (`:8099`, SAP + Absinthe/NAC), iOS 27 sign-in/sign-out compat shims, hosted XNU `0136`–`0139` (AMFI inject + FairPlay pager), and native iKernel FairPlayIOKit are integrated in source; hardware sign-in and FairPlay launch still await phone-boot validation. | [docs/userland.md](docs/userland.md), [docs/sapd.md](docs/sapd.md) |
 | **Audio & Safari video** | Speaker, volume keys, and HEVC encode work; slight audio crackles and Safari YouTube preroll stalls still being tuned | [docs/hardware.md](docs/hardware.md) §6 |
 | **Motion sensors** | Auto-brightness & flashlight work; general motion sensors bridge is still WIP | [docs/hardware.md](docs/hardware.md) §7 |
 | **Galaxy A56 GPU (`AMFI`)** | Boots iOS 16.5 to Lock Screen/SpringBoard; `OneiOSRadeonGL` `AMFI ns25/0xdd` fix tracked in [#98](https://github.com/akshaynexus/OneiOS/issues/98) | [docs/a56.md](docs/a56.md) |

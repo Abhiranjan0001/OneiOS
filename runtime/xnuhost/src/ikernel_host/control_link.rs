@@ -27,6 +27,8 @@ use super::pen_link::{self, PenButtonAction};
 
 const RUN_DIR: &str = "private/var/oneios/run";
 const REQUEST: &str = "return.request";
+// The OneiOS app's in-place "Restart OneiOS" request (kept distinct from the row-0 "Return to One UI" request).
+const RESTART_REQUEST: &str = "restart.request";
 const ATTEST: &str = "attest.request";
 const ATTEST_REPLY: &str = "attest.response.json";
 const WIFI: &str = "import_wifi.request";
@@ -573,6 +575,21 @@ impl ControlLink {
         initial: Reports,
         on_return: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
     ) -> io::Result<Self> {
+        Self::start_with_restart(guest_root, host_root, device, initial, on_return, None)
+    }
+
+    /// Like [`start`](Self::start) but also wires the in-place "Restart OneiOS" request. The restart callback runs
+    /// on the worker and must only enqueue a graceful stop (never `exec` in place); the session owner relaunches
+    /// xnuhost when `ikernel_host::main` returns `EXIT_RESTART` after every guard has dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_restart(
+        guest_root: &Path,
+        host_root: &Path,
+        device: String,
+        initial: Reports,
+        on_return: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
+        on_restart: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
+    ) -> io::Result<Self> {
         let (dir, path, events) = open_and_watch_control_dir(guest_root, true)?;
         // SAFETY: pure descriptor creation with valid flags.
         let wake = owned_fd(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
@@ -590,7 +607,9 @@ impl ControlLink {
         let guest_root = guest_root.to_owned();
         let host_root = host_root.to_owned();
         let worker = thread::Builder::new().name("xh-ik-control".into()).spawn(move || {
-            if let Err(err) = monitor(&guest_root, dir, path, events, &host_root, &device, &worker_state, on_return) {
+            if let Err(err) =
+                monitor(&guest_root, dir, path, events, &host_root, &device, &worker_state, on_return, on_restart)
+            {
                 loge!("ikernel: control: worker stopped: {}", err);
             }
         })?;
@@ -683,6 +702,7 @@ fn open_and_watch_control_dir(guest_root: &Path, clean_stale: bool) -> io::Resul
     if clean_stale {
         for name in [
             REQUEST,
+            RESTART_REQUEST,
             ATTEST,
             ATTEST_REPLY,
             WIFI,
@@ -800,6 +820,7 @@ fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 #[derive(Default)]
 struct Requests {
     returning: bool,
+    restart: bool,
     attest: bool,
     wifi: bool,
     privacy_display: bool,
@@ -1205,6 +1226,7 @@ fn request_events(events: &OwnedFd) -> io::Result<Requests> {
         let name = records[header..end].split(|&byte| byte == 0).next().unwrap_or_default();
         let overflow = event.mask & libc::IN_Q_OVERFLOW != 0;
         requested.returning |= overflow || name == REQUEST.as_bytes();
+        requested.restart |= overflow || name == RESTART_REQUEST.as_bytes();
         requested.attest |= overflow || name == ATTEST.as_bytes();
         requested.wifi |= overflow || name == WIFI.as_bytes();
         requested.privacy_display |= overflow || name == PRIVACY_DISPLAY.as_bytes();
@@ -1241,8 +1263,10 @@ fn monitor(
     device: &str,
     shared: &Shared,
     on_return: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
+    on_restart: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
 ) -> io::Result<()> {
     let mut on_return = on_return;
+    let mut on_restart = on_restart;
     let started = Instant::now();
     let mut host = HostSample::new(host_root);
     let mut log_tail = LogTail::for_host_root(host_root);
@@ -1464,6 +1488,24 @@ fn monitor(
                     }
                     Ok(false) => {}
                     Err(err) => loge!("ikernel: control: reading guest return request: {}", err),
+                }
+            }
+            if requests.restart {
+                let request = path.join(RESTART_REQUEST);
+                match take_request(&request) {
+                    Ok(true) => {
+                        if let Some(callback) = &on_restart {
+                            match callback() {
+                                Ok(()) => {
+                                    on_restart = None;
+                                    logi!("ikernel: control: guest asked to restart (run/restart.request)");
+                                }
+                                Err(err) => loge!("ikernel: control: guest restart failed: {}", err),
+                            }
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => loge!("ikernel: control: reading guest restart request: {}", err),
                 }
             }
         }

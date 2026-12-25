@@ -290,11 +290,27 @@ latter: every check is one atomic load.
 ## build guest sapd
 
 `oneios-tool build guest sapd --component host,ios` builds both signers without fetching storefront assets.
+Pass `--flavor macos|android` (default `macos`, which fetches the AOSKit NAC slice alongside the four CoreFP
+storefront files; `android` fetches and verifies the arm64-v8a `fp-engines` from Apple Music for Android,
+executed at runtime by `sapd`'s Unicorn ARM64 ELF64 engine).
+`oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]` extracts and SHA-256-verifies
+macOS 27.0.1 (`26A434`) arm64e `AppleAccount` (`AppleAccount_26A434`, `4,771,992` B) from Apple's official
+restore IPSW over HTTP Range (AEA1 HPKE -> APFS -> LZBITMAP -> split dyld shared cache v5 -> `__LINKEDIT`
+export) for `sapd`'s `Arm64NacEngine`.
 Linux x86-64 uses the pinned Unicorn wheel. The macOS and iOS builds share a verified Unicorn 2.1.4
-source archive, with a separate extraction for each target. Supply a local archive via
+source archive built with `-DUNICORN_ARCH=x86;aarch64`, with a separate extraction for each target. Supply a local archive via
 `--unicorn-tarball FILE` or `UNICORN_TARBALL`. Set `--unicorn-src DIR` or `UNICORN_SRC` to override
 `out/unicorn-src`. iOS patches `DIR/unicorn-2.1.4` and macOS uses `DIR/macos/unicorn-2.1.4` unchanged.
 See [the SAPD build](../../docs/sapd.md#the-build) for the complete kit.
+
+## build guest anisette
+
+`oneios-tool build guest anisette [--out FILE] [--cache-dir DIR] [--pagesize 4096|16384] [--no-sign]`
+cross-compiles `oneios-anisetted` (`userland/anisette/`, `:6969` Anisette/ADI provider + in-process `fpdec`)
+against pinned `apple-auth` v0.1.3 (with `apple-auth-store-v1-md.patch`) and MbedTLS 3.6.2 into
+`out/anisette/oneios-anisetted` by default, and ad-hoc signs it with `userland/anisette/entitlements.plist`.
+`build guest all` and `build all` run it by default (`--no-anisette` opts out) and copy the binary into
+`out/sapd/oneios-anisetted` when sapd is enabled so `build kit` and `image sapd-patch` stage it automatically.
 
 ## build gunyah: Galaxy S25 host runtime and guest setup
 
@@ -346,8 +362,9 @@ oneios-tool build kit 0.1.14 --out out/release-local/0.1.14/files --work out/rel
 
 What it does, in order:
 
-1. **The two builders, as they always ran.** `build guest sapd --component ios,inject` (the phone signer and the
-   inject and compatibility dylibs; no host binary and, above all, no Apple asset) into `WORK/sapd`, then
+1. **The builders, as they always ran.** `build guest sapd --component ios,inject` (the phone signer and the
+   inject and compatibility dylibs; no host binary and, above all, no Apple asset) and `build guest anisette`
+   (`oneios-anisetted` + `fpdec`) into `WORK/sapd`, then
    `build helpers core` (the signed arm64e `oneios-init` and `oneios-oslog`) into `WORK/helpers`. Both are this
    executable, with the same `--jobs` and progress mode `build all` gives its lanes, so their phase, speed and ETA
    records reach whoever watches this command. `--sapd DIR` and `--helpers DIR` take the output of an earlier build
@@ -355,9 +372,9 @@ What it does, in order:
 2. **The stage** (`WORK/stage`): the kit's own members, in the order `sapd kit-fetch` lists them (`sapd-ios`,
    `lib/libhakios-mescal.dylib`, `lib/libhakios-store.dylib`, `lib/liboneios-fairplay.dylib`,
    `lib/liboneios-appleid.dylib`, `lib/liboneios-activation.dylib`, `lib/liboneios-location.dylib`, `oneios-init`,
-   `oneios-oslog` when the helpers build made one, `NOTICE`), the programs mode 0755 and the notice 0644. A member
-   the build has not made is an error (`the sapd build has no lib/...`, `the helpers build has no oneios-init`),
-   except `oneios-oslog`.
+   `oneios-oslog` when the helpers build made one, `oneios-anisetted` when the guest build made one, `NOTICE`),
+   the programs mode 0755 and the notice 0644. A member the build has not made is an error (`the sapd build has no lib/...`,
+   `the helpers build has no oneios-init`), except `oneios-oslog` and `oneios-anisetted`.
 3. **The checks.** Nothing of Apple's may be in the stage (`sapd-home/...`, `CommerceKit`, `CommerceCore`,
    `CoreFP`, `CoreFP.icxs`), no file that is not one of the kit's members, and every file but the notice is a
    signed arm64 or arm64e Mach-O for iOS (what the phone's `image sapd-patch` requires). The `image tweaks cdhash`

@@ -39,13 +39,15 @@ $T build runtime out/stage-24B156
 $T build guest all --build 24B156
 $T build guest nativemetal test                      # UniXNU/NativeMetal Rust workspace + xnuhost VirtGpuChannel tests
 $T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
+$T build guest anisette [--out FILE]                 # on-device Anisette/ADI provider oneios-anisetted + fpdec (default: out/anisette/oneios-anisetted)
+$T build guest sapd --flavor macos|android           # sapd signer + assets (default: macos with AOSKit NAC; android for arm64-v8a fp-engines)
 $T build helpers core
 $T build ikernel                                   # native runtime binaries (rust + gpuhost)
 $T build all --profile 24B156 --with-ikernel        # also build the native stack and paired TCP benchmark
 $T build package 0.0.0-dev
 $T build image --help
 $T build all --no-fetch --no-package --no-pack        # standalone runtime instead of a package; no image archive
-$T build all --no-camera --no-sapd --no-fairplay     # explicitly omit those default components
+$T build all --no-camera --no-sapd --no-fairplay --no-anisette  # explicitly omit those default components
 $T build guest all --no-compat                        # explicitly omit the 4 compatibility dylibs from build guest all
 $T build guest metal --metal-rt                      # fallback: metal2vulkan-rt + Turnip
 $T build guest metal --no-metal-rt                   # legacy 624bab3 bridge (missing some current frontend ABI exports)

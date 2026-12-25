@@ -251,6 +251,19 @@ pub fn post(url: &str, content_type: &str, body: &[u8]) -> crate::Result<(u16, V
     Err(last.unwrap_or_else(|| anyhow::anyhow!("POST {url} failed")))
 }
 
+/// A POST with the caller's headers (e.g. the NAC handshake carries its request
+/// in `X-MMe-Nas-Session`); returns status and body.
+pub fn post_headers(url: &str, extra: &[(&str, &str)], body: &[u8]) -> crate::Result<(u16, Vec<u8>)> {
+    let mut last = None;
+    for _attempt in 0..MAX_ATTEMPTS {
+        match request("POST", url, extra, body) {
+            Ok(resp) => return Ok((resp.status, resp.body)),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("POST {url} failed")))
+}
+
 /// A seekable, read-only view of a URL that fetches by byte range, buffered so
 /// sequential reads coalesce into a few large requests.
 pub struct RangedFile {

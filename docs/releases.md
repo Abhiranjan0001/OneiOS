@@ -763,8 +763,9 @@ asset caches are not public runtime release contents. See [the guest build guide
 The gate is one implementation, `oneios-tool ios check-release-addons DIR --source REPO`
 (`tools/oneios-tool/crates/oneios-ios/src/addon.rs`), called by both `check-release-runtime.sh` in CI
 and `oneios-tool release` locally, so its result is the same on both paths. For each kernel
-(24A446, 24B156) it reads the build record and requires hosted `0118-fairplayiokit.patch` and
-`0124-sapd-dyld-inject.patch` at the exact SHA-256 of the patch in the checkout (a record built before
+(24A446, 24B156) it reads the build record and requires hosted `0118-fairplayiokit.patch`,
+`0124-sapd-dyld-inject.patch`, `0136-auth-store-amfi-inject.patch`, `0137-csops-entitlements-teamid.patch`,
+`0138-fairplay-pager.patch`, and `0139-vm-apple-protect-decrypt-err.patch` at the exact SHA-256 of the patch in the checkout (a record built before
 a patch changed is stale), and it unpacks the boot addon to confirm it really carries
 `addons/liboneios-{appleid,activation,location,fairplay}.dylib` and that `gpuaddon.cdhashes` names
 each one's CDHash recomputed from the addon's own bytes. A name in the list is not enough: a mismatched
@@ -1082,16 +1083,18 @@ Why it is separate:
 
 What the archive holds. `oneios-tool release`'s kit lane calls `oneios-tool build kit VERSION`, which runs
 the existing builders (`oneios-tool build guest sapd --component ios,inject` for the phone signer and the inject
-and compatibility dylibs; no host binary and no asset component; then `oneios-tool build helpers core` for the
+and compatibility dylibs; no host binary and no asset component; `oneios-tool build guest anisette` for the
+on-device Anisette/ADI provider and `fpdec`; then `oneios-tool build helpers core` for the
 signed arm64e service manager), stages the members, checks them, packs the stage with the Rust archive helper and
 `zstd -19`, and verifies the archive with the phone's own `kit-fetch` reader. The same command is a lane of
 `oneios-tool build all` (`--no-kit`, or `--no-sapd`, leaves it out):
 
 | In the archive | What |
 |---|---|
-| `sapd-ios` | the phone's storefront-signing service, a signed arm64 Mach-O for iOS |
+| `sapd-ios` | the phone's storefront-signing and Absinthe/NAC service, a signed arm64 Mach-O for iOS |
+| `oneios-anisetted` | the on-device Anisette/ADI provider (`:6969`) with in-process `fpdec`, when built |
 | `lib/libhakios-mescal.dylib`, `lib/libhakios-store.dylib` | the inject libraries, built from hakios's pinned sources with OneiOS's compile-time fixes |
-| `lib/liboneios-fairplay.dylib`, `lib/liboneios-appleid.dylib`, `lib/liboneios-activation.dylib`, `lib/liboneios-location.dylib` | OneiOS's FairPlay companion and the three compatibility shims |
+| `lib/liboneios-fairplay.dylib`, `lib/liboneios-appleid.dylib`, `lib/liboneios-activation.dylib`, `lib/liboneios-location.dylib` | OneiOS's FairPlay companion and the three compatibility shims (`liboneios-appleid.dylib` includes `OneiOSSignInCompat.mm`) |
 | `oneios-init` | the signed arm64e service manager |
 | `oneios-oslog` | the live os_log helper, only when the helpers build made one |
 | `NOTICE` | the licences below |
@@ -1106,9 +1109,14 @@ or empty, and prints one `@@KIT file: PATH SHA256 BYTES` line per file written a
 `@@KIT none: WHY` (exit 0, nothing written) when no `sapd-kit-*` release is published; `@@KIT error: WHY` (exit 1)
 when something is refused; exit 3 for a wrong command line.
 
-The notice the archive carries: `tools/sapd` is MIT and links Unicorn 2.1.4 (GPL-2.0) statically; the hakios inject
-sources are MIT for hakios's own work and APSL-2.0 where they extend XNU; the compatibility shims under
-`tools/sapd/compat` are BSD-2-Clause-Patent. `xnuhost` also links the shared BSD-2-Clause-Patent AWDL core,
+The notice the archive carries: `tools/sapd` is MIT / GPL-3.0-or-later, carries the MPL-2.0 Absinthe/NAC engine
+from `UniXNU/AppleAuthStore@ceacc01` and GPL-3.0-or-later per-device NAC identity / IPSW locator work from
+`tiann/iauth@88c16e9`, and links Unicorn 2.1.4 (GPL-2.0) statically; `oneios-anisetted` (`userland/anisette`) is
+MIT with `fpdec` MPL-2.0 (from `UniXNU/AppleAuthStore@ceacc01`) and links `apple-auth` v0.1.3 (MIT) and MbedTLS
+3.6.2 (Apache-2.0 OR GPL-2.0-or-later); the hakios inject sources are MIT for hakios's own work and APSL-2.0
+where they extend XNU; the compatibility shims under `tools/sapd/compat` are BSD-2-Clause-Patent with MIT AuthKit
+Anisette / FairPlay guards from `UniXNU/AppleAuthStore@ceacc01` and GPL-3.0-or-later iOS 27 sign-in/sign-out hooks
+in `OneiOSSignInCompat.mm` from `tiann/iauth@88c16e9`. `xnuhost` also links the shared BSD-2-Clause-Patent AWDL core,
 whose attribution and license are in the runtime archive's `NOTICE`. `oneios-init` and `oneios-oslog` are
 OneiOS's `userland/helpers` (MIT).
 

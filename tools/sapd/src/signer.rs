@@ -1,11 +1,16 @@
 //! The SAP signer: assets + machine + initialize, then the setup handshake
 //! with Apple (certificate GET + exchange POST), and finally `sign`. Port of
-//! ipatool v2.7.0 `internal/sap/signer_local.go` (MIT).
+//! ipatool v2.7.0 `internal/sap/signer_local.go` (MIT), extended to drive
+//! either the default macOS x86-64 CoreFP backend ([`Machine`]) or the Android
+//! `arm64-v8a` CoreFP backend ([`AndroidSapMachine`]).
 
+use crate::android_sap::{self, AndroidSapMachine};
 use crate::assets;
+use crate::engines::{self, Flavor};
 use crate::machine::Machine;
 use crate::protocol::SetupProtocol;
 use anyhow::bail;
+use std::path::Path;
 
 #[derive(Clone)]
 pub struct Config {
@@ -49,8 +54,99 @@ fn validate_endpoint(label: &str, value: &str) -> crate::Result<()> {
     Ok(())
 }
 
+enum SapBackend {
+    Macos(Machine),
+    Android(AndroidSapMachine),
+}
+
+impl SapBackend {
+    fn flavor(&self) -> Flavor {
+        match self {
+            SapBackend::Macos(_) => Flavor::Macos,
+            SapBackend::Android(_) => Flavor::Android,
+        }
+    }
+
+    fn initialize(&mut self, hardware_id: &[u8]) -> crate::Result<u64> {
+        match self {
+            SapBackend::Macos(m) => m.initialize(hardware_id),
+            SapBackend::Android(m) => m.initialize(hardware_id),
+        }
+    }
+
+    fn exchange(
+        &mut self,
+        version: u32,
+        hardware_id: &[u8],
+        context: u64,
+        input: &[u8],
+    ) -> crate::Result<(Vec<u8>, i32)> {
+        match self {
+            SapBackend::Macos(m) => m.exchange(version, hardware_id, context, input),
+            SapBackend::Android(m) => m.exchange(version, hardware_id, context, input),
+        }
+    }
+
+    fn sign(&mut self, context: u64, input: &[u8]) -> crate::Result<Vec<u8>> {
+        match self {
+            SapBackend::Macos(m) => m.sign(context, input),
+            SapBackend::Android(m) => m.sign(context, input),
+        }
+    }
+
+    fn teardown(&mut self, context: u64) -> crate::Result<()> {
+        match self {
+            SapBackend::Macos(m) => m.teardown(context),
+            SapBackend::Android(m) => m.teardown(context),
+        }
+    }
+}
+
+fn has_cached_macos_assets(home_override: Option<&Path>) -> bool {
+    let dir = assets::cache_directory(home_override);
+    assets::required_files()
+        .iter()
+        .all(|spec| std::fs::metadata(dir.join(spec.name)).map(|m| m.len() == spec.size as u64).unwrap_or(false))
+}
+
+fn open_backend(home_override: Option<&Path>) -> crate::Result<SapBackend> {
+    match android_sap::resolve_flavor()? {
+        Flavor::Android => {
+            let dir = engines::verify_android_engines(home_override)?;
+            crate::service::log(&format!("sapd: using Android arm64 SAP engine ({})", dir.display()));
+            Ok(SapBackend::Android(AndroidSapMachine::open(&dir)?))
+        }
+        Flavor::Macos => {
+            if !has_cached_macos_assets(home_override) {
+                if let Ok(dir) = engines::verify_android_engines(home_override) {
+                    crate::service::log(&format!(
+                        "sapd: macOS CoreFP cache absent; falling back to Android arm64 SAP engine ({})",
+                        dir.display()
+                    ));
+                    return Ok(SapBackend::Android(AndroidSapMachine::open(&dir)?));
+                }
+            }
+            match assets::load(home_override) {
+                Ok(bundle) => Ok(SapBackend::Macos(Machine::open_owned(bundle)?)),
+                Err(macos_err) => {
+                    if let Ok(dir) = engines::verify_android_engines(home_override) {
+                        crate::service::log(&format!(
+                            "sapd: macOS CoreFP unavailable ({macos_err:#}); falling back to Android arm64 SAP engine \
+                             ({})",
+                            dir.display()
+                        ));
+                        return Ok(SapBackend::Android(AndroidSapMachine::open(&dir)?));
+                    }
+                    Err(macos_err)
+                }
+            }
+        }
+    }
+}
+
 pub struct Signer {
-    machine: Option<Machine>,
+    backend: Option<SapBackend>,
+    flavor: Flavor,
     context: u64,
     hardware: Vec<u8>,
     closed: bool,
@@ -58,31 +154,45 @@ pub struct Signer {
 
 impl Signer {
     /// Build the signer: fetch Apple's setup certificate first so offline retries
-    /// fail in milliseconds without spinning up Unicorn, then load assets, start
+    /// fail in milliseconds without spinning up Unicorn, then load assets (or
+    /// the staged Android arm64 `libCoreFP.so` + `libstoreapi.so` engine), start
     /// the machine, initialize the SAP session and complete the setup handshake.
     pub fn new(config: &Config, home_override: Option<std::path::PathBuf>) -> crate::Result<Signer> {
         config.validate()?;
+        let _ = android_sap::resolve_flavor()?;
         let protocol = SetupProtocol;
         let certificate = protocol.certificate(&config.certificate_url)?;
 
-        let bundle = assets::load(home_override.as_deref())?;
-        let mut machine = Machine::open_owned(bundle)?;
-        let context = machine.initialize(&config.hardware_id)?;
+        let mut backend = open_backend(home_override.as_deref())?;
+        let context = backend.initialize(&config.hardware_id)?;
 
-        let (request, state) = machine.exchange(config.version, &config.hardware_id, context, &certificate)?;
-        if state != 1 {
-            bail!("SAP setup entered unexpected state {state}");
-        }
-        if request.is_empty() {
-            bail!("SAP setup message is empty");
-        }
-        let reply = protocol.exchange(&config.setup_url, &request)?;
-        let (_, state) = machine.exchange(config.version, &config.hardware_id, context, &reply)?;
-        if state != 0 {
-            bail!("SAP setup completed in unexpected state {state}");
+        let handshake = (|| -> crate::Result<()> {
+            let (request, state) = backend.exchange(config.version, &config.hardware_id, context, &certificate)?;
+            if state != 1 {
+                bail!("SAP setup entered unexpected state {state}");
+            }
+            if request.is_empty() {
+                bail!("SAP setup message is empty");
+            }
+            let reply = protocol.exchange(&config.setup_url, &request)?;
+            let (_, state) = backend.exchange(config.version, &config.hardware_id, context, &reply)?;
+            if state != 0 {
+                bail!("SAP setup completed in unexpected state {state}");
+            }
+            Ok(())
+        })();
+        if let Err(err) = handshake {
+            let _ = backend.teardown(context);
+            return Err(err);
         }
 
-        Ok(Signer { machine: Some(machine), context, hardware: config.hardware_id.clone(), closed: false })
+        let flavor = backend.flavor();
+        Ok(Signer { backend: Some(backend), flavor, context, hardware: config.hardware_id.clone(), closed: false })
+    }
+
+    /// The active SAP backend flavor (`macos` or `android`).
+    pub fn flavor(&self) -> Flavor {
+        self.flavor
     }
 
     /// Sign `input` with the SAP session; the signature Apple's software would
@@ -91,8 +201,8 @@ impl Signer {
         if self.closed {
             bail!("SAP signer is closed");
         }
-        let machine = self.machine.as_mut().ok_or_else(|| anyhow::anyhow!("SAP signer has no machine"))?;
-        let signature = machine.sign(self.context, input)?;
+        let backend = self.backend.as_mut().ok_or_else(|| anyhow::anyhow!("SAP signer has no machine"))?;
+        let signature = backend.sign(self.context, input)?;
         if signature.is_empty() {
             bail!("sign Apple request: signature is empty");
         }
@@ -105,10 +215,10 @@ impl Signer {
             return;
         }
         self.closed = true;
-        if let Some(mut machine) = self.machine.take() {
-            let _ = machine.teardown(self.context);
+        if let Some(mut backend) = self.backend.take() {
+            let _ = backend.teardown(self.context);
             self.context = 0;
-            drop(machine);
+            drop(backend);
         }
         for b in self.hardware.iter_mut() {
             *b = 0;

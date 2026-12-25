@@ -1,0 +1,25 @@
+diff --git a/osfmk/vm/vm_apple_protect.c b/osfmk/vm/vm_apple_protect.c
+--- a/osfmk/vm/vm_apple_protect.c
++++ b/osfmk/vm/vm_apple_protect.c
+@@ -631,9 +631,21 @@
+ 		}
+ 		if (ret) {
++#if XNU_HOSTED
++			/*
++			 * OneiOS hosted (0139): the in-kernel FairPlay pager
++			 * (kernel/patches/oneios-hosted/fairplay-pager/) returns
++			 * KERN_MEMORY_ERROR on a fatal per-page decrypt mismatch. Honor it as a
++			 * fatal fault (clean SIGBUS) instead of the stock KERN_ABORTED, which XNU
++			 * retries forever -- an unkillable spin on a cryptid=1 page that cannot be
++			 * decrypted. Any other failure keeps the stock KERN_ABORTED behaviour.
++			 */
++			retval = (ret == KERN_MEMORY_ERROR) ? KERN_MEMORY_ERROR : KERN_ABORTED;
++#else
+ 			/*
+ 			 * Decryption failed.  Abort the fault.
+ 			 */
+ 			retval = KERN_ABORTED;
++#endif /* XNU_HOSTED */
+ 		}
+ 
+ 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
