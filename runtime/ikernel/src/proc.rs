@@ -3398,7 +3398,9 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let inserts = spawn_inserts(&dylib_slots[..ndylibs], tweak.as_deref());
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
     let envp = unsafe { copy_env_strings(a[4], &added[..nadded], &inserts) };
-    if dylib_slots[..ndylibs] == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if dylib_slots[..ndylibs] == [kUltraIslandDylibPath.to_bytes()]
+        && !g_ultra_island_logged.swap(true, Ordering::Relaxed)
+    {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3921,7 +3923,9 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let inserts = spawn_inserts(&dylib_slots[..ndylibs], tweak.as_deref());
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
     let envp = unsafe { copy_env_strings(a[2], &added[..nadded], &inserts) };
-    if dylib_slots[..ndylibs] == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if dylib_slots[..ndylibs] == [kUltraIslandDylibPath.to_bytes()]
+        && !g_ultra_island_logged.swap(true, Ordering::Relaxed)
+    {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -6221,7 +6225,10 @@ pub(crate) mod tests {
         path::set_root(&root_c);
         assert!(!guest_regular_file_exists(kUltraIslandDylibPath), "absent dylib must not be injected");
         std::fs::write(base.join("usr/local/lib/liboneios-ultra-island.dylib"), b"dylib").unwrap();
-        assert!(guest_regular_file_exists(kUltraIslandDylibPath), "readable regular dylib in guest root triggers injection");
+        assert!(
+            guest_regular_file_exists(kUltraIslandDylibPath),
+            "readable regular dylib in guest root triggers injection"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
