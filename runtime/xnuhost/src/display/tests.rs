@@ -1833,6 +1833,7 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
         present: Present::SetCrtc,
         atomic: None,
         addfb2_modifiers: false,
+        exynos_drm: false,
         scanout_flip_seq: 0,
         scanout_flip_done: 0,
         w: PANEL_W,

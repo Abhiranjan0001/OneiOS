@@ -675,6 +675,8 @@ struct Drm {
     atomic: Option<kms::AtomicTarget>,
     /// True when `DRM_IOCTL_GET_CAP(DRM_CAP_ADDFB2_MODIFIERS)` succeeds and returns non-zero.
     addfb2_modifiers: bool,
+    /// True when the opened DRM KMS driver is Samsung's Exynos DPU (`exynos` / `exynos-drm` / `exynos-drmdpu`).
+    exynos_drm: bool,
     /// Monotonic sequence counter for `Present::Flip` zero-copy DMA-BUF scanout page flips (bit 63 tagged on wire).
     scanout_flip_seq: u64,
     /// Highest `Present::Flip` scanout sequence confirmed by `DRM_EVENT_FLIP_COMPLETE` in `drm_events_main`.
@@ -3873,7 +3875,7 @@ mod kms {
 
     #[test]
     fn exynos_drm_driver_classifier_leaves_qualcomm_untouched() {
-        for name in ["exynos", "exynos-drm", "exynos_drm", "EXYNOS", "exynosdrm"] {
+        for name in ["exynos", "exynos-drm", "exynos-drmdpu", "exynos_drm", "EXYNOS", "exynosdrm"] {
             assert!(is_exynos_drm_driver(name), "expected exynos match for {name:?}");
         }
         for name in ["msm_drm", "msm", "amdgpu", "sgpu", "mediatek", "virtio_gpu", ""] {
@@ -4720,6 +4722,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             present,
             atomic,
             addfb2_modifiers,
+            exynos_drm: is_exynos_drm,
             scanout_flip_seq: 0,
             scanout_flip_done: 0,
             w,
@@ -5786,6 +5789,15 @@ pub fn drm_addfb2_modifiers_supported() -> bool {
     let Some(m) = d.drm.as_ref() else { return false };
     let drm = lock_drm(m);
     !drm.closed && drm.addfb2_modifiers
+}
+
+/// True when the active DRM KMS driver is Samsung's Exynos DPU (`exynos` / `exynos-drm` / `exynos-drmdpu`).
+/// Returns `false` cleanly if DRM is not open, closed, or uses a non-Exynos driver (e.g. Qualcomm `msm_drm`).
+pub fn is_exynos_drm() -> bool {
+    let Some(d) = DISPLAY.get() else { return false };
+    let Some(m) = d.drm.as_ref() else { return false };
+    let drm = lock_drm(m);
+    !drm.closed && drm.exynos_drm
 }
 
 /// True when the DRM backend is open, active, and supports atomic flips.

@@ -43,13 +43,16 @@ Each in its own commit:
    the composer stopped, its CRTC and planes stay on; the session of 04:42 committed 60 frames a second to a panel
    that stayed black until the power key cycled it. The CRTC and every plane on it are now turned off first
    (`reset_crtc_for_modeset`, the S26 Ultra's E2BIG recovery), then the modeset turns it on.
-4. **A framebuffer as wide as the pitch** (`runtime/xnuhost/src/ikernel_host/scanout_link.rs`,
-   `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1`): exynos-drm's DPP reads a linear framebuffer at width x 4 bytes a row,
+4. **A framebuffer as wide as the pitch** (`runtime/xnuhost/src/ikernel_host/{run,scanout_link}.rs`,
+   `runtime/xnuhost/src/display.rs`, #584): exynos-drm's DPP reads a linear framebuffer at width x 4 bytes a row,
    whatever pitch `ADDFB2` was given. The 1080-wide frame came out sheared in about 17 bands (8 pixels a row, the
    32 bytes between 4352 and 4320), the same with a pitch of 4352 or 4320; 4384 was refused (it does not fit the
    buffer). A dump of the buffer (`dmabuf_size` 10,186,752) was a clean Lock Screen at 4352 bytes a row. The
    framebuffer is now 1088 wide with the 4352 pitch, and the plane's source rectangle (the panel's 1080 from the
-   modeset) leaves the padding off the panel: a clean picture since 2026-12-20 06:27.
+   modeset) leaves the padding off the panel: a clean picture since 2026-12-20 06:27. This is now enabled
+   automatically on every Exynos DPU KMS host (`display::is_exynos_drm()`, covering automatic profiles such as
+   Galaxy A57 `SM-A576B` on `exynos-drmdpu` as well as S24 Exynos, S25 FE, A55/A56, and S26 Exynos) and can be
+   disabled with `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0`.
 5. **Full GPU floor and standard `XRGB8888` panel pixels** (`runtime/xnuhost/src/ikernel_host/{run,panel}.rs`,
    #575, host-tested only): Xclipse 940 (`sgpu` / `DrmAmdgpu`) keeps the full Metal2Vulkan floor and GPU-composited
    `backboardd` (not Pixel 6 Pro's Mali-G78 `M2V_SMALL_FLOOR=1` + `--gpu-not backboardd` fallback, which broke GPU
