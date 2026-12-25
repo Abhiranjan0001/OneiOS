@@ -1,0 +1,44 @@
+# OneiOS hosted (0138): install the in-kernel FairPlay pager (kernel/patches/oneios-hosted/fairplay-pager/,
+# vendored MIT from UniXNU/AppleAuthStore@ceacc01). The pager hooks text_crypter_create so apple_protect_pager
+# transparently decrypts registered cryptid=1 pages per page on page-in, letting unmodified App Store binaries
+# execute from RAM while the on-disk ciphertext, signature and entitlements stay intact. Keys are registered by
+# root through /dev/oneios_fp ioctls; read-only counters are at sysctl kern.oneios_fp_stats. On by default
+# (oneios-fp-pager=0 disables the text_crypter_create hook; the control device and sysctl stay available either
+# way) -- no tagged release before its S24 Ultra A/B boot. Pairs with 0139 (vm_apple_protect decrypt failure ->
+# KERN_MEMORY_ERROR for a clean SIGBUS instead of an infinite retry).
+#
+# As with 0118, the strong oneios_fairplay_pager_init() lives in the compiled archive (fairplay-pager/); this
+# patch adds only the weak stub and the oneios_board_late_start call so the kernel links and runs the hook
+# before the first user process, whether or not the archive is included. The gate (oneios-fp-pager) and all
+# device/ioctl privilege checks are evaluated inside the archive, before any registry or crypto work.
+# Orchestrator build wiring (outside kernel/patches/oneios-hosted/): see docs/research/stream-D-notes.md.
+# README.md, "0138".
+diff --git a/osfmk/arm64/oneios_host.c b/osfmk/arm64/oneios_host.c
+--- a/osfmk/arm64/oneios_host.c
++++ b/osfmk/arm64/oneios_host.c
+@@ -70,7 +70,17 @@ oneios_fairplay_start(void)
+ __attribute__((weak)) void
+ oneios_fairplay_start(void)
+ {
+ }
+ 
++/*
++ * FairPlay pager (0138-fairplay-pager.patch): the strong oneios_fairplay_pager_init() is in the compiled
++ * fairplay-pager/ archive (FairPlayPager.c). This weak stub keeps the kernel linking when the archive is
++ * left out. Weak, as the other hosted board hooks.
++ */
++__attribute__((weak)) void
++oneios_fairplay_pager_init(void)
++{
++}
++
+ /*
+  * The key store (0022-keystore.patch): the phone has no Secure Enclave and AppleSEPKeyStore is left out of the
+@@ -142,5 +142,7 @@ oneios_board_late_start
+ 	oneios_gpu3d_start();
+ 	/* before the first user process: fairplayd looks the FairPlayIOKit service up when it starts */
+ 	oneios_fairplay_start();
++	/* before the first user process: install the in-kernel FairPlay pager text_crypter_create hook */
++	oneios_fairplay_pager_init();
+ 	/* before the first user process: launchd looks the AppleKeyStore service up in its early boot tasks */
+ 	oneios_keystore_start();

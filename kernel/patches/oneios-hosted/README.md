@@ -3261,3 +3261,70 @@ exercised the patched function with mocked PM and platform calls, including a st
 For phone validation, stage the rebuilt `kernel.kc` and `kernel.kc.hashes` with `oneios-tool phone manifest DIR --stage`.
 After the final unmount, check for `reason 0, code 0` and `exit 0` on power-off. A guest restart outside a return
 request should log `reason 1, code 0` and `the guest asked for a restart: starting again`.
+
+## AppleAuthStore integration: 0136-0139 + fairplay-pager/ (2026-12-25)
+
+Four separate hosted patches (adapted from UniXNU/AppleAuthStore@`ceacc01`, MPL-2.0 for the XNU patches, MIT for
+the pager) that let unmodified Apple ID / store / iCloud / APNs daemons and ad-hoc re-signed App Store binaries
+run beside OneiOS's own `sapd` and the FairPlayIOKit bridge (0118). Each ships **on by default** with a
+documented off switch. **Host-tested only (`git apply --check`, `kernel/tests/host.sh`,
+`.github/scripts/check-invariants.sh`); not yet phone-booted.** No tagged release before an S24 Ultra A/B boot.
+
+## 0136-auth-store-amfi-inject.patch (2026-12-25)
+
+Complements 0124. 0124 already injects `libhakios-mescal.dylib` / `liboneios-appleid.dylib` into its own
+daemon/app list and marks those images get-task-allow so `dyld` honours the insert. 0136 adds the two pieces
+0124 lacks, both additive and gated `oneios-auth-compat=` / `oneios-store-compat=` (default on):
+
+- **`security/mac_base.c` (after 0129):** an AMFI `__mac_syscall("AMFI", call 90)` allowlist. `dyld` asks AMFI
+  whether an inserted library is permitted for a platform binary; for exactly the gated,
+  code-signing-identity-matched Apple daemons (the full auth + store identity set, `com.apple.cdpd`,
+  `com.apple.cloudd`, `com.apple.apsd` among them) 0136 ORs the insertion-allowed policy bits (`0xbf`) into the
+  reply. `CS_PLATFORM_BINARY` and the signature are untouched. Both boot-arg kill-switches are read **first**, so
+  the code-signature blob (`csproc_get_blob`) is never fetched or dereferenced when both are off (CLAUDE.md guard
+  rule).
+- **`bsd/kern/kern_exec.c` (after 0124):** adds
+  `DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-appleid.dylib` for the auth/store/cdpd/cloudd/apsd
+  daemon leaf names 0124's lists omit (`cdpd`, `cloudd`, `apsd`, `identityservicesd`, `fileproviderd`,
+  `installd`, `passd`, `nehelper`, `Passwords`, the setup-flow apps, ...), reusing 0124's `oneios_exec_leaf()`
+  and `ONEIOS_APPLEID_INJECT_ENV`. The leaf set is disjoint from 0124's, so no daemon is injected twice. The gate
+  is evaluated before any `imgp` field is read.
+
+Allowlists OneiOS's **split** dylibs (`liboneios-appleid.dylib`), never AppleAuthStore's combined
+`libunixnu_apple_auth_store.dylib`.
+
+## 0137-csops-entitlements-teamid.patch (2026-12-25)
+
+Serves `CS_OPS_ENTITLEMENTS_BLOB` and `CS_OPS_TEAMID` from the validated embedded XML entitlements
+(`bsd/kern/kern_proc.c`) when AMFI does not populate `csb_os_entitlements` / `cd_teamid` on ad-hoc re-signed
+user application bundles. Entirely additive under `#if XNU_HOSTED`: stock (non-hosted) `csops` behaviour is
+byte-for-byte unchanged, and `CS_PLATFORM_BINARY` is never overridden. The team id is taken from
+`com.apple.developer.team-identifier`, else the prefix of `application-identifier` before the first `.`. Every
+embedded-blob dereference is guarded by an explicit NULL / length check before the pointer is read (the
+entitlements length is validated against the `CS_GenericBlob` header, the XML scan is bounded by `end`).
+
+## 0138-fairplay-pager.patch + fairplay-pager/ (2026-12-25)
+
+The in-kernel FairPlay pager driver (`kernel/patches/oneios-hosted/fairplay-pager/`, vendored MIT from
+AppleAuthStore `kernel-pager/FairPlayPager.c` + `FairPlayPagerCore.h`, renamed `unixnu`->`oneios`). It hooks
+`text_crypter_create` so `apple_protect_pager` transparently decrypts registered `cryptid=1` pages per page on
+page-in, letting unmodified App Store binaries execute from RAM while the on-disk ciphertext,
+`LC_ENCRYPTION_INFO_64.cryptid=1`, signature and entitlements stay intact. Keys are registered by root through
+`/dev/oneios_fp` ioctls (`ONEIOS_FP_IOC_{REGISTER,UNREGISTER,FLUSH_ALL,GET_STATS}`, `copyin` outside the rwlock,
+work keys wiped); read-only counters are at `sysctl kern.oneios_fp_stats`. The hot path is lock-free, 0-alloc,
+0-printf, pure-integer AES-128 + MD5 + AES-128-CBC.
+
+**On by default** in this branch: `oneios-fp-pager` defaults to 1 and installs the `text_crypter_create` hook;
+`oneios-fp-pager=0` disables the hook (the control device and sysctl stay available either way). As with 0118
+the strong `oneios_fairplay_pager_init()` lives in the compiled `fairplay-pager/` archive; 0138 adds only the
+weak stub and the `oneios_board_late_start` call, so the kernel links and runs the hook before the first user
+process whether or not the archive is included. The gate and all device/ioctl privilege checks run inside the
+archive, before any registry or crypto work. Orchestrator build wiring (archive compile/link, outside
+`kernel/patches/oneios-hosted/`) is listed in `docs/research/stream-D-notes.md`.
+
+## 0139-vm-apple-protect-decrypt-err.patch (2026-12-25)
+
+Pairs with 0138. On a FairPlay pager decrypt failure, `osfmk/vm/vm_apple_protect.c` honors `KERN_MEMORY_ERROR`
+as a fatal fault (clean SIGBUS) instead of the stock `KERN_ABORTED`, which XNU retries forever -- an unkillable
+spin on a `cryptid=1` page that cannot be decrypted. Guarded by `#if XNU_HOSTED`; any other failure keeps the
+stock `KERN_ABORTED`, and stock (non-hosted) behaviour is unchanged.
