@@ -13,7 +13,8 @@ use std::io::{self, Read, Write};
 /// pool, DEC_MSG_*). xnuhost and the helper ship together; a HELLO of another version is refused.
 pub const ENC_LINK_VERSION: u32 = 3;
 
-/// helper -> device at start: a = ENC_LINK_VERSION
+/// helper -> device at start: a = ENC_LINK_VERSION, b = the Android media services registered when it started
+/// ([`MEDIA_SERVICES`] bits), c = the ones it could ask about (0: none asked: an older helper, the stand-in, a host)
 pub const ENC_MSG_HELLO: u32 = 1;
 /// device -> helper: a = codec FourCC, b = width, c = height, payload = the input FourCC (u32 LE: NV12 or P010)
 pub const ENC_MSG_OPEN: u32 = 2;
@@ -160,6 +161,24 @@ impl EncMsg {
     }
 }
 
+/// The Android media services MediaCodec's open may wait for (issue #551: in takeover, with system_server stopped,
+/// `AMediaCodec_createCodecByName` waited in nanosleep until the helper was killed; libbinder's `getService` sleeps
+/// in 1 s steps for up to 5 s for a service that is not registered). Each one's bit in the HELLO's b and c, and its
+/// name; the helper asks servicemanager once at its start (`AServiceManager_checkService`, never waits).
+pub const MEDIA_SERVICES: [(u32, &str); 4] = [
+    (MEDIA_SVC_RESOURCE_MANAGER, "media.resource_manager"),
+    (1 << 1, "media.player"),
+    (1 << 2, "media.metrics"),
+    (1 << 3, "android.hardware.media.c2.IComponentStore/software"),
+];
+/// media.resource_manager's bit (MediaCodec's constructor asks it for every codec it creates).
+pub const MEDIA_SVC_RESOURCE_MANAGER: u32 = 1 << 0;
+
+/// The services of [`MEDIA_SERVICES`] asked about (`checked`) and not registered (not in `present`).
+pub fn missing_media_services(present: u32, checked: u32) -> Vec<&'static str> {
+    MEDIA_SERVICES.iter().filter(|(bit, _)| checked & bit != 0 && present & bit == 0).map(|(_, name)| *name).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +209,14 @@ mod tests {
             (MEDIA_PIXFMT_P010, EncoderConfig::default())
         );
         assert_eq!(EncOpenPayload::decode(&[]), (MEDIA_PIXFMT_NV12, EncoderConfig::default()));
+    }
+
+    #[test]
+    fn missing_media_services_are_the_checked_absent_ones() {
+        assert!(missing_media_services(0, 0).is_empty(), "nothing asked: nothing said missing");
+        let all = MEDIA_SERVICES.iter().fold(0, |m, (bit, _)| m | bit);
+        assert!(missing_media_services(all, all).is_empty());
+        assert_eq!(missing_media_services(all & !MEDIA_SVC_RESOURCE_MANAGER, all), ["media.resource_manager"]);
+        assert_eq!(missing_media_services(0, 1 << 1), ["media.player"], "only the ones asked about");
     }
 }

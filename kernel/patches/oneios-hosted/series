@@ -762,3 +762,28 @@
 # Complete hosted power-off and restart after root-domain shutdown notifications and PM quiescence.
 # Keep the shutdown watchdog and panic paths intact (Galaxy S26 Ultra, #459).
 0135-hosted-halt-restart.patch
+# AppleAuthStore integration (2026-12-25, adapted from UniXNU/AppleAuthStore@ceacc01). Four separate hosted
+# patches that let unmodified Apple ID / store / iCloud / APNs daemons and ad-hoc re-signed App Store binaries
+# run beside OneiOS's own sapd. Each ships on by default with a documented off switch.
+#
+# 0136 complements 0124: an AMFI __mac_syscall(#90) dyld-insertion allowlist (security/mac_base.c, after 0129)
+# plus DYLD_INSERT_LIBRARIES=liboneios-appleid.dylib (bsd/kern/kern_exec.c, after 0124) for the auth/store/cdpd/
+# cloudd/apsd daemons 0124's leaf lists omit. Gated oneios-auth-compat= / oneios-store-compat= (default on);
+# both gates are read before the code-signature blob or the image strings are dereferenced. README.md, "0136".
+0136-auth-store-amfi-inject.patch
+# 0137 serves CS_OPS_ENTITLEMENTS_BLOB and CS_OPS_TEAMID from validated embedded XML entitlements (bsd/kern/
+# kern_proc.c) when AMFI leaves csb_os_entitlements / cd_teamid empty on ad-hoc re-signed user apps. Additive
+# under #if XNU_HOSTED (stock csops unchanged); CS_PLATFORM_BINARY is never overridden; every embedded-blob read
+# is NULL/length-guarded. README.md, "0137".
+0137-csops-entitlements-teamid.patch
+# 0138 installs the in-kernel FairPlay pager (kernel/patches/oneios-hosted/fairplay-pager/, vendored MIT): hooks
+# text_crypter_create so apple_protect_pager decrypts registered cryptid=1 pages per page on page-in. Keys are
+# registered by root via /dev/oneios_fp ioctls; counters at sysctl kern.oneios_fp_stats. On by default
+# (oneios-fp-pager=0 disables the hook). The strong init is in the compiled archive; this patch adds only the
+# weak stub + the oneios_board_late_start call (as 0118). No tagged release before its S24 Ultra A/B boot.
+# README.md, "0138".
+0138-fairplay-pager.patch
+# 0139 (pairs with 0138): on a FairPlay pager decrypt failure, vm_apple_protect.c honors KERN_MEMORY_ERROR as a
+# fatal fault (clean SIGBUS) instead of the stock KERN_ABORTED infinite retry loop on an undecryptable cryptid=1
+# page. Stock (non-hosted) behaviour is unchanged. README.md, "0139".
+0139-vm-apple-protect-decrypt-err.patch

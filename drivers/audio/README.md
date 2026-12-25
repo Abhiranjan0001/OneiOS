@@ -139,3 +139,39 @@ Check for distinct waveforms, audible playback and no carryover between clips.
 Check `microphone open` for the actual route, `opened and started in N ms` before STOP, a nonzero `mic PCM peak`
 while speaking and positive `frames to iOS` in `ikernel: mic: recording ended`. The HAL's input support and
 open time still need device verification.
+
+### The started input runs on after STOP (#483, #484; host-tested only)
+
+On 0.1.114 the Fold5 and the S26 Ultra opened the prepared input at once, but its `requestStart` took
+5.0-5.2 s at every recording (`microphone open: ...` printed at the START, `opened and started in 5020 ms`
+5 s later). A 3.9 s front clip got no sound, and each video lost its first 5 s. Why Android's start waits that
+long with system_server stopped is not proven; no logcat of a recording exists yet.
+
+A native `AU_STOP` now keeps the started stream running for `ONEIOS_AUDIO_MIC_LINGER_S` (default 60 s,
+range 0-600, `0` restores stop-and-park). The reader reads at the hardware's pace and drops the periods. A
+START within that time turns sending back on with the new recording number: no open and no `requestStart`. A
+start that returns after the guest's STOP is kept running the same way, so the next attempt has sound at once.
+After the linger the stream is stopped and parked, as a plain STOP did before. The way back closes it. The
+first recording of a session still waits for Android's start.
+
+Lines: `microphone stopped by the guest: ...` and `kept running for up to N s for the next START`; at the
+next START `started on the running stream in 0 ms (it ran N s since the last STOP: no open, no requestStart)`;
+at the end `kept running N s after the guest's STOP with no START: stopped and parked for reuse`. The helper's
+`ready:` line gives the value. Tests: `cargo test --locked -p onebridges --lib audio::test_audio_helper::mic_native_`.
+
+## Takeover speaker: the open off the helper's loop and its retries (#551; host-tested only)
+
+On Android 13-17 takeover hosts other than the S928B (#517, #486, #503, #524), the native speaker's AAudio open
+waited 30 s to minutes and then failed with `AAUDIO_ERROR_NO_SERVICE` (or `DISCONNECTED`, then `NO_SERVICE`). It
+ran on `oneios-audio`'s only receive loop, so the socket filled and xnuhost rejected every period
+(`110528 frames queued, 1258816 rejected` on the Nubia). Nothing opened the speaker again afterwards.
+
+Now the helper logs `oneios-audio: audio services: media.audio_flinger ..., media.audio_policy ..., media.aaudio ...`
+at its start (`AServiceManager_checkService`, which never waits). The speaker opens on its own `audio-open` thread.
+The loop waits up to `ONEIOS_AUDIO_OPEN_WAIT_MS` (default 500 ms), then goes on reading periods. It keeps the
+newest 250 ms for the stream and takes the stream when the open returns. A `NO_SERVICE`, `DISCONNECTED` or
+`TIMEOUT` failure is tried again after 0.5 s, doubling to 30 s, and only once `media.audio_flinger` and
+`media.audio_policy` are registered. MMAP is skipped while `media.aaudio` is missing. Periods without a stream,
+and xnuhost's rejected periods, are counted in one line per 10 s instead of one per packet. The microphone's
+linger (`ONEIOS_AUDIO_MIC_LINGER_S`) is unchanged. `docs/hardware.md` section 6, "Takeover speaker: AAudio
+NO_SERVICE, periods rejected", has the lines and the tests.

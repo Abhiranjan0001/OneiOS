@@ -55,6 +55,11 @@ libc = "0.2"
 anyhow = "1"
 url = "2"
 
+[build-dependencies]
+# Compiles the vendored Absinthe/NAC engine (corefp/absinthe_nac.c) and the
+# Unicorn vtable shim (corefp/nac_uc_api.c). Already in the lockfile via ring.
+cc = "1"
+
 [dev-dependencies]
 
 [profile.release]

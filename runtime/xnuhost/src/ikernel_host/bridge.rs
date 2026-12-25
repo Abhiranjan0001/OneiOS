@@ -29,7 +29,7 @@ use super::brightness_link::BrightnessServer;
 use super::bt_link::BtServer;
 use super::camera_link::{CameraServer, SharedCamera};
 use super::carplay_link::{CarPlayConfig, CarPlayServer};
-use super::cell_link::CellLink;
+use super::cell_link::{CellLink, DataOptions};
 use super::childlog::Event;
 use super::codec_link::{CodecConfig, CodecServer};
 use super::control_link::{BridgeState, Bridges, ControlReporter};
@@ -384,7 +384,12 @@ impl Bridge {
                 NetUplink::start(&self.paths.scratch, root_parent, self.paths.s24_ultra);
         }
         if self.paths.cell_iradio {
-            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start();
+            // The uplink (just started) replans when the link's own bearer comes up (report 68: cell=[down]).
+            let notifier =
+                self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(NetUplink::cell_notifier);
+            let env = std::env::var("ONEIOS_CELL_DATA").ok();
+            let data = DataOptions::new(self.paths.baseband_enabled, env.as_deref(), notifier);
+            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start(data);
         }
         let boost = KgslBoost::start(self.paths.gpu_level, self.paths.gpu_anim_hold_ms);
         if let (Some(k), Some(control)) = (&boost, &self.control) {

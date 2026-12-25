@@ -435,8 +435,13 @@ end_of() { # <xnuhost pid>
 # where the cgroup has the memory controller. One line each, into return.log.
 death_notes() { # <xnuhost pid>
     _say() { echo "$(date '+%F %T') watcher: after xnuhost's end: $*"; }
-    _k=$($TMO dmesg 2>/dev/null | grep -i -E "out of memory|oom-kill|oom_reaper|killed process|lowmemorykiller|xnuhost|ikernel-gpuhost|[^0-9]$1[^0-9]" | tail -n 6 | cut -c1-300)
-    if [ -n "$_k" ]; then echo "$_k" | while IFS= read -r _l; do _say "kernel: $_l"; done; else _say "kernel: no OOM kill and no line of ikernel-gpuhost, xnuhost or pid $1 in dmesg"; fi
+    # The killers' lines first, on their own: the session's own lines (binder's "returned -11" as xnuhost's pid ends)
+    # come after them and once took all six places, hiding the line that said who killed the GPU host (#551).
+    _d=$($TMO dmesg 2>/dev/null)
+    _k=$(printf '%s\n' "$_d" | grep -i -E "out of memory|oom-kill|oom_reaper|killed process|lowmemorykiller" | tail -n 6 | cut -c1-300)
+    if [ -n "$_k" ]; then echo "$_k" | while IFS= read -r _l; do _say "kernel: $_l"; done; else _say "kernel: no OOM kill in dmesg"; fi
+    _k=$(printf '%s\n' "$_d" | grep -E "xnuhost|ikernel-gpuhos|[^0-9]$1[^0-9]" | grep -v -E "binder: .* returned -11" | tail -n 4 | cut -c1-300)
+    if [ -n "$_k" ]; then echo "$_k" | while IFS= read -r _l; do _say "kernel: $_l"; done; else _say "kernel: no line of ikernel-gpuhost, xnuhost or pid $1 in dmesg"; fi
     _l=$($TMO logcat -d -b main,system,events -s lowmemorykiller killinfo 2>/dev/null | grep -E "xnuhost|ikernel-gpuhost|[^0-9]$1[^0-9]" | tail -n 3 | cut -c1-300)
     if [ -n "$_l" ]; then echo "$_l" | while IFS= read -r _x; do _say "lmkd: $_x"; done; else _say "lmkd: no kill of ikernel-gpuhost, xnuhost or pid $1 in logcat"; fi
     _l=$($TMO logcat -d -b main,system,crash --pid="$1" 2>/dev/null | tail -n 4 | cut -c1-300)
@@ -849,6 +854,18 @@ engine_select() {
         xnu|ikernel|gunyah) ;;
         *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu, ikernel or gunyah" ;;
     esac
+    # No engine= from the app or xnuhost.conf: iKernel on every phone (owner decision 2026-12-25, #529), when the
+    # staged runtime has bin/ikernel and the image is not the A56's iOS 16.5 (20F66). An explicit engine=xnu (or the
+    # app's pick) always wins; Gunyah stays an explicit opt-in.
+    if [ "$ENGINE_FROM" = default ] && [ "$AUTOMATIC" != 1 ]; then
+        if [ "${I_BUILD:-}" = 20F66 ]; then
+            ENGINE_FROM="default (iOS 16.5 image: xnu)"
+        elif [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ]; then
+            ENGINE=ikernel ENGINE_FROM="default (iKernel on every phone; set engine=xnu to keep Hosted XNU)"
+        else
+            ENGINE_FROM="default (the staged runtime ${R_VERSION:-?} has no bin/ikernel: xnu)"
+        fi
+    fi
     if [ "$AUTOMATIC" = 1 ]; then
         if [ "$ENGINE_FROM" = default ]; then
             ENGINE=ikernel ENGINE_FROM="automatic profile"
@@ -1722,6 +1739,12 @@ case "$MODE" in
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         soc_verify_boot_clocks || exit 1
         echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
+        exit 0 ;;
+    --death-notes)
+        # The tests' way in (test-return-failsafes.sh, with a stand-in dmesg and logcat): what the watcher writes
+        # after xnuhost's end, for the pid given.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        death_notes "$2"
         exit 0 ;;
     --usb-save)
         # The tests' way in (against a fake phone): the step the session takes at its baseline.

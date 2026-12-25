@@ -675,6 +675,11 @@ EOF
   "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_compat_logic.c -o "$t/test_compat_logic" ||
     fail "compat logic: build"
   "$t/test_compat_logic" || fail "compat logic: tests"
+  # Vendored injected-compat policy helpers (launchd disabled.plist XML/bplist parser, FairPlay IOKit
+  # tri-state classifier, process role classifiers, loopback main-thread/backoff policy).
+  "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_compat_policy.c -o "$t/test_compat_policy" ||
+    fail "compat policy: build"
+  "$t/test_compat_policy" || fail "compat policy: tests"
   rm -rf "$t"
 fi
 ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, scopes get-task-allow, and supports opt-in Apple ID/activation/location compat shims"

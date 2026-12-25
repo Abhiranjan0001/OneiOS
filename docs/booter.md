@@ -2326,7 +2326,9 @@ and any change that would break one goes on the board first:
   opt-out via `session-mode=hosted`) grabs the native touchscreen `sec_touchscreen` alone (2.9d); a key device is never
   grabbed in any mode;
 - no thread in a realtime class or above nice -10 (affinity and uclamp only);
-- nothing leaves the mount namespace or the session's cgroup; no change to `oom_score_adj`; no signal to a
+- nothing leaves the mount namespace or the session's cgroup; no change to `oom_score_adj` (one
+  exception, engine=ikernel: iOS's process tree is raised to 800, never lowered, so the OOM killer takes it before
+  the GPU host, 2.10 step 4); no signal to a
   process that is not xnuhost's own (the factory kills only its own process group);
 - nothing under `/sys/power`, no `reboot(2)`, no `sys.powerctl`: a guest's "back to One UI" is `XH_HALT_RETURN`;
 - nothing that needs a clean exit: every helper is a child inside the cgroup and dies with it.
@@ -2419,6 +2421,11 @@ An automatic profile selects a similar reference row from the host table (for ex
 including refresh/interface suffixes such as `1080x2340x120xvi`, `1260x2800x60cmd`, and `1080x2340120hs` or the base
 row's fallback, `sensors-hz=20`, and `ram-session-reserve=2048M`) and never inherits `takeover: true`, `gpu=2d`,
 `clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps.
+With `hw-backend-display=treble`, `drm_init` opens the first `/dev/dri/card0..7` with a connected built-in panel (the
+Exynos Xclipse layout: `sgpu` on `card0` with no connectors, `exynos-drm` with `DSI-1` on `card1`; Galaxy A57,
+#498/#551). If the opened card has no usable connector, its one error line is `display: no connected KMS connector on
+<card> (driver <name>, N connector(s): <id> <type>-<n> <reason> (<modes> modes), ...)`, or `0 connectors: a GPU-only
+card`.
 The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, runs a read-only
 `ikernel-gpuhost --check-metal` preflight probe BEFORE stopping Android (refusing GPUs below the Vulkan 1.3 /
 `metal2vulkan` floor such as Mali-G52/G57/G68 while One UI is still running), records `control/base/require-metal`,
@@ -2868,6 +2875,10 @@ On the Galaxy S26 Ultra, the native control link accepts an optional string `req
 for a decoded request. The [companion app](../userland/OneiOSApp/README.md) uses that ID to
 ignore replies from earlier updates.
 
+The native control link accepts `touch_rotate.request` (`action: touch_rotate`, `degrees` 0, 90, 180 or 270,
+optional `request_id`; issue #520) in an iOS touch session: xnuhost turns the session's touch to that angle at once
+and saves `touch-rotate=N` in the separate `config/xnuhost.conf`, then writes `touch_rotate.response.json` (`ok`,
+`degrees`, `saved`, `message`, echoed `request_id`). `telemetry.json` publishes `touch_rotate` (`available`, `degrees`).
 The native control link also accepts `pen_button.request` (`action: pen_button`, required `mapping`
 one of `none`, `action_button`, `media_play_pause`, `media_next`, `media_previous`, `volume_up`,
 `volume_down`, `mute`, optional `request_id`) and writes `pen_button.response.json` (`ok`, `mapping`,
@@ -2901,7 +2912,7 @@ an older dispatch source leaves the replacement subscribed. See the
 [Boot 45 playback investigation](port-handoff/boot45-playback.md) for validation,
 remaining limits and the stopped-root file test.
 
-`engine=xnu|ikernel` (default `xnu`; `--mode ikernel` is the same as `--set engine=ikernel` and keeps `mode=takeover`,
+`engine=xnu|ikernel` (xnuhost's own default `xnu`; the OneOS switch, `oneios_switch.sh`, picks `ikernel` on every phone when neither the app nor an `xnuhost.conf` names an engine and the staged runtime has `bin/ikernel` (not for the A56's iOS 16.5 `20F66` image; owner decision 2026-12-25, #529), so set `engine=xnu` to keep Hosted XNU; `--mode ikernel` is the same as `--set engine=ikernel` and keeps `mode=takeover`,
 the OneOS session; `runtime=` stays the runtime folder) chooses what runs iOS. With `ikernel`, xnuhost starts the
 ikernel executable (a separate GPL program, `runtime/ikernel`) as an ordinary child and is its driver bridge and
 session supervisor (`runtime/xnuhost/src/ikernel_host/`, design in `docs/native-runtime.md`). Nothing of the hosted
@@ -2976,7 +2987,11 @@ machine runs):
    writes stdout and stderr to a pipe that a thread copies into `xnuhost.log` (`ikernel: started, pid N`, then
    the child's lines). Each child gets `PR_SET_PDEATHSIG` SIGKILL and
    the realtime limits (`RLIMIT_RTPRIO` 40 or 0, `RLIMIT_RTTIME` 200 ms / 1 s, `RLIMIT_NICE` -8, `CAP_SYS_NICE`
-   dropped). Same namespace, cgroup, OOM score as xnuhost.
+   dropped). Same namespace and cgroup as xnuhost. The GPU host keeps xnuhost's OOM score (`oom_score_adj` 500);
+   ikernel, and so every iOS process, starts at `oom_score_adj` 800 or higher (`ikernel-features` `guest-oom-first`,
+   on by default, `-guest-oom-first` off; only ever raised, #551): when the host runs out of memory the kernel's OOM
+   killer takes an iOS process, which iOS survives as a jetsam kill, before the GPU host, whose end ends the session.
+   xnuhost logs `ikernel: OOM order: iOS's processes oom_score_adj at least 800, ...` at the start.
 5. The main thread is the return guard: SCHED_FIFO 50 (`SCHED_RESET_ON_FORK`) when the band is granted, else CFS, and
    blocks in one poll on the signalfd and a timerfd.
 6. When launchd exits, xnuhost returns 0 for a clean exit and 4 otherwise. The first stop signal sends SIGTERM
@@ -2984,9 +2999,13 @@ machine runs):
    In an accelerated session, losing the GPU host while launchd is running also ends the session, even if the host
    exits with status 0. Software frames cannot restore the guest's Metal connections. The supervisor logs
    `ikernel: gpu-host (pid N) ended (signal 9): returning to One UI` for a SIGKILL, stops the bridges and returns
-   exit 4 through the normal One UI recovery path. A requested stop or launchd exit in the same batch takes
-   precedence. Sessions started without a GPU host are unaffected. After the wait, xnuhost kills and reaps remaining
-   descendants, logs `ikernel: end: N process(es) killed, exit C` and releases the panel.
+   exit 4 through the normal One UI recovery path. For a SIGKILL end of the GPU host or launchd it reads the kernel's
+   log (`/dev/kmsg`) once and logs who sent it: `ikernel: gpu-host (pid N) SIGKILL: by the kernel's OOM killer: Out
+   of memory: Killed process N ...` or `... SIGKILL: no OOM-killer line names it in the kernel's log, so not the
+   kernel's OOM killer ...`, with the host's MemAvailable, swap and `full` memory pressure (#551; `killer.rs`).
+   A requested stop or launchd exit in the same batch takes precedence. Sessions started without a GPU host are
+   unaffected. After the wait, xnuhost kills and reaps remaining descendants, logs
+   `ikernel: end: N process(es) killed, exit C` and releases the panel.
 
    Android GPU hosts also register a memory PSI trigger (100 ms of some stalls over two seconds).
    On a notification the worker rechecks MemAvailable. Below 12% of MemTotal, the first iKernel jetsam
@@ -3036,8 +3055,13 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   still reach One UI's switch readers). The touchscreen's report buffer is allocated once when it opens.
   Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
   stamp) and one `IDTC` per slot that changed (finger = slot, x and y 0..1 from the axis ranges); after SYN_DROPPED
-  the slots are read again (EVIOCGMTSLOTS) and the difference sent. Volume up/down and power: `IDKY` (consumer page
-  0xe9, 0xea, 0x30), no autorepeat. Lines: `ikernel: input PATH "NAME" touch|keys, not grabbed`.
+  the slots are read again (EVIOCGMTSLOTS) and the difference sent. A touchscreen without `ABS_MT_SLOT` is read as
+  protocol A (contacts ended by SYN_MT_REPORT, matched to slots by tracking id, an unlisted contact lifts; after
+  SYN_DROPPED the cut frame is dropped and the next full frame decides; #509). Volume up/down and power: `IDKY`
+  (consumer page 0xe9, 0xea, 0x30), no autorepeat. Lines: `ikernel: input PATH "NAME" touch (x .., y .., MT protocol
+  A|B ...)|keys, not grabbed`, `ikernel: input: touch rotate N deg (...); Android's own mapping: ...` (the
+  `touch-rotate` angle and the `.idc` `touch.orientation`, read only) and once `ikernel: input: first touch frame
+  from PATH sent to iOS`.
   After sending power-down on a lit screen, the reader requests a bounded GPU and UI boost for
   the lock animation. A power press or accepted double tap from AOD requests the ordinary wake
   hold. Full display-off cancels the hold and defers boosting to panel wake. See the
@@ -3570,6 +3594,7 @@ waits for an A/B boot: none of them was booted on a phone yet. xnuhost passes th
 | `tsd-reads` | The shared cache's reads of the thread pointer take it from iKernel's own thread record through a stub, not from x18, which some callers use as a scratch register. Which instructions are reads is in `idroid-tsd-ADDRESS` beside the cache, written by `oneios-fwprep` when it prepares the cache; a root installed before has no index, and there libSystem and the Objective-C runtime are searched instead | #3605 |
 | `export-remap` | Memory that `mach_vm_remap` gives a second address moves into a file that a memory entry can name later. Without it such memory stays in a memory file of the process, and an entry made of it separates the two addresses | #2977 |
 | `frame-hint` | Performance hint sessions for the GPU host's and iOS's frame threads (compositor render/swap threads, SpringBoard and app main threads) against three quarters of the refresh period, via Android's `performance_hint` service or directly through the vendor's `IPower/default` HAL when `system_server` is stopped. Sessions close on `SIGHUP` when return to One UI starts and on `SIGTERM`. Without it `xnuhost` passes `--no-frame-hint` to `ikernel-gpuhost` and iKernel sends no `FRAME_THREAD` | #3081, #3623 |
+| `guest-oom-first` | ikernel, and so every iOS process, starts at `oom_score_adj` 800 (only ever raised); the GPU host and xnuhost keep the session's 500. When the host runs out of memory the kernel's OOM killer takes an iOS process (survived as a jetsam kill) before the GPU host, whose end ends the session (S23 Ultra, #527, #531, #551). Host-tested only | OneiOS |
 
 During continuous contact with a confirmed interactive GPU floor, the
 native KGSL watchdog skips redundant `touch_wake` writes when both input

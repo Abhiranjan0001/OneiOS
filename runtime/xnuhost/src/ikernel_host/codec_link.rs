@@ -52,6 +52,12 @@
 //! | `MSG_ENC_CODED` (0x91) | host -> guest | `pts_us: i64`, `flags: u32` (`bit 0 = key`, `bit 1 = eos`), Annex-B bytes |
 //! | `MSG_ENC_EOS` (0x92) | host -> guest | empty |
 //! | `MSG_ENC_ERROR` (0x93) | host -> guest | `error: i32` |
+//!
+//! Refused encoder opens (issue #551): the backend says why it refused ([`Refusal`]). A configuration (codec, input
+//! format, size) it refused or hung in is remembered for the link's life and the same open is answered at once, without
+//! asking the backend (no helper started, no 2.5 s wait); after the helper's give-up (it hung twice) every encoder open
+//! is answered at once with `ERR_NO_ENCODER`. Each refusal is said once; the opens answered at once are counted and
+//! said in one line at the 60 s report and at the link's end (a guest asked 137 times in 5.6 s on a POCO F7).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
@@ -64,7 +70,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use oneencoder::backend::{Backend, BitrateMode, EncoderConfig, Session};
+use oneencoder::backend::{Backend, BitrateMode, EncoderConfig, Refusal, Session};
 use oneencoder::backend_helper::HelperBackend;
 use oneencoder::backend_stub::StubBackend;
 use oneencoder::decoder::{CapLayout, DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
@@ -687,6 +693,85 @@ struct Loop {
     next_session: u32,
     counters: Arc<Counters>,
     window: (Instant, u32, u32, u32, u64, u32, u32),
+    /// refused encoder opens of this link's life (issue #551)
+    refusals: EncRefusals,
+}
+
+/// An encoder open's configuration as remembered when refused: codec FourCC, input FourCC, width, height.
+type EncKey = (u32, u32, u32, u32);
+
+/// Configurations remembered at most (a guest that asks for ever new sizes cannot grow the map without a bound; past
+/// it a refusal is answered as before, from the backend).
+const MAX_REMEMBERED_REFUSALS: usize = 64;
+
+fn enc_key_text((codec, input, w, h): EncKey) -> String {
+    let samples = if input == MEDIA_PIXFMT_P010 { "P010" } else { "NV12" };
+    format!("{} {w}x{h} ({samples})", codec_name(codec))
+}
+
+/// The refused encoder opens of this link's life (issue #551): what the same open is answered at once, and how many
+/// were, for one counted line instead of one line per open.
+#[derive(Default)]
+struct EncRefusals {
+    /// configurations refused or hung in, and the error they are answered
+    configs: BTreeMap<EncKey, i32>,
+    /// the backend said it is off for the session (the helper's give-up): every open is answered `ERR_NO_ENCODER`
+    off: bool,
+    /// opens answered at once since the last summary line
+    repeats: u32,
+    /// opens answered at once in all
+    total: u32,
+}
+
+impl EncRefusals {
+    /// The answer to an open this link already knows the answer to (counted, no line), None: ask the backend.
+    fn answer(&mut self, key: EncKey) -> Option<i32> {
+        let err = if self.off { ERR_NO_ENCODER } else { *self.configs.get(&key)? };
+        self.repeats += 1;
+        self.total += 1;
+        Some(err)
+    }
+
+    /// A refusal of the backend: remembered when it lasts ([`Refusal::lasting`]); the error to answer. A hung open or
+    /// the give-up answers `ERR_NO_ENCODER` (VideoToolbox keeps its software encoder), a refused configuration
+    /// `ERR_ENCODER_FAILED` as before.
+    fn remember(&mut self, key: EncKey, refusal: Refusal) -> i32 {
+        let err = match refusal {
+            Refusal::Config | Refusal::Busy => ERR_ENCODER_FAILED,
+            Refusal::Hung | Refusal::Off => ERR_NO_ENCODER,
+        };
+        match refusal {
+            Refusal::Off => self.off = true,
+            Refusal::Config | Refusal::Hung
+                if self.configs.len() < MAX_REMEMBERED_REFUSALS || self.configs.contains_key(&key) =>
+            {
+                self.configs.insert(key, err);
+            }
+            _ => {}
+        }
+        err
+    }
+
+    /// The line for the opens answered at once since the last one; None when there were none.
+    fn summary(&mut self) -> Option<String> {
+        if self.repeats == 0 {
+            return None;
+        }
+        let n = std::mem::take(&mut self.repeats);
+        let what = if self.off {
+            "the encoder is off for this session".to_string()
+        } else {
+            let mut names: Vec<String> = self.configs.keys().take(4).map(|k| enc_key_text(*k)).collect();
+            if self.configs.len() > names.len() {
+                names.push(format!("{} more", self.configs.len() - names.len()));
+            }
+            format!("refused: {}", names.join(", "))
+        };
+        Some(format!(
+            "codec: {n} encoder opens answered at once from this session's refusals ({} in all; {what})",
+            self.total
+        ))
+    }
 }
 
 fn eventfd() -> io::Result<OwnedFd> {
@@ -861,6 +946,7 @@ impl CodecServer {
             next_session: 1,
             counters: counters.clone(),
             window: (Instant::now(), 0, 0, 0, 0, 0, 0),
+            refusals: EncRefusals::default(),
         };
         let thread = std::thread::Builder::new().name("xh-codec-link".into()).spawn(move || lp.run()).ok()?;
         Some(CodecServer { wake: wake_fd, stop, thread: Some(thread), path: cfg.socket, counters })
@@ -942,6 +1028,9 @@ impl Loop {
         let ids: Vec<u64> = self.conns.keys().copied().collect();
         for id in ids {
             self.drop_conn(id);
+        }
+        if let Some(line) = self.refusals.summary() {
+            logi!("{line}");
         }
         if let Some(h) = self.helper.take() {
             h.stop();
@@ -1241,19 +1330,34 @@ impl Loop {
         let Some(enc_backend) = self.enc_backend.as_ref() else {
             return (0, ERR_NO_ENCODER, 0);
         };
+        // An open this session already had refused (or the encoder is off): answered at once, counted (issue #551).
+        let key: EncKey = (ENCODER_CODECS[codec], req.input_fourcc, req.width, req.height);
+        if let Some(err) = self.refusals.answer(key) {
+            return (0, err, 0);
+        }
         let cfg = req.encoder_config();
-        let Some(mut encoder) =
-            enc_backend.open_with_config(ENCODER_CODECS[codec], req.input_fourcc, req.width, req.height, &cfg)
-        else {
-            loge!(
-                "codec: the {} encoder refused {} {}x{}",
-                enc_backend.name(),
-                codec_name(ENCODER_CODECS[codec]),
-                req.width,
-                req.height
-            );
-            return (0, ERR_ENCODER_FAILED, 0);
-        };
+        let mut encoder =
+            match enc_backend.open_checked(ENCODER_CODECS[codec], req.input_fourcc, req.width, req.height, &cfg) {
+                Ok(encoder) => encoder,
+                Err(refusal) => {
+                    let err = self.refusals.remember(key, refusal);
+                    let note = enc_backend.refusal_note().map_or(String::new(), |n| format!("; {n}"));
+                    let then = match refusal {
+                        Refusal::Off => ": every encoder open is answered at once now, the repeats counted",
+                        Refusal::Config | Refusal::Hung => {
+                            ": the same open is answered at once now, the repeats counted"
+                        }
+                        Refusal::Busy => "",
+                    };
+                    loge!(
+                        "codec: the {} encoder refused {} ({}){note}{then}",
+                        enc_backend.name(),
+                        enc_key_text(key),
+                        refusal.text()
+                    );
+                    return (0, err, 0);
+                }
+            };
         let waker = self.wake.clone();
         let _ = encoder.wakes(Arc::new(move || wake(&waker)));
         let coding = encoder.coding() as u32;
@@ -1715,6 +1819,9 @@ impl Loop {
         let (at, fed0, pic0, drop0, ..) = self.window;
         if !force && at.elapsed().as_secs() < 60 {
             return;
+        }
+        if let Some(line) = self.refusals.summary() {
+            logi!("{line}");
         }
         let c = &self.counters;
         let (fed, pic, dropped) =
@@ -2273,6 +2380,116 @@ mod tests {
         assert_eq!(srv.counters.encode_sessions.load(Ordering::Relaxed), 2);
         assert_eq!(srv.counters.encode_fed.load(Ordering::Relaxed), 2);
         assert_eq!(srv.counters.encode_coded.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn refusals_are_remembered_answered_at_once_and_counted() {
+        let hevc_p010: EncKey = (MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010, 96, 96);
+        let h264: EncKey = (MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12, 64, 64);
+        let mut r = EncRefusals::default();
+        assert_eq!(r.answer(hevc_p010), None, "nothing known yet: the backend is asked");
+        assert_eq!(r.summary(), None, "no repeats: no line");
+
+        // A busy refusal is not remembered: the next open asks the backend again.
+        assert_eq!(r.remember(hevc_p010, Refusal::Busy), ERR_ENCODER_FAILED);
+        assert_eq!(r.answer(hevc_p010), None);
+
+        // A hung open is remembered, answered ERR_NO_ENCODER at once, counted; another configuration is not.
+        assert_eq!(r.remember(hevc_p010, Refusal::Hung), ERR_NO_ENCODER);
+        for _ in 0..3 {
+            assert_eq!(r.answer(hevc_p010), Some(ERR_NO_ENCODER));
+        }
+        assert_eq!(r.answer(h264), None);
+        assert_eq!(r.remember(h264, Refusal::Config), ERR_ENCODER_FAILED, "a refused configuration: as before");
+        assert_eq!(r.answer(h264), Some(ERR_ENCODER_FAILED));
+        let line = r.summary().expect("repeats: a line");
+        assert!(line.starts_with("codec: 4 encoder opens answered at once from this session's refusals (4 in all;"));
+        assert!(line.contains("HEVC 96x96 (P010)") && line.contains("H.264 64x64 (NV12)"), "{line}");
+        assert_eq!(r.summary(), None, "the count starts again after each line");
+
+        // The give-up: every open, known or not, is answered ERR_NO_ENCODER at once.
+        assert_eq!(r.remember(h264, Refusal::Off), ERR_NO_ENCODER);
+        assert_eq!(r.answer((MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 1920, 1080)), Some(ERR_NO_ENCODER));
+        assert_eq!(r.answer(h264), Some(ERR_NO_ENCODER));
+        let line = r.summary().unwrap();
+        assert!(line.contains("2 encoder opens") && line.contains("(6 in all; the encoder is off for this session)"));
+    }
+
+    #[test]
+    fn remembered_refusals_are_bounded() {
+        let mut r = EncRefusals::default();
+        for w in 0..(MAX_REMEMBERED_REFUSALS as u32 + 10) {
+            r.remember((MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 2 * w + 2, 64), Refusal::Config);
+        }
+        assert_eq!(r.configs.len(), MAX_REMEMBERED_REFUSALS);
+        assert_eq!(r.answer((MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 2, 64)), Some(ERR_ENCODER_FAILED));
+        let past = (MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 2 * MAX_REMEMBERED_REFUSALS as u32 + 2, 64);
+        assert_eq!(r.answer(past), None, "past the bound the backend is asked again");
+    }
+
+    /// Issue #551 end to end over the wire: the backend hangs in an HEVC 96x96 P010 open, then says it is off (the
+    /// helper's give-up). It is asked once per configuration and once for the give-up; the 40 opens after are answered
+    /// at once with ERR_NO_ENCODER, and the log has one line per refusal and one counted line at the link's end.
+    #[test]
+    fn a_hung_encoder_and_its_give_up_are_answered_at_once_and_counted() {
+        struct GivesUp(Arc<AtomicU32>);
+        impl Backend for GivesUp {
+            fn name(&self) -> &'static str {
+                "gives-up-test"
+            }
+            fn open(&self, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Session>> {
+                None
+            }
+            fn open_checked(
+                &self,
+                codec: u32,
+                input: u32,
+                _: u32,
+                _: u32,
+                _: &EncoderConfig,
+            ) -> Result<Box<dyn Session>, Refusal> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(if codec == MEDIA_PIXFMT_HEVC && input == MEDIA_PIXFMT_P010 { Refusal::Hung } else { Refusal::Off })
+            }
+            fn refusal_note(&self) -> Option<String> {
+                Some("not registered when the helper started: media.resource_manager".into())
+            }
+        }
+        let asked = Arc::new(AtomicU32::new(0));
+        let log = xh_core::log::Capture::start();
+        let pool = Arc::new(Pool::create("oneios-codec-test-giveup", 1 << 20).unwrap());
+        let mut server = CodecServer::start_with_backends(
+            CodecConfig { socket: path("giveup"), codecs: 1, ..CodecConfig::default() },
+            pool,
+            Arc::new(ChangingFormat),
+            Some(Arc::new(GivesUp(asked.clone()))),
+            None,
+        )
+        .unwrap();
+        let mut p = Peer::connect(&server.path);
+        p.hello_with_backend("changing-format-test");
+        let hevc_p010 =
+            EncOpenMsg { codec: 1, input_fourcc: MEDIA_PIXFMT_P010, width: 96, height: 96, ..EncOpenMsg::default() };
+        let h264 = EncOpenMsg { codec: 0, input_fourcc: MEDIA_PIXFMT_NV12, width: 64, height: 64, ..hevc_p010 };
+        for _ in 0..20 {
+            assert_eq!(p.open_encode(hevc_p010), (0, ERR_NO_ENCODER, 0));
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "the hung configuration is asked of the backend once");
+        for _ in 0..21 {
+            assert_eq!(p.open_encode(h264), (0, ERR_NO_ENCODER, 0));
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 2, "after the give-up no open reaches the backend");
+        server.stop();
+        let refused: Vec<String> = log.texts().into_iter().filter(|l| l.contains("encoder refused")).collect();
+        assert_eq!(refused.len(), 2, "one line per refusal, not per open: {refused:?}");
+        assert!(refused[0].contains(
+            "the gives-up-test encoder refused HEVC 96x96 (P010) (hung in the open); not registered when the helper \
+             started: media.resource_manager: the same open is answered at once now"
+        ));
+        assert!(refused[1].contains("H.264 64x64 (NV12) (off for this session)"), "{refused:?}");
+        let counted: Vec<String> = log.texts().into_iter().filter(|l| l.contains("answered at once from")).collect();
+        assert_eq!(counted.len(), 1, "{counted:?}");
+        assert!(counted[0].contains("codec: 39 encoder opens answered at once from this session's refusals (39 in all"));
     }
 
     #[test]

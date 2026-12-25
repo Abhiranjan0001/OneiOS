@@ -27,6 +27,8 @@ use super::pen_link::{self, PenButtonAction};
 
 const RUN_DIR: &str = "private/var/oneios/run";
 const REQUEST: &str = "return.request";
+// The OneiOS app's in-place "Restart OneiOS" request (kept distinct from the row-0 "Return to One UI" request).
+const RESTART_REQUEST: &str = "restart.request";
 const ATTEST: &str = "attest.request";
 const ATTEST_REPLY: &str = "attest.response.json";
 const WIFI: &str = "import_wifi.request";
@@ -38,6 +40,8 @@ const PEN_BUTTON: &str = "pen_button.request";
 const PEN_BUTTON_REPLY: &str = "pen_button.response.json";
 /// `orientation.request`: a number, 1..=6 holds that `UIDeviceOrientation`, 0 returns to the sensor (a test tool).
 const ORIENTATION: &str = "orientation.request";
+const TOUCH_ROTATE: &str = "touch_rotate.request";
+const TOUCH_ROTATE_REPLY: &str = "touch_rotate.response.json";
 const RECENT_LINES: usize = 128;
 const LINE_BYTES: usize = 512;
 const REFRESH_MS: i32 = 15_000;
@@ -134,6 +138,18 @@ fn pen_button() -> PenButton {
     PenButton { available: pen_link::button_available(), action: pen_link::button_action().as_str() }
 }
 
+/// The iOS touch angle (`touch-rotate`): available in an iOS touch session, `degrees` the angle in effect.
+#[derive(Clone, Serialize)]
+pub struct TouchRotate {
+    pub available: bool,
+    pub degrees: u32,
+}
+
+fn touch_rotate() -> TouchRotate {
+    let live = super::touch::touch_rotate();
+    TouchRotate { available: live.is_some(), degrees: live.unwrap_or(0) }
+}
+
 #[derive(Clone, Default)]
 pub struct Reports {
     pub display: Display,
@@ -156,6 +172,7 @@ struct Snapshot<'a> {
     bridges: &'a Bridges,
     privacy_display: PrivacyDisplay,
     pen_button: PenButton,
+    touch_rotate: TouchRotate,
 }
 
 #[derive(Serialize)]
@@ -168,6 +185,7 @@ struct SnapshotBody<'a> {
     bridges: &'a Bridges,
     privacy_display: &'a PrivacyDisplay,
     pen_button: &'a PenButton,
+    touch_rotate: &'a TouchRotate,
 }
 
 struct Policy {
@@ -559,6 +577,21 @@ impl ControlLink {
         initial: Reports,
         on_return: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
     ) -> io::Result<Self> {
+        Self::start_with_restart(guest_root, host_root, device, initial, on_return, None)
+    }
+
+    /// Like [`start`](Self::start) but also wires the in-place "Restart OneiOS" request. The restart callback runs
+    /// on the worker and must only enqueue a graceful stop (never `exec` in place); the session owner relaunches
+    /// xnuhost when `ikernel_host::main` returns `EXIT_RESTART` after every guard has dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_restart(
+        guest_root: &Path,
+        host_root: &Path,
+        device: String,
+        initial: Reports,
+        on_return: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
+        on_restart: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
+    ) -> io::Result<Self> {
         let (dir, path, events) = open_and_watch_control_dir(guest_root, true)?;
         // SAFETY: pure descriptor creation with valid flags.
         let wake = owned_fd(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
@@ -576,7 +609,9 @@ impl ControlLink {
         let guest_root = guest_root.to_owned();
         let host_root = host_root.to_owned();
         let worker = thread::Builder::new().name("xh-ik-control".into()).spawn(move || {
-            if let Err(err) = monitor(&guest_root, dir, path, events, &host_root, &device, &worker_state, on_return) {
+            if let Err(err) =
+                monitor(&guest_root, dir, path, events, &host_root, &device, &worker_state, on_return, on_restart)
+            {
                 loge!("ikernel: control: worker stopped: {}", err);
             }
         })?;
@@ -669,6 +704,7 @@ fn open_and_watch_control_dir(guest_root: &Path, clean_stale: bool) -> io::Resul
     if clean_stale {
         for name in [
             REQUEST,
+            RESTART_REQUEST,
             ATTEST,
             ATTEST_REPLY,
             WIFI,
@@ -787,11 +823,13 @@ fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 #[derive(Default)]
 struct Requests {
     returning: bool,
+    restart: bool,
     attest: bool,
     wifi: bool,
     privacy_display: bool,
     pen_button: bool,
     orientation: bool,
+    touch_rotate: bool,
     watch_lost: bool,
 }
 
@@ -942,6 +980,53 @@ fn orientation_request(dir: &Path) -> io::Result<()> {
         Ok(o) if super::sensors::set_orientation_override(o) => Ok(()),
         _ => Err(io::Error::other(format!("not an orientation 0..=6: {:?}", text.trim()))),
     }
+}
+
+/// The OneiOS app's Touch rotation (issue #520): `{"action":"touch_rotate","degrees":N}` turns iOS touch to N (0, 90,
+/// 180 or 270) at once and saves `touch-rotate=N` in the session's config for the next session.
+fn touch_rotate_request(dir: &Path) -> io::Result<()> {
+    let Some(bytes) = read_request(&dir.join(TOUCH_ROTATE))? else { return Ok(()) };
+    #[derive(serde::Deserialize)]
+    struct Action {
+        action: String,
+        degrees: Option<u32>,
+        request_id: Option<String>,
+    }
+    let request = serde_json::from_slice::<Action>(&bytes);
+    let mut reply = match &request {
+        Ok(Action { action, degrees: Some(deg), .. }) if action == "touch_rotate" => {
+            if super::touch::set_touch_rotate(*deg) {
+                let saved = super::touch::save_touch_rotate(*deg);
+                logi!(
+                    "ikernel: control: touch rotate set to {} deg from the OneiOS app ({})",
+                    deg,
+                    match &saved {
+                        Ok(path) => format!("saved as touch-rotate={deg} in {path}"),
+                        Err(e) => format!("not saved: {e}"),
+                    }
+                );
+                json!({
+                    "version": 1,
+                    "ok": true,
+                    "degrees": deg,
+                    "saved": saved.is_ok(),
+                    "message": match &saved {
+                        Ok(_) => format!("Touch rotation: {deg} degrees (kept for the next session)"),
+                        Err(e) => format!("Touch rotation: {deg} degrees (this session only: {e})"),
+                    },
+                })
+            } else if super::touch::touch_rotate().is_none() {
+                json!({"version": 1, "ok": false, "message": "touch rotation needs iOS touch input"})
+            } else {
+                json!({"version": 1, "ok": false, "message": "touch rotation is 0, 90, 180 or 270 degrees"})
+            }
+        }
+        _ => json!({"version": 1, "ok": false, "message": "invalid touch_rotate request"}),
+    };
+    if let Ok(Action { request_id: Some(id), .. }) = request {
+        reply["request_id"] = json!(id);
+    }
+    atomic_write(dir, TOUCH_ROTATE_REPLY, reply.to_string().as_bytes())
 }
 
 fn privacy_display_request(dir: &Path, host_root: &Path, device: &str) -> io::Result<()> {
@@ -1156,11 +1241,13 @@ fn request_events(events: &OwnedFd) -> io::Result<Requests> {
         let name = records[header..end].split(|&byte| byte == 0).next().unwrap_or_default();
         let overflow = event.mask & libc::IN_Q_OVERFLOW != 0;
         requested.returning |= overflow || name == REQUEST.as_bytes();
+        requested.restart |= overflow || name == RESTART_REQUEST.as_bytes();
         requested.attest |= overflow || name == ATTEST.as_bytes();
         requested.wifi |= overflow || name == WIFI.as_bytes();
         requested.privacy_display |= overflow || name == PRIVACY_DISPLAY.as_bytes();
         requested.pen_button |= overflow || name == PEN_BUTTON.as_bytes();
         requested.orientation |= overflow || name == ORIENTATION.as_bytes();
+        requested.touch_rotate |= overflow || name == TOUCH_ROTATE.as_bytes();
         records = &records[end..];
     }
     Ok(requested)
@@ -1192,8 +1279,10 @@ fn monitor(
     device: &str,
     shared: &Shared,
     on_return: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
+    on_restart: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
 ) -> io::Result<()> {
     let mut on_return = on_return;
+    let mut on_restart = on_restart;
     let started = Instant::now();
     let mut host = HostSample::new(host_root);
     let mut log_tail = LogTail::for_host_root(host_root);
@@ -1299,6 +1388,7 @@ fn monitor(
                     };
                     let privacy_display = read_privacy_display(host_root, device);
                     let pen_button = pen_button();
+                    let touch_rotate = touch_rotate();
                     let body = serde_json::to_vec(&SnapshotBody {
                         display: &reports.display,
                         thermal: &thermal,
@@ -1308,6 +1398,7 @@ fn monitor(
                         bridges: &reports.bridges,
                         privacy_display: &privacy_display,
                         pen_button: &pen_button,
+                        touch_rotate: &touch_rotate,
                     })
                     .ok();
                     let snapshot = Snapshot {
@@ -1325,6 +1416,7 @@ fn monitor(
                         bridges: &reports.bridges,
                         privacy_display,
                         pen_button,
+                        touch_rotate,
                     };
                     if let Some(bytes) = challenge {
                         if !stopped
@@ -1392,6 +1484,15 @@ fn monitor(
                     loge!("ikernel: control: orientation request: {}", err);
                 }
             }
+            if requests.touch_rotate {
+                match touch_rotate_request(&path) {
+                    Ok(()) => {
+                        shared.pending.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+                        notify(&shared.wake);
+                    }
+                    Err(err) => loge!("ikernel: control: touch_rotate request: {}", err),
+                }
+            }
             if requests.returning {
                 let request = path.join(REQUEST);
                 match take_request(&request) {
@@ -1408,6 +1509,24 @@ fn monitor(
                     }
                     Ok(false) => {}
                     Err(err) => loge!("ikernel: control: reading guest return request: {}", err),
+                }
+            }
+            if requests.restart {
+                let request = path.join(RESTART_REQUEST);
+                match take_request(&request) {
+                    Ok(true) => {
+                        if let Some(callback) = &on_restart {
+                            match callback() {
+                                Ok(()) => {
+                                    on_restart = None;
+                                    logi!("ikernel: control: guest asked to restart (run/restart.request)");
+                                }
+                                Err(err) => loge!("ikernel: control: guest restart failed: {}", err),
+                            }
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => loge!("ikernel: control: reading guest restart request: {}", err),
                 }
             }
         }
@@ -1690,6 +1809,55 @@ mod tests {
         assert_eq!(reply["ok"], false);
         assert_eq!(pen_link::button_action(), PenButtonAction::ActionButton);
         pen_link::set_button_action(PenButtonAction::Off);
+    }
+
+    #[test]
+    fn touch_rotate_request_turns_touch_saves_it_and_publishes_it() {
+        let _g = super::super::touch::tests::wire_mode_lock();
+        let fixture = Fixture::new();
+        let conf = fixture.0.join("xnuhost.conf");
+        fs::write(&conf, "engine=ikernel\n").unwrap();
+        super::super::touch::set_wire_mode(super::super::touch::TouchWireMode::Touch { rotate_deg: 0 });
+        super::super::touch::set_persist_path(Some(conf.to_string_lossy().into_owned()));
+        let _link = fixture.start(None);
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            TOUCH_ROTATE,
+            TOUCH_ROTATE_REPLY,
+            br#"{"action":"touch_rotate","degrees":90,"request_id":"rot-1"}"#,
+        );
+        assert_eq!(reply["request_id"], "rot-1");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["degrees"], 90);
+        assert_eq!(reply["saved"], true);
+        assert_eq!(super::super::touch::touch_rotate(), Some(90));
+        assert_eq!(fs::read_to_string(&conf).unwrap(), "engine=ikernel\ntouch-rotate=90\n");
+
+        let telemetry = fixture.run_dir().join("telemetry.json");
+        let mut snapshot = Value::Null;
+        for _ in 0..200 {
+            if let Ok(value) = fs::read(&telemetry).map(|b| serde_json::from_slice::<Value>(&b).unwrap_or_default()) {
+                if value["touch_rotate"]["degrees"] == 90 {
+                    snapshot = value;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(snapshot["touch_rotate"]["available"], true);
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            TOUCH_ROTATE,
+            TOUCH_ROTATE_REPLY,
+            br#"{"action":"touch_rotate","degrees":45}"#,
+        );
+        assert_eq!(reply["ok"], false);
+        assert_eq!(super::super::touch::touch_rotate(), Some(90));
+
+        super::super::touch::set_persist_path(None);
+        super::super::touch::set_wire_mode(super::super::touch::TouchWireMode::default());
     }
 
     #[test]
@@ -2078,6 +2246,7 @@ mod tests {
     #[test]
     fn control_link_skips_duplicate_thermal_reads_and_unchanged_telemetry_writes() {
         let _pen = pen_button_state();
+        let _touch = super::super::touch::tests::wire_mode_lock();
         let fixture = Fixture::new();
         let tz0 = fixture.0.join("sys/class/thermal/thermal_zone0");
         fs::create_dir_all(&tz0).unwrap();

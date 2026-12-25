@@ -15,6 +15,7 @@ use crate::shm;
 mod acm;
 mod awdl;
 mod car_touch;
+mod fairplay;
 mod pointer;
 mod time_sync;
 
@@ -243,6 +244,7 @@ pub fn init() {
         *g_latest_orientation.get() = shm::make::<LatestOrientation>(1);
     }
     g_io_stats.store(shm::make::<IoStats>(1), Ordering::Release);
+    fairplay::init_shm();
     crate::bsd_fs::storage::init();
     prepare_registry();
 }
@@ -2309,12 +2311,17 @@ fn build_registry() {
     size_disk();
     add_virtual_services();
     // SAFETY: build_registry runs under REGISTRY_LOCK.
-    if let Some(id) = unsafe { (*g_platform_identity.get()).as_ref() }.cloned() {
+    let platform_id = unsafe { (*g_platform_identity.get()).as_ref() }.cloned();
+    if let Some(ref id) = platform_id {
         let dt_root = reg().g_dt_root;
-        apply_platform_identity(building_nodes(), dt_root, &id);
+        apply_platform_identity(building_nodes(), dt_root, id);
     }
     if !identity::mac() {
         time_sync::publish(building_nodes());
+        // The software FairPlayIOKit device-identity service (oneios-fairplay=, default on): adid/fairplayd then get
+        // device-identity and Anisette provisioning selectors keyed to the persistent OneiOS identity; content-key DRM
+        // is never faked. Device-tree healing (udid-version, production fuses) stays in the loader (machine.rs), gated.
+        fairplay::publish(building_nodes(), platform_id.as_ref(), identity::get().machine().to_bytes());
         if identity::phone() && GUEST_LOCK_STATE == GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT {
             acm::publish(building_nodes());
         }
@@ -8228,6 +8235,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
+            if fairplay::handles(&g_nodes()[node as usize]) {
+                if let Err(err) = fairplay::open(type_) {
+                    out.ret = err;
+                    return true;
+                }
+            }
             if time_sync::local(&g_nodes()[node as usize]) && !time_sync::supports(&g_nodes()[node as usize], type_) {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -8461,6 +8474,14 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     if async_ || cn.type_ != 0 {
                         out.ret = kIOReturnUnsupported;
                     } else if let Err(err) = acm::call(&rd, out) {
+                        out.ret = err;
+                    }
+                    return true;
+                }
+                if fairplay::handles(node) {
+                    if async_ || cn.type_ != 0 {
+                        out.ret = kIOReturnUnsupported;
+                    } else if let Err(err) = fairplay::call(&rd, out) {
                         out.ret = err;
                     }
                     return true;

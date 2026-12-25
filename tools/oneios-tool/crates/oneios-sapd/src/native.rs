@@ -1,6 +1,9 @@
 //! Prepare the two read-only mounts used by one native iPhone session.
 //! The image set, the live launchd cache and its original backup are inputs only.
-use super::{kit, APPLEID_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON};
+use super::{
+    kit, ACTIVATION_ADDON_PATH, ACTIVATION_DYLIB, APPLEID_ADDON_PATH, APPLEID_DYLIB, FAIRPLAY_ADDON_PATH,
+    FAIRPLAY_DYLIB, LOCATION_ADDON_PATH, LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON,
+};
 use anyhow::{ensure, Context, Result};
 use oneios_common::{json, sha256_hex};
 use oneios_ios::addon;
@@ -23,6 +26,34 @@ const CACHE: &str = "System/Library/xpc/launchd.plist";
 const TRUST: &str = "overlay/userland/owner-trust.json";
 const BIN_LIMIT: u64 = 16 << 20;
 
+// The on-device Anisette/ADI provider (Stream A), staged beside sapd-ios and started on 127.0.0.1:6969.
+const ANISETTE_DAEMON: &str = kit::ANISETTE_DAEMON;
+const ANISETTE_ADDON_PATH: &str = "addons/oneios-anisetted";
+const ANISETTE_LABEL: &str = "com.oneios.anisetted";
+const ANISETTE_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.anisetted.plist";
+
+// The optional AppleAuthStore compat members: OneiOS's split Apple ID / activation / location / FairPlay shims
+// (injected per program by runtime/ikernel/src/proc.rs) and the Anisette provider. Each is staged when present in
+// the source and cleaned from the scratch payload when absent; none is required, so older sets still prepare.
+// `(payload rel under /private/var/oneios/native-sapd, addon-entry name)`.
+const OPTIONAL_COMPAT: [(&str, &str); 5] = [
+    (APPLEID_DYLIB, APPLEID_ADDON_PATH),
+    (ACTIVATION_DYLIB, ACTIVATION_ADDON_PATH),
+    (LOCATION_DYLIB, LOCATION_ADDON_PATH),
+    (FAIRPLAY_DYLIB, FAIRPLAY_ADDON_PATH),
+    (ANISETTE_DAEMON, ANISETTE_ADDON_PATH),
+];
+
+fn is_optional_compat_addon_entry(name: &str) -> bool {
+    OPTIONAL_COMPAT.iter().any(|(rel, addon_rel)| name == *addon_rel || name == format!("oneios/sapd/{rel}"))
+}
+
+/// True for an optional member that must land in the guest with an execute bit (the Anisette daemon and the shim
+/// dylibs under `lib/`).
+fn optional_is_executable(rel: &str) -> bool {
+    rel == ANISETTE_DAEMON || rel.starts_with("lib/")
+}
+
 fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let meta = path.symlink_metadata().with_context(|| path.display().to_string())?;
     ensure!(meta.is_file() && meta.len() <= limit, "invalid input {}", path.display());
@@ -33,7 +64,28 @@ fn document(path: &Path) -> Result<P> {
     plist::loads(&read(path, 32 << 20)?).map_err(anyhow::Error::msg)
 }
 
-fn session_cache(root: &Path) -> Result<Option<Vec<u8>>> {
+/// Builds one keep-alive launchd daemon job (mobile, background, 30 s throttle).
+fn daemon_job(label: &str, program: &str, log: &str, env: &[(&str, &str)]) -> P {
+    let mut job = P::dict();
+    job.set("Label", P::Str(label.into()));
+    job.set("ProgramArguments", P::Array(vec![P::Str(program.into())]));
+    job.set("UserName", P::Str("mobile".into()));
+    job.set("ProcessType", P::Str("Background".into()));
+    job.set("RunAtLoad", P::Bool(true));
+    job.set("KeepAlive", P::Bool(true));
+    job.set("ThrottleInterval", P::Int(30));
+    job.set("StandardErrorPath", P::Str(log.into()));
+    if !env.is_empty() {
+        let mut vars = P::dict();
+        for (k, v) in env {
+            vars.set(k, P::Str((*v).into()));
+        }
+        job.set("EnvironmentVariables", vars);
+    }
+    job
+}
+
+fn session_cache(root: &Path, include_anisette: bool) -> Result<Option<Vec<u8>>> {
     let version = document(&root.join("System/Library/CoreServices/SystemVersion.plist"))?;
     if version.get("ProductName").and_then(P::as_str) != Some("iPhone OS") {
         return Ok(None);
@@ -48,19 +100,30 @@ fn session_cache(root: &Path) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     // launchd supplies the bootstrap port needed by DNS. Throttle failed launches, including a busy port.
-    let mut job = P::dict();
-    job.set("Label", P::Str(LABEL.into()));
-    job.set("ProgramArguments", P::Array(vec![P::Str("/private/var/oneios/native-sapd/sapd-ios".into())]));
-    job.set("UserName", P::Str("mobile".into()));
-    job.set("ProcessType", P::Str("Background".into()));
-    job.set("RunAtLoad", P::Bool(true));
-    job.set("KeepAlive", P::Bool(true));
-    job.set("ThrottleInterval", P::Int(30));
-    job.set("StandardErrorPath", P::Str("/private/var/tmp/oneios-sapd.log".into()));
-    let mut env = P::dict();
-    env.set("SAPD_HOME", P::Str("/private/var/oneios/native-sapd/sapd-home".into()));
-    job.set("EnvironmentVariables", env);
-    jobs.set(JOB, job);
+    jobs.set(
+        JOB,
+        daemon_job(
+            LABEL,
+            "/private/var/oneios/native-sapd/sapd-ios",
+            "/private/var/tmp/oneios-sapd.log",
+            &[("SAPD_HOME", "/private/var/oneios/native-sapd/sapd-home")],
+        ),
+    );
+    // The on-device Anisette/ADI provider on 127.0.0.1:6969, only when its binary is staged and no job for it exists.
+    if include_anisette
+        && !jobs.contains(ANISETTE_JOB)
+        && !jobs.items().iter().any(|(_, job)| job.get("Label").and_then(P::as_str) == Some(ANISETTE_LABEL))
+    {
+        jobs.set(
+            ANISETTE_JOB,
+            daemon_job(
+                ANISETTE_LABEL,
+                "/private/var/oneios/native-sapd/oneios-anisetted",
+                "/private/var/tmp/oneios-anisetted.log",
+                &[("ONEIOS_ADI_DIR", "/private/var/oneios/adi")],
+            ),
+        );
+    }
     Ok(Some(plist::dumps_binary(&cache).map_err(anyhow::Error::msg)?))
 }
 
@@ -103,7 +166,7 @@ fn verify_member(rel: &str, data: &[u8], assets: &[kit::Asset], trust: Option<&j
 }
 
 fn verify_binary(rel: &str, data: &[u8], trust: Option<&json::Value>) -> Result<()> {
-    let kind: u32 = if rel == SAPD_DAEMON { 2 } else { 6 };
+    let kind: u32 = if rel == SAPD_DAEMON || rel == ANISETTE_DAEMON { 2 } else { 6 };
     let slices = macho::describe(data).map_err(anyhow::Error::msg)?;
     ensure!(data.get(12..16) == Some(&kind.to_le_bytes()) && slices.len() == 1, "wrong Mach-O type for {rel}");
     let slice = &slices[0];
@@ -133,7 +196,6 @@ fn prepare(
     for asset in assets {
         wanted.insert(format!("{SAPD_ASSETS_DIR}/{}", asset.name), asset.size);
     }
-    let optional = BTreeMap::from([(APPLEID_DYLIB.to_owned(), BIN_LIMIT)]);
     let mut files = BTreeMap::new();
     let addon_path = image.join("kernel.kc.gpuaddon");
     if addon_path.try_exists()? {
@@ -141,15 +203,11 @@ fn prepare(
         for (name, _, data) in addon::read_selected(&blob, |name, size| {
             let limit = match name {
                 CONF | MARKER => 4096,
-                _ => {
-                    match name
-                        .strip_prefix("oneios/sapd/")
-                        .and_then(|key| wanted.get(key).or_else(|| optional.get(key)))
-                    {
-                        Some(limit) => *limit,
-                        None => return Ok(false),
-                    }
-                }
+                _ if is_optional_compat_addon_entry(name) => BIN_LIMIT,
+                _ => match name.strip_prefix("oneios/sapd/").and_then(|key| wanted.get(key)) {
+                    Some(limit) => *limit,
+                    None => return Ok(false),
+                },
             };
             ensure!(size <= limit, "{name} too large");
             Ok(true)
@@ -169,7 +227,6 @@ fn prepare(
     if (sidecar && !files.contains_key(MARKER)) || (!sidecar && !overlay_enabled && !kit_fallback) {
         return Ok("off (no enabled service)");
     }
-    let Some(cache) = session_cache(root)? else { return Ok("off (unsupported root or existing job policy)") };
     let mut payload = BTreeMap::new();
     let source = if kit_fallback {
         let dir = kit_dir.expect("checked above");
@@ -178,12 +235,13 @@ fn prepare(
             verify_member(&rel, &data, assets, None)?;
             payload.insert(rel, data);
         }
-        // The AppleID hooks are optional: a kit without them still stages.
-        for (rel, limit) in optional {
-            if dir.join(&rel).try_exists()? {
-                let data = read_under(dir, &rel, limit)?;
-                verify_member(&rel, &data, assets, None)?;
-                payload.insert(rel, data);
+        // Optional AppleAuthStore shims + Anisette provider: staged when the kit carries them, verified like any
+        // other guest binary. Never required, so a kit without them still prepares.
+        for (rel, _) in OPTIONAL_COMPAT {
+            if dir.join(rel).try_exists()? {
+                let data = read_under(dir, rel, BIN_LIMIT)?;
+                verify_binary(rel, &data, None)?;
+                payload.insert(rel.to_owned(), data);
             }
         }
         "ready (staged kit)"
@@ -214,20 +272,20 @@ fn prepare(
             verify_member(&rel, &data, assets, trust.as_ref())?;
             payload.insert(rel, data);
         }
-        for (rel, limit) in optional {
-            let name = format!("oneios/sapd/{rel}");
-            let data = if sidecar {
-                files.remove(&name)
-            } else if overlay.join(&name).try_exists()? {
-                let data = read(&overlay.join(&name), limit)?;
-                listed(&manifest, &format!("{OVERLAY}/{name}"), &data)?;
+        for (rel, addon_rel) in OPTIONAL_COMPAT {
+            let sapd_rel = format!("oneios/sapd/{rel}");
+            let opt_data = if sidecar {
+                files.remove(addon_rel).or_else(|| files.remove(&sapd_rel))
+            } else if overlay.join(&sapd_rel).try_exists()? {
+                let data = read(&overlay.join(&sapd_rel), BIN_LIMIT)?;
+                listed(&manifest, &format!("{OVERLAY}/{sapd_rel}"), &data)?;
                 Some(data)
             } else {
                 None
             };
-            if let Some(data) = data {
-                verify_member(&rel, &data, assets, trust.as_ref())?;
-                payload.insert(rel, data);
+            if let Some(data) = opt_data {
+                verify_binary(rel, &data, trust.as_ref())?;
+                payload.insert(rel.to_owned(), data);
             }
         }
         if sidecar {
@@ -236,9 +294,23 @@ fn prepare(
             "ready (image overlay)"
         }
     };
-    // The caller mounts only after a successful ready response. Never activate a previous session on error.
+    let has_anisette = payload.contains_key(ANISETTE_DAEMON);
+    let Some(cache) = session_cache(root, has_anisette)? else {
+        return Ok("off (unsupported root or existing job policy)");
+    };
+    // The caller mounts only after a successful ready response. Never activate a previous session on error. Remove any
+    // optional shim left from a session that no longer stages it, so a disabled compat set does not keep stale dylibs.
+    for (rel, _) in OPTIONAL_COMPAT {
+        if !payload.contains_key(rel) {
+            let stale = out.join(format!("payload/{rel}"));
+            if stale.try_exists()? {
+                fs::remove_file(stale)?;
+            }
+        }
+    }
     for (rel, data) in payload {
-        let mode = if rel == SAPD_DAEMON || rel == MESCAL_DYLIB || rel == APPLEID_DYLIB { 0o755 } else { 0o644 };
+        let mode =
+            if rel == SAPD_DAEMON || rel == MESCAL_DYLIB || optional_is_executable(&rel) { 0o755 } else { 0o644 };
         install(out, &format!("payload/{rel}"), &data, mode)?;
     }
     install(out, "launchd.plist", &cache, 0o644)?;
@@ -343,7 +415,8 @@ mod tests {
             (format!("oneios/sapd/{SAPD_DAEMON}"), 0o755, signed_manager()),
             (format!("oneios/sapd/{MESCAL_DYLIB}"), 0o755, lib),
             (format!("oneios/sapd/{SAPD_ASSETS_DIR}/sample"), 0o644, b"abc".to_vec()),
-            ("oneios/sapd/lib/liboneios-activation.dylib".into(), 0o755, b"unrelated".to_vec()),
+            // A decoy that is neither a wanted member nor an optional compat shim: it must never be staged.
+            ("oneios/sapd/lib/libunrelated.dylib".into(), 0o755, b"unrelated".to_vec()),
         ];
         let hash = &macho::describe(&files[2].2).unwrap()[0].cdhash;
         files.push((TRUST.into(), 0o644, format!(r#"{{"cdhashes":["{hash}"]}}"#).into_bytes()));
@@ -372,8 +445,7 @@ mod tests {
         assert_eq!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap(), "ready (image add-on)");
         assert_eq!(bin.metadata().unwrap().ino(), ino);
         assert_eq!(out.join("payload").metadata().unwrap().mode() & 0o777, 0o755);
-        assert!(!out.join("payload/lib/liboneios-activation.dylib").exists());
-        assert!(!out.join("payload/lib/liboneios-appleid.dylib").exists());
+        assert!(!out.join("payload/lib/libunrelated.dylib").exists());
         let cache = document(&out.join("launchd.plist")).unwrap();
         let jobs = cache.get("LaunchDaemons").unwrap();
         assert!(jobs.get("stock").unwrap().truthy());
@@ -489,6 +561,58 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("SHA-256"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staged_kit_stages_verified_compat_shims_and_anisette_then_cleans_them_when_absent() {
+        let (dir, files) = fixture("compat-kit");
+        fs::remove_dir_all(dir.join("overlay/userland/sapd")).unwrap();
+        let kit_dir = dir.join("sapd-kit");
+        fs::create_dir_all(kit_dir.join("lib")).unwrap();
+        fs::create_dir_all(kit_dir.join(SAPD_ASSETS_DIR)).unwrap();
+        fs::write(kit_dir.join(SAPD_DAEMON), &files[2].2).unwrap(); // kind-2 exe
+        fs::write(kit_dir.join(MESCAL_DYLIB), &files[3].2).unwrap(); // kind-6 dylib
+        fs::write(kit_dir.join(APPLEID_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(ACTIVATION_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(LOCATION_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(FAIRPLAY_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(ANISETTE_DAEMON), &files[2].2).unwrap(); // the daemon is a kind-2 exe
+        fs::write(kit_dir.join(SAPD_ASSETS_DIR).join("sample"), &files[4].2).unwrap();
+
+        let out = dir.join("out");
+        assert_eq!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap(), "ready (staged kit)");
+        for shim in [
+            "liboneios-appleid.dylib",
+            "liboneios-activation.dylib",
+            "liboneios-location.dylib",
+            "liboneios-fairplay.dylib",
+        ] {
+            let p = out.join(format!("payload/lib/{shim}"));
+            assert!(p.is_file(), "{shim} staged");
+            assert_eq!(p.metadata().unwrap().mode() & 0o777, 0o755, "{shim} executable");
+        }
+        let daemon = out.join("payload/oneios-anisetted");
+        assert!(daemon.is_file() && daemon.metadata().unwrap().mode() & 0o777 == 0o755);
+        // The native session cache carries the Anisette launchd job when the daemon is staged.
+        let cache = document(&out.join("launchd.plist")).unwrap();
+        let jobs = cache.get("LaunchDaemons").unwrap();
+        assert_eq!(jobs.get(ANISETTE_JOB).unwrap().get("Label").unwrap().as_str(), Some(ANISETTE_LABEL));
+
+        // Removing the shims from the kit cleans the previously staged copies and drops the Anisette job.
+        for rel in [APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB, FAIRPLAY_DYLIB, ANISETTE_DAEMON] {
+            fs::remove_file(kit_dir.join(rel)).unwrap();
+        }
+        assert_eq!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap(), "ready (staged kit)");
+        assert!(out.join("payload/lib/libhakios-mescal.dylib").is_file());
+        assert!(!out.join("payload/lib/liboneios-appleid.dylib").exists());
+        assert!(!out.join("payload/oneios-anisetted").exists());
+        let cache = document(&out.join("launchd.plist")).unwrap();
+        assert!(cache.get("LaunchDaemons").unwrap().get(ANISETTE_JOB).is_none());
+
+        // A corrupt compat shim is rejected (not valid Mach-O).
+        fs::write(kit_dir.join(APPLEID_DYLIB), b"not-a-macho").unwrap();
+        assert!(prepare(&dir, &dir, &dir.join("out-bad-compat"), Some(&kit_dir), &[ASSET]).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

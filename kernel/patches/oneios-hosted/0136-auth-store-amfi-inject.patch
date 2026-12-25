@@ -1,0 +1,229 @@
+# OneiOS hosted (0136): complement 0124's sapd/Apple-ID DYLD injection for the Apple ID / store / iCloud
+# (cdpd, cloudd) / APNs (apsd) daemons that 0124 does not cover. Two additive #if XNU_HOSTED pieces:
+#   1. security/mac_base.c: an AMFI __mac_syscall("AMFI", call 90) allowlist. dyld asks AMFI whether an
+#      inserted library is permitted for a platform binary; for exactly the gated, code-signing-identity-
+#      matched Apple daemons we OR the dyld insertion-allowed policy bits (0xbf) into the reply so dyld honours
+#      DYLD_INSERT_LIBRARIES without touching the signature or CS_PLATFORM_BINARY. Both kill-switches
+#      (oneios-auth-compat=, oneios-store-compat=, default on) are read FIRST, before the code-signature blob is
+#      fetched or dereferenced (CLAUDE.md guard rule).
+#   2. bsd/kern/kern_exec.c: adds DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-appleid.dylib for
+#      the auth/store/cdpd/cloudd/apsd/identityservicesd daemon leaf names 0124's lists omit (reusing 0124's
+#      oneios_exec_leaf and ONEIOS_APPLEID_INJECT_ENV), and upgrades 0124's mobileactivationd injection to
+#      colon-join liboneios-activation.dylib:liboneios-appleid.dylib when oneios-auth-compat is on so the
+#      sign-in/activation compat hooks load without duplicating DYLD_INSERT_LIBRARIES. Disjoint from 0124's
+#      leaf set, so no daemon gets two DYLD_INSERT_LIBRARIES entries.
+# Allowlists OneiOS's SPLIT dylibs (liboneios-appleid.dylib), NOT AppleAuthStore's combined dylib.
+# Adapted from UniXNU/AppleAuthStore@ceacc01 (patches/xnu/apple-auth-store-inject.patch, MPL-2.0). Applies on
+# top of 0124 (kern_exec.c) and 0129 (mac_base.c). README.md, "0136".
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -97,4 +97,5 @@
+ #if XNU_HOSTED
+ #include <os/atomic_private.h>
+ #include <pexpert/pexpert.h>
++#include <sys/codesign.h>
+ #endif
+@@ -1670,7 +1670,94 @@ done:
+ #if XNU_HOSTED
+ 	if (error == ENOTSUP) {
+ 		oneios_log_mac_syscall_enotsup(p, target, uap->call, oneios_stage, error);
+ 	}
+ #endif
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0136): AMFI dyld-insertion allowlist for the Apple ID / store / iCloud
++	 * (cdpd, cloudd) / APNs (apsd) daemons that run liboneios-appleid.dylib via
++	 * DYLD_INSERT_LIBRARIES (0124 + the kern_exec.c half of this patch). dyld asks AMFI
++	 * ("AMFI", call 90) whether an inserted library is permitted; for exactly the gated,
++	 * code-signing-identity-matched daemons OR in the insertion-allowed policy bits (0xbf).
++	 * CS_PLATFORM_BINARY and the signature are untouched. The boot-arg kill-switches are read
++	 * FIRST, so the code-signature blob is never fetched or dereferenced when both are off
++	 * (CLAUDE.md guard rule).
++	 */
++	{
++		static int oneios_auth_compat_amfi = -1;
++		static int oneios_store_compat_amfi = -1;
++		int auth_on = os_atomic_load(&oneios_auth_compat_amfi, relaxed);
++		if (auth_on < 0) {
++			int v = 1;
++			(void)PE_parse_boot_argn("oneios-auth-compat", &v, sizeof(v));
++			auth_on = (v != 0);
++			os_atomic_store(&oneios_auth_compat_amfi, auth_on, relaxed);
++		}
++		int store_on = os_atomic_load(&oneios_store_compat_amfi, relaxed);
++		if (store_on < 0) {
++			int v = 1;
++			(void)PE_parse_boot_argn("oneios-store-compat", &v, sizeof(v));
++			store_on = (v != 0);
++			os_atomic_store(&oneios_store_compat_amfi, store_on, relaxed);
++		}
++		if ((auth_on || store_on) && error == 0 && uap->call == 90 && p != NULL &&
++		    strcmp(target, "AMFI") == 0) {
++			static const char *const oneios_auth_csids[] = {
++				"com.apple.mobileactivationd", "com.apple.akd", "com.apple.accountsd",
++				"com.apple.appleaccountd", "com.apple.Preferences", "com.apple.Family",
++				"com.apple.Setup", "com.apple.purplebuddy", "com.apple.ind",
++				"com.apple.familycircled", "com.apple.cdpd", "com.apple.cloudd",
++				"com.apple.bird", "com.apple.cloudphotod", "com.apple.photolibraryd",
++				"com.apple.dataaccessd", "com.apple.calaccessd", "com.apple.sbd",
++				"com.apple.ProtectedCloudKeySyncing", "com.apple.ckdiscretionaryd",
++				"com.apple.fileproviderd", "com.apple.identityservicesd", "com.apple.apsd",
++			};
++			static const char *const oneios_store_csids[] = {
++				"com.apple.AppStore", "com.apple.appstored", "com.apple.itunesstored",
++				"com.apple.amsaccountsd", "com.apple.amsengagementd", "com.apple.storekitd",
++				"com.apple.jetpackassetd", "com.apple.itunescloudd", "com.apple.MobileStore",
++				"com.apple.Music", "com.apple.podcasts", "com.apple.weather",
++				"com.apple.weatherd", "com.apple.weather.widget", "com.apple.stocks",
++				"com.apple.stocks.widget", "com.apple.installd", "com.apple.installcoordinationd",
++				"com.apple.amsondevicestoraged", "com.apple.adprivacyd", "com.apple.promotedcontentd",
++				"com.apple.absd", "com.apple.passd", "com.apple.nehelper", "com.apple.Passwords",
++			};
++			struct cs_blob *blob = csproc_get_blob(p);
++			const char *csid = (blob != NULL) ? csblob_get_identity(blob) : NULL;
++			if (blob != NULL && csblob_get_platform_binary(blob) && csid != NULL) {
++				bool allow = false;
++				if (auth_on) {
++					for (size_t i = 0; i < sizeof(oneios_auth_csids) / sizeof(oneios_auth_csids[0]); i++) {
++						if (strcmp(csid, oneios_auth_csids[i]) == 0) {
++							allow = true;
++							break;
++						}
++					}
++				}
++				if (!allow && store_on) {
++					for (size_t i = 0; i < sizeof(oneios_store_csids) / sizeof(oneios_store_csids[0]); i++) {
++						if (strcmp(csid, oneios_store_csids[i]) == 0) {
++							allow = true;
++							break;
++						}
++					}
++				}
++				if (allow) {
++					struct {
++						uint64_t in_flags;
++						user_addr_t out_ptr;
++					} req = {0};
++					uint64_t flags = 0;
++					if (copyin(uap->arg, &req, sizeof(req)) == 0 &&
++					    req.out_ptr != USER_ADDR_NULL &&
++					    copyin(req.out_ptr, &flags, sizeof(flags)) == 0) {
++						flags |= 0xbfULL;
++						(void)copyout(&flags, req.out_ptr, sizeof(flags));
++					}
++				}
++			}
++		}
++	}
++#endif /* XNU_HOSTED */
+ 	return error;
+ }
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6897,7 +6897,62 @@ oneios_sapd_inject_target(struct image_params *imgp)
+ 	return mask;
+ }
+ #endif /* XNU_HOSTED */
+ 
++#if XNU_HOSTED
++/*
++ * OneiOS hosted (0136): the auth/store/cdpd/cloudd/apsd daemons 0124's lists omit. All get the SPLIT
++ * Apple ID compat shim (liboneios-appleid.dylib, 0124's ONEIOS_APPLEID_INJECT_ENV); dyld honours the
++ * insert because 0136's AMFI __mac_syscall(#90) allowlist grants the insertion policy bits for their
++ * code-signing identities. This leaf set is disjoint from 0124's, so no daemon is injected twice.
++ */
++#define ONEIOS_ACTIVATION_APPLEID_INJECT_ENV \
++	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-activation.dylib:/System/Library/Extensions/liboneios-appleid.dylib"
++static TUNABLE(int, oneios_auth_compat, "oneios-auth-compat", 1);
++static TUNABLE(int, oneios_store_compat, "oneios-store-compat", 1);
++
++static const char *const oneios_auth_inject_leaves[] = {
++	"appleaccountd", "Preferences", "Family", "Setup", "PurpleBuddy", "ind", "familycircled",
++	"cdpd", "cloudd", "bird", "cloudphotod", "photolibraryd", "dataaccessd", "calaccessd",
++	"com.apple.sbd", "ProtectedCloudKeySyncing", "ckdiscretionaryd", "fileproviderd",
++	"identityservicesd", "apsd",
++};
++static const char *const oneios_store_inject_leaves[] = {
++	"amsengagementd", "Stocks", "StocksWidget", "installd", "installcoordinationd",
++	"amsondevicestoraged", "adprivacyd", "absd", "passd", "nehelper", "Passwords",
++};
++
++/*
++ * Returns ONEIOS_APPLEID_INJECT_ENV when this exec is a gated auth/store daemon 0124 does not cover,
++ * else NULL. Both boot-arg gates are read before oneios_exec_leaf() touches imgp->ip_strings.
++ */
++static const char *
++oneios_auth_store_inject_env(struct image_params *imgp)
++{
++	if (oneios_auth_compat == 0 && oneios_store_compat == 0) {
++		return NULL;
++	}
++	const char *leaf = oneios_exec_leaf(imgp);
++	if (leaf == NULL) {
++		return NULL;
++	}
++	if (oneios_auth_compat != 0) {
++		for (size_t i = 0; i < sizeof(oneios_auth_inject_leaves) / sizeof(oneios_auth_inject_leaves[0]); ++i) {
++			if (strcmp(leaf, oneios_auth_inject_leaves[i]) == 0) {
++				return ONEIOS_APPLEID_INJECT_ENV;
++			}
++		}
++	}
++	if (oneios_store_compat != 0) {
++		for (size_t i = 0; i < sizeof(oneios_store_inject_leaves) / sizeof(oneios_store_inject_leaves[0]); ++i) {
++			if (strcmp(leaf, oneios_store_inject_leaves[i]) == 0) {
++				return ONEIOS_APPLEID_INJECT_ENV;
++			}
++		}
++	}
++	return NULL;
++}
++#endif /* XNU_HOSTED */
++
+ /*
+  * exec_extract_strings
+  *
+@@ -7308,5 +7363,11 @@ exec_extract_strings(struct image_params *imgp)
+ 	int sapd_mask = oneios_sapd_inject_target(imgp);
+ 	const char *env = sapd_mask ? oneios_sapd_inject_env(sapd_mask) : NULL;
++	if (oneios_auth_compat != 0 && sapd_mask == ONEIOS_INJECT_ACTIVATION) {
++		static int oneios_auth_appleid_present = 0;
++		if (oneios_path_present(ONEIOS_APPLEID_DYLIB_PATH, &oneios_auth_appleid_present)) {
++			env = ONEIOS_ACTIVATION_APPLEID_INJECT_ENV;
++		}
++	}
+ 	if (env != NULL) {
+ 		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(env), UIO_SYSSPACE, TRUE);
+ 		if (error) {
+@@ -7320,6 +7381,29 @@ exec_extract_strings(struct image_params *imgp)
+ 		printf("OneiOS sapd-inject: %s gets %s\n", oneios_exec_leaf(imgp), env);
+ 	}
+ #endif /* XNU_HOSTED */
+ 
++#if XNU_HOSTED
++	/*
++	 * OneiOS hosted (0136): inject liboneios-appleid.dylib for the auth/store/cdpd/cloudd/apsd
++	 * daemons 0124 does not cover. Appended as an ordinary env string inside the env region, before
++	 * the envv[] NULL, exactly like 0124's block above; the gate is evaluated inside the helper
++	 * before any image field is read. The printf is a lasting xnuhost.log proof.
++	 */
++	const char *oneios_auth_env = oneios_auth_store_inject_env(imgp);
++	if (oneios_auth_env != NULL) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(oneios_auth_env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++		printf("OneiOS auth-store-inject: %s gets %s\n", oneios_exec_leaf(imgp), oneios_auth_env);
++	}
++#endif /* XNU_HOSTED */
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {

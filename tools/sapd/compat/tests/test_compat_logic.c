@@ -27,6 +27,44 @@ static void test_appleid_roles(void)
     assert(oneios_appleid_roles_for_process_c("itunesstored") == store_roles);
     assert(oneios_appleid_roles_for_process_c("AppStore") == store_roles);
     assert(oneios_appleid_roles_for_process_c("amsaccountsd") == store_roles);
+
+    // cdpd/cloudd/apsd get keychain-only downgrade (no store/bag/FairPlay), matching the vendored
+    // rw_proc_needs_kc_compat roster used by the injected-compat port.
+    assert(oneios_appleid_roles_for_process_c("cdpd") == kOneiOSAppleIDRoleKeychain);
+    assert(oneios_appleid_roles_for_process_c("cloudd") == kOneiOSAppleIDRoleKeychain);
+    assert(oneios_appleid_roles_for_process_c("apsd") == kOneiOSAppleIDRoleKeychain);
+}
+
+static void test_anisette_provider_procs(void)
+{
+    // The AuthKit Anisette-v3 provider hooks are scoped to the sign-in daemons.
+    assert(oneios_appleid_wants_anisette_c("akd") == 1);
+    assert(oneios_appleid_wants_anisette_c("adid") == 1);
+    assert(oneios_appleid_wants_anisette_c("accountsd") == 1);
+    assert(oneios_appleid_wants_anisette_c("appleaccountd") == 1);
+    assert(oneios_appleid_wants_anisette_c("Preferences") == 1);
+    assert(oneios_appleid_wants_anisette_c("appstored") == 0);
+    assert(oneios_appleid_wants_anisette_c("SpringBoard") == 0);
+    assert(oneios_appleid_wants_anisette_c("") == 0);
+    assert(oneios_appleid_wants_anisette_c(NULL) == 0);
+}
+
+static void test_signin_compat_procs(void)
+{
+    // The iOS-27 sign-in / sign-out compatibility hooks are scoped to the auth daemons, cdpd,
+    // mobileactivationd, identityservicesd and the Settings (Preferences) sign-out UI.
+    assert(oneios_appleid_wants_signin_compat_c("akd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("adid") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("accountsd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("appleaccountd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("cdpd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("mobileactivationd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("identityservicesd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("Preferences") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("cloudd") == 0);
+    assert(oneios_appleid_wants_signin_compat_c("SpringBoard") == 0);
+    assert(oneios_appleid_wants_signin_compat_c("") == 0);
+    assert(oneios_appleid_wants_signin_compat_c(NULL) == 0);
 }
 
 static void test_fairplay_agent_guard(void)
@@ -267,6 +305,8 @@ static void test_type_matching(void)
 int main(void)
 {
     test_appleid_roles();
+    test_anisette_provider_procs();
+    test_signin_compat_procs();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();

@@ -7,8 +7,9 @@
 //! iOS's own error codes (AuthKit, Anisette, ADI, AMS) are only in iOS's unified log: `oneios-tool ioslog
 //! appleid` reads them from `phone pull-log`'s text and from this log together (docs/userland.md 4d). What the
 //! kernel adds is what iOS does not log: an IOKit service that an account daemon asked for and that this
-//! kernel does not have (adid and fairplayd ask for `FairPlayIOKit`, which native iKernel has no driver for),
-//! and every exit of an account daemon with its status (fairplayd.H2's exit(0) loop, akd and adid crashes).
+//! kernel does not have (with `oneios-fairplay=0`, adid and fairplayd then find no `FairPlayIOKit`; the
+//! software bridge in `iokit/fairplay.rs` publishes it by default), and every exit of an account daemon with
+//! its status (fairplayd.H2's exit(0) loop, akd and adid crashes).
 //!
 //! Lines, all `ikernel: appleid: `:
 //! - `NAME[PID] IOKit lookup failed: no service: MATCHING` once per process and matching dictionary;

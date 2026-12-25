@@ -179,6 +179,9 @@ pub const IKERNEL_FEATURES: &[&str] = &[
     "-tsd-reads",
     "frame-hint",
     "-frame-hint",
+    // xnuhost's own (not passed to ikernel): iOS's process tree ahead of the GPU host in the OOM killer's order (#551).
+    "guest-oom-first",
+    "-guest-oom-first",
 ];
 
 /// The switches, in the order of xnuhost's `switches:` line (takeover-stops, which the line does not have, after
@@ -1082,8 +1085,87 @@ pub const SWITCHES: &[Switch] = &[
             arg("oneios-appleid-compat", BOOL, "1", Some("0")),
             "iOS",
             "Apple ID & activation shims",
-            "1: inject liboneios-appleid, liboneios-activation, and liboneios-location via hosted 0124 for \
-             akd/accountsd/store daemons, mobileactivationd, and locationd (default, gated on each dylib existing). \
+            "1: inject liboneios-appleid, liboneios-activation, and liboneios-location via hosted 0124 or native \
+             iKernel SAPD staging for akd/adid/accountsd/store daemons, mobileactivationd, and locationd (default, \
+             gated on each dylib existing). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-auth-compat", BOOL, "1", Some("0")),
+            "iOS",
+            "Account-daemon shim injection (XNU)",
+            "1: at exec, inject OneiOS's Apple ID shims and allow AMFI library insertion for the account daemons \
+             (akd, adid, accountsd, cdpd, cloudd, apsd) on hosted XNU (default). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-store-compat", BOOL, "1", Some("0")),
+            "iOS",
+            "Store-daemon shim injection (XNU)",
+            "1: at exec, inject OneiOS's store shims and allow AMFI library insertion for the store daemons \
+             (appstored, itunesstored, amsaccountsd, AppStore) on hosted XNU (default). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-anisette", BOOL, "1", Some("0")),
+            "iOS",
+            "On-device Anisette/ADI provider",
+            "1: run the on-device oneios-anisetted GrandSlam Anisette/ADI provider on 127.0.0.1:6969 so Apple ID and \
+             store sign-in get Type 1 and Type 2 (AMD) headers without an external server (default). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-fairplay", BOOL, "1", Some("0")),
+            "iOS",
+            "Software FairPlayIOKit bridge",
+            "1: publish the software FairPlayIOKit device-identity service (native iKernel iokit/fairplay.rs; hosted \
+             0118) so adid/fairplayd get device-identity and Anisette provisioning selectors; content-key DRM is \
+             never faked (default). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-fp-pager", BOOL, "1", Some("0")),
+            "iOS",
+            "FairPlay kernel pager driver (XNU)",
+            "1: load the hosted XNU FairPlay pager driver (/dev/oneios_fp, kern.oneios_fp_stats) for FairPlay-backed \
+             memory mappings (default). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-fpdec", BOOL, "1", Some("0")),
+            "iOS",
+            "Offline FairPlay decryptor endpoint",
+            "1: expose the fpdec offline FairPlay decryptor through oneios-anisetted's /v1/fairplay endpoints \
+             (default; compiled in and available). 0: disable the endpoint.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-store-download", BOOL, "1", Some("0")),
+            "iOS",
+            "App Store free/redownload path",
+            "1: enable STDQ free-claim and STDRDL owned-redownload volumeStoreDownloadProduct handling in accountsd, \
+             appstored, itunesstored, amsaccountsd, and AppStore when SAPD and Apple ID shims are staged (default). \
              0: off.",
         )
     },
@@ -1610,6 +1692,24 @@ mod tests {
         assert!(!compat.line);
         assert!(check(&compat.rule(), "0").is_ok() && check(&compat.rule(), "1").is_ok());
         assert!(check(&compat.rule(), "yes").is_err() && check(&compat.rule(), "2").is_err());
+        // AppleAuthStore integration: default-on compat boot-args with a documented off switch.
+        for name in [
+            "oneios-auth-compat",
+            "oneios-store-compat",
+            "oneios-anisette",
+            "oneios-fairplay",
+            "oneios-fp-pager",
+            "oneios-fpdec",
+            "oneios-store-download",
+        ] {
+            let s = switch(name).unwrap_or_else(|| panic!("{name} missing from SWITCHES"));
+            assert_eq!(s.place, Place::BootArg, "{name}");
+            assert_eq!(s.default, "1", "{name}");
+            assert_eq!(s.off, Some("0"), "{name}");
+            assert!(!s.line, "{name}");
+            assert!(check(&s.rule(), "0").is_ok() && check(&s.rule(), "1").is_ok(), "{name}");
+            assert!(check(&s.rule(), "yes").is_err() && check(&s.rule(), "2").is_err(), "{name}");
+        }
     }
 
     #[test]

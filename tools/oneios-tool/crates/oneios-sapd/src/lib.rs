@@ -28,8 +28,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use oneios_ios::addon as boot_addon;
 
-/// Files shipped under `out/sapd` by scripts/sapd/build.sh.
+/// Files shipped under `out/sapd` by scripts/sapd/build.sh (and `build guest anisette`).
 pub const SAPD_DAEMON: &str = "sapd-ios";
+pub const ANISETTE_DAEMON: &str = "oneios-anisetted";
 pub const SAPD_ASSETS_DIR: &str = "sapd-home/Library/Caches/ipatool/sap/apple-assets-v2";
 pub const MESCAL_DYLIB: &str = "lib/libhakios-mescal.dylib";
 pub const STORE_DYLIB: &str = "lib/libhakios-store.dylib";
@@ -72,6 +73,16 @@ const DEFAULT_SAPD_DIR: &str = "out/sapd";
 const DEFAULT_SERVICE_MANAGER: &str = "out/userland/helpers/oneios-init";
 const SAPD_SERVICE_CONF: &[u8] = b"# sapd: the App Store / Weather action-signature service (docs/sapd.md)\n\
 arg=/private/var/oneios/sapd/sapd-ios\n\
+keepalive=1\n\
+throttle=5\n\
+bootstrap=1\n";
+const ANISETTE_SERVICE_CONF: &[u8] =
+    b"# anisetted: on-device Anisette / ADI provider (:6969) + fpdec (userland/anisette/README.md)\n\
+arg=/private/var/oneios/sapd/oneios-anisetted\n\
+arg=--port\n\
+arg=6969\n\
+arg=--state-dir\n\
+arg=/private/var/oneios/adi\n\
 keepalive=1\n\
 throttle=5\n\
 bootstrap=1\n";
@@ -225,6 +236,20 @@ pub fn verify_materials(sapd_dir: &Path) -> Result<()> {
         }
     }
 
+    let anisetted = sapd_dir.join(ANISETTE_DAEMON);
+    if anisetted.is_file() {
+        let bytes = std::fs::read(&anisetted).with_context(|| format!("read {}", anisetted.display()))?;
+        let slices = oneios_tweaks::macho::describe(&bytes)
+            .map_err(|e| anyhow::anyhow!("SAPD file is not a signed Mach-O: {}: {e}", anisetted.display()))?;
+        if slices.is_empty()
+            || slices
+                .iter()
+                .any(|s| !matches!(s.arch.as_str(), "arm64" | "arm64e") || s.platform.as_deref() != Some("ios"))
+        {
+            bail!("SAPD file must be signed for arm64 or arm64e iOS: {}", anisetted.display());
+        }
+    }
+
     let assets = sapd_dir.join(SAPD_ASSETS_DIR);
     for name in ASSET_NAMES {
         let f = assets.join(name);
@@ -239,9 +264,14 @@ pub fn verify_materials(sapd_dir: &Path) -> Result<()> {
 
 /// Stage the sapd files into a Data seed tree (the guest's /private/var/oneios).
 fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabled: bool) -> Result<()> {
-    // Phone binary (never the host executable) and cache.
+    // Phone binary (never the host executable), optional on-device Anisette provider, and cache.
     let daemon_src = sapd_dir.join(SAPD_DAEMON);
     copy_file(&daemon_src, &tree.join("oneios/sapd/sapd-ios"))?;
+    let anisette_src = sapd_dir.join(ANISETTE_DAEMON);
+    let has_anisette = anisette_src.is_file();
+    if has_anisette {
+        copy_file(&anisette_src, &tree.join("oneios/sapd/oneios-anisetted"))?;
+    }
     for name in ASSET_NAMES {
         copy_file(
             &sapd_dir.join(SAPD_ASSETS_DIR).join(name),
@@ -261,14 +291,22 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabl
             copy_file(src, &tree.join(dest))?;
         }
     }
-    // the oneios-init service
+    // the oneios-init service(s)
     write_bytes(&tree.join("oneios/services.d/sapd.conf"), SAPD_SERVICE_CONF)?;
+    if has_anisette {
+        write_bytes(&tree.join("oneios/services.d/anisetted.conf"), ANISETTE_SERVICE_CONF)?;
+    }
     if enabled {
         write_bytes(&tree.join("oneios/enabled/sapd"), b"")?;
+        if has_anisette {
+            write_bytes(&tree.join("oneios/enabled/anisetted"), b"")?;
+        }
     } else {
-        let marker = tree.join("oneios/enabled/sapd");
-        if marker.exists() {
-            std::fs::remove_file(&marker).with_context(|| format!("remove {}", marker.display()))?;
+        for name in ["sapd", "anisetted"] {
+            let marker = tree.join("oneios/enabled").join(name);
+            if marker.exists() {
+                std::fs::remove_file(&marker).with_context(|| format!("remove {}", marker.display()))?;
+            }
         }
     }
     // the store library's switches (hakios STORE_CONF)
@@ -319,6 +357,11 @@ fn service_files(
     }
     let daemon = sapd_dir.join(SAPD_DAEMON);
     push(&mut files, &daemon, "oneios/sapd/sapd-ios".into(), 0o755)?;
+    let anisette = sapd_dir.join(ANISETTE_DAEMON);
+    let has_anisette = anisette.is_file();
+    if has_anisette {
+        push(&mut files, &anisette, "oneios/sapd/oneios-anisetted".into(), 0o755)?;
+    }
     for name in ASSET_NAMES {
         push(
             &mut files,
@@ -355,8 +398,14 @@ fn service_files(
         }
     }
     files.push(("oneios/services.d/sapd.conf".into(), 0o644, SAPD_SERVICE_CONF.to_vec()));
+    if has_anisette {
+        files.push(("oneios/services.d/anisetted.conf".into(), 0o644, ANISETTE_SERVICE_CONF.to_vec()));
+    }
     if enabled {
         files.push(("oneios/enabled/sapd".into(), 0o644, Vec::new()));
+        if has_anisette {
+            files.push(("oneios/enabled/anisetted".into(), 0o644, Vec::new()));
+        }
     }
     if let Some(conf) = store_conf {
         let mut text = String::new();
@@ -376,6 +425,8 @@ fn is_sapd_entry(name: &str) -> bool {
         name,
         "oneios/services.d/sapd.conf"
             | "oneios/enabled/sapd"
+            | "oneios/services.d/anisetted.conf"
+            | "oneios/enabled/anisetted"
             | MESCAL_ADDON_PATH
             | FAIRPLAY_ADDON_PATH
             | APPLEID_ADDON_PATH
@@ -552,4 +603,8 @@ pub mod kit;
 mod kit_tests;
 /// The phone's network and zstd for `kit`: oneios-image's transfer and the `ruzstd` decoder.
 pub mod kit_transfer;
+/// `oneios-tool sapd nac-fetch`: extract the pinned macOS 27.0.1 (`26A434`) arm64e `AppleAccount` Mach-O.
+pub mod nac_fetch;
+#[cfg(test)]
+mod nac_fetch_tests;
 pub mod native;

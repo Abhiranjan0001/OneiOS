@@ -445,3 +445,32 @@ fn compat_sources_and_patch_0124_invariants() {
         assert!(patch.contains(&format!("\"{leaf}\"")), "patch 0124 missing compat target {leaf:?}");
     }
 }
+
+#[test]
+fn anisetted_is_verified_and_staged_when_present_and_cleaned_on_merge_when_absent() {
+    let dir = materials("anisetted");
+    let manager = dir.join("oneios-init");
+
+    // Unsigned oneios-anisetted is refused loudly.
+    std::fs::write(dir.join(ANISETTE_DAEMON), b"not a Mach-O").unwrap();
+    assert!(verify_materials(&dir).unwrap_err().to_string().contains(ANISETTE_DAEMON));
+
+    // Signed arm64e iOS Mach-O passes preflight and is staged with its oneios-init service.
+    std::fs::write(dir.join(ANISETTE_DAEMON), signed_manager()).unwrap();
+    verify_materials(&dir).unwrap();
+    let files = service_addon_files(&dir, Some(&manager), None, true, None).unwrap();
+    let blob = boot_addon::pack(&files).unwrap();
+    let read = boot_addon::read(&blob).unwrap();
+    assert!(read.iter().any(|(n, m, _)| n == "oneios/sapd/oneios-anisetted" && *m == 0o755));
+    assert!(read.iter().any(|(n, m, _)| n == "oneios/services.d/anisetted.conf" && *m == 0o644));
+    assert!(read.iter().any(|(n, _, _)| n == "oneios/enabled/anisetted"));
+
+    // Merging a kit that omits oneios-anisetted drops the stale daemon and service files.
+    std::fs::remove_file(dir.join(ANISETTE_DAEMON)).unwrap();
+    let merged = service_addon_files(&dir, Some(&manager), None, true, Some(&blob)).unwrap();
+    assert!(!merged.iter().any(|(n, _, _)| n == "oneios/sapd/oneios-anisetted"));
+    assert!(!merged.iter().any(|(n, _, _)| n == "oneios/services.d/anisetted.conf"));
+    assert!(!merged.iter().any(|(n, _, _)| n == "oneios/enabled/anisetted"));
+    assert!(merged.iter().any(|(n, _, _)| n == "oneios/sapd/sapd-ios"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

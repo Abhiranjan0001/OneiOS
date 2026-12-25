@@ -4238,6 +4238,56 @@ oneios-tool build_ikernel_guest` (the control, the conversions, unity gain at 0 
 **Phone proof (not booted):** both `opened` lines, `ikernel: mic: iOS started recording` in Voice Memos and with Siri,
 and a Voice Memos recording that plays back.
 
+### Takeover speaker: AAudio NO_SERVICE, periods rejected (issue #551; host-tested only, not phone-booted)
+
+**What the logs show** (#517 report 91 Nubia, #486 report 73, #503 report 82, #524 report 93; Android 13, 14, 16 and
+17, not the S928B, Pixel 9 Pro or A27, which show 0 rejected). After `ikernel: audio: first PCM` the helper's
+speaker open did not return: `ikernel: audio: speaker packet rejected (errno 11)` came 2.3 s later, and the link
+ended with `110528 frames queued, 1258816 rejected` (report 91, 134 s with no `open speaker` line at all). Where the
+open did return, it was `oneios-audio: open speaker: AAUDIO_ERROR_NO_SERVICE` about 30 s later (report 73), or
+`start speaker: AAUDIO_ERROR_DISCONNECTED` on MMAP and then `NO_SERVICE` on the mixer track (report 82). The
+microphone's prepare in the same sessions: `open microphone: AAUDIO_ERROR_NO_SERVICE` after 6-16 s. The cause in the
+code: `start_dir` opened the speaker on the helper's only receive loop, so for as long as AAudio waited nothing read
+xnuhost's periods, the socket filled and xnuhost's `write_native_with_gain` got `EAGAIN` for every period. After the
+failure, nothing opened the speaker again (xnuhost sends its native START once). That audioserver had not registered
+`media.audio_policy` / `media.aaudio` while system_server was stopped is a guess; the new startup line below says.
+
+**Fix (`runtime/bridges/audio/aaudio_helper.rs`, `oneios_audio.rs`, `backend.rs`;
+`runtime/xnuhost/src/ikernel_host/devices.rs`).**
+- The helper's `ready:` line is followed by `oneios-audio: audio services: media.audio_flinger registered|missing,
+  media.audio_policy ..., media.aaudio ... (system_server running|stopped)`. It is a
+  `AServiceManager_checkService` look (libbinder_ndk, looked up at run time; it never waits), once at the start and
+  at each retry. Without the symbol it says `not known` and the helper behaves as before.
+- The speaker's open runs on its own `audio-open` thread. The receive loop waits for it up to
+  `ONEIOS_AUDIO_OPEN_WAIT_MS` (default 500 ms, 0-5000). A normal open returns within that and the stream is in place
+  as before. A longer one: `speaker: AAudio's open has not returned in N ms: the receive loop goes on ...`; the loop
+  keeps reading xnuhost, keeps the newest 250 ms of periods in the ring for the stream and takes the stream when the
+  open returns (`speaker: opened off the receive loop in N ms`). A START or STOP meanwhile moves a number; an open
+  that returns for an old number is closed, or kept when the same stream is wanted again.
+- An open that fails with `AAUDIO_ERROR_NO_SERVICE`, `DISCONNECTED` or `TIMEOUT` is tried again: 0.5 s, doubling to
+  at most 30 s, and only once `media.audio_flinger` and `media.audio_policy` are registered (a look every 1 s until
+  then, no AAudio call that would wait again). Lines: `speaker: open failed (...): tried again in N s ...`,
+  `speaker: waiting for the audio services before the next open (...)`, `speaker: opening again after N failed
+  open(s)`. A guest STOP drops a waiting retry; the next START starts over. Other failures are given up as before.
+- With `media.aaudio` known missing, the speaker skips MMAP (`(media.aaudio not registered)` in its `speaker open`
+  line): AAudio's MMAP open would only wait for it, then fall back to the same mixer track.
+- Periods that find no stream are counted, not logged one by one: `speaker: no stream (its open is pending|failed)`
+  at the first, then `speaker: no stream: N frames dropped in N ms (N in all, last open result N)` at most every
+  10 s and when a stream is there again. xnuhost does the same (`RejectTally`): the first `ikernel: audio: speaker
+  packet rejected (errno N)` as before, then `ikernel: audio: N speaker frames in N packets rejected in N ms (errno
+  N, N in all)` at most every 10 s and once when packets are taken again. `audio link ended: ... rejected` is
+  unchanged.
+- The microphone's linger (`ONEIOS_AUDIO_MIC_LINGER_S`) and its own open thread are unchanged.
+
+**Tested (host):** `cargo test --locked -p onebridges --lib audio::` (the new
+`a_blocked_speaker_open_keeps_the_loop_reading_and_retries_once_the_services_appear`,
+`a_slow_open_is_taken_when_it_returns_and_a_final_failure_only_counts_periods`,
+`open_retry_backs_off_and_waits_for_the_audio_services`, `reject_tally_logs_the_first_then_one_summary_per_window`)
+and `cargo test --locked -p xnuhost --lib audio`. **Phone proof (not booted; stage `bin/oneios-audio` and
+`bin/xnuhost`):** on an affected takeover host, the `audio services:` line; with services missing, `waiting for the
+audio services` then `opening again` and `speaker open:` once they appear; `audio link ended` with few or no
+rejected frames. On the S24 Ultra the speaker's lines should be unchanged (its open returns within 500 ms).
+
 ### Missing, unknown
 
 - **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`
@@ -5211,13 +5261,47 @@ on each newly eligible hardware family.
   touchscreen exists (such as HONOR `thp`/`ts_kit` touch hubs; issue #509), logs skipped MT candidates once at
   startup, and includes `thp`, `ts_kit`, `honor_ts`, `syna`, and `ABS_MT_POSITION_X/Y` capability matches in
   `discover_touch_names()`. Side keys remain ungrabbed.
+- **Multitouch protocol A (`touch.rs` `MtProtocol`, issue #509)**: a selected touchscreen without `ABS_MT_SLOT` is
+  read as protocol A: each frame lists every contact (ended by `SYN_MT_REPORT`), a contact keeps the slot of its
+  tracking id (or of its place in the frame when the device sends none), and a contact no longer listed lifts.
+  Before this, such a device was read as protocol B: its first finger went down and never lifted, since protocol A
+  sends no `ABS_MT_TRACKING_ID -1`. Tracker report 87 (#551; HONOR PTP-N59, SM8750, runtime 0.1.114, before #542)
+  selected `/dev/input/event6 "input_mt_wrapper"`, direct, `x 0..10111, y 0..22399` on a 1280x2800 panel
+  (xnuhost-session.log lines 62-65); main selects the same node (`selects_the_logged_touchscreens_of_reports_87_and_92`).
+  HONOR/Huawei THP drivers fill `input_mt_wrapper` from a userspace daemon and are commonly built for protocol A;
+  that this phone's wrapper lacks `ABS_MT_SLOT` is a guess the next report's line shows. Lines (lasting):
+  `ikernel: input PATH "NAME" touch (x A..B, y C..D, MT protocol A (SYN_MT_REPORT, no slots)|B (slots)), not grabbed`
+  and, once per session, `ikernel: input: first touch frame from PATH sent to iOS` (no such line: no contact reached
+  xnuhost, so the device or the vendor's touch daemon sent nothing). Host-tested only
+  (`honor_input_mt_wrapper_protocol_a_taps_lift`, `protocol_a_*`); the PTP-N59 needs a retest on a runtime with
+  this change.
 - **Touch rotation (`touch-rotate=0|90|180|270`)**: rotates normalized iKernel iOS touch coordinates clockwise before
   rim-snap when a digitizer's axes do not match the guest display orientation (default `0`, no-op; issue #520).
+  Tracker report 92 (#551; SM-F971U, SM8850, runtime 0.1.114) drove the inner panel `DSI-1` 1848x2448 (connector 70,
+  xnuhost-session.log line 31) and read `/dev/input/event10 "sec_touchscreen"` (`x 0..4095, y 0..4095`, line 63);
+  touch worked but turned 90 degrees, so the panel/input pairing is right and only the angle is wrong. Both axes are
+  0..4095, so the log holds nothing that says 90 or 270; no automatic angle is set. Every session now logs, once,
+  `ikernel: input: touch rotate N deg (wire mode ..., the touch-rotate switch); Android's own mapping: PATH
+  touch.orientation=ORIENTATION_N|PATH sets no touch.orientation|no NAME.idc in Android's idc folders` (read only,
+  from Android's `.idc` folders by device name). A Fold8 report with that line, or with the angle that works, gives
+  the per-device default.
+  To find the angle on the phone, open the OneiOS app in iOS, Overview, "Touch & S Pen", Touch Rotation, and pick 0, 90,
+  180 or 270: the app writes `touch_rotate.request`, xnuhost turns the session's touch at once (`LIVE_ROTATE`, read
+  once a frame by the session's readers) and saves `touch-rotate=N` in the separate `config/xnuhost.conf` so the next
+  session starts with it; a tracker report then carries it in its switches. Line: `ikernel: control: touch rotate set
+  to N deg from the OneiOS app (saved as touch-rotate=N in PATH|not saved: ...)`. Host-tested only.
 - **Exynos / multi-card DRM (`runtime/bridges/hw/host_device.rs`, `runtime/xnuhost/src/display.rs`)**: when
   `hw-backend-fallback=1` and `/dev/dri/card0` exposes 0 connected panel connectors (such as Exynos Xclipse where
   `card0` is `sgpu`/`amdgpu` and `exynos-drm` exposes `DSI-1` on `card1`; issues #498, #504), `kms::open_for_backend`
   falls back to scanning `/dev/dri/card1..7`, and `drm_init` performs the Exynos CRTC/plane reset before atomic
   modeset whenever `DRM_IOCTL_VERSION` reports an `exynos` driver (leaving Qualcomm `msm_drm` / S24 Ultra untouched).
+  An automatic profile whose GPU probe is `drm-amdgpu` (or whose first panel card is not `card0`) also gets
+  `hw-backend-display=treble`, whose KMS open scans `/dev/dri/card0..7` for the connected panel first. The Galaxy A57
+  report of #551 (SM-A576B, s5e8865, tracker report 80: `gpu-probe=drm-amdgpu panels=DSI-1:1080x2340120hs`, display
+  bridge `samsung` on `card0`, "display: no connected KMS connector") ran runtime 0.1.114, which predates #542; the
+  same facts now select the treble scan (`a57_exynos_panel_on_card1_selects_treble_kms_scan`). When no connector is
+  usable, the error line names the card, its DRM driver and each connector with the reason it was passed over (or
+  `0 connectors: a GPU-only card`), so the next report shows the cause.
 
 ## 7c. Battery (battery bridge, 2026-11-11)
 
@@ -5907,6 +5991,27 @@ the stand-in encoder (below).
   2 s after each command; now the helper backend's receive thread wakes it with each coded unit (`Session::wakes`;
   50 ms guard), and `media: 30 s: worker woken N: by data ..., by the timeout N; 1 ms looks N` says its wake-ups
   (fix/codec-irq, not booted). `runtime/bridges/encoder/README.md` has each.
+- **A hung helper, then a retry flood (issue #551, reports 73 and 93; fixed 2026-12-25, host-tested only, not
+  booted) [F]:** in takeover on a POCO F7 and an RMX5070, `AMediaCodec_createCodecByName` for HEVC 96x96 (P010)
+  waited in `__arm64_sys_nanosleep` until the helper was killed, twice; after `the helper hung 2 times: no more
+  helpers this session` the iKernel codec link still asked the backend at every guest open and logged
+  `codec: the mediacodec-helper encoder refused HEVC 96x96` each time (137 lines in 5.6 s, 110 in 30 s). Now
+  `Backend::open_checked` says why an open was refused (`Refusal::Config`, `Hung`, `Busy`, `Off`). The codec link
+  (`runtime/xnuhost/src/ikernel_host/codec_link.rs`) remembers a configuration (codec, input format, size; 64 at
+  most) that was refused or hung in. It answers the same open at once, without the backend: a hung one with
+  `kVTCouldNotFindVideoEncoderErr`, a refused one with `kVTVideoEncoderMalfunctionErr` as before. After the
+  give-up it answers every encoder open at once with `kVTCouldNotFindVideoEncoderErr`. Each refusal is one line
+  (`codec: the mediacodec-helper encoder refused HEVC 96x96 (P010) (hung in the open)...: the same open is answered
+  at once now, the repeats counted`). The repeats are one line at the 60 s report and at the link's end:
+  `codec: N encoder opens answered at once from this session's refusals (M in all; ...)`. A busy refusal (a killed
+  helper not gone yet) is not remembered. The nanosleep is most likely libbinder's `getService`, which waits up to
+  5 s in 1 s steps for a service that is not registered (a guess). The helper now asks servicemanager once at its
+  start, with `AServiceManager_checkService` (never waits), for `media.resource_manager`, `media.player`,
+  `media.metrics` and `android.hardware.media.c2.IComponentStore/software`. It logs
+  `encoder: helper: media services: media.resource_manager=up|MISSING, ...` (an error line when one is missing) and
+  sends them in its HELLO. A refusal line then adds `not registered when the helper started: ...`, and says when
+  media.resource_manager is the one missing. Phone proof to look for: one `refused` line per configuration, the
+  `answered at once` count, and the `media services:` line.
 - **The stand-in encoder [F]:** for a host with no MediaCodec (the PC). It writes a real stream that decodes to the
   frame it was given: HEVC with every coding unit I_PCM (the frame's samples, raw, at the PCM bit depth that fits the
   guest's buffer, dithered), H.264 as I_PCM or a grey picture. xnuhost runs it in its own process with
@@ -6572,6 +6677,15 @@ an S25 Ultra test. The S24 Ultra keeps its existing modem path.
 
 The SM-S948B can explicitly request the existing native modem bridge under the [cellular experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). The bridge and earlier sound, calls, and data limitations on untested hardware are unchanged.
 
+### Base S26 mobile data in iKernel Takeover
+
+The base S26 (`galaxy-s26` row, `cell-iradio=1`) without the native modem bridge now
+brings up the host's own data bearer through `rild`'s `IRadio` client, gives the
+`rmnet_data*` interface its address and has the takeover uplink route iOS's traffic
+over it ([cellular.md](cellular.md#base-galaxy-s26-mobile-data-in-ikernel-takeover),
+report 68 / issue #474). Host-tested only; `ONEIOS_CELL_DATA=0` or `cell-iradio=0`
+turns it off.
+
 ### Native IOMobileFramebuffer frame timing
 
 The native 24B156 display bridge reports the swap ID and Mach handoff time through
@@ -6914,3 +7028,42 @@ streaming acknowledgement. Check telephoto stills separately.
   or `requestStart` is in flight on a native prepared mic (`self.in_gen != mine`), the opened stream is parked in
   `in_ready` (stopped back to `STOPPED` first if already started) so the next recording reuses it immediately without
   paying another 5 s open; the `opened and started` log line now reports `open <N> ms, start <M> ms`.
+
+### Native microphone kept running after STOP (#483 report 71, #484 report 72; host-tested only, not phone-booted)
+
+**What the 0.1.114 logs show.** Fold5 (report 72), front video: `ikernel: mic: iOS started recording` at
+132244.262, `microphone open: ... AudioRecord, preset voice recognition` printed at once (the prepared stream), then
+`opened and started in 5020 ms`. The second clip ended after 3.9 s with `0 frames to iOS`, and the start returned later
+(`opened and started in 5011 ms, after the guest's STOP: closed`). S26 Ultra (report 71): `opened and started in
+5033 ms`, then a 1.5 s recording with `0 frames to iOS`. The prepared open was instant on both phones. The 5 s is in
+`requestStart`, paid at every recording. The cause inside Android, with system_server stopped, is not proven. No
+logcat of a recording exists.
+
+**Fix (`runtime/bridges/audio/aaudio_helper.rs`).** A native `AU_STOP` keeps the started AudioRecord running for
+`ONEIOS_AUDIO_MIC_LINGER_S` (default 60 s, the same as the speaker's linger; `0` goes back to stop-and-park. It is read from xnuhost's environment, which the helper inherits; there is no `xnuhost.conf` key). The reader
+keeps reading at the hardware's pace and drops the periods. A START within the window turns sending back on with
+the new recording's number: no open, no `requestStart`. A `requestStart` that returns after the guest's STOP (the
+Fold5's 3.9 s clip) is kept running the same way, instead of stopped and paying 5 s again. The window is checked on
+every pass of the receive loop, so a playing speaker cannot keep it open. When it ends, the stream is stopped and
+parked as before. A disconnected lingering stream is closed, not reopened, and the way back closes it. The first
+recording of a session still waits for Android's start. The mic stays on for at most 60 s after a recording.
+
+**Lines:** `oneios-audio: microphone stopped by the guest: ...`, `microphone: kept running for up to N s for the next
+START`, `microphone: started on the running stream in 0 ms (it ran N s since the last STOP: no open, no
+requestStart)`, `microphone: opened and started in N ms (...), after the guest's STOP: kept running for up to N s`,
+and `microphone: kept running N s after the guest's STOP with no START: stopped and parked for reuse`.
+
+**Tested (host):** `cargo test --locked -p onebridges --lib audio::test_audio_helper::mic_`. New tests cover three
+cases. Three STOP/START cycles keep `in_opens == 1` and `requestStart == 1`, with no PCM sent while the stream
+lingers and the first period under 300 ms after START. A 1 s linger ends while the speaker sends a period every 5 ms,
+and the input is parked, not closed. A STOP during a gated `requestStart` leaves the started stream running for the
+next START. Earlier mic tests run with `ONEIOS_AUDIO_MIC_LINGER_S=0`, the old behaviour.
+
+**Phone proof (not booted; stage `bin/oneios-audio`):** record two front or rear videos about 10-40 s apart, or two
+Voice Memos. The second one shows `started on the running stream in 0 ms` and positive `frames to iOS` from its first
+second.
+
+**Not fixed here (needs an iOS log, `oneios-tool phone pull-log`):** Voice Memos stopping before it records
+(Fold5 and S26 Ultra; no `iOS started recording` line, the same as the open S24 Ultra case in "the microphone is
+there but iOS never records"); the S26 Ultra Magnifier crash (no guest fault for it in the xnuhost log). Rear video
+recording is covered by the camera preset fallback in #541 and the S26 rear viewfinder routing in #537.

@@ -9,6 +9,7 @@
 //! drops the signer so the next request rebuilds it — the reference `signer.go`
 //! `get`/`drop` behaviour.
 
+use crate::nac::NacSigner;
 use crate::signer::{Config, Signer};
 use anyhow::Context;
 use std::io::{Read, Write};
@@ -23,6 +24,16 @@ const WARM_WAIT_TIMEOUT: Duration = Duration::from_secs(95);
 struct SignerState {
     signer: Option<Signer>,
     warming: bool,
+}
+
+/// The Absinthe/NAC engine's state. The engine must be used single-threaded, so
+/// its lock is held across a sign; the iCloud handshake lives inside the signer.
+/// `degraded` records a non-recoverable reason (a missing/invalid AOSKit slice)
+/// so `/health` reports it and `/nac/sign` fails fast instead of rebuilding.
+#[derive(Default)]
+struct NacState {
+    signer: Option<NacSigner>,
+    degraded: Option<String>,
 }
 
 enum SignError {
@@ -62,6 +73,7 @@ pub struct Service {
     home_override: Option<std::path::PathBuf>,
     state: Mutex<SignerState>,
     ready: Condvar,
+    nac: Mutex<NacState>,
 }
 
 impl Service {
@@ -71,11 +83,16 @@ impl Service {
             home_override,
             state: Mutex::new(SignerState { signer: None, warming: false }),
             ready: Condvar::new(),
+            nac: Mutex::new(NacState::default()),
         }
     }
 
     fn is_ready(&self) -> bool {
         self.state.lock().map(|g| g.signer.is_some()).unwrap_or(false)
+    }
+
+    fn sap_flavor(&self) -> Option<crate::engines::Flavor> {
+        self.state.lock().ok().and_then(|g| g.signer.as_ref().map(Signer::flavor))
     }
 
     /// Ensure the signer is built without holding the state mutex across the
@@ -155,6 +172,80 @@ impl Service {
         signer.sign(body).map_err(SignError::Sign)
     }
 
+    /// Sign `body` with the Absinthe/NAC engine (the second engine). The engine
+    /// is built lazily from the AOSKit slice; a missing/invalid slice latches a
+    /// `degraded` reason so later requests fail fast with 503 rather than
+    /// rebuilding. The iCloud handshake and its retry live inside the signer.
+    fn nac_sign(&self, body: &[u8]) -> Result<Vec<u8>, SignError> {
+        let mut guard = self.nac.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("NAC lock poisoned")))?;
+        if guard.signer.is_none() {
+            if let Some(reason) = &guard.degraded {
+                return Err(SignError::Unavailable(anyhow::anyhow!("{reason}")));
+            }
+            match NacSigner::new(self.home_override.as_deref()) {
+                Ok(s) => guard.signer = Some(s),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    log(&format!("warning: NAC engine unavailable (health-degraded): {msg}"));
+                    guard.degraded = Some(msg.clone());
+                    return Err(SignError::Unavailable(anyhow::anyhow!(msg)));
+                }
+            }
+        }
+        guard.signer.as_mut().unwrap().sign(body).map_err(SignError::Sign)
+    }
+
+    /// Build the NAC engine (loads + verifies + maps the AOSKit slice) without a
+    /// handshake, so the first `/nac/sign` only pays for the network. A missing
+    /// slice latches `degraded` and is not retried (it will not appear by
+    /// itself); the handshake's own transient failures are retried per request.
+    fn nac_prebuild(&self) {
+        let Ok(mut guard) = self.nac.lock() else { return };
+        if guard.signer.is_some() || guard.degraded.is_some() {
+            return;
+        }
+        match NacSigner::new(self.home_override.as_deref()) {
+            Ok(s) => {
+                guard.signer = Some(s);
+                log("sapd: NAC engine ready");
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                log(&format!("warning: NAC engine unavailable (health-degraded): {msg}"));
+                guard.degraded = Some(msg);
+            }
+        }
+    }
+
+    fn nac_ready(&self) -> bool {
+        self.nac.try_lock().map(|g| g.signer.is_some()).unwrap_or(false)
+    }
+
+    fn nac_degraded(&self) -> Option<String> {
+        self.nac.try_lock().ok().and_then(|g| g.degraded.clone())
+    }
+
+    /// A one-line JSON health summary of both engines for `/health`.
+    fn health_json(&self) -> String {
+        let sap_ready = self.is_ready();
+        let sap_flavor =
+            self.sap_flavor().or_else(|| crate::android_sap::resolve_flavor().ok()).map(crate::engines::Flavor::as_str);
+        let sap_status = match sap_flavor {
+            Some(flavor) => format!("\"ready\":{sap_ready},\"flavor\":{}", json_quote(flavor)),
+            None => format!("\"ready\":{sap_ready}"),
+        };
+        let nac_ready = self.nac_ready();
+        let nac_reason = self.nac_degraded();
+        let nac_status = if nac_ready {
+            "\"ready\":true,\"available\":true".to_string()
+        } else if let Some(reason) = nac_reason {
+            format!("\"ready\":false,\"available\":false,\"reason\":{}", json_quote(&reason))
+        } else {
+            "\"ready\":false,\"available\":true".to_string()
+        };
+        format!("{{\"mandatory\":true,\"sap\":{{{sap_status}}},\"nac\":{{{nac_status}}}}}\n")
+    }
+
     /// On iOS, `getaddrinfo()` blocks for 60 s inside `dnssd_clientstub` if called
     /// before `mDNSResponder` is accepting connections, stalling `guard.warming`
     /// even after Wi-Fi comes up. Wait briefly for `/var/run/mDNSResponder` to
@@ -187,7 +278,8 @@ impl Service {
             for attempt in 1..=90u32 {
                 match service.ensure_signer_warm(WARM_WAIT_TIMEOUT) {
                     Ok(()) => {
-                        log("sapd: signer ready");
+                        let flavor = service.sap_flavor().map(crate::engines::Flavor::as_str).unwrap_or("unknown");
+                        log(&format!("sapd: signer ready (flavor={flavor})"));
                         return;
                     }
                     Err(SignError::Warming) => {
@@ -212,8 +304,13 @@ impl Service {
     pub fn serve(self) -> crate::Result<()> {
         let listener = TcpListener::bind(LISTEN_ADDR).context("bind 127.0.0.1:8099")?;
         log(&format!("sapd: listening on {LISTEN_ADDR}"));
+        log("sapd: mandatory signer active (SAP/Mescal + Absinthe/NAC)");
         let service = Arc::new(self);
         Self::warm(Arc::clone(&service));
+        // Build the NAC engine in the background too; a missing AOSKit slice
+        // health-degrades NAC without affecting SAP or the way back to One UI.
+        let nac_service = Arc::clone(&service);
+        std::thread::spawn(move || nac_service.nac_prebuild());
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
@@ -295,9 +392,38 @@ impl Service {
                     self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
                 }
             },
+            ("POST", "/nac/sign" | "/absinthe-sign" | "/absinthe") => match self.nac_sign(body) {
+                Ok(sig) => {
+                    log(&format!("nac-sign({} bytes) -> signature {} bytes", body.len(), sig.len()));
+                    self.respond_bytes(&mut stream, 200, "application/octet-stream", &sig)
+                }
+                Err(SignError::Warming) => {
+                    log(&format!("nac-sign({} bytes) deferred: engine warming up", body.len()));
+                    self.respond(&mut stream, 503, b"NAC engine warming up\n")
+                }
+                Err(SignError::Unavailable(e)) => {
+                    log(&format!("nac-sign({} bytes) unavailable: {e:#}", body.len()));
+                    self.respond(&mut stream, 503, format!("{e:#}").as_bytes())
+                }
+                Err(SignError::Sign(e)) => {
+                    log(&format!("nac-sign({} bytes) failed: {e:#}", body.len()));
+                    self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                }
+            },
             ("GET", "/healthz") => self.respond(&mut stream, 200, b"ok\n"),
+            ("GET", "/nac/healthz" | "/absinthe-healthz") => self.respond(&mut stream, 200, b"ok\n"),
+            ("GET", "/health") => {
+                self.respond_bytes(&mut stream, 200, "application/json", self.health_json().as_bytes())
+            }
             ("GET", "/readyz") => {
                 if self.is_ready() {
+                    self.respond(&mut stream, 200, b"ok\n")
+                } else {
+                    self.respond(&mut stream, 503, b"warming\n")
+                }
+            }
+            ("GET", "/nac/readyz") => {
+                if self.nac_ready() {
                     self.respond(&mut stream, 200, b"ok\n")
                 } else {
                     self.respond(&mut stream, 503, b"warming\n")
@@ -322,6 +448,26 @@ impl Service {
         stream.flush()?;
         Ok(())
     }
+}
+
+/// Quote a string as a JSON value (escapes `"`, `\\` and control characters).
+/// Enough for the short error reasons `/health` carries.
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn status_reason(status: u16) -> &'static str {
@@ -390,6 +536,15 @@ mod tests {
         assert_eq!(status_reason(200), "OK");
         assert_eq!(status_reason(503), "Service Unavailable");
         assert_eq!(status_reason(500), "Internal Server Error");
+    }
+
+    #[test]
+    fn health_json_reports_sap_flavor() {
+        let svc = Service::new(Config::oneios(), None);
+        let json = svc.health_json();
+        assert!(json.contains("\"mandatory\":true"), "{json}");
+        assert!(json.contains("\"sap\":{\"ready\":false"), "{json}");
+        assert!(json.contains("\"nac\":{"), "{json}");
     }
 
     #[test]

@@ -6,6 +6,8 @@
 //!   build/oneios-fairplay/liboneiosfairplay.a   OneiOSFairPlay.cpp (the patch folder: oneios_fairplay_start, the
 //!                                                IOService of class FairPlayIOKit and its user client, the per-
 //!                                                selector logging, the class-key-free handshake)
+//!                                                + fairplay-pager/FairPlayPager.c (plain C, MIT: the
+//!                                                oneios-fp-pager=1 page-in decryptor, _oneios_fairplay_pager_init)
 //!
 //! Why: the real com.apple.driver.FairPlayIOKit is FORCE_OUT (obfuscated computed tables); without a service,
 //! fairplayd's IOKit channel hangs lockdownd and the apps behind it (droidvm's evidence; docs/userland.md 4a).
@@ -39,9 +41,10 @@ use anyhow::Result;
 // The symbols the archive must define. The class-meta symbols are mangled C++ with Mach-O's added leading
 // underscore — the names `llvm-nm` prints for the archive this generates (verified on the real archive: the
 // leaf-user-client metaclasses of the three entitled spellings, the base implementation class, the service).
-const REQUIRED: [&str; 8] = [
+const REQUIRED: [&str; 9] = [
     "_oneios_fairplay_start",
     "_native_fairplay_allocate",
+    "_oneios_fairplay_pager_init",
     "__GLOBAL__sub_I_OneiOSFairPlay.cpp",
     "__ZN13FairPlayIOKit10gMetaClassE",
     "__ZN23FairPlayIOKitUserClient10gMetaClassE",
@@ -54,10 +57,14 @@ pub fn main() -> Result<()> {
     let ctx = Ctx::new("build-oneios-fairplay", "run through the kernel build")?;
     let here = ctx.repo.join("kernel/patches/oneios-hosted/fairplay");
     let source = here.join("OneiOSFairPlay.cpp");
+    let pager_dir = ctx.repo.join("kernel/patches/oneios-hosted/fairplay-pager");
+    let pager_source = pager_dir.join("FairPlayPager.c");
     gen::need_files(
         &[
             ctx.repo.join("drivers/sources.txt"),
             source.clone(),
+            pager_source.clone(),
+            pager_dir.join("FairPlayPagerCore.h"),
             ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
         ],
         |path| format!("build-oneios-fairplay: {} missing", path.display()),
@@ -77,11 +84,16 @@ pub fn main() -> Result<()> {
         &["__DATA,__mod_init_func"],
         "__GLOBAL__sub_I_OneiOSFairPlay.cpp",
     )?;
+    // The FairPlay pager (plain C, MIT, fairplay-pager/): hooks text_crypter_create so apple_protect_pager
+    // decrypts registered cryptid=1 pages per page on page-in. No C++ static initializer, so its object goes
+    // straight into the archive; -I adds FairPlayPagerCore.h. Default on (oneios-fp-pager=1, 0138).
+    let pager_inc = format!("-I{}", pager_dir.display());
+    let pager_object = compile.object(&record, &pager_source, &out.join("FairPlayPager.o"), &[pager_inc])?;
     let archive = out.join("liboneiosfairplay.a");
-    gen::archive(&archive, &[late])?;
+    gen::archive(&archive, &[late, pager_object])?;
     gen::require_definitions(&ctx, &archive, &REQUIRED)?;
-    gen::write_objects(&ctx, &out, Some("iokit"), &[source])?;
-    println!("build-oneios-fairplay: {} (1 object)", archive.display());
+    gen::write_objects(&ctx, &out, Some("iokit"), &[source, pager_source])?;
+    println!("build-oneios-fairplay: {} (2 objects)", archive.display());
     Ok(())
 }
 

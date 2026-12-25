@@ -142,7 +142,7 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   (PCI control), `kind=2 iface=4` or `5` (QMUX), `client #… opens qmux1` or `qmux2` and nonzero
   QMUX TX and RX. Network registration, the absence of the cellular warning, LTE bars and call
   audio each need separate device evidence.
-- The Rust iKernel modem bridge runs only in Takeover and is opt-in by default (S24 Ultra defaults are unchanged).
+- The Rust iKernel modem bridge runs only in Takeover and is opt-in by default in the iKernel engine on every phone, the S24 Ultra included (S24 Ultra defaults are unchanged; the on-by-default path in "Experimental native radio" below is the XNU engine's hosted kernel only). `native-cellular=1` on an S24 Ultra in iKernel Takeover has not been phone-booted yet ([#489](https://github.com/akshaynexus/OneiOS/issues/489)); a default change there needs the A/B boot rule.
   Both `native-cellular` and `s26-cellular` are exposed in the Switches catalog (`Cellular` group, `line: false`) so
   users can opt in from the OneOS Switches UI (`native-cellular=1` on S24 Ultra / S25 Ultra / S26, or
   `s26-cellular=1` on Galaxy S26 Ultra SM-S948B) and then re-run `sync-v54` / `prepare-v54` so `CommCenter` and
@@ -325,7 +325,7 @@ Phone proof commands (when ready for a cellular session on SM-S928B):
 
 The ASoftware backport is separate from the existing IRadio and `wifi=cell` paths. It adds a guest IOKit baseband driver, a host QMUX-to-QRTR adapter for CommCenter, raw IP for the corresponding Android rmnet data interfaces, SMS handling and Android call-audio routing. The native backend has bounded input, discards callbacks from retired sessions, and explicitly clears the call route on return. It does not change Android rmnet link flags, offloads, or sysctls. If the vendor stack has not already brought up the assigned link, the native data connection is not available. Other devices and default network behavior are unchanged.
 
-This is a hardware-validation candidate, not a supported phone replacement. Takeover enables native cellular by default on a physically matched Galaxy S24 Ultra (SM-S928B / e3q / SM8650) or Galaxy S25 Ultra (SM-S938 / pa3q / SM8750) on Android 17, an exclusive takeover session, and an iPhone18,2 iOS 27.0.1 (24A446) or 27.2.1 (24B156) image with a freshly rebuilt matching baseband kernel. Older kernels, other devices, Hosted mode, and an explicit `wifi=cell` keep existing networking. Set `native-cellular=0` to disable the automatic path; `native-cellular=1` is a strict request that reports unmet prerequisites instead of falling back. Use a separate test Data store so the guest's temporary enabled Messages jobs and migration preference do not change a daily-use profile. Do not use it for emergency or otherwise critical calls. There is no support for in-guest eSIM management, SIM PIN changes, modem firmware operations, carrier profile edits, or diagnostics.
+This is a hardware-validation candidate, not a supported phone replacement. It applies to the XNU engine (the hosted kernel); the iKernel engine keeps native cellular opt-in (section 2 above). In the XNU engine, Takeover enables native cellular by default on a physically matched Galaxy S24 Ultra (SM-S928B / e3q / SM8650) or Galaxy S25 Ultra (SM-S938 / pa3q / SM8750) on Android 17, an exclusive takeover session, and an iPhone18,2 iOS 27.0.1 (24A446) or 27.2.1 (24B156) image with a freshly rebuilt matching baseband kernel. Older kernels, other devices, Hosted mode, and an explicit `wifi=cell` keep existing networking. Set `native-cellular=0` to disable the automatic path; `native-cellular=1` is a strict request that reports unmet prerequisites instead of falling back. Use a separate test Data store so the guest's temporary enabled Messages jobs and migration preference do not change a daily-use profile. Do not use it for emergency or otherwise critical calls. There is no support for in-guest eSIM management, SIM PIN changes, modem firmware operations, carrier profile edits, or diagnostics.
 
 The S24 Ultra candidate shares the Qualcomm bridge; its rmnet data link mapping, Samsung call-audio route and live SMS/calls are not validated. 24B156 is a test candidate using the same hosted kernel archive and bridge. The Messages migration helper reads the build from SystemVersion.plist rather than hard-coding 24A446. The guest baseband ABI was traced on 24A446; the 24B156 CoreTelephony status-bar symbol audit above does not verify its baseband selectors, CommCenter registration or Messages banners. Test 24B156 on a fresh test Data store and report those separately from 24A446.
 
@@ -360,6 +360,46 @@ This is host-tested only: guest modem open, carrier registration, mobile data, o
 On a test phone, confirm that the guest opens its modem channel, then check registration and data without Wi-Fi and
 ordinary calls/texts on a consenting test line. Verify the same functions after returning to One UI. Do not use the
 experiment for emergency or critical calls. To revert, set `s26-cellular=0` and start a new session.
+
+### Base Galaxy S26 mobile data in iKernel Takeover
+
+Report 68 ([issue #474](https://github.com/akshaynexus/OneiOS/issues/474), SM-S942W / `m1q`, runtime 0.1.111,
+24B156, iKernel Takeover, no `native-cellular`): everything but mobile data worked. Its `xnuhost-session.log`:
+
+- line 45: `ikernel: net uplink: primary=none wifi=[idle (iOS controlled)] cell=[down] dns=[]`;
+- line 49: `ikernel: cell: iradio SIM1: radio unavailable; card present, ready; data home, LTE-CA (...); signal -109 dBm
+  (1/4 bars); data calls 0; baseband S942WVLS6BZK1`.
+
+The SIM was ready and registered for data, yet `rild` had no data call and no `rmnet_data*` carried an address. The
+cause is in our code: with `system_server` and `com.android.phone` stopped nobody asks `rild` for a call or gives the
+interface its address (section 4 item 2, the framework's job), and the base S26 row's `cell-iradio=1` client only
+read the state. The native modem bridge was off (it is opt-in outside the S24 and S25 Ultra), and the QMI host PDN of
+the S25 Ultra (and of the S26 Ultra in draft PR #546) does not cover the base S26. `radio unavailable` was also wrong:
+it was the client's default before any `radioStateChanged` indication, not a reading.
+
+What changed (host-tested only, not booted):
+
+- `runtime/bridges/cell/src/data.rs` (`onecell::data`) decides from the slot's state: an active call is used; a
+  ready SIM registered at home on GSM, UMTS, LTE, LTE-CA or NR gets one `setupDataCall` on that access network with a
+  default internet profile; roaming, a locked or absent SIM, and no registration are left alone with a logged reason.
+  The bearer's IPv4 address, resolvers and MTU become `ip link set ... up` and `ip -4 addr add` on the named
+  `rmnet_data*` interface (validated name); IPv6-only bearers are refused (CLAT needs the stopped framework).
+- `runtime/xnuhost/src/ikernel_host/cell_link.rs` runs it once on a worker thread when the native modem bridge does
+  not run, then tells the takeover uplink (`NetUplink::cell_notifier`, one queued command, no polling) to replan
+  table 208 and DNS with the bearer's resolvers. The return deactivates the call (`RadioClient::close`, which now also
+  wakes a request still waiting) and deletes only the address the session added.
+- The APN is empty by default: the network's default APN, which on LTE and NR is the attach bearer's [I: whether
+  Samsung's `rild` accepts an empty APN on this carrier is unknown]. `ONEIOS_CELL_APN=<apn>` names another;
+  `ONEIOS_CELL_DATA=0` keeps the client read-only; `cell-iradio=0` turns the whole client off.
+- The `cell: iradio` line says `radio on (registered; no radioStateChanged yet)` or `radio unreported` until `rild`
+  reports the radio state.
+
+What a base S26 boot must show: `ikernel: cell: data: rmnet_dataN a.b.c.d/p added (cid N, link up, ...)`, then
+`ikernel: net uplink: cell=[rmnet_dataN a.b.c.d/p] primary=rmnet_dataN dns=N`, and Safari loading with Wi-Fi off; at
+the return `ikernel: cell: data: ... taken back` and mobile data working again in One UI. A `setupDataCall ...
+refused: cause N` line names the modem's or carrier's refusal (then try `ONEIOS_CELL_APN`). iOS still shows no
+carrier or bars: CommCenter has no baseband without the native modem bridge (section 2), so the data reaches iOS as
+the host's route, not as a cellular service.
 
 ### Native iKernel eUICC boundary (Takeover)
 

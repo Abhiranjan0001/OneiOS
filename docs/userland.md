@@ -634,6 +634,98 @@ Apple's device keys, and sign-in still fails; the report makes the stopping step
 command. Not phone-booted: host tests only (`cargo test` in runtime/ikernel `appleid`, tools/oneios-tool
 `-p oneios-ioslog appleid`).
 
+### 4e. The on-device Anisette provider and the injected-compat guards (`tools/sapd/compat`; 2026-12-25)
+
+**Why.** The sign-in chain of 4c/4d stops at `ADIProvisioningEnd failed -43004` / `AKAnisetteError -8004`: CoreADI's
+device-local half of Anisette provisioning cannot complete because the real FairPlay/SEP key operations are not
+available. OneiOS now ships an on-device **Anisette provider** (`oneios-anisetted`, loopback `127.0.0.1:6969`, built by
+Stream A) and the `tools/sapd/compat` shim relays AuthKit's Anisette-v3 providers to it, so AuthKit gets usable
+one-time-password headers without CoreADI's device-local provisioning. Ported on top of OneiOS's existing bridge from
+UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the pure-C policy lives in
+`tools/sapd/compat/compat_policy.h`, `oneios_anisette_http.h` and `fp_dead_xpc.h`, the ObjC++ glue in
+`OneiOSAppleID.mm`.
+
+- **Anisette-v3 provider relay (in akd/adid/accountsd/appleaccountd/Preferences).** The shim hooks
+  `-[AKAnisetteProvisioningService attestationDataForRequestData:completion:]` and the iOS 27 internal
+  `_attestationDataForRequestData:completion:` (both return an `AKBAAAttestationData` built from the provider's
+  `X-Apple-I-MD`/`-M`/`-RINFO`), plus `attestationDataForDevice:withRequest:completion:`,
+  `fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:`, the `AKNativeAnisetteService`
+  `fetchAnisetteDataAndProvisionIfNecessary:withCompletion:` / `fetchAttestationDataForRequestData:completion:`, and the
+  client-side `AKAnisetteProvisioningController` `anisetteDataWithCompletion:` / `anisetteDataForURLRequest:completion:`.
+  Every hook goes through OneiOS's ABI check (`oneios_replace_method`): a method whose encoding does not match is
+  refused once with its encoding logged, never force-patched. Config: `ONEIOS_ANISETTE_URL` (default
+  `http://127.0.0.1:6969`); Type-2 store AMD (`X-Apple-AMD`/`-M`, injected into `+[AMSAnisette
+  _headersForRequest:account:type:]` for `type == 2`) from `ONEIOS_AMD_URL` (default `<base>/store`).
+- **Loopback-only by default.** A configured Anisette/AMD URL that is not `http://127.0.0.1:<port>` or
+  `http://localhost:<port>` is refused (the shim logs it and does nothing) unless `ONEIOS_ANISETTE_ALLOW_REMOTE=1` is
+  set; even then a remote request never runs on the main thread.
+- **Hardened no-poll loopback client.** Loopback requests use a direct POSIX TCP HTTP/1.1 client with **zero**
+  `poll()`/`select()` (strict iOS Autobox, e.g. akd, denies `SYS_poll`=230): blocking sockets with
+  `TCP_CONNECTIONTIMEOUT` + `SO_SNDTIMEO`/`SO_RCVTIMEO`, a 250 ms hard cap on the main thread (so the `0x8BADF00D`
+  watchdog never fires) and up to 12 s off it, and a monotonic exponential-backoff circuit breaker (2 s..16 s) when the
+  provider is unreachable, so a down `oneios-anisetted` cannot storm. It never touches NSURLSession +
+  `dispatch_semaphore_wait` on loopback.
+- **FairPlay dead-XPC guard.** When no `fairplayd` can ever answer — no kernel FairPlay bridge (the 0118 software
+  `FairPlayIOKit` or real SEP hardware), and the `com.apple.fairplayd*` LaunchDaemons absent or disabled in
+  `/private/var/db/com.apple.xpc.launchd/disabled.plist` — the shim interposes `xpc_connection_create_mach_service` and
+  hands clients a cancelled XPC connection (`fp_dead_xpc.h`) so AMS/Music/App Store fail fast instead of hanging on a
+  Mach service nobody serves. The decision uses the vendored IOKit tri-state classifier (`rw_fp_classify_hw_iokit`,
+  IOResources reachability checked first so an unreachable registry is *indeterminate*, never a false "absent") and the
+  pure-C `disabled.plist` parser (XML + Apple `bplist00`). It is **OFF by default** on OneiOS because the 0118 bridge is
+  present; `ONEIOS_FP_DEAD_XPC=1`/`=0` forces it on/off. `tools/sapd/fairplay_serve.c` uses the same IOResources-first
+  tri-state, so a transient IOKit miss at `fairplayd` startup no longer sends it into the fast-fail loop (it passes
+  through with the 15 s exit-fallback armed) and a genuinely absent kext still fast-fails.
+- **Keychain downgrade roster.** The `akpu`->`cku` keychain downgrade (4c, the passcode-free guest) now also covers
+  `cdpd`, `cloudd` and `apsd` (keychain-only role, no store/bag/FairPlay work), matching the vendored
+  `rw_proc_needs_kc_compat` roster.
+
+Host-tested only, not phone-booted: `tools/sapd/compat/tests/test_compat_policy.c` and `test_compat_logic.c`
+(`gcc -Wall -Wextra -Werror`, also ASan/UBSan; run by `kernel/tests/host.sh`); `OneiOSAppleID.mm`,
+`OneiOSActivation.mm`, `OneiOSLocation.mm` and `fairplay_serve.c` compile clean against the on-host iOS SDK
+(`clang -target arm64-apple-ios17.0 -isysroot iPhoneOS26.5.sdk -fsyntax-only -fobjc-arc -Wall -Wextra -Werror`); the
+Darwin XPC regression test `test_fp_dead_xpc.m` syntax-checks against the SDK but must be run on a macOS host (it needs
+libxpc at runtime).
+
+### 4f. The iOS-27 clean sign-in / sign-out hooks (`tools/sapd/compat/OneiOSSignInCompat.mm`; 2026-12-25)
+
+**Why.** Even with usable Anisette (4e), iOS 27 sign-in/sign-out still stalls on a hosted-XNU phone that has no
+Apple SEP, no hardware APNs registration and missing cloud/backup daemons: sign-in hangs ~180 s on
+`IDSSignInController` waiting for APNs, `cdpd` loops its CloudKit repair, BAA attestation is demanded of a "VM",
+and sign-out blocks on absent dataclass daemons or is refused with `ACErrorDeniedByPlugin`. The hooks here make
+the no-Mac flow complete. They are **ported from `tiann/iauth@88c16e9` `src/auth_compat.mm` (GPL-3.0-or-later)**
+and live in their own file `tools/sapd/compat/OneiOSSignInCompat.mm`, which keeps iauth's GPL-3.0 SPDX header —
+the GPL code is **never merged into** the BSD-2-Clause-Patent `OneiOSAppleID.mm` (it only calls three thin
+bridges there: OneiOS's ABI-checked method replacement and the on-device Anisette data).
+
+On by default in the auth daemons, `cdpd`, `mobileactivationd`, `identityservicesd` and the Settings sign-out UI
+(`oneios_appleid_wants_signin_compat_c`); `ONEIOS_APPLEID_SIGNIN_COMPAT=0` turns them off. Every hook is
+class-gated (a no-op where the framework is absent) and goes through `oneios_replace_method` (refused-and-logged
+once on an unexpected ABI, never force-patched):
+
+- **BAA attestation exemption** — `AKDevice isStrongDeviceIdentitySupported` → NO,
+  `AKStrongDeviceIdentitySigner _shouldExcludeBAAForProcessName:requestHostName:completion:` → excludes,
+  `AKNativeAnisetteService _isProcessExemptedFromVMBAA` → YES, `AKBAAAttestationData`
+  `updateFromAnisetteData:`/`encodeWithCoder:`/`allHeaders` (filled from the provider), and the
+  `refreshBAADeviceTokenWithCompletion:` no-ops on `AKAnisetteProvisioningService`/`Controller`.
+- **cdpd repair-loop prevention** — `CDPDClientHandler` `handleCloudDataProtectionState…`/`repairCloudDataProtectionState…`/`repairPDPState…`
+  short-circuit when interactive, `shouldPerform{,Authenticated,SilentEscrowRecord}Repair…` → NO,
+  `CDPDStateMachine shouldAllowCDPEnrollment` → NO.
+- **APNs stall kill** — `IDSSignInController signInTimeout` capped at ≤5 s, and the two `signInUsername:…waitUntilRegistered:…`
+  entry points forced to `waitUntilRegistered=NO`.
+- **Find-My veto override** — `ACDAccountNotifier canRemoveAccount:inStore:error:` turns a Find-My
+  `ACErrorDeniedByPlugin` (com.apple.accounts 17) for an AppleAccount into success.
+- **Fast legacy sign-out path** — `+[AAFeatureFlags isBetterSignOutEnabled]` → NO,
+  `+[AAUIFeatureFlags isSignOutRedesignEnabled]` → NO, `-[AAUISignOutController _dataclassOptions]` → `@{}`.
+- **mobileactivationd local activation** — `DeviceType should_hactivate` → YES and
+  `MobileActivationDaemon getActivationStateWithCompletionBlock:` → `Activated`.
+
+Host-tested only (not phone-booted): `OneiOSSignInCompat.mm` and `OneiOSAppleID.mm` compile clean against the
+on-host iOS SDK (`clang -target arm64-apple-ios17.0 -isysroot iPhoneOS26.5.sdk -fsyntax-only -fobjc-arc -Wall
+-Wextra -Werror`); the process roster is covered by `test_compat_logic.c`
+(`oneios_appleid_wants_signin_compat_c`). The actual hook effect needs a phone boot, and for the daemons not
+already injected (`mobileactivationd`, `identityservicesd`) `liboneios-appleid.dylib` must be added to the
+exec-time inject allowlist (Stream D kernel patch / Stream E `proc.rs`) — see `docs/research/stream-F-notes.md`.
+
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
 Everything they publish at 27.0.1 is iPad17,3 (J820AP). Checked against the iPhone18,2 device tree of the

@@ -18,6 +18,10 @@
 //! - A watchdog thread names the MediaCodec call an open waits in, at 1 s and 2 s (`encoder: helper: an open of HEVC
 //!   96x96 (NV12) has waited 1000 ms in AMediaCodec_configure`), and an open that came back after 1 s says how long it
 //!   took. Nothing is written while opens are fast.
+//! - Since issue #551 (2026-12-25) it asks servicemanager once, at its start, whether the Android media services
+//!   MediaCodec's open may wait for are registered (`AServiceManager_checkService`, which never waits; the list is
+//!   [`MEDIA_SERVICES`]), sends them in its HELLO (b registered, c asked about) and says them in one line
+//!   (`encoder: helper: media services: media.resource_manager=MISSING, ...`, an error line when one is missing).
 //!
 //! Since 2026-11-24 it decodes too (README.md "The decoder"): right after its HELLO the device sends the media pool
 //! (ENC_MSG_POOL: the RAM's memfd by SCM_RIGHTS), which the helper maps; a decoder session (DEC_MSG_OPEN) is MediaCodec
@@ -426,6 +430,66 @@ fn warm_up(link: Link) {
     );
 }
 
+/// The Android media services of [`MEDIA_SERVICES`] registered now (`present`) and asked about (`checked`), asked of
+/// servicemanager once at the start with `AServiceManager_checkService`, which never waits (issue #551: an open that
+/// hangs in `AMediaCodec_createCodecByName` with system_server stopped waits for one of them). The stand-in (a host,
+/// the tests) takes them from ONEIOS_ENCODER_STUB_SERVICES=`present/checked` (bit masks), else asks none.
+fn media_services() -> (u32, u32) {
+    if stub_wanted() {
+        let given = std::env::var("ONEIOS_ENCODER_STUB_SERVICES").unwrap_or_default();
+        let mut bits = given.split('/').map(|w| w.trim().parse::<u32>().ok());
+        return match (bits.next().flatten(), bits.next().flatten()) {
+            (Some(present), Some(checked)) => (present & checked, checked),
+            _ => (0, 0),
+        };
+    }
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::{c_char, c_void, CString};
+        type CheckService = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+        type DecStrong = unsafe extern "C" fn(*mut c_void);
+        let sym = |name: &std::ffi::CStr| onecamera::android::platform_symbol(name);
+        let (Some(check), Some(dec)) = (sym(c"AServiceManager_checkService"), sym(c"AIBinder_decStrong")) else {
+            return (0, 0);
+        };
+        // SAFETY: platform symbols of libbinder_ndk, by their C signatures (binder_manager.h, binder_ibinder.h).
+        let (check, dec) = unsafe {
+            (
+                std::mem::transmute::<*mut c_void, CheckService>(check),
+                std::mem::transmute::<*mut c_void, DecStrong>(dec),
+            )
+        };
+        let (mut present, mut checked) = (0, 0);
+        for (bit, name) in MEDIA_SERVICES {
+            let Ok(name) = CString::new(name) else { continue };
+            // SAFETY: a valid C string; the binder checkService returns (a strong reference) is let go at once.
+            let binder = unsafe { check(name.as_ptr()) };
+            checked |= bit;
+            if !binder.is_null() {
+                present |= bit;
+                // SAFETY: the reference checkService gave this call.
+                unsafe { dec(binder) };
+            }
+        }
+        (present, checked)
+    }
+    #[cfg(not(target_os = "android"))]
+    (0, 0)
+}
+
+/// The services line's words: `media services: media.resource_manager=MISSING, media.player=up, ...`.
+fn media_services_text(present: u32, checked: u32) -> String {
+    if checked == 0 {
+        return "media services: not asked".into();
+    }
+    let parts: Vec<String> = MEDIA_SERVICES
+        .iter()
+        .filter(|(bit, _)| checked & bit != 0)
+        .map(|(bit, name)| format!("{name}={}", if present & bit != 0 { "up" } else { "MISSING" }))
+        .collect();
+    format!("media services: {}", parts.join(", "))
+}
+
 /// The helper's main: its exit code.
 pub fn main() -> i32 {
     // SAFETY: plain prctl(2): this process gets SIGTERM when xnuhost ends.
@@ -445,11 +509,17 @@ pub fn main() -> i32 {
     let mut sessions: Vec<(u32, Box<dyn Session>, u64)> = Vec::with_capacity(HELPER_SESSIONS);
     let mut coded = vec![0u8; CODED_CAP];
     let mut payload = Vec::new();
-    let hello = EncMsg { a: ENC_LINK_VERSION, ..EncMsg::new(ENC_MSG_HELLO, 0) };
+    // The media services MediaCodec's open may wait for (issue #551), asked once (never waits): in the HELLO for
+    // xnuhost's refusal lines, and a line of their own.
+    let (present, checked) = media_services();
+    let hello = EncMsg { a: ENC_LINK_VERSION, b: present, c: checked, ..EncMsg::new(ENC_MSG_HELLO, 0) };
     if hello.send(&mut *link.lock().unwrap_or_else(PoisonError::into_inner), &[]).is_err() {
         return 1;
     }
     let decoders_backend = receive_pool(&reader, &link).map(|pool| decode_backend(pool, &link));
+    if checked != 0 {
+        say(&link, !missing_media_services(present, checked).is_empty(), &media_services_text(present, checked));
+    }
     let mut decoders: Vec<(u32, Box<dyn Decoder>)> = Vec::with_capacity(HELPER_SESSIONS);
     #[cfg(target_os = "android")]
     if let Some(threads) = threads {

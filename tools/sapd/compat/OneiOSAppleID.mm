@@ -14,15 +14,29 @@
 //     ONEIOS_SAPD_URL), one consistent store User-Agent (env ONEIOS_STORE_UA), storefront
 //     suffix normalization (,32 -> ,29) on ACAccount and *.itunes.apple.com response headers,
 //     and the APSR reverse-push disable; the STDRDL/STDQ purchase-download path lands behind
-//     ONEIOS_STORE_DOWNLOAD=1 (opt-in until phone-proven).
+//     ONEIOS_STORE_DOWNLOAD=0 disables the STDQ/STDRDL store download path (default on).
 // Apple-side contracts identified by oosexgang/hakios-xnu-kernel.
+// AuthKit Anisette-v3 provider relay, the hardened no-poll loopback HTTP client, the FairPlay
+// dead-XPC guard, and the IOKit tri-state / disabled.plist classifier are ported on top of this
+// bridge from UniXNU/AppleAuthStore@ceacc01 (compat/AppleAuthStoreCompat.mm, SPDX MIT within an
+// MPL-2.0 repo). The pure-C policy helpers live in compat_policy.h, oneios_anisette_http.h and
+// fp_dead_xpc.h (all SPDX MIT); the ObjC++ glue below is OneiOS's (BSD-2-Clause-Patent).
 #import "OneiOSAppleID.h"
 #import "AbsintheBag.h"
+#if !ONEIOS_APPLEID_TEST
+#import "OneiOSSignInCompat.h"
+#endif
 
 #import <Security/Security.h>
+#include <arpa/inet.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <os/log.h>
@@ -30,9 +44,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
+
+#include "compat_policy.h"
+#include "oneios_anisette_http.h"
+#if !ONEIOS_APPLEID_TEST
+#include <xpc/xpc.h>
+#include "fp_dead_xpc.h"
+#endif
 
 static os_unfair_lock oneios_appleid_lock = OS_UNFAIR_LOCK_INIT;
 static IMP oneios_original_acd_add;
@@ -87,6 +110,8 @@ static char oneios_store_context_key;
 
 #if !ONEIOS_APPLEID_TEST
 static unsigned oneios_active_roles;
+static BOOL oneios_active_anisette;
+static BOOL oneios_active_signin_compat;
 #endif
 
 static constexpr NSUInteger kOneiOSAMSBagValueTypeArray = 0;
@@ -645,7 +670,7 @@ static NSString *oneios_store_user_agent(void)
 static BOOL oneios_store_download_enabled(void)
 {
     const char *env = getenv("ONEIOS_STORE_DOWNLOAD");
-    return env && strcmp(env, "1") == 0;
+    return !(env && strcmp(env, "0") == 0);
 }
 
 static oneios_os_version_t oneios_store_device_os_version(void)
@@ -2103,10 +2128,1038 @@ __attribute__((used)) static const struct {
     {reinterpret_cast<const void *>(oneios_sec_item_update), reinterpret_cast<const void *>(SecItemUpdate)},
 };
 
+/* ============================================================================
+ * AuthKit Anisette-v3 provider relay + Type-2 store AMD, over a hardened no-poll
+ * loopback HTTP client. Ported on top of this bridge from
+ * UniXNU/AppleAuthStore@ceacc01 (compat/AppleAuthStoreCompat.mm, SPDX MIT).
+ *
+ * The on-device provider is oneios-anisetted on 127.0.0.1:6969 (ONEIOS_ANISETTE_URL);
+ * Type-2 store AMD comes from ONEIOS_AMD_URL (default <base>/store). Loopback-only is
+ * enforced: a non-loopback URL is refused unless ONEIOS_ANISETTE_ALLOW_REMOTE=1.
+ * ============================================================================ */
+
+static os_unfair_lock oneios_anisette_lock = OS_UNFAIR_LOCK_INIT;
+static pthread_mutex_t oneios_ani_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static oneios_backoff_state_t oneios_ani_cb = {0u, 0LL};
+static __thread int oneios_in_anisette_fetch = 0;
+
+static BOOL oneios_is_main_thread(void)
+{
+    return (pthread_main_np() != 0) || [NSThread isMainThread];
+}
+
+static int oneios_anisette_allow_remote(void)
+{
+    const char *env = getenv("ONEIOS_ANISETTE_ALLOW_REMOTE");
+    return (env && !strcmp(env, "1")) ? 1 : 0;
+}
+
+/* The configured, loopback-enforced Anisette base URL (no trailing slash), or nil when refused. */
+static NSString *oneios_anisette_base_url(void)
+{
+    static NSString *url;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *env = getenv("ONEIOS_ANISETTE_URL");
+        NSString *raw = (env && env[0] != '\0') ? [NSString stringWithUTF8String:env] : @"http://127.0.0.1:6969";
+        const char *cstr = raw.UTF8String;
+        if (cstr && oneios_anisette_url_allowed(cstr, oneios_anisette_allow_remote())) {
+            url = [raw hasSuffix:@"/"] ? [raw substringToIndex:raw.length - 1] : raw;
+        } else {
+            os_log(OS_LOG_DEFAULT,
+                   "OneiOSAppleID: refusing non-loopback Anisette URL %{public}@ "
+                   "(set ONEIOS_ANISETTE_ALLOW_REMOTE=1 to override)",
+                   raw);
+            url = nil;
+        }
+    });
+    return url;
+}
+
+static NSString *oneios_amd_url(void)
+{
+    static NSString *url;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *env = getenv("ONEIOS_AMD_URL");
+        if (env && env[0] != '\0') {
+            NSString *raw = [NSString stringWithUTF8String:env];
+            const char *cstr = raw.UTF8String;
+            url = (cstr && oneios_anisette_url_allowed(cstr, oneios_anisette_allow_remote())) ? raw : nil;
+        } else {
+            NSString *base = oneios_anisette_base_url();
+            url = base ? [base stringByAppendingString:@"/store"] : nil;
+        }
+    });
+    return url;
+}
+
+static void oneios_set_sock_timeout_ms(int fd, int optname, int64_t ms)
+{
+    struct timeval tv;
+    long sec = 0;
+    int usec = 0;
+    rw_sock_timeval_from_ms(ms, &sec, &usec);
+    tv.tv_sec = sec;
+    tv.tv_usec = usec;
+    (void)setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
+}
+
+static void oneios_configure_loopback_socket(int fd, int connect_ms, int io_ms)
+{
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+#ifdef TCP_CONNECTIONTIMEOUT
+    int conn_sec = rw_loopback_connect_timeout_sec(connect_ms);
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &conn_sec, sizeof(conn_sec));
+#endif
+    int snd_ms = (connect_ms > 0 && (io_ms <= 0 || connect_ms < io_ms)) ? connect_ms : io_ms;
+    oneios_set_sock_timeout_ms(fd, SO_SNDTIMEO, snd_ms > 0 ? snd_ms : 250);
+    oneios_set_sock_timeout_ms(fd, SO_RCVTIMEO, io_ms > 0 ? io_ms : 250);
+}
+
+/*
+ * Direct POSIX TCP HTTP/1.1 client for loopback (127.0.0.1 / localhost) endpoints.
+ * Never touches NSURLSession / dispatch_semaphore_wait (so no trap=-36 / 0x8BADF00D main-thread
+ * stalls), and uses blocking sockets + TCP_CONNECTIONTIMEOUT + SO_SNDTIMEO/SO_RCVTIMEO with ZERO
+ * poll()/select() syscalls, because strict iOS Autobox profiles (akd denies SYS_poll=230) would
+ * otherwise kill the request. The whole exchange is bounded by `total_ms` (250 ms on the main
+ * thread, see rw_sync_http_loopback_timeout_ms).
+ */
+static NSData *oneios_loopback_http_request(uint16_t port, const char *path, NSString *method,
+                                            NSDictionary<NSString *, NSString *> *hdrs, NSData *reqBody, int connect_ms,
+                                            int total_ms, size_t max_body, long *status_out, int *connect_err_out)
+{
+    if (status_out)
+        *status_out = 0;
+    if (connect_err_out)
+        *connect_err_out = 0;
+    if (port == 0u || path == NULL || path[0] != '/' || total_ms <= 0 || max_body == 0u)
+        return nil;
+    int64_t deadline_ms = oneios_monotonic_ms() + (int64_t)total_ms;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (connect_err_out)
+            *connect_err_out = errno;
+        return nil;
+    }
+    oneios_configure_loopback_socket(fd, connect_ms > 0 ? connect_ms : 100, total_ms);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_len = sizeof(sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int rc;
+    do {
+        rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    } while (rc < 0 && errno == EINTR && oneios_monotonic_ms() < deadline_ms);
+    if (rc != 0) {
+        if (connect_err_out)
+            *connect_err_out = errno;
+        close(fd);
+        return nil;
+    }
+
+    NSString *mstr = (method != nil && method.length > 0) ? method : @"GET";
+    NSMutableString *reqHdr = [NSMutableString
+        stringWithFormat:@"%@ %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n", mstr, path, (unsigned)port];
+    for (id k in hdrs) {
+        if (![k isKindOfClass:[NSString class]])
+            continue;
+        NSString *ks = (NSString *)k;
+        if ([ks caseInsensitiveCompare:@"Host"] == NSOrderedSame ||
+            [ks caseInsensitiveCompare:@"Connection"] == NSOrderedSame ||
+            [ks caseInsensitiveCompare:@"Content-Length"] == NSOrderedSame)
+            continue;
+        id v = hdrs[ks];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0)
+            [reqHdr appendFormat:@"%@: %@\r\n", ks, (NSString *)v];
+    }
+    if (reqBody.length > 0 || [mstr isEqualToString:@"POST"] || [mstr isEqualToString:@"PUT"])
+        [reqHdr appendFormat:@"Content-Length: %lu\r\n", (unsigned long)reqBody.length];
+    [reqHdr appendString:@"\r\n"];
+
+    NSData *hdrData = [reqHdr dataUsingEncoding:NSUTF8StringEncoding];
+    if (hdrData.length == 0) {
+        close(fd);
+        return nil;
+    }
+    __block int send_fd = fd;
+    __block int64_t send_deadline = deadline_ms;
+    BOOL (^send_buf)(const uint8_t *, size_t) = ^BOOL(const uint8_t *buf, size_t len) {
+        size_t sent = 0u;
+        while (sent < len) {
+            int64_t rem = send_deadline - oneios_monotonic_ms();
+            if (rem <= 0LL)
+                return NO;
+            oneios_set_sock_timeout_ms(send_fd, SO_SNDTIMEO, rem);
+            ssize_t nw = send(send_fd, buf + sent, len - sent, 0);
+            if (nw > 0) {
+                sent += (size_t)nw;
+                continue;
+            }
+            if (nw < 0 && errno == EINTR)
+                continue;
+            return NO;
+        }
+        return YES;
+    };
+    if (!send_buf((const uint8_t *)hdrData.bytes, hdrData.length) ||
+        (reqBody.length > 0 && !send_buf((const uint8_t *)reqBody.bytes, reqBody.length))) {
+        close(fd);
+        return nil;
+    }
+
+    size_t raw_cap = max_body + 16384u;
+    NSMutableData *raw = [NSMutableData dataWithCapacity:4096u];
+    uint8_t chunk[4096];
+    size_t hdr_end = 0u;
+    BOOL parsed_hdr = NO;
+    BOOL is_chunked = NO;
+    BOOL has_cl = NO;
+    size_t expected_cl = 0u;
+
+    for (;;) {
+        int64_t rem = deadline_ms - oneios_monotonic_ms();
+        if (rem <= 0LL) {
+            close(fd);
+            return nil;
+        }
+        oneios_set_sock_timeout_ms(fd, SO_RCVTIMEO, rem);
+        ssize_t nr = recv(fd, chunk, sizeof(chunk), 0);
+        if (nr < 0 && errno == EINTR)
+            continue;
+        if (nr < 0) {
+            close(fd);
+            return nil;
+        }
+        if (nr == 0)
+            break;
+        if (raw.length + (size_t)nr > raw_cap) {
+            close(fd);
+            return nil;
+        }
+        [raw appendBytes:chunk length:(size_t)nr];
+        if (!parsed_hdr && oneios_http_find_hdr_end((const char *)raw.bytes, raw.length, &hdr_end)) {
+            parsed_hdr = YES;
+            NSString *hs = [[NSString alloc] initWithBytes:raw.bytes
+                                                    length:(hdr_end >= 4u ? hdr_end - 4u : hdr_end)
+                                                  encoding:NSISOLatin1StringEncoding];
+            if (hs != nil) {
+                NSString *low = hs.lowercaseString;
+                if ([low containsString:@"transfer-encoding: chunked"]) {
+                    is_chunked = YES;
+                } else {
+                    const char *cs = low.UTF8String;
+                    const char *p = cs ? strstr(cs, "content-length:") : NULL;
+                    if (p != NULL) {
+                        p += 15;
+                        while (*p == ' ' || *p == '\t')
+                            p++;
+                        if (*p >= '0' && *p <= '9') {
+                            unsigned long long v = strtoull(p, NULL, 10);
+                            if (v <= max_body) {
+                                has_cl = YES;
+                                expected_cl = (size_t)v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (parsed_hdr && has_cl && !is_chunked && raw.length >= hdr_end + expected_cl)
+            break;
+    }
+    close(fd);
+
+    if (!parsed_hdr || hdr_end < 4u)
+        return nil;
+    const char *bytes = (const char *)raw.bytes;
+    long code = 0;
+    if (!oneios_http_parse_status_line(bytes, hdr_end - 4u, &code))
+        return nil;
+    if (status_out)
+        *status_out = code;
+    const uint8_t *bptr = (const uint8_t *)(bytes + hdr_end);
+    size_t blen = raw.length - hdr_end;
+    if (is_chunked) {
+        size_t cap = (blen <= max_body) ? blen : max_body;
+        uint8_t *dec = (uint8_t *)malloc(cap > 0u ? cap : 1u);
+        if (dec == NULL)
+            return nil;
+        size_t out_len = 0u;
+        BOOL ok = oneios_http_decode_chunked(bptr, blen, dec, cap, &out_len) ? YES : NO;
+        NSData *out = (ok && out_len > 0u && out_len <= max_body) ? [NSData dataWithBytes:dec length:out_len] : nil;
+        free(dec);
+        return out;
+    }
+    if (has_cl && blen > expected_cl)
+        blen = expected_cl;
+    return (blen > 0u && blen <= max_body) ? [NSData dataWithBytes:bptr length:blen] : nil;
+}
+
+/*
+ * GET a JSON body from the configured provider. Loopback URLs go through the no-poll POSIX client
+ * (main thread capped at 250 ms, background at up to 12 s). A non-loopback URL is only reached when
+ * ONEIOS_ANISETTE_ALLOW_REMOTE=1 is set, and then only off the main thread, via a bounded
+ * NSURLSession sync (never on the main thread, to avoid the watchdog).
+ */
+static NSDictionary *oneios_provider_get_json(NSString *urlStr)
+{
+    if (urlStr == nil)
+        return nil;
+    if (oneios_in_anisette_fetch > 0)
+        return nil;
+    int64_t now_ms = oneios_monotonic_ms();
+    pthread_mutex_lock(&oneios_ani_cb_mu);
+    BOOL cbOpen = oneios_backoff_is_open(&oneios_ani_cb, now_ms) ? YES : NO;
+    pthread_mutex_unlock(&oneios_ani_cb_mu);
+    if (cbOpen)
+        return nil;
+
+    const char *urlc = urlStr.UTF8String;
+    BOOL is_main = oneios_is_main_thread();
+    BOOL is_loopback = (urlc && oneios_anisette_is_loopback_url(urlc)) ? YES : NO;
+    if (!is_loopback && is_main)
+        return nil; /* never block the main thread on a remote request */
+
+    long status = 0;
+    NSData *respData = nil;
+    oneios_in_anisette_fetch++;
+    if (is_loopback) {
+        char host[64] = "";
+        char path[512] = "";
+        uint16_t port = 0u;
+        if (oneios_anisette_parse_http_endpoint(urlc, host, sizeof(host), &port, path, sizeof(path))) {
+            int64_t total_ms = rw_sync_http_loopback_timeout_ms(12, is_main);
+            int conn_ms = is_main ? 80 : 1000;
+            for (int attempt = 0;; attempt++) {
+                status = 0;
+                respData = oneios_loopback_http_request(port, path, @"GET",
+                                                        @{@"User-Agent": @"OneiOSAnisette/1.0",
+                                                          @"Accept": @"application/json"},
+                                                        nil, conn_ms, (int)total_ms, 65536u, &status, NULL);
+                if (is_main || !oneios_anisette_should_retry_connect(true, status, attempt))
+                    break;
+                usleep(100000);
+            }
+        }
+    } else {
+        int64_t eff = oneios_sync_effective_timeout_sec(12, is_main);
+        if (eff > 0) {
+            NSURL *url = [NSURL URLWithString:urlStr];
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+            req.HTTPMethod = @"GET";
+            req.timeoutInterval = (NSTimeInterval)eff;
+            [req setValue:@"OneiOSAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
+            [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+            NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+            cfg.timeoutIntervalForRequest = (NSTimeInterval)eff;
+            cfg.timeoutIntervalForResource = (NSTimeInterval)eff;
+            NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSData *body = nil;
+            __block long st = 0;
+            NSURLSessionDataTask *task = [session
+                dataTaskWithRequest:req
+                  completionHandler:^(NSData *b, NSURLResponse *resp, NSError *err) {
+                      (void)err;
+                      if ([resp isKindOfClass:[NSHTTPURLResponse class]])
+                          st = (long)((NSHTTPURLResponse *)resp).statusCode;
+                      body = (b.length > 0 && b.length <= 65536u) ? [b copy] : nil;
+                      dispatch_semaphore_signal(sem);
+                  }];
+            [task resume];
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, eff * NSEC_PER_SEC)) == 0) {
+                respData = body;
+                status = st;
+            } else {
+                [task cancel];
+            }
+        }
+    }
+    oneios_in_anisette_fetch--;
+
+    if (status == 0 || status == 503) {
+        pthread_mutex_lock(&oneios_ani_cb_mu);
+        (void)oneios_backoff_record_failure(&oneios_ani_cb, oneios_monotonic_ms(), 2000LL, 16000LL);
+        pthread_mutex_unlock(&oneios_ani_cb_mu);
+        return nil;
+    }
+    pthread_mutex_lock(&oneios_ani_cb_mu);
+    oneios_backoff_record_success(&oneios_ani_cb);
+    pthread_mutex_unlock(&oneios_ani_cb_mu);
+    if (status != 200 || respData == nil)
+        return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+    return [parsed isKindOfClass:[NSDictionary class]] ? (NSDictionary *)parsed : nil;
+}
+
+/* Type-1 GrandSlam Anisette headers from the provider (X-Apple-I-MD*, ...). */
+static NSDictionary *oneios_fetch_anisette_headers(void)
+{
+    NSString *base = oneios_anisette_base_url();
+    if (base == nil)
+        return nil;
+    NSDictionary *dict = oneios_provider_get_json([base stringByAppendingString:@"/"]);
+    if (dict == nil)
+        return nil;
+    id otp = dict[@"X-Apple-I-MD"];
+    id mid = dict[@"X-Apple-I-MD-M"];
+    if (![otp isKindOfClass:[NSString class]] || [(NSString *)otp length] == 0 ||
+        ![mid isKindOfClass:[NSString class]] || [(NSString *)mid length] == 0)
+        return nil;
+    NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:12];
+    static NSString *const kCopyKeys[] = {@"X-Apple-I-MD",      @"X-Apple-I-MD-M",     @"X-Apple-I-MD-RINFO",
+                                          @"X-Apple-I-MD-LU",   @"X-Apple-I-SRL-NO",   @"X-Apple-I-Client-Time",
+                                          @"X-Apple-I-TimeZone", @"X-Apple-Locale",    @"X-Mme-Device-Id"};
+    for (size_t i = 0; i < sizeof(kCopyKeys) / sizeof(kCopyKeys[0]); i++) {
+        id v = dict[kCopyKeys[i]];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0)
+            out[kCopyKeys[i]] = v;
+        else if ([v isKindOfClass:[NSNumber class]])
+            out[kCopyKeys[i]] = [(NSNumber *)v stringValue];
+    }
+    if (out[@"X-Apple-I-MD-RINFO"] == nil)
+        out[@"X-Apple-I-MD-RINFO"] =
+            [NSString stringWithFormat:@"%llu", (unsigned long long)ONEIOS_ANISETTE_DEFAULT_RINFO];
+    return out;
+}
+
+/* Type-2 store AMD headers (X-Apple-AMD, X-Apple-AMD-M) from ONEIOS_AMD_URL. */
+static NSDictionary *oneios_fetch_store_amd_headers(void)
+{
+    NSString *amd = oneios_amd_url();
+    if (amd == nil)
+        return oneios_fetch_anisette_headers();
+    NSDictionary *dict = oneios_provider_get_json(amd);
+    if (dict == nil)
+        return nil;
+    id otp = dict[@"X-Apple-AMD"];
+    id mid = dict[@"X-Apple-AMD-M"];
+    if (![otp isKindOfClass:[NSString class]] || [(NSString *)otp length] == 0 ||
+        ![mid isKindOfClass:[NSString class]] || [(NSString *)mid length] == 0)
+        return nil;
+    return @{@"X-Apple-AMD": otp, @"X-Apple-AMD-M": mid};
+}
+
+typedef id (*oneios_msg_id_t)(id, SEL);
+typedef id (*oneios_msg_id1_t)(id, SEL, id);
+
+static id oneios_build_ak_anisette_data(NSDictionary *hdrs)
+{
+    if (hdrs == nil)
+        return nil;
+    Class cls = objc_getClass("AKAnisetteData");
+    if (cls == Nil)
+        return nil;
+    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id data = allocObj != nil ? ((oneios_msg_id_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+    if (data == nil)
+        return nil;
+    NSString *mid = hdrs[@"X-Apple-I-MD-M"];
+    NSString *otp = hdrs[@"X-Apple-I-MD"];
+    NSString *rinfoStr = hdrs[@"X-Apple-I-MD-RINFO"];
+    uint64_t rinfo = oneios_anisette_parse_rinfo(rinfoStr != nil ? rinfoStr.UTF8String : NULL);
+    ((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setMachineID:"), mid);
+    ((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setOneTimePassword:"), otp);
+    ((void (*)(id, SEL, uint64_t))objc_msgSend)(data, sel_registerName("setRoutingInfo:"), rinfo);
+    return data;
+}
+
+static id oneios_build_ak_attestation_data(NSDictionary *hdrs)
+{
+    if (hdrs == nil)
+        return nil;
+    Class cls = objc_getClass("AKAttestationData");
+    if (cls == Nil)
+        return nil;
+    NSMutableDictionary *attDict = [NSMutableDictionary dictionaryWithCapacity:4];
+    static NSString *const kAttKeys[] = {@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
+                                         @"X-Apple-I-MD-LU"};
+    for (size_t i = 0; i < sizeof(kAttKeys) / sizeof(kAttKeys[0]); i++) {
+        id v = hdrs[kAttKeys[i]];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0)
+            attDict[kAttKeys[i]] = v;
+    }
+    if (attDict[@"X-Apple-I-MD"] == nil || attDict[@"X-Apple-I-MD-M"] == nil)
+        return nil;
+    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    return allocObj != nil
+               ? ((oneios_msg_id1_t)objc_msgSend)(allocObj, sel_registerName("initWithDictionary:"), attDict)
+               : nil;
+}
+
+static id oneios_build_ak_baa_attestation_data(NSDictionary *hdrs)
+{
+    id akd = oneios_build_ak_anisette_data(hdrs);
+    if (akd == nil)
+        return nil;
+    Class cls = objc_getClass("AKBAAAttestationData");
+    if (cls == Nil)
+        return nil;
+    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id baa = allocObj != nil ? ((oneios_msg_id_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+    if (baa == nil)
+        return nil;
+    SEL updSel = sel_registerName("updateFromAnisetteData:");
+    if ([baa respondsToSelector:updSel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(baa, updSel, akd);
+    } else {
+        NSString *mid = hdrs[@"X-Apple-I-MD-M"];
+        NSString *otp = hdrs[@"X-Apple-I-MD"];
+        NSString *rinfoStr = hdrs[@"X-Apple-I-MD-RINFO"];
+        uint64_t rinfo = oneios_anisette_parse_rinfo(rinfoStr != nil ? rinfoStr.UTF8String : NULL);
+        ((void (*)(id, SEL, id))objc_msgSend)(baa, sel_registerName("setMachineID:"), mid);
+        ((void (*)(id, SEL, id))objc_msgSend)(baa, sel_registerName("setOneTimePassword:"), otp);
+        ((void (*)(id, SEL, uint64_t))objc_msgSend)(baa, sel_registerName("setRoutingInfo:"), rinfo);
+    }
+    SEL exclSel = sel_registerName("setClientOrHostExcludesBAA:");
+    if ([baa respondsToSelector:exclSel])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(baa, exclSel, YES);
+    return baa;
+}
+
+/* --- AuthKit provider hooks. All completion-based; the relay runs off the main thread. --- */
+
+static IMP oneios_orig_svc_att_req;
+static IMP oneios_orig_svc_iatt_req;
+static IMP oneios_orig_svc_att_dev;
+static IMP oneios_orig_svc_fetch_ctx;
+static IMP oneios_orig_nat_fetch;
+static IMP oneios_orig_nat_att_req;
+static IMP oneios_orig_apc_data_comp;
+static IMP oneios_orig_apc_req_comp;
+static IMP oneios_orig_ams_headers_type;
+static BOOL oneios_svc_att_req_hooked;
+static BOOL oneios_svc_iatt_req_hooked;
+static BOOL oneios_svc_att_dev_hooked;
+static BOOL oneios_svc_fetch_ctx_hooked;
+static BOOL oneios_nat_fetch_hooked;
+static BOOL oneios_nat_att_req_hooked;
+static BOOL oneios_apc_data_comp_hooked;
+static BOOL oneios_apc_req_comp_hooked;
+static BOOL oneios_ams_headers_type_hooked;
+
+/* AKAnisetteProvisioningService attestationDataForRequestData:completion: -> AKBAAAttestationData */
+static void oneios_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(id, NSError *))>(oneios_orig_svc_att_req);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id baa = oneios_build_ak_baa_attestation_data(oneios_fetch_anisette_headers());
+                if (baa != nil) {
+                    cb(baa, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, reqData, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, reqData, completion);
+}
+
+/* iOS 27 internal entry -[AKAnisetteProvisioningService _attestationDataForRequestData:completion:] */
+static void oneios_svc_iatt_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(id, NSError *))>(oneios_orig_svc_iatt_req);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id baa = oneios_build_ak_baa_attestation_data(oneios_fetch_anisette_headers());
+                if (baa != nil) {
+                    cb(baa, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, reqData, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, reqData, completion);
+}
+
+/* AKAnisetteProvisioningService attestationDataForDevice:withRequest:completion: -> AKAttestationData */
+static void oneios_svc_att_dev(id self, SEL _cmd, id device, id req, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, id, void (^)(id, NSError *))>(oneios_orig_svc_att_dev);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id att = oneios_build_ak_attestation_data(oneios_fetch_anisette_headers());
+                if (att != nil) {
+                    cb(att, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, device, req, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, device, req, completion);
+}
+
+/* AKAnisetteProvisioningService fetchAnisetteDataForContext:provisionIfNecessary:withCompletion: */
+static void oneios_svc_fetch_ctx(id self, SEL _cmd, id ctx, BOOL prov, void (^completion)(id, NSError *))
+{
+    auto original =
+        reinterpret_cast<void (*)(id, SEL, id, BOOL, void (^)(id, NSError *))>(oneios_orig_svc_fetch_ctx);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, ctx, prov, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, ctx, prov, completion);
+}
+
+/* AKNativeAnisetteService fetchAnisetteDataAndProvisionIfNecessary:withCompletion: */
+static void oneios_nat_fetch(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, BOOL, void (^)(id, NSError *))>(oneios_orig_nat_fetch);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, prov, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, prov, completion);
+}
+
+/* AKNativeAnisetteService fetchAttestationDataForRequestData:completion: */
+static void oneios_nat_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(id, NSError *))>(oneios_orig_nat_att_req);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id baa = oneios_build_ak_baa_attestation_data(oneios_fetch_anisette_headers());
+                if (baa != nil) {
+                    cb(baa, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, reqData, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, reqData, completion);
+}
+
+/* AKAnisetteProvisioningController anisetteDataWithCompletion: (client-side AuthKit) */
+static void oneios_apc_data_comp(id self, SEL _cmd, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, void (^)(id, NSError *))>(oneios_orig_apc_data_comp);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, completion);
+}
+
+/* AKAnisetteProvisioningController anisetteDataForURLRequest:completion: */
+static void oneios_apc_req_comp(id self, SEL _cmd, id req, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(id, NSError *))>(oneios_orig_apc_req_comp);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, req, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, req, completion);
+}
+
+/*
+ * +[AMSAnisette _headersForRequest:account:type:] (store): type==2 gets the X-Apple-AMD* pair from
+ * ONEIOS_AMD_URL; other types fall through so buyProduct still receives per-DSID Store V1 headers.
+ */
+static id oneios_ams_headers_type(id self, SEL _cmd, id request, id account, NSInteger type)
+{
+    auto original =
+        reinterpret_cast<id (*)(id, SEL, id, id, NSInteger)>(oneios_orig_ams_headers_type);
+    if (type == 2 && oneios_amd_url() != nil && !oneios_is_main_thread()) {
+        NSDictionary *amd = oneios_fetch_store_amd_headers();
+        if (amd[@"X-Apple-AMD"] != nil && amd[@"X-Apple-AMD-M"] != nil)
+            return amd;
+    }
+    return original != NULL ? original(self, _cmd, request, account, type) : nil;
+}
+
+static BOOL oneios_appleid_activate_anisette(NSError **error)
+{
+    os_unfair_lock_lock(&oneios_anisette_lock);
+    BOOL ok = YES;
+    static const char *const kComp1[] = {"@", ":", "@"};             /* data/req + completion block */
+    static const char *const kComp2[] = {"@", ":", "@", "@"};        /* obj + completion block */
+    static const char *const kFetchBool[] = {"@", ":", "BOOL", "@"}; /* BOOL + completion block */
+    static const char *const kFetchCtx[] = {"@", ":", "@", "BOOL", "@"};
+    static const char *const kAttDev[] = {"@", ":", "@", "@", "@"}; /* device + request + completion block */
+    static const char *const kAmsType[] = {"@", ":", "@", "@", "INT"};
+
+    Class svc = objc_getClass("AKAnisetteProvisioningService");
+    if (ok && svc) {
+        ok = oneios_replace_method(svc, "attestationDataForRequestData:completion:", "v", kComp2,
+                                   sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_svc_att_req),
+                                   &oneios_orig_svc_att_req, &oneios_svc_att_req_hooked,
+                                   @"-[AKAnisetteProvisioningService attestationDataForRequestData:completion:]",
+                                   error);
+    }
+    if (ok && svc) {
+        ok = oneios_replace_method(svc, "_attestationDataForRequestData:completion:", "v", kComp2,
+                                   sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_svc_iatt_req),
+                                   &oneios_orig_svc_iatt_req, &oneios_svc_iatt_req_hooked,
+                                   @"-[AKAnisetteProvisioningService _attestationDataForRequestData:completion:]",
+                                   error);
+    }
+    if (ok && svc) {
+        ok = oneios_replace_method(svc, "attestationDataForDevice:withRequest:completion:", "v", kAttDev,
+                                   sizeof(kAttDev) / sizeof(kAttDev[0]), reinterpret_cast<IMP>(oneios_svc_att_dev),
+                                   &oneios_orig_svc_att_dev, &oneios_svc_att_dev_hooked,
+                                   @"-[AKAnisetteProvisioningService attestationDataForDevice:withRequest:completion:]",
+                                   error);
+    }
+    if (ok && svc) {
+        ok = oneios_replace_method(
+            svc, "fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:", "v", kFetchCtx,
+            sizeof(kFetchCtx) / sizeof(kFetchCtx[0]), reinterpret_cast<IMP>(oneios_svc_fetch_ctx),
+            &oneios_orig_svc_fetch_ctx, &oneios_svc_fetch_ctx_hooked,
+            @"-[AKAnisetteProvisioningService fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:]",
+            error);
+    }
+
+    Class nat = objc_getClass("AKNativeAnisetteService");
+    if (ok && nat) {
+        ok = oneios_replace_method(nat, "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", "v", kFetchBool,
+                                   sizeof(kFetchBool) / sizeof(kFetchBool[0]),
+                                   reinterpret_cast<IMP>(oneios_nat_fetch), &oneios_orig_nat_fetch,
+                                   &oneios_nat_fetch_hooked,
+                                   @"-[AKNativeAnisetteService fetchAnisetteDataAndProvisionIfNecessary:withCompletion:]",
+                                   error);
+    }
+    if (ok && nat) {
+        ok = oneios_replace_method(nat, "fetchAttestationDataForRequestData:completion:", "v", kComp2,
+                                   sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_nat_att_req),
+                                   &oneios_orig_nat_att_req, &oneios_nat_att_req_hooked,
+                                   @"-[AKNativeAnisetteService fetchAttestationDataForRequestData:completion:]",
+                                   error);
+    }
+
+    Class apc = objc_getClass("AKAnisetteProvisioningController");
+    if (ok && apc) {
+        ok = oneios_replace_method(apc, "anisetteDataWithCompletion:", "v", kComp1,
+                                   sizeof(kComp1) / sizeof(kComp1[0]), reinterpret_cast<IMP>(oneios_apc_data_comp),
+                                   &oneios_orig_apc_data_comp, &oneios_apc_data_comp_hooked,
+                                   @"-[AKAnisetteProvisioningController anisetteDataWithCompletion:]", error);
+    }
+    if (ok && apc) {
+        ok = oneios_replace_method(apc, "anisetteDataForURLRequest:completion:", "v", kComp2,
+                                   sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_apc_req_comp),
+                                   &oneios_orig_apc_req_comp, &oneios_apc_req_comp_hooked,
+                                   @"-[AKAnisetteProvisioningController anisetteDataForURLRequest:completion:]",
+                                   error);
+    }
+
+    Class ams = objc_getClass("AMSAnisette");
+    if (ok && ams) {
+        Class meta = object_getClass(ams);
+        ok = oneios_replace_method(meta, "_headersForRequest:account:type:", "@", kAmsType,
+                                   sizeof(kAmsType) / sizeof(kAmsType[0]),
+                                   reinterpret_cast<IMP>(oneios_ams_headers_type), &oneios_orig_ams_headers_type,
+                                   &oneios_ams_headers_type_hooked, @"+[AMSAnisette _headersForRequest:account:type:]",
+                                   error);
+    }
+    os_unfair_lock_unlock(&oneios_anisette_lock);
+    return ok;
+}
+
+/* ============================================================================
+ * Bridges for the GPL-3.0-or-later sign-in / sign-out compat hooks
+ * (OneiOSSignInCompat.mm). The hook bodies stay in that GPL file (iauth code is
+ * never laundered into this BSD-2-Clause-Patent file); these thin forwarders give
+ * them OneiOS's ABI-checked method replacement and the on-device Anisette data so
+ * nothing is duplicated.
+ * ============================================================================ */
+
+BOOL oneios_signin_replace_method(Class target, const char *selectorName, const char *expectedRet,
+                                  const char *const *expectedArgs, unsigned argCount, IMP replacement,
+                                  IMP *originalOut, BOOL *hookedFlag, NSString *label, NSError **error)
+{
+    os_unfair_lock_lock(&oneios_appleid_lock);
+    BOOL ok = oneios_replace_method(target, selectorName, expectedRet, expectedArgs, argCount, replacement,
+                                    originalOut, hookedFlag, label, error);
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    return ok;
+}
+
+BOOL oneios_signin_anisette_available(void)
+{
+    return oneios_anisette_base_url() != nil;
+}
+
+NSDictionary *oneios_signin_anisette_headers(void)
+{
+    return oneios_fetch_anisette_headers();
+}
+
+id oneios_signin_build_baa(NSDictionary *hdrs)
+{
+    return oneios_build_ak_baa_attestation_data(hdrs);
+}
+
+/* ============================================================================
+ * FairPlay dead-XPC guard: when no fairplayd can ever answer (no kernel FairPlay
+ * bridge, no Apple SEP hardware, and the fairplayd LaunchDaemons are absent or
+ * disabled in disabled.plist), hand clients a cancelled XPC connection so AMS /
+ * Music / App Store fail fast instead of hanging on a Mach service nobody serves.
+ * OneiOS ships a working software FairPlayIOKit bridge by default, so the guard is
+ * OFF unless the bridge is genuinely absent. ONEIOS_FP_DEAD_XPC=1/0 forces it.
+ * ============================================================================ */
+
+static rw_fp_hw_probe_t oneios_fp_probe_hw_iokit(void)
+{
+    typedef void *(*matching_fn_t)(const char *);
+    typedef mach_port_t (*get_service_fn_t)(mach_port_t, void *);
+    typedef kern_return_t (*release_fn_t)(mach_port_t);
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+    void *h = iokit ? iokit : RTLD_DEFAULT;
+    auto fnMatching = reinterpret_cast<matching_fn_t>(dlsym(h, "IOServiceMatching"));
+    auto fnGet = reinterpret_cast<get_service_fn_t>(dlsym(h, "IOServiceGetMatchingService"));
+    auto fnRelease = reinterpret_cast<release_fn_t>(dlsym(h, "IOObjectRelease"));
+    if (!fnMatching || !fnGet || !fnRelease)
+        return RW_FP_HW_PROBE_INDETERMINATE;
+    auto exists = [&](const char *name) -> int {
+        void *match = fnMatching(name);
+        if (match == NULL)
+            return -1;
+        mach_port_t svc = fnGet(MACH_PORT_NULL, match); /* consumes match */
+        if (MACH_PORT_VALID(svc)) {
+            (void)fnRelease(svc);
+            return 1;
+        }
+        return 0;
+    };
+    int has_res = exists("IOResources");
+    if (has_res <= 0)
+        return rw_fp_classify_hw_iokit(has_res, 0, 0);
+    int has_sep = exists("AppleSEPManager");
+    if (has_sep <= 0)
+        return rw_fp_classify_hw_iokit(has_res, has_sep, 0);
+    int has_fp = exists("com_apple_driver_FairPlayIOKit");
+    if (has_fp == 0)
+        has_fp = exists("FairPlayIOKit");
+    return rw_fp_classify_hw_iokit(has_res, has_sep, has_fp);
+}
+
+static bool oneios_fp_daemon_plists_effectively_present(void)
+{
+    static const char *const kPaths[] = {
+        "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
+        "/System/Library/LaunchDaemons/com.apple.fairplayd.A2.plist",
+        "/System/Library/LaunchDaemons/com.apple.fairplayd.plist",
+        "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.dev.plist",
+    };
+    static const char *const kLabels[] = {
+        "com.apple.fairplayd.H2",
+        "com.apple.fairplayd.A2",
+        "com.apple.fairplayd",
+        "com.apple.fairplayd.H2.dev",
+    };
+    bool exists[sizeof(kPaths) / sizeof(kPaths[0])];
+    bool any = false;
+    for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); i++) {
+        exists[i] = (access(kPaths[i], F_OK) == 0);
+        any = any || exists[i];
+    }
+    if (!any)
+        return false;
+    uint8_t stack_buf[8192];
+    const uint8_t *dis_buf = NULL;
+    size_t dis_len = 0u;
+    int fd;
+    do {
+        fd = open(RW_LAUNCHD_DISABLED_PLIST_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+            (uint64_t)st.st_size <= (uint64_t)RW_LAUNCHD_DISABLED_PLIST_MAX_BYTES &&
+            (size_t)st.st_size <= sizeof(stack_buf)) {
+            size_t target = (size_t)st.st_size;
+            size_t got = 0u;
+            while (got < target) {
+                ssize_t r = read(fd, stack_buf + got, target - got);
+                if (r < 0 && errno == EINTR)
+                    continue;
+                if (r <= 0)
+                    break;
+                got += (size_t)r;
+            }
+            if (got == target) {
+                dis_buf = stack_buf;
+                dis_len = got;
+            }
+        }
+        close(fd);
+    }
+    return rw_fp_daemons_effective_present(exists, kLabels, sizeof(kPaths) / sizeof(kPaths[0]), dis_buf, dis_len);
+}
+
+/* True when some fairplayd can actually answer (so the dead-XPC guard must stay OFF). */
+static bool oneios_fp_native_daemon_available(void)
+{
+    const char *env = getenv("ONEIOS_FP_DEAD_XPC");
+    if (env) {
+        if (!strcmp(env, "1"))
+            return false; /* force the guard on */
+        if (!strcmp(env, "0"))
+            return true; /* force the guard off */
+    }
+    /* OneiOS's software FairPlayIOKit bridge (0118) / real SEP both serve fairplayd via the kernel. */
+    if (oneios_kernel_has_fairplay_bridge())
+        return true;
+    rw_fp_hw_probe_t hw = oneios_fp_probe_hw_iokit();
+    if (hw == RW_FP_HW_PROBE_ABSENT)
+        return false;
+    /* INDETERMINATE or PRESENT: defer to the LaunchDaemon plists + disabled.plist. */
+    return oneios_fp_daemon_plists_effectively_present();
+}
+
+static volatile int oneios_fp_guard_armed = 0; /* 0=unprobed, 1=armed, -1=off */
+
+static bool oneios_fp_guard_is_armed(void)
+{
+    int cached = __atomic_load_n(&oneios_fp_guard_armed, __ATOMIC_ACQUIRE);
+    if (cached != 0)
+        return cached > 0;
+    bool armed = !oneios_fp_native_daemon_available();
+    __atomic_store_n(&oneios_fp_guard_armed, armed ? 1 : -1, __ATOMIC_RELEASE);
+    if (armed)
+        os_log(OS_LOG_DEFAULT,
+               "OneiOSAppleID: FairPlay dead-XPC guard armed (no kernel FairPlay bridge, no SEP, "
+               "fairplayd absent/disabled) -- fairplayd Mach clients will fail fast");
+    return armed;
+}
+
+/*
+ * xpc_connection_create_mach_service is SPI (marked unavailable on iOS in the public SDK). Reach
+ * the real symbol through an asm alias so neither the call nor the interpose table references the
+ * attributed declaration (the same technique AppleAuthStore uses).
+ */
+extern "C" xpc_connection_t oneios_orig_xpc_create_mach(const char *name, dispatch_queue_t targetq,
+                                                        uint64_t flags) XPC_RETURNS_RETAINED
+    __asm__("_xpc_connection_create_mach_service");
+
+static xpc_connection_t oneios_xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq,
+                                                                  uint64_t flags)
+{
+    if (name != NULL && strncmp(name, "com.apple.fairplayd", 19) == 0 &&
+        (flags & XPC_CONNECTION_MACH_SERVICE_LISTENER) == 0 && oneios_fp_guard_is_armed()) {
+        os_log(OS_LOG_DEFAULT, "OneiOSAppleID: FairPlay dead-XPC guard -> %{public}s returns a cancelled client", name);
+        return rw_fp_create_dead_xpc_client();
+    }
+    return oneios_orig_xpc_create_mach(name, targetq, flags);
+}
+
+__attribute__((used)) static const struct {
+    const void *replacement;
+    const void *original;
+} oneios_fp_xpc_interpose[] __attribute__((section("__DATA,__interpose"))) = {
+    {reinterpret_cast<const void *>(oneios_xpc_connection_create_mach_service),
+     reinterpret_cast<const void *>(oneios_orig_xpc_create_mach)},
+};
+
 static void oneios_appleid_apply(void)
 {
     @autoreleasepool {
         NSError *error = nil;
+        if (oneios_active_anisette) {
+            error = nil;
+            if (!oneios_appleid_activate_anisette(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
+        }
+        if (oneios_active_signin_compat) {
+            error = nil;
+            if (!oneios_appleid_activate_signin_compat(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(signin-compat): %{public}@", error);
+        }
+        error = nil;
         if ((oneios_active_roles & kOneiOSAppleIDRoleKeychain) &&
             !oneios_appleid_activate_keychain_classes(objc_getClass("ACDKeychain"), objc_getClass("ACDKeychainManager"),
                                                       &error)) {
@@ -2163,7 +3216,16 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
 {
     const char *name = getprogname();
     unsigned roles = oneios_appleid_roles_for_process(name);
-    if (roles == kOneiOSAppleIDRoleNone)
+    oneios_active_anisette = oneios_appleid_wants_anisette_c(name) ? YES : NO;
+    /* The iOS-27 sign-in/sign-out compat hooks are on by default for the auth daemons, cdpd,
+     * mobileactivationd, identityservicesd and the Settings sign-out UI; ONEIOS_APPLEID_SIGNIN_COMPAT=0
+     * turns them off (documented rollback). */
+    oneios_active_signin_compat = NO;
+    if (oneios_appleid_wants_signin_compat_c(name)) {
+        const char *sc = getenv("ONEIOS_APPLEID_SIGNIN_COMPAT");
+        oneios_active_signin_compat = (sc && !strcmp(sc, "0")) ? NO : YES;
+    }
+    if (roles == kOneiOSAppleIDRoleNone && !oneios_active_anisette && !oneios_active_signin_compat)
         return;
     if (roles & kOneiOSAppleIDRoleFairPlay) {
         BOOL hasBridge = oneios_kernel_has_fairplay_bridge();
@@ -2177,7 +3239,7 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
         }
     }
     oneios_active_roles = roles;
-    if (oneios_active_roles == kOneiOSAppleIDRoleNone)
+    if (oneios_active_roles == kOneiOSAppleIDRoleNone && !oneios_active_anisette && !oneios_active_signin_compat)
         return;
     _dyld_register_func_for_add_image(oneios_appleid_image_added);
 }

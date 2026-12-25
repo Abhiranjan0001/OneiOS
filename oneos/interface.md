@@ -354,6 +354,10 @@ be written back`). At level 0 a node that cannot be written back is logged only,
 `engine=ikernel` in `xnuhost.conf` or `--mode ikernel` on `xnuhost`'s command line (equivalent to `--set engine=ikernel`;
 keeps `mode=takeover`, the OneOS session) runs iOS natively as Linux processes under `bin/ikernel`, with `xnuhost` as
 its session supervisor and hardware bridge ([docs/booter.md](../docs/booter.md) 2.10).
+When neither the app (`ONEIOS_ENGINE`) nor an `xnuhost.conf` names an engine, `oneios_switch.sh` picks `ikernel` on
+every phone whose staged runtime has `bin/ikernel` (owner decision 2026-12-25, #529; host-tested only). An explicit
+`engine=xnu` or the app's pick always wins, the A56's iOS 16.5 (`20F66`) image stays on `xnu`, and Gunyah stays an
+explicit opt-in.
 
 The runtime's `--check` accepts a usable native root or reports that first-time
 preparation is available. Only a real switch runs the installer, before stopping
@@ -425,7 +429,9 @@ integrity and the return safeguards before launch and uses the Gunyah stage inst
   lines: ...)`, `... ended: killed by signal 9 (SIGKILL) (...)`, or `... ended: how is not recorded (...)` (an older
   switch, or a record of another pid). Before that line it writes, at once (the kernel's ring and logcat's are
   overwritten within minutes), `watcher: after xnuhost's end: kernel: ...` (dmesg lines of the OOM killer, `Killed
-  process`, `lowmemorykiller`, or naming xnuhost or its pid; at most 6), `lmkd: ...` (logcat's `lowmemorykiller` and
+  process` or `lowmemorykiller`, at most 6, then on their own the lines naming xnuhost, `ikernel-gpuhos` or its pid,
+  binder's `returned -11` left out, at most 4: until 2026-12-25 one list of six, which the session's binder lines
+  filled, so an OOM kill of the GPU host could not show; #551), `lmkd: ...` (logcat's `lowmemorykiller` and
   `killinfo` lines naming xnuhost or its pid; at most 3), `logcat of pid PID: ...` (xnuhost's own logcat lines, where
   bionic's and the allocator's fatal messages go; at most 4), `host memory now: MemAvailable ..., SwapTotal ...,
   SwapFree ...; pressure: <the lines of /proc/pressure/memory>` and the session cgroup's `memory.events` (or that it

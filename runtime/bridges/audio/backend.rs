@@ -49,6 +49,107 @@ pub trait AudioBackend: Send + Sync {
     fn told(&self, _frames: u32) {}
 }
 
+// ---- rejected periods, counted (#551) -----------------------------------------------------------
+/// What [`RejectTally::add`] or [`RejectTally::flush`] gives to log: one line for many rejected packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RejectSummary {
+    /// The first rejected packet of the run (its own line, as before).
+    pub first: bool,
+    /// Frames and packets rejected in this window (since the last line).
+    pub frames: u64,
+    pub packets: u64,
+    /// The window's length (ms).
+    pub window_ms: u64,
+    /// Frames rejected in all.
+    pub total_frames: u64,
+    /// The last error (an errno, or the helper's AAudio result).
+    pub error: i32,
+}
+
+/// Counts speaker periods that could not be queued and says so in one line per `every_s` instead of one per packet
+/// (#551: xnuhost rejected 1,258,816 frames, 26 s of sound, while the helper sat in AAudio's open on the Nubia). The
+/// first rejection is given at once; then a summary at most every `every_s` while rejections go on, and a last one when
+/// a packet is accepted again ([`RejectTally::flush`]).
+#[derive(Clone, Debug)]
+pub struct RejectTally {
+    every_s: f64,
+    total_frames: u64,
+    total_packets: u64,
+    window_frames: u64,
+    window_packets: u64,
+    window_start: f64,
+    error: i32,
+}
+
+impl RejectTally {
+    /// A summary line at most every `every_s` seconds.
+    pub fn new(every_s: f64) -> RejectTally {
+        RejectTally {
+            every_s,
+            total_frames: 0,
+            total_packets: 0,
+            window_frames: 0,
+            window_packets: 0,
+            window_start: 0.0,
+            error: 0,
+        }
+    }
+
+    /// `frames` rejected with `error` at `now` (s): Some when a line is due.
+    pub fn add(&mut self, frames: u64, error: i32, now: f64) -> Option<RejectSummary> {
+        self.error = error;
+        self.total_frames += frames;
+        self.total_packets += 1;
+        if self.total_packets == 1 {
+            self.window_start = now;
+            return Some(RejectSummary {
+                first: true,
+                frames,
+                packets: 1,
+                window_ms: 0,
+                total_frames: self.total_frames,
+                error,
+            });
+        }
+        self.window_frames += frames;
+        self.window_packets += 1;
+        if now - self.window_start >= self.every_s {
+            return self.flush(now);
+        }
+        None
+    }
+
+    /// What is counted since the last line (None: nothing), and a new window from `now`.
+    pub fn flush(&mut self, now: f64) -> Option<RejectSummary> {
+        if self.window_packets == 0 {
+            self.window_start = now;
+            return None;
+        }
+        let s = RejectSummary {
+            first: false,
+            frames: self.window_frames,
+            packets: self.window_packets,
+            window_ms: ((now - self.window_start).max(0.0) * 1000.0) as u64,
+            total_frames: self.total_frames,
+            error: self.error,
+        };
+        self.window_frames = 0;
+        self.window_packets = 0;
+        self.window_start = now;
+        Some(s)
+    }
+
+    /// Frames rejected in all.
+    pub fn total_frames(&self) -> u64 {
+        self.total_frames
+    }
+
+    /// Packets rejected in all.
+    pub fn total_packets(&self) -> u64 {
+        self.total_packets
+    }
+}
+
 // ---- null ---------------------------------------------------------------------------------------
 /// A backend that drops output and gives silence (no helper, tests).
 #[derive(Debug, Default)]
@@ -546,6 +647,37 @@ mod tests {
         drop(tx);
         let kinds = reader.join().unwrap();
         assert_eq!(kinds.last(), Some(&(AU_STOP, 0)));
+    }
+
+    /// #551: a run of rejected periods is one line at once, then one per window, then a last one at recovery; never
+    /// one per packet.
+    #[test]
+    fn reject_tally_logs_the_first_then_one_summary_per_window() {
+        let mut t = RejectTally::new(10.0);
+        assert_eq!(t.flush(0.0), None, "nothing rejected: no line");
+        let first = t.add(960, libc::EAGAIN, 1.0).expect("the first rejection is said at once");
+        assert!(first.first);
+        assert_eq!((first.frames, first.total_frames, first.error), (960, 960, libc::EAGAIN));
+        // 5 ms periods for 9.99 s: no line.
+        let mut lines = 0;
+        let mut now = 1.0;
+        for _ in 0..1998 {
+            now += 0.005;
+            lines += usize::from(t.add(240, libc::EAGAIN, now).is_some());
+        }
+        assert_eq!(lines, 0, "one line per packet");
+        let s = t.add(240, libc::EAGAIN, 11.0).expect("a summary after 10 s");
+        assert!(!s.first);
+        assert_eq!(s.packets, 1999);
+        assert_eq!(s.frames, 1999 * 240);
+        assert_eq!(s.window_ms, 10_000);
+        assert_eq!(s.total_frames, 960 + 1999 * 240);
+        // Accepted again 2 s later: the rest of the window, once.
+        assert_eq!(t.add(240, libc::EPIPE, 12.0), None);
+        let last = t.flush(13.0).expect("the tail of the run");
+        assert_eq!((last.packets, last.frames, last.error, last.window_ms), (1, 240, libc::EPIPE, 2000));
+        assert_eq!(t.flush(14.0), None, "said once");
+        assert_eq!((t.total_frames(), t.total_packets()), (960 + 2000 * 240, 2001));
     }
 
     #[test]

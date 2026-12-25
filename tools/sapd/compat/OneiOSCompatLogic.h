@@ -38,6 +38,12 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
     // akd fail. It carries only the keychain role (it is not a store daemon).
     if (!strcmp(progname, "akd") || !strcmp(progname, "adid"))
         return kOneiOSAppleIDRoleKeychain;
+    // cdpd (Core Device Protection / iCloud Keychain escrow), cloudd (CloudKit) and apsd (APNs push)
+    // all write device-local keychain items that hit the same passcode-bound (akpu /
+    // kSecAttrAccessControl) path akd fails on, with no store/bag/FairPlay work: keychain-only
+    // downgrade, matching the vendored rw_proc_needs_kc_compat roster (compat_policy.h).
+    if (!strcmp(progname, "cdpd") || !strcmp(progname, "cloudd") || !strcmp(progname, "apsd"))
+        return kOneiOSAppleIDRoleKeychain;
     // redfin's libmescal also injects into accountsd: the SSV signing and storefront
     // normalization run there alongside the keychain downgrade.
     if (!strcmp(progname, "accountsd"))
@@ -46,6 +52,41 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
         !strcmp(progname, "amsaccountsd"))
         return kOneiOSAppleIDRoleBagShim | kOneiOSAppleIDRoleFairPlay | kOneiOSAppleIDRoleStore;
     return kOneiOSAppleIDRoleNone;
+}
+
+/*
+ * Processes that get the AuthKit Anisette-v3 provider hooks (AKAnisetteProvisioningService /
+ * AKNativeAnisetteService / AKAnisetteProvisioningController) and the Type-2 store AMD relay.
+ * These are the AuthKit/BAA sign-in daemons; akd hosts the provisioning XPC services, the rest
+ * drive AuthKit from AccountFramework. Kept separate from oneios_appleid_roles_for_process_c so
+ * the keychain/store/bag/FairPlay roles (and their host tests) are unchanged.
+ */
+static inline int oneios_appleid_wants_anisette_c(const char *progname)
+{
+    if (!progname || progname[0] == '\0')
+        return 0;
+    return !strcmp(progname, "akd") || !strcmp(progname, "adid") || !strcmp(progname, "accountsd") ||
+           !strcmp(progname, "appleaccountd") || !strcmp(progname, "Preferences");
+}
+
+/*
+ * Processes that get the iOS-27 clean sign-in / sign-out compatibility hooks (the BAA attestation
+ * exemption, the cdpd repair-loop guard, the IDSSignInController 180 s APNs stall kill, the Find-My
+ * veto override, the fast legacy sign-out path, and the mobileactivationd local-activation state).
+ * These daemons are exactly the ones iauth's AuthCompat injects the matching hooks into; the UI
+ * sign-out flow runs in Preferences. Each hook is also class-gated (objc_getClass returns Nil where
+ * the framework is not loaded) and ABI-checked by oneios_replace_method, so this predicate only
+ * decides where the shim bothers to look. Kept separate from the anisette/keychain/store rosters so
+ * their host tests are unchanged.
+ */
+static inline int oneios_appleid_wants_signin_compat_c(const char *progname)
+{
+    if (!progname || progname[0] == '\0')
+        return 0;
+    return !strcmp(progname, "akd") || !strcmp(progname, "adid") || !strcmp(progname, "accountsd") ||
+           !strcmp(progname, "appleaccountd") || !strcmp(progname, "cdpd") ||
+           !strcmp(progname, "mobileactivationd") || !strcmp(progname, "identityservicesd") ||
+           !strcmp(progname, "Preferences");
 }
 
 /*

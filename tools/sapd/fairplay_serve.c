@@ -18,6 +18,12 @@
  *   Protobox's Mach trap 20 denial), replies KERN_FAILURE, and calls mach_msg_destroy() to release
  *   complex OOL VM descriptors/vouchers on MIG 1200/1202.
  *
+ * The driver probe is tri-state (AppleAuthStore's guard logic, rw_fp_classify_hw_iokit): it checks
+ * IOResources FIRST so an IOKit registry that is briefly unreachable at constructor time is treated
+ * as indeterminate -- real fairplayd runs with the 15 s exit fallback armed -- rather than as a
+ * false "absent" that would send us into the fast-fail loop and permanently reject FairPlay. Only a
+ * reachable registry with no FairPlay driver fast-fails (so AMS fails fast instead of hanging).
+ *
  * No DRM bypass, no fake licenses, no private framework imports, no hardcoded shared-cache offsets.
  * Set ONEIOS_FP_WATCH_ONLY=1 to opt out completely (pure passthrough, no exit fallback).
  */
@@ -38,6 +44,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "compat/compat_policy.h" /* rw_fp_classify_hw_iokit tri-state classifier (SPDX MIT) */
 
 extern mach_port_t bootstrap_port;
 extern kern_return_t bootstrap_check_in(mach_port_t bp, const char *service_name, mach_port_t *server_port);
@@ -157,9 +165,16 @@ say(const char *format, ...)
  * Probe whether the hosted kernel's software FairPlayIOKit bridge (0118) registers Apple's real
  * driver classes (`com_apple_driver_FairPlayIOKit` for non-VMM or `AvpFairPlayDriver` for VMM).
  * Uses dlopen/dlsym so liboneios-fairplay.dylib stays linked to libSystem only.
+ *
+ * Tri-state (rw_fp_classify_hw_iokit, from AppleAuthStore's guard logic): check IOResources FIRST.
+ * If the IOKit registry is unreachable this early (e.g. matching returns no service transiently),
+ * the result is RW_FP_HW_PROBE_INDETERMINATE rather than a false "absent" that would send us into
+ * the fast-fail loop and permanently reject FairPlay even though the bridge is coming up. Only a
+ * reachable registry with no FairPlay driver is RW_FP_HW_PROBE_ABSENT (genuinely no kext -> fail
+ * fast so AMS does not hang).
  */
-static bool
-kernel_has_real_fairplay_driver(bool *has_main, bool *has_avp)
+static rw_fp_hw_probe_t
+kernel_fairplay_driver_probe(bool *has_main, bool *has_avp)
 {
 	typedef void *(*matching_fn_t)(const char *);
 	typedef mach_port_t (*get_service_fn_t)(mach_port_t, void *);
@@ -168,33 +183,46 @@ kernel_has_real_fairplay_driver(bool *has_main, bool *has_avp)
 	*has_main = false;
 	*has_avp = false;
 	void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
-	if (iokit == NULL) {
-		return false;
-	}
-	matching_fn_t fn_matching = (matching_fn_t)dlsym(iokit, "IOServiceMatching");
-	get_service_fn_t fn_get = (get_service_fn_t)dlsym(iokit, "IOServiceGetMatchingService");
-	obj_release_fn_t fn_release = (obj_release_fn_t)dlsym(iokit, "IOObjectRelease");
+	void *h = (iokit != NULL) ? iokit : RTLD_DEFAULT;
+	matching_fn_t fn_matching = (matching_fn_t)dlsym(h, "IOServiceMatching");
+	get_service_fn_t fn_get = (get_service_fn_t)dlsym(h, "IOServiceGetMatchingService");
+	obj_release_fn_t fn_release = (obj_release_fn_t)dlsym(h, "IOObjectRelease");
 	if (!fn_matching || !fn_get || !fn_release) {
-		return false;
+		return RW_FP_HW_PROBE_INDETERMINATE;
 	}
 
-	void *m1 = fn_matching("com_apple_driver_FairPlayIOKit");
-	if (m1 != NULL) {
-		mach_port_t svc = fn_get(MACH_PORT_NULL, m1);
-		if (MACH_PORT_VALID(svc)) {
-			*has_main = true;
-			(void)fn_release(svc);
-		}
+	/* 1=present, 0=absent, -1=matching-dict alloc failure (unreachable). */
+#define FP_EXISTS(name, out_flag)                                                                  \
+	do {                                                                                       \
+		void *m = fn_matching(name);                                                       \
+		if (m == NULL) {                                                                    \
+			(out_flag) = -1;                                                            \
+		} else {                                                                           \
+			mach_port_t svc = fn_get(MACH_PORT_NULL, m); /* consumes m */               \
+			if (MACH_PORT_VALID(svc)) {                                                \
+				(out_flag) = 1;                                                    \
+				(void)fn_release(svc);                                            \
+			} else {                                                                   \
+				(out_flag) = 0;                                                    \
+			}                                                                          \
+		}                                                                                  \
+	} while (0)
+
+	int has_res = 0;
+	FP_EXISTS("IOResources", has_res);
+	if (has_res <= 0) {
+		return rw_fp_classify_hw_iokit(has_res, 0, 0);
 	}
-	void *m2 = fn_matching("AvpFairPlayDriver");
-	if (m2 != NULL) {
-		mach_port_t svc = fn_get(MACH_PORT_NULL, m2);
-		if (MACH_PORT_VALID(svc)) {
-			*has_avp = true;
-			(void)fn_release(svc);
-		}
-	}
-	return *has_main || *has_avp;
+	int main_flag = 0;
+	int avp_flag = 0;
+	FP_EXISTS("com_apple_driver_FairPlayIOKit", main_flag);
+	FP_EXISTS("AvpFairPlayDriver", avp_flag);
+#undef FP_EXISTS
+	*has_main = (main_flag > 0);
+	*has_avp = (avp_flag > 0);
+	int has_fp = (main_flag > 0 || avp_flag > 0) ? 1 : 0;
+	/* Reuse the vendored classifier: res reachable + FairPlay driver present/absent. */
+	return rw_fp_classify_hw_iokit(has_res, has_fp, has_fp);
 }
 
 /*
@@ -545,7 +573,8 @@ oneios_fairplay_stub_init(void)
 		return;
 	}
 	bool has_main = false, has_avp = false;
-	if (kernel_has_real_fairplay_driver(&has_main, &has_avp)) {
+	rw_fp_hw_probe_t probe = kernel_fairplay_driver_probe(&has_main, &has_avp);
+	if (probe == RW_FP_HW_PROBE_PRESENT) {
 		__atomic_store_n(&g_bridge_passthrough, true, __ATOMIC_RELEASE);
 		int rc = atexit(oneios_atexit_fallback);
 		say("oneios-fairplay-stub: kernel bridge present (%s%s%s) -- letting real %s run natively "
@@ -557,7 +586,22 @@ oneios_fairplay_stub_init(void)
 		oneios_fairplay_relay_start();
 		return;
 	}
-	say("oneios-fairplay-stub: neither com_apple_driver_FairPlayIOKit nor AvpFairPlayDriver present "
-	    "in kernel -- entering fast-fail MIG serve loop in %s\n", name);
+	if (probe == RW_FP_HW_PROBE_INDETERMINATE) {
+		/*
+		 * IOKit registry was not reachable this early (IOResources match unavailable). Do NOT
+		 * commit to the fast-fail loop -- that permanently rejects FairPlay even if the bridge
+		 * is still coming up. Let real fairplayd run with the 15 s startup-exit fallback armed,
+		 * so AMS neither hangs (fallback catches an early exit) nor is rejected on a transient
+		 * probe miss. The relay is not opened (no reachable FairPlayIOKit to attach to yet).
+		 */
+		__atomic_store_n(&g_bridge_passthrough, true, __ATOMIC_RELEASE);
+		int rc = atexit(oneios_atexit_fallback);
+		say("oneios-fairplay-stub: IOKit registry unreachable at startup -- letting real %s run with "
+		    "the 15 s exit fallback armed (atexit=%d + destructor + interpose) instead of fast-failing\n",
+		    name, rc);
+		return;
+	}
+	say("oneios-fairplay-stub: IOKit reachable but neither com_apple_driver_FairPlayIOKit nor "
+	    "AvpFairPlayDriver present -- entering fast-fail MIG serve loop in %s\n", name);
 	fairplay_serve();
 }

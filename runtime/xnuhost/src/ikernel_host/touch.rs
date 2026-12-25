@@ -8,6 +8,8 @@
 //! changed (finger = slot, x and y 0..1 across the panel from the device's axis ranges), in one write. After
 //! SYN_DROPPED the events up to the next SYN_REPORT are dropped and the slots are read again (EVIOCGMTSLOTS): the
 //! difference goes out as a frame of its own, so a lift lost in the drop does not leave a finger down in iOS.
+//! A touchscreen without `ABS_MT_SLOT` (HONOR/Huawei THP `input_mt_wrapper`) speaks protocol A instead: each frame
+//! lists every contact, ended by SYN_MT_REPORT, and a contact that is no longer listed has lifted (`MtProtocol::A`).
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -54,6 +56,8 @@ const WIRE_MODE_TOUCH_180: u8 = 7;
 const WIRE_MODE_TOUCH_270: u8 = 8;
 
 static ACTIVE_WIRE_MODE: AtomicU8 = AtomicU8::new(WIRE_MODE_TOUCH_0);
+/// An iOS touch angle picked during the session (u32::MAX: none; cleared when a session sets its wire mode).
+static LIVE_ROTATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// Sets the active touchscreen wire encoding for newly opened `ikernel` input readers.
 pub fn set_wire_mode(mode: TouchWireMode) {
@@ -69,6 +73,7 @@ pub fn set_wire_mode(mode: TouchWireMode) {
         TouchWireMode::TouchMouse { .. } => WIRE_MODE_MOUSE_0,
     };
     ACTIVE_WIRE_MODE.store(encoded, Ordering::Release);
+    LIVE_ROTATE.store(u32::MAX, Ordering::Release);
 }
 
 pub fn active_wire_mode() -> TouchWireMode {
@@ -83,6 +88,80 @@ pub fn active_wire_mode() -> TouchWireMode {
         WIRE_MODE_TOUCH_270 => TouchWireMode::Touch { rotate_deg: 270 },
         _ => TouchWireMode::Touch { rotate_deg: 0 },
     }
+}
+
+/// The iOS touch angle in effect (`Touch { rotate_deg }`), or None in a macOS trackpad or pointer mode.
+pub fn touch_rotate() -> Option<u32> {
+    match active_wire_mode() {
+        TouchWireMode::Touch { rotate_deg } => Some(rotate_deg),
+        _ => None,
+    }
+}
+
+/// Turns iOS touch to `deg` (0, 90, 180 or 270) during the session: the open readers take it at their next frame.
+/// False (nothing changed) for another angle or outside the iOS touch mode.
+pub fn set_touch_rotate(deg: u32) -> bool {
+    if !matches!(deg, 0 | 90 | 180 | 270) || touch_rotate().is_none() {
+        return false;
+    }
+    set_wire_mode(TouchWireMode::Touch { rotate_deg: deg });
+    LIVE_ROTATE.store(deg, Ordering::Release);
+    true
+}
+
+/// The config file an angle picked in iOS is saved to (the separate `config/xnuhost.conf`), set per iOS session.
+static PERSIST_PATH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Sets (or clears) where [`save_touch_rotate`] writes.
+pub fn set_persist_path(path: Option<String>) {
+    *PERSIST_PATH.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// `text` (an xnuhost.conf) with its `touch-rotate` line set to `deg`: the first such line is replaced in place, later
+/// ones dropped, else one is added at the end. Comments and every other line stay as they are.
+pub fn conf_with_touch_rotate(text: &str, deg: u32) -> String {
+    let line = format!("touch-rotate={deg}");
+    let mut out = String::with_capacity(text.len() + line.len() + 1);
+    let mut done = false;
+    for l in text.lines() {
+        let t = l.trim_start();
+        if !t.starts_with('#') && t.split('=').next().unwrap_or("").trim() == "touch-rotate" {
+            if !done {
+                out.push_str(&line);
+                out.push('\n');
+                done = true;
+            }
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    if !done {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Saves `deg` as `touch-rotate` in the session's config so the next session starts with it (a temp file and a rename:
+/// a cut write leaves the old file). Returns the file written.
+pub fn save_touch_rotate(deg: u32) -> Result<String, String> {
+    let Some(path) = PERSIST_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return Err("no separate config file in this layout".into());
+    };
+    let old = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    let tmp = format!("{path}.touch-rotate.tmp");
+    std::fs::write(&tmp, conf_with_touch_rotate(&old, deg)).and_then(|_| std::fs::rename(&tmp, &path)).map_err(
+        |e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{path}: {e}")
+        },
+    )?;
+    Ok(path)
 }
 
 /// Rotates normalized `(x, y)` in `0..=1` by `rotate_deg` (matching `ikernel/src/iokit.rs`'s `--touch-rotate`).
@@ -217,6 +296,39 @@ impl Default for Slot {
     }
 }
 
+/// Linux `SYN_MT_REPORT`: the end of one contact in a multitouch protocol A frame.
+pub const SYN_MT_REPORT: u16 = 2;
+
+/// How a multitouch device reports its contacts (Documentation/input/multi-touch-protocol.rst).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MtProtocol {
+    /// Protocol B: `ABS_MT_SLOT` selects a slot, a lift is `ABS_MT_TRACKING_ID -1` (Samsung `sec_touchscreen`).
+    #[default]
+    B,
+    /// Protocol A: every frame lists every contact, each ended by `SYN_MT_REPORT`; a lift is a contact that is no
+    /// longer listed. The device has no `ABS_MT_SLOT` (HONOR/Huawei THP `input_mt_wrapper`, #509).
+    A,
+}
+
+impl MtProtocol {
+    /// Protocol B needs the kernel's slot state, which a device only has when it advertises `ABS_MT_SLOT`.
+    pub fn from_abs_bits(abs: &[u8]) -> Self {
+        if evdev::bit(abs, ABS_MT_SLOT as usize) {
+            Self::B
+        } else {
+            Self::A
+        }
+    }
+}
+
+/// One protocol A contact while its frame is read: tracking id (`None` when the device sends none), x, y.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Contact {
+    id: Option<i32>,
+    x: Option<i32>,
+    y: Option<i32>,
+}
+
 /// The touchscreen's state machine: evdev events in, panel-link records out (pure, for the tests).
 pub struct Touch {
     pub ax: Axis,
@@ -224,9 +336,17 @@ pub struct Touch {
     pub ay: Axis,
     rim: Option<Rim>,
     mode: TouchWireMode,
+    /// Takes an angle set during the session (the session's readers only, see [`set_touch_rotate`]).
+    follow_live: bool,
+    protocol: MtProtocol,
     slots: [Slot; SLOTS],
     cur: usize,
     dropping: bool,
+    /// Protocol A: the contacts of the frame being read, and the one being read now.
+    contacts: Vec<Contact>,
+    contact: Contact,
+    /// Protocol A: the frame's contacts are already in `slots` (see `settle`).
+    settled: bool,
     records: Vec<u8>,
 }
 
@@ -246,11 +366,81 @@ impl Touch {
             ay,
             rim: if matches!(mode, TouchWireMode::Touch { .. }) { rim } else { None },
             mode,
+            follow_live: false,
+            protocol: MtProtocol::B,
             slots: [Slot::default(); SLOTS],
             cur: 0,
             dropping: false,
+            contacts: Vec::with_capacity(SLOTS),
+            contact: Contact::default(),
+            settled: false,
             // One time record and at most an up/down pair per slot.
             records: Vec::with_capacity((1 + 2 * SLOTS) * wire::time(0).len()),
+        }
+    }
+
+    /// The same machine following the angle the OneiOS app sets during the session.
+    pub fn following_live(mut self) -> Touch {
+        self.follow_live = true;
+        self
+    }
+
+    /// The same machine for a device that reports with `protocol`.
+    pub fn with_protocol(mut self, protocol: MtProtocol) -> Touch {
+        self.protocol = protocol;
+        self
+    }
+
+    pub fn protocol(&self) -> MtProtocol {
+        self.protocol
+    }
+
+    /// Protocol A: puts the frame's contacts into the slots once per frame (a no-op for protocol B, after a drop, or
+    /// when already done). A contact keeps the slot of its tracking id; a new one takes a free slot. A device that
+    /// sends no tracking id gets the contact's place in the frame as its id. A slot whose contact is not listed lifts.
+    fn settle(&mut self) {
+        if self.protocol != MtProtocol::A || self.settled || self.dropping {
+            return;
+        }
+        self.settled = true;
+        let last = std::mem::take(&mut self.contact);
+        if last.x.is_some() && last.y.is_some() {
+            // A driver that leaves out the frame's last SYN_MT_REPORT.
+            self.contacts.push(last);
+        }
+        let mut next = [(-1, 0, 0); SLOTS];
+        let mut used = [false; SLOTS];
+        let mut new = [(-1, 0, 0); SLOTS];
+        let mut n_new = 0;
+        for (k, c) in self.contacts.iter().enumerate() {
+            let id = c.id.unwrap_or(k as i32);
+            if id < 0 {
+                continue;
+            }
+            let contact = (id, c.x.unwrap_or(0), c.y.unwrap_or(0));
+            if let Some(i) = (0..SLOTS).find(|&i| !used[i] && self.slots[i].id == id) {
+                next[i] = contact;
+                used[i] = true;
+            } else if n_new < SLOTS {
+                new[n_new] = contact;
+                n_new += 1;
+            }
+        }
+        for &contact in &new[..n_new] {
+            // A slot that was free in the last frame first, so no other finger is lifted and put down again.
+            let slot =
+                (0..SLOTS).find(|&i| !used[i] && self.slots[i].id < 0).or_else(|| (0..SLOTS).find(|&i| !used[i]));
+            if let Some(i) = slot {
+                next[i] = contact;
+                used[i] = true;
+            }
+        }
+        self.contacts.clear();
+        for (s, (id, x, y)) in self.slots.iter_mut().zip(next) {
+            s.id = id;
+            if id >= 0 {
+                (s.x, s.y) = (x, y);
+            }
         }
     }
 
@@ -265,15 +455,32 @@ impl Touch {
             (EV_SYN, SYN_REPORT) => {
                 if self.dropping {
                     self.dropping = false;
-                    if let Some(state) = resync() {
+                    if self.protocol == MtProtocol::A {
+                        // The frame cut by the drop is incomplete; the next one lists every contact again.
+                        self.contacts.clear();
+                        self.contact = Contact::default();
+                    } else if let Some(state) = resync() {
                         for (s, (id, x, y)) in self.slots.iter_mut().zip(state) {
                             (s.id, s.x, s.y) = (id, x, y);
                         }
                     }
+                } else {
+                    self.settle();
                 }
+                self.settled = false;
                 return self.frame(scan_ns(e));
             }
             _ if self.dropping => {}
+            (EV_SYN, SYN_MT_REPORT) if self.protocol == MtProtocol::A => {
+                let c = std::mem::take(&mut self.contact);
+                // An empty SYN_MT_REPORT is a frame with no contact at all.
+                if c.x.is_some() && c.y.is_some() && self.contacts.len() < SLOTS {
+                    self.contacts.push(c);
+                }
+            }
+            (EV_ABS, ABS_MT_TRACKING_ID) if self.protocol == MtProtocol::A => self.contact.id = Some(e.value),
+            (EV_ABS, ABS_MT_POSITION_X) if self.protocol == MtProtocol::A => self.contact.x = Some(e.value),
+            (EV_ABS, ABS_MT_POSITION_Y) if self.protocol == MtProtocol::A => self.contact.y = Some(e.value),
             (EV_ABS, ABS_MT_SLOT) => self.cur = (e.value.max(0) as usize).min(SLOTS - 1),
             (EV_ABS, ABS_MT_TRACKING_ID) => self.slots[self.cur].id = e.value,
             (EV_ABS, ABS_MT_POSITION_X) => self.slots[self.cur].x = e.value,
@@ -302,6 +509,11 @@ impl Touch {
     }
 
     fn frame(&mut self, ns: u64) -> &[u8] {
+        // iOS touch follows the angle set in the session (the OneiOS app's Touch rotation); one atomic load a frame.
+        let live = LIVE_ROTATE.load(Ordering::Acquire);
+        if self.follow_live && live != u32::MAX && matches!(self.mode, TouchWireMode::Touch { .. }) {
+            self.mode = TouchWireMode::Touch { rotate_deg: live };
+        }
         let out = &mut self.records;
         out.clear();
         for (i, s) in self.slots.iter_mut().enumerate() {
@@ -395,6 +607,10 @@ impl AodTaps {
         resync: &mut dyn FnMut() -> Option<[(i32, i32, i32); SLOTS]>,
         send: impl FnOnce(&[u8]) -> bool,
     ) -> bool {
+        if (e.kind, e.code) == (EV_SYN, SYN_REPORT) {
+            // Protocol A: the frame's contacts reach the slots before they are looked at here.
+            touch.settle();
+        }
         let double = if eligible {
             self.report(touch, scan_ns(e))
         } else {
@@ -664,6 +880,48 @@ fn mt_skip_reason(cand: &MtCandidate, selected: Option<&MtCandidate>) -> &'stati
     }
 }
 
+/// Android's input device configuration folders, in its own search order (`InputDevice.cpp`
+/// `getInputDeviceConfigurationFilePathByName`).
+const IDC_DIRS: [&str; 6] = [
+    "/product/usr/idc",
+    "/system_ext/usr/idc",
+    "/odm/usr/idc",
+    "/vendor/usr/idc",
+    "/system/usr/idc",
+    "/data/system/devices/idc",
+];
+
+/// Android's file name for a device name: every character but `[A-Za-z0-9_-]` becomes `_`.
+fn idc_canonical_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
+/// The `touch.orientation` value of an `.idc` file (`ORIENTATION_0|90|180|270`), the key InputReader turns a
+/// touchscreen by relative to its display; None when the file does not set it.
+fn idc_touch_orientation(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let line = line.split('#').next()?.trim();
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "touch.orientation").then(|| value.trim())
+    })
+}
+
+/// Once at start, for the log: what Android's configuration says about the selected touchscreen's rotation (read only;
+/// the rotation iOS gets is the `touch-rotate` switch). The device's vendor/product-id files are not looked up.
+fn idc_orientation_line(name: &str) -> String {
+    let file = format!("{}.idc", idc_canonical_name(name));
+    for dir in IDC_DIRS {
+        let path = format!("{dir}/{file}");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            return match idc_touch_orientation(&text) {
+                Some(v) => format!("{path} touch.orientation={v}"),
+                None => format!("{path} sets no touch.orientation"),
+            };
+        }
+    }
+    format!("no {file} in Android's idc folders")
+}
+
 struct ScannedDevice {
     path: String,
     fd: OwnedFd,
@@ -671,6 +929,7 @@ struct ScannedDevice {
     key: [u8; 96],
     direct: bool,
     keys: bool,
+    protocol: MtProtocol,
 }
 
 fn open_devices(rotate: u32, policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
@@ -694,7 +953,8 @@ fn open_devices(rotate: u32, policy: WakePolicy, rim: Option<Rim>) -> Vec<Device
         if mt {
             mt_candidates.push(MtCandidate { index: idx, name: name.clone(), direct, stylus });
         }
-        scanned.push(ScannedDevice { path, fd, name, key, direct, keys });
+        let protocol = MtProtocol::from_abs_bits(&abs);
+        scanned.push(ScannedDevice { path, fd, name, key, direct, keys, protocol });
     }
 
     let selected_idx = select_touch_candidate(&mt_candidates);
@@ -731,15 +991,20 @@ fn open_devices(rotate: u32, policy: WakePolicy, rim: Option<Rim>) -> Vec<Device
             };
             let (ax, ay) = (a(ABS_MT_POSITION_X), a(ABS_MT_POSITION_Y));
             let kind = if dev.direct { "touch" } else { "touch (fallback: non-direct MT)" };
+            let protocol = match dev.protocol {
+                MtProtocol::B => "B (slots)",
+                MtProtocol::A => "A (SYN_MT_REPORT, no slots)",
+            };
             logi!(
-                "ikernel: input {} \"{}\" {} (x {}..{}, y {}..{}), not grabbed",
+                "ikernel: input {} \"{}\" {} (x {}..{}, y {}..{}, MT protocol {}), not grabbed",
                 dev.path,
                 dev.name,
                 kind,
                 ax.min,
                 ax.max,
                 ay.min,
-                ay.max
+                ay.max,
+                protocol
             );
             if wake_enabled {
                 logi!(
@@ -751,10 +1016,17 @@ fn open_devices(rotate: u32, policy: WakePolicy, rim: Option<Rim>) -> Vec<Device
                 logi!("ikernel: input: rim snap band {:.2}% of panel height at top and bottom", rim.band_y * 100.0);
             }
             let wire_mode = active_wire_mode();
-            if wire_mode != TouchWireMode::default() {
-                logi!("ikernel: input: touch wire mode {:?}", wire_mode);
-            }
-            Some(Touch { rotate, ..Touch::with_mode(ax, ay, rim, wire_mode) })
+            let rotate = match wire_mode {
+                TouchWireMode::Touch { rotate_deg } | TouchWireMode::TouchMouse { rotate_deg } => rotate_deg,
+                TouchWireMode::Trackpad => 0,
+            };
+            logi!(
+                "ikernel: input: touch rotate {} deg (wire mode {:?}, the touch-rotate switch); Android's own mapping: {}",
+                rotate,
+                wire_mode,
+                idc_orientation_line(&dev.name)
+            );
+            Some(Touch::with_mode(ax, ay, rim, wire_mode).with_protocol(dev.protocol).following_live())
         } else {
             logi!("ikernel: input {} \"{}\" keys, not grabbed", dev.path, dev.name);
             None
@@ -1034,6 +1306,8 @@ fn read_main(
     boost_input_thread();
     let mut wake = WakeGesture::new(devices.iter().any(|d| d.native_wake));
     let mut taps = AodTaps::Idle;
+    // Once per session: the first touch frame iOS was sent (a report without it: no contact reached xnuhost).
+    let mut first_touch = true;
     let mut events = [InputEvent::default(); 64];
     let mut fds = Vec::with_capacity(devices.len() + 1);
     rebuild_pollfds(&devices, stop, &mut fds);
@@ -1077,6 +1351,10 @@ fn read_main(
                         let eligible = policy.raw_taps(d.native_wake, mode);
                         let double = taps.forward(t, e, eligible, &mut || resync(raw), |frame| {
                             let sent = panel.send(frame);
+                            if sent && first_touch {
+                                first_touch = false;
+                                logi!("ikernel: input: first touch frame from {} sent to iOS", d.path);
+                            }
                             if sent && mode == DisplayPower::On {
                                 if let Some(k) = &boost {
                                     k.on_touch();
@@ -1139,8 +1417,76 @@ fn read_main(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Tests that change the global wire mode or the live angle take this.
+    pub(crate) static WIRE_MODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn wire_mode_lock() -> std::sync::MutexGuard<'static, ()> {
+        WIRE_MODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn conf_touch_rotate_line_is_replaced_or_added_and_the_rest_kept() {
+        assert_eq!(conf_with_touch_rotate("", 90), "touch-rotate=90\n");
+        assert_eq!(
+            conf_with_touch_rotate("# mine\nengine=ikernel\ntouch-rotate=0\nram=all", 270),
+            "# mine\nengine=ikernel\ntouch-rotate=270\nram=all\n"
+        );
+        assert_eq!(
+            conf_with_touch_rotate("# touch-rotate=90 was wrong\ntouch-rotate = 90\nx=1\ntouch-rotate=180\n", 0),
+            "# touch-rotate=90 was wrong\ntouch-rotate=0\nx=1\n"
+        );
+        assert_eq!(conf_with_touch_rotate("x=1\n", 180), "x=1\ntouch-rotate=180\n");
+    }
+
+    #[test]
+    fn the_session_reader_follows_the_angle_set_in_ios_and_saves_it() {
+        let _g = wire_mode_lock();
+        let mut none = || None;
+        let axis = Axis { min: 0, max: 1000 };
+        let down = |t: &mut Touch, none: &mut dyn FnMut() -> Option<[(i32, i32, i32); SLOTS]>| {
+            t.event(&ev(EV_ABS, ABS_MT_SLOT, 0), none);
+            t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 1), none);
+            t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), none);
+            t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 400), none);
+            let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), none));
+            t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), none);
+            t.event(&ev(EV_SYN, SYN_REPORT, 0), none);
+            r[1]
+        };
+        set_wire_mode(TouchWireMode::Touch { rotate_deg: 0 });
+        let mut session = Touch::with_mode(axis, axis, None, active_wire_mode()).following_live();
+        let mut other = Touch::with_mode(axis, axis, None, TouchWireMode::Touch { rotate_deg: 0 });
+        assert_eq!(down(&mut session, &mut none), wire::ClientMsg::Touch { finger: 0, phase: 0, x: 0.25, y: 0.4 });
+
+        assert!(!set_touch_rotate(45));
+        assert!(set_touch_rotate(90));
+        assert_eq!(touch_rotate(), Some(90));
+        let wire::ClientMsg::Touch { x, y, .. } = down(&mut session, &mut none) else { panic!() };
+        assert!((x - 0.6).abs() < 1e-5 && (y - 0.25).abs() < 1e-5, "({x}, {y})");
+        // A reader made outside the session keeps its own angle.
+        assert_eq!(down(&mut other, &mut none), wire::ClientMsg::Touch { finger: 0, phase: 0, x: 0.25, y: 0.4 });
+
+        let dir = std::env::temp_dir().join(format!("xh-touch-rotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("xnuhost.conf");
+        std::fs::write(&conf, "engine=ikernel\ntouch-rotate=0\n").unwrap();
+        set_persist_path(None);
+        assert!(save_touch_rotate(90).is_err());
+        set_persist_path(Some(conf.to_string_lossy().into_owned()));
+        assert_eq!(save_touch_rotate(90).unwrap(), conf.to_string_lossy());
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), "engine=ikernel\ntouch-rotate=90\n");
+        set_persist_path(None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A macOS pointer mode has no touch angle to set.
+        set_wire_mode(TouchWireMode::Trackpad);
+        assert_eq!(touch_rotate(), None);
+        assert!(!set_touch_rotate(90));
+        set_wire_mode(TouchWireMode::default());
+    }
 
     fn ev(kind: u16, code: u16, value: i32) -> InputEvent {
         InputEvent { sec: 1, usec: 500, kind, code, value }
@@ -1796,6 +2142,7 @@ mod tests {
         let up = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
         assert_eq!(up[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.5, y: 0.0 });
 
+        let _g = wire_mode_lock();
         for deg in [0, 90, 180, 270] {
             set_wire_mode(TouchWireMode::Touch { rotate_deg: deg });
             assert_eq!(active_wire_mode(), TouchWireMode::Touch { rotate_deg: deg });
@@ -1817,5 +2164,161 @@ mod tests {
         assert_eq!(select_touch_candidate(&[c(0, "sec_e-pen", false, true), c(1, "thp", false, false)]), Some(1));
         // Stylus-only MT devices are never selected as finger touch.
         assert_eq!(select_touch_candidate(&[c(0, "stylus_mt", false, true)]), None);
+    }
+
+    /// The logged input devices of tracker report 87 (#509, HONOR PTP-N59, runtime 0.1.114, xnuhost-session.log lines
+    /// 62-65) and report 92 (#520, SM-F971U, lines 60-63): the scan keeps key devices and MT devices in event order.
+    #[test]
+    fn selects_the_logged_touchscreens_of_reports_87_and_92() {
+        let c = |index, name: &str, direct, stylus| MtCandidate { index, name: name.to_owned(), direct, stylus };
+        // 87: gpio-keys (0), pmic_pwrkey (1), pmic_resin (2) are keys; event6 "input_mt_wrapper" is the one MT device
+        // and was direct (0.1.114 took direct MT devices only). Main still picks it.
+        assert_eq!(select_touch_candidate(&[c(3, "input_mt_wrapper", true, false)]), Some(3));
+        // Were HONOR's wrapper not direct, it would still be picked as the only finger MT device.
+        assert_eq!(select_touch_candidate(&[c(3, "input_mt_wrapper", false, false)]), Some(3));
+        // 92: gpio-keys, pmic_pwrkey, pmic_resin, then event10 "sec_touchscreen" (direct): picked even beside a
+        // virtual direct device and the pen.
+        assert_eq!(
+            select_touch_candidate(&[
+                c(3, "sec_e-pen", true, true),
+                c(4, "wearable_touch", true, false),
+                c(5, "sec_touchscreen", true, false)
+            ]),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn protocol_follows_the_abs_mt_slot_bit() {
+        let mut abs = [0u8; 8];
+        abs[(ABS_MT_POSITION_X / 8) as usize] |= 1 << (ABS_MT_POSITION_X % 8);
+        abs[(ABS_MT_POSITION_Y / 8) as usize] |= 1 << (ABS_MT_POSITION_Y % 8);
+        assert_eq!(MtProtocol::from_abs_bits(&abs), MtProtocol::A, "MT axes without ABS_MT_SLOT: protocol A");
+        abs[(ABS_MT_SLOT / 8) as usize] |= 1 << (ABS_MT_SLOT % 8);
+        assert_eq!(MtProtocol::from_abs_bits(&abs), MtProtocol::B);
+    }
+
+    /// One protocol A frame as HONOR/Huawei THP `input_mt_wrapper` sends it: per contact X, Y, TRACKING_ID (the
+    /// finger's index), SYN_MT_REPORT; then BTN_TOUCH and SYN_REPORT. A lift is a frame without the contact.
+    fn frame_a(t: &mut Touch, contacts: &[(Option<i32>, i32, i32)]) -> Vec<wire::ClientMsg> {
+        let mut none = || None;
+        for &(id, x, y) in contacts {
+            t.event(&ev(EV_ABS, ABS_MT_POSITION_X, x), &mut none);
+            t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, y), &mut none);
+            if let Some(id) = id {
+                t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, id), &mut none);
+            }
+            assert!(t.event(&ev(EV_SYN, SYN_MT_REPORT, 0), &mut none).is_empty());
+        }
+        if contacts.is_empty() {
+            t.event(&ev(EV_SYN, SYN_MT_REPORT, 0), &mut none);
+        }
+        t.event(&ev(EV_KEY, BTN_TOUCH, i32::from(!contacts.is_empty())), &mut none);
+        records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none))
+    }
+
+    fn touch_msg(finger: u32, phase: Phase, x: f32, y: f32) -> wire::ClientMsg {
+        wire::ClientMsg::Touch { finger, phase: phase as u32, x, y }
+    }
+
+    #[test]
+    fn honor_input_mt_wrapper_protocol_a_taps_lift() {
+        // Report 87's axes: x 0..10111, y 0..22399 on a 1280x2800 panel.
+        let (ax, ay) = (Axis { min: 0, max: 10111 }, Axis { min: 0, max: 22399 });
+        let center = (10111 / 2, 22399 / 2);
+        let (cx, cy) = (ax.unit(center.0), ay.unit(center.1));
+
+        // The bug: read as protocol B the wrapper's lift never reaches iOS (no TRACKING_ID -1), so the first finger
+        // stays down for the whole session.
+        let mut b = Touch::new(ax, ay);
+        assert_eq!(frame_a(&mut b, &[(Some(0), center.0, center.1)])[1], touch_msg(0, Phase::Down, cx, cy));
+        assert!(frame_a(&mut b, &[]).is_empty(), "protocol B reading of a protocol A lift: nothing lifts");
+
+        // The fix: down, move, up.
+        let mut t = Touch::new(ax, ay).with_protocol(MtProtocol::A);
+        assert_eq!(t.protocol(), MtProtocol::A);
+        let r = frame_a(&mut t, &[(Some(0), center.0, center.1)]);
+        assert_eq!(r[0], wire::ClientMsg::Time(1_000_500_000));
+        assert_eq!(r[1], touch_msg(0, Phase::Down, cx, cy));
+        assert!(frame_a(&mut t, &[(Some(0), center.0, center.1)]).is_empty(), "the same contact again: nothing");
+        let r = frame_a(&mut t, &[(Some(0), 10111, center.1)]);
+        assert_eq!(r[1], touch_msg(0, Phase::Move, 1.0, cy));
+        let r = frame_a(&mut t, &[]);
+        assert_eq!(r[1], touch_msg(0, Phase::Up, 1.0, cy));
+        // A second tap goes down and up again.
+        assert_eq!(frame_a(&mut t, &[(Some(0), 0, 0)])[1], touch_msg(0, Phase::Down, 0.0, 0.0));
+        assert_eq!(frame_a(&mut t, &[])[1], touch_msg(0, Phase::Up, 0.0, 0.0));
+    }
+
+    #[test]
+    fn protocol_a_two_fingers_keep_their_slots_and_lift_alone() {
+        let axis = Axis { min: 0, max: 1000 };
+        let mut t = Touch::new(axis, axis).with_protocol(MtProtocol::A);
+        let r = frame_a(&mut t, &[(Some(0), 100, 100), (Some(1), 900, 900)]);
+        assert_eq!(&r[1..], &[touch_msg(0, Phase::Down, 0.1, 0.1), touch_msg(1, Phase::Down, 0.9, 0.9)]);
+        // Finger 0 lifts; finger 1, now listed first, keeps its slot and does not move.
+        let r = frame_a(&mut t, &[(Some(1), 900, 900)]);
+        assert_eq!(&r[1..], &[touch_msg(0, Phase::Up, 0.1, 0.1)]);
+        // A new finger with a large tracking id takes the free slot.
+        let r = frame_a(&mut t, &[(Some(1), 900, 900), (Some(4711), 500, 500)]);
+        assert_eq!(&r[1..], &[touch_msg(0, Phase::Down, 0.5, 0.5)]);
+        let r = frame_a(&mut t, &[]);
+        assert_eq!(&r[1..], &[touch_msg(0, Phase::Up, 0.5, 0.5), touch_msg(1, Phase::Up, 0.9, 0.9)]);
+    }
+
+    #[test]
+    fn protocol_a_without_tracking_ids_and_with_a_drop() {
+        let axis = Axis { min: 0, max: 1000 };
+        let mut none = || None;
+        let mut t = Touch::new(axis, axis).with_protocol(MtProtocol::A);
+        // No TRACKING_ID: the contact's place in the frame is its id.
+        assert_eq!(frame_a(&mut t, &[(None, 200, 300)])[1], touch_msg(0, Phase::Down, 0.2, 0.3));
+        assert_eq!(frame_a(&mut t, &[(None, 250, 300)])[1], touch_msg(0, Phase::Move, 0.25, 0.3));
+        // A drop in the middle of a frame: the cut frame changes nothing; the next full frame does.
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 999), &mut none);
+        t.event(&ev(EV_SYN, SYN_DROPPED, 0), &mut none);
+        t.event(&ev(EV_SYN, SYN_MT_REPORT, 0), &mut none);
+        assert!(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none).is_empty());
+        assert_eq!(frame_a(&mut t, &[])[1], touch_msg(0, Phase::Up, 0.25, 0.3));
+        // A driver that leaves out the last SYN_MT_REPORT still reports its contact.
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 500), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(r[1], touch_msg(0, Phase::Down, 0.5, 0.5));
+    }
+
+    #[test]
+    fn protocol_a_frames_reach_the_slots_before_the_aod_tap_check() {
+        let axis = Axis { min: 0, max: 1000 };
+        let mut t = Touch::new(axis, axis).with_protocol(MtProtocol::A);
+        let mut taps = AodTaps::Idle;
+        let mut sent = Vec::new();
+        for (ms, contact) in [(0, Some(500)), (60, None), (160, Some(505)), (215, None)] {
+            if let Some(x) = contact {
+                t.event(&ev(EV_ABS, ABS_MT_POSITION_X, x), &mut || None);
+                t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut || None);
+                t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 0), &mut || None);
+            }
+            t.event(&ev(EV_SYN, SYN_MT_REPORT, 0), &mut || None);
+            let double = taps.forward(&mut t, &report(ms), true, &mut || None, |frame| {
+                sent.extend(records(frame));
+                true
+            });
+            assert_eq!(double, ms == 215, "at {ms} ms");
+        }
+        assert_eq!(sent.len(), 8);
+    }
+
+    #[test]
+    fn android_idc_touch_orientation_is_read() {
+        assert_eq!(idc_canonical_name("sec_touchscreen"), "sec_touchscreen");
+        assert_eq!(idc_canonical_name("input_mt_wrapper"), "input_mt_wrapper");
+        assert_eq!(idc_canonical_name("Goodix Capacitive TouchScreen"), "Goodix_Capacitive_TouchScreen");
+        let idc = "# comment\ntouch.deviceType = touchScreen\n touch.orientation = ORIENTATION_90 # turned\n";
+        assert_eq!(idc_touch_orientation(idc), Some("ORIENTATION_90"));
+        assert_eq!(
+            idc_touch_orientation("touch.deviceType = touchScreen\n#touch.orientation = ORIENTATION_270\n"),
+            None
+        );
     }
 }
