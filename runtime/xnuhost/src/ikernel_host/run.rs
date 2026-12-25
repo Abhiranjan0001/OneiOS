@@ -15,6 +15,7 @@
 use std::ffi::CString;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use onebridges::hw::host_device::host_read;
@@ -29,7 +30,13 @@ use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
 use crate::config::{Config, Encoder10, SessionMode};
 use crate::display;
-use crate::session::EXIT_SETUP;
+use crate::session::{EXIT_RESTART, EXIT_SETUP};
+
+/// Set by the control link's restart callback when the OneiOS app asks for an in-place "Restart OneiOS". The session
+/// is then stopped gracefully (SIGTERM to self), and `main` returns [`EXIT_RESTART`] only AFTER every guard has
+/// dropped (usb_mux restore, hid/control stop, bridge stop, display close, and the sapd session Drop unmount), so the
+/// session owner relaunches xnuhost cleanly. The way back to One UI is never left wedged, and we never `exec` in place.
+static GUEST_RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Probes `/dev/kgsl-3d0` via `IOCTL_KGSL_DEVICE_GETPROPERTY(KGSL_PROP_DEVICE_INFO)` and returns
 /// the raw hardware `chip_id` for `ikernel-gpu-engine=nativemetal` hardware gating.
@@ -707,7 +714,18 @@ pub fn main(config: &Config) -> i32 {
         let cb = hook.0.clone();
         Box::new(move || cb()) as Box<dyn Fn() -> std::io::Result<()> + Send>
     });
-    let mut control = match ControlLink::start(
+    GUEST_RESTART_REQUESTED.store(false, Ordering::SeqCst);
+    // The app's "Restart OneiOS" button: record the request and ask for a graceful stop. The actual relaunch is the
+    // session owner's job once `main` returns EXIT_RESTART with every guard dropped (never an in-process exec).
+    let on_restart = Some(Box::new(|| {
+        GUEST_RESTART_REQUESTED.store(true, Ordering::SeqCst);
+        // SAFETY: sends SIGTERM to our own process; supervisor::wait then stops the children and run_children returns.
+        if unsafe { libc::kill(libc::getpid(), libc::SIGTERM) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }) as Box<dyn Fn() -> std::io::Result<()> + Send>);
+    let mut control = match ControlLink::start_with_restart(
         Path::new(&s.root),
         Path::new(host_root),
         device,
@@ -724,6 +742,7 @@ pub fn main(config: &Config) -> i32 {
             ..ControlReports::default()
         },
         on_return,
+        on_restart,
     ) {
         Ok(link) => Some(link),
         Err(err) => {
@@ -878,7 +897,25 @@ pub fn main(config: &Config) -> i32 {
     }
     display::close();
     super::s24_reclaim::stop();
-    code
+    // Every guard above has dropped; `sapd` (its Session Drop unmounts) drops as this function returns. Only now do we
+    // report the restart, so the session owner relaunches a fully torn-down xnuhost (the way back to One UI stays
+    // intact). We never exec in place.
+    let restart = GUEST_RESTART_REQUESTED.load(Ordering::SeqCst);
+    if restart {
+        logi!("ikernel: end: guest requested restart; returning EXIT_RESTART after full teardown");
+    }
+    final_exit_code(code, restart)
+}
+
+/// The session's exit code after teardown: a guest restart request maps to [`EXIT_RESTART`] (the session owner
+/// relaunches), otherwise the supervisor's own code (a graceful One UI return stays [`EXIT_SETUP`]/off). Pure so the
+/// restart contract is unit-tested without a full session.
+fn final_exit_code(code: i32, restart_requested: bool) -> i32 {
+    if restart_requested {
+        EXIT_RESTART
+    } else {
+        code
+    }
 }
 
 /// Watches the root-owned OneiOS switch status directory and updates the KMS boot frame until the guest presents its
@@ -1199,6 +1236,16 @@ fn run_children(
     phone_ui_env(&mut ik_env, profile, s);
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
+    // AppleAuthStore compat switches reach the ikernel child (proc.rs shim injection, iokit/fairplay.rs) as env:
+    // oneios-appleid-compat and oneios-fairplay default on (off with =0); oneios-store-download is opt-in (=1).
+    let appleid_compat = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-appleid-compat");
+    let fairplay_on = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-fairplay");
+    let store_download =
+        config.boot_args.split_whitespace().filter_map(|tok| tok.strip_prefix("oneios-store-download=")).next_back()
+            == Some("1");
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_APPLEID_COMPAT", if appleid_compat { "1" } else { "0" });
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_FAIRPLAY", if fairplay_on { "1" } else { "0" });
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_STORE_DOWNLOAD", if store_download { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
     if bridge.pen_stylus_active() {
         set_env_var(&mut ik_env, "IDROID_PEN", "1");
@@ -1248,6 +1295,17 @@ fn run_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_request_maps_to_exit_restart_after_teardown() {
+        // No restart: the supervisor's own code is returned unchanged (e.g. a graceful One UI return/off).
+        assert_eq!(final_exit_code(EXIT_SETUP, false), EXIT_SETUP);
+        assert_eq!(final_exit_code(0, false), 0);
+        // Restart requested: EXIT_RESTART wins so the session owner relaunches xnuhost.
+        assert_eq!(final_exit_code(0, true), EXIT_RESTART);
+        assert_eq!(final_exit_code(EXIT_SETUP, true), EXIT_RESTART);
+        assert_ne!(EXIT_RESTART, 0);
+    }
 
     #[test]
     fn xpu_recovery_holds_once_per_crashed_boot() {
