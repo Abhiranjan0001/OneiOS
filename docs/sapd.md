@@ -7,7 +7,7 @@ Update `bin/xnuhost`, `bin/ikernel` and `bin/oneios-tool` together. An existing 
 installation needs no new Data seed. The runtime package contains the startup code. The signer,
 Mescal client and Apple assets remain local to the installed image or its add-on.
 
-1. Before launchd, xnuhost runs `oneios-tool sapd native` in the switch namespace. The image's
+1. Before launchd, xnuhost runs `oneios-tool sapd native --runtime /data/runtime` in the switch namespace. The image's
    `kernel.kc.gpuaddon` takes precedence for SAPD. A GPU-only sidecar (or no sidecar on an iKernel-only
    build such as 24C69) allows the local `overlay/userland/sapd` kit or the owner-staged `/data/sapd-kit`
    directory (mounted read-only by `oneios_switch.sh`). A disabled or incomplete SAPD sidecar prevents
@@ -18,6 +18,13 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    symlinks in `sapd-kit`), and all four Apple asset sizes and SHA-256 pins. Preparation is offline. When
    SAPD is disabled by boot-args or no staged kit is present, xnuhost logs an explicit `ikernel: sapd: off (...)`
    line instead of skipping silently.
+   Both `sapd-kit-<version>.tar.zst` and `oneios-runtime`'s `kernel/{,24A446/,24C69/}gpuaddon` archives carry
+   `oneios-anisetted` (`addons/oneios-anisetted`) alongside the Apple ID / FairPlay compat shims. If an existing
+   phone's staged `sapd-kit` or image add-on predates `oneios-anisetted`, `oneios-tool sapd native --runtime`
+   automatically extracts and verifies `oneios-anisetted` and any missing optional compat shims from the staged
+   runtime's `gpuaddon` so Apple ID sign-in works on the first boot after a runtime update without rebuilding the
+   image, while `oneios-tool image patches` flags the stale `sapd-kit` as `missing` (`sapd-kit/oneios-anisetted is
+   missing`) so the OneOS app atomically refreshes it via `sapd-kit <dir> replace` (host-tested only, #574).
 2. The tool writes the six payload files and a copy of the current launchd cache under
    `<ikernel-scratch>/native-sapd`. Only those mounts are presented read-only to the guest at
    `/private/var/oneios/native-sapd` and `/System/Library/xpc/launchd.plist`.

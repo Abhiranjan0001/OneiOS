@@ -70,7 +70,16 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     let root = Path::new(&config.ikernel.root).canonicalize()?;
     let out = Path::new(&config.ikernel.scratch).join("native-sapd");
     let mut cmd = Command::new(Path::new(&config.runtime).join("bin/oneios-tool"));
-    cmd.arg("sapd").arg("native").arg("--image").arg(image).arg("--root").arg(&root).arg("--out").arg(&out);
+    cmd.arg("sapd")
+        .arg("native")
+        .arg("--image")
+        .arg(image)
+        .arg("--root")
+        .arg(&root)
+        .arg("--out")
+        .arg(&out)
+        .arg("--runtime")
+        .arg(&config.runtime);
     if let Some(kit) = &kit {
         cmd.arg("--kit").arg(kit);
     }
