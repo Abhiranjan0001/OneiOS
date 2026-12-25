@@ -811,7 +811,7 @@ fn preference_event_relevant(mask: u32, name: &[u8]) -> bool {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn open_preferences_dir(root: &str) -> Option<std::fs::File> {
     let path = std::path::Path::new("private/var/wireless/Library/Preferences");
-    open_pref_path(std::path::Path::new(root), &path, libc::O_DIRECTORY)
+    open_pref_path(std::path::Path::new(root), path, libc::O_DIRECTORY)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2373,9 +2373,9 @@ mod tests {
         let mut offsets = vec![out.len()];
         out.extend_from_slice(&[0xdf, 0x11]);
         out.extend_from_slice(&(count as u16).to_be_bytes());
-        out.extend(std::iter::repeat(1).take(count - 1));
+        out.extend(std::iter::repeat_n(1, count - 1));
         out.push(2);
-        out.extend(std::iter::repeat(1).take(count));
+        out.extend(std::iter::repeat_n(1, count));
         offsets.push(out.len());
         out.push(0x50);
         offsets.push(out.len());
