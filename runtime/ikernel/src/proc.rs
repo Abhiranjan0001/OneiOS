@@ -2347,6 +2347,35 @@ struct Victim {
     band: i16,
     slot: usize,
     path: [u8; 512],
+    /// Private resident memory (kB): what killing it gives back (`victim_private_kb`).
+    private_kb: c_long,
+    /// `pressure_tier` at the snapshot, which the kill rechecks; `tier` orders it (a WebKit hog moves up).
+    base_tier: c_int,
+}
+
+/// A victim this large goes first in its tier, whatever its band: one 681 MB WebContent frees what dozens of
+/// relaunching daemons do not (Tab S9 2026-12-25).
+const kHogKb: c_long = 256 * 1024;
+/// Daemons and WebKit helpers with less private memory are not worth a kill: launchd starts them again at once.
+const kSmallKb: c_long = 8 * 1024;
+/// Shedding stops when available memory is expected back at this share (`shed_budget` sheds nothing at 12%).
+const kShedTargetPct: c_long = 12;
+
+/// The host process's resident memory minus its shared (file-backed) pages, from /proc/PID/statm; 0 when unknown.
+fn victim_private_kb(host: i32) -> c_long {
+    std::fs::read(format!("/proc/{host}/statm")).map_or(0, |text| statm_private_kb(&text, 4))
+}
+
+/// `resident - shared` pages of a statm line, in kB (`page_kb` per page).
+fn statm_private_kb(text: &[u8], page_kb: c_long) -> c_long {
+    let mut fields = text.split(|b| b.is_ascii_whitespace()).filter(|f| !f.is_empty());
+    let num = |f: Option<&[u8]>| -> c_long {
+        f.and_then(|f| std::str::from_utf8(f).ok()).and_then(|s| s.parse().ok()).unwrap_or(0)
+    };
+    let _size = fields.next();
+    let resident = num(fields.next());
+    let shared = num(fields.next());
+    (resident - shared).max(0) * page_kb
 }
 
 /// RunningBoard sends both ordinary and assertion-driven priority changes.
@@ -2445,7 +2474,8 @@ fn reclaim_band(p: &Proc) -> i16 {
 fn order_victims(victims: &mut [Victim]) {
     // The pressure path must not allocate a sort buffer. Preserve the old
     // table order on ties and keep WebKit and daemon eligibility unchanged.
-    victims.sort_unstable_by_key(|v| (v.tier, v.band, v.slot));
+    // Within a tier, a hog (kHogKb) goes first, then bands low to high, larger private memory first.
+    victims.sort_unstable_by_key(|v| (v.tier, v.private_kb < kHogKb, v.band, core::cmp::Reverse(v.private_kb), v.slot));
 }
 
 #[derive(Clone, Copy)]
@@ -2680,11 +2710,23 @@ fn shed_under_pressure() {
                     band: reclaim_band(&*p),
                     slot: k,
                     path: [0; 512],
+                    private_kb: 0,
+                    base_tier: tier,
                 };
                 copy_cstr(&mut v.path, gp);
                 victims.push(v);
             }
         }
+        // Sizes are read outside the table lock (one small /proc read each, only while shedding).
+        for v in victims.iter_mut() {
+            v.private_kb = victim_private_kb(v.host);
+            if severe && v.tier == 2 && v.private_kb >= kHogKb && TABLET_WEBKIT.contains(&cbuf(&v.path).to_bytes()) {
+                v.tier = 1;
+            }
+        }
+        // What brings available memory back to kShedTargetPct.
+        let need_kb = (total_kb * kShedTargetPct / 100 - avail_kb).max(0);
+        let mut freed_kb: c_long = 0;
         // One batch a tick. Keep a full 20 s history even at 16 kills/s.
         // A delayed scan can overlap the next second, so guard the table too.
         let mut killed = 0;
@@ -2698,10 +2740,10 @@ fn shed_under_pressure() {
                 continue;
             }
             for v in victims.iter() {
-                if killed >= budget {
+                if killed >= budget || (killed > 0 && freed_kb >= need_kb) {
                     break;
                 }
-                if v.tier != tier {
+                if v.tier != tier || (v.base_tier >= 1 && v.private_kb < kSmallKb) {
                     continue;
                 }
                 let key = ShedHistory::key(cbuf(&v.path).to_bytes());
@@ -2713,21 +2755,23 @@ fn shed_under_pressure() {
                 if send_kill_if(v.pid, Some(v.host), KillRequest::jetsam(), |p| {
                     reclaim_band(p) <= v.band
                         && cbuf(&p.path) == cbuf(&v.path)
-                        && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.tier)
+                        && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.base_tier)
                 })
                 .is_err()
                 {
                     continue;
                 }
                 killed += 1;
+                freed_kb += v.private_kb;
                 history.record(key, now);
                 // SAFETY: t is the live shared process table.
                 let lvl = unsafe { (*t).mem_level.load(Ordering::SeqCst) };
                 logf!(
-                    "ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
+                    "ikernel: jetsam: pid %d (%s, host %d, %ld kB private) shed at memory level %d (available %ld of %ld kB)",
                     v.pid,
                     v.path.as_ptr(),
                     v.host,
+                    v.private_kb,
                     lvl,
                     avail_kb,
                     total_kb
@@ -5099,11 +5143,44 @@ pub(crate) mod tests {
         // The S23 reports showed batches of eight in slot order, including
         // a live lock-screen poster. An active extension remains eligible
         // if there is nothing cheaper to shed. WebKit stays in the last tier.
-        let victim = |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, band, slot, path: [0; 512] };
+        let victim = |slot, tier, band| Victim {
+            pid: slot as i32,
+            host: 1,
+            tier,
+            band,
+            slot,
+            path: [0; 512],
+            private_kb: 0,
+            base_tier: tier,
+        };
         let mut victims = vec![victim(0, 0, 100), victim(1, 1, 0), victim(2, 0, 80)];
         victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
         order_victims(&mut victims);
         assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 1]);
+    }
+
+    #[test]
+    fn jetsam_takes_the_memory_hog_before_relaunching_daemons() {
+        // Tab S9 2026-12-25: at severe pressure dozens of 20-60 MB daemons were shed and relaunched while a 681 MB
+        // WebContent stayed; within a tier a hog goes first whatever its band, then bands, larger first.
+        let victim = |slot, band, private_kb| Victim {
+            pid: slot as i32,
+            host: 1,
+            tier: 1,
+            band,
+            slot,
+            path: [0; 512],
+            private_kb,
+            base_tier: 1,
+        };
+        let mut victims =
+            vec![victim(0, 0, 20_000), victim(1, 0, 60_000), victim(2, 100, 681_000), victim(3, 30, 40_000)];
+        order_victims(&mut victims);
+        assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [2, 1, 0, 3]);
+        // statm: size resident shared ...; private = resident - shared pages.
+        assert_eq!(statm_private_kb(b"500000 200000 50000 10 0 90000 0\n", 4), 600_000);
+        assert_eq!(statm_private_kb(b"10 5 9 0 0 0 0", 4), 0);
+        assert_eq!(statm_private_kb(b"", 4), 0);
     }
 
     #[test]

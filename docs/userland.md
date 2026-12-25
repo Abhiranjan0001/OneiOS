@@ -1453,6 +1453,22 @@ flags through `PROC_PIDEXITREASONBASICINFO` and `PROC_PIDEXITREASONINFO`. Variab
 kcdata is unavailable. Direct requests use one bounded pidfd wait where supported.
 Widget policy and memory thresholds are unchanged.
 
+### Native memory pressure shedding by size
+
+iKernel's own jetsam (`proc::shed_under_pressure`, once a second below 12% available) used to order victims by
+tier and band only. On the Tab S9 (2026-12-25), below 6% it shed dozens of 20-60 MB daemons a second
+(appleaccountd, chronod, sharingd, dasd, searchd), which launchd started again at once, while one 681 MB Safari
+WebContent stayed: host CPU reached 674% of 800 (470% system, kswapd at 57%) and the screen fell to one frame in
+2-3 s. Each victim now carries its private resident memory (`/proc/PID/statm` resident minus shared pages):
+
+- within a tier a victim of 256 MB or more goes first whatever its band, then bands low to high, larger first;
+- below 6% a Safari WebKit helper of 256 MB or more joins the daemons' tier instead of waiting behind them;
+- daemons and WebKit helpers under 8 MB private are not shed (a relaunch costs what the kill gives back);
+- a tick stops once the memory freed is expected to bring availability back to 12%.
+
+Each kill logs `ikernel: jetsam: pid N (PATH, host H, K kB private) shed at memory level L (...)`. Host-tested
+only until the next Tab S9 boot.
+
 S24 Ultra Boot 32 recorded `SIGKILL requested by guest pid 26 (runningboardd)
 namespace 20 code 0x3e9` at 318038.334 and 318051.501 for the two Passbook
 widget instances (PIDs 127 and 158). This identifies the watchdog but does
