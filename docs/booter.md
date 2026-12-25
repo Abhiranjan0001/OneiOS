@@ -2944,7 +2944,12 @@ Adreno 740/750 (SM8550/SM8650), xnuhost logs `ikernel: gpu engine: nativemetal (
 skips `ikernel-gpuhost`, and passes `--gpu-engine nativemetal` plus `--guest-env NATIVE_ADRENO_METAL_FORCE_PUBLISH=1`;
 ikernel logs `ikernel: gpu engine nativemetal ready (...)`. On unsupported GPUs or when the guest bundle is missing,
 xnuhost logs `ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims` and starts the
-default Reims path. Host-tested only (not yet phone-booted).
+default Reims path. During iKernel DRM Takeover, `oneios_switch.sh --bootui` advances the DRM-native boot splash
+through iKernel's log stages (`ikernel: gpu engine:`, `ikernel: started, pid`, `ikernel: panel link on`,
+`ikernel: panel power on`, `guest ready: first frame`) and `display.rs` retires `BOOT_SPLASH_ACTIVE` atomically on the
+first guest frame whether it arrives via Reims DMA-BUF scanout (`flip_dmabuf`) or the panel-link / NativeMetal
+dumb-buffer path (`scanout_write` / `flush` / `drm_frame_locked`), as well as on `display::close()`. Host-tested only
+(not yet phone-booted).
 
 The session (`ikernel_host/run.rs`, entered from `session::main` right after the versions line; nothing of the hosted
 machine runs):
