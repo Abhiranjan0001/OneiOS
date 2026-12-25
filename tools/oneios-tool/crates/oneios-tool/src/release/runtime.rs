@@ -517,10 +517,13 @@ pub(super) fn run(
                         "tools/sapd/compat",
                         "tools/sapd/fairplay_serve.c",
                         "tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs",
+                        "userland/anisette",
+                        "tools/oneios-tool/crates/oneios-tool/src/build_anisette.rs",
                     ];
                     compat_inputs.extend_from_slice(GUEST_TOOLS);
                     cached(lane, "compat", &compat_inputs, &compat, |l| {
-                        l.run(l.tool(&["build", "guest", "compat", "--out"]).arg(&compat))
+                        l.run(l.tool(&["build", "guest", "compat", "--out"]).arg(&compat))?;
+                        l.run(l.tool(&["build", "guest", "anisette", "--out"]).arg(compat.join("oneios-anisetted")))
                     })?;
                 } else {
                     clear(&dir.join("camera"))?;

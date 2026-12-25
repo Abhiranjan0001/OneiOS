@@ -3,6 +3,7 @@
 // kernel-pager/FairPlayPagerCore.h.
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -161,6 +162,59 @@ int main(void) {
     assert(!rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_KERNEL, false, ENOENT, 0u));
     assert(!rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_KERNEL, true, ENXIO, 0u));
     assert(!rw_fpdec_should_fallback_offline(RW_FPDEC_BACKEND_OFFLINE, false, ENOENT, 0u));
+
+    // 8. Built-in in-process ad-hoc CodeDirectory re-hasher (fallback when liboneios-ldid.dylib is absent)
+    {
+        char mpath[] = "/tmp/unixnu_fpdec_rehash_XXXXXX";
+        int mfd = mkstemp(mpath);
+        assert(mfd >= 0);
+        const size_t code_limit = 4096u;
+        const size_t cd_len = 44u + 32u;
+        const size_t sb_len = 12u + 8u + cd_len;
+        uint8_t img[4096u + 12u + 8u + 44u + 32u];
+        memset(img, 0, sizeof(img));
+        // Mach-O 64-bit header + 1 LC_CODE_SIGNATURE (0x1D, size 16)
+        img[0] = 0xCF; img[1] = 0xFA; img[2] = 0xED; img[3] = 0xFE;
+        img[4] = 0x0C; img[7] = 0x01; // CPU_TYPE_ARM64
+        img[16] = 1; // ncmds = 1
+        img[20] = 16; // sizeofcmds = 16
+        img[32] = 0x1D; img[36] = 16; // LC_CODE_SIGNATURE
+        img[40] = (uint8_t)(code_limit & 0xFF); img[41] = (uint8_t)((code_limit >> 8) & 0xFF); // dataoff = 4096
+        img[44] = (uint8_t)(sb_len & 0xFF); // datasize = sb_len
+        img[128] = 0x42; // decrypted payload byte
+        // CS_SuperBlob at offset 4096
+        uint8_t *sb = img + code_limit;
+        sb[0] = 0xFA; sb[1] = 0xDE; sb[2] = 0x0C; sb[3] = 0xC0;
+        sb[7] = (uint8_t)sb_len;
+        sb[11] = 1; // count = 1
+        sb[19] = 20; // blob offset = 20
+        // CS_CodeDirectory at sb + 20
+        uint8_t *cd = sb + 20;
+        cd[0] = 0xFA; cd[1] = 0xDE; cd[2] = 0x0C; cd[3] = 0x02;
+        cd[7] = (uint8_t)cd_len;
+        cd[19] = 44; // hashOffset = 44
+        cd[31] = 1;  // nCodeSlots = 1
+        cd[34] = (uint8_t)((code_limit >> 8) & 0xFF); // codeLimit = 4096
+        cd[36] = 32; // hashSize = 32
+        cd[37] = 2;  // hashType = SHA-256
+        cd[39] = 12; // pageSize = 1 << 12 = 4096
+        assert(write(mfd, img, sizeof(img)) == (ssize_t)sizeof(img));
+        close(mfd);
+
+        assert(rw_fpdec_rehash_adhoc_file(mpath) == RW_FPDEC_OK);
+        uint8_t out_img[sizeof(img)];
+        int rfd = open(mpath, O_RDONLY);
+        assert(rfd >= 0);
+        assert(read(rfd, out_img, sizeof(out_img)) == (ssize_t)sizeof(out_img));
+        close(rfd);
+        assert(unlink(mpath) == 0);
+
+        uint8_t expected_slot[32];
+        rw_fpdec_sha256(img, code_limit, expected_slot);
+        const uint8_t *out_cd = out_img + code_limit + 20;
+        assert((out_cd[15] & 0x02u) == 0x02u); // CS_ADHOC set
+        assert(memcmp(out_cd + 44, expected_slot, 32u) == 0);
+    }
 
     puts(ONEIOS_FP_PARITY ? "PASS: test_fpdec_crypto (with kernel-pager parity)"
                           : "PASS: test_fpdec_crypto (fpdec.c only; kernel-pager parity skipped)");

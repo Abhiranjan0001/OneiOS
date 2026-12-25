@@ -238,10 +238,11 @@ pub fn listen_seqpacket(addr: &str) -> std::io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// The host row's ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1 (galaxy-s24-exynos), set by `run` from the row's env list.
+/// Enabled by `run` on Exynos DPU (`exynos-drm` / `exynos-drmdpu`) hosts or when `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1`.
 static FB_WIDTH_FROM_PITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `run`: linear frames get a framebuffer as wide as their pitch (the host row asks for it).
+/// `run`: linear 4-byte SDR frames get a framebuffer as wide as their pitch (`stride / 4`) on Exynos DPU hosts or when
+/// `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1` is set (`=0` disables as rollback).
 pub fn set_fb_width_from_pitch(on: bool) {
     FB_WIDTH_FROM_PITCH.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -252,6 +253,7 @@ pub fn set_fb_width_from_pitch(on: bool) {
 /// same at a pitch of 4352 or 4320, and a dump of the buffer was a clean frame at 4352. Where the row asks for it, a
 /// linear frame of a 4-byte format gets a framebuffer as wide as its pitch (1088); the plane's source rectangle, the
 /// panel's 1080 from the modeset, leaves the padding off the panel. Elsewhere, or for a tiled modifier: `width`.
+#[cfg(test)]
 fn fb_width_for(width: u32, stride: u32, modifier: u64, fourcc: u32) -> u32 {
     if FB_WIDTH_FROM_PITCH.load(std::sync::atomic::Ordering::Relaxed) {
         pitch_width(width, stride, modifier, fourcc)
@@ -831,6 +833,7 @@ impl ReadySignal {
 struct Connection {
     fd: OwnedFd,
     hello_done: bool,
+    fb_width_from_pitch: bool,
     hdr_caps: u32,
     hdr_checked: bool,
     require_linear: bool,
@@ -855,6 +858,7 @@ impl Connection {
         Self {
             fd,
             hello_done: false,
+            fb_width_from_pitch: FB_WIDTH_FROM_PITCH.load(Ordering::Relaxed),
             hdr_caps: 0,
             hdr_checked: false,
             require_linear: false,
@@ -1159,7 +1163,11 @@ impl Connection {
                 if let Some(old) = self.buffers.remove(&pkt.buffer) {
                     self.retire_or_destroy(pkt.buffer, old, backend);
                 }
-                let fb_width = fb_width_for(pkt.width, pkt.stride, pkt.modifier, pkt.fourcc);
+                let fb_width = if self.fb_width_from_pitch {
+                    pitch_width(pkt.width, pkt.stride, pkt.modifier, pkt.fourcc)
+                } else {
+                    pkt.width
+                };
                 match backend.import_buffer(
                     dmabuf.as_raw_fd(),
                     fb_width,
@@ -1169,19 +1177,40 @@ impl Connection {
                     pkt.fourcc,
                     pkt.modifier,
                 ) {
-                    Ok(fb) => {
+                    Ok(mut fb) => {
+                        // Keep the plane's source rectangle (`SRC_W`) at the visible frame width (`pkt.width`,
+                        // e.g. 1080) even when `ADDFB2` used a pitch-padded width (`fb_width`, e.g. 1088) so Exynos
+                        // DPU reads the linear stride cleanly. Passing `SRC_W = 1088` onto a `CRTC_W = 1080`
+                        // non-scaling primary plane fails atomic commit with `-ENOTSUPP` (errno 524; #589/#590).
+                        fb.width = pkt.width;
                         self.failed_buffers.remove(&pkt.buffer);
-                        logi!(
-                            "ikernel: scanout: imported buffer {} ({}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
-                            pkt.buffer,
-                            fb_width,
-                            pkt.height,
-                            pkt.stride,
-                            pkt.offset,
-                            fourcc_text(fb.fourcc),
-                            fb.modifier,
-                            fb.fb_id
-                        );
+                        if fb_width != pkt.width {
+                            logi!(
+                                "ikernel: scanout: imported buffer {} ({}x{} src {}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
+                                pkt.buffer,
+                                fb_width,
+                                pkt.height,
+                                fb.width,
+                                fb.height,
+                                pkt.stride,
+                                pkt.offset,
+                                fourcc_text(fb.fourcc),
+                                fb.modifier,
+                                fb.fb_id
+                            );
+                        } else {
+                            logi!(
+                                "ikernel: scanout: imported buffer {} ({}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
+                                pkt.buffer,
+                                fb_width,
+                                pkt.height,
+                                pkt.stride,
+                                pkt.offset,
+                                fourcc_text(fb.fourcc),
+                                fb.modifier,
+                                fb.fb_id
+                            );
+                        }
                         self.buffers.insert(pkt.buffer, CachedBuffer { fb, _dmabuf: dmabuf });
                     }
                     Err(e) => {
@@ -1883,6 +1912,7 @@ mod tests {
         imported: Vec<(u32, u32, u32, u32, u64)>,
         destroyed: Vec<u32>,
         flipped: Vec<(u32, bool)>,
+        flipped_dims: Vec<(u32, u32, u32)>,
         restored: usize,
         out_fences_to_signal: Vec<OwnedFd>,
         restore_fences_to_signal: Vec<OwnedFd>,
@@ -1979,6 +2009,7 @@ mod tests {
             }
             s.transfers.push(transfer);
             s.flipped.push((fb.fb_id, in_fence_fd.is_some()));
+            s.flipped_dims.push((fb.fb_id, fb.width, fb.height));
             if s.no_out_fence {
                 self.state.1.notify_all();
                 return Ok(None);
@@ -2015,6 +2046,7 @@ mod tests {
         state.0.lock().unwrap().hdr_caps = 6;
         let mut sv = [-1; 2];
         // SAFETY: two output slots and both returned descriptors are newly owned.
+        // SAFETY: creating a connected local SOCK_SEQPACKET socketpair and wrapping the valid fds.
         let (host, peer) = unsafe {
             assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()), 0);
             (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))
@@ -2059,6 +2091,54 @@ mod tests {
         assert_eq!(recv_blocking(peer.as_raw_fd()).0.flags, 5);
         assert_eq!(recv_blocking(peer.as_raw_fd()).0.seq, 5);
         assert!(c.handle_packet(frame(1, 6, 6), None, &mut *b, true, &mut ready).is_err());
+    }
+
+    #[test]
+    fn exynos_pitch_width_imports_padded_fb_and_flips_visible_src_width() {
+        let (mut b, state) = FakeBackend::new(120_000);
+        // SAFETY: creating a connected local SOCK_SEQPACKET socketpair and wrapping the valid fds.
+        let (host, peer) = unsafe {
+            let mut sv = [-1; 2];
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()), 0);
+            (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))
+        };
+        let mut c = Connection::new(host, Arc::new(AtomicBool::new(false)));
+        c.fb_width_from_pitch = true;
+        let mut ready = ReadySignal::new(Box::new(|| {}));
+        let ab24 = u32::from_le_bytes(*b"AB24");
+        let hello = Packet {
+            magic: MAGIC_HELLO,
+            version: PROTOCOL_VERSION,
+            width: 1080,
+            height: 2340,
+            fourcc: ab24,
+            ..Default::default()
+        };
+        c.handle_packet(hello, None, &mut *b, true, &mut ready).unwrap();
+        let _ = recv_blocking(peer.as_raw_fd());
+
+        // Galaxy A57 / S24 Exynos linear gralloc buffer: 1080x2340 with 4352-byte stride (1088 * 4).
+        let buf = Packet {
+            magic: MAGIC_BUFFER,
+            version: PROTOCOL_VERSION,
+            buffer: 1,
+            width: 1080,
+            height: 2340,
+            stride: 4352,
+            fourcc: ab24,
+            modifier: 0,
+            ..Default::default()
+        };
+        c.handle_packet(buf, Some(dummy_fd()), &mut *b, true, &mut ready).unwrap();
+
+        let frame = Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 1, ..Default::default() };
+        c.handle_packet(frame, None, &mut *b, true, &mut ready).unwrap();
+
+        let s = state.0.lock().unwrap();
+        // ADDFB2 receives the pitch-padded width (1088) so Exynos DPU reads 4352 bytes/row without shearing.
+        assert_eq!(s.imported, [(100, 1088, 2340, 4352, 0)]);
+        // Atomic flip keeps SRC_W at the visible 1080 frame width (not 1088) so non-scaling DPP does not ENOTSUPP.
+        assert_eq!(s.flipped_dims, [(100, 1080, 2340)]);
     }
 
     #[test]
@@ -2559,6 +2639,7 @@ mod tests {
         let (mut backend, state) = FakeBackend::with_self_release(120_000, true);
         let mut sv = [-1; 2];
         // SAFETY: two output slots and both returned descriptors are newly owned.
+        // SAFETY: creating a connected local SOCK_SEQPACKET socketpair and wrapping the valid fds.
         let (host, peer) = unsafe {
             assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()), 0);
             (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))

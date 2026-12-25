@@ -2138,7 +2138,6 @@ __attribute__((used)) static const struct {
  * enforced: a non-loopback URL is refused unless ONEIOS_ANISETTE_ALLOW_REMOTE=1.
  * ============================================================================ */
 
-static os_unfair_lock oneios_anisette_lock = OS_UNFAIR_LOCK_INIT;
 static pthread_mutex_t oneios_ani_cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static oneios_backoff_state_t oneios_ani_cb = {0u, 0LL};
 static __thread int oneios_in_anisette_fetch = 0;
@@ -2864,8 +2863,9 @@ static id oneios_ams_headers_type(id self, SEL _cmd, id request, id account, NSI
 
 static BOOL oneios_appleid_activate_anisette(NSError **error)
 {
-    os_unfair_lock_lock(&oneios_anisette_lock);
+    os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
+    NSError *first = nil;
     static const char *const kComp1[] = {"@", ":", "@"};             /* data/req + completion block */
     static const char *const kComp2[] = {"@", ":", "@", "@"};        /* obj + completion block */
     static const char *const kFetchBool[] = {"@", ":", "BOOL", "@"}; /* BOOL + completion block */
@@ -2874,78 +2874,61 @@ static BOOL oneios_appleid_activate_anisette(NSError **error)
     static const char *const kAmsType[] = {"@", ":", "@", "@", "INT"};
 
     Class svc = objc_getClass("AKAnisetteProvisioningService");
-    if (ok && svc) {
-        ok = oneios_replace_method(svc, "attestationDataForRequestData:completion:", "v", kComp2,
-                                   sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_svc_att_req),
-                                   &oneios_orig_svc_att_req, &oneios_svc_att_req_hooked,
-                                   @"-[AKAnisetteProvisioningService attestationDataForRequestData:completion:]",
-                                   error);
-    }
-    if (ok && svc) {
-        ok = oneios_replace_method(svc, "_attestationDataForRequestData:completion:", "v", kComp2,
-                                   sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_svc_iatt_req),
-                                   &oneios_orig_svc_iatt_req, &oneios_svc_iatt_req_hooked,
-                                   @"-[AKAnisetteProvisioningService _attestationDataForRequestData:completion:]",
-                                   error);
-    }
-    if (ok && svc) {
-        ok = oneios_replace_method(svc, "attestationDataForDevice:withRequest:completion:", "v", kAttDev,
-                                   sizeof(kAttDev) / sizeof(kAttDev[0]), reinterpret_cast<IMP>(oneios_svc_att_dev),
-                                   &oneios_orig_svc_att_dev, &oneios_svc_att_dev_hooked,
-                                   @"-[AKAnisetteProvisioningService attestationDataForDevice:withRequest:completion:]",
-                                   error);
-    }
-    if (ok && svc) {
-        ok = oneios_replace_method(
-            svc, "fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:", "v", kFetchCtx,
+    if (svc) {
+        oneios_try_hook(&ok, &first, svc, "attestationDataForRequestData:completion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_svc_att_req),
+                        &oneios_orig_svc_att_req, &oneios_svc_att_req_hooked,
+                        @"-[AKAnisetteProvisioningService attestationDataForRequestData:completion:]");
+        oneios_try_hook(&ok, &first, svc, "_attestationDataForRequestData:completion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_svc_iatt_req),
+                        &oneios_orig_svc_iatt_req, &oneios_svc_iatt_req_hooked,
+                        @"-[AKAnisetteProvisioningService _attestationDataForRequestData:completion:]");
+        oneios_try_hook(&ok, &first, svc, "attestationDataForDevice:withRequest:completion:", "v", kAttDev,
+                        sizeof(kAttDev) / sizeof(kAttDev[0]), reinterpret_cast<IMP>(oneios_svc_att_dev),
+                        &oneios_orig_svc_att_dev, &oneios_svc_att_dev_hooked,
+                        @"-[AKAnisetteProvisioningService attestationDataForDevice:withRequest:completion:]");
+        oneios_try_hook(
+            &ok, &first, svc, "fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:", "v", kFetchCtx,
             sizeof(kFetchCtx) / sizeof(kFetchCtx[0]), reinterpret_cast<IMP>(oneios_svc_fetch_ctx),
             &oneios_orig_svc_fetch_ctx, &oneios_svc_fetch_ctx_hooked,
-            @"-[AKAnisetteProvisioningService fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:]",
-            error);
+            @"-[AKAnisetteProvisioningService fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:]");
     }
 
     Class nat = objc_getClass("AKNativeAnisetteService");
-    if (ok && nat) {
-        ok = oneios_replace_method(nat, "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", "v", kFetchBool,
-                                   sizeof(kFetchBool) / sizeof(kFetchBool[0]),
-                                   reinterpret_cast<IMP>(oneios_nat_fetch), &oneios_orig_nat_fetch,
-                                   &oneios_nat_fetch_hooked,
-                                   @"-[AKNativeAnisetteService fetchAnisetteDataAndProvisionIfNecessary:withCompletion:]",
-                                   error);
-    }
-    if (ok && nat) {
-        ok = oneios_replace_method(nat, "fetchAttestationDataForRequestData:completion:", "v", kComp2,
-                                   sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_nat_att_req),
-                                   &oneios_orig_nat_att_req, &oneios_nat_att_req_hooked,
-                                   @"-[AKNativeAnisetteService fetchAttestationDataForRequestData:completion:]",
-                                   error);
+    if (nat) {
+        oneios_try_hook(&ok, &first, nat, "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", "v", kFetchBool,
+                        sizeof(kFetchBool) / sizeof(kFetchBool[0]), reinterpret_cast<IMP>(oneios_nat_fetch),
+                        &oneios_orig_nat_fetch, &oneios_nat_fetch_hooked,
+                        @"-[AKNativeAnisetteService fetchAnisetteDataAndProvisionIfNecessary:withCompletion:]");
+        oneios_try_hook(&ok, &first, nat, "fetchAttestationDataForRequestData:completion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_nat_att_req),
+                        &oneios_orig_nat_att_req, &oneios_nat_att_req_hooked,
+                        @"-[AKNativeAnisetteService fetchAttestationDataForRequestData:completion:]");
     }
 
     Class apc = objc_getClass("AKAnisetteProvisioningController");
-    if (ok && apc) {
-        ok = oneios_replace_method(apc, "anisetteDataWithCompletion:", "v", kComp1,
-                                   sizeof(kComp1) / sizeof(kComp1[0]), reinterpret_cast<IMP>(oneios_apc_data_comp),
-                                   &oneios_orig_apc_data_comp, &oneios_apc_data_comp_hooked,
-                                   @"-[AKAnisetteProvisioningController anisetteDataWithCompletion:]", error);
-    }
-    if (ok && apc) {
-        ok = oneios_replace_method(apc, "anisetteDataForURLRequest:completion:", "v", kComp2,
-                                   sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_apc_req_comp),
-                                   &oneios_orig_apc_req_comp, &oneios_apc_req_comp_hooked,
-                                   @"-[AKAnisetteProvisioningController anisetteDataForURLRequest:completion:]",
-                                   error);
+    if (apc) {
+        oneios_try_hook(&ok, &first, apc, "anisetteDataWithCompletion:", "v", kComp1,
+                        sizeof(kComp1) / sizeof(kComp1[0]), reinterpret_cast<IMP>(oneios_apc_data_comp),
+                        &oneios_orig_apc_data_comp, &oneios_apc_data_comp_hooked,
+                        @"-[AKAnisetteProvisioningController anisetteDataWithCompletion:]");
+        oneios_try_hook(&ok, &first, apc, "anisetteDataForURLRequest:completion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_apc_req_comp),
+                        &oneios_orig_apc_req_comp, &oneios_apc_req_comp_hooked,
+                        @"-[AKAnisetteProvisioningController anisetteDataForURLRequest:completion:]");
     }
 
     Class ams = objc_getClass("AMSAnisette");
-    if (ok && ams) {
+    if (ams) {
         Class meta = object_getClass(ams);
-        ok = oneios_replace_method(meta, "_headersForRequest:account:type:", "@", kAmsType,
-                                   sizeof(kAmsType) / sizeof(kAmsType[0]),
-                                   reinterpret_cast<IMP>(oneios_ams_headers_type), &oneios_orig_ams_headers_type,
-                                   &oneios_ams_headers_type_hooked, @"+[AMSAnisette _headersForRequest:account:type:]",
-                                   error);
+        oneios_try_hook(&ok, &first, meta, "_headersForRequest:account:type:", "@", kAmsType,
+                        sizeof(kAmsType) / sizeof(kAmsType[0]), reinterpret_cast<IMP>(oneios_ams_headers_type),
+                        &oneios_orig_ams_headers_type, &oneios_ams_headers_type_hooked,
+                        @"+[AMSAnisette _headersForRequest:account:type:]");
     }
-    os_unfair_lock_unlock(&oneios_anisette_lock);
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    if (!ok && error)
+        *error = first;
     return ok;
 }
 

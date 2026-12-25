@@ -578,6 +578,26 @@ pub trait KgslOps: Send + Sync {
     fn lookup_iosurface_ram(&self, addr: u64, bytes: u64) -> Option<(c_int, u64)>;
 }
 
+/// Internal NativeMetal descriptors (`/dev/kgsl-3d0`, `/dev/udmabuf`, `surface_ram` memfd) must sit above
+/// `proc.rs`'s `POSIX_SPAWN_CLOEXEC_DEFAULT` `0..1024` sweep (same `2000+` band as `gpu::PLAIN_PRIVATE_FD`
+/// and fileports) so `launchd` spawning `backboardd` / `cameracaptured` never closes `surface_ram` or KGSL.
+const PRIVATE_FD_MIN: c_int = 2000;
+
+fn move_private_fd(fd: c_int) -> c_int {
+    if fd < 0 || fd >= PRIVATE_FD_MIN {
+        return fd;
+    }
+    // SAFETY: `fd` is a freshly opened private descriptor owned exclusively by this function.
+    let moved = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, PRIVATE_FD_MIN) };
+    if moved >= 0 {
+        // SAFETY: `fd` was duplicated to `moved`; close the low descriptor.
+        unsafe { libc::close(fd) };
+        moved
+    } else {
+        fd
+    }
+}
+
 /// Real Linux `/dev/kgsl-3d0` + `/dev/udmabuf` implementation for Android ARM64.
 struct RealKgsl {
     fd: c_int,
@@ -587,10 +607,11 @@ struct RealKgsl {
 impl RealKgsl {
     fn open() -> Result<Self, i32> {
         // SAFETY: NUL-terminated static device path.
-        let fd = unsafe { libc::open(c"/dev/kgsl-3d0".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if fd < 0 {
+        let raw = unsafe { libc::open(c"/dev/kgsl-3d0".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if raw < 0 {
             return Err(errno());
         }
+        let fd = move_private_fd(raw);
         Ok(Self { fd, udmabuf_fd: AtomicI32::new(-1) })
     }
 
@@ -612,10 +633,11 @@ impl RealKgsl {
             return Ok(cur);
         }
         // SAFETY: static path.
-        let fd = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if fd < 0 {
+        let raw = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if raw < 0 {
             return Err(errno());
         }
+        let fd = move_private_fd(raw);
         match self.udmabuf_fd.compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => Ok(fd),
             Err(existing) => {
@@ -1723,16 +1745,18 @@ static g_client_opens: AtomicU32 = AtomicU32::new(0);
 
 fn create_sealable_surface_ram() -> Option<(c_int, u64)> {
     // SAFETY: Linux `memfd_create` + `ftruncate` + `F_ADD_SEALS(F_SEAL_SHRINK)` so `/dev/udmabuf`
-    // accepts zero-copy slices of any IOSurface allocated from this file.
+    // accepts zero-copy slices of any IOSurface allocated from this file. Moved above the 0..1024
+    // `POSIX_SPAWN_CLOEXEC_DEFAULT` sweep so child processes (`backboardd`, `cameracaptured`) keep it.
     unsafe {
-        let fd = libc::syscall(
+        let raw = libc::syscall(
             libc::SYS_memfd_create,
             c"oneios-nm-surfaces".as_ptr(),
             (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
         ) as c_int;
-        if fd < 0 {
+        if raw < 0 {
             return None;
         }
+        let fd = move_private_fd(raw);
         if libc::ftruncate(fd, SURFACE_RAM_BYTES as libc::off_t) != 0 {
             libc::close(fd);
             return None;
@@ -1769,9 +1793,11 @@ pub fn init() -> Option<HardwareInfo> {
     }
     g_chip_id.store(hw.chip_id, Ordering::Release);
     g_active.store(true, Ordering::Release);
+    let model = hw.model_name();
     logf!(
-        "ikernel: gpu engine nativemetal ready (%s, chip_id=0x%08x, raw=0x%08x, gmem=%u KiB)",
-        hw.model_name().as_ptr() as *const core::ffi::c_char,
+        "ikernel: gpu engine nativemetal ready (%.*s, chip_id=0x%08x, raw=0x%08x, gmem=%u KiB)",
+        model.len() as c_int,
+        model.as_ptr() as *const core::ffi::c_char,
         hw.chip_id,
         hw.raw_chip_id,
         hw.gmem_bytes >> 10
@@ -2329,5 +2355,20 @@ mod tests {
         let wait = AbiWaitFence { fence: 1, timeout_ns: 1_000_000 };
         assert_eq!(client.call_tunnel(&tunnel(method::WAIT_FENCE, pod_bytes(&wait)), 0, &mut out), 0);
         assert_eq!(&user_slice[0..4], &[0xCA, 0xFE, 0xBA, 0xBE]);
+    }
+
+    #[test]
+    fn sealable_surface_ram_uses_private_fd_above_spawn_cloexec_sweep() {
+        let (fd, size) = create_sealable_surface_ram().expect("memfd_create should succeed on Linux host");
+        assert_eq!(size, SURFACE_RAM_BYTES);
+        assert!(
+            fd >= PRIVATE_FD_MIN,
+            "surface_ram fd {fd} must sit at >= {PRIVATE_FD_MIN} above 0..1024 CLOEXEC sweep"
+        );
+        // SAFETY: `fd` is a valid descriptor created by `create_sealable_surface_ram()`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0 && (flags & libc::FD_CLOEXEC) != 0);
+        // SAFETY: clean up our test memfd.
+        unsafe { libc::close(fd) };
     }
 }

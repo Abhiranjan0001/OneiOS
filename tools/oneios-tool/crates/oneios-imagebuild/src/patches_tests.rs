@@ -300,6 +300,8 @@ fn disabled_sapd_sidecar_is_an_opt_out_even_with_a_downloaded_kit() {
     files.retain(|(name, _, _)| name != "oneios/enabled/sapd");
     let root = image_stage("disabled-sapd", &files, &hashes_of(&files));
     conf(&root, "sapd-kit/sapd-ios", "already fetched");
+    conf(&root, "sapd-kit/oneios-anisetted", "already fetched");
+    conf(&root, "sapd-kit/sapd-home/fp-engines/AOSKit_x86_64", "already fetched");
     let items = scan(&root).unwrap();
     assert_eq!(state_of(&items, "conf"), State::Missing);
     assert!(detail_of(&items, "conf").contains("oneios/enabled/sapd"));
@@ -444,6 +446,22 @@ fn native_ikernel_24c69_stage_reports_sapd_kit_and_overlay() {
     for name in oneios_sapd::ASSET_NAMES {
         std::fs::write(kit.join(oneios_sapd::SAPD_ASSETS_DIR).join(name), b"asset").unwrap();
     }
+    // A pre-v0.1.115 sapd-kit without oneios-anisetted flags sapd-service as Missing so the app refreshes it.
+    let stale = scan(&root).unwrap();
+    assert_eq!(state_of(&stale, "sapd-service"), State::Missing);
+    assert!(detail_of(&stale, "sapd-service").contains("oneios-anisetted"));
+    assert_eq!(state_of(&stale, "sapd-mescal"), State::Applied);
+    assert_eq!(state_of(&stale, "sapd-assets"), State::Applied);
+
+    std::fs::write(kit.join(oneios_sapd::ANISETTE_DAEMON), b"oneios-anisetted").unwrap();
+    // Missing AOSKit NAC slice also flags sapd-service as Missing so OneOS refreshes the kit atomically.
+    let stale_nac = scan(&root).unwrap();
+    assert_eq!(state_of(&stale_nac, "sapd-service"), State::Missing);
+    assert!(detail_of(&stale_nac, "sapd-service").contains("oneios-anisetted"));
+
+    let nac_path = kit.join(oneios_sapd::AOSKIT_REL);
+    std::fs::create_dir_all(nac_path.parent().unwrap()).unwrap();
+    std::fs::write(&nac_path, b"aoskit").unwrap();
     let items = scan(&root).unwrap();
     for id in ["sapd-service", "sapd-mescal", "sapd-assets"] {
         assert_eq!(state_of(&items, id), State::Applied, "{id}: {}", detail_of(&items, id));

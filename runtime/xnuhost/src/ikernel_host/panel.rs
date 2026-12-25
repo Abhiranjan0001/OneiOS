@@ -54,8 +54,27 @@ pub unsafe fn convert_rows(
     rect: (usize, usize, usize, usize),
     rows: std::ops::Range<usize>,
 ) {
-    // No Adreno (Pixel 6 Pro): the panel takes the bytes as 0, R, G, B (found by experiment).
-    let shifted = shifted_panel();
+    // SAFETY: caller upholds the same buffer bounds contract.
+    unsafe { convert_rows_shifted(src, sw, sh, dst, dst_stride, (dw, dh), rect, rows, false) }
+}
+
+/// Like [`convert_rows`], with an opt-in Pixel 6 Pro (`shifted = true`) quirk whose DRM dumb buffer reads
+/// little-endian bytes as `[0, R, G, B]` (`raw << 8`) instead of standard `DRM_FORMAT_XRGB8888` (`[B, G, R, 0xff]`).
+///
+/// # Safety
+/// `dst` must hold `dh` rows of `dst_stride` bytes; rows in `rows` are written by this call only.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn convert_rows_shifted(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dst: *mut u8,
+    dst_stride: usize,
+    (dw, dh): (usize, usize),
+    rect: (usize, usize, usize, usize),
+    rows: std::ops::Range<usize>,
+    shifted: bool,
+) {
     let (rx, ry, rw, rh) = rect;
     let x1 = (rx + rw).min(sw).min(dw);
     let y1 = (ry + rh).min(sh).min(dh);
@@ -234,6 +253,8 @@ pub struct Panel {
     turned: AtomicBool,
     /// Shared flag owned by `scanout_link`: true while a DMA-BUF scanout frame is currently on KMS planes.
     scanout_owns_kms: Mutex<Arc<AtomicBool>>,
+    /// Pixel 6 Pro quirk: write `[0, R, G, B]` instead of standard `DRM_FORMAT_XRGB8888` `[B, G, R, 0xff]`.
+    shifted_panel: AtomicBool,
     /// Active non-neutral 3x3 row-major linear-RGB display matrix from `IDCX` (`None` when neutral).
     color_matrix: Mutex<Option<[f32; 9]>>,
     /// Optional observer notified whenever the sanitized colour matrix changes (`None` = neutral/identity).
@@ -260,6 +281,7 @@ impl Panel {
             panel_aod: AtomicBool::new(false),
             turned: AtomicBool::new(false),
             scanout_owns_kms: Mutex::new(Arc::new(AtomicBool::new(false))),
+            shifted_panel: AtomicBool::new(false),
             color_matrix: Mutex::new(None),
             on_color: Mutex::new(None),
         })
@@ -329,6 +351,12 @@ impl Panel {
     /// True while zero-copy DMA-BUF scanout currently holds KMS planes.
     pub fn scanout_owns_kms(&self) -> bool {
         self.scanout_owns_kms.lock().unwrap_or_else(|e| e.into_inner()).load(Ordering::Acquire)
+    }
+
+    /// Enables or disables the Pixel 6 Pro `[0, R, G, B]` dumb-buffer byte-shift quirk (default `false`: standard
+    /// `DRM_FORMAT_XRGB8888` `[B, G, R, 0xff]`).
+    pub fn set_shifted_panel(&self, shifted: bool) {
+        self.shifted_panel.store(shifted, Ordering::Relaxed);
     }
 
     /// Sets whether `@oneios-scanout` is active. When a link is already connected and the state changes, sends
@@ -516,6 +544,7 @@ impl Panel {
         let turn = self.turned.load(Ordering::Acquire);
         // Avoid double-tinting when hardware CRTC CTM is already applying the colour matrix.
         let color = if display::color_matrix_supported() { None } else { self.color_matrix() };
+        let shifted = self.shifted_panel.load(Ordering::Relaxed);
         let mut write = |view: &display::Frame, rect: (u32, u32, u32, u32)| -> bool {
             if view.format != pixels::BGRX8 {
                 return false;
@@ -546,7 +575,17 @@ impl Panel {
                             m,
                         )
                     } else {
-                        convert_rows(src, sw, sh, dst as *mut u8, stride, (dw as usize, dh as usize), rect, rows)
+                        convert_rows_shifted(
+                            src,
+                            sw,
+                            sh,
+                            dst as *mut u8,
+                            stride,
+                            (dw as usize, dh as usize),
+                            rect,
+                            rows,
+                            shifted,
+                        )
                     }
                 }
             });
@@ -615,12 +654,6 @@ pub fn key_usage(code: u16) -> Option<u32> {
         KEY_POWER => Some(wire::USAGE_POWER),
         _ => None,
     }
-}
-
-/// True on a host without Adreno (the Pixel 6 Pro): its panel takes the bytes as 0, R, G, B.
-fn shifted_panel() -> bool {
-    static SHIFTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SHIFTED.get_or_init(|| !std::path::Path::new("/dev/kgsl-3d0").exists())
 }
 
 #[cfg(test)]
@@ -792,10 +825,9 @@ mod tests {
             unsafe { convert_rows(&src, sw, sh, dst as *mut u8, stride, (dw, dh), rect, rows) }
         });
         assert_eq!(one, many);
-        // pixel (3, 2): from src (3, 2), swizzled
+        // pixel (3, 2): from src (3, 2), standard RGBA -> BGRX swizzle (never Pixel 6 Pro shifted by default)
         let s = (2 * sw + 3) * 4;
-        let want =
-            if shifted_panel() { [0, src[s], src[s + 1], src[s + 2]] } else { [src[s + 2], src[s + 1], src[s], 0xff] };
+        let want = [src[s + 2], src[s + 1], src[s], 0xff];
         assert_eq!(&one[2 * stride + 12..2 * stride + 16], &want);
         // the rows past the source (29..33) and the padding stay untouched
         assert!(one[29 * stride..].iter().all(|b| *b == 0));
@@ -833,6 +865,21 @@ mod tests {
         assert_eq!(at(280, 20), guest(sw - 1 - 20, 280));
         // The padding past each row stays untouched.
         assert!((0..dh).all(|y| one[y * stride + dw * 4..(y + 1) * stride].iter().all(|b| *b == 0)));
+    }
+
+    #[test]
+    fn white_rgba_stays_white_bgrx_unless_pixel6_shifted_is_explicit() {
+        let white = [0xffu8, 0xff, 0xff, 0xff];
+        let mut standard = [0u8; 4];
+        let mut shifted = [0u8; 4];
+        // SAFETY: 1x1 buffers of 4 bytes each.
+        unsafe {
+            convert_rows(&white, 1, 1, standard.as_mut_ptr(), 4, (1, 1), (0, 0, 1, 1), 0..1);
+            convert_rows_shifted(&white, 1, 1, shifted.as_mut_ptr(), 4, (1, 1), (0, 0, 1, 1), 0..1, true);
+        }
+        // Standard DRM_FORMAT_XRGB8888 ([B, G, R, X]) keeps white as [0xff, 0xff, 0xff, 0xff] (not yellow [0, ff, ff, ff]).
+        assert_eq!(standard, [0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(shifted, [0x00, 0xff, 0xff, 0xff]);
     }
 
     #[test]

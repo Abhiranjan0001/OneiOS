@@ -723,10 +723,23 @@ fn native_sapd_items(source: &NativeSapd) -> [Item; 3] {
             [service, mescal, assets]
         }
         NativeSapd::Kit(dir) => {
-            let service = if file_nonempty(&dir.join(oneios_sapd::SAPD_DAEMON)) {
-                Item::new("sapd-service", State::Applied, "sapd-kit/sapd-ios is staged for native iKernel")
-            } else {
+            let has_nac = file_nonempty(&dir.join(oneios_sapd::AOSKIT_REL))
+                || file_nonempty(&dir.join(oneios_sapd::AOSKIT_ZLIB_REL))
+                || file_nonempty(&dir.join(oneios_sapd::APPLE_ACCOUNT_REL));
+            let service = if !file_nonempty(&dir.join(oneios_sapd::SAPD_DAEMON)) {
                 Item::new("sapd-service", State::Missing, "sapd-kit/sapd-ios is empty or missing")
+            } else if !file_nonempty(&dir.join(oneios_sapd::ANISETTE_DAEMON)) || !has_nac {
+                Item::new(
+                    "sapd-service",
+                    State::Missing,
+                    "sapd-kit/oneios-anisetted or AOSKit_x86_64 is missing (refresh the SAPD kit for Apple ID)",
+                )
+            } else {
+                Item::new(
+                    "sapd-service",
+                    State::Applied,
+                    "sapd-kit/sapd-ios, oneios-anisetted, and NAC slice are staged for native iKernel",
+                )
             };
             let mescal = if file_nonempty(&dir.join(oneios_sapd::MESCAL_DYLIB)) {
                 Item::new(

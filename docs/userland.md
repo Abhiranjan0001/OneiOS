@@ -720,11 +720,13 @@ once on an unexpected ABI, never force-patched):
   `MobileActivationDaemon getActivationStateWithCompletionBlock:` → `Activated`.
 
 Host-tested only (not phone-booted): `OneiOSSignInCompat.mm` and `OneiOSAppleID.mm` compile clean against the
-on-host iOS SDK (`clang -target arm64-apple-ios17.0 -isysroot iPhoneOS26.5.sdk -fsyntax-only -fobjc-arc -Wall
--Wextra -Werror`); the process roster is covered by `test_compat_logic.c`
-(`oneios_appleid_wants_signin_compat_c`). The actual hook effect needs a phone boot, and for the daemons not
-already injected (`mobileactivationd`, `identityservicesd`) `liboneios-appleid.dylib` must be added to the
-exec-time inject allowlist (Stream D kernel patch / Stream E `proc.rs`) — see `docs/research/stream-F-notes.md`.
+on-host iOS SDK (`-fobjc-arc -Wall -Wextra -Werror`) via `oneios-tool build compat`; the process roster is
+covered by `test_compat_logic.c` (`oneios_appleid_wants_signin_compat_c`). `oneios_appleid_activate_signin_compat`
+captures any first ABI-refusal `NSError` in a `__strong` local outside its `@autoreleasepool` and assigns `*error`
+after the pool drains (preventing the ARC dangling-pointer `SIGSEGV` in `objc_retain` when an ABI mismatch occurs in
+`Preferences`, `cdpd`, or `akd`), and `oneios_appleid_activate_anisette` shares `oneios_appleid_lock` and
+`oneios_try_hook` so all remaining AuthKit Anisette hooks still install after any single ABI refusal. The actual hook
+effect needs a phone boot.
 
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 

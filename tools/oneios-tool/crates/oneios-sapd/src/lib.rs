@@ -32,6 +32,12 @@ use oneios_ios::addon as boot_addon;
 pub const SAPD_DAEMON: &str = "sapd-ios";
 pub const ANISETTE_DAEMON: &str = "oneios-anisetted";
 pub const SAPD_ASSETS_DIR: &str = "sapd-home/Library/Caches/ipatool/sap/apple-assets-v2";
+/// Relative paths under `sapd-kit` / `oneios/sapd` for the Absinthe/NAC iCloud whitebox slices.
+pub const AOSKIT_REL: &str = "sapd-home/fp-engines/AOSKit_x86_64";
+pub const AOSKIT_ZLIB_REL: &str = "sapd-home/fp-engines/AOSKit_x86_64.zlib";
+pub const APPLE_ACCOUNT_REL: &str = "sapd-home/fp-engines/AppleAccount_26A434";
+/// Exact pinned SHA-256 of the OS X 10.9 AOSKit x86-64 Mach-O slice (mirrors `tools/sapd/src/nac.rs`).
+pub const AOSKIT_SHA256: &str = "86c2474b9fedd54e5624afb5907d5cae3b2b51c2cd012eeed1503eac30788a94";
 pub const MESCAL_DYLIB: &str = "lib/libhakios-mescal.dylib";
 pub const STORE_DYLIB: &str = "lib/libhakios-store.dylib";
 pub const FAIRPLAY_DYLIB: &str = "lib/liboneios-fairplay.dylib";
@@ -278,6 +284,13 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabl
             &tree.join("oneios/sapd").join(SAPD_ASSETS_DIR).join(name),
         )?;
     }
+    // Stage Absinthe/NAC whitebox slices (iCloud qualify handshake) when present in sapd_dir.
+    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL] {
+        let src = sapd_dir.join(rel);
+        if src.is_file() {
+            copy_file(&src, &tree.join("oneios/sapd").join(rel))?;
+        }
+    }
     // inject dylibs (optional: the build needs the iOS SDK + ldid)
     for (src, dest) in [
         (&sapd_dir.join(MESCAL_DYLIB), "oneios/sapd/lib/libhakios-mescal.dylib"),
@@ -369,6 +382,12 @@ fn service_files(
             format!("oneios/sapd/{SAPD_ASSETS_DIR}/{name}"),
             0o644,
         )?;
+    }
+    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL] {
+        let src = sapd_dir.join(rel);
+        if src.is_file() {
+            push(&mut files, &src, format!("oneios/sapd/{rel}"), 0o644)?;
+        }
     }
     for (source, dest) in [
         (sapd_dir.join(MESCAL_DYLIB), "oneios/sapd/lib/libhakios-mescal.dylib"),

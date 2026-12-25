@@ -2422,8 +2422,14 @@ including refresh/interface suffixes such as `1080x2340x120xvi`, `1260x2800x60cm
 row's fallback, `sensors-hz=20`, and `ram-session-reserve=2048M`) and never inherits `takeover: true`, `gpu=2d`,
 `clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps.
 With `hw-backend-display=treble`, `drm_init` opens the first `/dev/dri/card0..7` with a connected built-in panel (the
-Exynos Xclipse layout: `sgpu` on `card0` with no connectors, `exynos-drm` with `DSI-1` on `card1`; Galaxy A57,
-#498/#551). If the opened card has no usable connector, its one error line is `display: no connected KMS connector on
+Exynos Xclipse layout: `sgpu` on `card0` with no connectors, `exynos-drm` / `exynos-drmdpu` with `DSI-1` on `card1`;
+Galaxy A57, #498/#551/#584). On any Exynos DPU KMS driver (`display::is_exynos_drm()`), iKernel also resets the CRTC
+and its planes before the initial modeset and registers linear 4-byte SDR scanout framebuffers with `ADDFB2` width =
+`stride / 4` while keeping `ImportedFb.width` / plane `SRC_W` at the visible frame width (`pkt.width`, matching
+`CRTC_W` so non-scaling Exynos DPP planes do not reject flips with `ENOTSUPP` / errno 524; #589/#590; rollback
+`ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0`) so padded gralloc strides such as 4352 on a 1080-wide panel do not shear
+diagonally. If the opened card has no usable
+connector, its one error line is `display: no connected KMS connector on
 <card> (driver <name>, N connector(s): <id> <type>-<n> <reason> (<modes> modes), ...)`, or `0 connectors: a GPU-only
 card`.
 The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, runs a read-only
@@ -2954,9 +2960,15 @@ or GPU level. The start line `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncap
 return-reserve=NMiB realtime=on|off` is what a phone run is checked by. With `ikernel-gpu-engine=nativemetal` on
 Adreno 740/750 (SM8550/SM8650), xnuhost logs `ikernel: gpu engine: nativemetal (Adreno 740|750, chip_id=0x...)`,
 skips `ikernel-gpuhost`, and passes `--gpu-engine nativemetal` plus `--guest-env NATIVE_ADRENO_METAL_FORCE_PUBLISH=1`;
-ikernel logs `ikernel: gpu engine nativemetal ready (...)`. On unsupported GPUs or when the guest bundle is missing,
+ikernel logs `ikernel: gpu engine nativemetal ready (...)`, moving its internal `surface_ram` memfd and
+`/dev/kgsl-3d0` / `/dev/udmabuf` descriptors above the `POSIX_SPAWN_CLOEXEC_DEFAULT` `0..1024` sweep (`>= 2000`)
+so child processes such as `backboardd` keep access to the shared IOSurface pool across `posix_spawn` (#567,
+#571, host-tested only). On unsupported GPUs or when the guest bundle is missing,
 xnuhost logs `ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims` and starts the
-default Reims path. During iKernel DRM Takeover, `oneios_switch.sh --bootui` advances the DRM-native boot splash
+default Reims path. Under Reims, Adreno (`KgslAdreno`) and Samsung Xclipse (`DrmAmdgpu` / `sgpu`) hosts use the
+full Vulkan floor with GPU-composited `backboardd` and standard `DRM_FORMAT_XRGB8888` `IDFB` conversion; only
+Mali/non-full-floor hosts (such as Pixel 6 Pro's Mali-G78) use `M2V_SMALL_FLOOR=1` and `--gpu-not backboardd`,
+and only `pixel-6-pro` enables the shifted `[0, R, G, B]` panel quirk (#575, host-tested only). During iKernel DRM Takeover, `oneios_switch.sh --bootui` advances the DRM-native boot splash
 through iKernel's log stages (`ikernel: gpu engine:`, `ikernel: started, pid`, `ikernel: panel link on`,
 `ikernel: panel power on`, `guest ready: first frame`) and `display.rs` retires `BOOT_SPLASH_ACTIVE` atomically on the
 first guest frame whether it arrives via Reims DMA-BUF scanout (`flip_dmabuf`) or the panel-link / NativeMetal

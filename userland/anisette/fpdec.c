@@ -3189,6 +3189,190 @@ spawn_and_wait(const char *exe, char *const argv[], int stdout_fd)
 }
 
 static rw_fpdec_err_t
+rehash_adhoc_slice_fd(int fd, uint64_t slice_off, uint64_t slice_size)
+{
+	if (slice_size < 4096ULL) return RW_FPDEC_ERR_FORMAT;
+	uint8_t mh[32];
+	if (read_all_at(fd, mh, sizeof(mh), slice_off) != 0) return RW_FPDEC_ERR_IO;
+	if (rd_le32(mh + 0u) != 0xFEEDFACFu) return RW_FPDEC_ERR_FORMAT;
+	uint32_t ncmds = rd_le32(mh + 16u);
+	uint32_t sizeofcmds = rd_le32(mh + 20u);
+	if (ncmds == 0u || ncmds > RW_FPDEC_MAX_NCMDS ||
+	    sizeofcmds == 0u || sizeofcmds > RW_FPDEC_MAX_SIZEOFCMDS ||
+	    32ULL + (uint64_t)sizeofcmds > slice_size) {
+		return RW_FPDEC_ERR_FORMAT;
+	}
+	uint8_t *cmds = (uint8_t *)malloc(sizeofcmds);
+	if (cmds == NULL) return RW_FPDEC_ERR_OOM;
+	if (read_all_at(fd, cmds, sizeofcmds, slice_off + 32ULL) != 0) {
+		free(cmds);
+		return RW_FPDEC_ERR_IO;
+	}
+	bool found_cs = false;
+	uint32_t sig_off = 0u, sig_sz = 0u;
+	uint32_t pos = 0u;
+	for (uint32_t i = 0u; i < ncmds; i++) {
+		if (pos + 8u > sizeofcmds) break;
+		uint32_t cmd = rd_le32(cmds + pos);
+		uint32_t cmdsz = rd_le32(cmds + pos + 4u);
+		if (cmdsz < 8u || pos + cmdsz > sizeofcmds) break;
+		if (cmd == 0x1Du && cmdsz >= 16u) {
+			found_cs = true;
+			sig_off = rd_le32(cmds + pos + 8u);
+			sig_sz = rd_le32(cmds + pos + 12u);
+			break;
+		}
+		pos += cmdsz;
+	}
+	free(cmds);
+	if (!found_cs || sig_sz < 12u || sig_sz > RW_FPDEC_MAX_SIG_BYTES ||
+	    (uint64_t)sig_off + (uint64_t)sig_sz > slice_size) {
+		return RW_FPDEC_ERR_FORMAT;
+	}
+	uint8_t *sb = (uint8_t *)malloc(sig_sz);
+	if (sb == NULL) return RW_FPDEC_ERR_OOM;
+	if (read_all_at(fd, sb, sig_sz, slice_off + (uint64_t)sig_off) != 0) {
+		free(sb);
+		return RW_FPDEC_ERR_IO;
+	}
+	uint32_t sb_magic = rd_be32(sb + 0u);
+	uint32_t sb_len = rd_be32(sb + 4u);
+	uint32_t sb_count = rd_be32(sb + 8u);
+	if (sb_magic != 0xFADE0CC0u || sb_len < 12u || sb_len > sig_sz ||
+	    sb_count == 0u || sb_count > 64u || 12ULL + (uint64_t)sb_count * 8ULL > (uint64_t)sb_len) {
+		free(sb);
+		return RW_FPDEC_ERR_FORMAT;
+	}
+
+	uint32_t updated_cds = 0u;
+	uint8_t *page_buf = NULL;
+	uint32_t page_buf_cap = 0u;
+	for (uint32_t i = 0u; i < sb_count; i++) {
+		uint32_t boff = rd_be32(sb + 12u + i * 8u + 4u);
+		if (boff + 44u > sb_len) continue;
+		uint32_t magic = rd_be32(sb + boff + 0u);
+		uint32_t blen = rd_be32(sb + boff + 4u);
+		if (magic != 0xFADE0C02u || blen < 44u || (uint64_t)boff + (uint64_t)blen > (uint64_t)sb_len) {
+			continue;
+		}
+		uint8_t *cd = sb + boff;
+		uint32_t flags = rd_be32(cd + 12u);
+		uint32_t hash_off = rd_be32(cd + 16u);
+		uint32_t n_code_slots = rd_be32(cd + 28u);
+		uint32_t code_limit = rd_be32(cd + 32u);
+		uint8_t hash_size = cd[36];
+		uint8_t hash_type = cd[37];
+		uint8_t page_shift = cd[39];
+		if ((hash_type != 1u || hash_size != 20u) && (hash_type != 2u || hash_size != 32u)) {
+			continue;
+		}
+		if (page_shift < 12u || page_shift > 16u) {
+			free(page_buf);
+			free(sb);
+			return RW_FPDEC_ERR_FORMAT;
+		}
+		uint32_t page_sz = 1u << page_shift;
+		uint64_t slots_bytes = (uint64_t)n_code_slots * (uint64_t)hash_size;
+		if ((uint64_t)hash_off + slots_bytes > (uint64_t)blen || (uint64_t)code_limit > slice_size) {
+			free(page_buf);
+			free(sb);
+			return RW_FPDEC_ERR_FORMAT;
+		}
+		if (page_buf_cap < page_sz) {
+			uint8_t *nb = (uint8_t *)realloc(page_buf, page_sz);
+			if (nb == NULL) {
+				free(page_buf);
+				free(sb);
+				return RW_FPDEC_ERR_OOM;
+			}
+			page_buf = nb;
+			page_buf_cap = page_sz;
+		}
+		for (uint32_t s = 0u; s < n_code_slots; s++) {
+			uint64_t p_off = (uint64_t)s * (uint64_t)page_sz;
+			if (p_off >= (uint64_t)code_limit) break;
+			uint64_t remain = (uint64_t)code_limit - p_off;
+			size_t chunk = (remain < (uint64_t)page_sz) ? (size_t)remain : (size_t)page_sz;
+			if (read_all_at(fd, page_buf, chunk, slice_off + p_off) != 0) {
+				free(page_buf);
+				free(sb);
+				return RW_FPDEC_ERR_IO;
+			}
+			uint8_t *dst = cd + hash_off + (size_t)s * (size_t)hash_size;
+			if (hash_type == 2u) {
+				rw_fpdec_sha256(page_buf, chunk, dst);
+			} else {
+				rw_fpdec_sha1(page_buf, chunk, dst);
+			}
+		}
+		/* Mark ad-hoc so XNU/AMFI validates the updated page hashes without requiring Apple's CMS chain. */
+		wr_be32(cd + 12u, flags | 0x00000002u);
+		updated_cds++;
+	}
+	free(page_buf);
+	if (updated_cds == 0u) {
+		free(sb);
+		return RW_FPDEC_ERR_FORMAT;
+	}
+	if (write_all_at(fd, sb, sig_sz, slice_off + (uint64_t)sig_off) != 0) {
+		free(sb);
+		return RW_FPDEC_ERR_IO;
+	}
+	free(sb);
+	return RW_FPDEC_OK;
+}
+
+rw_fpdec_err_t
+rw_fpdec_rehash_adhoc_file(const char *macho_path)
+{
+	if (macho_path == NULL || macho_path[0] == '\0') return RW_FPDEC_ERR_INVALID_ARG;
+	int fd = open_retry(macho_path, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
+	if (fd < 0) return RW_FPDEC_ERR_IO;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096) {
+		close(fd);
+		return RW_FPDEC_ERR_FORMAT;
+	}
+	uint64_t file_size = (uint64_t)st.st_size;
+	uint8_t hdr[8];
+	if (read_all_at(fd, hdr, sizeof(hdr), 0ULL) != 0) {
+		close(fd);
+		return RW_FPDEC_ERR_IO;
+	}
+	rw_fpdec_err_t rc = RW_FPDEC_ERR_FORMAT;
+	uint32_t magic_le = rd_le32(hdr);
+	uint32_t magic_be = rd_be32(hdr);
+	if (magic_le == 0xFEEDFACFu) {
+		rc = rehash_adhoc_slice_fd(fd, 0ULL, file_size);
+	} else if (magic_be == 0xCAFEBABEu) {
+		uint32_t nfat = rd_be32(hdr + 4u);
+		if (nfat > 0u && nfat <= RW_FPDEC_MAX_SLICES && 8ULL + (uint64_t)nfat * 20ULL <= file_size) {
+			rc = RW_FPDEC_OK;
+			for (uint32_t i = 0u; i < nfat; i++) {
+				uint8_t arch[20];
+				if (read_all_at(fd, arch, sizeof(arch), 8ULL + (uint64_t)i * 20ULL) != 0) {
+					rc = RW_FPDEC_ERR_IO;
+					break;
+				}
+				uint32_t off = rd_be32(arch + 8u);
+				uint32_t sz = rd_be32(arch + 12u);
+				if ((uint64_t)off + (uint64_t)sz > file_size) {
+					rc = RW_FPDEC_ERR_FORMAT;
+					break;
+				}
+				rc = rehash_adhoc_slice_fd(fd, (uint64_t)off, (uint64_t)sz);
+				if (rc != RW_FPDEC_OK) break;
+			}
+		}
+	}
+	if (rc == RW_FPDEC_OK && fsync_retry(fd) != 0) {
+		rc = RW_FPDEC_ERR_IO;
+	}
+	close(fd);
+	return rc;
+}
+
+static rw_fpdec_err_t
 resign_preserving_entitlements(const char *ldid_path, const char *orig_path, const char *tmp_path)
 {
 	if (ldid_path == NULL || ldid_path[0] == '\0') return RW_FPDEC_OK;
@@ -3207,7 +3391,10 @@ resign_preserving_entitlements(const char *ldid_path, const char *orig_path, con
 				s_sign_fn = (unixnu_ldid_fn)dlsym(h, "unixnu_ldid_sign_bundle");
 			}
 		}
-		if (s_sign_fn == NULL) return RW_FPDEC_ERR_RESIGN;
+		if (s_sign_fn == NULL) {
+			/* Built-in pure-C ad-hoc CodeDirectory re-hasher when liboneios-ldid.dylib is not installed. */
+			return rw_fpdec_rehash_adhoc_file(tmp_path);
+		}
 
 		char orig_teamid[RW_FPDEC_MAX_TEAMID_BYTES];
 		orig_teamid[0] = '\0';
@@ -3233,11 +3420,13 @@ resign_preserving_entitlements(const char *ldid_path, const char *orig_path, con
 		}
 		return RW_FPDEC_OK;
 #else
-		return RW_FPDEC_ERR_RESIGN;
+		return rw_fpdec_rehash_adhoc_file(tmp_path);
 #endif
 	}
 
-	if (access(ldid_path, X_OK) != 0) return RW_FPDEC_ERR_RESIGN;
+	if (access(ldid_path, X_OK) != 0) {
+		return rw_fpdec_rehash_adhoc_file(tmp_path);
+	}
 
 	/* Resolve original CodeDirectory identifier & TeamIdentifier BEFORE signing tmp_path
 	 * so ldid never stamps tmp_path's basename and on-disk CodeDirectory retains TeamID. */

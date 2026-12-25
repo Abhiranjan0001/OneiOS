@@ -672,19 +672,25 @@ pub fn main(config: &Config) -> i32 {
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
     configure_hw_backends(&config.hw);
-    // The exact Exynos row alone requests a framebuffer width matching its padded linear stride.
-    let pitch_width =
-        !is_macos && config.host.as_ref().is_some_and(|h| h.0.env.contains(&"ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"));
-    super::scanout_link::set_fb_width_from_pitch(pitch_width);
-    if pitch_width {
-        logi!("ikernel: scanout: galaxy-s24-exynos: framebuffers as wide as their pitch");
-    }
     // The 8 GB Exynos S24 row reclaims into zram for the session (docs/s24-exynos.md "Memory"); stopped at the end.
     if config.host.as_ref().is_some_and(|h| h.0.env.contains(&"ONEIOS_PROACTIVE_RECLAIM=1")) {
         super::s24_reclaim::start();
     }
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
+    // Exynos DPU (`exynos-drm` / `exynos-drmdpu`) reads linear framebuffers at `width * 4` bytes per row regardless
+    // of the `ADDFB2` pitch (docs/s24-exynos.md, #584). Enable pitch-derived framebuffer width automatically on all
+    // Exynos DRM hosts (including automatic profiles like Galaxy A57 SM-A576B) as well as any row or env override,
+    // leaving Qualcomm `msm_drm` / S24 Ultra untouched. Must be set before `Bridge` starts `scanout_link`.
+    let row_env = config.host.as_ref().map_or(&[][..], |h| h.0.env);
+    let pitch_override = std::env::var("ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH").ok();
+    let exynos_drm = display::is_exynos_drm();
+    let pitch_width = fb_width_from_pitch_enabled(is_macos, row_env, pitch_override.as_deref(), exynos_drm);
+    super::scanout_link::set_fb_width_from_pitch(pitch_width);
+    if pitch_width {
+        let reason = if exynos_drm { "exynos-drm" } else { "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1" };
+        logi!("ikernel: scanout: {reason}: framebuffers as wide as their pitch");
+    }
     start_boot_splash_monitor();
     // A profile's own PPI (the Tab S9's 274, config.rs) counts as set, as the command line's does.
     let explicit_ppi = (s.was_set("ikernel-ppi") || s.ppi != options::DEFAULT_PPI).then_some(s.ppi);
@@ -1189,6 +1195,10 @@ fn run_children(
     let env = env();
     bridge.panel.set_scanout_owner(super::scanout_link::drm_kms_owner());
     bridge.panel.set_turned(layout.turned());
+    let profile = config.host.as_ref().map_or("", |h| h.0.name);
+    // Only Pixel 6 Pro's dumb buffer expects [0, R, G, B] (raw << 8); Exynos/Adreno/other DRM_FORMAT_XRGB8888
+    // panels take standard [B, G, R, 0xff] (applying raw << 8 on Exynos turns white into yellow).
+    bridge.panel.set_shifted_panel(profile == "pixel-6-pro");
     wire_panel_color(&bridge.panel);
     // 4. the GPU host first (Reims mode): ikernel connects to it at its first Vulkan call.
     // Under opt-in NativeMetal (`ikernel-gpu-engine=nativemetal`), ikernel drives KGSL directly
@@ -1202,8 +1212,11 @@ fn run_children(
         return EXIT_SETUP;
     }
     let mut gpu_pid: Option<libc::pid_t> = None;
-    // No Adreno (no KGSL): a Mali such as the Pixel 6 Pro's G78. Asked once for the GPU host's floor and the command line.
-    let adreno = std::path::Path::new("/dev/kgsl-3d0").exists();
+    // Full Vulkan hardware (Adreno KGSL and Samsung Xclipse/amdgpu) runs both apps and backboardd on the GPU
+    // with the full floor. Only Mali/other non-Adreno non-amdgpu GPUs (e.g. Pixel 6 Pro's Mali-G78) fall back
+    // to M2V_SMALL_FLOOR=1 and `--gpu-not backboardd`.
+    let gpu_probe = onebridges::hw::treble::probe_gpu("", &Default::default());
+    let gpu_full_floor = gpu_runs_window_server(&gpu_probe.accel, profile);
     let standalone = !config.session.is_empty() && Path::new("/system/etc/init/oneios-treble.rc").is_file();
     if gpu_engine == GpuEngine::Reims {
         if let Some(path) = s.gpu_host() {
@@ -1224,7 +1237,6 @@ fn run_children(
                 argv.insert(1, "--trace-draws".into());
             }
             let mut gpu_base = env.clone();
-            let profile = config.host.as_ref().map_or("", |h| h.0.name);
             if profile == "xiaomi-mi-a3" && standalone {
                 let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
                 turnip_render_path(
@@ -1265,9 +1277,10 @@ fn run_children(
             if let Some(tu) = gpu_env.iter().find(|v| v.starts_with("TU_DEBUG=")) {
                 logi!("ikernel: gpu host: {}", tu);
             }
-            // No Adreno (no KGSL): a Mali such as the G78 sits under the full floor by shaderOutputLayer and 512-thread
-            // workgroups alone; the small floor takes it, and the GPU then draws for the apps only.
-            if !adreno {
+            // Mali GPUs (e.g. Pixel 6 Pro's G78) sit under the full floor by shaderOutputLayer and 512-thread
+            // workgroups alone; the small floor takes them, and the GPU then draws for the apps only.
+            // Adreno and Xclipse/amdgpu (e.g. Galaxy S24 Exynos) keep the full floor and GPU backboardd.
+            if !gpu_full_floor {
                 set_env_var(&mut gpu_env, "M2V_SMALL_FLOOR", "1");
             }
             logi!("ikernel: gpu host: {}", argv.join(" "));
@@ -1304,7 +1317,6 @@ fn run_children(
             }
         }
     }
-    let profile = config.host.as_ref().map_or("", |h| h.0.name);
     let balanced_display = config.display_resolution == crate::config::DisplayResolution::Balanced;
     let mut argv = options::argv_for_guest_display_with_engine_and_balanced(
         s,
@@ -1315,7 +1327,7 @@ fn run_children(
         profile,
         config.scale,
         gpu_engine,
-        adreno,
+        gpu_full_floor,
         balanced_display,
     );
     if let Some(path) = s.gpu_host().filter(|_| s.native_adreno && layout.x710) {
@@ -1425,6 +1437,37 @@ fn run_children(
     let code = supervisor::exit_code(end);
     logi!("ikernel: end: {} process(es) killed, exit {}", n, code);
     code
+}
+
+/// Returns `true` when linear 4-byte SDR scanout framebuffers should register `ADDFB2` with `width = stride / 4`
+/// while keeping the KMS plane's `SRC_W` at the panel's visible width.
+///
+/// Samsung's Exynos DPU (`exynos-drm` / `exynos-drmdpu`) ignores padded `ADDFB2` pitch on linear buffers and reads
+/// `width * 4` bytes per row, shearing e.g. `1080x2340` stride `4352` (`1088 * 4`) into ~17 diagonal bands (#584).
+/// Enabled automatically whenever `display::is_exynos_drm()` is true or the host row / environment sets
+/// `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1`; explicit `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0` disables it as a rollback.
+fn fb_width_from_pitch_enabled(is_macos: bool, row_env: &[&str], env_override: Option<&str>, exynos_drm: bool) -> bool {
+    if is_macos {
+        return false;
+    }
+    match env_override {
+        Some("0") => false,
+        Some("1") => true,
+        _ => exynos_drm || row_env.contains(&"ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"),
+    }
+}
+
+/// Returns `true` when the host GPU supports the full Metal2Vulkan floor and GPU-composited `backboardd`
+/// (`KgslAdreno`, Samsung Xclipse `DrmAmdgpu` / `sgpu`, `DrmMsm`, or a known Xclipse host profile).
+/// Mali GPUs such as Pixel 6 Pro's G78 return `false`, keeping `M2V_SMALL_FLOOR=1` and `--gpu-not backboardd`.
+fn gpu_runs_window_server(accel: &onebridges::hw::treble::GpuAccel, profile: &str) -> bool {
+    use onebridges::hw::treble::GpuAccel;
+    match accel {
+        GpuAccel::KgslAdreno | GpuAccel::DrmAmdgpu { .. } | GpuAccel::DrmMsm { .. } => true,
+        _ => {
+            matches!(profile, "galaxy-s24-exynos" | "galaxy-s25-fe" | "galaxy-s26-exynos" | "galaxy-a56" | "galaxy-a55")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2132,5 +2175,45 @@ mod tests {
         let mut s24_stock_env = Vec::new();
         apply_scanout_ubwc_env(&mut s24_stock_env, &s, true, false, true, true);
         assert!(s24_stock_env.is_empty());
+    }
+
+    #[test]
+    fn xclipse_and_adreno_keep_backboardd_on_gpu_while_mali_uses_small_floor() {
+        use onebridges::hw::treble::GpuAccel;
+        assert!(gpu_runs_window_server(&GpuAccel::KgslAdreno, "galaxy-s24-ultra"));
+        assert!(gpu_runs_window_server(
+            &GpuAccel::DrmAmdgpu { render_node: "/dev/dri/renderD128".into(), driver: "sgpu".into() },
+            "galaxy-s24-exynos"
+        ));
+        assert!(gpu_runs_window_server(&GpuAccel::Software2d, "galaxy-s24-exynos"));
+        assert!(gpu_runs_window_server(&GpuAccel::Software2d, "galaxy-s25-fe"));
+        assert!(!gpu_runs_window_server(&GpuAccel::MaliProp, "pixel-6-pro"));
+        assert!(!gpu_runs_window_server(
+            &GpuAccel::DrmMali { render_node: "/dev/dri/renderD128".into(), driver: "panfrost".into() },
+            ""
+        ));
+    }
+
+    #[test]
+    fn exynos_drm_enables_fb_width_from_pitch_for_automatic_and_named_hosts() {
+        // Automatic Exynos profile (e.g. Galaxy A57 SM-A576B / a57x on exynos-drmdpu, issue #584): no host row env,
+        // enabled automatically from the opened Exynos KMS driver.
+        assert!(fb_width_from_pitch_enabled(false, &[], None, true));
+
+        // Named Exynos rows with or without the legacy env flag both enable it.
+        assert!(fb_width_from_pitch_enabled(false, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], None, false));
+        assert!(fb_width_from_pitch_enabled(false, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], None, true));
+
+        // Explicit rollback env var disables it even on Exynos DPU.
+        assert!(!fb_width_from_pitch_enabled(false, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], Some("0"), true));
+
+        // Explicit opt-in env var enables it on non-Exynos hosts.
+        assert!(fb_width_from_pitch_enabled(false, &[], Some("1"), false));
+
+        // Qualcomm msm_drm (e.g. Galaxy S24 Ultra) and other non-Exynos hosts stay untouched.
+        assert!(!fb_width_from_pitch_enabled(false, &[], None, false));
+
+        // macOS guest path stays unchanged.
+        assert!(!fb_width_from_pitch_enabled(true, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], Some("1"), true));
     }
 }
