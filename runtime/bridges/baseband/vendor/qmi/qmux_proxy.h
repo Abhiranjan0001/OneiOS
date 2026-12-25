@@ -97,6 +97,9 @@ void qmux_proxy_config_default(qmux_proxy_config *cfg);     // bind NONE, everyt
 // the name service announces them.
 qmux_proxy *qmux_proxy_create(const qmux_proxy_config *cfg, void (*to_guest)(void *ctx, const uint8_t *frame, size_t len), void *ctx);
 void qmux_proxy_from_guest(qmux_proxy *p, const uint8_t *bytes, size_t len);
+// Refresh cached SIM identities and subscription-to-slot mapping after native radio-on.
+// The call serializes with proxy traffic and leaves the PDN map unchanged on failure.
+void qmux_proxy_refresh_slot_map(qmux_proxy *p);
 void qmux_proxy_destroy(qmux_proxy *p);
 
 // For the tests and tools.

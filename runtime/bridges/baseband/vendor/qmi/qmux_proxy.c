@@ -1299,9 +1299,9 @@ static bool bsp_handle(qmux_proxy *p, client *c, const qmi_msg *m)
   switch (m->msg) {
   case BSP_ACTIVATION_REGISTER:
     reply_svc(p, c->service, c->cid, m->txn, m->msg, 0, 0, NULL, 0, "bsp");
-    // A SIM that became ready after the session opened leaves no identities: refresh once here, exactly when
-    // CommCenter asks, instead of reporting an empty slot (which it reads as "no SIM" and never retries).
-    if (p->cfg.pdn && !have_card_identities(p)) refresh_card_identities(p);
+    // Re-read on each activation registration: identities may be cached across a radio cycle while the
+    // subscription-to-slot mapping has changed (for example, after a SIM/eSIM change).
+    if (p->cfg.pdn) refresh_card_identities(p);
     qmi_msg_begin(&b, QMI_INDICATION, 0, BSP_ACTIVATION_REGISTER);
     qmi_tlv_u8(&b, 0x01, 0);
     qmi_tlv_u8(&b, 0x52, 0);
@@ -1641,6 +1641,8 @@ static bool have_card_identities(const qmux_proxy *p)
 // Card-off flags and the ICCID/IMSI reads for one card status. Idempotent: only sets flags and fills identities.
 static int read_identities(qmux_proxy *p, qmi_client *c, const qmi_uim_status *st)
 {
+  memset(p->cards, 0, sizeof p->cards);
+  memset(p->card_off, 0, sizeof p->card_off);
   unsigned present = 0;
   for (int i = 0; i < st->ncards && i < MAX_CARDS; i++) {       // as card_status_map says it: a slot status can come ahead of the guest's first card status
     const qmi_uim_card *k = &st->cards[i];
@@ -1696,11 +1698,12 @@ static int read_cards(qmux_proxy *p)
   return ready;
 }
 
-// One fresh card-status + identity pass, no waiting: for a BSP registration that arrives after the SIM became ready
-// (late SIM init, radio power cycle). Runs on the guest thread with the proxy lock held; opens its own transport, so
-// no lock ordering issue — it just briefly blocks that thread's request handling.
+// One fresh card-status + identity pass, no waiting, for BSP registration or native radio-on.
+// The caller holds the proxy lock; this uses its own transport and performs a bounded set of UIM requests.
 static void refresh_card_identities(qmux_proxy *p)
 {
+  memset(p->cards, 0, sizeof p->cards);
+  memset(p->card_off, 0, sizeof p->card_off);
   qmi_transport *t = open_t(p);
   if (!t) return;
   int err = 0;
@@ -1721,6 +1724,14 @@ static void refresh_card_identities(qmux_proxy *p)
               ready, p->slot_for_sub[0], p->slot_for_sub[1], p->single_card);
   }
   qmi_client_close(c);
+}
+
+void qmux_proxy_refresh_slot_map(qmux_proxy *p)
+{
+  if (!p || !p->cfg.pdn) return;
+  pthread_mutex_lock(&p->mu);
+  refresh_card_identities(p);
+  pthread_mutex_unlock(&p->mu);
 }
 
 qmux_proxy *qmux_proxy_create(const qmux_proxy_config *cfg, void (*to_guest)(void *ctx, const uint8_t *frame, size_t len), void *ctx)

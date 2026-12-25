@@ -12,7 +12,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t event = PTHREAD_COND_INITIALIZER;
 static unsigned starts, stops, applies, restores, closes, binds;
 static int subscription;
-static bool pause_start, fail_bind, fail_stop, fail_apply, fail_query;
+static bool pause_start, fail_bind, fail_stop, fail_apply, fail_query, fail_proxy_open;
 static unsigned queries;
 static qmi_transport transport;
 static qmi_client *const client_token = (qmi_client *)&transport;
@@ -31,6 +31,7 @@ static void signal_count(unsigned *value) {
 }
 
 static qmi_transport *fake_open(void) { return &transport; }
+static qmi_transport *proxy_open(void *ctx) { return fail_proxy_open ? NULL : br_bb_sim_open(ctx); }
 static qmi_client *fake_client(qmi_transport *t, unsigned service, unsigned ms, int *err) {
     assert(t == &transport && service == QMI_SVC_WDS && ms && err);
     return client_token;
@@ -111,7 +112,7 @@ static void discard(void *ctx, const uint8_t *f, size_t n) { (void)ctx; (void)f;
 static qmux_proxy *proxy(br_pdn *p, int bind) {
     qmux_proxy_config cfg;
     qmux_proxy_config_default(&cfg);
-    cfg.open_transport = br_bb_sim_open;
+    cfg.open_transport = proxy_open;
     cfg.bind_subscription = bind;
     cfg.pdn = p;
     qmux_proxy *q = qmux_proxy_create(&cfg, discard, NULL);
@@ -209,6 +210,135 @@ static void test_attach_invalidation(void) {
     fail_query = false;
     free(p.out);
     br_pdn_destroy(pdn);
+}
+
+static void test_radio_recovery_via_cached_proxy(void) {
+    unsigned start_base = starts, stop_base = stops, apply_base = applies;
+    br_pdn *pdn = br_pdn_create("/mock", true, true, 0);
+    assert(pdn);
+    qmux_proxy *q = proxy(pdn, QMUX_BIND_AUTO);
+    assert(q && have_card_identities(q));
+    assert(q->slot_for_sub[1] == 1 && q->single_card);
+    wait_for(&applies, apply_base + 1);
+
+    br_pdn_configure(pdn, false, true, 0);
+    wait_for(&stops, stop_base + 1);
+    pthread_mutex_lock(&pdn->mu);
+    assert(!pdn->slot_map_verified && pdn->by_slot[0].mapped);
+    pdn->by_slot[0].sub = 0; // simulate a stale subscription mapping retained across the radio cycle
+    pthread_mutex_unlock(&pdn->mu);
+    br_pdn_configure(pdn, true, true, 0);
+    assert(starts == start_base + 1);
+    q->slot_for_sub[1] = 2;
+    q->single_card = false; // cached mapping is deliberately stale until UIM is queried again
+
+    fail_proxy_open = true;
+    qmux_proxy_refresh_slot_map(q);
+    pthread_mutex_lock(&pdn->mu);
+    assert(!pdn->slot_map_verified && !wanted(pdn));
+    pthread_mutex_unlock(&pdn->mu);
+    assert(starts == start_base + 1 && !have_card_identities(q));
+    fail_proxy_open = false;
+
+    qmi_buf b;
+    qmi_msg request;
+    qmi_msg_begin(&b, QMI_REQUEST, 1, BSP_ACTIVATION_REGISTER);
+    qmi_msg_end(&b);
+    assert(qmi_parse(b.data, b.size, &request));
+    client activation = { .service = SVC_BSP, .cid = 1 };
+    pthread_mutex_lock(&q->mu);
+    assert(bsp_handle(q, &activation, &request));
+    pthread_mutex_unlock(&q->mu);
+
+    wait_for(&applies, apply_base + 2);
+    pthread_mutex_lock(&pdn->mu);
+    assert(pdn->slot_map_verified && pdn->by_slot[0].mapped && pdn->by_slot[0].sub == 1);
+    pthread_mutex_unlock(&pdn->mu);
+    pthread_mutex_lock(&q->mu);
+    assert(q->slot_for_sub[1] == 1 && q->single_card);
+    pthread_mutex_unlock(&q->mu);
+    qmux_proxy_destroy(q);
+    br_pdn_destroy(pdn);
+    assert(stops == stop_base + 2);
+}
+
+static void test_radio_recovery_without_proxy(void) {
+    unsigned start_base = starts, stop_base = stops, apply_base = applies;
+    br_pdn *pdn = br_pdn_create("/mock", true, true, 0);
+    assert(pdn);
+    qmux_proxy *q = proxy(pdn, QMUX_BIND_AUTO);
+    assert(q);
+    wait_for(&applies, apply_base + 1);
+    qmux_proxy_destroy(q);
+
+    br_pdn_configure(pdn, false, true, 0);
+    wait_for(&stops, stop_base + 1);
+    br_pdn_configure(pdn, true, true, 0);
+    assert(starts == start_base + 1);
+
+    q = proxy(pdn, QMUX_BIND_AUTO); // no proxy existed at radio-on; creation performs read_cards
+    assert(q);
+    wait_for(&applies, apply_base + 2);
+    pthread_mutex_lock(&pdn->mu);
+    assert(pdn->slot_map_verified && pdn->by_slot[0].mapped && pdn->by_slot[0].sub == 1);
+    pthread_mutex_unlock(&pdn->mu);
+    qmux_proxy_destroy(q);
+    br_pdn_destroy(pdn);
+    assert(stops == stop_base + 2);
+}
+
+static void test_radio_recovery(void) {
+    unsigned start_base = starts, stop_base = stops, apply_base = applies, query_base = queries;
+    br_pdn *p = br_pdn_create("/mock", true, false, 0);
+    assert(p);
+    br_pdn_update_slot_map(p, 0, 1, true);
+    assert(br_pdn_note_attach(p, 1, 1, true, (const uint8_t *)"internet", 8));
+    br_pdn_configure(p, true, true, 0);
+    wait_for(&applies, apply_base + 1);
+    assert(subscription == 1);
+
+    br_pdn_configure(p, false, true, 0);
+    wait_for(&stops, stop_base + 1);
+    pthread_mutex_lock(&p->mu);
+    assert(p->by_slot[0].mapped && p->by_slot[0].sub == 1 && p->by_slot[0].sole);
+    assert(!p->by_slot[0].apn[0] && !p->slot_map_verified && !wanted(p));
+    pthread_mutex_unlock(&p->mu);
+    br_pdn_configure(p, true, true, 0);
+    pthread_mutex_lock(&p->mu);
+    assert(!wanted(p));
+    pthread_mutex_unlock(&p->mu);
+    assert(starts == start_base + 1);
+    br_pdn_update_slot_map(p, 0, 1, true);
+    wait_for(&applies, apply_base + 2);
+    assert(subscription == 1 && queries == query_base + 1);
+    br_pdn_destroy(p);
+    assert(stops == stop_base + 2);
+
+    start_base = starts;
+    stop_base = stops;
+    apply_base = applies;
+    query_base = queries;
+    p = br_pdn_create("/mock", true, false, 2);
+    assert(p);
+    br_pdn_update_slot_map(p, 1, 2, false);
+    assert(br_pdn_note_attach(p, 1, 2, false, (const uint8_t *)"internet", 8));
+    br_pdn_configure(p, true, true, 2);
+    wait_for(&applies, apply_base + 1);
+    assert(subscription == 1);
+
+    br_pdn_configure(p, false, true, 2);
+    wait_for(&stops, stop_base + 1);
+    pthread_mutex_lock(&p->mu);
+    assert(p->by_slot[1].mapped && p->by_slot[1].sub == 1 && !p->by_slot[1].apn[0]);
+    assert(!p->slot_map_verified && !wanted(p));
+    pthread_mutex_unlock(&p->mu);
+    br_pdn_configure(p, true, true, 2);
+    assert(starts == start_base + 1);
+    br_pdn_update_slot_map(p, 1, 2, false);
+    wait_for(&applies, apply_base + 2);
+    assert(subscription == 1 && queries == query_base + 1);
+    br_pdn_destroy(p);
+    assert(stops == stop_base + 2);
 }
 
 static void test_selection(void) {
@@ -470,5 +600,8 @@ int main(void) {
     test_preemption();
     test_slot_map_and_attach_fallback();
     test_attach_invalidation();
+    test_radio_recovery_via_cached_proxy();
+    test_radio_recovery_without_proxy();
+    test_radio_recovery();
     puts("PDN session tests passed");
 }

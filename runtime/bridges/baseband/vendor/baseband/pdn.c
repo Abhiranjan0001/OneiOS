@@ -29,7 +29,7 @@ struct br_pdn {
     char *scratch;
     unsigned slot;
     struct attach by_slot[2];
-    bool radio, enabled, guest, stopping, busy, release_failed;
+    bool radio, enabled, guest, stopping, busy, release_failed, slot_map_verified;
     int active_sub;
     unsigned active_slot;
     uint64_t epoch;
@@ -67,7 +67,7 @@ static bool parse_apn(const uint8_t *v, size_t n, char out[APN_SIZE]) {
 
 // Called with mu held. Do not infer a choice from which proxy spoke first.
 static const struct attach *wanted(const br_pdn *p) {
-    if (!p->enabled || !p->radio || p->stopping || p->guest || p->release_failed) return NULL;
+    if (!p->enabled || !p->radio || !p->slot_map_verified || p->stopping || p->guest || p->release_failed) return NULL;
     if (p->slot) {
         const struct attach *a = &p->by_slot[p->slot - 1];
         return a->mapped ? a : NULL;
@@ -233,6 +233,7 @@ br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned sl
     p->radio = radio;
     p->enabled = enabled;
     p->slot = slot;
+    p->active_sub = -1;
     p->scratch = strdup(scratch);
     if (!p->scratch || pthread_mutex_init(&p->mu, NULL)) goto fail;
     pthread_condattr_t attr;
@@ -270,7 +271,7 @@ void br_pdn_update_slot_map(br_pdn *p, unsigned primary_slot, unsigned secondary
                 memcpy(next[slot - 1].apn, old->apn, sizeof next[slot - 1].apn);
         }
     }
-    bool changed = false;
+    bool changed = !p->slot_map_verified;
     for (unsigned i = 0; i < 2; ++i)
         if (next[i].sub != p->by_slot[i].sub || next[i].mapped != p->by_slot[i].mapped ||
             next[i].sole != p->by_slot[i].sole || strcmp(next[i].apn, p->by_slot[i].apn)) {
@@ -281,6 +282,7 @@ void br_pdn_update_slot_map(br_pdn *p, unsigned primary_slot, unsigned secondary
         memcpy(p->by_slot, next, sizeof next);
         advance(p);
     }
+    p->slot_map_verified = true;
     pthread_mutex_unlock(&p->mu);
 }
 
@@ -304,7 +306,7 @@ bool br_pdn_note_attach(br_pdn *p, int sub, unsigned slot, bool sole, const uint
     pthread_mutex_lock(&p->mu);
     struct attach *old = &p->by_slot[slot - 1];
     a.sole = old->mapped && old->sub == sub && old->sole && sole;
-    if (!p->radio || p->guest || p->stopping || !old->mapped || old->sub != sub ||
+    if (!p->radio || !p->slot_map_verified || p->guest || p->stopping || !old->mapped || old->sub != sub ||
         (old->sole == a.sole && !strcmp(old->apn, a.apn))) {
         pthread_mutex_unlock(&p->mu);
         return false;
@@ -320,7 +322,10 @@ void br_pdn_configure(br_pdn *p, bool radio, bool enabled, unsigned slot) {
     if (!p || slot > 2) return;
     pthread_mutex_lock(&p->mu);
     if (p->radio != radio || p->enabled != enabled || p->slot != slot) {
-        if (!radio) memset(p->by_slot, 0, sizeof p->by_slot);
+        if (!radio) {
+            for (unsigned i = 0; i < 2; ++i) p->by_slot[i].apn[0] = 0;
+            p->slot_map_verified = false;
+        }
         if (!radio || !enabled || slot != p->slot) br_pdn_net_restore(&p->guest_net);
         p->radio = radio;
         p->enabled = enabled;
