@@ -3143,6 +3143,8 @@ mod kms {
     }
 
     /// A DMA-BUF imported into DRM (`PRIME_FD_TO_HANDLE` + `ADDFB2`), cached per buffer id by the scanout link.
+    /// `width` and `height` are the visible source rectangle dimensions for plane `SRC_W`/`SRC_H` (which may be
+    /// narrower than the pitch-padded `ADDFB2` width on Exynos DPU linear scanout, #589/#590).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ImportedFb {
         pub fb_id: u32,

@@ -2418,8 +2418,10 @@ With `hw-backend-display=treble`, `drm_init` opens the first `/dev/dri/card0..7`
 Exynos Xclipse layout: `sgpu` on `card0` with no connectors, `exynos-drm` / `exynos-drmdpu` with `DSI-1` on `card1`;
 Galaxy A57, #498/#551/#584). On any Exynos DPU KMS driver (`display::is_exynos_drm()`), iKernel also resets the CRTC
 and its planes before the initial modeset and registers linear 4-byte SDR scanout framebuffers with `ADDFB2` width =
-`stride / 4` (while keeping plane `SRC_W` at the panel width; rollback `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0`) so
-padded gralloc strides such as 4352 on a 1080-wide panel do not shear diagonally. If the opened card has no usable
+`stride / 4` while keeping `ImportedFb.width` / plane `SRC_W` at the visible frame width (`pkt.width`, matching
+`CRTC_W` so non-scaling Exynos DPP planes do not reject flips with `ENOTSUPP` / errno 524; #589/#590; rollback
+`ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0`) so padded gralloc strides such as 4352 on a 1080-wide panel do not shear
+diagonally. If the opened card has no usable
 connector, its one error line is `display: no connected KMS connector on
 <card> (driver <name>, N connector(s): <id> <type>-<n> <reason> (<modes> modes), ...)`, or `0 connectors: a GPU-only
 card`.
