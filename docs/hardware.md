@@ -5367,6 +5367,18 @@ the health HAL (`android.hardware.health.IHealth/default`, `getHealthInfo`).
 - [U] that `/sys/class/power_supply` is visible in xnuhost's session namespace (it is read from there).
 - Battery health: `powerd`'s `AppleSmartBatteryPack` paths (health, per-cell data) find nothing and stay off.
 
+### The iKernel battery link without inotify (Tab S9, 2026-12-25)
+
+In iKernel mode xnuhost connects to ikernel's battery and torch sockets when they appear in the scratch folder
+(`ikernel_host/unixlink.rs`, `Watch`). It watched only with inotify. On the Tab S9 (SM-X710) root's 128 inotify
+instances (`fs.inotify.max_user_instances`) were used up by the time xnuhost started: `inotify_init1` failed with
+EMFILE, xnuhost logged `cannot watch ... for the battery and torch links: Too many open files`, never connected, and
+iOS showed no battery percentage or charging state (`ikernel: battery link: no initial reading`). `Watch::new_or_scan`
+now falls back to looking at the two names every 250 ms, with inotify's rule kept: a socket already there is not
+taken, only one made after the watch started (a new inode or change time). Proof line:
+`ikernel: no inotify for ... (Too many open files ...): looking for the battery and torch links every 250 ms instead`,
+then the battery link's first reading. Host test `without_inotify_a_new_socket_is_still_seen_and_an_old_one_is_not`.
+
 ## 7d. Thermal (thermal, 2026-11-12)
 
 For the SM-S928 native runtime, the guest enclosure warning uses case and

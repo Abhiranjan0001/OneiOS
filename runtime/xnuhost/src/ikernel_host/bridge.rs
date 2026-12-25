@@ -620,13 +620,15 @@ impl Bridge {
     }
 
     fn start_watch(&self) {
-        let watch = match Watch::new(&self.paths.scratch) {
-            Ok(w) => w,
-            Err(e) => {
-                loge!("ikernel: cannot watch {} for the battery and torch links: {}", self.paths.scratch, e);
-                return;
-            }
-        };
+        let (watch, why) = Watch::new_or_scan(&self.paths.scratch);
+        if let Some(e) = why {
+            logi!(
+                "ikernel: no inotify for {} ({}): looking for the battery and torch links every {} ms instead",
+                self.paths.scratch,
+                e,
+                super::unixlink::SCAN_PERIOD_MS
+            );
+        }
         // SAFETY: a new eventfd.
         let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if efd < 0 {
