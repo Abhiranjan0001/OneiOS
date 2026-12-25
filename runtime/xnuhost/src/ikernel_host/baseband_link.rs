@@ -671,7 +671,7 @@ impl<'a> BinaryPlist<'a> {
             0x5 => std::str::from_utf8(self.bytes.get(at..at.checked_add(count)?)?).ok().map(str::to_owned),
             0x6 => {
                 let raw = self.bytes.get(at..at.checked_add(count.checked_mul(2)?)?)?;
-                let words = raw.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]]));
+                let words = raw.as_chunks::<2>().0.iter().copied().map(u16::from_be_bytes);
                 String::from_utf16(&words.collect::<Vec<_>>()).ok()
             }
             _ => None,
@@ -694,10 +694,8 @@ impl<'a> BinaryPlist<'a> {
         let values = self.refs_at(values_at, count)?;
         let mut found = None;
         for (k, v) in keys.into_iter().zip(values) {
-            if self.string(k).as_deref() == Some(key) {
-                if found.replace(v).is_some() {
-                    return None;
-                }
+            if self.string(k).as_deref() == Some(key) && found.replace(v).is_some() {
+                return None;
             }
         }
         found
@@ -738,71 +736,38 @@ fn selected_slot_from_plists(comm: &[u8], data: &[u8]) -> u8 {
     }
 }
 
-fn open_regular_nofollow(path: &std::path::Path) -> Option<std::fs::File> {
-    if !path.is_absolute() {
-        return None;
-    }
-    use std::os::fd::FromRawFd;
+// Walk from a pinned root fd. NOFOLLOW is applied to every component, not
+// just the final name; RAII closes the previous directory on all exits.
+fn open_pref_path(path: &std::path::Path, leaf_flags: i32) -> Option<std::fs::File> {
     use std::os::unix::ffi::OsStrExt;
-    let mut current = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if current < 0 {
-        return None;
-    }
-    let parts: Vec<_> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::RootDir => None,
-            std::path::Component::Normal(s) => Some(s),
-            _ => Some(std::ffi::OsStr::new("..")),
-        })
-        .collect();
-    if parts.is_empty() {
-        unsafe {
-            libc::close(current);
-        }
-        return None;
-    }
-    for (i, part) in parts.iter().enumerate() {
-        if part.as_bytes().is_empty() || part.as_bytes() == b"." || part.as_bytes() == b".." {
-            unsafe {
-                libc::close(current);
-            }
-            return None;
-        }
-        let Ok(name) = std::ffi::CString::new(part.as_bytes()) else {
-            unsafe {
-                libc::close(current);
-            }
-            return None;
-        };
-        let flags = libc::O_RDONLY
-            | libc::O_CLOEXEC
-            | libc::O_NOFOLLOW
-            | if i + 1 == parts.len() { 0 } else { libc::O_DIRECTORY };
-        let next = unsafe { libc::openat(current, name.as_ptr(), flags) };
-        unsafe {
-            libc::close(current);
-        }
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Component;
+
+    let relative = path.strip_prefix("/").ok()?;
+    let mut parts = relative.components().peekable();
+    parts.peek()?;
+    let mut current = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open("/").ok()?;
+    while let Some(part) = parts.next() {
+        let Component::Normal(component) = part else { return None };
+        let name = CString::new(component.as_bytes()).ok()?;
+        let mode = if parts.peek().is_some() { libc::O_DIRECTORY } else { leaf_flags };
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | mode;
+        // SAFETY: current owns the parent directory; name is a live NUL-terminated
+        // single component. No mode argument is needed without O_CREAT/O_TMPFILE.
+        let next = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
         if next < 0 {
             return None;
         }
-        current = next;
+        // SAFETY: a successful openat returned a fresh, exclusively owned fd.
+        current = unsafe { std::fs::File::from_raw_fd(next) };
     }
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe { libc::fstat(current, st.as_mut_ptr()) } != 0 {
-        unsafe {
-            libc::close(current);
-        }
-        return None;
-    }
-    let st = unsafe { st.assume_init() };
-    if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_size < 40 || st.st_size as usize > MAX_COMM_PREF_BYTES {
-        unsafe {
-            libc::close(current);
-        }
-        return None;
-    }
-    Some(unsafe { std::fs::File::from_raw_fd(current) })
+    Some(current)
+}
+
+fn open_regular_nofollow(path: &std::path::Path) -> Option<std::fs::File> {
+    let file = open_pref_path(path, 0)?;
+    let metadata = file.metadata().ok()?;
+    (metadata.is_file() && (40..=MAX_COMM_PREF_BYTES as u64).contains(&metadata.len())).then_some(file)
 }
 
 fn read_file_nofollow(path: &std::path::Path) -> Option<Vec<u8>> {
@@ -844,58 +809,7 @@ fn preference_event_relevant(mask: u32, name: &[u8]) -> bool {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn open_preferences_dir(root: &str) -> Option<std::fs::File> {
     let path = std::path::Path::new(root).join("private/var/wireless/Library/Preferences");
-    if !path.is_absolute() {
-        return None;
-    }
-    use std::os::fd::FromRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    let mut current = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    if current < 0 {
-        return None;
-    }
-    let parts: Vec<_> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::RootDir => None,
-            std::path::Component::Normal(s) => Some(s),
-            _ => Some(std::ffi::OsStr::new("..")),
-        })
-        .collect();
-    if parts.is_empty() {
-        unsafe {
-            libc::close(current);
-        }
-        return None;
-    }
-    for part in parts {
-        if part.as_bytes().is_empty() || part.as_bytes() == b"." || part.as_bytes() == b".." {
-            unsafe {
-                libc::close(current);
-            }
-            return None;
-        }
-        let Ok(name) = std::ffi::CString::new(part.as_bytes()) else {
-            unsafe {
-                libc::close(current);
-            }
-            return None;
-        };
-        let next = unsafe {
-            libc::openat(
-                current,
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-        unsafe {
-            libc::close(current);
-        }
-        if next < 0 {
-            return None;
-        }
-        current = next;
-    }
-    Some(unsafe { std::fs::File::from_raw_fd(current) })
+    open_pref_path(&path, libc::O_DIRECTORY)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -910,6 +824,7 @@ fn add_preferences_watch(inotify: i32, root: &str) -> Option<(std::fs::File, i32
         | libc::IN_ATTRIB
         | libc::IN_MOVE_SELF
         | libc::IN_DELETE_SELF;
+    // SAFETY: proc_fd is a live C string and dir keeps the referenced directory open.
     let wd = unsafe { libc::inotify_add_watch(inotify, proc_fd.as_ptr(), mask) };
     (wd >= 0).then_some((dir, wd))
 }
@@ -977,6 +892,7 @@ fn run_slot_monitor(
             || if dir_watch.is_some() { -1 } else { 1000 },
             |deadline| deadline.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32,
         );
+        // SAFETY: fds contains exactly the two initialized pollfds and both owned fds remain live.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if ready < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -1012,6 +928,7 @@ fn run_slot_monitor(
         }
         let mut rearm = false;
         loop {
+            // SAFETY: the inotify fd is live; the buffer is writable for event_bytes.len() bytes.
             let n = unsafe { libc::read(inotify.as_raw_fd(), event_bytes.as_mut_ptr().cast(), event_bytes.len()) };
             if n < 0 {
                 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -1024,6 +941,8 @@ fn run_slot_monitor(
             }
             let mut at = 0usize;
             while at + std::mem::size_of::<libc::inotify_event>() <= n as usize {
+                // SAFETY: the loop bound covers the entire header inside the n bytes just read.
+                // read_unaligned makes no alignment assumption about the byte buffer.
                 let event =
                     unsafe { std::ptr::read_unaligned(event_bytes.as_ptr().add(at).cast::<libc::inotify_event>()) };
                 let current_watch = dir_watch.as_ref().is_some_and(|(_, wd)| *wd == event.wd);
@@ -1043,7 +962,7 @@ fn run_slot_monitor(
                     settle_deadline = Some(Instant::now() + Duration::from_millis(100));
                 }
                 let size = header.saturating_add(event.len as usize);
-                if size == 0 || at.checked_add(size).map_or(true, |next| next > n as usize) {
+                if size == 0 || at.checked_add(size).is_none_or(|next| next > n as usize) {
                     break;
                 }
                 at += size;
@@ -1051,6 +970,7 @@ fn run_slot_monitor(
         }
         if rearm {
             if let Some((_, wd)) = dir_watch.take() {
+                // SAFETY: inotify remains open and wd came from inotify_add_watch on that instance.
                 unsafe {
                     libc::inotify_rm_watch(inotify.as_raw_fd(), wd as _);
                 }
@@ -1063,22 +983,15 @@ fn run_slot_monitor(
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn start_slot_monitor(root: &str, session: Arc<Mutex<NativeSession>>) -> Option<SlotMonitor> {
-    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: inotify_init1 takes only flags and returns a fresh fd on success.
     let inotify_raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
     if inotify_raw < 0 {
         return None;
     }
-    let inotify = unsafe { std::os::fd::OwnedFd::from_raw_fd(inotify_raw) };
-    let stop_raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    if stop_raw < 0 {
-        return None;
-    }
-    let stop = unsafe { std::os::fd::OwnedFd::from_raw_fd(stop_raw) };
-    let worker_raw = unsafe { libc::fcntl(stop.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if worker_raw < 0 {
-        return None;
-    }
-    let worker_stop = unsafe { std::os::fd::OwnedFd::from_raw_fd(worker_raw) };
+    // SAFETY: this is the sole owner of the fd just returned by inotify_init1.
+    let inotify = unsafe { OwnedFd::from_raw_fd(inotify_raw) };
+    let stop = make_eventfd().ok()?;
+    let worker_stop = stop.try_clone().ok()?;
     let root = root.to_owned();
     let dir_watch = add_preferences_watch(inotify.as_raw_fd(), &root);
     session.lock().unwrap_or_else(PoisonError::into_inner).active_data_slot = 0;
@@ -1302,10 +1215,7 @@ struct SlotMonitor {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for SlotMonitor {
     fn drop(&mut self) {
-        let one = 1u64.to_ne_bytes();
-        unsafe {
-            libc::write(self.stop.as_raw_fd(), one.as_ptr().cast(), one.len());
-        }
+        wake_eventfd(self.stop.as_raw_fd());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -2512,10 +2422,13 @@ mod tests {
         std::fs::write(&data_path, data).unwrap();
         assert_eq!(read_selected_data_slot(&root), 2);
         let outside = prefs.join("outside.plist");
-        std::fs::write(&outside, b"not a plist").unwrap();
-        std::fs::remove_file(&comm_path).unwrap();
+        // Both symlinks lead to otherwise valid slot-2 data: following either must not select it.
+        std::fs::rename(&comm_path, &outside).unwrap();
         std::os::unix::fs::symlink(&outside, &comm_path).unwrap();
         assert_eq!(read_selected_data_slot(&root), 0);
+        std::fs::remove_file(&comm_path).unwrap();
+        std::fs::rename(&outside, &comm_path).unwrap();
+        assert_eq!(read_selected_data_slot(&root), 2);
         let alias = format!("{root}-alias");
         std::os::unix::fs::symlink(&root, &alias).unwrap();
         assert_eq!(read_selected_data_slot(&alias), 0);

@@ -4648,7 +4648,7 @@ impl Radio for RealRadio {
         let resolv = file_marker(&self.restore.resolv_conf);
         let cell_changed = self.plan.cell.as_ref().is_some_and(|link| {
             let matching = |c: &CellAddress| c.ifname == link.ifname && c.ip == link.ip && c.mask == link.netmask;
-            !probe_cell_address(&link.ifname).ok().flatten().as_ref().is_some_and(&matching)
+            !probe_cell_address(&link.ifname).ok().flatten().as_ref().is_some_and(matching)
                 && !enumerate_cell_addresses(Some(&link.ifname)).is_ok_and(|rows| rows.iter().any(matching))
         });
         if self.retry_routes
