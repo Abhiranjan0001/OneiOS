@@ -703,17 +703,44 @@ fn fetch_aoskit_from_payload(
     let mut decoder = BzDecoder::new(magic).context("read Apple's AOSKit bzip2 stream")?;
     let mut decomp = Vec::new();
     let mut buf = vec![0u8; 1 << 16];
+    let mut found_range: Option<(usize, usize)> = None;
+    let mut scan_from = 0usize;
     loop {
-        let got = decoder.read(&mut buf).context("decompress Apple's AOSKit payload")?;
-        if got == 0 {
-            break;
-        }
+        let got = match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                // Mid-stream ranged reads end at AOSKIT_RANGE_LEN before bzip2's end-of-stream marker; if the
+                // complete AOSKit cpio entry has already been decompressed, stop cleanly instead of failing (#583).
+                if found_range.is_some_and(|(_, end)| decomp.len() >= end) {
+                    break;
+                }
+                return Err(e).context("decompress Apple's AOSKit payload");
+            }
+        };
         decomp.extend_from_slice(&buf[..got]);
         if decomp.len() > AOSKIT_MAX_DECOMP {
             bail!("AOSKit payload decompressed past {AOSKIT_MAX_DECOMP} bytes");
         }
+        if found_range.is_none() {
+            let start_at = scan_from.saturating_sub(AOSKIT_CPIO_TARGET.len());
+            if let Some(rel) =
+                decomp[start_at..].windows(AOSKIT_CPIO_TARGET.len()).position(|w| w == AOSKIT_CPIO_TARGET)
+            {
+                let marker = start_at + rel;
+                let (data_off, end) = parse_aoskit_cpio_bounds(&decomp, marker)?;
+                found_range = Some((data_off, end));
+            }
+            scan_from = decomp.len();
+        }
+        if found_range.is_some_and(|(_, end)| decomp.len() >= end) {
+            break;
+        }
     }
-    let fat = extract_aoskit_cpio(&decomp)?;
+    let fat = match found_range {
+        Some((data_off, end)) if end <= decomp.len() => decomp[data_off..end].to_vec(),
+        _ => extract_aoskit_cpio(&decomp)?,
+    };
     let slice = extract_x86_64_slice(&fat)?;
     let digest = oneios_common::sha256_hex(&slice);
     if digest != expected_sha256 {
@@ -731,11 +758,7 @@ fn fetch_aoskit_from_payload(
     Ok(Placed { path: AOSKIT_REL.to_owned(), sha256: digest, bytes: slice.len() as u64 })
 }
 
-fn extract_aoskit_cpio(stream: &[u8]) -> Result<Vec<u8>> {
-    let marker = stream
-        .windows(AOSKIT_CPIO_TARGET.len())
-        .position(|w| w == AOSKIT_CPIO_TARGET)
-        .ok_or_else(|| anyhow!("AOSKit cpio entry not found in decompressed payload"))?;
+fn parse_aoskit_cpio_bounds(stream: &[u8], marker: usize) -> Result<(usize, usize)> {
     if marker < 76 {
         bail!("AOSKit cpio header underflow");
     }
@@ -747,6 +770,15 @@ fn extract_aoskit_cpio(stream: &[u8]) -> Result<Vec<u8>> {
     let filesize = u64::from_str_radix(std::str::from_utf8(&stream[hdr + 65..hdr + 76])?, 8)? as usize;
     let data_off = hdr + 76 + namesize;
     let end = data_off.checked_add(filesize).ok_or_else(|| anyhow!("AOSKit cpio size overflow"))?;
+    Ok((data_off, end))
+}
+
+fn extract_aoskit_cpio(stream: &[u8]) -> Result<Vec<u8>> {
+    let marker = stream
+        .windows(AOSKIT_CPIO_TARGET.len())
+        .position(|w| w == AOSKIT_CPIO_TARGET)
+        .ok_or_else(|| anyhow!("AOSKit cpio entry not found in decompressed payload"))?;
+    let (data_off, end) = parse_aoskit_cpio_bounds(stream, marker)?;
     if end > stream.len() {
         bail!("truncated AOSKit cpio entry: need {end}, have {}", stream.len());
     }

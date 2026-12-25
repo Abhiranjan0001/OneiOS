@@ -711,3 +711,74 @@ fn the_tar_reader_reads_a_long_name_and_base_256_sizes() {
     assert!(error.contains("lib/oneios"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn aoskit_fetch_stops_as_soon_as_entry_is_complete_in_truncated_bzip2_slice() {
+    // Build a synthetic thin x86-64 Mach-O (MH_MAGIC_64 = 0xFEEDFACF) inside a cpio archive followed by extra
+    // blocks, then truncate the trailing bzip2 end-of-stream bytes to reproduce #583's mid-stream ranged cut.
+    let mut macho = vec![0xCF, 0xFA, 0xED, 0xFE];
+    macho.extend(std::iter::repeat_n(0x5Au8, 4092));
+    let expected_sha: &'static str = Box::leak(oneios_common::sha256_hex(&macho).into_boxed_str());
+    let mut aos_plain = vec![0u8; 64];
+    aos_plain
+        .extend_from_slice(&cpio(&[("./System/Library/PrivateFrameworks/AOSKit.framework/Versions/A/AOSKit", &macho)]));
+    aos_plain.extend(std::iter::repeat_n(0x33u8, 65536));
+    let Some(mut aos_stream) = bzip2_body(&aos_plain) else {
+        eprintln!("skipped: no bzip2 program");
+        return;
+    };
+    // Cut off the bzip2 end-of-stream marker (last 10 bytes) so reading past the cpio entry would hit EOF.
+    aos_stream.truncate(aos_stream.len().saturating_sub(10));
+
+    // Also include the 4 SAP assets at a later offset inside the same XAR Payload.
+    let sap_bodies: [(&str, &str, Vec<u8>); 4] = [
+        ("CommerceKit", "./System/Library/PrivateFrameworks/CommerceKit.framework/Versions/A/CommerceKit", vec![7u8; 3000]),
+        (
+            "CommerceCore",
+            "./System/Library/PrivateFrameworks/CommerceKit.framework/Versions/A/Frameworks/CommerceCore.framework/Versions/A/CommerceCore",
+            vec![9u8; 1200],
+        ),
+        ("CoreFP", "./System/Library/PrivateFrameworks/CoreFP.framework/Versions/A/CoreFP", vec![11u8; 5000]),
+        ("CoreFP.icxs", "./System/Library/PrivateFrameworks/CoreFP.framework/Versions/A/CoreFP.icxs", vec![13u8; 2000]),
+    ];
+    let assets: Vec<Asset> = sap_bodies
+        .iter()
+        .map(|(name, path, body)| Asset {
+            name,
+            path,
+            size: body.len() as u64,
+            sha256: Box::leak(oneios_common::sha256_hex(body).into_boxed_str()),
+        })
+        .collect();
+    let sap_cpio = cpio(&sap_bodies.iter().map(|(_, p, b)| (*p, b.as_slice())).collect::<Vec<_>>());
+    let mut sap_plain = vec![0u8; 0x3A4];
+    sap_plain.extend_from_slice(&sap_cpio);
+    let Some(sap_stream) = bzip2_body(&sap_plain) else {
+        eprintln!("skipped: no bzip2 program");
+        return;
+    };
+
+    let mut payload = vec![0u8; 16];
+    let aos_off = payload.len() as u64;
+    payload.extend_from_slice(&aos_stream);
+    let sap_off = payload.len() as u64;
+    payload.extend_from_slice(&sap_stream);
+    let pkg = xar(&payload, 24);
+
+    let source = AppleSource {
+        url: "https://example.invalid/OSXUpd.pkg",
+        bz_offset: sap_off,
+        cpio_skip: 0x3A4,
+        aoskit_bz_offset: Some(aos_off),
+        aoskit_sha256: Some(expected_sha),
+    };
+
+    let io = FakeIo::new().with(source.url, &pkg);
+    let dir = temp("aoskit-truncated-bz2");
+    let placed = fetch_assets(&io, &dir, &assets, &source).unwrap();
+    assert_eq!(placed.len(), 5);
+    assert_eq!(placed[4].path, crate::AOSKIT_REL);
+    assert_eq!(placed[4].sha256, expected_sha);
+    assert_eq!(std::fs::read(dir.join(crate::AOSKIT_REL)).unwrap(), macho);
+    std::fs::remove_dir_all(dir).unwrap();
+}
