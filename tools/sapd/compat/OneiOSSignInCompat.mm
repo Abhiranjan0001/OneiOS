@@ -383,123 +383,127 @@ void hook_mad_get_state(id self, SEL _cmd, void (^completion)(id, id)) {
 // --- registration helpers --------------------------------------------------------------------
 
 // Instance-method replacement through OneiOS's ABI check.
+// Takes a __strong pointer (`firstError`) owned outside the @autoreleasepool so any ABI-refusal
+// NSError survives the pool pop before being handed back through the __autoreleasing out-param.
 void reg(Class target, const char *sel, const char *ret, const char *const *args, unsigned argc, IMP imp,
-         IMP *origOut, BOOL *hooked, NSString *label, NSError **error) {
+         IMP *origOut, BOOL *hooked, NSString *label, NSError *__strong *firstError) {
   if (!target) return;
   NSError *e = nil;
   if (!oneios_signin_replace_method(target, sel, ret, args, argc, imp, origOut, hooked, label, &e)) {
-    if (error && !*error) *error = e;  // report the first refusal; keep installing the rest
+    if (firstError && !*firstError) *firstError = e;  // report the first refusal; keep installing the rest
   }
 }
 
 }  // namespace
 
 BOOL oneios_appleid_activate_signin_compat(NSError **error) {
+  NSError *firstError = nil;
   @autoreleasepool {
     // BAA attestation exemption.
     Class akDevice = objc_getClass("AKDevice");
     reg(akDevice, "isStrongDeviceIdentitySupported", "BOOL", kArgs0, 2,
         reinterpret_cast<IMP>(hook_ak_device_strong_id), &g_orig_ak_device_strong_id, &g_h_ak_device_strong_id,
-        @"-[AKDevice isStrongDeviceIdentitySupported]", error);
+        @"-[AKDevice isStrongDeviceIdentitySupported]", &firstError);
 
     Class signer = objc_getClass("AKStrongDeviceIdentitySigner");
     reg(signer, "_shouldExcludeBAAForProcessName:requestHostName:completion:", "v", kArgsExcludeBaa, 5,
         reinterpret_cast<IMP>(hook_ak_should_exclude_baa), &g_orig_ak_should_exclude_baa,
         &g_h_ak_should_exclude_baa,
-        @"-[AKStrongDeviceIdentitySigner _shouldExcludeBAAForProcessName:requestHostName:completion:]", error);
+        @"-[AKStrongDeviceIdentitySigner _shouldExcludeBAAForProcessName:requestHostName:completion:]", &firstError);
 
     Class nat = objc_getClass("AKNativeAnisetteService");
     reg(nat, "_isProcessExemptedFromVMBAA", "BOOL", kArgs0, 2, reinterpret_cast<IMP>(hook_nat_vm_baa_exempt),
         &g_orig_nat_vm_baa_exempt, &g_h_nat_vm_baa_exempt,
-        @"-[AKNativeAnisetteService _isProcessExemptedFromVMBAA]", error);
+        @"-[AKNativeAnisetteService _isProcessExemptedFromVMBAA]", &firstError);
 
     Class baa = objc_getClass("AKBAAAttestationData");
     reg(baa, "updateFromAnisetteData:", "v", kArgs1Obj, 3, reinterpret_cast<IMP>(hook_baa_update),
-        &g_orig_baa_update, &g_h_baa_update, @"-[AKBAAAttestationData updateFromAnisetteData:]", error);
+        &g_orig_baa_update, &g_h_baa_update, @"-[AKBAAAttestationData updateFromAnisetteData:]", &firstError);
     reg(baa, "encodeWithCoder:", "v", kArgs1Obj, 3, reinterpret_cast<IMP>(hook_baa_encode), &g_orig_baa_encode,
-        &g_h_baa_encode, @"-[AKBAAAttestationData encodeWithCoder:]", error);
+        &g_h_baa_encode, @"-[AKBAAAttestationData encodeWithCoder:]", &firstError);
     reg(baa, "allHeaders", "@", kArgs0, 2, reinterpret_cast<IMP>(hook_baa_headers), &g_orig_baa_headers,
-        &g_h_baa_headers, @"-[AKBAAAttestationData allHeaders]", error);
+        &g_h_baa_headers, @"-[AKBAAAttestationData allHeaders]", &firstError);
 
     Class svc = objc_getClass("AKAnisetteProvisioningService");
     reg(svc, "refreshBAADeviceTokenWithCompletion:", "v", kArgs1Obj, 3,
         reinterpret_cast<IMP>(hook_svc_refresh_baa), &g_orig_svc_refresh_baa, &g_h_svc_refresh_baa,
-        @"-[AKAnisetteProvisioningService refreshBAADeviceTokenWithCompletion:]", error);
+        @"-[AKAnisetteProvisioningService refreshBAADeviceTokenWithCompletion:]", &firstError);
     Class apc = objc_getClass("AKAnisetteProvisioningController");
     reg(apc, "refreshBAADeviceTokenWithCompletion:", "v", kArgs1Obj, 3,
         reinterpret_cast<IMP>(hook_apc_refresh_baa), &g_orig_apc_refresh_baa, &g_h_apc_refresh_baa,
-        @"-[AKAnisetteProvisioningController refreshBAADeviceTokenWithCompletion:]", error);
+        @"-[AKAnisetteProvisioningController refreshBAADeviceTokenWithCompletion:]", &firstError);
 
     // cdpd repair-loop prevention.
     Class cdpd = objc_getClass("CDPDClientHandler");
     reg(cdpd, "handleCloudDataProtectionStateWithContext:uiProvider:completion:", "v", kArgs3Obj, 5,
         reinterpret_cast<IMP>(hook_cdpd_handle_state), &g_orig_cdpd_handle_state, &g_h_cdpd_handle_state,
-        @"-[CDPDClientHandler handleCloudDataProtectionStateWithContext:uiProvider:completion:]", error);
+        @"-[CDPDClientHandler handleCloudDataProtectionStateWithContext:uiProvider:completion:]", &firstError);
     reg(cdpd, "repairCloudDataProtectionStateWithContext:uiProvider:completion:", "v", kArgs3Obj, 5,
         reinterpret_cast<IMP>(hook_cdpd_repair_cdp), &g_orig_cdpd_repair_cdp, &g_h_cdpd_repair_cdp,
-        @"-[CDPDClientHandler repairCloudDataProtectionStateWithContext:uiProvider:completion:]", error);
+        @"-[CDPDClientHandler repairCloudDataProtectionStateWithContext:uiProvider:completion:]", &firstError);
     reg(cdpd, "repairPDPStateWithContext:uiProvider:completion:", "v", kArgs3Obj, 5,
         reinterpret_cast<IMP>(hook_cdpd_repair_pdp), &g_orig_cdpd_repair_pdp, &g_h_cdpd_repair_pdp,
-        @"-[CDPDClientHandler repairPDPStateWithContext:uiProvider:completion:]", error);
+        @"-[CDPDClientHandler repairPDPStateWithContext:uiProvider:completion:]", &firstError);
     reg(cdpd, "shouldPerformRepairForContext:forceFetch:completion:", "v", kArgsCtxForceComp, 5,
         reinterpret_cast<IMP>(hook_cdpd_should_repair), &g_orig_cdpd_should_repair, &g_h_cdpd_should_repair,
-        @"-[CDPDClientHandler shouldPerformRepairForContext:forceFetch:completion:]", error);
+        @"-[CDPDClientHandler shouldPerformRepairForContext:forceFetch:completion:]", &firstError);
     reg(cdpd, "shouldPerformAuthenticatedRepairForContext:forceFetch:completion:", "v", kArgsCtxForceComp, 5,
         reinterpret_cast<IMP>(hook_cdpd_should_auth_repair), &g_orig_cdpd_should_auth_repair,
         &g_h_cdpd_should_auth_repair,
-        @"-[CDPDClientHandler shouldPerformAuthenticatedRepairForContext:forceFetch:completion:]", error);
+        @"-[CDPDClientHandler shouldPerformAuthenticatedRepairForContext:forceFetch:completion:]", &firstError);
     reg(cdpd, "shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:", "v", kArgsCtxForceComp,
         5, reinterpret_cast<IMP>(hook_cdpd_should_silent), &g_orig_cdpd_should_silent, &g_h_cdpd_should_silent,
-        @"-[CDPDClientHandler shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:]", error);
+        @"-[CDPDClientHandler shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:]", &firstError);
     Class cdpsm = objc_getClass("CDPDStateMachine");
     reg(cdpsm, "shouldAllowCDPEnrollment", "BOOL", kArgs0, 2, reinterpret_cast<IMP>(hook_cdpd_allow_enroll),
         &g_orig_cdpd_allow_enroll, &g_h_cdpd_allow_enroll, @"-[CDPDStateMachine shouldAllowCDPEnrollment]",
-        error);
+        &firstError);
 
     // IDSSignInController APNs stall kill.
     Class ids = objc_getClass("IDSSignInController");
     reg(ids, "signInTimeout", "d", kArgs0, 2, reinterpret_cast<IMP>(hook_ids_timeout), &g_orig_ids_timeout,
-        &g_h_ids_timeout, @"-[IDSSignInController signInTimeout]", error);
+        &g_h_ids_timeout, @"-[IDSSignInController signInTimeout]", &firstError);
     reg(ids, "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", "v",
         kArgsSignInCred, 7, reinterpret_cast<IMP>(hook_ids_cred), &g_orig_ids_cred, &g_h_ids_cred,
         @"-[IDSSignInController signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:]",
-        error);
+        &firstError);
     reg(ids, "signInUsername:onService:waitUntilRegistered:withCompletion:", "v", kArgsSignInUser, 6,
         reinterpret_cast<IMP>(hook_ids_user), &g_orig_ids_user, &g_h_ids_user,
-        @"-[IDSSignInController signInUsername:onService:waitUntilRegistered:withCompletion:]", error);
+        @"-[IDSSignInController signInUsername:onService:waitUntilRegistered:withCompletion:]", &firstError);
 
     // Find-My veto override.
     Class notifier = objc_getClass("ACDAccountNotifier");
     reg(notifier, "canRemoveAccount:inStore:error:", "BOOL", kArgsCanRemove, 5,
         reinterpret_cast<IMP>(hook_acd_can_remove), &g_orig_acd_can_remove, &g_h_acd_can_remove,
-        @"-[ACDAccountNotifier canRemoveAccount:inStore:error:]", error);
+        @"-[ACDAccountNotifier canRemoveAccount:inStore:error:]", &firstError);
 
     // Fast legacy sign-out path (class methods -> metaclass target).
     Class aaFlags = objc_getClass("AAFeatureFlags");
     if (aaFlags)
       reg(object_getClass(aaFlags), "isBetterSignOutEnabled", "BOOL", kArgs0, 2,
           reinterpret_cast<IMP>(hook_aa_better_signout), &g_orig_aa_better_signout, &g_h_aa_better_signout,
-          @"+[AAFeatureFlags isBetterSignOutEnabled]", error);
+          @"+[AAFeatureFlags isBetterSignOutEnabled]", &firstError);
     Class aauiFlags = objc_getClass("AAUIFeatureFlags");
     if (aauiFlags)
       reg(object_getClass(aauiFlags), "isSignOutRedesignEnabled", "BOOL", kArgs0, 2,
           reinterpret_cast<IMP>(hook_aaui_signout_redesign), &g_orig_aaui_signout_redesign,
-          &g_h_aaui_signout_redesign, @"+[AAUIFeatureFlags isSignOutRedesignEnabled]", error);
+          &g_h_aaui_signout_redesign, @"+[AAUIFeatureFlags isSignOutRedesignEnabled]", &firstError);
     Class aauiSO = objc_getClass("AAUISignOutController");
     reg(aauiSO, "_dataclassOptions", "@", kArgs0, 2, reinterpret_cast<IMP>(hook_aaui_so_dataclass),
-        &g_orig_aaui_so_dataclass, &g_h_aaui_so_dataclass, @"-[AAUISignOutController _dataclassOptions]", error);
+        &g_orig_aaui_so_dataclass, &g_h_aaui_so_dataclass, @"-[AAUISignOutController _dataclassOptions]",
+        &firstError);
 
     // mobileactivationd local activation state.
     Class devType = objc_getClass("DeviceType");
     reg(devType, "should_hactivate", "BOOL", kArgs0, 2, reinterpret_cast<IMP>(hook_mad_should_hactivate),
-        &g_orig_mad_should_hactivate, &g_h_mad_should_hactivate, @"-[DeviceType should_hactivate]", error);
+        &g_orig_mad_should_hactivate, &g_h_mad_should_hactivate, @"-[DeviceType should_hactivate]", &firstError);
     Class mad = objc_getClass("MobileActivationDaemon");
     reg(mad, "getActivationStateWithCompletionBlock:", "v", kArgs1Obj, 3,
         reinterpret_cast<IMP>(hook_mad_get_state), &g_orig_mad_get_state, &g_h_mad_get_state,
-        @"-[MobileActivationDaemon getActivationStateWithCompletionBlock:]", error);
-
-    return error == nullptr || *error == nil;
+        @"-[MobileActivationDaemon getActivationStateWithCompletionBlock:]", &firstError);
   }
+  if (error && firstError) *error = firstError;
+  return firstError == nil;
 }
 
 void oneios_signin_compat_reset_for_test(void) {
