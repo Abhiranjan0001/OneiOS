@@ -14,11 +14,12 @@
 //! - `bundle`: builds and ad-hoc signs the iOS `reims-graphics.bundle` with OneiOS's iOS toolchain
 //!   (`guest/System/Library/Extensions/reims-graphics.bundle`).
 //! - `bundle-mac`: builds the universal (`arm64e arm64`) macOS `reims-graphics.bundle` into
-//!   `guest-mac/System/Library/Extensions/reims-graphics.bundle/` (requires a macOS host with Xcode/macOS SDK).
+//!   `guest-mac/System/Library/Extensions/reims-graphics.bundle/` (native Xcode on macOS, or Linux cross-compile
+//!   against `MACOS_SDK` / `out/macos-sdk/` using `clang++`, Apple `ld64`, `lipo`, and `oneios_ios::sign`).
 
 use crate::build_ikernel::{
-    cargo_progress, copy_into_place, ios_allocator, logged, ndk_bin, ninja_progress, run_parallel, stage, Ctx, GpuPart,
-    Result,
+    cargo_progress, copy_into_place, ensure_macos_iogpu_tbd, ios_allocator, logged, ndk_bin, ninja_progress,
+    resolve_macos_sdk, run_parallel, stage, Ctx, GpuPart, MacCrossToolchain, Result,
 };
 use oneios_common::job;
 use sha2::{Digest, Sha256};
@@ -1371,78 +1372,231 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     Ok(vec![binary, plist_out, wire_marker])
 }
 
-/// Build the macOS universal (`arm64e arm64`) `reims-graphics.bundle` into
-/// `<out>/guest-mac/System/Library/Extensions/reims-graphics.bundle/` using reims-vgpu's
-/// macOS bundle Makefile (`Contents/MacOS/reims-graphics`, `Contents/Info.plist`, and the sealed
-/// `Contents/Resources/wire-version-<N>` marker).
-/// Requires a macOS host with the macOS SDK (`xcrun --sdk macosx`); fails cleanly on Linux.
-fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
-    if !cfg!(target_os = "macos") {
-        return Err("bundle-mac requires a macOS host with the macOS SDK (xcrun --sdk macosx)".into());
+/// Collect the compilation units for the macOS `reims-graphics.bundle` (`CORE_SRCS` + `VIDEO_SRCS` + `src/*.mm`,
+/// matching `reims-vgpu/guest/bundle/Makefile` without iOS-only hooks).
+fn mac_bundle_units(bundle_src: &Path) -> Result<Vec<BundleUnit>> {
+    let mut units: Vec<BundleUnit> = BUNDLE_CORE_CPP
+        .iter()
+        .map(|name| BundleUnit {
+            source: bundle_src.join("src").join(format!("{name}.cpp")),
+            kind: BundleUnitKind::Cpp,
+        })
+        .collect();
+    let mut mm_files = Vec::new();
+    for entry in fs::read_dir(bundle_src.join("src")).map_err(|e| format!("{}: {e}", bundle_src.display()))? {
+        let path = entry.map_err(|e| format!("{}: {e}", bundle_src.display()))?.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("mm") {
+            mm_files.push(path);
+        }
     }
-    let sdk_check = Command::new("xcrun")
-        .args(["--sdk", "macosx", "--show-sdk-path"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("bundle-mac requires xcrun --sdk macosx: {e}"))?;
-    if !sdk_check.status.success() {
-        return Err(format!(
-            "bundle-mac requires the macOS SDK (xcrun --sdk macosx failed: {})",
-            String::from_utf8_lossy(&sdk_check.stderr).trim()
-        ));
+    mm_files.sort();
+    for mm in mm_files {
+        units.push(BundleUnit { source: mm, kind: BundleUnitKind::ObjCpp });
     }
+    Ok(units)
+}
 
+/// Build the macOS universal (`arm64e arm64`) `reims-graphics.bundle` into
+/// `<out>/guest-mac/System/Library/Extensions/reims-graphics.bundle/`.
+/// Uses native Xcode `make package` on macOS and cross-compiles directly on Linux with `clang++`, Apple `ld64`,
+/// `lipo`, and `oneios_ios::sign` when a full `MacOSX*.sdk` is available (`MACOS_SDK` or `out/macos-sdk/`).
+fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     let bundle_src = rvg.join("guest/bundle");
-    let wire_hdr = fs::read_to_string(rvg.join("crates/reims-vgpu-graphics/include/reims_graphics_wire.h"))
+    let wire_inc = rvg.join("crates/reims-vgpu-graphics/include");
+    let wire_hdr = fs::read_to_string(wire_inc.join("reims_graphics_wire.h"))
         .map_err(|e| format!("read reims_graphics_wire.h: {e}"))?;
     let wire_ver = parse_rgfx_version(&wire_hdr)?;
 
-    let build_dir = ctx.cache.join("gpu/bundle-mac/build");
-    let _ = fs::remove_dir_all(&build_dir);
-    fs::create_dir_all(&build_dir).map_err(|e| format!("{}: {e}", build_dir.display()))?;
-
-    job::step("compile reims-graphics.bundle (macOS universal arm64e+arm64)");
-    logged(
-        Command::new("make")
-            .arg("-C")
-            .arg(&bundle_src)
-            .arg(format!("-j{}", ctx.jobs))
-            .arg(format!("BUILD={}", build_dir.display()))
-            .arg("PACKAGE_ARCHS=arm64e arm64")
-            .arg("package"),
-        &ctx.cache.join("logs/gpu-bundle-mac.log"),
-        "make package (reims-graphics.bundle macOS)",
-        |_| {},
-    )?;
-
-    let built_bundle = build_dir.join("package/reims-graphics.bundle");
-    let built_bin = built_bundle.join("Contents/MacOS/reims-graphics");
-    let built_plist = built_bundle.join("Contents/Info.plist");
-    if !built_bin.is_file() || !built_plist.is_file() {
-        return Err(format!(
-            "reims-vgpu macOS bundle build did not produce Contents/MacOS/reims-graphics and Contents/Info.plist under {}",
-            built_bundle.display()
-        ));
-    }
-
     let out_bundle = ctx.out.join("guest-mac/System/Library/Extensions/reims-graphics.bundle");
-    let _ = fs::remove_dir_all(&out_bundle);
     let out_bin = out_bundle.join("Contents/MacOS/reims-graphics");
     let out_plist = out_bundle.join("Contents/Info.plist");
     let wire_marker = out_bundle.join("Contents/Resources").join(format!("wire-version-{wire_ver}"));
-    fs::create_dir_all(wire_marker.parent().expect("wire marker parent"))
-        .map_err(|e| format!("{}: {e}", wire_marker.display()))?;
-    copy_into_place(&built_bin, &out_bin, 0o755)?;
-    copy_into_place(&built_plist, &out_plist, 0o644)?;
-    fs::write(&wire_marker, b"").map_err(|e| format!("{}: {e}", wire_marker.display()))?;
 
-    logged(
-        Command::new("codesign").args(["--force", "--sign", "-"]).arg(&out_bundle),
-        &ctx.cache.join("logs/gpu-bundle-mac-sign.log"),
-        "codesign (reims-graphics macOS)",
-        |_| {},
-    )?;
+    if cfg!(target_os = "macos") {
+        let _ = resolve_macos_sdk(&ctx.root)?;
+        let build_dir = ctx.cache.join("gpu/bundle-mac/build");
+        let _ = fs::remove_dir_all(&build_dir);
+        fs::create_dir_all(&build_dir).map_err(|e| format!("{}: {e}", build_dir.display()))?;
+
+        job::step("compile reims-graphics.bundle (macOS universal arm64e+arm64)");
+        logged(
+            Command::new("make")
+                .arg("-C")
+                .arg(&bundle_src)
+                .arg(format!("-j{}", ctx.jobs))
+                .arg(format!("BUILD={}", build_dir.display()))
+                .arg("PACKAGE_ARCHS=arm64e arm64")
+                .arg("package"),
+            &ctx.cache.join("logs/gpu-bundle-mac.log"),
+            "make package (reims-graphics.bundle macOS)",
+            |_| {},
+        )?;
+
+        let built_bundle = build_dir.join("package/reims-graphics.bundle");
+        let built_bin = built_bundle.join("Contents/MacOS/reims-graphics");
+        let built_plist = built_bundle.join("Contents/Info.plist");
+        if !built_bin.is_file() || !built_plist.is_file() {
+            return Err(format!(
+                "reims-vgpu macOS bundle build did not produce Contents/MacOS/reims-graphics and Contents/Info.plist under {}",
+                built_bundle.display()
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&out_bundle);
+        fs::create_dir_all(wire_marker.parent().expect("wire marker parent"))
+            .map_err(|e| format!("{}: {e}", wire_marker.display()))?;
+        copy_into_place(&built_bin, &out_bin, 0o755)?;
+        copy_into_place(&built_plist, &out_plist, 0o644)?;
+        fs::write(&wire_marker, b"").map_err(|e| format!("{}: {e}", wire_marker.display()))?;
+
+        logged(
+            Command::new("codesign").args(["--force", "--sign", "-"]).arg(&out_bundle),
+            &ctx.cache.join("logs/gpu-bundle-mac-sign.log"),
+            "codesign (reims-graphics macOS)",
+            |_| {},
+        )?;
+        let _ = fs::remove_dir_all(&build_dir);
+        return Ok(vec![out_bin, out_plist, wire_marker]);
+    }
+
+    // Linux cross-compile path: compile arm64e + arm64 thin slices against MacOSX.sdk, sign each slice ad hoc,
+    // and combine into a universal Mach-O with cctools lipo.
+    let mac_sdk = resolve_macos_sdk(&ctx.root)?;
+    let tc = MacCrossToolchain::load(&ctx.root, mac_sdk)?;
+    let cache_dir = ctx.cache.join("gpu/bundle-mac");
+    let priv_fw = ensure_macos_iogpu_tbd(&cache_dir, &tc.sdk)?;
+
+    let plist_raw = fs::read_to_string(bundle_src.join("Info.plist"))
+        .map_err(|e| format!("read {}: {e}", bundle_src.join("Info.plist").display()))?;
+    let bundle_id = parse_bundle_id(&plist_raw, "org.reims.graphics");
+    let units = mac_bundle_units(&bundle_src)?;
+    let src_inc = bundle_src.join("src");
+    let sdk_compat_hdr = src_inc.join("RgfxSdkCompat.h");
+    let sdk_compat = sdk_compat_hdr.is_file().then_some(sdk_compat_hdr.as_path());
+
+    let build_dir = cache_dir.join("build-linux");
+    let _ = fs::remove_dir_all(&build_dir);
+    fs::create_dir_all(&build_dir).map_err(|e| format!("{}: {e}", build_dir.display()))?;
+
+    let mut slice_bins = Vec::new();
+    for arch in ["arm64e", "arm64"] {
+        let target = format!("{arch}-apple-macos11.0");
+        let obj_dir = build_dir.join(format!("obj-{arch}"));
+        fs::create_dir_all(&obj_dir).map_err(|e| format!("{}: {e}", obj_dir.display()))?;
+
+        job::step(&format!("cross-compile reims-graphics.bundle (macOS {arch})"));
+        let progress = job::Progress::new(&format!("reims-graphics macOS {arch}"), "objects", units.len() as u64);
+        let compile_res = run_parallel(&units, ctx.jobs, |unit| {
+            let stem = unit
+                .source
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| format!("non-UTF-8 source name {}", unit.source.display()))?;
+            let obj = obj_dir.join(format!("{stem}.o"));
+            let log = obj_dir.join(format!("{stem}.log"));
+            let mut cmd = Command::new(&tc.clangxx);
+            cmd.current_dir(&ctx.root)
+                .args(["-target", &target])
+                .arg("-isysroot")
+                .arg(&tc.sdk)
+                .args([
+                    "-mmacosx-version-min=11.0",
+                    "-std=c++17",
+                    "-Os",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-unused-parameter",
+                    "-ferror-limit=0",
+                    "-Qunused-arguments",
+                ])
+                .arg("-I")
+                .arg(&src_inc)
+                .arg("-I")
+                .arg(&wire_inc);
+            if unit.kind == BundleUnitKind::ObjCpp {
+                cmd.args([
+                    "-fobjc-arc",
+                    "-Wno-unguarded-availability-new",
+                    "-Wno-deprecated-declarations",
+                    "-Wno-objc-protocol-method-implementation",
+                    "-Wno-protocol",
+                    "-Wno-incomplete-implementation",
+                    "-Wno-objc-protocol-property-synthesis",
+                ]);
+                if let Some(compat) = sdk_compat {
+                    cmd.arg("-include").arg(compat);
+                }
+            }
+            cmd.arg("-c").arg(&unit.source).arg("-o").arg(&obj);
+            logged(&mut cmd, &log, &format!("clang++ macOS {arch} ({stem})"), |_| {})?;
+            progress.add(1);
+            Ok(())
+        });
+        if compile_res.is_ok() {
+            progress.finish();
+        }
+        compile_res?;
+
+        let objects: Vec<PathBuf> = units
+            .iter()
+            .map(|u| obj_dir.join(format!("{}.o", u.source.file_stem().and_then(|s| s.to_str()).unwrap())))
+            .collect();
+        let slice_bin = build_dir.join(format!("reims-graphics-{arch}.bundle"));
+        let mut link = Command::new(&tc.clangxx);
+        link.current_dir(&ctx.root)
+            .args(["-target", &target])
+            .arg("-isysroot")
+            .arg(&tc.sdk)
+            .arg("-mmacosx-version-min=11.0");
+        tc.apply_link_args(&mut link);
+        if arch == "arm64e" {
+            link.arg("-Wl,-objc_stubs_small");
+        }
+        link.args([
+            "-fobjc-arc",
+            "-bundle",
+            "-undefined",
+            "dynamic_lookup",
+            "-framework",
+            "Metal",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "IOKit",
+            "-framework",
+            "IOSurface",
+            "-F",
+        ])
+        .arg(&priv_fw)
+        .args(["-framework", "IOGPU"])
+        .args(&objects)
+        .arg("-o")
+        .arg(&slice_bin);
+        logged(
+            &mut link,
+            &ctx.cache.join(format!("logs/gpu-bundle-mac-link-{arch}.log")),
+            &format!("ld64 link reims-graphics macOS ({arch})"),
+            |_| {},
+        )?;
+
+        let slice_str = slice_bin.to_str().ok_or_else(|| format!("{}: non-UTF-8 path", slice_bin.display()))?;
+        let signed = oneios_ios::sign::sign(slice_str, &bundle_id, None, &tc.allocate)
+            .map_err(|e| format!("sign reims-graphics macOS ({arch}): {e:#}"))?;
+        println!("build ikernel: macOS gpu bundle {arch} signed: {}", signed.line());
+        slice_bins.push(slice_bin);
+    }
+
+    let _ = fs::remove_dir_all(&out_bundle);
+    fs::create_dir_all(out_bin.parent().expect("Contents/MacOS")).map_err(|e| format!("{}: {e}", out_bin.display()))?;
+    fs::create_dir_all(wire_marker.parent().expect("Contents/Resources"))
+        .map_err(|e| format!("{}: {e}", wire_marker.display()))?;
+
+    let mut lipo = Command::new(&tc.lipo);
+    lipo.arg("-create").args(&slice_bins).arg("-output").arg(&out_bin);
+    logged(&mut lipo, &ctx.cache.join("logs/gpu-bundle-mac-lipo.log"), "lipo (reims-graphics macOS)", |_| {})?;
+    copy_into_place(&bundle_src.join("Info.plist"), &out_plist, 0o644)?;
+    fs::write(&wire_marker, b"").map_err(|e| format!("{}: {e}", wire_marker.display()))?;
     let _ = fs::remove_dir_all(&build_dir);
 
     Ok(vec![out_bin, out_plist, wire_marker])
@@ -1566,7 +1720,7 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     if parts.contains(&GpuPart::Bundle) {
         outputs.extend(build_bundle(ctx, &idroid_src, &dirs["reims-vgpu"])?);
     }
-    if parts.contains(&GpuPart::BundleMac) {
+    if parts.contains(&GpuPart::BundleMac) || (ctx.gpu_parts.is_empty() && resolve_macos_sdk(&ctx.root).is_ok()) {
         outputs.extend(build_bundle_mac(ctx, &dirs["reims-vgpu"])?);
     }
     if parts.contains(&GpuPart::NativeMetal) {
