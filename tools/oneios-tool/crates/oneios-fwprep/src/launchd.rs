@@ -11,6 +11,7 @@ use crate::flags::FlagSet;
 use crate::plistx::{b, dict, marshal_binary, marshal_xml_indent, s, str_field, strs, unmarshal};
 use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
 
+mod oneios_daemons;
 mod store_events;
 
 const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v32\n";
@@ -888,6 +889,9 @@ fn own_jobs(root: &Path, daemons: &mut Dictionary) -> bool {
     let installer = installer_job();
     let mut changed = daemons.get(INSTALLER_JOB_KEY) != Some(&installer);
     daemons.insert(INSTALLER_JOB_KEY.into(), installer);
+    // OneiOS's own loopback daemons: the Anisette/ADI provider (default-on, by
+    // staged-binary presence) and the mandatory SAP/Mescal signer.
+    changed |= oneios_daemons::ensure(root, daemons);
     let old_dns_job = daemons.get(DNS_JOB_KEY).cloned();
     let Some(services) = daemons
         .get_mut(MDNS_JOB_KEY)
