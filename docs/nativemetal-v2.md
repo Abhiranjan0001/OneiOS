@@ -1260,3 +1260,10 @@ trail.
   1.4 s in 10 s with a 12.8 ms longest (4.8 s, 17.5 ms). Portrait Notification Centre drags 119/119/120 fps with no
   frame over 17 ms (110/114/118), landscape drags 106/115/116, flings 106-118; 0 errors, 0 host refusals, 0 GPU
   faults. The landscape Home Screen and a landscape edge swipe draw as before.
+- V2 patch 0060 (2026-12-25, booted on the Tab S9, p60 and p60b): in the compositor, Private UBWC render targets
+  with no CPU view of 8 MiB and up get a 32 MiB BO and take any idle one up to it. p59's remaining misses were these
+  (an 8-16 MiB request found only 32 MiB idle ones, or a growing sheet outgrew every idle one). backboardd's pool
+  hits/misses 484/131 (377/170), buffers of 1 MiB or more about 131-134 a session (193). p60b: portrait drags
+  114/118/114 fps and flings 120, landscape drags 110/118/116 and flings 120/116/114; 0 errors, 0 refusals, 0 GPU
+  faults. p60's landscape flings (78/34/47, 5-11 frames each) did not repeat in p60b: noise of the scripted fling.
+  The landscape Today View's full-screen blur, drawn into reused 32 MiB textures, draws clean.

@@ -1,0 +1,78 @@
+From 127a883db1ae7cb2157256e7a45c993ac8ea44fb Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 25 Dec 2026 05:50:00 +0530
+Subject: [PATCH] metal: large no-CPU UBWC render targets in the compositor
+ share one size
+
+The texture pool's miss log on the Tab S9 (p59): the misses left were
+backboardd's 64-bit UBWC render targets with no CPU view, 8-32 MiB, where an
+8-16 MiB request found only 32 MiB idle textures or a growing sheet outgrew
+every idle one. In the compositor those of 8 MiB and up now get a BO of the
+pool's single-texture cap (32 MiB) and take any idle one up to it (a request that
+divides the cap exactly keeps its class). Off with NM_V2_TEX_POOL_CLASSES=0.
+---
+ .../NativeAdrenoMetalV2.mm                    | 27 ++++++++++++++++---
+ 1 file changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 01af4f2..09e7376 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3004,6 +3004,21 @@ static inline uint64_t nm_v2_tex_pool_class_bytes(uint64_t bytes) {
+ static inline uint64_t nm_v2_tex_pool_alloc_bytes(BOOL poolEligible, uint64_t bytes) {
+     return (poolEligible && nm_v2_tex_pool_classes_on()) ? nm_v2_tex_pool_class_bytes(bytes) : bytes;
+ }
++// OneiOS 0060: the compositor's large Private UBWC render targets with no CPU view (8 MiB and up: backdrops and
++// sheets, 64 bits a pixel on the Tab S9) all get a BO of the pool's single-texture cap, so any idle one serves any
++// of them (0059's miss log, p59: an 8-16 MiB request found only 32 MiB idle, or a growing sheet outgrew every idle
++// one). A request that divides the cap exactly keeps its class (a whole multiple would read as an array). Their
++// flag init and colour clear run on the GPU for the texture's own layout.
++static constexpr uint64_t kNMV2TexPoolCapClassMinBytes = 8ULL * 1024ULL * 1024ULL;
++static inline BOOL nm_v2_tex_pool_cap_class(uint64_t bytes) {
++    const uint64_t cap = nm_v2_owned_tex_pool_max_single_bytes();
++    return nm_v2_tex_pool_classes_on() && bytes >= kNMV2TexPoolCapClassMinBytes && bytes <= cap &&
++           (cap % bytes) != 0ULL;
++}
++static inline uint64_t nm_v2_tex_pool_ubwc_alloc_bytes(BOOL poolEligible, BOOL noCpuMap, uint64_t bytes) {
++    if (poolEligible && noCpuMap && nm_v2_tex_pool_cap_class(bytes)) return nm_v2_owned_tex_pool_max_single_bytes();
++    return nm_v2_tex_pool_alloc_bytes(poolEligible, bytes);
++}
+ static inline size_t nm_v2_owned_tex_pool_max_count(void) {
+     if (nm_v2_is_window_server_proc() && nm_v2_is_xlarge_uma_macos()) return 128u;
+ #if !TARGET_OS_OSX
+@@ -6197,8 +6212,12 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+                 ? std::min<uint64_t>((allocBytes <= (UINT64_MAX / 2ULL)) ? (allocBytes * 2ULL) : UINT64_MAX,
+                                      nm_v2_owned_tex_pool_max_single_bytes())
+                 : 0ULL;
+-            const uint64_t maxTakeBytes =
+-                std::max<uint64_t>(std::max<uint64_t>(maxBucketBytes, classBytes), growBytes);
++            const uint64_t capTakeBytes = (layout == NM_LAYOUT_UBWC_4 && !requireCpuPtr &&
++                                           nm_v2_tex_pool_cap_class(allocBytes))
++                ? nm_v2_owned_tex_pool_max_single_bytes()
++                : 0ULL;
++            const uint64_t maxTakeBytes = std::max<uint64_t>(
++                std::max<uint64_t>(std::max<uint64_t>(maxBucketBytes, classBytes), growBytes), capTakeBytes);
+             auto bestIt = pool.end();
+             uint64_t bestBytes = UINT64_MAX;
+             BOOL bestSameLayout = NO;
+@@ -41222,7 +41241,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         }
+         if (!gotBo) {
+             poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+-            if (nm_v2_resource_alloc_ex(st->_dev, NM_RES_TEXTURE_2D, nm_v2_tex_pool_alloc_bytes(poolEligible, ubwc.total_bo_bytes), 4096,
++            if (nm_v2_resource_alloc_ex(st->_dev, NM_RES_TEXTURE_2D, nm_v2_tex_pool_ubwc_alloc_bytes(poolEligible, ubwcNoCpuMap, ubwc.total_bo_bytes), 4096,
+                                         fmt, NM_LAYOUT_UBWC_4,
+                                         (uint32_t)desc.width, (uint32_t)desc.height,
+                                         ubwc.pixel_pitch, 0, ubwcGpuMask, nullptr, &info) == NM_V2_OK) {
+@@ -41231,7 +41250,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                 [st _reclaimGpuMemoryForAllocFailure];
+                 poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+                 info = NmV2ResourceInfo{};
+-                if (nm_v2_resource_alloc_ex(st->_dev, NM_RES_TEXTURE_2D, nm_v2_tex_pool_alloc_bytes(poolEligible, ubwc.total_bo_bytes), 4096,
++                if (nm_v2_resource_alloc_ex(st->_dev, NM_RES_TEXTURE_2D, nm_v2_tex_pool_ubwc_alloc_bytes(poolEligible, ubwcNoCpuMap, ubwc.total_bo_bytes), 4096,
+                                             fmt, NM_LAYOUT_UBWC_4,
+                                             (uint32_t)desc.width, (uint32_t)desc.height,
+                                             ubwc.pixel_pitch, 0, ubwcGpuMask, nullptr, &info) == NM_V2_OK) {
+-- 
+2.53.0
+

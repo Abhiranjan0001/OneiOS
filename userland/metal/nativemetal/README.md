@@ -225,6 +225,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    size (under the 32 MiB single-texture cap), Private UBWC ones too but never a whole multiple of the layout. The
    0058 miss log (p58) showed backboardd's misses were RGBA16Float UBWC render targets growing every frame while a
    sheet opens, with the pool a third full. Off with `NM_V2_TEX_POOL_CLASSES=0`.
+60. `0060-tex-pool-cap-class.patch`: in the compositor, Private UBWC render targets with no CPU view of 8 MiB and up
+   get a BO of the pool's single-texture cap (32 MiB) and take any idle one up to it (a request that divides the
+   cap exactly keeps its class). p59's misses were these: an 8-16 MiB request found only 32 MiB idle textures, or a
+   growing sheet outgrew every idle one. Off with `NM_V2_TEX_POOL_CLASSES=0`.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
