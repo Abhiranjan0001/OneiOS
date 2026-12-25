@@ -36,23 +36,30 @@ Nothing of Apple's is in this archive: the four files the SAP engine loads (Core
 CoreFP.icxs) are fetched by the phone from Apple's own update package and verified against their pinned sizes
 and SHA-256 (oneios-tool sapd kit-fetch).
 
-sapd-ios                 OneiOS's tools/sapd (MIT), a Rust port of ipatool v2.7.0's SAP engine. It links
-                         Unicorn 2.1.4 statically (GPL-2.0 for Unicorn's own code), so this binary is
-                         distributed under GPL-2.0; that is why the kit is not part of the MIT runtime package.
+sapd-ios                 OneiOS's tools/sapd (MIT / GPL-3.0-or-later), a Rust port of ipatool v2.7.0's SAP
+                         engine with UniXNU/AppleAuthStore's Absinthe/NAC engine (MPL-2.0) and tiann/iauth's
+                         per-device NAC identity / IPSW locator (GPL-3.0-or-later). It links Unicorn 2.1.4
+                         statically (GPL-2.0 for Unicorn's own code), so this binary is distributed under
+                         GPL; that is why the kit is not part of the MIT runtime package.
+oneios-anisetted         OneiOS's userland/anisette (MIT, with fpdec MPL-2.0), vendored and adapted from
+                         UniXNU/AppleAuthStore@ceacc01; links apple-auth v0.1.3 (MIT) and MbedTLS 3.6.2
+                         (Apache-2.0 OR GPL-2.0-or-later).
 lib/libhakios-mescal.dylib, lib/libhakios-store.dylib
                          built from oosexgang/hakios-xnu-kernel components/apple-id/src (MIT for hakios's own
                          work; APSL-2.0 where it extends XNU) with OneiOS's compile-time fixes.
 lib/liboneios-fairplay.dylib
                          OneiOS's tools/sapd/fairplay_serve.c (MIT).
 lib/liboneios-appleid.dylib, lib/liboneios-activation.dylib, lib/liboneios-location.dylib
-                         OneiOS's tools/sapd/compat (BSD-2-Clause-Patent), ported from
-                         brunostjohn/ios-on-switch-lmao 9f681c3358.
+                         OneiOS's tools/sapd/compat (BSD-2-Clause-Patent, ported from
+                         brunostjohn/ios-on-switch-lmao 9f681c3358; AuthKit Anisette relay and FairPlay guards
+                         MIT from UniXNU/AppleAuthStore@ceacc01; iOS-27 sign-in/sign-out hooks in
+                         OneiOSSignInCompat.mm GPL-3.0-or-later from tiann/iauth@88c16e9).
 oneios-init, oneios-oslog
                          OneiOS's userland/helpers (MIT).
 NOTICE                   this file.
 
-Sources: https://github.com/akshaynexus/OneiOS (tools/sapd, userland/helpers) and the pinned references in
-docs/references.md.
+Sources: https://github.com/akshaynexus/OneiOS (tools/sapd, userland/anisette, userland/helpers) and the pinned
+references in docs/references.md.
 ";
 
 #[derive(Debug, Parser)]
@@ -327,6 +334,13 @@ fn execute(root: &Path, options: Options) -> Result<()> {
                 .chain([text(&directory)])
                 .collect::<Vec<_>>();
             run_builder(root, jobs, "build guest sapd", &args)?;
+            let anisette_args = [
+                "guest".to_owned(),
+                "anisette".to_owned(),
+                "--out".to_owned(),
+                text(&directory.join(kit::ANISETTE_DAEMON)),
+            ];
+            run_builder(root, jobs, "build guest anisette", &anisette_args)?;
             directory
         }
     };

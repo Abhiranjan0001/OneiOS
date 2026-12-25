@@ -75,6 +75,12 @@ pub struct Options {
     self_test_patch: Option<PathBuf>,
 }
 
+impl Options {
+    pub fn with_out(out: Option<PathBuf>) -> Self {
+        Self { out, cache_dir: None, pagesize: 16384, no_sign: false, self_test_patch: None }
+    }
+}
+
 struct Tooling {
     ar: PathBuf,
     ranlib: PathBuf,

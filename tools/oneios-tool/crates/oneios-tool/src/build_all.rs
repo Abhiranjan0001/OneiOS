@@ -111,6 +111,9 @@ struct Options {
     /// Omit the local FairPlay/CoreFP kit and image patch.
     #[arg(long)]
     no_fairplay: bool,
+    /// Omit the on-device Anisette/ADI provider oneios-anisetted (+ fpdec).
+    #[arg(long)]
+    no_anisette: bool,
     /// Metal runtime backend for xnuhost (default: UniXNU/NativeMetal).
     #[arg(long, default_value = "nativemetal", value_parser = ["nativemetal", "rt", "624bab3"], conflicts_with_all = ["metal_rt", "no_metal_rt"])]
     metal_runtime: String,
@@ -267,6 +270,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
     }
     if plan.options.no_fairplay {
         guest_args.push("--no-fairplay".into());
+    }
+    if plan.options.no_anisette {
+        guest_args.push("--no-anisette".into());
     }
     match plan.options.resolved_metal_runtime() {
         "624bab3" => guest_args.push("--no-metal-rt".into()),
@@ -622,7 +628,7 @@ fn input_stamp(plan: &Plan) -> PathBuf {
 }
 
 fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
-    let files = [
+    let mut files = vec![
         plan.kernel_kc.clone(),
         plan.guest.join("NativeAdrenoMetal.build.json"),
         plan.guest.join("camera/H9ISP.mediacapture"),
@@ -634,6 +640,12 @@ fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
         Path::new("out/sapd/lib/liboneios-fairplay.dylib").to_path_buf(),
         plan.profile.clone(),
     ];
+    if !plan.options.no_anisette && !plan.options.no_sapd {
+        let anisetted = root.join("out/sapd").join(oneios_sapd::ANISETTE_DAEMON);
+        if anisetted.is_file() {
+            files.push(anisetted);
+        }
+    }
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     for path in files {
@@ -876,6 +888,7 @@ mod tests {
         assert!(!options.no_sapd);
         assert!(!options.no_kit);
         assert!(!options.no_fairplay);
+        assert!(!options.no_anisette);
         assert!(!options.no_metal_rt);
     }
 
@@ -908,6 +921,7 @@ mod tests {
                 "--no-sapd",
                 "--no-kit",
                 "--no-fairplay",
+                "--no-anisette",
                 "--no-metal-rt",
             ])
             .unwrap();
@@ -918,7 +932,7 @@ mod tests {
             assert_eq!(options.jobs, Some(3));
             assert!(options.no_fetch && options.no_package && options.no_image);
             assert!(options.no_pack && options.no_camera && options.no_sapd);
-            assert!(options.no_kit && options.no_fairplay && options.no_metal_rt);
+            assert!(options.no_kit && options.no_fairplay && options.no_anisette && options.no_metal_rt);
         }
         assert!(parse(&["--profile", "24C999"]).is_err());
         assert!(parse(&["--jobs", "0"]).is_err());
@@ -1099,11 +1113,13 @@ mod tests {
 
     #[test]
     fn component_opt_outs_reach_guest_package_and_image() {
-        let options = parse(&["--no-camera", "--no-sapd", "--no-fairplay", "--no-metal-rt", "--no-pack"]).unwrap();
+        let options =
+            parse(&["--no-camera", "--no-sapd", "--no-fairplay", "--no-anisette", "--no-metal-rt", "--no-pack"])
+                .unwrap();
         let plan = Plan::new(Path::new("/repo"), options);
         assert_eq!(plan.guest, Path::new("/repo/out/guest-24B156-legacy"));
         let lanes = build_lanes(&plan, 4);
-        for flag in ["--no-camera", "--no-sapd", "--no-fairplay", "--no-metal-rt"] {
+        for flag in ["--no-camera", "--no-sapd", "--no-fairplay", "--no-anisette", "--no-metal-rt"] {
             assert!(lanes[1].args.contains(&flag.into()));
         }
         assert!(lanes[3].remove_env.contains(&"CAMERA_DIR"));
@@ -1161,6 +1177,13 @@ mod tests {
         assert_ne!(input_fingerprint(&plan, &root).unwrap(), first);
         fs::write(&plan.kernel_kc, b"same".to_vec()).unwrap();
         assert_eq!(input_fingerprint(&plan, &root).unwrap(), first);
+        // Optional on-device Anisette provider is tracked when staged into out/sapd.
+        let anisetted = root.join("out/sapd").join(oneios_sapd::ANISETTE_DAEMON);
+        fs::write(&anisetted, b"v1".to_vec()).unwrap();
+        let with_ani = input_fingerprint(&plan, &root).unwrap();
+        assert_ne!(with_ani, first);
+        fs::write(&anisetted, b"v2".to_vec()).unwrap();
+        assert_ne!(input_fingerprint(&plan, &root).unwrap(), with_ani);
         let _ = fs::remove_dir_all(root);
     }
 

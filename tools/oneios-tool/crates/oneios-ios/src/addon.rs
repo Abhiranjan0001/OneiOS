@@ -359,7 +359,14 @@ pub fn check_release(stage: &Path, source: &Path) -> Result<()> {
         let record = (|| -> Result<serde_json::Value> {
             Ok(serde_json::from_slice(&fs::read(dir.join("xnu.macho.build.json"))?)?)
         })();
-        for patch in ["0118-fairplayiokit.patch", "0124-sapd-dyld-inject.patch"] {
+        for patch in [
+            "0118-fairplayiokit.patch",
+            "0124-sapd-dyld-inject.patch",
+            "0136-auth-store-amfi-inject.patch",
+            "0137-csops-entitlements-teamid.patch",
+            "0138-fairplay-pager.patch",
+            "0139-vm-apple-protect-decrypt-err.patch",
+        ] {
             let path = format!("kernel/patches/oneios-hosted/{patch}");
             let result = (|| -> Result<()> {
                 let ledger = record.as_ref().map_err(|e| anyhow!("invalid kernel record: {e:#}"))?;
@@ -588,16 +595,23 @@ mod tests {
         let patches = source.join("kernel/patches/oneios-hosted");
         fs::create_dir_all(&patches).unwrap();
         fs::create_dir_all(&secondary).unwrap();
-        let records: Vec<_> = ["0118-fairplayiokit.patch", "0124-sapd-dyld-inject.patch"]
-            .into_iter()
-            .map(|name| {
-                fs::write(patches.join(name), name).unwrap();
-                serde_json::json!({
-                    "path": format!("kernel/patches/oneios-hosted/{name}"),
-                    "sha256": format!("{:x}", sha2::Sha256::digest(name.as_bytes())),
-                })
+        let records: Vec<_> = [
+            "0118-fairplayiokit.patch",
+            "0124-sapd-dyld-inject.patch",
+            "0136-auth-store-amfi-inject.patch",
+            "0137-csops-entitlements-teamid.patch",
+            "0138-fairplay-pager.patch",
+            "0139-vm-apple-protect-decrypt-err.patch",
+        ]
+        .into_iter()
+        .map(|name| {
+            fs::write(patches.join(name), name).unwrap();
+            serde_json::json!({
+                "path": format!("kernel/patches/oneios-hosted/{name}"),
+                "sha256": format!("{:x}", sha2::Sha256::digest(name.as_bytes())),
             })
-            .collect();
+        })
+        .collect();
         let files: Vec<_> = COMPAT_DYLIBS
             .into_iter()
             .chain([FAIRPLAY_COMPAT_DYLIB])
