@@ -41,7 +41,6 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -1135,7 +1134,7 @@ fn read_android_getprop() -> String {
     if !cfg!(target_os = "android") {
         return String::new();
     }
-    Command::new("getprop")
+    super::supervisor::worker_command("getprop")
         .output()
         .ok()
         .filter(|o| o.status.success())

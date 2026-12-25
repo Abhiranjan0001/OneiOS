@@ -34,7 +34,6 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
@@ -1390,7 +1389,7 @@ fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin)
+    let out = super::supervisor::worker_command(bin)
         .env("PATH", "/system/bin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin")
         .args(args)
         .output()
@@ -1399,7 +1398,7 @@ fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
 }
 
 pub(super) fn run_ip(args: &[String]) -> bool {
-    Command::new("ip")
+    super::supervisor::worker_command("ip")
         .env("PATH", "/system/bin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin")
         .args(args)
         .output()
@@ -1908,8 +1907,10 @@ fn discover_cellular_link(pdn: Option<&PdnDns<'_>>) -> (Option<InterfaceLink>, C
 /// documented "nothing to remove" responses are success; do not turn I/O/permission errors
 /// into a published, but unreachable, cellular network.
 fn run_v4_plan_op(cmd: &[String]) -> bool {
-    let out =
-        Command::new("ip").env("PATH", "/system/bin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin").args(cmd).output();
+    let out = super::supervisor::worker_command("ip")
+        .env("PATH", "/system/bin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin")
+        .args(cmd)
+        .output();
     let (status, errno) = match out {
         Ok(out) => {
             if out.status.success() {

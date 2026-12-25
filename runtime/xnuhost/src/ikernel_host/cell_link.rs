@@ -11,7 +11,7 @@
 //! the takeover uplink (`net_uplink.rs`) to replan its routes and DNS. The return deactivates that call and takes the
 //! address back.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -73,7 +73,7 @@ impl CellLink {
         // Registering callbacks would replace One UI's own. Stay off unless both Android processes are gone.
         let exclusive = cfg!(target_os = "android")
             && ["system_server", "com.android.phone"].into_iter().all(|name| {
-                Command::new("pidof")
+                super::supervisor::worker_command("pidof")
                     .arg(name)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -85,7 +85,7 @@ impl CellLink {
             return None;
         }
 
-        let sim_states = Command::new("getprop")
+        let sim_states = super::supervisor::worker_command("getprop")
             .arg("gsm.sim.state")
             .output()
             .ok()
