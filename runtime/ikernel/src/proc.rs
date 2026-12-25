@@ -947,19 +947,49 @@ fn classify_service_dylibs(
         if compat_on {
             if matches!(
                 leaf,
+                // AuthKit / CoreADI / Apple Account / Setup / Family Sharing (hosted 0124 + 0136 parity)
                 b"akd"
                     | b"adid"
                     | b"accountsd"
                     | b"appleaccountd"
-                    | b"appstored"
-                    | b"itunesstored"
-                    | b"amsaccountsd"
-                    | b"AppStore"
+                    | b"Preferences"
+                    | b"Family"
+                    | b"Setup"
+                    | b"PurpleBuddy"
+                    | b"ind"
+                    | b"familycircled"
+                    // iCloud / Keychain Sync / APNs / IDS (hosted 0136 parity)
                     | b"cdpd"
                     | b"cloudd"
+                    | b"bird"
+                    | b"cloudphotod"
+                    | b"photolibraryd"
+                    | b"dataaccessd"
+                    | b"calaccessd"
+                    | b"com.apple.sbd"
+                    | b"ProtectedCloudKeySyncing"
+                    | b"ckdiscretionaryd"
+                    | b"fileproviderd"
                     | b"apsd"
                     | b"identityservicesd"
-                    | b"Preferences"
+                    // App Store / StoreKit / AMS / FairPlay installd / Passwords (hosted 0124 + 0136 parity)
+                    | b"appstored"
+                    | b"itunesstored"
+                    | b"itunescloudd"
+                    | b"amsaccountsd"
+                    | b"amsengagementd"
+                    | b"storekitd"
+                    | b"AppStore"
+                    | b"Stocks"
+                    | b"StocksWidget"
+                    | b"installd"
+                    | b"installcoordinationd"
+                    | b"amsondevicestoraged"
+                    | b"adprivacyd"
+                    | b"absd"
+                    | b"passd"
+                    | b"nehelper"
+                    | b"Passwords"
             ) && avail.appleid
             {
                 out[n] = kAppleIdDylibPath.to_bytes();
@@ -5362,21 +5392,41 @@ pub(crate) mod tests {
             assert!(!wants_store_download_env(path, true, true, false));
         }
 
-        // AuthKit, CoreADI, iCloud/APNs and sign-in compat daemons get only liboneios-appleid.dylib and never
-        // ONEIOS_STORE_DOWNLOAD=1.
+        // AuthKit, CoreADI, iCloud/APNs, Setup, installd, and sign-in compat daemons (hosted 0136 parity)
+        // get only liboneios-appleid.dylib and never ONEIOS_STORE_DOWNLOAD=1.
         for path in [
             b"/System/Library/PrivateFrameworks/AuthKit.framework/akd".as_slice(),
             b"/usr/libexec/adid",
             b"/System/Library/PrivateFrameworks/AppleAccount.framework/Support/appleaccountd",
             b"/System/Library/PrivateFrameworks/CoreCDP.framework/Support/cdpd",
             b"/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd",
+            b"/System/Library/PrivateFrameworks/CloudDocsDaemon.framework/Support/bird",
+            b"/System/Library/PrivateFrameworks/CloudPhotoLibrary.framework/Support/cloudphotod",
+            b"/System/Library/PrivateFrameworks/ProtectedCloudStorage.framework/Helpers/ProtectedCloudKeySyncing",
             b"/System/Library/PrivateFrameworks/ApplePushService.framework/apsd",
             b"/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd",
             b"/Applications/Preferences.app/Preferences",
+            b"/Applications/Setup.app/Setup",
+            b"/Applications/Passwords.app/Passwords",
+            b"/usr/libexec/installd",
+            b"/usr/libexec/installcoordinationd",
+            b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsengagementd",
+            b"/usr/libexec/absd",
+            b"/System/Library/PrivateFrameworks/PassKitCore.framework/passd",
         ] {
             assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 1);
             assert_eq!(slots[0], kAppleIdDylibPath.to_bytes());
             assert!(!wants_store_download_env(path, true, true, true));
+        }
+        // storekitd, itunescloudd, and Stocks get both Mescal and AppleID shims.
+        for path in [
+            b"/System/Library/Frameworks/StoreKit.framework/Support/storekitd".as_slice(),
+            b"/System/Library/PrivateFrameworks/iTunesCloud.framework/Support/itunescloudd",
+            b"/Applications/Stocks.app/Stocks",
+        ] {
+            assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 2);
+            assert_eq!(slots[0], kMescalDylibPath.to_bytes());
+            assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
         }
 
         // mobileactivationd gets both activation + appleid (for sign-in/local-activation hooks);
