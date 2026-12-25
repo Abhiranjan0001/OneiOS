@@ -5378,6 +5378,8 @@ now falls back to looking at the two names every 250 ms, with inotify's rule kep
 taken, only one made after the watch started (a new inode or change time). Proof line:
 `ikernel: no inotify for ... (Too many open files ...): looking for the battery and torch links every 250 ms instead`,
 then the battery link's first reading. Host test `without_inotify_a_new_socket_is_still_seen_and_an_old_one_is_not`.
+Booted on the Tab S9 (iPadOS 24C69, Reims, 2026-12-25): the fallback line, then `battery link: connected, 58%
+charging` 1.8 s later and `torch link: connected`; the status bar showed the percentage and the charging bolt.
 
 ## 7d. Thermal (thermal, 2026-11-12)
 
