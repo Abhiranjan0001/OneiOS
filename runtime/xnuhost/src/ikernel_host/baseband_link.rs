@@ -608,7 +608,6 @@ impl<'a> BinaryPlist<'a> {
             || ref_size == 0
             || ref_size > 8
             || count == 0
-            || count > 4096
             || top >= count
             || table > trailer
             || count.checked_mul(offset_size)?.checked_add(table)? > trailer
@@ -685,7 +684,7 @@ impl<'a> BinaryPlist<'a> {
 
     fn dict_get(&self, id: usize, key: &str) -> Option<usize> {
         let (kind, count, at) = self.object(id)?;
-        if kind != 0xd || count > 256 {
+        if kind != 0xd {
             return None;
         }
         let keys = self.refs_at(at, count)?;
@@ -702,7 +701,7 @@ impl<'a> BinaryPlist<'a> {
 
     fn array_strings(&self, id: usize) -> Option<Vec<String>> {
         let (kind, count, at) = self.object(id)?;
-        if kind != 0xa || count != 2 {
+        if kind != 0xa || !(1..=2).contains(&count) {
             return None;
         }
         self.refs_at(at, count)?.into_iter().map(|r| self.string(r)).collect()
@@ -724,8 +723,12 @@ fn selected_slot_from_plists(comm: &[u8], data: &[u8]) -> u8 {
     }
     let Some(slots_ref) = data.dict_get(data.top, "PersonalitySlots") else { return 0 };
     let Some(slots) = data.array_strings(slots_ref) else { return 0 };
-    if slots.iter().any(|slot| !slot.is_empty() && !valid_iccid(slot)) || (!slots[0].is_empty() && slots[0] == slots[1])
+    if slots.iter().any(|slot| !slot.is_empty() && !valid_iccid(slot))
+        || (slots.len() == 2 && !slots[0].is_empty() && slots[0] == slots[1])
     {
+        return 0;
+    }
+    if slots.len() == 1 {
         return 0;
     }
     match (slots[0] == selected, slots[1] == selected) {
@@ -735,17 +738,17 @@ fn selected_slot_from_plists(comm: &[u8], data: &[u8]) -> u8 {
     }
 }
 
-// Walk from a pinned root fd. NOFOLLOW is applied to every component, not
-// just the final name; RAII closes the previous directory on all exits.
-fn open_pref_path(path: &std::path::Path, leaf_flags: i32) -> Option<std::fs::File> {
+// Open the configured root normally, then pin it and apply NOFOLLOW to every
+// guest-relative component. RAII closes each replaced directory on all exits.
+fn open_pref_path(root: &std::path::Path, path: &std::path::Path, leaf_flags: i32) -> Option<std::fs::File> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Component;
 
-    let relative = path.strip_prefix("/").ok()?;
-    let mut parts = relative.components().peekable();
+    let mut parts = path.components().peekable();
     parts.peek()?;
-    let mut current = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open("/").ok()?;
+    let mut current =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(root).ok()?;
     while let Some(part) = parts.next() {
         let Component::Normal(component) = part else { return None };
         let name = CString::new(component.as_bytes()).ok()?;
@@ -763,15 +766,15 @@ fn open_pref_path(path: &std::path::Path, leaf_flags: i32) -> Option<std::fs::Fi
     Some(current)
 }
 
-fn open_regular_nofollow(path: &std::path::Path) -> Option<std::fs::File> {
-    let file = open_pref_path(path, 0)?;
+fn open_regular_nofollow(root: &std::path::Path, path: &std::path::Path) -> Option<std::fs::File> {
+    let file = open_pref_path(root, path, 0)?;
     let metadata = file.metadata().ok()?;
     (metadata.is_file() && (40..=MAX_COMM_PREF_BYTES as u64).contains(&metadata.len())).then_some(file)
 }
 
-fn read_file_nofollow(path: &std::path::Path) -> Option<Vec<u8>> {
+fn read_file_nofollow(root: &std::path::Path, path: &std::path::Path) -> Option<Vec<u8>> {
     use std::io::Read;
-    let file = open_regular_nofollow(path)?;
+    let file = open_regular_nofollow(root, path)?;
     let mut bytes = Vec::new();
     file.take((MAX_COMM_PREF_BYTES + 1) as u64).read_to_end(&mut bytes).ok()?;
     (bytes.len() <= MAX_COMM_PREF_BYTES).then_some(bytes)
@@ -787,9 +790,9 @@ fn stable_selected_slot(first: Option<(Vec<u8>, Vec<u8>)>, second: Option<(Vec<u
 
 fn read_selected_data_slot(root: &str) -> u8 {
     let root = std::path::Path::new(root);
-    let comm = root.join("private/var/wireless/Library/Preferences/com.apple.commcenter.plist");
-    let data = root.join("private/var/wireless/Library/Preferences/com.apple.commcenter.data.plist");
-    let read_pair = || Some((read_file_nofollow(&comm)?, read_file_nofollow(&data)?));
+    let comm = std::path::Path::new("private/var/wireless/Library/Preferences/com.apple.commcenter.plist");
+    let data = std::path::Path::new("private/var/wireless/Library/Preferences/com.apple.commcenter.data.plist");
+    let read_pair = || Some((read_file_nofollow(root, comm)?, read_file_nofollow(root, data)?));
     stable_selected_slot(read_pair(), read_pair())
 }
 
@@ -807,8 +810,8 @@ fn preference_event_relevant(mask: u32, name: &[u8]) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn open_preferences_dir(root: &str) -> Option<std::fs::File> {
-    let path = std::path::Path::new(root).join("private/var/wireless/Library/Preferences");
-    open_pref_path(&path, libc::O_DIRECTORY)
+    let path = std::path::Path::new("private/var/wireless/Library/Preferences");
+    open_pref_path(std::path::Path::new(root), &path, libc::O_DIRECTORY)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -828,20 +831,29 @@ fn add_preferences_watch(inotify: i32, root: &str) -> Option<(std::fs::File, i32
     (wd >= 0).then_some((dir, wd))
 }
 
+fn apply_slot_if_changed(applied: &mut u8, selected: u8, enabled: bool, apply: impl FnOnce(bool, u8) -> bool) -> bool {
+    if *applied == selected {
+        return false;
+    }
+    if !apply(enabled, selected) {
+        return true;
+    }
+    *applied = selected;
+    false
+}
+
 fn update_selected_slot(session: &Mutex<NativeSession>, applied: &mut u8, selected: u8) -> bool {
     let mut st = session.lock().unwrap_or_else(PoisonError::into_inner);
     st.active_data_slot = selected;
     if let Some(backend) = st.backend.as_ref() {
-        if *applied != selected {
-            if !backend.try_set_native_data(pdn_enabled(st.data_enabled, true, selected), selected) {
-                return true;
-            }
-            *applied = selected;
-        }
+        // Slot zero is deliberately forwarded: native mapping rejects absent or ambiguous SIMs.
+        apply_slot_if_changed(applied, selected, st.data_enabled, |enabled, slot| {
+            backend.try_set_native_data(enabled, slot)
+        })
     } else {
         *applied = selected;
+        false
     }
-    false
 }
 
 fn take_backend_if_disable_fails<T>(backend: &mut Option<T>, disable: impl FnOnce(&T) -> bool) -> Option<T> {
@@ -910,7 +922,10 @@ fn run_slot_monitor(
             } else if settle_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 let selected = read_selected_data_slot(&root);
                 if last_logged_slot != Some(selected) {
-                    logi!("ikernel: baseband: guest data preference slot={}", selected);
+                    logi!(
+                        "ikernel: baseband: guest data preference {}",
+                        if selected == 0 { "unselected; native mapping decides" } else { "explicit slot selected" }
+                    );
                     last_logged_slot = Some(selected);
                 }
                 let retry = update_selected_slot(&session, &mut applied, selected);
@@ -1193,10 +1208,6 @@ fn selected_data_slot(active: u8, explicit: u8, synced: bool, requested: u8) -> 
     }
 }
 
-fn pdn_enabled(requested: bool, needs_selected_slot: bool, slot: u8) -> bool {
-    requested && (!needs_selected_slot || slot != 0)
-}
-
 /// Real host baseband backend backed by [`onebridges::baseband::backend::Backend`] (Qualcomm QRTR/QMUX + `celldata`
 /// `rmnet_data*` + Samsung call-audio route).
 pub struct NativeBasebandBackend {
@@ -1311,10 +1322,11 @@ impl BasebandBackend for NativeBasebandBackend {
                 self.cfg.slot_preferences_root.is_some(),
                 0,
             );
+            // Slot zero means native mapping must prove one and only one SIM.
             let policy = onebridges::baseband::PdnConfig {
                 scratch: CString::new(scratch.as_str()).map_err(|_| "invalid PDN scratch path")?,
                 radio: st.radio_power_on,
-                enabled: pdn_enabled(st.data_enabled, self.cfg.slot_preferences_root.is_some(), slot),
+                enabled: st.data_enabled,
                 slot,
             };
             NativeQmuxBackend::start_with_pdn(policy, send)
@@ -1546,9 +1558,7 @@ impl BasebandBackend for NativeBasebandBackend {
                 self.cfg.slot_preferences_root.is_some(),
                 slot,
             );
-            if !backend
-                .try_set_native_data(pdn_enabled(enable, self.cfg.slot_preferences_root.is_some(), selected), selected)
-            {
+            if !backend.try_set_native_data(enable, selected) {
                 return Err(-libc::EAGAIN);
             }
         }
@@ -2273,15 +2283,36 @@ mod tests {
     }
 
     #[test]
+    fn s26_unknown_slot_transition_is_forwarded_enabled_for_native_single_sim_verification() {
+        let mut applied = 1;
+        let mut requests = Vec::new();
+        let apply = |enabled, slot| {
+            requests.push((enabled, slot));
+            true
+        };
+        assert!(!apply_slot_if_changed(&mut applied, 1, true, apply));
+        assert_eq!(requests, vec![]);
+
+        assert!(!apply_slot_if_changed(&mut applied, 0, true, |enabled, slot| {
+            requests.push((enabled, slot));
+            true
+        }));
+        assert_eq!(applied, 0);
+        assert_eq!(requests, vec![(true, 0)]);
+
+        assert!(!apply_slot_if_changed(&mut applied, 0, true, |enabled, slot| {
+            requests.push((enabled, slot));
+            true
+        }));
+        assert_eq!(requests, vec![(true, 0)]);
+    }
+
+    #[test]
     fn s26_preference_sync_respects_override_without_changing_s25_request_selection() {
         assert_eq!(selected_data_slot(2, 0, true, 1), 2);
         assert_eq!(selected_data_slot(2, 1, true, 2), 1);
         assert_eq!(selected_data_slot(2, 0, false, 1), 1);
         assert_eq!(selected_data_slot(2, 0, false, 0), 2);
-        assert!(!pdn_enabled(true, true, 0)); // Unknown must block even a cached sole-card APN.
-        assert!(pdn_enabled(true, true, 2));
-        assert!(pdn_enabled(true, false, 0));
-        assert!(!pdn_enabled(false, true, 2));
     }
 
     const LEGACY_PROFILE_COUNT: u8 = 1;
@@ -2310,6 +2341,55 @@ mod tests {
         let mut out =
             if bytes.len() < 15 { vec![0x50 | bytes.len() as u8] } else { vec![0x5f, 0x10, bytes.len() as u8] };
         out.extend_from_slice(bytes);
+        out
+    }
+
+    fn binary_plist_with_many_objects(count: usize) -> Vec<u8> {
+        let offset_size = if count + 8 < 256 { 1 } else { 2 };
+        let mut out = b"bplist00".to_vec();
+        let mut offsets = Vec::with_capacity(count);
+        for _ in 0..count {
+            offsets.push(out.len());
+            out.push(0);
+        }
+        let table = out.len();
+        for offset in offsets {
+            if offset_size == 1 {
+                out.push(offset as u8);
+            } else {
+                out.extend_from_slice(&(offset as u16).to_be_bytes());
+            }
+        }
+        out.extend_from_slice(&[0; 6]);
+        out.extend_from_slice(&[offset_size as u8, 1]);
+        out.extend_from_slice(&(count as u64).to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&(table as u64).to_be_bytes());
+        out
+    }
+
+    fn binary_plist_with_large_dictionary(count: usize) -> Vec<u8> {
+        let mut out = b"bplist00".to_vec();
+        let mut offsets = vec![out.len()];
+        out.extend_from_slice(&[0xdf, 0x11]);
+        out.extend_from_slice(&(count as u16).to_be_bytes());
+        out.extend(std::iter::repeat(1).take(count - 1));
+        out.push(2);
+        out.extend(std::iter::repeat(1).take(count));
+        offsets.push(out.len());
+        out.push(0x50);
+        offsets.push(out.len());
+        out.push(0x56);
+        out.extend_from_slice(b"wanted");
+        let table = out.len();
+        for offset in offsets {
+            out.extend_from_slice(&(offset as u16).to_be_bytes());
+        }
+        out.extend_from_slice(&[0; 6]);
+        out.extend_from_slice(&[2, 1]);
+        out.extend_from_slice(&3u64.to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&(table as u64).to_be_bytes());
         out
     }
 
@@ -2372,6 +2452,7 @@ mod tests {
         ]);
         let (comm, _) = preference_plists("8901000000000000001", "8901000000000000001", "8901000000000000002");
         assert_eq!(selected_slot_from_plists(&comm, &one_slot_data), 0);
+        assert_eq!(selected_slot_from_plists(&comm, b"truncated"), 0);
         let (comm, data) = preference_plists("8901000000000000003", "8901000000000000001", "8901000000000000002");
         assert_eq!(selected_slot_from_plists(&comm, &data), 0);
         let (comm, data) = preference_plists("", "8901000000000000001", "8901000000000000002");
@@ -2391,6 +2472,30 @@ mod tests {
         ]);
         assert_eq!(selected_slot_from_plists(&duplicate_key, &data), 0);
         assert_eq!(selected_slot_from_plists(b"malformed", &data), 0);
+        assert!(BinaryPlist::new(&binary_plist_with_many_objects(4097)).is_some());
+        let large_dict_bytes = binary_plist_with_large_dictionary(257);
+        let large_dict = BinaryPlist::new(&large_dict_bytes).unwrap();
+        assert_eq!(large_dict.dict_get(large_dict.top, "wanted"), Some(1));
+    }
+
+    #[test]
+    fn s26_absent_or_single_slot_preference_leaves_slot_zero_for_native_verification() {
+        let (comm, data) = preference_plists("8901000000000000001", "8901000000000000001", "");
+        let one_slot = binary_plist(&[
+            vec![0xd1, 1, 2],
+            ascii_object("PersonalitySlots"),
+            vec![0xa1, 3],
+            ascii_object("8901000000000000001"),
+        ]);
+        assert_eq!(selected_slot_from_plists(&comm, &one_slot), 0);
+        assert_eq!(selected_slot_from_plists(b"missing", &data), 0);
+        assert_eq!(selected_slot_from_plists(&comm, &data), 1);
+        let (ambiguous_comm, ambiguous_data) =
+            preference_plists("8901000000000000001", "8901000000000000001", "8901000000000000002");
+        assert_eq!(selected_slot_from_plists(&ambiguous_comm, &ambiguous_data), 1);
+        let (ambiguous_comm, ambiguous_data) =
+            preference_plists("8901000000000000009", "8901000000000000001", "8901000000000000002");
+        assert_eq!(selected_slot_from_plists(&ambiguous_comm, &ambiguous_data), 0);
     }
 
     #[test]
@@ -2430,8 +2535,16 @@ mod tests {
         assert_eq!(read_selected_data_slot(&root), 2);
         let alias = format!("{root}-alias");
         std::os::unix::fs::symlink(&root, &alias).unwrap();
-        assert_eq!(read_selected_data_slot(&alias), 0);
+        assert_eq!(read_selected_data_slot(&alias), 2);
         std::fs::remove_file(alias).unwrap();
+        let guest_link = prefs.parent().unwrap().join("guest-link");
+        std::os::unix::fs::symlink(&prefs, &guest_link).unwrap();
+        let guest_path = std::path::Path::new("private/var/wireless/guest-link/com.apple.commcenter.plist");
+        assert!(read_file_nofollow(std::path::Path::new(&root), guest_path).is_none());
+        std::fs::remove_file(guest_link).unwrap();
+        let oversized = vec![0; MAX_COMM_PREF_BYTES + 1];
+        std::fs::write(&comm_path, oversized).unwrap();
+        assert_eq!(read_selected_data_slot(&root), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 
