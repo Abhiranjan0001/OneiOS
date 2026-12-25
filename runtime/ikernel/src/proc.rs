@@ -2370,7 +2370,7 @@ fn protected_daemon(path: &[u8]) -> bool {
         Some(slash) => &path[slash + 1..],
         None => path,
     };
-    const kCore: [&[u8]; 53] = [
+    const kCore: [&[u8]; 54] = [
         b"launchd",
         b"SpringBoard",
         b"backboardd",
@@ -2383,6 +2383,7 @@ fn protected_daemon(path: &[u8]) -> bool {
         b"distnoted",
         b"fseventsd",
         b"containermanagerd",
+        b"containermanagerd_system", // killed five times in one Tab S9 boot (2026-12-25)
         b"cfprefsd",
         b"lsd",
         b"trustd",
@@ -2878,7 +2879,7 @@ fn shed_under_pressure() {
                     continue;
                 }
                 let key = ShedHistory::key(cbuf(&v.path).to_bytes());
-                if history.pass(key, now, skips_backoff(severe, v.private_kb), reserve_at_risk) != Some(fallback) {
+                if history.pass(key, now, skips_backoff(severe, v.private_kb), reserve_at_risk && v.private_kb >= kHogKb) != Some(fallback) {
                     continue;
                 }
                 // The task can have gained foreground priority or exec'd a new
@@ -5466,6 +5467,9 @@ pub(crate) mod tests {
         assert_eq!(history.pass(k, back, skips_backoff(true, 40 * 1024), false), None);
         assert_eq!(history.pass(k, back, skips_backoff(true, 700 * 1024), false), Some(false));
         assert!(!skips_backoff(false, 700 * 1024));
+        // The return-reserve fallback is for a hog too: a relaunching 40 MB widget keeps its wait.
+        assert_eq!(history.pass(k, back, false, 40 * 1024 >= kHogKb), None);
+        assert_eq!(history.pass(k, back, false, 700 * 1024 >= kHogKb), Some(true));
     }
 
     #[test]
@@ -6090,6 +6094,7 @@ pub(crate) mod tests {
         assert!(protected_daemon(b"/usr/libexec/cameracaptured"));
         assert!(protected_daemon(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
         assert!(protected_daemon(b"/usr/libexec/containermanagerd"));
+        assert!(protected_daemon(b"/usr/libexec/containermanagerd_system"));
         assert!(!protected_daemon(b"/usr/libexec/some-other-daemon"));
         for store in [
             b"/System/Library/PrivateFrameworks/AuthKit.framework/akd".as_slice(),

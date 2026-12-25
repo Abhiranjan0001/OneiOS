@@ -1499,7 +1499,16 @@ Two jetsam changes from the same session (498 kills in one boot):
 - The Apple ID and App Store chain is never shed: `akd`, `accountsd`, `appleaccountd`, `amsaccountsd`,
   `appstored`, `storekitd`, `itunesstored`, `installd`, `fairplayd.A2`, `adid` (`protected_daemon`). Jetsam had taken
   them 127 times in two sessions, in the middle of sign-ins and of an App Store purchase (`Couldn't communicate with
-  a helper application`).
+  a helper application`). `containermanagerd_system` joined the list after five kills in one boot.
+- The One UI return-reserve fallback, which allows a second kill of one program after 20 s whatever its backoff,
+  applies only to a process holding at least 256 MB. The reserve is 1.79 GB and MemAvailable sat at 0.7-1.6 GB,
+  so the fallback was on nearly all the time and widgets that launchd relaunches (MercuryPosterExtension 14 times
+  in 6 minutes) were killed every 20 s for nothing.
+
+`ikernel-gpuhost`, the host process that draws every frame for Reims and NativeAdreno, pins its own memory the
+same way (`mlockall` with `MCL_ONFAULT` at start; `ikernel-ram-lock=0` leaves it swappable). It is not a guest
+process, so iKernel's lock did not cover it, and once One UI's swappiness was back the kernel had swapped 366 MB of
+it out (Reims, 2026-12-25): frames waited on swap-in.
 
 S24 Ultra Boot 32 recorded `SIGKILL requested by guest pid 26 (runningboardd)
 namespace 20 code 0x3e9` at 318038.334 and 318051.501 for the two Passbook

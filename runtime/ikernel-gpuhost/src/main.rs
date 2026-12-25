@@ -841,6 +841,30 @@ fn run_check_metal() -> Result<(), String> {
     Ok(())
 }
 
+/// Pins the GPU host's memory as it is touched. It draws every frame for both Reims and NativeAdreno; iOS's own
+/// memory is pinned by iKernel (`ikernel-ram-lock`), and with One UI's swappiness back on the Tab S9 the kernel
+/// swapped this process instead: 366 MB of it in zram, frames waiting on swap-in (2026-12-25, Reims).
+/// `ikernel-ram-lock=0` (`IKERNEL_RAM_LOCK=0`) leaves it swappable.
+fn lock_frame_path_memory() {
+    if !ram_lock_wanted(std::env::var("IKERNEL_RAM_LOCK").ok().as_deref()) {
+        return;
+    }
+    const MCL_ONFAULT: libc::c_int = 4;
+    // SAFETY: mlockall only changes how this process's pages are kept in memory.
+    if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | MCL_ONFAULT) } == 0 {
+        say("ram lock: GPU host memory pinned as it is touched (ikernel-ram-lock=0 to undo)");
+    } else {
+        say(&format!(
+            "ram lock: mlockall failed ({}); GPU host memory stays swappable",
+            std::io::Error::last_os_error()
+        ));
+    }
+}
+
+fn ram_lock_wanted(env: Option<&str>) -> bool {
+    env != Some("0")
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let [option] = raw_args.as_slice() {
@@ -947,6 +971,9 @@ fn main() {
         eprintln!("gpu-host: Vulkan shim failed to load; Vulkan through the device's own driver");
     }
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    if !cli.check_metal {
+        lock_frame_path_memory();
+    }
 
     if cli.check_metal {
         match run_check_metal() {
@@ -1091,6 +1118,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_host_memory_is_pinned_unless_the_ram_lock_is_off() {
+        assert!(ram_lock_wanted(None));
+        assert!(ram_lock_wanted(Some("1")));
+        assert!(!ram_lock_wanted(Some("0")));
+    }
 
     #[test]
     fn metal_requires_positive_confirmation_from_the_rendering_library() {
