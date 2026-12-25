@@ -1,5 +1,29 @@
 # Releases
 
+## v0.1.118
+
+Stop iOS and install **OneOS 0.5.243** (versionCode **372**, [OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [app pin `f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b)) together with **OneiOS runtime 0.1.118** and **SAPD kit 0.1.118**. Keep your existing iKernel image and data.
+
+> **Validation status:** **Host-tested only (not yet phone-booted on S24 Ultra, S24 Exynos, S23 Ultra, or A17).** All changes below were verified with host Rust, invariant, and Android Gradle unit tests plus release package verification.
+
+### Apple ID / `oneios-anisetted` Delivery & Auto-Refresh ([#574](https://github.com/akshaynexus/OneiOS/issues/574), [#577](https://github.com/akshaynexus/OneiOS/pull/577), OneOS [#49](https://github.com/akshaynexus/OneOS/pull/49))
+
+- **Bundle `addons/oneios-anisetted` in `oneios-runtime` `gpuaddon` archives & supplement stale kits automatically** ([`9c1011d0`](https://github.com/akshaynexus/OneiOS/commit/9c1011d0), [#577](https://github.com/akshaynexus/OneiOS/pull/577)) — Builds `oneios-anisetted` into the release compat stage and packs `addons/oneios-anisetted` into all `kernel/{,24A446/,24C69/}gpuaddon` archives. `xnuhost` now passes `--runtime /data/runtime` to `oneios-tool sapd native`, which automatically extracts and verifies missing `oneios-anisetted` and optional compat shims from the staged runtime when an existing phone's staged `sapd-kit` or image add-on predates `oneios-anisetted` (fixing `no oneios-anisetted` on first boot after runtime update without rebuilding the image).
+- **Detect stale `sapd-kit` and atomically replace it in OneOS** ([`9c1011d0`](https://github.com/akshaynexus/OneiOS/commit/9c1011d0), [OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [`f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b)) — `oneios-tool image patches` now reports a staged `sapd-kit` lacking `oneios-anisetted` as `missing`, `oneios_root.sh sapd-kit <dir> replace` atomically swaps a freshly verified kit over an existing one (preserving the previous kit on failure), and `OneiosNativeKit` / `OneiosJob.healAddonsAfterUpdate()` automatically refresh stale kits on runtime update.
+
+### Galaxy S24 Exynos Display & `backboardd` Stability ([#575](https://github.com/akshaynexus/OneiOS/issues/575), [#577](https://github.com/akshaynexus/OneiOS/pull/577))
+
+- **Keep Xclipse/amdgpu `backboardd` on GPU and scope Pixel 6 Pro pixel shift** ([`7e81db67`](https://github.com/akshaynexus/OneiOS/commit/7e81db67), [#577](https://github.com/akshaynexus/OneiOS/pull/577)) — Fixes the regression from `09762c39` where `!Path::new("/dev/kgsl-3d0").exists()` misclassified Samsung Xclipse (`DrmAmdgpu` / `sgpu`) hosts as Mali-G78 / Pixel 6 Pro: restores the full Metal2Vulkan floor and GPU-composited `backboardd` on Adreno and Xclipse (eliminating `GPU presents 0 ok` / `status 3` fallback and Apple's software-GL `ogl-context.cpp:1309` `push_surface` assertion crashes in `backboardd`), and scopes Pixel 6 Pro's `[0, R, G, B]` (`raw << 8`) dumb-buffer byte shift strictly to `pixel-6-pro` so `exynos-drmdpu` `DRM_FORMAT_XRGB8888` frames render white instead of yellow.
+
+### NativeMetal & Device Refusal ([#567](https://github.com/akshaynexus/OneiOS/issues/567), [#571](https://github.com/akshaynexus/OneiOS/issues/571), [#568](https://github.com/akshaynexus/OneiOS/issues/568), [#577](https://github.com/akshaynexus/OneiOS/pull/577), OneOS [#49](https://github.com/akshaynexus/OneOS/pull/49))
+
+- **Move NativeMetal `surface_ram` and KGSL/udmabuf FDs above the `0..1024` spawn sweep** ([`d16ac3fc`](https://github.com/akshaynexus/OneiOS/commit/d16ac3fc), [#577](https://github.com/akshaynexus/OneiOS/pull/577)) — Moves `g_surface_ram_fd`, `/dev/kgsl-3d0`, and `/dev/udmabuf` to `>= 2000` (`fcntl(F_DUPFD_CLOEXEC, 2000)`, matching `gpu.rs`) so `POSIX_SPAWN_CLOEXEC_DEFAULT` no longer closes `surface_ram` in `backboardd` (fixing `IOSurface create refused (EBADF)` -> `DisplayCreateWithCapabilitiesAndID` abort -> crash back to Android under `ikernel-gpu-engine=nativemetal`), and fixes non-NUL-terminated `hw.model_name()` logging.
+- **Refuse unsupported Mali-G57 on Galaxy A17 cleanly** ([OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [`f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b), [#568](https://github.com/akshaynexus/OneiOS/issues/568)) — Adds `SM-A175` / `a17` (Mali-G57 MC2, MT6789) to `OneiosGpuSupport.KNOWN` (`Kind.MISSING_FEATURES`, tracking [#549](https://github.com/akshaynexus/OneiOS/issues/549)) so OneOS displays the clear unsupported-Mali message instead of an opaque `iKernel check failed`.
+
+### Validation
+
+Passed host checks (`cargo fmt --all --check`, `ikernel` `nativemetal::` 6/6, `xnuhost` `ikernel_host::` 442/442 + Clippy `-D warnings`, `oneios-ios` `addon`, `oneios-sapd` 56/56, `oneios-imagebuild` `patches` 14/14, `oneios-tool` `release::` 19/19, `.github/scripts/check-invariants.sh`, `.github/scripts/check-tracked-files.sh`, OneOS `:core:model:test` + `:core:root:testDebugUnitTest` + `:app:testFullDebugUnitTest`) and verified the runtime package (`addons/oneios-anisetted` present in `kernel/gpuaddon`), OneOS APK, and SAPD kit archives via `oneios-tool release 0.1.118 --skip-tests`. Not yet phone-booted.
+
 ## v0.1.117
 
 Stop iOS and install **OneOS 0.5.241** (versionCode **370**, [OneOS #48](https://github.com/akshaynexus/OneOS/pull/48), [app pin `41ba1010`](https://github.com/akshaynexus/OneOS/commit/41ba1010)) together with **OneiOS runtime 0.1.117** and **SAPD kit 0.1.117**. Keep your existing iKernel image and data.
