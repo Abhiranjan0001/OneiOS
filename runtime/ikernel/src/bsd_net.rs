@@ -4763,6 +4763,8 @@ enum NecpScope {
     WifiLinkLocal,
     Awdl,
     Ipv4Peer(u32),
+    Cellular,
+    Unavailable,
 }
 
 impl NecpScope {
@@ -4781,6 +4783,7 @@ impl NecpScope {
             }
             Self::Ipv4Peer(_) => routes.primary,
             Self::Wifi if routes.wifi_addr != 0 => INTERFACE_INDEX,
+            Self::Cellular if routes.cell_route_addr != 0 => CELL_INTERFACE_INDEX,
             Self::WifiLinkLocal if routes.wifi_ipv6_ll != [0; 16] => INTERFACE_INDEX,
             Self::Awdl if routes.awdl_ready => bsd_if::IFINDEX_AWDL,
             _ => 0,
@@ -4790,6 +4793,7 @@ impl NecpScope {
     fn changed(self, old: NecpRoutes, new: NecpRoutes) -> bool {
         let index = self.interface(new);
         index != self.interface(old)
+            || (index == CELL_INTERFACE_INDEX && old.cell_route_addr != new.cell_route_addr)
             || (index == INTERFACE_INDEX
                 && (old.wifi_ipv6_ll != new.wifi_ipv6_ll
                     || (self != Self::WifiLinkLocal && old.wifi_addr != new.wifi_addr)))
@@ -5418,8 +5422,8 @@ fn necp_open() -> Sys {
 // that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
 const NECP_RESULT_MAX: usize = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
 
-// Client policy reporting retains its primary route fallback. That fallback
-// cannot establish a Wi-Fi socket path for a client bound to another interface.
+// A cellular binding is a requirement, not a preference for whichever interface is primary.
+// Unsupported interface names retain the legacy reporting fallback but cannot authorize a Wi-Fi socket path.
 fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool) {
     const BOUND_INTERFACE: u8 = 9;
     const PROHIBIT_INTERFACE: u8 = 100;
@@ -5431,22 +5435,37 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool) {
     let mut peer = None;
     let mut constrained = false;
     let mut socket_wifi = true;
+    let mut require_cell = false;
+    let mut allow_cell = true;
+    let mut awdl = false;
     while let Some(header) = parameters.get(..5) {
         let len = u32::from_ne_bytes(header[1..5].try_into().unwrap()) as usize;
         let Some((value, next)) = parameters[5..].split_at_checked(len) else { break };
         match header[0] {
-            BOUND_INTERFACE if before_nul(value) == bsd_if::IFNAME_AWDL.to_bytes() => return (NecpScope::Awdl, false),
-            REQUIRE_IF_TYPE if value == [4] => return (NecpScope::Awdl, false), // IFRTYPE_FUNCTIONAL_WIFI_AWDL
             BOUND_INTERFACE | REQUIRE_IF_TYPE => {
                 constrained = true;
-                let wifi = if header[0] == BOUND_INTERFACE { before_nul(value) == b"en0" } else { value == [3] };
+                let (wifi, cell, require_awdl) = if header[0] == BOUND_INTERFACE {
+                    let name = before_nul(value);
+                    (name == b"en0", name == b"pdp_ip0", name == bsd_if::IFNAME_AWDL.to_bytes())
+                } else {
+                    (value == [3], value == [5], value == [4]) // Wi-Fi infrastructure, cellular, AWDL
+                };
+                require_cell |= cell;
+                allow_cell &= cell;
+                awdl |= require_awdl;
                 socket_wifi &= wifi;
                 if wifi && scope == NecpScope::Primary {
                     scope = NecpScope::Wifi;
                 }
             }
-            PROHIBIT_INTERFACE => socket_wifi &= !matches!(before_nul(value), b"" | b"en0"),
-            PROHIBIT_IF_TYPE => socket_wifi &= value.len() == 1 && value != [3],
+            PROHIBIT_INTERFACE => {
+                socket_wifi &= !matches!(before_nul(value), b"" | b"en0");
+                allow_cell &= !matches!(before_nul(value), b"" | b"pdp_ip0");
+            }
+            PROHIBIT_IF_TYPE => {
+                socket_wifi &= value.len() == 1 && value != [3];
+                allow_cell &= value.len() == 1 && value != [5];
+            }
             REMOTE_ENDPOINT if value.len() >= 16 && value[..2] == [16, 2] => {
                 peer = Some(u32::from_ne_bytes(value[4..8].try_into().unwrap()));
             }
@@ -5463,8 +5482,14 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool) {
                 };
                 if addr.is_unicast_link_local() || (value[8] == 0xff && value[9] & 0xf == 2) {
                     match index {
-                        bsd_if::IFINDEX_AWDL => return (NecpScope::Awdl, false),
-                        INTERFACE_INDEX => scope = NecpScope::WifiLinkLocal,
+                        bsd_if::IFINDEX_AWDL => {
+                            awdl = true;
+                            allow_cell = false;
+                        }
+                        INTERFACE_INDEX => {
+                            scope = NecpScope::WifiLinkLocal;
+                            allow_cell = false;
+                        }
                         _ => {}
                     }
                 }
@@ -5472,6 +5497,12 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool) {
             _ => {}
         }
         parameters = next;
+    }
+    if require_cell {
+        return (if allow_cell && parameters.is_empty() { NecpScope::Cellular } else { NecpScope::Unavailable }, false);
+    }
+    if awdl {
+        return (NecpScope::Awdl, false);
     }
     if scope == NecpScope::Primary && !constrained {
         if let Some(ip) = peer {
@@ -6384,7 +6415,7 @@ mod tests {
 
     #[test]
     fn airplay_necp_tracks_a_resolved_lan_peer_with_cellular_primary() {
-        let cell = NecpRoutes { primary: CELL_INTERFACE_INDEX, ..Default::default() };
+        let cell = NecpRoutes { primary: CELL_INTERFACE_INDEX, cell_route_addr: 1, ..Default::default() };
         let joined = NecpRoutes {
             wifi_addr: u32::from_ne_bytes([192, 168, 1, 10]),
             wifi_mask: u32::from_ne_bytes([255, 255, 255, 0]),
@@ -6411,6 +6442,37 @@ mod tests {
             let other = necp_scope(&[b"\x09\x08\0\0\0pdp_ip0\0", endpoint.as_slice()].concat());
             assert_eq!(other.interface(joined), CELL_INTERFACE_INDEX);
         }
+    }
+
+    #[test]
+    fn cellular_necp_never_substitutes_the_wifi_default() {
+        let wifi_only = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: 1, ..Default::default() };
+        let both = NecpRoutes { cell_route_addr: 2, ..wifi_only };
+        let cell_only = NecpRoutes { primary: CELL_INTERFACE_INDEX, cell_route_addr: 2, ..Default::default() };
+        let new_pdn = NecpRoutes { cell_route_addr: 3, ..both };
+        for selector in [&b"\x09\x08\0\0\0pdp_ip0\0"[..], &b"\x6f\x01\0\0\0\x05"[..]] {
+            let (scope, wifi_socket) = necp_policy(selector);
+            assert!(!wifi_socket);
+            assert_eq!(scope.interface(wifi_only), 0);
+            assert_eq!(scope.interface(both), CELL_INTERFACE_INDEX);
+            assert_eq!(scope.interface(cell_only), CELL_INTERFACE_INDEX);
+            assert!(scope.changed(wifi_only, both));
+            assert!(!scope.changed(both, cell_only));
+            assert!(scope.changed(both, new_pdn));
+            assert!(scope.changed(both, wifi_only));
+            for conflict in [
+                &b"\x09\x04\0\0\0en0\0"[..],     // bound to Wi-Fi
+                &b"\x6f\x01\0\0\0\x04"[..],      // requires AWDL
+                &b"\x64\x08\0\0\0pdp_ip0\0"[..], // prohibits cellular by name
+                &b"\x65\x01\0\0\0\x05"[..],      // prohibits cellular by type
+            ] {
+                for policy in [[selector, conflict].concat(), [conflict, selector].concat()] {
+                    assert_eq!(necp_scope(&policy).interface(both), 0);
+                }
+            }
+            assert_eq!(necp_scope(&[selector, &[0x6f, 1, 0, 0, 0]].concat()).interface(both), 0);
+        }
+        assert_eq!(NecpScope::Primary.interface(both), INTERFACE_INDEX);
     }
 
     #[test]

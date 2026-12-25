@@ -1352,6 +1352,8 @@ pub struct NecpRoutes {
     pub primary: u32,
     pub wifi_addr: u32,
     pub wifi_mask: u32,
+    /// Source address of the cellular default route also advertised by NET_RT_DUMP (zero if absent).
+    pub cell_route_addr: u32,
     pub wifi_ipv6_ll: [u8; 16],
     pub awdl_ready: bool,
 }
@@ -1362,6 +1364,7 @@ pub fn net_necp_interfaces() -> NecpRoutes {
         primary: ifaces.primary_index,
         wifi_addr: ifaces.wifi.addr,
         wifi_mask: ifaces.wifi.mask,
+        cell_route_addr: if ifaces.cell.has_default { ifaces.cell.addr } else { 0 },
         // Match the addresses published by NET_RT_IFLIST, including late link-local assignment.
         wifi_ipv6_ll: ifaces.wifi.ipv6_ll,
         awdl_ready: ifaces.awdl.is_some_and(|info| info.ipv6_ll.is_some()),
