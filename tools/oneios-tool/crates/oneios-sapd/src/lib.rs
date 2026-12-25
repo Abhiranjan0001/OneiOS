@@ -603,4 +603,8 @@ pub mod kit;
 mod kit_tests;
 /// The phone's network and zstd for `kit`: oneios-image's transfer and the `ruzstd` decoder.
 pub mod kit_transfer;
+/// `oneios-tool sapd nac-fetch`: extract the pinned macOS 27.0.1 (`26A434`) arm64e `AppleAccount` Mach-O.
+pub mod nac_fetch;
+#[cfg(test)]
+mod nac_fetch_tests;
 pub mod native;
