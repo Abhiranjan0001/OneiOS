@@ -1,5 +1,23 @@
 # Releases
 
+## v0.1.120
+
+Stop iOS and install **OneOS 0.5.243** (versionCode **372**, [OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [app pin `f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b)) together with **OneiOS runtime 0.1.120** and **SAPD kit 0.1.120** (freshly rebuilt `liboneios-appleid.dylib` across all three `kernel/{,24A446/,24C69/}gpuaddon` archives and `sapd-kit-0.1.120`). Keep your existing iKernel image and data.
+
+> **Validation status:** **Host-tested only (not yet phone-booted on Galaxy A57, Galaxy S24 Exynos, or S26 Ultra).** Verified with `xnuhost` `scanout_link::` (22/22) + Clippy `-D warnings`, arm64e cross-compilation + `llvm-objdump` epilogue verification of `_oneios_appleid_activate_signin_compat`, ASan+UBSan `test_compat_logic` / `test_compat_policy`, repo invariants, and `oneios-tool release 0.1.120 --skip-tests` package/ELF/add-on checks.
+
+### Apple ID / Settings / `cdpd` / `akd` Crash Fix ([#576](https://github.com/akshaynexus/OneiOS/issues/576), [#592](https://github.com/akshaynexus/OneiOS/pull/592))
+
+- **Fix ARC use-after-free `SIGSEGV` in `liboneios-appleid.dylib`** ([`325f5cca`](https://github.com/akshaynexus/OneiOS/commit/325f5cca), [#592](https://github.com/akshaynexus/OneiOS/pull/592)) — Fixes startup `SIGSEGV` (`objc_retain` on a freed `NSError *`) in `Preferences` (Settings), `cdpd`, and `akd` whenever any hook in `OneiOSSignInCompat.mm` reported an ABI mismatch: `oneios_appleid_activate_signin_compat(NSError **error)` previously wrote to `*error` inside an inner `@autoreleasepool` that freed the error before returning to `oneios_appleid_apply()`. Now holds the first refusal in a `__strong` local outside `@autoreleasepool` and assigns `*error` after the pool pops. Also moves `oneios_appleid_activate_anisette` onto `oneios_appleid_lock` (fixing a lock split on `oneios_refused_hooks`) and uses `oneios_try_hook` so one refused ABI does not abort hooking the remaining AuthKit Anisette selectors.
+
+### Exynos DPU Atomic Flip Error 524 Fix ([#589](https://github.com/akshaynexus/OneiOS/issues/589), [#590](https://github.com/akshaynexus/OneiOS/issues/590), [#593](https://github.com/akshaynexus/OneiOS/pull/593))
+
+- **Keep scanout plane `SRC_W` at visible frame width on Exynos pitch-padded FBs** ([`065bf20b`](https://github.com/akshaynexus/OneiOS/commit/065bf20b), [#593](https://github.com/akshaynexus/OneiOS/pull/593)) — Fixes `v0.1.119` getting stuck on "Waiting for iOS's first image" with `atomic flip failed (Unknown error 524 (os error 524))` on Galaxy A57 (`SM-A576B`) and Galaxy S24 Exynos (`SM-S921B`). Keeps `ADDFB2` width at the pitch-padded `1088` (so Exynos DPU reads 4352-byte rows without shearing) while setting `ImportedFb.width` back to the visible `pkt.width` (`1080`) so atomic flips set `SRC_W = 1080` (1:1 with `CRTC_W = 1080`, cropping the 8 right-edge padding pixels without triggering `-ENOTSUPP` on non-scaling Exynos DPP planes).
+
+### Validation
+
+Passed `cargo fmt --all --check`, `xnuhost` `scanout_link::` (22/22, including `exynos_pitch_width_imports_padded_fb_and_flips_visible_src_width`) + Clippy `-D warnings`, arm64e `oneios-tool build guest compat` (`-fobjc-arc -Wall -Wextra -Werror`) + disassembly verification, ASan+UBSan `test_compat_logic` + `test_compat_policy`, `.github/scripts/check-invariants.sh`, `.github/scripts/check-tracked-files.sh`, and `oneios-tool release 0.1.120 --skip-tests` (freshly rebuilding all three `kernel/{,24A446/,24C69/}gpuaddon` archives and `sapd-kit-0.1.120`). Not yet phone-booted.
+
 ## v0.1.119
 
 Stop iOS and install **OneOS 0.5.243** (versionCode **372**, [OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [app pin `f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b)) together with **OneiOS runtime 0.1.119** and **SAPD kit 0.1.119**. Keep your existing iKernel image and data.
