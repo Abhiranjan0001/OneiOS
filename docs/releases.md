@@ -1,5 +1,19 @@
 # Releases
 
+## v0.1.119
+
+Stop iOS and install **OneOS 0.5.243** (versionCode **372**, [OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [app pin `f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b)) together with **OneiOS runtime 0.1.119** and **SAPD kit 0.1.119**. Keep your existing iKernel image and data.
+
+> **Validation status:** **Host-tested and live-CDN verified (not yet phone-booted).** Verified with `oneios-sapd` host tests (58/58), a live `oneios-tool sapd kit-fetch` run against `sapd-kit-0.1.118` and Apple's `OSXUpd10.9.pkg`, and `oneios-tool release 0.1.119 --skip-tests` package/ELF/add-on checks.
+
+### SAPD Kit / iCloud NAC Fetch Fix ([#583](https://github.com/akshaynexus/OneiOS/issues/583), [#585](https://github.com/akshaynexus/OneiOS/pull/585))
+
+- **Stop `AOSKit` bzip2 decompression once the cpio entry is complete** ([`c1935dfe`](https://github.com/akshaynexus/OneiOS/commit/c1935dfe), [#585](https://github.com/akshaynexus/OneiOS/pull/585)) — Fixes `oneios-tool sapd kit-fetch` failing on phones with `decompress Apple's AOSKit payload: the bzip2 stream ends early: failed to fill whole buffer` when reading the 12 MiB mid-stream ranged slice of `OSXUpd10.9.pkg`. Parses the `AOSKit` `070707` cpio bounds as chunks arrive, breaks immediately once the entry is complete (also tolerating truncated-block EOF after the entry is complete), and adds a truncated-bzip2 regression test in `oneios-sapd`.
+
+### Validation
+
+Passed `cargo fmt --all --check`, `oneios-sapd` (58/58, including `aoskit_fetch_stops_as_soon_as_entry_is_complete_in_truncated_bzip2_slice`), `.github/scripts/check-invariants.sh`, `.github/scripts/check-tracked-files.sh`, live `oneios-tool sapd kit-fetch` placing all 16 files including SHA-256-verified `sapd-home/fp-engines/AOSKit_x86_64`, and `oneios-tool release 0.1.119 --skip-tests`. Not yet phone-booted.
+
 ## v0.1.118
 
 Stop iOS and install **OneOS 0.5.243** (versionCode **372**, [OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [app pin `f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b)) together with **OneiOS runtime 0.1.118** and **SAPD kit 0.1.118**. Keep your existing iKernel image and data.
