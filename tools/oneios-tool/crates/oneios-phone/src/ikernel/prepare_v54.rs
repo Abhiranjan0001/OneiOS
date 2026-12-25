@@ -736,11 +736,17 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 // The Galaxy Tab S9's iPadOS shares /data the same way. Without the record iKernel gave it no
                 // storage budget, so /private/var advertised no clone mapping and spaceattributiond, which needs it,
                 // exited at each launch and launchd relaunched it every 10 seconds for the whole session.
+                // The V54 guest kit does not cover this root, so the jailbreak's launchd jobs are set here.
+                if check && guest::tablet_jailbreak_jobs(stage, &root, &config, false)? {
+                    println!("iKernel root needs preparation before takeover (jailbreak launchd jobs)");
+                    return Ok(());
+                }
                 if check && storage::stale(stage, &root)? {
                     println!("iKernel root needs preparation before takeover (refresh iOS storage)");
                     return Ok(());
                 }
                 if !check {
+                    guest::tablet_jailbreak_jobs(stage, &root, &config, true)?;
                     storage::prepare(&root)?;
                 }
             }

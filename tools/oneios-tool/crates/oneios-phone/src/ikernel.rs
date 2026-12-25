@@ -804,9 +804,11 @@ fn install_jailbreak(adb: &Adb, archive: &Path) -> Result<()> {
          $busybox tar -xzf \"$archive\" -C \"$tmp\"\n\
          [ -d \"$tmp/Applications/Sileo.app\" ] || {{ echo 'bootstrap app payload incomplete'; exit 1; }}\n\
          [ -x \"$tmp/usr/bin/oneios-ipa\" ] && [ -x \"$tmp/usr/bin/uicache\" ] || {{ echo 'bootstrap registration tools missing'; exit 1; }}\n\
-         mkdir -p \"$jb/Applications\" \"$jb/usr/bin\"; for app in Sileo; do rm -rf \"$jb/Applications/$app.app\"; $busybox cp -a \"$tmp/Applications/$app.app\" \"$jb/Applications/$app.app\"; done; for tool in oneios-ipa uicache; do cp -f \"$tmp/usr/bin/$tool\" \"$jb/usr/bin/$tool\"; chmod 0755 \"$jb/usr/bin/$tool\"; done; printf '1\\n' > \"$jb/.oneios_jb_enabled\"\n\
+         [ -x \"$tmp/usr/bin/dpkg\" ] && [ -x \"$tmp/usr/bin/apt\" ] || {{ echo 'bootstrap package tools missing: rebuild with oneios-tool build ikernel jailbreak'; exit 1; }}\n\
+         if [ -d \"$jb\" ]; then for keep in Library/dpkg etc/apt/sources.list etc/apt/sources.list.d etc/apt/sileo.list.d etc/apt/trusted.gpg.d var/lib/apt; do if [ -e \"$jb/$keep\" ]; then rm -rf \"$tmp/$keep\"; fi; done; $busybox cp -a \"$tmp/.\" \"$jb/\"; rm -rf \"$tmp\"; else mv \"$tmp\" \"$jb\"; fi\n\
+         printf '1\\n' > \"$jb/.oneios_jb_enabled\"\n\
          rm -rf \"$tmp\" \"$archive\"\n\
-         echo 'installed Sileo under /var/jb/Applications (OneInstaller goes in with phone ikernel install-guest-app)'\n",
+         echo \"installed the Procursus bootstrap and Sileo under /var/jb ($($busybox du -sh \"$jb\" | cut -f1))\"\n",
         busybox = crate::adb::BUSYBOX,
     );
     print!("{}", adb.root_ok(&script, "installing rootless bootstrap and apps")?);

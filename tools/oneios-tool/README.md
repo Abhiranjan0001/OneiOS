@@ -112,7 +112,9 @@ oneios-tool build ikernel guest --guest-parts netbench
 ```
 
 The jailbreak bundle's `uicache -p` shim uses the native iKernel runtime to mount package apps during a
-session before requesting a LaunchServices rescan. See [Jailbreak support](../../docs/jailbreak.md).
+session before requesting a LaunchServices rescan. `build ikernel jailbreak` needs no `zstd` or `ldid` (the
+Procursus `.tar.zst` is read in Rust, `oneios-ipa` is signed with `oneios-tool ios sign`). `install-jailbreak` installs the
+whole bootstrap (apt, dpkg, Sileo) into `/var/jb`, keeping the dpkg database and APT sources of an earlier install. See [Jailbreak support](../../docs/jailbreak.md).
 
 - **Root preparation.** Rust `host/fwprep` and Android `bin/fwprep` apply the v31 launchd policy
   and reject [out-of-range IPSW and APFS reads](../../docs/port-handoff/fwprep.md#image-read-boundaries).

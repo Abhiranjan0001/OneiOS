@@ -133,6 +133,24 @@ The command copies the bundle into the staged root's `/var/jb/Applications` (rep
 `TrollStoreLite.app` when installing `OneInstaller.app`); registration happens at the next guest start, not
 at copy time. The bootstrap's patched `uicache` (see above) is what the app's own installs rely on.
 
+## Installing packages with Sileo
+
+`phone ikernel install-jailbreak` installs the whole bootstrap (Procursus with `apt` and `dpkg`, Sileo,
+`uicache`, `oneios-ipa`) into the staged root's `/private/var/jb`. Over an existing OneiOS `/var/jb` it keeps
+`Library/dpkg`, the APT sources, keyrings and lists, so installed packages survive a reinstall.
+
+On a root the V54 guest kit does not cover (the Galaxy Tab S9's iPadOS root), `phone switch` adds the
+`com.oneios.uicache` launchd job to the root's launchd cache itself when the jailbreak is on, and removes it when it
+is off, so Sileo is registered at every guest start.
+
+Sileo runs apt and dpkg as root through a persona spawn (Security Boundaries below). Tested on the Galaxy Tab S9
+(SM-X710, 2026-12-25): Sileo loaded the Procursus repository, installed `htop` 3.3.0
+(`Status: install ok installed`, `/var/jb/usr/bin/htop` present), removed it and installed it again; the iPad
+completion sheet closed with Done each time.
+
+The build needs no `zstd` or `ldid`: the Procursus `.tar.zst` is read with `ruzstd`, and `oneios-ipa` is signed
+with `oneios-tool ios sign`.
+
 ## ElleKit Tweak Injection and Automatic SpringBoard Safe Mode
 
 When both `jailbreak` and `tweaks` are opted in:

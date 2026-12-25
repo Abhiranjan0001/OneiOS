@@ -1276,37 +1276,57 @@ fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     }
 }
 
+/// Signs an iOS executable in place with the Rust signer (`oneios-tool ios sign`), so the build needs no `ldid`.
+fn ios_sign(file: &Path, identifier: &str, entitlements: Option<&Path>) -> std::result::Result<(), String> {
+    let tool = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut sign = Command::new(tool);
+    sign.args(["ios", "sign", "--identifier", identifier]);
+    if let Some(ent) = entitlements {
+        sign.arg("--entitlements").arg(ent);
+    }
+    let status = sign.arg(file).status().map_err(|e| format!("run oneios-tool ios sign: {e}"))?;
+    if !status.success() {
+        return Err(format!("signing {} failed: {status}", file.display()));
+    }
+    Ok(())
+}
+
+fn ios_compile(root: &Path, args: &[&str], sources: &[PathBuf], out: &Path) -> std::result::Result<(), String> {
+    let clang = root.join("scripts/ios/ios-clang");
+    let status = Command::new(&clang)
+        .current_dir(root)
+        .args(["-O2", "-Wall", "-Wextra", "-Werror"])
+        .args(args)
+        .args(sources)
+        .arg("-o")
+        .arg(out)
+        .status()
+        .map_err(|e| format!("run {}: {e}", clang.display()))?;
+    if !status.success() {
+        return Err(format!("compiling {} failed: {status}", out.display()));
+    }
+    Ok(())
+}
+
 fn build_jailbreak(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     job::step("assemble opt-in rootless jailbreak bootstrap (Procursus + Sileo)");
     let store_dir = ctx.root.join("out/userland/store");
     fs::create_dir_all(&store_dir).map_err(|e| format!("mkdir {}: {e}", store_dir.display()))?;
     let ipa_tool = store_dir.join("oneios-ipa");
     let store = ctx.root.join("userland/store");
-    let clang = ctx.root.join("scripts/ios/ios-clang");
-    let mut compile = Command::new(&clang);
-    compile
-        .current_dir(&ctx.root)
-        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-Iuserland/store"])
-        .arg(store.join("oneios_codesign_core.c"))
-        .arg(store.join("oneios_adhocsign.m"))
-        .arg(store.join("oneios_ipainstall.m"))
-        .arg(store.join("oneios_ipa.m"))
-        .args(["-framework", "Foundation", "-lz", "-o"])
-        .arg(&ipa_tool);
-    let status = compile.status().map_err(|e| format!("run {}: {e}", clang.display()))?;
-    if !status.success() {
-        return Err(format!("oneios-ipa compile failed: {status}"));
-    }
-    let entitlements = store.join("oneios-ipa.entitlements");
-    let status = Command::new("ldid")
-        .arg(format!("-S{}", entitlements.display()))
-        .arg("-Icom.oneios.ipa")
-        .arg(&ipa_tool)
-        .status()
-        .map_err(|e| format!("run ldid: {e}"))?;
-    if !status.success() {
-        return Err(format!("ldid failed to sign oneios-ipa: {status}"));
-    }
+    ios_compile(
+        &ctx.root,
+        &["-fobjc-arc", "-Iuserland/store", "-framework", "Foundation", "-lz"],
+        &[
+            store.join("oneios_codesign_core.c"),
+            store.join("oneios_adhocsign.m"),
+            store.join("oneios_ipainstall.m"),
+            store.join("oneios_ipa.m"),
+        ],
+        &ipa_tool,
+    )
+    .map_err(|e| format!("oneios-ipa: {e}"))?;
+    ios_sign(&ipa_tool, "com.oneios.ipa", Some(&store.join("oneios-ipa.entitlements")))?;
     let mut opts = crate::jailbreak::BuildOptions::default();
     opts.oneios_ipa = Some(ipa_tool);
     let manifest = crate::jailbreak::build_jailbreak_bundle(&ctx.root, &opts)?;

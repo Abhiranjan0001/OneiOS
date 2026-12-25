@@ -109,6 +109,42 @@ fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+/// com.oneios.uicache on a root the V54 guest kit does not cover (the Galaxy Tab S9's iPadOS root): adds or removes
+/// the job in the root's launchd cache as the session switch and the installed helper say. Returns whether the cache
+/// needed a change; with `write` false nothing is written.
+pub(super) fn tablet_jailbreak_jobs(stage: &Path, root: &Path, config: &str, write: bool) -> Result<bool> {
+    let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
+    let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
+    let helper = root.join(format!("private{UICACHE}"));
+    let uicache = jailbreak
+        && optional(&helper)?
+            .is_some_and(|m| m.is_file() && m.mode() & 0o111 != 0 && helper.canonicalize().is_ok_and(|p| p == helper));
+    let cache = root.join(LAUNCHD);
+    if !uicache && optional(&cache)?.is_none() {
+        // No launchd cache holds no job to remove.
+        return Ok(false);
+    }
+    regular(&cache)?;
+    let before = fs::read(&cache)?;
+    let tmp = root.join("System/Library/xpc/.launchd.plist.oneios-jb");
+    fs::write(&tmp, &before)?;
+    let changed = match configure_uicache(&tmp, uicache) {
+        Ok(()) => fs::read(&tmp)? != before,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    if changed && write {
+        fs::set_permissions(&tmp, Permissions::from_mode(0o644))?;
+        fs::rename(&tmp, &cache)?;
+        println!("iKernel jailbreak jobs: com.oneios.uicache {uicache}");
+    } else {
+        fs::remove_file(&tmp)?;
+    }
+    Ok(changed)
+}
+
 /// Locate the mandatory verified UniXNU/NativeMetal bundle in the staged runtime matching `os_build`
 /// (rejecting missing bundles or legacy `metal2vulkan` bundles so Reims and NativeMetal are both
 /// always staged and never conflated).
@@ -280,6 +316,11 @@ impl Payload {
         }
         let marker = stage.join("ikernel-root/private/var/jb/.oneios_jb_enabled");
         let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
+        // com.oneios.uicache follows the switch and the installed helper: turning the jailbreak on, or installing the
+        // bootstrap, must prepare the guest again.
+        if jailbreak && stage.join("ikernel-root/private").join(UICACHE.trim_start_matches('/')).is_file() {
+            stamp.push_str(":jb");
+        }
         Ok(Self { files, stamp, camera_zoom, jailbreak, nativemetal, synthesized_sums })
     }
 
