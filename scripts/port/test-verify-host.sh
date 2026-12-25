@@ -56,6 +56,9 @@ phone SM-S936B pa1q SM8750 sun kgsl;       expect 2 "device=pa1q (expected pa2q)
 phone SM-F741B b6q SM8650 pineapple kgsl; expect 0 "profile ok (flip6)" "the Galaxy Z Flip6 passes"
 phone SM-F741B e3q SM8650 pineapple kgsl; expect 2 "device=e3q (expected b6q)" "a Flip6 model with the S24 Ultra codename is refused"
 phone SM-F741B b6q SM8750 pineapple kgsl; expect 2 "soc=SM8750 (expected SM8650)" "a Flip6 model on another SoC is refused"
+# The Pixel 6 Pro (docs/pixel6pro.md): raven, ro.soc.model=Tensor.
+phone "Pixel 6 Pro" raven Tensor gs101 none;  expect 0 "profile ok (pixel-6-pro)" "the Pixel 6 Pro passes"
+phone "Pixel 6 Pro" oriole Tensor gs101 none; expect 2 "device=oriole (expected raven)" "a Pixel 6 Pro model with another codename is refused"
 # The Galaxy S23 (issue #111): SM-S911, dm1q, SM8550, kalama.
 phone SM-S911B dm1q SM8550 kalama kgsl;    expect 0 "profile ok (s23)" "the base S23 (SM8550) passes"
 phone SM-S911U dm1q SM8550 kalama kgsl;    expect 0 "profile ok (s23)" "a US S23 model passes"
@@ -65,6 +68,11 @@ phone SM-S911B dm1q SM8650 kalama kgsl;    expect 2 "soc=SM8650 (expected SM8550
 phone SM-X710 gts9wifi SM8550 kalama kgsl; expect 0 "profile ok (tab-s9-wifi)" "the Galaxy Tab S9 Wi-Fi (SM-X710) passes"
 phone SM-X710 dm1q SM8550 kalama kgsl;     expect 2 "device=dm1q (expected gts9wifi)" "a Tab S9 model with the S23 codename is refused"
 phone SM-X710 gts9wifi SM8650 kalama kgsl; expect 2 "soc=SM8650 (expected SM8550)" "a Tab S9 model on an SM8650 is refused"
+# The Galaxy S23 Ultra (issue #531): SM-S918, dm3q, SM8550, kalama.
+phone SM-S918U1 dm3q SM8550 kalama kgsl;   expect 0 "profile ok (s23-ultra)" "the US unlocked S23 Ultra (SM-S918U1) passes"
+phone SM-S918B dm3q SM8550 kalama kgsl;    expect 0 "profile ok (s23-ultra)" "the global S23 Ultra (SM-S918B) passes"
+phone SM-S918U1 dm1q SM8550 kalama kgsl;   expect 2 "device=dm1q (expected dm3q)" "an S23 Ultra model with the base S23's codename is refused"
+phone SM-S918U1 dm3q SM8650 kalama kgsl;   expect 2 "soc=SM8650 (expected SM8550)" "an S23 Ultra model on an SM8650 is refused"
 # The Galaxy S22+ (docs/s22.md): SM-S906, g0q, SM8450, taro; kernel 5.10, no udmabuf.
 phone SM-S906U1 g0q SM8450 taro kgsl;      expect 0 "profile ok (s22-plus)" "the Galaxy S22+ (SM-S906U1) passes"
 phone SM-S906B g0s s5e9925 s5e9925 kgsl;  expect 2 "expected SM8450" "the Exynos Galaxy S22+ is refused"
@@ -77,6 +85,13 @@ phone SC-51G m1q SM8850 canoe kgsl;        expect 0 "profile ok (s26)" "the doco
 phone SM-S941B m1q SM8850 canoe kgsl;      expect 0 "profile ok (s26)" "the S26 SM-S941 (SM8850) passes"
 phone SM-S942B m1s s5e9965 s5e9965 amdgpu; expect 0 "profile ok (s26-exynos)" "the base S26 (Exynos) passes"
 phone SM-S948B m1q SM8850 canoe kgsl;      expect 2 "device=m1q (expected m3q)" "an S26 Ultra model with another codename is refused"
+# The Exynos Galaxy S24 (docs/s24-exynos.md): SM-S921B, e1s, s5e9945; the Snapdragon SM-S921U is not this row.
+phone SM-S921B e1s s5e9945 erd9945 amdgpu; expect 0 "profile ok (s24-exynos)" "the Exynos S24 (SM-S921B) passes"
+grep -qF "amdgpu render node: /dev/dri/renderD128" "$T/out" || fail "the Exynos S24's render node line"
+phone SM-S921B r12s s5e9945 erd9945 amdgpu; expect 2 "device=r12s (expected e1s)" "an S24 model with the S24 FE's codename is refused"
+phone SM-S921U e1q SM8650 pineapple kgsl;  expect 2 "unsupported model" "the Snapdragon S24 is not the Exynos row"
+phone SM-S921B e1s SM8650 pineapple kgsl; expect 2 "soc=SM8650 (expected s5e9945)" "an S24 model with the wrong SoC is refused"
+phone SM-S921B/DS e1s s5e9945 erd9945 amdgpu; expect 2 "unsupported model" "unverified model suffix is refused"
 phone SM-A566E a56x s5e8855 s5e8855 amdgpu; expect 0 "amdgpu render node: /dev/dri/renderD128" "the A56 passes, with its render node"
 grep -qF "profile ok (a56)" "$T/out" || fail "A56 profile line"
 phone SM-A566E a56x s5e8855 s5e8855 none;  expect 0 "amdgpu render node: none" "an A56 without the render node says so"

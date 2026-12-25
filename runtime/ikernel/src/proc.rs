@@ -202,7 +202,10 @@ fn fork_guest() -> libc::pid_t {
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
     let gnss = crate::gnss::before_fork();
+    // Snapshot branch sites, RX permissions and their shared-cache pools together.
+    let patches = crate::loader::PacgaLockGuard::lock();
     let (child, saved_errno) = aio.fork();
+    drop(patches);
     gnss.after_fork(child == 0);
     drop(grants);
     drop(placement);
@@ -1948,6 +1951,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     if let Some(label) = catalog {
         logf!("ikernel: catalog %s start", label.as_ptr());
     }
+    threads::select_process_tier(path_cstr.to_bytes());
     apply_ui_sched_tier(path_cstr.to_bytes());
 
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.
@@ -2008,7 +2012,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         (*th).suspend_count = 0;
         (*th).stopped = 0;
     }
-    threads::reset_own_state();
+    threads::reset_own_state_exec();
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;
     let mut sp =
@@ -2490,18 +2494,28 @@ fn pressure_tier_of(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool,
         {
             return (severe || reserve_at_risk).then_some(1);
         }
-        if mac && !severe {
+        if !severe {
             let bundle = path[..end].rsplit(|&b| b == b'/').next()?;
-            let wallpaper = path.starts_with(b"/System/Library/ExtensionKit/Extensions/")
-                && matches!(bundle, b"Wallpaper" | b"WallpaperImageExtension" | b"WallpaperAerialsExtension");
-            if wallpaper
-                || ![b"Widget".as_slice(), b"Poster", b"Wallpaper", b"Complication"]
-                    .iter()
-                    .any(|kind| find(bundle, kind).is_some())
-            {
-                // Attached settings panes and wallpaper providers stay live
-                // except as a last resort to protect return or at severe pressure.
+            // On iOS, PhotosPosterProvider.appex serves interactive photo-wallpaper selection,
+            // editing, and active custom photo wallpapers; spare it from early widget/poster jetsam
+            // just like macOS wallpaper providers (iDroid #4292).
+            let photos_poster =
+                path.starts_with(b"/System/Library/ExtensionKit/Extensions/") && bundle == b"PhotosPosterProvider";
+            if photos_poster {
                 return reserve_at_risk.then_some(2);
+            }
+            if mac {
+                let wallpaper = path.starts_with(b"/System/Library/ExtensionKit/Extensions/")
+                    && matches!(bundle, b"Wallpaper" | b"WallpaperImageExtension" | b"WallpaperAerialsExtension");
+                if wallpaper
+                    || ![b"Widget".as_slice(), b"Poster", b"Wallpaper", b"Complication"]
+                        .iter()
+                        .any(|kind| find(bundle, kind).is_some())
+                {
+                    // Attached settings panes and wallpaper providers stay live
+                    // except as a last resort to protect return or at severe pressure.
+                    return reserve_at_risk.then_some(2);
+                }
             }
         }
         return Some(0);
@@ -2528,23 +2542,15 @@ fn shed_under_pressure() {
 
     let mut total_kb: c_long = 0;
     let mut avail_kb: c_long = -1;
-    // SAFETY: standard fopen/fgets/fclose on /proc/meminfo with a local buffer.
-    unsafe {
-        let f = libc::fopen(c"/proc/meminfo".as_ptr(), c"r".as_ptr());
-        if !f.is_null() {
-            let mut line = [0u8; 128];
-            while !libc::fgets(line.as_mut_ptr().cast(), line.len() as c_int, f).is_null() {
-                let bytes = cbuf(&line).to_bytes();
-                if let Some(v) = parse_meminfo_kb(bytes, b"MemTotal:") {
-                    total_kb = v;
-                    continue;
-                }
-                if let Some(v) = parse_meminfo_kb(bytes, b"MemAvailable:") {
-                    avail_kb = v;
-                    break;
-                }
+    // Avoid holding the C FILE lock while launchd forks a child.
+    if let Ok(info) = std::fs::read("/proc/meminfo") {
+        for bytes in info.split(|b| *b == 10) {
+            if let Some(v) = parse_meminfo_kb(bytes, b"MemTotal:") {
+                total_kb = v;
+            } else if let Some(v) = parse_meminfo_kb(bytes, b"MemAvailable:") {
+                avail_kb = v;
+                break;
             }
-            libc::fclose(f);
         }
     }
     if total_kb <= 0 || avail_kb < 0 {
@@ -5143,6 +5149,13 @@ pub(crate) mod tests {
             let path = format!("/Applications/X.app/PlugIns/{bundle}.appex/{bundle}");
             assert_eq!(pressure_tier_for(path.as_bytes(), false, false, true), Some(0));
         }
+        // PhotosPosterProvider is spared from early widget/poster jetsam on both iOS and macOS (iDroid #4292).
+        let photos = b"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider";
+        for mac in [false, true] {
+            assert_eq!(pressure_tier_for(photos, false, false, mac), None);
+            assert_eq!(pressure_tier_for(photos, false, true, mac), Some(2));
+            assert_eq!(pressure_tier_for(photos, true, false, mac), Some(0));
+        }
     }
 
     #[test]
@@ -5518,7 +5531,6 @@ pub(crate) mod tests {
         fs::create_dir_all(&libexec).unwrap();
         path::set_root(&CString::new(root.as_os_str().as_encoded_bytes()).unwrap());
         let sock = base.join("gnss.sock");
-        crate::gnss::set_socket(&CString::new(sock.as_os_str().as_encoded_bytes()).unwrap());
 
         let stock = libexec.join("gpsd");
         let bridge = libexec.join("ikernel-gpsd");
@@ -5528,7 +5540,17 @@ pub(crate) mod tests {
         }
         let checked_exec_path = |path: &CStr| exec_target(path, None).map(|t| t.path);
         assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
+        crate::gnss::set_socket(&CString::new(sock.as_os_str().as_encoded_bytes()).unwrap());
+        assert!(!crate::gnss::is_available());
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
+        assert_eq!(crate::gnss::gpsd_exec_override(c"/other/gpsd"), None);
+        fs::set_permissions(&bridge, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
+        fs::set_permissions(&bridge, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::gnss::set_socket(c"");
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
         let _listener = UnixListener::bind(&sock).unwrap();
+        assert!(crate::gnss::is_available());
         assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
         fs::remove_file(stock).unwrap();
         assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));

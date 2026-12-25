@@ -54,6 +54,8 @@ pub unsafe fn convert_rows(
     rect: (usize, usize, usize, usize),
     rows: std::ops::Range<usize>,
 ) {
+    // No Adreno (Pixel 6 Pro): the panel takes the bytes as 0, R, G, B (found by experiment).
+    let shifted = shifted_panel();
     let (rx, ry, rw, rh) = rect;
     let x1 = (rx + rw).min(sw).min(dw);
     let y1 = (ry + rh).min(sh).min(dh);
@@ -65,7 +67,8 @@ pub unsafe fn convert_rows(
         // SAFETY: row y < dh of the destination, columns rx..x1 < dw (the caller's contract).
         let d = unsafe { std::slice::from_raw_parts_mut(dst.add(y * dst_stride + rx * 4), (x1 - rx) * 4) };
         for (o, i) in d.as_chunks_mut::<4>().0.iter_mut().zip(s.as_chunks::<4>().0) {
-            let px = rgba_to_bgrx(u32::from_le_bytes(*i));
+            let raw = u32::from_le_bytes(*i);
+            let px = if shifted { raw << 8 } else { rgba_to_bgrx(raw) };
             o.copy_from_slice(&px.to_le_bytes());
         }
     }
@@ -226,9 +229,6 @@ pub struct Panel {
     panel_on: AtomicBool,
     /// True while `ikernel` reports dimmed low-refresh Always-On Display (`IDPW(1, 1..=10 Hz)`).
     panel_aod: AtomicBool,
-    /// True when `@oneios-scanout` + `ikernel-gpuhost` are active: sends `IDNP(1)` on connect so `ikernel` skips
-    /// GPU-shown CPU downloads (`changed(true)`), and `IDNP(0)` if scanout stops.
-    scanout_active: AtomicBool,
     /// True when the guest is turned against KMS (the X710's 1600x2560 portrait guest on 2560x1600): frames of the
     /// guest's size are turned as the GPU host's pass turns them, not cut.
     turned: AtomicBool,
@@ -258,7 +258,6 @@ impl Panel {
             on_power,
             panel_on: AtomicBool::new(true),
             panel_aod: AtomicBool::new(false),
-            scanout_active: AtomicBool::new(false),
             turned: AtomicBool::new(false),
             scanout_owns_kms: Mutex::new(Arc::new(AtomicBool::new(false))),
             color_matrix: Mutex::new(None),
@@ -453,6 +452,11 @@ impl Panel {
                     }
                     let t0 = xh_core::time::monotonic_ns();
                     let shown = self.present(&pixels_buf, width as usize, height as usize);
+                    // Frames of a window server drawn on the CPU (--gpu-not backboardd) arrive here, not on the
+                    // scanout link: the first one shown is the guest being up (session/ready).
+                    if shown && !crate::session::is_guest_ready() {
+                        crate::session::guest_frame(true);
+                    }
                     stats.note(shown, xh_core::time::monotonic_ns() - t0, seq, self.strips.threads());
                 }
                 PanelMsg::Power { on, refresh_hz } => {
@@ -611,6 +615,12 @@ pub fn key_usage(code: u16) -> Option<u32> {
         KEY_POWER => Some(wire::USAGE_POWER),
         _ => None,
     }
+}
+
+/// True on a host without Adreno (the Pixel 6 Pro): its panel takes the bytes as 0, R, G, B.
+fn shifted_panel() -> bool {
+    static SHIFTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHIFTED.get_or_init(|| !std::path::Path::new("/dev/kgsl-3d0").exists())
 }
 
 #[cfg(test)]
@@ -784,7 +794,9 @@ mod tests {
         assert_eq!(one, many);
         // pixel (3, 2): from src (3, 2), swizzled
         let s = (2 * sw + 3) * 4;
-        assert_eq!(&one[2 * stride + 12..2 * stride + 16], &[src[s + 2], src[s + 1], src[s], 0xff]);
+        let want =
+            if shifted_panel() { [0, src[s], src[s + 1], src[s + 2]] } else { [src[s + 2], src[s + 1], src[s], 0xff] };
+        assert_eq!(&one[2 * stride + 12..2 * stride + 16], &want);
         // the rows past the source (29..33) and the padding stay untouched
         assert!(one[29 * stride..].iter().all(|b| *b == 0));
         assert!(one[dw * 4..stride].iter().all(|b| *b == 0));

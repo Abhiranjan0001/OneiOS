@@ -81,6 +81,18 @@ timers in 256 occupied slots went from 174.8 to 10.3 ns per scan.
 With all 256 timers armed it went from 339.8 to 194.1 ns. This excludes
 registration, thread wakeups and delivery. The workload is synthetic.
 
+A follow-up thermal and CPU/GPU efficiency pass ([ikernel-thermal-efficiency.md](port-handoff/ikernel-thermal-efficiency.md),
+host-tested only) sharded `shm` into 16 per-size-class locks with `MADV_REMOVE` tail
+reclaim for `>= 64 KiB` blocks, replaced raw spinlocks and `sched_yield()` loops with
+futex locks, eliminated redundant `lstat()` and `/proc/self/maps` walks, ported O(1)
+`kevent`/`ipc`/`sysctl` hot paths and upstream QoS/jetsam/GPU-host (`rvg-compile-*`
+`nice +4`, ADPF `#4390`, `DisplayPace` `#4240`, O(1) display events `#3107`) updates,
+demand-gated `PowerMode::On` SSC sensors, fixed `kgsl_boost` 20 Hz PMIC reads and
+`scanout_link`/`strips` leaks, enabled Turnip disk shader cache across all devices,
+honored `clocks-top=oneui` in `ikernel` mode where configured, pruned 15 crash-loop
+and Apple Intelligence daemons (`p1-2-v32`), and time-weighted `soc_avg_c` in
+`oneios-log`.
+
 ## Code ownership after cutover
 
 | Component | Owner |
@@ -88,7 +100,7 @@ registration, thread wakeups and delivery. The workload is synthetic.
 | iOS process loading, Darwin ABI, Mach services, VM and threads | The separate Rust ikernel |
 | Device-specific Android HAL and hardware access | Existing Rust code in `runtime/bridges/` and the hardware-facing pieces extracted from `xnuhost` |
 | Session supervision, thermal guards and recovery to One UI | OneiOS, preserving `oneos/interface.md` |
-| GPU command processing and display | Reuse Metal/Turnip and OneiOS's hardware path where compatible; verify ownership and synchronization before enabling direct scanout |
+| GPU command processing and display | Default: Metal2Vulkan + Reims (`reims-graphics.bundle` + `ikernel-gpuhost`, `ikernel-gpu-engine=reims`); opt-in on Adreno 740/750 (SM8550/SM8650): `UniXNU/NativeMetal` direct KGSL `0x4147` backend inside `ikernel` (`ikernel-gpu-engine=nativemetal`, falls back to `reims` when unsupported or absent; host-tested only) |
 
 The driver service must not depend on a running XNU, guest vCPUs, or hosted
 guest memory. Start with small, typed control messages and explicit resource
@@ -640,6 +652,21 @@ and built with `oneios-tool build ikernel rust`. Not booted. Update only
 alongside the Chrono wake, then verify the same call services process survives
 first scanout. A timeout or interruption logs `callservicesd startup: bounded fallback`.
 A launch after worker startup skips the wait and logs neither line.
+
+### Phone app that opens blank or ignores taps
+
+On an SM-S918B (24C69, 2026-12-22) with `native-cellular=1` and no usable SIM, the Phone app opened blank. Its main
+thread waited for `callservicesd`, which waited for `identityservicesd`. That waited for `ctkd`, which aborted about
+every ten seconds with `Unexpected aks_key_type 0`. CommCenter waited for `identityservicesd` too.
+
+AppleKeyStore selector 43 carries every operation on a SEP reference key. iKernel answered it with success and an
+empty reply, so CryptoTokenKit got a key of type 0. There is no SEP here, so on the phone profiles iKernel now
+answers `kIOReturnUnsupported`. This supplies no hardware key and does not establish Apple Account sign-in.
+
+The contributor reported on the SM-S918B with the v0.1.114-based branch: no `aks_key_type` abort in the first two
+minutes, and the Phone app drew its keypad. This backport has not been booted on a phone. The
+`serve_version_and_user_clients` unit test covers the unsupported reply and checks the existing keybag operations.
+Calls, SMS and mobile data were not tested.
 
 ### Always-On Display on existing V54 and V68 registries
 

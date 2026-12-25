@@ -685,6 +685,12 @@ xnuhost ... --set scale=2                              # one run, over the image
 | `/chosen display-scale`, `/product artwork-scale-factor`, `/chosen/xnuhost display-*`, boot argument `offline-legacy-unit-scale=N` | xnuhost (`docs/booter.md` 2.8) | MobileGestalt, the framebuffer driver |
 | `/chosen text-fixups` (scale 3, build 24A446, 24B156 or 24C69) | xnuhost | the kernel, for QuartzCore |
 
+The iKernel iOS launch now passes the hosted S24 Ultra logical layout explicitly as `--phone-display 1179x2556@3`
+(393x852 points). `phone ikernel sync-v54` applies the matching 24B156 `CADisplayMode preferredScale` patch.
+The flag sets iOS's backing scale independently of the physical KMS scanout mode, so the GPU can still
+scan out at 1440x3120 while the interface uses the same comfortable scale as the hosted engine. The macOS iKernel
+launch does not receive this iOS layout.
+
 Width and height are not a setting: xnuhost takes them from the panel, and the profile's `[display]` (1440x3120,
 120 Hz) is what it finds on this phone. An image built before this change has `main-screen-width=1320` in its
 seed's `identity.expect`: rebuild the image set, or `oneios-mg` reports the difference. `out/image/24A446` has
@@ -899,6 +905,17 @@ registration cache. On first install it adds the icon to compatible saved Home
 Screen layouts. Later updates leave the user's placement alone. During a firmware
 upgrade the same work runs against the migrated copy of Data. The original
 installation stays available for rollback. Host-tested only.
+
+When a first boot creates the Home Screen layout after guest preparation,
+`oneios-tool phone ikernel companion --allow-treble` reports the saved location
+and checks for the system bundle and a matching `OneiOS.app` bundle container.
+With iOS stopped, `--pin out/ikernel/guest` can add the verified system companion
+to a new last page. See [the reversible procedure](building.md#native-companion-icon).
+This leaves the app's signature, entitlements, installation type and registration
+unchanged. A visible icon or a container alone cannot establish a user install.
+The guest build uses system entitlements including `platform-application` and
+`com.apple.private.security.no-container`. A user install requires an appropriate
+user build and provisioning.
 
 | Helper | Job |
 |---|---|
@@ -1589,6 +1606,31 @@ The system Camera app still receives a processed still from the ISP and
 controls the encoded photo. This does not publish an Apple ProRAW format,
 implement an Apple sensor driver or enable Apple Neural Engine processing.
 
+### Native phone artwork
+
+The V54 firmware kit retains the original 3x product metadata on disk. In
+memory, the 720x1560 at 2x conventional-notch mode uses artwork subtype 2340
+and scale 2. The radius descriptor uses 75 pixels at scale 2. This keeps
+the native backing size and touch axes while supplying UIKit with a screen
+shape for the 360x780-point grid. The setting leaves the saved icon order
+and widget positions alone. See [the boot settings](booter.md).
+
+### Native GPS daemon selection
+
+On the Mi A3 GSI with iOS 27.3 (`24C69`), the Android GNSS HAL lookup failed.
+The stock `gpsd` tried to find Apple SPI hardware and asserted twice in
+`GnssHalCommSpi.cpp` about eleven seconds apart. When xnuhost supplies a nonempty
+`--gnss-socket` path, iKernel now runs the installed executable
+`/usr/libexec/ikernel-gpsd` for launchd's `/usr/libexec/gpsd` request even if
+the socket is absent. The stock file and launchd job stay intact. Without a
+configured path, automatic discovery still requires an existing socket.
+
+The [guest bridge](../userland/ikernel-gpsd/ikernel-gpsd.m) waits for a CoreGPS
+`START` request before opening [the GNSS device](hardware.md#native-gnss-availability).
+Host tests passed with `runtime/ikernel/test-host.sh --bin ikernel -- gnss`.
+On a phone, check for `ikernel-gpsd: listening on Mach service com.apple.gpsd`
+and no repeated SPI assertion. A listening daemon alone does not confirm a location fix.
+
 ### Native cellular call services
 
 On iPhone18,2 24B156, WirelessRadioManagerd retried roughly every 15 seconds
@@ -1651,3 +1693,11 @@ its audio presets survive when the installed driver has the input FIFO.
 The wide camera gains supported 4:3 MultiCam formats. The profile clears
 unsupported vision data delivery in device and common settings.
 [Camera setup](building.md#6-on-the-phone) covers updating existing roots.
+
+### Native setup preferences after migration
+
+On a freshly prepared Mi A3 test root, the setup migrator left only the two-element
+`lastPrepareLaunchSentinel` value. For this specific state, stop the guest and run
+`oneios-tool phone ikernel repair-setup-seed --allow-treble`. The command backs up
+the original, keeps the sentinel and reapplies the installer defaults. It refuses a
+domain with additional keys. The backup path is printed on success.

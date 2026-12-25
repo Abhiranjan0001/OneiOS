@@ -54,13 +54,16 @@ mod jailbreak;
 mod kevent;
 mod loader;
 mod lock;
+mod lse_stub;
 mod mach;
 mod macho;
 mod memobj;
 mod mig;
 mod native_adreno;
+mod nativemetal;
 mod pacga;
 mod path;
+mod plain_forms;
 mod proc;
 mod qos;
 mod regions;
@@ -128,17 +131,30 @@ fn truncate_utf8(bytes: &[u8], max_len: usize) -> String {
     String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
-/// Records the active panel shape (`"{width}x{height}@{scale}\n"`) in `<parent-of-root>/display-mode`
+/// Records the active panel shape and artwork variant in `<parent-of-root>/display-mode`
 /// and drops MobileGestalt's screen-geometry caches whenever the shape changes (iDroid #3501).
 ///
 /// Leaves `Managed Preferences/mobile/com.apple.springboard.plist` untouched (Dynamic Island
 /// idle-fill preference lives in `oneios-fwprep` per #3627, and S24/S25/S26 Ultra keeps OneiOS's
 /// own island tweak). Returns `true` if the display mode changed and cache invalidation ran.
-pub(crate) fn sync_display_mode_cache(root: &std::path::Path, width: u32, height: u32, scale: u32) -> bool {
+pub(crate) fn sync_display_mode_cache(
+    root: &std::path::Path,
+    width: u32,
+    height: u32,
+    scale: u32,
+    notch: bool,
+) -> bool {
     if width == 0 || height == 0 || scale == 0 {
         return false;
     }
-    let mode = format!("{width}x{height}@{scale}\n");
+    let shape = if !notch {
+        ""
+    } else if iokit::compact_notch(width, height, scale) {
+        "-notch-2340"
+    } else {
+        "-notch"
+    };
+    let mode = format!("{width}x{height}@{scale}{shape}\n");
     let marker_dir = match root.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => std::path::Path::new("."),
@@ -183,10 +199,7 @@ pub(crate) fn sync_display_mode_cache(root: &std::path::Path, width: u32, height
         }
     }
 
-    if ok {
-        let _ = std::fs::write(&marker, mode.as_bytes());
-    }
-    ok
+    ok && std::fs::write(&marker, mode.as_bytes()).is_ok()
 }
 
 #[cfg(not(test))]
@@ -218,7 +231,7 @@ mod main_cpp {
     fn usage() -> ! {
         let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
 [--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] \
-[--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... \
+[--gpu SOCKET | --gpu-record FILE | --gpu-engine reims|nativemetal] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... \
 [--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] \
 [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... [--gamepad SLOT VID PID FLAGS UUID NAME]... \
 [--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--casefold-volume PATH] [--direct-lookup] \
@@ -323,6 +336,7 @@ mod main_cpp {
             let mut native_adreno_app: *const c_char = null();
             let mut native_adreno_socket: *const c_char = null();
             let mut native_adreno_compositor = false;
+            let mut gpu_engine_nativemetal = false;
             let mut scratch: *const c_char = null();
             let mut fold_volume: *const c_char = null();
             let mut battery_socket: *const c_char = null();
@@ -532,6 +546,16 @@ mod main_cpp {
                 } else if eq(a, c"--native-adreno-socket") && has {
                     i += 1;
                     native_adreno_socket = arg(i);
+                } else if eq(a, c"--gpu-engine") && has {
+                    i += 1;
+                    let engine = arg(i);
+                    if eq(engine, c"nativemetal") {
+                        gpu_engine_nativemetal = true;
+                    } else if eq(engine, c"reims") {
+                        gpu_engine_nativemetal = false;
+                    } else {
+                        usage();
+                    }
                 } else if eq(a, c"--gpu-only") && has {
                     i += 1;
                     let prog = cstr(arg(i)).to_string_lossy().into_owned();
@@ -609,8 +633,18 @@ mod main_cpp {
                 let phone = identity::get();
                 iokit::g_panel_width.store(phone.panel_width, Ordering::Relaxed);
                 iokit::g_panel_height.store(phone.panel_height, Ordering::Relaxed);
-                iokit::g_panel_ppi.store(phone.panel_ppi, Ordering::Relaxed);
+                // A physical --panel density (including an explicit ikernel-ppi)
+                // takes precedence over the layout's estimated density.
+                if iokit::g_panel_ppi.load(Ordering::Relaxed) == 0 {
+                    iokit::g_panel_ppi.store(phone.panel_ppi, Ordering::Relaxed);
+                }
             }
+            let notch = identity::phone()
+                && std::env::var_os("ONEIOS_PHONE_NOTCH").as_deref() == Some(std::ffi::OsStr::new("1"));
+            iokit::set_phone_notch(notch);
+            crate::threads::set_ui_nice_floor(
+                std::env::var_os("ONEIOS_UI_NICE_FLOOR").as_deref() == Some(std::ffi::OsStr::new("1")),
+            );
             if identity::phone() && eq(program, c"/sbin/launchd") {
                 let phone = identity::get();
                 let width = match iokit::g_panel_width.load(Ordering::Relaxed) {
@@ -622,7 +656,10 @@ mod main_cpp {
                     v => v,
                 };
                 let scale = identity::display_scale();
-                if crate::sync_display_mode_cache(root_path, width, height, scale) {
+                if notch {
+                    logf!("ikernel: display: conventional notch, Dynamic Island off");
+                }
+                if crate::sync_display_mode_cache(root_path, width, height, scale, notch) {
                     logf!(
                         "ikernel: display: cleared MobileGestalt cache for display mode %ux%u@%u",
                         width,
@@ -725,20 +762,26 @@ mod main_cpp {
             memobj::init();
             iosurface::init();
             iokit::init_input();
-            // A GPU device recorded on a host: the accelerator Metal finds answers for it.
-            if if !gpu_host.is_null() {
+            // A GPU device: opt-in NativeMetal (direct KGSL on Adreno 740/750), Reims host socket,
+            // or recorded device.
+            if if gpu_engine_nativemetal {
+                !gpu::use_nativemetal()
+            } else if !gpu_host.is_null() {
                 !gpu::use_host(cstr(gpu_host))
             } else {
                 !gpu_record.is_null() && !gpu::use_record(cstr(gpu_record))
             } {
                 libc::exit(2);
             }
-            if !gpu_host.is_null() && first_pid == 1 {
+            if (gpu_engine_nativemetal || !gpu_host.is_null()) && first_pid == 1 {
                 gpu::seed_corevideo_alignment(path::root());
             }
             vm::reserve_all();
             install_signal_handlers();
             install_seccomp();
+            if first_pid == 1 && identity::phone() {
+                memobj::start_collector();
+            }
             let mut gargv: [*const c_char; 64] = [null(); 64];
             let mut gargc = 0usize;
             let mut k = i;
@@ -791,7 +834,7 @@ mod tests {
         // S24/S25/S26 Ultra steady-state marker already recorded.
         std::fs::write(dir.path().join("display-mode"), b"1440x3120@3\n").unwrap();
 
-        assert!(!sync_display_mode_cache(&root, 1440, 3120, 3));
+        assert!(!sync_display_mode_cache(&root, 1440, 3120, 3, false));
         assert_eq!(std::fs::read(&fixed).unwrap(), b"cached-ultra-gestalt");
         assert_eq!(std::fs::read(&springboard).unwrap(), b"existing-managed-pref");
     }
@@ -816,7 +859,7 @@ mod tests {
         std::fs::write(dir.path().join("display-mode"), b"1440x3120@3\n").unwrap();
 
         // Shape change (e.g. Fold cover -> inner, or --panel override): drops both caches and updates marker.
-        assert!(sync_display_mode_cache(&root, 1812, 2176, 3));
+        assert!(sync_display_mode_cache(&root, 1812, 2176, 3, false));
         assert!(!fixed.exists());
         assert!(!uuid.exists());
         assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "1812x2176@3\n");
@@ -824,11 +867,11 @@ mod tests {
 
         // Subsequent boot with the same shape does not touch a newly generated cache.
         std::fs::write(&fixed, b"fresh-cache").unwrap();
-        assert!(!sync_display_mode_cache(&root, 1812, 2176, 3));
+        assert!(!sync_display_mode_cache(&root, 1812, 2176, 3, false));
         assert_eq!(std::fs::read(&fixed).unwrap(), b"fresh-cache");
 
         // Scale change also invalidates.
-        assert!(sync_display_mode_cache(&root, 1812, 2176, 2));
+        assert!(sync_display_mode_cache(&root, 1812, 2176, 2, false));
         assert!(!fixed.exists());
         assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "1812x2176@2\n");
     }
@@ -845,8 +888,20 @@ mod tests {
         std::fs::create_dir_all(fixed.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&victim, &fixed).unwrap();
 
-        assert!(!sync_display_mode_cache(&root, 1080, 2340, 3));
+        assert!(!sync_display_mode_cache(&root, 1080, 2340, 3, false));
         assert!(victim.exists(), "symlink target outside root must never be unlinked");
         assert!(!dir.path().join("display-mode").exists());
+    }
+
+    #[test]
+    fn notch_change_refreshes_gestalt_once_in_either_direction() {
+        let dir = TempDir::new("notch");
+        let root = dir.path().join("rootfs");
+        assert!(sync_display_mode_cache(&root, 720, 1560, 2, false));
+        std::fs::write(dir.path().join("display-mode"), "720x1560@2-notch\n").unwrap();
+        assert!(sync_display_mode_cache(&root, 720, 1560, 2, true));
+        assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "720x1560@2-notch-2340\n");
+        assert!(!sync_display_mode_cache(&root, 720, 1560, 2, true));
+        assert!(sync_display_mode_cache(&root, 720, 1560, 2, false));
     }
 }

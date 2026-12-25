@@ -275,7 +275,8 @@ pub fn install() {
     vm::mark(vm::kCommpage, vm::kPage, true);
     vm::mark(vm::kCommpageRo, vm::kPage, true);
     let ro = vm::kCommpageRo as *mut u8;
-    // Not sysconf: it takes stdio's lock (crate::bsd_sysctl::ncpu), and this runs in exec, in a forked process.
+    // Seed hw.ncpu before guest forks. Bionic sysconf opens cpu/possible
+    // through stdio, whose lock can be inherited from a vanished sibling.
     let ncpu = crate::bsd_sysctl::ncpu();
     let caps = capabilities(ncpu);
     let mut si: libc::sysinfo = unsafe { core::mem::zeroed() };

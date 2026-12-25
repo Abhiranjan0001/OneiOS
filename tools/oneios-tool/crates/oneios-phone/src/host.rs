@@ -413,6 +413,9 @@ pub const TABLE: &[HostDevice] = &[
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
+    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550, kalama; profiles/host-galaxy-s23-ultra-sm8550.toml, issue #531).
+    // SM-S918U1 booted iOS 27.3 (24C69) in iKernel with hardware GPU acceleration verified at 120 Hz; keep
+    // takeover: false until post-0.1.114 App Store stability and clean return to One UI are confirmed.
     HostDevice {
         name: "galaxy-s23-ultra",
         label: "Galaxy S23 Ultra (SM-S918, SM8550)",
@@ -588,6 +591,40 @@ pub const TABLE: &[HostDevice] = &[
         env: &[],
         takeover: false,
     },
+    HostDevice {
+        name: "galaxy-s24-exynos",
+        label: "Galaxy S24 Exynos (SM-S921B, s5e9945)",
+        models: &["SM-S921B"],
+        devices: &["e1s"],
+        socs: &["s5e9945"],
+        platforms: &["erd9945"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@120",
+            "hw-backend-display=treble",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"],
+        takeover: false,
+    },
+    // Google Pixel 6 Pro (raven, Tensor gs101, Mali-G78). [F] read on the phone 2026-12-17. The OneOS app matches a row by model and SoC.
+    // Other Tensor phones may report ro.soc.model=Tensor too. Hosted 2D until a boot proves more.
+    HostDevice {
+        name: "pixel-6-pro",
+        label: "Pixel 6 Pro (raven, gs101)",
+        models: &["Pixel 6 Pro"],
+        devices: &["raven"],
+        socs: &["Tensor"],
+        platforms: &["gs101"],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=1440x3120@120",
+        ],
+        env: &[],
+        takeover: false,
+    },
 ];
 
 /// What was read (an empty string: not there).
@@ -681,7 +718,19 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe"));
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-s24-exynos"
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
+    let candidates = || {
+        TABLE
+            .iter()
+            .filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"))
+    };
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {
@@ -797,6 +846,15 @@ mod tests {
         assert_eq!(name(&facts("SM-S942U", "m1q", "canoe", "SM8850")), "galaxy-s26");
         assert_eq!(name(&facts("SM-S942B", "m1s", "s5e9965", "s5e9965")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("", "m1s", "", "")), "galaxy-s26-exynos");
+        // The Exynos S24 needs the exact model, codename and SoC together; never an FE model on the same SoC.
+        assert_eq!(name(&facts("SM-S921B", "e1s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("", "e1s", "", "")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B", "e1s", "erd9945", "")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B", "e1s", "erd9945", "SM8650")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S921B/DS", "e1s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S926B", "e2s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S731B", "r13s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
+        assert_ne!(name(&facts("SM-S721B", "r12s", "erd9945", "s5e9945")), "galaxy-s24-exynos");
         assert_eq!(name(&facts("SM-A566E", "a56x", "s5e8855", "s5e8855")), "galaxy-a56");
         assert_eq!(name(&facts("SM-A556B", "a55x", "s5e8845", "s5e8845")), "galaxy-a55");
         assert_eq!(name(&facts("SM-A556E", "a55x", "s5e8845", "s5e8845")), "galaxy-a55");
@@ -813,6 +871,9 @@ mod tests {
         assert_eq!(name(&facts("SM-X710", "gts9wifi", "kalama", "SM8550")), "galaxy-tab-s9-wifi");
         assert_eq!(name(&facts("", "gts9wifi", "", "")), "galaxy-tab-s9-wifi");
         // Experimental S23/Flip/Fold rows: populated socs/platforms match cleanly while preserving flagship SoC fallback.
+        let (s23u, why) = matched(&facts("SM-S918U1", "dm3q", "kalama", "SM8550")).expect("SM-S918U1");
+        assert_eq!((s23u.name, why.as_str(), s23u.takeover), ("galaxy-s23-ultra", "ro.product.model=SM-S918U1", false));
+        assert_eq!(name(&facts("", "dm3q", "", "")), "galaxy-s23-ultra");
         assert_eq!(name(&facts("SM-F946B", "", "", "SM8550")), "galaxy-fold5");
         assert_eq!(name(&facts("SM-F946B", "q5q", "kalama", "SM8550")), "galaxy-fold5");
         assert_eq!(name(&facts("SM-F766B", "b7s", "s5e9955", "s5e9955")), "galaxy-flip7");
@@ -827,7 +888,7 @@ mod tests {
         assert_eq!(name(&facts("", "", "trinket", "")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "", "", "Trinket")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "pa1q", "", "")), "galaxy-s25");
-        let base = facts("SM-S921B", "e1q", "pineapple", "SM8650");
+        let base = facts("SM-S921U", "e1q", "pineapple", "SM8650");
         assert_eq!(name(&base), "unknown");
         assert!(line(&base).starts_with("host: automatic (untested), engine=ikernel metal=required"));
         assert_eq!(name(&facts("", "", "SUN", "")), "galaxy-s25-ultra");
@@ -969,7 +1030,6 @@ mod tests {
             ("", "r13s", "", ""),
             ("", "", "erd9945", ""),
             ("", "", "", "s5e9945"),
-            ("SM-S921B", "e1s", "erd9945", "s5e9945"),
             ("SM-S926B", "e2s", "erd9945", "s5e9945"),
             ("SM-S721B", "r12s", "erd9945", "s5e9945"),
         ] {

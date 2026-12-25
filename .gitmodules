@@ -6,3 +6,6 @@
 [submodule "external/ikernel-oneios"]
 	path = external/ikernel-oneios
 	url = https://github.com/tiann/iDroid.git
+[submodule "userland/OneInstaller"]
+	path = userland/OneInstaller
+	url = https://github.com/denis0001-dev/OneInstaller

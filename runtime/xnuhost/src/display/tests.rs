@@ -1307,7 +1307,9 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
         target: AtomicTarget {
             plane: 93,
             fb_prop: 17,
+            source: None,
             split_plane: None,
+            split_source: None,
             fence: AtomicFenceKind::ConnRetireFence { connector: 68, prop: 75 },
         },
         left: plane_93,
@@ -1520,7 +1522,9 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
     let sde_out_target = AtomicTarget {
         plane: 93,
         fb_prop: 17,
+        source: None,
         split_plane: Some((144, 17)),
+        split_source: None,
         fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 201, prop: 203 },
     };
     assert_eq!(sde_out_target.max_inflight(), 2);
@@ -1535,7 +1539,9 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
     let out_target = AtomicTarget {
         plane: 93,
         fb_prop: 17,
+        source: None,
         split_plane: None,
+        split_source: None,
         fence: AtomicFenceKind::CrtcOutFence { crtc: 201, prop: 24 },
     };
     assert_eq!(out_target.max_inflight(), 1);
@@ -1549,7 +1555,9 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
     let ev_target = AtomicTarget {
         plane: 93,
         fb_prop: 17,
+        source: None,
         split_plane: None,
+        split_source: None,
         fence: AtomicFenceKind::PageFlipEvent { crtc: 201, active_prop: 22 },
     };
     assert_eq!(ev_target.max_inflight(), 1);
@@ -1841,8 +1849,13 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
         // at 1080x2340 and must be centered inside that buffer.
         present: Present::SetCrtc,
         atomic: None,
+        addfb2_modifiers: false,
+        scanout_flip_seq: 0,
+        scanout_flip_done: 0,
         w: PANEL_W,
         h: PANEL_H,
+        mm_width: 0,
+        mm_height: 0,
         stride: PANEL_STRIDE,
         panel_vrr: None,
         closed: false,

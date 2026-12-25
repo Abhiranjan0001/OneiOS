@@ -53,8 +53,34 @@ concurrency:
   group: gunyah-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  overlay:
+  plan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      linux_runner: ${{ steps.runners.outputs.linux_runner }}
+      heavy_runner: ${{ steps.runners.outputs.heavy_runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select GitHub-hosted runner and self-hosted ARC split
+        id: runners
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOW: gunyah
+          OWNER_RUN: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner) }}
+          ARC_RUNNER: ${{ vars.ONEIOS_LINUX_IOS_RUNNER }}
+          PREFER_ARC: ${{ vars.ONEIOS_PREFER_ARC }}
+          GH_CAPACITY: ${{ vars.ONEIOS_GH_CAPACITY || '20' }}
+          ARC_CAPACITY: ${{ vars.ONEIOS_ARC_CAPACITY || '8' }}
+          GH_SPILL_THRESHOLD: ${{ vars.ONEIOS_GH_CONCURRENCY_LIMIT || vars.ONEIOS_GH_CONCURRENCY_THRESHOLD || '16' }}
+          GH_QUEUED_THRESHOLD: ${{ vars.ONEIOS_GH_QUEUED_THRESHOLD || '4' }}
+        run: bash .github/scripts/select-linux-runner.sh
+  overlay:
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,7 +107,8 @@ jobs:
           path: ${{ runner.temp }}/overlay.log
           if-no-files-found: ignore
   build:
-    runs-on: ubuntu-24.04
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.heavy_runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,7 +124,8 @@ jobs:
             grep -q "$c" "$RUNNER_TEMP/usage.txt" || { echo "build gunyah -h does not name $c"; exit 1; }
           done
   engine:
-    runs-on: ubuntu-24.04
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

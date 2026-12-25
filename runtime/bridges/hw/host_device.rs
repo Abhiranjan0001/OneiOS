@@ -98,6 +98,7 @@ pub struct AutomaticProfile {
     pub gpu_probe: &'static str,
     pub udmabuf: bool,
     pub panel: Option<(u32, u32)>,
+    pub primary_drm_card: Option<String>,
     pub panels: Vec<String>,
     pub backend: super::hw_backend::Backend,
     pub ram_mib: Option<u32>,
@@ -132,8 +133,51 @@ fn sanitize_token(raw: &str, max_len: usize) -> String {
 }
 
 fn parse_panel_mode(mode: &str) -> Option<(u32, u32)> {
-    let (w, h) = mode.split_once('x')?;
-    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    let s = mode.trim();
+    let w_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    if w_len == 0 {
+        return None;
+    }
+    let rest = s[w_len..].strip_prefix('x').or_else(|| s[w_len..].strip_prefix('X'))?;
+    let w = s[..w_len].parse::<u32>().ok()?;
+    let h_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if h_len == 0 {
+        return None;
+    }
+    let h_digits = &rest[..h_len];
+    let suffix = &rest[h_len..];
+    let h = if h_digits.len() > 4 {
+        let lower_suffix = suffix.to_ascii_lowercase();
+        let is_exynos_suffix =
+            lower_suffix.starts_with("hs") || lower_suffix.starts_with("cmd") || lower_suffix.starts_with("vi");
+        if !is_exynos_suffix {
+            return None;
+        }
+        let mut parsed = None;
+        for hz in ["144", "120", "90", "60"] {
+            if let Some(stripped) = h_digits.strip_suffix(hz) {
+                if (3..=4).contains(&stripped.len()) {
+                    if let Ok(val) = stripped.parse::<u32>() {
+                        if (240..=8192).contains(&val) {
+                            parsed = Some(val);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        parsed?
+    } else {
+        if !suffix.is_empty()
+            && !matches!(
+                suffix.as_bytes()[0].to_ascii_lowercase(),
+                b'x' | b'@' | b'p' | b'i' | b'c' | b'v' | b'h' | b'r' | b'_' | b'-' | b' '
+            )
+        {
+            return None;
+        }
+        h_digits.parse::<u32>().ok()?
+    };
     ((240..=8192).contains(&w) && (240..=8192).contains(&h)).then_some((w, h))
 }
 
@@ -148,7 +192,7 @@ fn matches_samsung_fold_codename(device: &str, lead: u8) -> bool {
     b.len() == 3
         && b[0].eq_ignore_ascii_case(&lead)
         && b[1].is_ascii_digit()
-        && matches!(b[2].to_ascii_lowercase(), b'q' | b's' | b'r')
+        && matches!(b[2].to_ascii_lowercase(), b'q'..=b's')
 }
 
 fn is_samsung_host(facts: &HostFacts) -> bool {
@@ -244,11 +288,13 @@ impl AutomaticProfile {
     /// Returns ONLY safe portable defaults for an automatic profile (never inheriting `takeover: true`, `gpu=2d`,
     /// `clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps).
     pub fn safe_config_defaults(&self) -> Vec<String> {
-        let mut out = vec![
-            format!("hw-backend={}", self.backend.name()),
-            "hw-backend-haptics=treble".to_owned(),
-            "hw-backend-fallback=1".to_owned(),
-        ];
+        let mut out = vec![format!("hw-backend={}", self.backend.name())];
+        let non_card0 = self.primary_drm_card.as_deref().is_some_and(|p| p != "/dev/dri/card0");
+        if non_card0 || self.gpu_probe == "drm-amdgpu" {
+            out.push("hw-backend-display=treble".to_owned());
+        }
+        out.push("hw-backend-haptics=treble".to_owned());
+        out.push("hw-backend-fallback=1".to_owned());
         if let Some((w, h)) = self.panel {
             out.push(format!("panel-fallback={w}x{h}"));
         } else if let Some(pf) =
@@ -339,6 +385,7 @@ impl HostFacts {
         }
         let gpu = treble::probe_gpu(root, &Default::default());
         let cards = treble::discover_drm_cards(root);
+        let primary_drm_card = cards.first().map(|card| card.card_path.clone());
         let panel = cards.first().and_then(|card| parse_panel_mode(&card.mode));
         let panels: Vec<String> = cards
             .iter()
@@ -381,6 +428,7 @@ impl HostFacts {
             gpu_probe: if matches!(gpu.accel, treble::GpuAccel::Software2d) { "unknown" } else { gpu.accel.name() },
             udmabuf: gpu.udmabuf,
             panel,
+            primary_drm_card,
             panels,
             backend: treble::resolve_auto_backend(self, None),
             ram_mib,
@@ -410,7 +458,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // A SoC or platform is a fallback only when the Android phone identity is incomplete.
-static TABLE: [HostDevice; 23] = [
+static TABLE: [HostDevice; 25] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -1036,8 +1084,11 @@ static TABLE: [HostDevice; 23] = [
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
-    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550 / Adreno 740). Experimental profile-only entry (not phone-booted);
-    // QHD+ 1440x3088@120 panel and S Pen digitizer, takeover: false until phone-verified.
+    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550 / Adreno 740), profiles/host-galaxy-s23-ultra-sm8550.toml, issue #531.
+    // [F] SM-S918U1 (dm3q, Android 17 S918U1UEU8GZIF, kernel 5.15.197-android13, 1440x3088@120 Hz QHD+ panel, S Pen)
+    // booted iOS 27.3 (24C69) in iKernel (runtime 0.1.114) with Home Screen, display, touch, and hardware GPU
+    // acceleration verified at 120 Hz. Keep takeover: false until post-0.1.114 App Store stability and clean return
+    // to One UI are confirmed.
     HostDevice {
         name: "galaxy-s23-ultra",
         label: "Galaxy S23 Ultra (SM-S918, SM8550)",
@@ -1231,6 +1282,49 @@ static TABLE: [HostDevice; 23] = [
         env: NONE,
         takeover: false,
     },
+    // Galaxy S24 Exynos (SM-S921B, e1s; Exynos 2400 s5e9945, platform erd9945) [F] read on an SM-S921B (One UI 8,
+    // KernelSU, 2026-12-19/21, docs/s24-exynos.md). Strictly matched on model, codename and SoC together, as the
+    // S25 FE row: the S24 FE (r12s) and the S25 FE (r13s) share s5e9945/erd9945 (docs/port-handoff/s25-fe.md); the
+    // S24+ (SM-S926B, e2s, a 1440x3120 panel) is not run yet and not matched. Xclipse 940 (sgpu on the amdgpu UAPI):
+    // the hosted path stays gpu=2d as the other Exynos rows. Run with engine=ikernel (iOS 27.3 24C69 and 27.2.1
+    // 24B156): the panel is card1 (exynos-drm, DSI-1, 1080x2340 up to 120 Hz) and card0 is the sgpu node, which
+    // treble discovery tells apart. env: no core_ctl on Exynos (ONEIOS_CPU_FAST_FIRST=1), and exynos-drm reads a
+    // linear framebuffer at width x 4 bytes a row whatever its pitch (ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1), and 8 GB
+    // of RAM (ONEIOS_PROACTIVE_RECLAIM=1): docs/s24-exynos.md.
+    HostDevice {
+        name: "galaxy-s24-exynos",
+        label: "Galaxy S24 Exynos (SM-S921B, s5e9945)",
+        models: &["SM-S921B"],
+        devices: &["e1s"],
+        socs: &["s5e9945"],
+        platforms: &["erd9945"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@120",
+            "hw-backend-display=treble",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"],
+        takeover: false,
+    },
+    // Google Pixel 6 Pro (raven, Tensor gs101, Mali-G78). [F] read on the phone 2026-12-17. The OneOS app matches a row by model and SoC.
+    // Other Tensor phones may report ro.soc.model=Tensor too. Hosted 2D until a boot proves more.
+    HostDevice {
+        name: "pixel-6-pro",
+        label: "Pixel 6 Pro (raven, gs101)",
+        models: &["Pixel 6 Pro"],
+        devices: &["raven"],
+        socs: &["Tensor"],
+        platforms: &["gs101"],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=1440x3120@120",
+        ],
+        env: NONE,
+        takeover: false,
+    },
 ];
 
 /// The table, in match order (the home device first).
@@ -1395,7 +1489,21 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe"));
+    // The S24 Exynos defaults likewise need SM-S921B + e1s + s5e9945 together: the S24 FE (SM-S721B, r12s) and the
+    // S25 FE (SM-S731B, r13s) are the same Exynos 2400.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-s24-exynos"
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
+    let candidates = || {
+        TABLE
+            .iter()
+            .filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"))
+    };
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {
@@ -1492,6 +1600,10 @@ pub fn host_choose(
     };
     let f = host_read(props_file, root).map_err(|_| format!("cannot read the property file {props_file}"))?;
     if let Some(e) = named {
+        // This experimental row uses device-specific display workarounds, so even a forced profile must match.
+        if e.name == "galaxy-s24-exynos" && host_match(&f).is_none_or(|(matched, _)| matched.name != e.name) {
+            return Err("galaxy-s24-exynos needs SM-S921B / e1s / s5e9945".to_owned());
+        }
         return Ok((Some(e), f, format!("host-device={} (forced)", e.name)));
     }
     Ok(match host_match(&f) {
@@ -1561,6 +1673,12 @@ pub fn host_tool(hw: &mut HwSettings) -> Result<(Option<&'static HostDevice>, St
             if let Some(profile) = f.automatic_profile(&var("ONEIOS_HOST_ROOT")) {
                 if hw.all == super::hw_backend::Backend::Unset {
                     hw.all = profile.backend;
+                }
+                if hw.one[super::hw_backend::Bridge::Display as usize] == super::hw_backend::Backend::Unset
+                    && (profile.primary_drm_card.as_deref().is_some_and(|p| p != "/dev/dri/card0")
+                        || profile.gpu_probe == "drm-amdgpu")
+                {
+                    hw.one[super::hw_backend::Bridge::Display as usize] = super::hw_backend::Backend::Treble;
                 }
                 format!("host: automatic (untested), {}; read: {}", profile.summary(), host_describe(&f))
             } else if haptics_default {
@@ -1652,14 +1770,29 @@ mod tests {
             ("", "r13s", "", ""),
             ("", "", "erd9945", ""),
             ("", "", "", "s5e9945"),
-            // Other Exynos 2400 Galaxy phones
-            ("SM-S921B", "e1s", "erd9945", "s5e9945"),
+            // Other Exynos 2400 Galaxy phones (the S24 Exynos has its own row, checked below)
             ("SM-S926B", "e2s", "erd9945", "s5e9945"),
             ("SM-S721B", "r12s", "erd9945", "s5e9945"),
         ] {
             assert!(
                 host_match(&facts(model, device, platform, soc)).is_none(),
                 "unexpected match for {model}/{device}/{platform}/{soc}"
+            );
+        }
+        let s24 = host_match(&facts("SM-S921B", "e1s", "erd9945", "s5e9945")).map(|(r, _)| r.name);
+        assert_eq!(s24, Some("galaxy-s24-exynos"));
+        for (model, device, soc) in [
+            ("SM-S921B", "e1s", ""),
+            ("SM-S921B", "e1s", "SM8650"),
+            ("SM-S921B", "r12s", "s5e9945"),
+            ("SM-S921B/DS", "e1s", "s5e9945"),
+            ("", "e1s", "s5e9945"),
+            ("SM-S926B", "e2s", "s5e9945"),
+            ("SM-S731B", "r13s", "s5e9945"),
+        ] {
+            assert_ne!(
+                host_match(&facts(model, device, "erd9945", soc)).map(|(r, _)| r.name),
+                Some("galaxy-s24-exynos")
             );
         }
         // SoC/machine/DT fallbacks alone must never pick galaxy-s25-fe.
@@ -1683,5 +1816,85 @@ mod tests {
         // Conflicting SoC with r13s codename must also not select galaxy-s25-fe.
         let mixed = host_match(&facts("SM-S731B", "r13s", "s5e8855", "s5e8855")).map(|(r, _)| r.name);
         assert_ne!(mixed, Some("galaxy-s25-fe"));
+    }
+
+    #[test]
+    fn s23_ultra_matches_and_keeps_takeover_off() {
+        let (row, why) = host_match(&facts("SM-S918U1", "dm3q", "kalama", "SM8550")).expect("S23 Ultra must match");
+        assert_eq!(row.name, "galaxy-s23-ultra");
+        assert_eq!(why, "ro.product.model=SM-S918U1");
+        assert!(!row.takeover);
+        assert!(row.config.contains(&"panel-fallback=1440x3088@120"));
+        assert!(row.config.contains(&"pen=auto"));
+    }
+
+    #[test]
+    fn parse_panel_mode_handles_real_android_drm_sysfs_modes() {
+        for (raw, want) in [
+            ("1080x2340", Some((1080, 2340))),
+            ("1440x3120", Some((1440, 3120))),
+            ("2504x2256", Some((2504, 2256))),
+            ("1080x2340x120xvi", Some((1080, 2340))),
+            ("1080x2340x120xcm", Some((1080, 2340))),
+            ("1848x2448x120xvi", Some((1848, 2448))),
+            ("1260x2800x60cmd", Some((1260, 2800))),
+            ("1280x2800x60cmd", Some((1280, 2800))),
+            ("1280x2772x120vid", Some((1280, 2772))),
+            ("1080x2340120hs", Some((1080, 2340))),
+            ("1080x240090hs", Some((1080, 2400))),
+            ("1080x2340@120hs", Some((1080, 2340))),
+            ("1080x234060hs", Some((1080, 2340))),
+            ("1080x2340144hs", Some((1080, 2340))),
+            ("1080x2340120cmd", Some((1080, 2340))),
+            ("1080x2340120vi", Some((1080, 2340))),
+            ("1920x1080p60", Some((1920, 1080))),
+            ("1920x1080i", Some((1920, 1080))),
+            ("1080x2340c60", Some((1080, 2340))),
+            ("1080x2340v120", Some((1080, 2340))),
+            ("  1080x2340x120xvi\n", Some((1080, 2340))),
+            // Out-of-range or malformed modes must still be rejected.
+            ("8193x10000", None),
+            ("1080x10000", None),
+            ("1080x2340120", None),
+            ("1080x234099hs", None),
+            ("100x200", None),
+            ("0x0", None),
+            ("", None),
+            ("1080x", None),
+            ("x2340", None),
+            ("1080x2340?bad", None),
+        ] {
+            assert_eq!(parse_panel_mode(raw), want, "mode {raw:?}");
+        }
+    }
+
+    #[test]
+    fn automatic_profile_emits_treble_display_on_exynos_or_non_card0() {
+        let base_profile = AutomaticProfile {
+            form_factor: FormFactor::Slab,
+            base: None,
+            base_by: "none",
+            gpu_probe: "kgsl-adreno",
+            udmabuf: true,
+            panel: Some((1080, 2340)),
+            primary_drm_card: Some("/dev/dri/card0".to_owned()),
+            panels: vec!["DSI-1:1080x2340".to_owned()],
+            backend: super::super::hw_backend::Backend::Samsung,
+            ram_mib: Some(8192),
+            cpu_isa: super::super::treble::CpuIsaInfo::default(),
+            backlight: None,
+            wifi: None,
+            touch: Vec::new(),
+            soc: "SM8650".to_owned(),
+            platform: "pineapple".to_owned(),
+        };
+        assert!(!base_profile.safe_config_defaults().contains(&"hw-backend-display=treble".to_owned()));
+
+        let non_card0 =
+            AutomaticProfile { primary_drm_card: Some("/dev/dri/card1".to_owned()), ..base_profile.clone() };
+        assert!(non_card0.safe_config_defaults().contains(&"hw-backend-display=treble".to_owned()));
+
+        let exynos_amdgpu = AutomaticProfile { gpu_probe: "drm-amdgpu", ..base_profile };
+        assert!(exynos_amdgpu.safe_config_defaults().contains(&"hw-backend-display=treble".to_owned()));
     }
 }

@@ -11,6 +11,7 @@ use std::io::IsTerminal;
 
 mod build_all;
 mod build_bars;
+mod build_gsi;
 mod build_guest;
 mod build_gunyah;
 mod build_helpers;
@@ -25,6 +26,7 @@ mod build_runtime;
 #[allow(dead_code)]
 mod jailbreak;
 mod release;
+mod warmup_select;
 
 #[derive(Subcommand)]
 enum BuildCommand {
@@ -38,6 +40,8 @@ enum BuildCommand {
     Runtime,
     /// Build the Rust ikernel, ikernel-gpuhost, and pinned iDroid artifacts for Android ARM64
     Ikernel(build_ikernel::Args),
+    /// Build or transform a standalone iOS 27.3 iKernel Project Treble GSI image (no Gunyah virtualization)
+    Gsi,
     /// Build the guest Metal and camera plugins or pack a boot addon
     Guest,
     /// Build the Gunyah native-VM host stack (crosvm, firmware, modules), boot disk and policies, or stage them
@@ -82,6 +86,8 @@ enum Tool {
     Sym(oneios_sym::Cli),
     /// Build, verify, and optionally publish a full OneiOS release
     Release(release::Args),
+    /// Select warmup keys from observed first-use pipeline waits in a local trace
+    WarmupSelect(warmup_select::Args),
     /// Read an xnuhost session log: stacks, timeline, diff, gpu, cpu, display, perf
     Log {
         #[command(subcommand)]
@@ -264,6 +270,13 @@ fn main() {
                     2
                 }
             }),
+            Some("gsi") => std::process::exit(match build_root() {
+                Ok(root) => build_gsi::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build gsi: {error}");
+                    2
+                }
+            }),
             Some("gunyah") if args.get(3).map(String::as_str) == Some("prepare") => {
                 std::process::exit(build_gunyah::prepare(&args[4..]))
             }
@@ -394,6 +407,7 @@ fn main() {
                 }
             },
             Tool::Sym(cli) => oneios_sym::main(cli),
+            Tool::WarmupSelect(args) => warmup_select::main(args),
             Tool::Log { command } => oneios_log::main(command),
             Tool::Prelink { command } => oneios_prelink::main(command),
             Tool::Kernel { command } => oneios_kernel::main(command),
@@ -473,5 +487,32 @@ mod tests {
             "arg1",
         ])
         .is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "phone", "gsi", "probe"]).is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "gsi",
+            "stage",
+            "--runtime",
+            "out/stage/runtime",
+            "--profile",
+            "24C69",
+            "--firmware",
+            "inputs/ios-27.3-24C69-iPhone18-2",
+        ])
+        .is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "gsi",
+            "flash",
+            "--image",
+            "out/treble/oneios-ikernel-27.3-gsi.img",
+            "--slot",
+            "b",
+            "--dry-run",
+        ])
+        .is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "phone", "gsi", "standalone", "start"]).is_ok());
     }
 }

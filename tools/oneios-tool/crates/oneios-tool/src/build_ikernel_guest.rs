@@ -43,7 +43,7 @@ const DEFAULT_PARTS: [GuestPart; 11] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 14] = [
+const ALL_PARTS: [GuestPart; 15] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -52,6 +52,7 @@ const ALL_PARTS: [GuestPart; 14] = [
     GuestPart::UltraIsland,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
+    GuestPart::Oneinstaller,
     GuestPart::Installer,
     GuestPart::Tests,
     GuestPart::Netbench,
@@ -3748,6 +3749,8 @@ pub(crate) fn plan_units(
                 }
             }
             GuestPart::AudioMac | GuestPart::DnsMac | GuestPart::MacInput => {}
+            // Built imperatively in build(): Theos app copied into the guest kit.
+            GuestPart::Oneinstaller => {}
         }
     }
 
@@ -4336,6 +4339,50 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     });
     let idroid_src = if needs_idroid { ctx.source()? } else { ctx.root.clone() };
     let mut outputs = Vec::new();
+
+    if parts.contains(&GuestPart::Oneinstaller) {
+        let jb = ctx.root.join(crate::jailbreak::CACHE_REL_DIR).join("jb.tar.gz");
+        if !jb.is_file() {
+            return Err("the oneinstaller guest part needs the jailbreak bootstrap: run `oneios-tool build ikernel jailbreak` first".to_owned());
+        }
+        let src = ctx.root.join("userland/OneInstaller/TrollStoreLite");
+        if !src.join("Makefile").is_file() {
+            return Err("userland/OneInstaller is not checked out: git submodule update --init userland/OneInstaller"
+                .to_owned());
+        }
+        let theos = match std::env::var_os("THEOS") {
+            Some(t) => PathBuf::from(t),
+            None => {
+                let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set".to_owned())?;
+                Path::new(&home).join(".theos")
+            }
+        };
+        job::step("build OneInstaller (Theos)");
+        let status = Command::new("make")
+            .current_dir(&src)
+            .env("THEOS", &theos)
+            .env("TARGET", "iphone:clang:27.2:26.0")
+            .status()
+            .map_err(|e| format!("run make in {}: {e}", src.display()))?;
+        if !status.success() {
+            return Err("Theos build of userland/OneInstaller failed".to_owned());
+        }
+        let app = src.join(".theos/obj/iphone/debug/TrollStoreLite.app");
+        let app = if app.join("Info.plist").is_file() { app } else { src.join(".theos/obj/debug/TrollStoreLite.app") };
+        if !app.join("Info.plist").is_file() {
+            return Err(format!("no TrollStoreLite.app under {}", app.display()));
+        }
+        let dest = ctx.out.join("guest/Applications/OneInstaller.app");
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(dest.parent().expect("Applications dir")).map_err(|e| e.to_string())?;
+        Command::new("/bin/cp")
+            .arg("-R")
+            .arg(&app)
+            .arg(&dest)
+            .status()
+            .map_err(|e| format!("cp {}: {e}", app.display()))?;
+        outputs.push(dest.join("TrollStoreLite"));
+    }
 
     if !ios_parts.is_empty() {
         let clang = ctx.root.join("scripts/ios/ios-clang");

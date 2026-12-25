@@ -65,7 +65,8 @@ const BUNDLE_CORE_CPP: [&str; 27] = [
     "RgfxVideoH265",
 ];
 const ADRENOTOOLS_HOOKS: [&str; 4] = ["main_hook", "hook_impl", "file_redirect_hook", "gsl_alloc_hook"];
-const DEFAULT_PARTS: [GpuPart; 5] = [GpuPart::Lib, GpuPart::Host, GpuPart::Record, GpuPart::Driver, GpuPart::Bundle];
+const DEFAULT_PARTS: [GpuPart; 6] =
+    [GpuPart::Lib, GpuPart::Host, GpuPart::Record, GpuPart::Driver, GpuPart::Bundle, GpuPart::NativeMetal];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SourcePin {
@@ -486,13 +487,20 @@ fn android_gpu_cargo_env(cmd: &mut Command, tools: &Path) {
     let cc = tools.join(format!("aarch64-linux-android{GPU_API}-clang"));
     let cxx = tools.join(format!("aarch64-linux-android{GPU_API}-clang++"));
     let ar = tools.join("llvm-ar");
+    let ranlib = tools.join("llvm-ranlib");
     cmd.env_remove("CARGO")
         .env_remove("RUSTC")
         .env_remove("RUSTUP_TOOLCHAIN")
         .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &cc)
         .env("CC_aarch64_linux_android", &cc)
         .env("CXX_aarch64_linux_android", &cxx)
+        .env("AR", &ar)
         .env("AR_aarch64_linux_android", &ar)
+        .env("RANLIB_aarch64_linux_android", &ranlib)
+        .env("RANLIB", &ranlib)
+        // jemalloc's Autoconf configure only uses the host ranlib. Seed its cache variable because
+        // NDK's llvm-ranlib is not named <target>-ranlib and Apple's ranlib rejects Android ELF.
+        .env("ac_cv_prog_RANLIB", &ranlib)
         .env("RVG_COMMITTED_METALLIBS", "1");
 }
 
@@ -504,7 +512,9 @@ fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
         ));
     }
     let (_, tools) = ndk_bin()?;
-    let target_dir = ctx.cache.join("gpu/cargo-reims");
+    // Keep host-ranlib archives from older Mac builds out of Cargo's cache: those archives have no
+    // Android ELF members even though Cargo marks the crate as fresh.
+    let target_dir = ctx.cache.join("gpu/cargo-reims-ndk-archive-v3");
     let dist = ctx.cache.join("gpu/dist");
     fs::create_dir_all(dist.join("lib")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dist.join("bin")).map_err(|e| e.to_string())?;
@@ -1377,7 +1387,8 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
 
 /// Build the macOS universal (`arm64e arm64`) `reims-graphics.bundle` into
 /// `<out>/guest-mac/System/Library/Extensions/reims-graphics.bundle/` using reims-vgpu's
-/// macOS bundle Makefile (`Contents/MacOS/reims-graphics`, `Contents/Info.plist`, `wire-version-<N>`).
+/// macOS bundle Makefile (`Contents/MacOS/reims-graphics`, `Contents/Info.plist`, and the sealed
+/// `Contents/Resources/wire-version-<N>` marker).
 /// Requires a macOS host with the macOS SDK (`xcrun --sdk macosx`); fails cleanly on Linux.
 fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     if !cfg!(target_os = "macos") {
@@ -1433,13 +1444,15 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     let _ = fs::remove_dir_all(&out_bundle);
     let out_bin = out_bundle.join("Contents/MacOS/reims-graphics");
     let out_plist = out_bundle.join("Contents/Info.plist");
-    let wire_marker = out_bundle.join(format!("wire-version-{wire_ver}"));
+    let wire_marker = out_bundle.join("Contents/Resources").join(format!("wire-version-{wire_ver}"));
+    fs::create_dir_all(wire_marker.parent().expect("wire marker parent"))
+        .map_err(|e| format!("{}: {e}", wire_marker.display()))?;
     copy_into_place(&built_bin, &out_bin, 0o755)?;
     copy_into_place(&built_plist, &out_plist, 0o644)?;
     fs::write(&wire_marker, b"").map_err(|e| format!("{}: {e}", wire_marker.display()))?;
 
     logged(
-        Command::new("codesign").args(["--force", "--sign", "-"]).arg(&out_bin),
+        Command::new("codesign").args(["--force", "--sign", "-"]).arg(&out_bundle),
         &ctx.cache.join("logs/gpu-bundle-mac-sign.log"),
         "codesign (reims-graphics macOS)",
         |_| {},
@@ -1447,6 +1460,35 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     let _ = fs::remove_dir_all(&build_dir);
 
     Ok(vec![out_bin, out_plist, wire_marker])
+}
+
+/// Build UniXNU/NativeMetal (`NativeAdrenoMetal.bundle` + `NativeAdrenoMetal.build.json`) for
+/// mandatory inclusion beside Reims (`reims-graphics.bundle`) in iKernel builds and packages.
+fn build_nativemetal(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    job::step("UniXNU/NativeMetal bundle (24B156)");
+    let nm_out = ctx.out.join("gpu/nativemetal");
+    fs::create_dir_all(&nm_out).map_err(|e| format!("{}: {e}", nm_out.display()))?;
+    let exe = std::env::current_exe().map_err(|e| format!("locate oneios-tool: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(["build", "--progress", "off", "guest", "metal", "--build", "24B156", "--out"])
+        .arg(&nm_out)
+        .current_dir(&ctx.root)
+        .env("JOBS", ctx.jobs.to_string());
+    logged(&mut cmd, &ctx.cache.join("logs/gpu-nativemetal.log"), "build guest metal (UniXNU/NativeMetal)", |_| {})?;
+
+    let src_bundle = nm_out.join("NativeAdrenoMetal.bundle");
+    let src_record = nm_out.join("NativeAdrenoMetal.build.json");
+    let guest_bundle = ctx.out.join("guest/System/Library/Extensions/NativeAdrenoMetal.bundle");
+    for (rel, mode) in [("NativeAdrenoMetal", 0o755u32), ("Info.plist", 0o644), ("oneios-target", 0o644)] {
+        copy_into_place(&src_bundle.join(rel), &guest_bundle.join(rel), mode)?;
+    }
+    Ok(vec![
+        src_bundle.join("NativeAdrenoMetal"),
+        src_bundle.join("Info.plist"),
+        src_bundle.join("oneios-target"),
+        src_record,
+        guest_bundle.join("NativeAdrenoMetal"),
+    ])
 }
 
 /// Resolve the GPU sub-steps to run and which `gpu/sources.lock` entries they require.
@@ -1493,9 +1535,16 @@ fn gpu_source_pins(idroid_src: &Path) -> Result<BTreeMap<String, (SourcePin, Vec
 }
 
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    let (parts, needed_sources) = resolve_parts(&ctx.gpu_parts);
+    let mut outputs = Vec::new();
+    if needed_sources.is_empty() {
+        if parts.contains(&GpuPart::NativeMetal) {
+            outputs.extend(build_nativemetal(ctx)?);
+        }
+        return Ok(outputs);
+    }
     let idroid_src = ctx.source()?;
     let mut pins = gpu_source_pins(&idroid_src)?;
-    let (parts, needed_sources) = resolve_parts(&ctx.gpu_parts);
     let src_root = gpu_src_dir(ctx);
     fs::create_dir_all(&src_root).map_err(|e| format!("{}: {e}", src_root.display()))?;
 
@@ -1507,7 +1556,6 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         dirs.insert(pin.name.clone(), dir);
     }
 
-    let mut outputs = Vec::new();
     if parts.contains(&GpuPart::Sources) && parts.len() == 1 {
         outputs.extend(dirs.into_values());
         return Ok(outputs);
@@ -1535,6 +1583,9 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     if parts.contains(&GpuPart::BundleMac) {
         outputs.extend(build_bundle_mac(ctx, &dirs["reims-vgpu"])?);
     }
+    if parts.contains(&GpuPart::NativeMetal) {
+        outputs.extend(build_nativemetal(ctx)?);
+    }
     Ok(outputs)
 }
 
@@ -1547,6 +1598,19 @@ mod tests {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
         let directory = repo.join("runtime/ikernel-gpuhost/patches/reims-vgpu");
         let patches = sorted_patch_files(&directory).unwrap();
+        let xr10 = &patches[1];
+        assert_eq!(xr10.file_name().unwrap(), "0002-ios-withhold-xr10-from-render-server.patch");
+        let xr10_body = fs::read_to_string(xr10).unwrap();
+        assert!(xr10_body.contains("\nSubject: [PATCH] "));
+        assert!(xr10_body.contains("return name == nullptr || strcmp(name, \"backboardd\") != 0;"));
+        assert!(!xr10_body.contains("strstr(name, \"Poster\")"));
+        let xr10_checked =
+            Command::new("git").current_dir(&repo).args(["apply", "--numstat", "--"]).arg(xr10).output().unwrap();
+        assert!(
+            xr10_checked.status.success() && !xr10_checked.stdout.is_empty(),
+            "0002-ios-withhold-xr10-from-render-server.patch: {}",
+            String::from_utf8_lossy(&xr10_checked.stderr)
+        );
         for (offset, name) in [
             "0003-android-use-kms-screen-refresh.patch",
             "0004-android-wake-control-ring-producers.patch",

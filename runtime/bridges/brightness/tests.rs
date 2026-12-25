@@ -166,8 +166,25 @@ impl Trace {
             t.push_str(value);
         })
     }
-    /// Whether the writes so far are `want`; forgets them.
+    /// Whether the writes so far are `want`; forgets them. When `want` is non-empty and the
+    /// background worker is still mid-sequence (so the recorded trace is a strict prefix of
+    /// `want`), wait briefly for the remaining writes so heavy host load does not flake tests.
     fn is(&self, want: &str) -> bool {
+        if !want.is_empty() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                {
+                    let t = self.0.lock().unwrap();
+                    if *t == want || !want.starts_with(t.as_str()) {
+                        break;
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                sleep(Duration::from_millis(5));
+            }
+        }
         let mut t = self.0.lock().unwrap();
         let same = *t == want;
         if !same {

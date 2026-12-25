@@ -636,6 +636,7 @@ pub fn release(addr: u64, len: u64) {
     ilog!(kVm, "release %#llx+%#llx", addr as c_ulonglong, len as c_ulonglong);
     map_none_fixed(addr, len);
     mark(addr, len, false);
+    memobj::bump_maps_gen(addr, addr.saturating_add(len));
 }
 
 pub fn is_heap_tag(tag: u32) -> bool {
@@ -787,6 +788,7 @@ fn map_region(
         // memory-entry request that might later mention the same address.
         memobj::note_purgeable_allocation(addr, len, prot);
     }
+    memobj::bump_maps_gen(addr, addr.saturating_add(len));
     *addr_io = addr;
     ilog!(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", addr as c_ulonglong, len as c_ulonglong, flags, prot);
     0
@@ -807,6 +809,7 @@ pub fn protect(a: u64, size: u64, prot: c_int) -> c_int {
     memobj::on_protect(addr, len, prot);
     // SAFETY: a guest range.
     if unsafe { libc::mprotect(addr as *mut c_void, len as usize, prot) } == 0 {
+        memobj::bump_maps_gen(addr, addr.saturating_add(len));
         0
     } else {
         2 // KERN_PROTECTION_FAILURE
@@ -860,15 +863,27 @@ pub fn clear_cache(_beg: u64, _end: u64) {}
 /// pages become memory of the process's own with the same bytes, put there in one step
 /// (other threads may be running in them). False if neither can be done.
 pub fn write_code(addr: u64, bytes: *const c_void, n: usize) -> bool {
+    note_ro_cache_write(addr, n as u64);
+    write_compat_code(addr, bytes, n)
+}
+
+/// Loader-only equivalent instructions and stubs are reusable with their cache mappings.
+/// All guest writes and unrelated code patches still invalidate the inherited cache.
+pub(crate) fn write_compat_code(addr: u64, bytes: *const c_void, n: usize) -> bool {
     let page = round_down(addr);
     let len = round_up(addr + n as u64) - page;
     memobj::prepare_write(page, len);
-    note_ro_cache_write(page, len);
     let at = page as *mut c_void;
     // SAFETY: guest code pages; the copy is a fresh private mapping of len bytes.
     unsafe {
         if libc::mprotect(at, len as usize, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) == 0 {
-            ptr::copy_nonoverlapping(bytes.cast::<u8>(), addr as *mut u8, n);
+            if n == 4 && (addr & 3) == 0 {
+                // Single aligned 32-bit store for ARM64 concurrent instruction modification (CMODX).
+                let word = bytes.cast::<u32>().read_unaligned();
+                (*(addr as *const AtomicU32)).store(word, Ordering::Release);
+            } else {
+                ptr::copy_nonoverlapping(bytes.cast::<u8>(), addr as *mut u8, n);
+            }
             libc::mprotect(at, len as usize, libc::PROT_READ | libc::PROT_EXEC);
         } else {
             let copy = libc::mmap(
@@ -893,6 +908,7 @@ pub fn write_code(addr: u64, bytes: *const c_void, n: usize) -> bool {
         }
     }
     clear_cache(addr, addr + n as u64);
+    memobj::bump_maps_gen(page, page.saturating_add(len));
     true
 }
 
@@ -999,6 +1015,7 @@ fn share_into(addr: u64, len: u64, prot: c_int, backing: Option<c_int>, replace_
         g_released_ns.store(monotonic_ns(), Ordering::SeqCst);
         g_holding.store(0, Ordering::SeqCst);
         shm::futex_wake_all(&g_holding);
+        memobj::bump_maps_gen(addr, addr.saturating_add(len));
         set_errno(err);
         ok
     }

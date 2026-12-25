@@ -1,8 +1,61 @@
 # oneios-tool: OneiOS's host tools in Rust
 
-`oneios-tool build all --profile 24B156` runs the complete fetch, kernel, guest, helper, runtime-package, SAPD-kit
-and image flow with shared caches and full available-CPU parallelism. `oneios-tool build --help` also lists every
-standalone fetch, kernel, runtime, ikernel, guest, image, package, helper and kit builder.
+`oneios-tool build all --profile 24C69 --with-ikernel` (or `--profile 24B156`) runs the complete fetch, kernel,
+guest, helper, runtime-package, SAPD-kit and image flow with shared caches and full available-CPU parallelism.
+`oneios-tool build --help` also lists every standalone fetch, kernel, runtime, ikernel, gsi, guest, image, package,
+helper and kit builder.
+
+### Project Treble iKernel GSI builder & flasher (`build gsi`, `phone gsi`)
+
+Initial V54 preparation from host firmware includes any regular `.key` file
+beside each selected volume in the private transfer to the phone. These
+files stay out of the GSI and repository.
+
+OneiOS's Project Treble GSI system targets **iOS 27.3 (`24C69`)** with the native **iKernel** runtime (full CPU/RAM/GPU
+resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, replacing the retired
+`scripts/treble/build-gsi.sh` and `scripts/phone/treble-standalone.sh` shell scripts:
+
+- `oneios-tool build gsi transform <ROOTFS_DIR>` — strips Android UI, `lmkd.rc`, and `com.android.virt` (Gunyah),
+  patches `init.rc`, installs FBE-safe `oneios-treble.rc` + `oneios-treble-init` for iKernel 27.3, and sets
+  `build.prop` idempotently.
+- `oneios-tool build gsi image --base <BASE_GSI.img> --out <OUT.img> [--raw] [--size-mib N] [--stage-runtime DIR]` —
+  builds a flashable sparse (or raw) ext4 GSI from any base sparse/raw ext4 or EROFS GSI on Linux without root
+  (refusing any Apple files via `oneios-package` checks), emitting `.sha256` and `.json` metadata.
+  Install `fakeroot` and `e2fsdroid` for root ownership and Android file context labeling.
+- `oneios-tool build gsi assets --out <DIR>` — renders `oneios-treble.rc` and `oneios-treble-init` for inspection.
+- `oneios-tool phone gsi probe [--json]` — inspects ADB or Fastboot/Fastbootd devices (slots, dynamic `super`, FBE,
+  GPU class, DRM, VINTF HALs, staged iKernel 27.3 root).
+- `oneios-tool phone gsi stage --runtime DIR [--profile 24C69] [--firmware DIR | --image DIR] [--config FILE]` —
+  stages the iKernel runtime with verified `runtime.sha256`, prepares a direct first-time 24C69 `ikernel-root` +
+  `disks/disk0s1` (no hosted XNU image or prior 24B156 root required), and configures `hw-backend=auto`.
+- `oneios-tool phone gsi flash --image IMG [--slot b|a|current] [--vbmeta IMG --disable-verity] [--delete-product] [--allow-slot-a] [--reboot] [--dry-run]` —
+  flashes over Fastboot / userspace Fastbootd (dynamic `super` or static A/B, keeping slot `_a` protected by default).
+- `oneios-tool phone gsi install-slot-b [--reboot]` — safe on-device A/B slot `_b` clone + transform (legacy static A/B).
+- `oneios-tool phone gsi switch-ios [--reboot]`, `switch-android [--reboot]`, `mark-good`, `export-img <OUT.img> [--raw]`.
+- `oneios-tool phone gsi service <start|stop|status>` controls Android init's `oneios_treble` service on a booted
+  OneiOS GSI. Start and stop requests are asynchronous. Status reports the init state, slot, uptime and boot reasons.
+  No command in this group changes the boot slot or its successful flag.
+- The Mi A3 GSI defaults to iDroid's uncompressed Turnip and a conventional notch.
+  Use `ikernel-turnip-uncompressed=0` or `ikernel-dynamic-island=1` for rollback.
+  `oneios-tool phone gsi service start --turnip-sysmem-once` requests iDroid's
+  `sysmem,noubwc` preset on a stopped Mi A3 iKernel GSI on B. Requires a matching
+  runtime, staged Turnip and no explicit `TU_DEBUG`. Verify the GPU host log.
+  To measure automatic tile selection for a single launch under those same
+  conditions, use `oneios-tool phone gsi service start --turnip-auto-once`.
+  Expect `TU_DEBUG=noubwc`. The two one-shot options are mutually exclusive.
+- `oneios-tool phone -s SERIAL gsi recover --slot b [--pstore FILE]` waits once for root ADB
+  and requests a service stop on the expected slot only. It requires an active OneiOS GSI service
+  definition and checks its init rc entry if the standalone property is still missing at early boot.
+  A connected device is handled immediately. Confirm the stop using `gsi service status`.
+  The optional previous console capture writes up to 4 MiB to a new private host file.
+- After a `GSI held after TZ-xpu-uio reset` message, `oneios-tool phone pull-log OUT --native --stopped`
+  uses the previous native launch window from Treble init. It refuses missing or inconsistent
+  launch records. Pull the logs before starting the service again.
+- `oneios-tool phone gsi stacks HOST_PID` lists thread waits when available and requests a guest stack
+  dump in `xnuhost.log`. Use the host Linux PID of launchd or its direct iKernel child. The command
+  checks the active GSI session, executable paths, parentage, start ticks and caught SIGPWR before
+  signaling. Keep the dump private.
+- `oneios-tool phone gsi standalone <start|stop|status> [--engine ikernel|xnu]` — live ADB standalone Treble Boot.
 `build --progress json` emits `@@BUILD_PROGRESS ` records on stderr for the desktop GUI and other clients.
 Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
 The guest builder uses `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`) by default for `xnuhost` (zero `metal2vulkan`/Turnip
@@ -53,8 +106,13 @@ uses the host CLI for sync and needs no separate fwprep installation.
 ```sh
 oneios-tool build ikernel fwprep
 oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,camera-zoom,oneios-app
+oneios-tool build ikernel jailbreak
+oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbreak/jb.tar.gz # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench
 ```
+
+The jailbreak bundle's `uicache -p` shim uses the native iKernel runtime to mount package apps during a
+session before requesting a LaunchServices rescan. See [Jailbreak support](../../docs/jailbreak.md).
 
 - **Root preparation.** Rust `host/fwprep` and Android `bin/fwprep` apply the v31 launchd policy
   and reject [out-of-range IPSW and APFS reads](../../docs/port-handoff/fwprep.md#image-read-boundaries).
@@ -70,6 +128,12 @@ oneios-tool build ikernel guest --guest-parts netbench
   input helper under `out/ikernel/guest-mac/` (optionally staged into `lib/guest-mac/` in the
   runtime package). Use `oneios-tool phone ikernel prepare-macos [--ipsw PATH_OR_URL] [--root /data/ikernel-macos-root] [--scratch /data/ikernel-macos-scratch] [--guest-mac DIR] [--force]`
   to install `MacBookAir10,1` (`26B131`) into an isolated root without touching `ikernel-root` or `image/`.
+  On macOS build hosts, the Android GPU library build uses the NDK's `llvm-ar` and `llvm-ranlib` for Cargo and
+  jemalloc's Autoconf build; Apple's host archiver cannot create a usable archive from Android ELF members. Its
+  NDK-archive cache is separate from older output containing an empty jemalloc archive, and jemalloc's Autoconf
+  `ranlib` cache is set to the NDK tool.
+  The macOS `bundle-mac` output ad-hoc signs the complete bundle; its wire-version marker lives in
+  `Contents/Resources` so codesign seals it.
   `camera-zoom` is a signed Camera.app-only zoom-stop shim; V54 preparation installs it only after reading a matching `SM-S948*` Android model on 24B156, and skips it on other models or builds. The [camera provider](../../docs/port-handoff/boot39-camera.md)
   supplies the per-stream rear configuration. Build the [Island dylib and companion](../../docs/port-handoff/island-boot39.md)
   together when updating layout controls.
@@ -814,7 +878,7 @@ exists or where ours is measured to be faster; each such part says why in its mo
 | `clap` 4 (derive) | every tool's command line. Each crate defines its arguments (`Cli` or `Command`); `crates/oneios-tool/src/main.rs` puts them under one command, so `oneios-tool --help` and `oneios-tool TOOL --help` list everything |
 | `csv`, `serde_json`, `chrono`, `uuid`, `regex` | `ioslog`'s CSV and JSON lines (the same crates `unifiedlog_iterator` writes them with), times, `--grep` |
 | `tracing-subscriber` | `ioslog -v`: the decoder's warnings on stderr |
-| `simple_asn1`, `lzfse_rust` | `image im4p`: the IM4P container (DER) and its LZFSE payload; the LZFSE and LZVN kinds of compressed APFS files |
+| `simple_asn1`, `lzfse_rust`, `lzvn-core` 0.1.3 (Apache-2.0) | `image im4p`: the IM4P container (DER) and its LZFSE payload; the LZFSE and LZVN kinds of compressed APFS files. `lzvn-core` stops at the raw LZVN end opcode and accepts APFS's trailing block padding |
 | `aes` 0.8, `ctr` 0.9, `hkdf` 0.12, `hmac` 0.12 (RustCrypto, on `sha2` 0.10 with its `asm`) | `image aea-decrypt`: the AEA archive's key schedule (HKDF-SHA256), its MACs (HMAC-SHA256) and AES-256-CTR |
 | `hpke` 0.12 (rozbb/rust-hpke, features `alloc`, `p256`), `p256` 0.13 (`pkcs8`, `pem`) | `image aea-decrypt`: the archive key out of Apple's key service's answer (RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256), AES-256-GCM), the service's PKCS#8 PEM key. 0.12, not 0.15: the same RustCrypto generation as the crates above (one AES, SHA-2 and HMAC in the binary, not two) |
 | `plist` | `image tweaks`: every property list the root tweaks read and write, binary and XML (`oneios-tweaks/src/plist.rs`: the crate's reader and writers, since 2026-11-21); `prelink roots` and `emit`: reading the kernelcache's `__PRELINK_INFO` (written back by hand: below) |
@@ -1208,6 +1272,13 @@ can mean logd has yet to flush. No fallback reads another session.
 After a crash or return to One UI, use `phone pull-log DIR --native --stopped`
 before the next switch. The recorded PID must have exited and the matching native
 session log must still contain its exit record. The same cache and archive options apply.
+
+On a flashed standalone iKernel GSI, `oneios-tool phone pull-log out/private/gsi-boot --keep`
+selects native traces automatically for the latest boot. Use a new directory each time.
+When `oneios_treble` is stopped the reader checks the PID in `logs/xnuhost.log` and the
+exit in `logs/treble-init.log`. Explicit `--native` still requests a live session unless
+paired with `--stopped`. A missing trace after an early failure does not trigger a fallback
+to an old hosted store.
 
 `--dyld-cache MAIN` is optional for `phone pull-log --native` and `ioslog show`. It fills a missing
 `uuidtext/dsc` table in memory for the corresponding UUID. Existing tables win. Without a matching
@@ -1709,10 +1780,11 @@ set is not where the script looks; `apfs-info` and `apfs-owners` of its three im
 binary from before instead, six outputs the same to the byte); macOS (no Mac on the box).
 
 **Compressed files (decmpfs)** are read since the third Linux round (`apfs/decmpfs.rs`): the inline kinds and the
-resource-fork kinds of zlib (3, 4; `flate2`), LZVN (7, 8), stored (9, 10), LZFSE (11, 12; `lzfse_rust`) and
-**LZBITMAP (13, 14; the `zbitmap` crate)**, which is what iOS 27 uses for most files (869 of the AppOS image's 930
-compressed files). No decoder is ours: a decmpfs LZVN stream is a bare LZVN payload, which `lzfse_rust` decodes
-once it is given the 12-byte header of an LZFSE stream's `bvxn` block and the end mark. A resource fork is an
+resource-fork kinds of zlib (3, 4; `flate2`), LZVN (7, 8; `lzvn-core`), stored (9, 10), LZFSE (11, 12;
+`lzfse_rust`) and **LZBITMAP (13, 14; the `zbitmap` crate)**, which is what iOS 27 uses for most files (869 of the
+AppOS image's 930 compressed files). `lzvn-core` stops at the LZVN end opcode and accepts trailing bytes in real
+APFS chunks; wrapping them in `lzfse_rust`'s strict `bvxn` stream decoder rejected those macOS chunks.
+A resource fork is an
 attribute kept in a data stream of its own, which the reader now follows; a compressed file's size is its plain
 size (from the attribute's header), as apfs-fuse shows it.
 
@@ -2455,6 +2527,26 @@ shape of the case rule riding its SLEEPING threshold when the phone runs hot —
 re-places every vCPU). Built from the 2026-12-03 S24 Ultra sessions, where the case rode 47-50 C: 15 SLEEPING-in,
 12 out. Tested: `cargo test -p oneios-log` (`synthetic.rs` `thermal_report`).
 
+## warmup-select
+
+`oneios-tool warmup-select LOG [--window START_NS:END_NS]... [--max-keys N]` reads a local opt-in
+`pipeline-trace` log and writes only observed keys with nonzero first-use waits
+to standard output. Keys are deduplicated and ordered by accumulated observed
+wait, with first observation as the tie-breaker. `--max-keys` defaults to 32
+and accepts 1–4096. An empty or unrelated log produces an empty list; it does
+not invent keys or select the full journal. Review the output before using it
+as `hot.list`. The trace does not infer frame causality from timestamps.
+
+For scene-specific ranking, repeat `--window START_NS:END_NS` for each measured interval
+(CLOCK_MONOTONIC nanoseconds, start < end). The entire wait interval must fit in one window;
+overlapping windows count an event only once. Without windows the entire log is ranked, including boot.
+Window membership alone does not establish that a wait caused a late frame.
+
+Use this only with compatible trace and journal data from the same runtime and
+workload: the existence of an entry does not prove a driver-cache hit or a
+future performance improvement. See [selective replay](../../docs/booter.md#opt-in-ikernel-pipeline-warmup).
+
+
 ## log
 
 `oneios-tool log stacks|timeline|summary|diff|gpu|cpu|display|perf|thermal|pen LOG...` reads an xnuhost session log
@@ -2723,7 +2815,12 @@ An older prebuilt with none of them requires the guest build tools. Manual
 `oneios-tool phone --serial SERIAL ikernel prepare-v54 --check` checks the takeover
 root or the inputs for its first install. Omit `--check` to prepare a missing or empty
 default root from the staged iPhone18,2 `24C69` (iOS 27.3) or `24B156` (iOS 27.2.1)
-volumes while iOS is stopped. OneOS runs this on the first iKernel switch. The
+volumes while iOS is stopped. OneOS runs this on the first iKernel switch. `prepare-v54`
+stages both `reims-graphics.bundle` and the mandatory verified
+[UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) bundle matching the target OS
+build (`lib/guest/<build>/NativeAdrenoMetal.bundle` or `lib/guest/NativeAdrenoMetal.bundle`)
+so users can switch between `ikernel-gpu-engine=reims` (default) and `nativemetal` in the
+Switches UI. The
 internal `--local STAGE` form runs on the phone without adb. It never replaces a
 nonempty root or prepares a custom path. Allow 24 GiB free and internet access if the
 signed device tree is absent from the image build cache. See [first switch](../../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
@@ -2775,6 +2872,13 @@ oneios-tool phone ikernel sync-v54 \
   --ultra-island "$G/usr/local/lib/liboneios-ultra-island.dylib" \
   --oneios-app "$G/Applications/OneiOS.app"
 ```
+
+`phone ikernel companion [--allow-treble]` locates the system companion, matching
+`OneiOS.app` bundle containers and saved Home Screen positions. With iOS stopped,
+`--pin out/ikernel/guest` checks the installed system bundle against the built guest kit
+and adds missing placements on a new last page. `--restore companion-home.XXXXXXXX`
+uses the printed private backup name and refuses later layout changes. Neither option
+installs apps or changes registration. See [Native companion icon](../../docs/building.md#native-companion-icon).
 
 `backup` requires a new directory and an installed `runtime/bin/ikernel`. It hashes a fixed subset
 of up to 22 runtime and guest files including `libreims_vgpu.so`, `ikernel-gpuhost`, `oneios-camera`, `camctl`, the audio driver and plist, checks the host copies and confirms the manifest
@@ -2887,6 +2991,15 @@ iOS stopped. Stage the matching Android CLI first. Use `--restore` for
 backup with iOS stopped. It requires two matching crashes in the session log, ambient configurations
 without descriptor identifiers and empty descriptor directories. It leaves SQLite alone. See
 [recovery and rollback](../../docs/userland.md#ambient-clock-recovery).
+
+If first-boot migration replaced the setup seed, stop iOS and use
+`oneios-tool phone -s SERIAL ikernel repair-setup-seed --allow-treble` on the flashed GSI.
+The command checks the prepared root and accepts only a 90-byte binary
+`com.apple.purplebuddy.plist` containing just `lastPrepareLaunchSentinel` with a date
+and integer 1. It keeps that marker, reapplies the installer's setup keys and preserves
+guest ownership and mode metadata. Other preferences, activation and lock settings
+stay unchanged. Save the printed on-device backup path. The command checks the old
+and replacement hashes and refuses to replace a changed or already repaired file.
 
 Running `sync-v54` without file options applies v31 policy. It restores missing stock
 `rapportd` ([PairingManager](../../docs/port-handoff/airplay-services.md)), `deviceaccessd`,
@@ -3057,8 +3170,9 @@ oneios-tool phone pen status                  # /sys/class/sec/sec_epen/enabled 
 oneios-tool phone pen wake                    # 2,0 then 2,1 to that node, then reads it back
 oneios-tool phone backlight status            # the panel's level, max_brightness, One UI's own value (read only)
 oneios-tool phone inject power                # live takeover only, checks the native session banner against xnuhost.pid
-oneios-tool phone inject text --check         # verify the live native keyboard link without typing
-oneios-tool phone inject text                 # hidden terminal prompt, no text argument
+oneios-tool phone inject text --check         # verify the live iOS or macOS keyboard link without typing
+oneios-tool phone inject text                 # hidden terminal prompt, no text argument; no Return
+oneios-tool phone inject text --enter         # send Return after the hidden text prompt
 oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
 oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
 oneios-tool phone inject seq [--file PATH] [STEP...]                 # scripted touch/wait benchmark sequence (e.g. bench/*.seq)
@@ -3343,7 +3457,8 @@ here; there, `stand-in` is the only mode, and the GNU tools and perl's setsid ar
 
 `phone procs` answers "what of One UI still runs beside iOS, and what does it cost" (`docs/plan-ios-first-session.md`:
 the plan it is stage 1 of, and what to capture on the phone). Read only, with or without a session; root is needed
-(the phone hides other users' `/proc` entries from the shell user). **Not run on the phone yet.**
+(the phone hides other users' `/proc` entries from the shell user). The native process report
+has been tested on the host by replaying a Mi A3 GSI capture.
 
 ```sh
 oneios-tool phone procs                       # two CPU readings 5 s apart, then the report
@@ -3361,9 +3476,14 @@ oneios-tool phone procs --from procs.raw --sort mem      # the report of a kept 
 # init services: N running of M; zygote stopped, surfaceflinger running, ...
 # Android and the vendor: N processes, by CPU, then anon + swap:
 #     pid   cpu% anon MiB swap MiB  rss MiB  thr  service          command          role
-# the session's own processes:        (xnuhost, the task factory, the helpers, the display helper; iOS's tasks as one line)
+# the session's own processes:        (xnuhost, helpers, individual native guests or grouped hosted tasks)
 # the kernel's threads at 0.1% of a CPU or more (the first 8; --kernel: all):
 ```
+
+For native guests the session table shows the Linux task name from `/proc/PID/stat`,
+for example `SpringBoard [ikernel]`. Linux limits this name to 15 bytes. Use the
+host PID to distinguish processes with the same name. The same formatting applies
+to saved `--raw` captures read with `--from`.
 
 `phone procs --threads PID --seconds 2 --top 10` reports the interval sample from Android
 `top` for one Linux PID. It verifies the process start time on both sides of the read.
@@ -3380,10 +3500,13 @@ The temporary recording is removed when the sampling shell exits.
   written, no signal. No `smaps` or `smaps_rollup`: that read walks a process's page tables under its mmap lock,
   which would stall the maps and unmaps of iOS's tasks. So there is no PSS: `anon` (RssAnon) is a process's own
   pages, and `rss` counts shared file pages once per process.
-- **cpu%** is of one CPU: a process's ticks in the span (utime + stime, and cutime + cstime: the children it waited
-  for, so a shell loop is charged the short commands it starts) over the ticks one CPU had (the sum of `/proc/stat`'s
-  `cpu` line over the CPUs online). A process that started inside the span counts from 0. A parent that reaps a
-  long-lived child inside the span is charged that child's whole life once.
+- **cpu%** measures each process's own user and system ticks (`utime + stime`) as a percentage of one CPU.
+  The denominator is the change in the aggregate `/proc/stat` CPU counters divided by the online CPU count.
+  A process that started inside the interval counts from zero. When a process such as `launchd` reaps a child,
+  Linux adds the child's whole lifetime to `cutime + cstime`. The session excludes these counters. Work by children
+  that exit before the second reading can therefore be missing from the session total. Only the watcher and adb
+  group totals include the change in these counters for `sh`, an estimate of the cost of short commands such as
+  `getprop` and `ps`. The host total comes directly from the kernel and includes work by exited processes.
 - **Groups.** The session: the pid of `session/xnuhost.pid` when that process is an xnuhost, and the pids of
   `control/display.pid`, each with everything it started. The fork's watchers: every process whose command line
   names `oneios_switch.sh`, `oneios_return.sh` or `oneios_root.sh`, with its children (the key readers). adb: `adbd`
@@ -3545,17 +3668,20 @@ No files are truncated, no space is preallocated and there is no hard quota.
 Install the matching phone tool and iKernel. See [native storage](../../docs/building.md#native-ios-storage).
 
 **`phone inject text`** requires a matching host and installed phone tool, the default native
-iKernel panel port (27042), an awake display and an interactive terminal. Use
-`phone inject text --check` to check the connection without sending keys. On a trusted
-computer, focus an empty field in iOS and try harmless text first. Type at the hidden prompt.
-Backspace edits locally. Ctrl-C or Ctrl-D cancels. Enter sends the text without a Return key.
-Check the result on the phone and submit there. Only 1–128 printable US ASCII characters are
-supported. The command cannot check focus, layout, Caps Lock, autocorrection or delivery to a
-specific app. If the field changes or delivery is interrupted, check it before trying again.
+iKernel panel port (27042), an awake display and an interactive terminal. It supports live iOS
+and macOS iKernel guests. Use `phone inject text --check` to check the connection without
+sending keys. On a trusted computer, focus an empty field in the guest and try harmless text
+first. Type at the hidden prompt. Backspace edits locally. Ctrl-C or Ctrl-D cancels. Enter at
+the prompt sends the text; `--enter` additionally sends the keyboard Return key. Check the
+result on the phone before submitting. Only 1–128 printable US ASCII characters are supported.
+The command cannot check focus, layout, Caps Lock, autocorrection or delivery to a specific
+app. If the field changes or delivery is interrupted, check it before trying again.
 
 There is no text argument, file or clipboard mode. The host sends one bounded frame through
 ADB standard input without a terminal on the phone. The receiver checks for the same running
-guest and a panel socket owned by its `backboardd` child before writing keyboard events.
+guest and a panel socket owned by its native display process (`backboardd` on iOS,
+`WindowServer` on macOS) before writing keyboard events. Text and optional Return use the same
+HID path on both guests.
 The command does not print the text. The host, ADB, phone and focused app still see input.
 Prefer direct entry on the phone for sensitive information.
 
@@ -4985,8 +5111,17 @@ Window FPS cannot establish individual frame times, touch latency or physical re
 Use `oneios-tool phone ikernel bench --seconds 15 --hz 120 --step 18` and
 repeat with `--step 36` (default) and `--step 54` to vary reversal cadence
 at the same input rate. Each move advances 1–2900 raw horizontal touch
-units, clipping at 600 and 3500. After the initial leg from 3400, the
+units. On Samsung's 0–4095 axes the drag clips at 600 and 3500. After the initial leg from 3400, the
 three steps take 162, 81 and 54 moves per traversal respectively.
+
+On a flashed GSI with a live iKernel session, use a named device and opt in
+with `--allow-treble` or a model prefix such as `ONEIOS_IKERNEL_MODELS=Mi`.
+For the Mi A3's 0–720 X axis, try
+`oneios-tool phone -s SERIAL ikernel bench --allow-treble --seconds 15 --hz 120 --step 6 --save drag.log`.
+The benchmark checks the session PID, reads the chosen touch device and both ranges
+from the current runtime log and checks the device name against sysfs before opening it.
+It scales the start, reversal points and optional `--unlock` swipe to those axes.
+The requested input rate is independent of measured display FPS.
 
 The host injector reports reversals, worst write lateness and full input
 slots missed. Writes over half a period late reset the next deadline

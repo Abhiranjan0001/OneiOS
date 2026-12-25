@@ -1560,7 +1560,11 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             } else {
                 let _places = VolumePlaces::for_path(cbuf(&hp));
                 ilog!(kLoad, "rmdir %s by pid %d", hp.as_ptr(), proc::self_pid());
-                host(libc::rmdir(hp.as_ptr().cast()))
+                let r = host(libc::rmdir(hp.as_ptr().cast()));
+                if r.err == 0 {
+                    path::invalidate_sys_cache_host(cbuf(&hp));
+                }
+                r
             }
         }
         B_unlink | B_unlinkat => {
@@ -1581,6 +1585,9 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                     ilog!(kLoad, "rmdir %s by pid %d", hp.as_ptr(), proc::self_pid());
                 }
                 let r = host(if rmd { libc::rmdir(hp.as_ptr().cast()) } else { path::unlink_file(cbuf(&hp)) });
+                if r.err == 0 {
+                    path::invalidate_sys_cache_host(cbuf(&hp));
+                }
                 // XNU says EPERM for unlink of a directory where Linux says EISDIR.
                 if !rmd && r.err == d::EISDIR_ {
                     Sys::fail(d::EPERM_)
@@ -1619,7 +1626,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 if fl & !0x6 != 0 {
                     ilog!(kMissing, "renameatx_np flags %#x", fl);
                 }
-                if lf != 0 {
+                let r = if lf != 0 {
                     host(libc::syscall(
                         libc::SYS_renameat2,
                         libc::AT_FDCWD,
@@ -1633,7 +1640,12 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                         Ok(()) => Sys::ok(0),
                         Err(err) => Sys::fail(err),
                     }
+                };
+                if r.err == 0 {
+                    path::invalidate_sys_cache_host(cbuf(&hp));
+                    path::invalidate_sys_cache_host(cbuf(&hp2));
                 }
+                r
             }
         }
         B_symlink | B_symlinkat => {
@@ -1651,7 +1663,11 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 Sys::fail(d::EFAULT_)
             } else {
                 let _places = VolumePlaces::for_path(cbuf(&hp));
-                host(libc::symlink(target as *const c_char, hp.as_ptr().cast()))
+                let r = host(libc::symlink(target as *const c_char, hp.as_ptr().cast()));
+                if r.err == 0 {
+                    path::invalidate_sys_cache_host(cbuf(&hp));
+                }
+                r
             }
         }
         B_link | B_linkat => {

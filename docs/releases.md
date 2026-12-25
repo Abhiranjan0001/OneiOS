@@ -1232,7 +1232,7 @@ the hosted Metal plug-in for a selected target.
 ```
 plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
        ├── host-test-shards ubuntu-24.04 tool/iKernel tests, ELF and host scripts, runtime units/lint/ARM64 → host-tests
-       ├── reims        xcode-27       signed arm64e guest for the runtime job
+       ├── reims        ubuntu/xcode   tries xcode-27 (30s acquire timeout), else falls back to Linux iOS cross-compile
        ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
        ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
        ├── apk-script-tests ubuntu-24.04 all StageScriptTest and OneiosScriptTest cases across ten lanes
@@ -1273,8 +1273,17 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
 | a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` as selected (optionally run `apk-macos`) | the release `v<version>`, its tag made at the dispatched commit when missing |
 | a dispatch of `metal-plugin` (Actions; input `target`, default `iPhone18,2 24B156`) | the selected Metal plug-in on `xcode-27` | no release; a separate Actions artifact |
 
-- **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, and `refs_key` (the
-  pinned `virglrenderer` + `XnuPrelink` commits for reference caching). For a pull request or a branch push, it
+- **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, `refs_key` (the
+  pinned `virglrenderer` + `XnuPrelink` commits for reference caching), and the per-pool runner split (`fast_runner`,
+  `shard_a_runner`, `shard_b_runner`, `linux_runner`, `heavy_runner`, `reims_runner`) via
+  `.github/scripts/select-linux-runner.sh`. GitHub-hosted `ubuntu-24.04` slots are used first while open headroom
+  exists (below `ONEIOS_GH_CONCURRENCY_LIMIT`, default `16`, and `ONEIOS_GH_QUEUED_THRESHOLD`, default `4`); once
+  GitHub is busy, pools are balanced proportionally across GitHub-hosted (`ONEIOS_GH_CAPACITY`, default `20`) and the
+  self-hosted ARC scale set (`vars.ONEIOS_LINUX_IOS_RUNNER`, `ONEIOS_ARC_CAPACITY`, default `8`) so neither pool sits
+  idle while the other builds a backlog (owner `reims` uses ARC for instant 30s `xcode-27` -> Linux `clang-23`/`ld64`
+  fallback; `ONEIOS_PREFER_ARC=true` routes all owner pools except Docker-requiring `gunyah-host` to ARC; external/fork
+  PRs always stay 100% on `ubuntu-24.04`). For a pull
+  request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
   changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
   `N.N.N[-suffix]` and its commit on `main`. A tag whose GitHub release already exists (published from a build machine by
@@ -1283,15 +1292,27 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   git (`check-tracked-files.sh`); key runtime, kernel, Metal, and release invariants (`.github/scripts/check-invariants.sh`);
   `bash -n` and `shellcheck -S error`; and `cargo fmt --all --check` across `runtime`, `tools/oneios-tool`,
   `tools/oneios-gui`, and `tools/sapd`.
-- **reims** calls `metal-plugin` with `reims_only: true`. The Rust builder uses Xcode to compile the native guest
-  and signs the Mach-O ad hoc. The job checks `CFBundleExecutable`, arm64e and the wire marker. It runs
-  `codesign --verify` on a standalone copy because the guest uses an embedded executable signature without a
-  macOS bundle resource seal. It then uploads only the original executable, plist, wire marker and
-  SHA-256 list as `ikernel-reims` for one day. The SDK stays on macOS. Ubuntu verifies those hashes after download
-  and again in the unpacked runtime. The same job publishes the audio driver and plist, ISP provider,
-  DNS and GPS executables as `ikernel-guest`. Their SHA-256 list is checked at both points too.
-  The native packager restricts the five guest paths and verifies the Mach-O types,
-  ad hoc signing identities and service markers. The pinned hosted seed excludes Reims.
+- **reims** dispatches `metal-plugin` (`reims_only: true`) on `xcode-27` via `.github/scripts/reims-xcode-dispatch.sh`
+  with a 30-second runner-acquisition timeout. If `xcode-27` acquires the job within 30 seconds and succeeds, the Rust
+  builder uses Xcode to compile the native guest and signs the Mach-O ad hoc; the job checks `CFBundleExecutable`,
+  arm64e and the wire marker, runs `codesign --verify` on a standalone copy, and forwards `ikernel-reims` and
+  `ikernel-guest` (plus `guest_toolchain` for main cache seeding). On `main`, both the `xcode-27` job and
+  trusted Linux `reims` fallback runs seed `iPhoneOS*.sdk` (with the CoreAudio HAL headers) into private GitHub Actions
+  cache (`ci-ios-sdk-v2-<sdk_build>` using the OS-independent `.ci-ios-sdk` path and `enableCrossOsArchive: true`) and
+  seed `ci-ios-toolchain-ld64-v2-*` so subsequent runs (including approved fork PRs on `ubuntu-24.04`) can fall back to
+  Linux cross-compilation without ever committing SDK files to git, uploading them as workflow artifacts, or shipping
+  them in releases.
+  If `xcode-27` does not acquire the job within 30 seconds and a Linux iPhoneOS SDK is available (from the private
+  `ci-ios-sdk-v2-*` Actions cache, `xtool` on a self-hosted Linux runner, `vars.ONEIOS_IOS_SDK_DIR`, or private
+  `secrets.ONEIOS_IOS_SDK_URL`), the queued macOS run is cancelled immediately and `reims` falls back directly on Linux
+  (if no SDK is cached or configured yet, it waits for `xcode-27` once to seed the cache). Fork and non-owner PRs never
+  schedule onto a self-hosted `ONEIOS_LINUX_IOS_RUNNER` (they stay on GitHub-hosted `ubuntu-24.04`). On Linux it reuses
+  `linux-tool`'s `oneios-tool`, uses a preinstalled `IOS_LD` or caches Apple `ld64` + `libtapi` from
+  `scripts/setup/ios-toolchain.sh --ld`, and cross-compiles and ad-hoc signs the same `arm64e` Reims bundle and V54
+  guest helpers, verifying `arm64e` Mach-O linkage via `oneios-tool ios macho-check --sdk`.
+  Ubuntu verifies those hashes after download and again in the unpacked runtime. The native packager restricts the
+  five guest paths and verifies the Mach-O types, ad hoc signing identities and service markers. The pinned hosted
+  seed excludes Reims.
 - **metal-plugin** on manual dispatch uses `xcode-27`. It fetches the pinned public sources, builds
   `NativeAdrenoMetal.bundle` and its `.gpuaddon` sidecar for the selected target, and uploads the bundle, build record,
   check report and build log as a separate artifact. It has no guest image-set input, so it accepts the absence of the
@@ -1299,7 +1320,9 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   The target must have a checked-in hooks file before any toolchain fetch; a successful run verifies the target marker,
   arm64e binaries, Mach-O check, build record and sidecar, and uploads a SHA-256 manifest. Missing build outputs fail the
   job. It does not publish a release or feed the runtime job.
-- A repository-owner PR with equivalent guest inputs can assemble the runtime on Linux using verified signed guest outputs from main. It still runs the full package and runtime checks. Fork PRs and releases retain fresh guest builds.
+- A repository-owner PR with equivalent guest inputs reuses verified signed guest outputs from main on Linux when the
+  cache is populated, and falls back to `reims` on a cache miss instead of failing immediately. It still runs the full
+  package and runtime checks. Fork PRs and releases retain fresh guest builds.
 - See [CI compile caches](ci-cache.md) for the package target paths, cache keys, and timing checks.
 - **host-tests** is the existing verdict check. On a runtime run, all six `host-test-shards` jobs must succeed;
   a failed or skipped matrix does not pass the gate. The shards run the same focused tools and native iKernel tests,
@@ -1379,7 +1402,8 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   two slow root-script test classes; each checks Gradle's results for exactly its assigned tests, failing
   on missing, repeated, failed or unexpectedly skipped cases. The same three fixture-gated integrations may
   skip when their real tool or firmware profile is absent. The main Linux APK build still runs every other unit test,
-  builds and verifies the APK, and publishes only if the combined APK verdict passes.
+  builds and verifies the APK, and publishes only if the combined APK verdict passes. Each shard installs any missing
+  `mksh`, `busybox` or `nodejs` (the shard list and verify step run under Node) so it also runs on the ARC image.
 - **apk-macos**: select `macos_apk_tests` when manually dispatching an APK build to investigate host
   compatibility. It is not part of normal PR/push CI and does not change the Reims Mac build.
 

@@ -687,6 +687,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display-direct",
     "touch-exclusive",
     "touch-wake-gesture",
+    "touch-rotate",
     "touch-rim-mm",
     "session-mode",
     "takeover-stops",
@@ -935,6 +936,8 @@ pub struct Config {
     pub touch_exclusive: bool,
     /// Forward a supported native touchscreen wake event in Takeover (default on).
     pub touch_wake_gesture: bool,
+    /// touch-rotate=0|90|180|270 (default 0): clockwise degrees applied to iKernel touchscreen coordinates.
+    pub touch_rotate: u32,
     /// touch-rim-mm=N (0..20, default 0): snap the DOWN sample of a contact starting within N millimetres
     /// of the top or bottom panel edge to 0.0 or 1.0 so iOS recognizes status bar, Control Center and
     /// Home swipes (iDroid's PanelView RIM_MM). MOVE/UP stay at the digitizer's coordinates.
@@ -967,7 +970,6 @@ pub struct Config {
     pub panel_rotate: PanelRotate,
     /// pen-mirror=1: then mirrored left to right
     pub pen_mirror: bool,
-    pub touch_rotate: TouchRotate,
     pub sensors: Sensors,
     /// sensors-hz=N (5..200, default 50): the accelerometer's and gyroscope's rate (the magnetometer's at most 25)
     pub sensors_hz: u32,
@@ -1499,6 +1501,7 @@ impl Config {
             display_direct: true,
             touch_exclusive: false, // the touchscreen grab: a bench preview, or session-mode=takeover (which turns it on)
             touch_wake_gesture: true,
+            touch_rotate: 0,
             touch_rim_mm: 0,
             session_mode: SessionMode::Hosted, // the default session, byte for byte as before session-mode existed
             takeover_stops: String::new(),
@@ -1512,7 +1515,6 @@ impl Config {
             pen_rotate: PenRotate::Auto,
             panel_rotate: PanelRotate::Auto,
             pen_mirror: false,
-            touch_rotate: TouchRotate::R0,
             sensors: Sensors::Auto, // on by default since 2026-11-25 (the owner: every new fix on); off: no socket opened
             sensors_hz: 50,
             sensors_light: None,
@@ -1775,6 +1777,15 @@ impl Config {
             "display-direct" => self.display_direct = flag(value)?,
             "touch-exclusive" => self.touch_exclusive = flag(value)?,
             "touch-wake-gesture" => self.touch_wake_gesture = flag(value)?,
+            "touch-rotate" => {
+                self.touch_rotate = match value {
+                    "0" => 0,
+                    "90" => 90,
+                    "180" => 180,
+                    "270" => 270,
+                    _ => return Err(SetError::BadValue),
+                };
+            }
             "touch-rim-mm" => self.touch_rim_mm = number(value, 0, 20)?,
             // hosted (the default) or takeover (docs/booter.md 2.9d): the finish checks the host table and the mode
             "session-mode" => self.session_mode = named(SessionMode::parse(value))?,
@@ -1795,7 +1806,6 @@ impl Config {
                 self.panel_rotate = if value == "off" { PanelRotate::R0 } else { named(PanelRotate::parse(value))? };
             }
             "pen-mirror" => self.pen_mirror = flag(value)?,
-            "touch-rotate" => self.touch_rotate = named(TouchRotate::parse(value))?,
             "sensors" => self.sensors = named(Sensors::parse(value))?,
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
             "s24-motion-coalesce" => self.s24_motion_coalesce = flag(value)?,
@@ -2123,11 +2133,17 @@ impl Config {
         // <stage>/config/xnuhost.conf < ONEIOS_CONFIG / CLI (--config, --set, flags). Not read for a selftest.
         let mut image = Config::new();
         if !self.selftest {
-            let standalone_ikernel = self.engine == Engine::Ikernel && !self.ikernel.root.is_empty();
-            if self.image.is_empty() && !standalone_ikernel {
-                return Err(ConfigError::new("--image DIR is required"));
-            }
-            if !self.image.is_empty() {
+            let standalone_ikernel = self.engine == Engine::Ikernel
+                && (self.ikernel.was_set("ikernel-root") || !self.ikernel.root.is_empty());
+            if self.image.is_empty() {
+                if !standalone_ikernel {
+                    return Err(ConfigError::new("--image DIR is required"));
+                }
+                if let Some(user_conf) = separate_config_path(&self.ikernel.root, &self.data) {
+                    image.file_lenient(&user_conf)?;
+                    self.conf_warnings.append(&mut image.conf_warnings);
+                }
+            } else {
                 image.file_lenient(&format!("{}/xnuhost.conf", self.image))?;
                 // The userland hook's defaults of this image (legacy fallback and image-specific defaults such as scale= or 20F66 fixups).
                 image.file_lenient(&format!("{}/overlay/userland/xnuhost.conf", self.image))?;
@@ -2154,7 +2170,6 @@ impl Config {
         take!(self, image, "pen", pen);
         take!(self, image, "pen-rotate", pen_rotate);
         take!(self, image, "pen-mirror", pen_mirror);
-        take!(self, image, "touch-rotate", touch_rotate);
         // sensors=, sensors-hz=, sensors-light= of the image set: how a phone session turns the sensor hub off (sensors=off) or to ssc.
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
@@ -2200,6 +2215,7 @@ impl Config {
         }
         take!(self, image, "touch-exclusive", touch_exclusive);
         take!(self, image, "touch-wake-gesture", touch_wake_gesture);
+        take!(self, image, "touch-rotate", touch_rotate);
         take!(self, image, "touch-rim-mm", touch_rim_mm);
         // session-mode= of the image set / session config when the command line has none.
         take!(self, image, "session-mode", session_mode);
@@ -2318,6 +2334,9 @@ impl Config {
         }
         if !self.given("touch-rim-mm") && !image.given("touch-rim-mm") && device.given("touch-rim-mm") {
             self.touch_rim_mm = device.touch_rim_mm;
+        }
+        if !self.given("touch-rotate") && !image.given("touch-rotate") && device.given("touch-rotate") {
+            self.touch_rotate = device.touch_rotate;
         }
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
@@ -2513,9 +2532,6 @@ impl Config {
         if !self.given("pen-rotate") && !image.given("pen-rotate") && device.given("pen-rotate") {
             self.pen_rotate = device.pen_rotate;
         }
-        if !self.given("touch-rotate") && !image.given("touch-rotate") && device.given("touch-rotate") {
-            self.touch_rotate = device.touch_rotate;
-        }
         if !self.given("encoder") && !image.given("encoder") && device.given("encoder") {
             self.encoder = device.encoder;
         }
@@ -2689,8 +2705,19 @@ impl Config {
         if self.require_metal && self.ikernel.gpu_host != "auto" {
             return Err(ConfigError::new("automatic profiles require ikernel-gpu-host=auto"));
         }
-        let (runtime, image_dir, data) = (self.runtime.clone(), self.image.clone(), self.data.clone());
-        self.ikernel.resolve(&runtime, &image_dir, &data, &|p| Path::new(p).is_file());
+        let (runtime, image_dir, data, host_root) =
+            (self.runtime.clone(), self.image.clone(), self.data.clone(), self.host_root.clone());
+        self.ikernel.resolve(&runtime, &image_dir, &data, &|p| {
+            if p.starts_with("/dev/") {
+                if host_root.is_empty() {
+                    Path::new(p).exists()
+                } else {
+                    Path::new(&format!("{host_root}{p}")).exists()
+                }
+            } else {
+                Path::new(p).is_file()
+            }
+        });
         if self.require_metal && self.ikernel.gpu_host().is_none() {
             return Err(ConfigError::new(
                 "automatic profiles need the bundled bin/ikernel-gpuhost and ikernel-gpu-host=auto",
@@ -2984,11 +3011,21 @@ impl Config {
             self.host_line = if self.host_device.eq_ignore_ascii_case("none") {
                 "host: detection off (host-device=none): today's defaults".to_owned()
             } else {
-                // Unknown Android phones lack verified native Samsung evdev FF support: default haptics to the
-                // Treble IVibrator HAL (with evdev fallback) unless CLI/image already configured hw-backend(-haptics).
-                let haptics_default =
-                    facts.props && over.all == Backend::Unset && over.one[Bridge::Haptics as usize] == Backend::Unset;
-                if haptics_default {
+                // Unknown non-Samsung Android phones (Pixel, OnePlus, MediaTek, Treble GSIs) default all hardware
+                // bridges to Project Treble with fallback enabled unless CLI/image already configured hw-backend.
+                // Unlisted Samsung devices (SM-*, SC-*, SCG*, ro.soc.manufacturer=Samsung) keep their existing
+                // Samsung defaults (with haptics=treble when unconfigured); absent props stay unchanged.
+                let treble_all = facts.props && auto_backend == Backend::Treble && over.all == Backend::Unset;
+                let haptics_default = !treble_all
+                    && facts.props
+                    && over.all == Backend::Unset
+                    && over.one[Bridge::Haptics as usize] == Backend::Unset;
+                if treble_all {
+                    device.hw.all = Backend::Treble;
+                    if over.fallback.is_none() {
+                        device.hw.fallback = Some(true);
+                    }
+                } else if haptics_default {
                     device.hw.one[Bridge::Haptics as usize] = Backend::Treble;
                     if over.fallback.is_none() {
                         device.hw.fallback = Some(true);
@@ -3019,7 +3056,13 @@ impl Config {
                     );
                     return Ok((device, auto_backend));
                 }
-                let defaults = if haptics_default {
+                let defaults = if treble_all {
+                    if over.fallback.is_none() {
+                        "today's defaults, hw-backend=treble, hw-backend-fallback=1"
+                    } else {
+                        "today's defaults, hw-backend=treble"
+                    }
+                } else if haptics_default {
                     "today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1"
                 } else {
                     "today's defaults"
@@ -3286,10 +3329,10 @@ impl Config {
             | "s26-gpu-refresh-budget"
             | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
+            | "touch-rotate"
             | "touch-rim-mm"
             | "pen"
             | "pen-rotate"
-            | "touch-rotate"
             | "encoder"
             | "session-mode"
             | "wifi"
@@ -4155,6 +4198,7 @@ impl Config {
         Some(match name {
             "session-mode" => self.session_mode.as_str().to_string(),
             "touch-wake-gesture" => on(self.touch_wake_gesture),
+            "touch-rotate" => self.touch_rotate.to_string(),
             "takeover-stops" if self.takeover_stops.is_empty() => "default".to_string(),
             "takeover-stops" => self.takeover_stops.clone(),
             "s25-case-cpu-cap" => on(self.s25_case_cpu_cap),
@@ -4213,6 +4257,9 @@ impl Config {
             "ikernel-features" => self.ikernel.features.clone(),
             "ikernel-realtime" => on(self.ikernel.realtime),
             "ikernel-hdr" => on(self.ikernel.hdr),
+            "native-cellular" => on(self.native_cellular.unwrap_or(false)),
+            "s26-cellular" => on(self.s26_cellular),
+            "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),
             "ikernel-os" => self.ikernel.os.as_str().to_string(),
             "ikernel-panel" => self.ikernel.panel.map_or_else(|| "auto".to_string(), |(w, h)| format!("{w}x{h}")),
             "ikernel-input" => self.ikernel.input.as_str().to_string(),
@@ -4533,9 +4580,14 @@ mod tests;
 
 #[test]
 fn tests_fold_ipsw_profile() {
+    let dir = tests::testdir("fold-ipsw-profile");
+    let exynos_props = tests::s24_exynos_props(&dir);
     for row in bhw::host_table() {
         let mut config = Config::new();
         config.set("host-device", row.name).unwrap();
+        if row.name == "galaxy-s24-exynos" {
+            config.set("host-props", &exynos_props).unwrap();
+        }
         let fold = matches!(row.name, "galaxy-fold5" | "galaxy-fold6" | "galaxy-fold7");
         assert_eq!(config.host_info_line().unwrap().contains(" ipsw-profile=24B91034"), fold);
         if fold {
@@ -4546,6 +4598,7 @@ fn tests_fold_ipsw_profile() {
             assert!(!config.host_info_line().unwrap().contains(" ipsw-profile="));
         }
     }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]

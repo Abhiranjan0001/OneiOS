@@ -944,7 +944,7 @@ impl Session {
                 config.touch_exclusive,
                 read_keys,
                 config.wants_native_touch_wake(),
-                config.touch_rotate.degrees(),
+                config.touch_rotate,
             )
             .is_err()
             {

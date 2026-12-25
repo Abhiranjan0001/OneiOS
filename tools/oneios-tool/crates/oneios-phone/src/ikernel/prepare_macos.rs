@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
 pub const MAC_BUILD: &str = "26B131";
-pub const DEFAULT_MAC_ROOT: &str = "/data/ikernel-macos-root";
-pub const DEFAULT_MAC_SCRATCH: &str = "/data/ikernel-macos-scratch";
+pub const DEFAULT_MAC_ROOT: &str = "/data/local/tmp/oneios/ikernel-macos-root";
+pub const DEFAULT_MAC_SCRATCH: &str = "/data/local/tmp/oneios/ikernel-macos-scratch";
 pub const MAC_IPSW_URL: &str = "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw";
 /// IPSW members `fwprep install -device MacBookAir10,1` reads (DeviceTree, App cryptex, OS cryptex, SystemOS).
 pub const MAC_IPSW_MEMBERS: [&str; 4] = [
@@ -305,6 +305,11 @@ pub fn prepare_macos_script_for_stage(
 
 /// Prints the exact `oneios-tool phone conf` commands to switch to macOS and back to iOS 27.
 pub fn switch_instructions(root: &str, scratch: &str) -> String {
+    let stage_prefix = format!("{STAGE}/");
+    let in_namespace =
+        |path: &str| path.strip_prefix(&stage_prefix).map_or_else(|| path.to_string(), |rel| format!("/data/{rel}"));
+    let root = in_namespace(root);
+    let scratch = in_namespace(scratch);
     format!(
         "macOS 27.2.1 ({MAC_DEVICE}, {MAC_BUILD}) root is ready at {root}.\n\
          \n\
@@ -583,10 +588,16 @@ mod tests {
     /// Writes the files of a `lib/guest-mac/` tree; [dns] false leaves out idroid-dns.
     #[cfg(unix)]
     fn stage_guest_mac(dir: &Path, dns: bool) {
-        for rel in
-            [pack::MAC_GPU_BIN, pack::MAC_GPU_PLIST, pack::MAC_GPU_WIRE, pack::MAC_AUDIO_BIN, pack::MAC_AUDIO_PLIST]
-                .into_iter()
-                .chain(dns.then_some(pack::MAC_DNS_BIN))
+        for rel in [
+            pack::MAC_GPU_BIN,
+            pack::MAC_GPU_PLIST,
+            pack::MAC_GPU_WIRE,
+            pack::MAC_GPU_SIGNATURE,
+            pack::MAC_AUDIO_BIN,
+            pack::MAC_AUDIO_PLIST,
+        ]
+        .into_iter()
+        .chain(dns.then_some(pack::MAC_DNS_BIN))
         {
             let path = dir.join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -22,7 +22,7 @@ use onecamera::backend_hal::{
 use onecamera::link::Camera;
 use xh_core::{loge, logi};
 
-use crate::config::GpuLevel;
+use crate::config::{GpuLevel, Haptics};
 
 use super::baseband_link::BasebandServer;
 use super::brightness_link::BrightnessServer;
@@ -43,10 +43,20 @@ use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
-use super::thermal_link::{AlsCallback, Environment, ThermalAlsLink, ThermalConfig};
+use super::thermal_link::{AlsCallback, Environment, ReturnCallback, ThermalAlsLink, ThermalConfig};
 use super::touch::{Reader, WakePolicy};
 use super::unixlink::{self, Watch};
 use super::wire::{self, TorchRequest, TorchStatus};
+
+/// Cloneable/Debug wrapper around [`ReturnCallback`] so [`Paths`] remains `Clone + Debug`.
+#[derive(Clone)]
+pub struct ReturnHook(pub ReturnCallback);
+
+impl std::fmt::Debug for ReturnHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReturnHook(..)")
+    }
+}
 
 /// Where the bridge finds its helpers and ikernel's sockets.
 #[derive(Clone, Debug)]
@@ -63,8 +73,14 @@ pub struct Paths {
     pub torch_mode: TorchMode,
     pub s24_ultra: bool,
     pub s25_ultra: bool,
+    /// Session runs in Android takeover (`SessionMode::Takeover`), enabling the mandatory 55 °C battery safeguard.
+    pub takeover: bool,
+    /// Optional return callback for the mandatory 55 °C battery safeguard (standalone GSI falls back to SIGTERM).
+    pub on_return: Option<ReturnHook>,
     pub touch_wake: WakePolicy,
     pub tablet_orientation: bool,
+    /// Haptics mode (`haptics=auto|sim|off`).
+    pub haptics: Haptics,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
     /// Where the microphone FIFOs go (`<parent of ikernel-root>`, `mic_link.rs`; empty: no microphone for iOS)
@@ -137,8 +153,11 @@ impl Default for Paths {
             torch_mode: TorchMode::SysfsFirst,
             s24_ultra: false,
             s25_ultra: false,
+            takeover: false,
+            on_return: None,
             touch_wake: WakePolicy::Disabled,
             tablet_orientation: false,
+            haptics: Haptics::Auto,
             haptic_socket: String::new(),
             mic_dir: String::new(),
             mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
@@ -426,7 +445,7 @@ impl Bridge {
             rim,
         );
         if self.paths.pen_enabled {
-            let kg_pen = boost;
+            let kg_pen = boost.clone();
             let on_pen_touch = Box::new(move || {
                 if let Some(k) = &kg_pen {
                     k.on_touch();
@@ -497,6 +516,9 @@ impl Bridge {
         let tcfg = ThermalConfig {
             case_first: self.paths.s24_ultra && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
             s25_ultra: self.paths.s25_ultra,
+            takeover: self.paths.takeover,
+            battery_safeguard: true,
+            on_return: self.paths.on_return.as_ref().map(|h| h.0.clone()),
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
             guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())
                 .then(|| self.paths.guest_thermal_level_file.clone()),
@@ -505,6 +527,7 @@ impl Bridge {
             cap_dwell_ms: self.paths.thermal_cap_dwell_ms,
             bg_backoff: true,
             control: self.control.clone(),
+            kgsl: boost,
         };
         *self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(ThermalAlsLink::start_with_als_cb(self.environment.clone(), bright_arc.clone(), false, tcfg, on_als));
@@ -523,8 +546,14 @@ impl Bridge {
         self.environmental_mask.store(available, Ordering::Relaxed);
         *self.sensors.lock().unwrap_or_else(|e| e.into_inner()) = s;
         if !self.paths.haptic_socket.is_empty() {
-            *self.haptic.lock().unwrap_or_else(|e| e.into_inner()) =
-                HapticServer::start(self.paths.haptic_socket.clone());
+            *self.haptic.lock().unwrap_or_else(|e| e.into_inner()) = match self.paths.haptics {
+                Haptics::Off => {
+                    logi!("ikernel: haptics: off (haptics=off): iOS gets no actuator");
+                    None
+                }
+                Haptics::Sim => HapticServer::start_sim(self.paths.haptic_socket.clone()),
+                Haptics::Auto => HapticServer::start(self.paths.haptic_socket.clone()),
+            };
         }
         if !self.paths.camera_socket.is_empty() {
             let helper = format!("{}/oneios-camera", self.paths.bin);
@@ -571,7 +600,7 @@ impl Bridge {
                 self.brightness_link.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             );
             let haptics = state_of(
-                !self.paths.haptic_socket.is_empty(),
+                self.paths.haptics != Haptics::Off && !self.paths.haptic_socket.is_empty(),
                 self.haptic.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             );
             let dt2w = self.input.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.dt2w_enabled());
@@ -977,7 +1006,8 @@ impl TorchMode {
         // The first writable Qualcomm switch can leave the rear LED dark (#308, #416).
         // On SM-S948 the rear_flash node accepts every ON but only lights briefly (#468).
         // Let the camera HAL own continuous torch mode and its brightness steps.
-        let prefer_helper = ["SM-S928", "SM-S931", "SM-F946", "SM-S948"].iter().any(|m| model.starts_with(m));
+        let prefer_helper =
+            ["SM-S918", "SM-S928", "SM-S931", "SM-F946", "SM-S948"].iter().any(|m| model.starts_with(m));
         if backend.eq_ignore_ascii_case("helper") {
             Self::HelperOnly
         } else if prefer_helper && !backend.eq_ignore_ascii_case("sysfs") {
@@ -1352,7 +1382,7 @@ mod tests {
             let mut response = [0u8; 40];
             server.read_exact(&mut response).unwrap();
             assert!(matches!(wire::ClientMsg::decode(&response[20..]), Ok(Some((wire::ClientMsg::Sensor { .. }, 20)))));
-            assert_eq!(bridge.rates.aod_motion(), expected);
+            assert_eq!(bridge.rates.active_motion(), expected);
         };
         let accel = ssc::MotionDemand { accel: true, ..Default::default() };
         // S24 Ultra: DeviceMotion stops just before lock. Orientation stays subscribed.
@@ -1374,7 +1404,7 @@ mod tests {
         deliver(&[power(0), rate(Sensor::DeviceMotion, 50_000)], None);
         assert!(!bridge.panel.is_on());
         deliver(&[power(1)], Some(ssc::MotionDemand { gyro: true, ..accel }));
-        deliver(&[power(120), rate(Sensor::DeviceMotion, 0)], None);
+        deliver(&[power(120), rate(Sensor::DeviceMotion, 0)], Some(ssc::MotionDemand::default()));
         assert!(bridge.panel.is_on() && !bridge.panel.is_aod());
         bridge.panel.close();
     }
@@ -1491,12 +1521,12 @@ mod tests {
 
     #[test]
     fn torch_camera_preference_is_model_scoped_and_overridable() {
-        for model in ["SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B", "SM-S948B", "SM-S948U1"] {
+        for model in ["SM-S918B", "SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B", "SM-S948B", "SM-S948U1"] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::HelperFirst, "{model}");
             assert_eq!(TorchMode::select(model, "sysfs"), TorchMode::SysfsFirst);
             assert_eq!(TorchMode::select(model, "helper"), TorchMode::HelperOnly);
         }
-        for model in ["SM-S936B", "SM-S938U", "SM-S942U1", ""] {
+        for model in ["SM-S911B", "SM-S916B", "SM-S936B", "SM-S938U", "SM-S942U1", ""] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::SysfsFirst, "{model}");
             assert_eq!(TorchMode::select(model, "HELPER"), TorchMode::HelperOnly);
         }
@@ -1504,6 +1534,7 @@ mod tests {
 
     #[test]
     fn torch_hal_uses_acknowledged_steps_instead_of_writable_sysfs_nodes() {
+        check_torch_hal("SM-S918B", &["leds/led:torch_0/brightness", "leds/led:switch_0/brightness"]);
         check_torch_hal("SM-S931U", &["leds/led:torch_0/brightness", "leds/led:switch_0/brightness"]);
         check_torch_hal("SM-S948B", &["camera/flash/rear_flash"]);
     }

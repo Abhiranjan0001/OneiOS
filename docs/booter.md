@@ -78,6 +78,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--width W --height H`, `--hz N` (or `width=`, `height=`, `hz=` in the image set's `xnuhost.conf`) | the display helper's report of the panel | the guest's display mode (section 2.8); for a PC run or another panel |
 | `--set panel-fallback=WxH[@HZ]` (or `panel-fallback=` in `xnuhost.conf`) | 1440x3120@120 | the mode assumed only where the panel cannot be read (no helper report in time, no DRM panel; a bench run): section 2.8 step 4. For a phone whose panel is not the S24 Ultra's: the Galaxy S25, A56 and A55 are 1080x2340@120 (`docs/s25.md`, `docs/a56.md`, `docs/a55.md`). A read panel still wins |
 | `--set panel-rotate=auto\|0\|90\|270` (or `panel-rotate=` in `xnuhost.conf`; 2026-12-19, issue 396) | `auto` (the host phone's; `270` on `galaxy-fold5`) | the clockwise turn of iOS's picture on a panel whose KMS mode is wider than tall (`docs/gpu.md`): a sideways foldable inner screen (the Fold5's 2176x1812 panel upright at 1812x2176) gets `270` (90 degrees counter-clockwise); a portrait mode (the cover screen, every slab phone) is never turned. `auto` takes the host phone's row, else no turn. xnuhost gives iOS the turned size (touch, pen and reports follow) and starts `ikernel-gpuhost --scanout-turn N`, which sets Reims' `rvg_android_set_panel_turn` before it creates the device. Fold5 default pending a phone boot |
+| `--set touch-rotate=0\|90\|180\|270` (or `touch-rotate=` in `xnuhost.conf`; issue #520) | `0` | clockwise rotation in degrees applied to iKernel iOS touchscreen coordinates before rim-snap (`runtime/xnuhost/src/ikernel_host/touch.rs`) for foldables or panels whose digitizer axes are rotated relative to the iOS display. `0` is a no-op (host-tested only) |
 | `--set display-direct=0` (or `display-direct=0` in `xnuhost.conf`) | 1 | 0: xnuhost copies every frame into the memfd, even for a helper that can copy from guest RAM (section 2.8, direct frames). Half-float output always uses the memfd because the helper's direct snapshot accepts BGRX. |
 | `--set display-post=apart\|serial` (or in `xnuhost.conf`) | apart | serial: the display helper reads no frame until it has posted the last, the one loop before 2026-11-24 (section 2.8, docs/switches.md) |
 | `--set display-present=ahb\|window` (or in `xnuhost.conf`) | ahb | ahb: the display helper posts into write-only AHardwareBuffers on a child of its layer (no CPU cache maintenance of the whole buffer at each lock and post; it falls back to the window by itself when they cannot be had); window: it locks and posts the layer's window as before 2026-11-25 (section 2.8, docs/switches.md) |
@@ -2413,16 +2414,20 @@ non-personal hardware tokens bounded under 400 bytes: `form-factor=slab|fold-boo
 `panels=<conn:mode,...>`, `backlight=<node:max>`, `wifi=<iface>`, and `touch=<name,...>`.
 An automatic profile selects a similar reference row from the host table (for example, an unlisted Galaxy Z Fold8
 `SM-F976` / `q8q` picks `galaxy-fold7` via `fold-family`) only for safe portable defaults (`hw-backend`,
-`hw-backend-haptics=treble`, `hw-backend-fallback=1`, probed `panel-fallback` or the base row's fallback,
-`sensors-hz=20`, and `ram-session-reserve=2048M`) and never inherits `takeover: true`, `gpu=2d`, `clocks-top=oneui`,
-`boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps.
-The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, records
-`control/base/require-metal`, and passes `ONEIOS_REQUIRE_METAL=1` into xnuhost and the GPU host. If
-`xnuhost.conf` sets `host-device=none` while an automatic launch is requested, the switch refuses with an
-explicit message pointing to `host-device=none`. `ikernel_host::run::main` logs the `host:` line on every
-iKernel session, and `oneios-tool log summary` prints it directly below `versions:`. Conflicting hosted, 2D,
-and disabled or custom GPU-host settings fail setup. Missing hardware readiness ends startup before iKernel
-launches. See [automatic profile graphics](gpu.md#automatic-profile-graphics).
+`hw-backend-display=treble` when the primary DRM panel lives on a non-`card0` card or `gpu-probe=drm-amdgpu`,
+`hw-backend-haptics=treble`, `hw-backend-fallback=1`, probed `panel-fallback` parsed from Android DRM sysfs modes
+including refresh/interface suffixes such as `1080x2340x120xvi`, `1260x2800x60cmd`, and `1080x2340120hs` or the base
+row's fallback, `sensors-hz=20`, and `ram-session-reserve=2048M`) and never inherits `takeover: true`, `gpu=2d`,
+`clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps.
+The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, runs a read-only
+`ikernel-gpuhost --check-metal` preflight probe BEFORE stopping Android (refusing GPUs below the Vulkan 1.3 /
+`metal2vulkan` floor such as Mali-G52/G57/G68 while One UI is still running), records `control/base/require-metal`,
+and passes `ONEIOS_REQUIRE_METAL=1` into xnuhost and the GPU host. If `xnuhost.conf` sets `host-device=none` while an
+automatic launch is requested, the switch refuses with an explicit message pointing to `host-device=none`.
+`ikernel_host::run::main` logs the `host:` line on every iKernel session, and `oneios-tool log summary` prints it
+directly below `versions:`. Conflicting hosted, 2D, and disabled or custom GPU-host settings fail setup. Missing
+hardware readiness ends startup before iKernel launches. See [automatic profile graphics](gpu.md#automatic-profile-graphics)
+(panel mode parsing, multi-card Exynos DRM fallback/reset, and `--check-metal` preflight are host-tested only).
 
 `xnuhost --host-info [--host-device ...] [--host-props FILE] [--config FILE]` prints one line and exits 0 (2 for a
 `host-device=` that names no row), without an image: `host-info: device=galaxy-s24-ultra takeover=yes (matched by
@@ -2784,6 +2789,75 @@ One UI. A hosted image is unnecessary for this engine. See [Gunyah setup](gunyah
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+With the rootless bootstrap enabled, xnuhost maintains the package app mounts for the current takeover.
+A guest root process can send a single bundle basename through `/dev/oneios-appmount`. xnuhost opens
+the bundle under the pinned package directory and mounts it read-only at the corresponding
+`/Applications` path. It rejects occupied paths that belong to other apps and removes its mount
+views when the session ends. Runtime attachments use Linux `open_tree`, `mount_setattr`, and
+`move_mount` so the view is read-only before it becomes visible. See [Jailbreak support](jailbreak.md).
+
+On older ARM hosts iKernel follows iDroid's `AT_HWCAP` checks and first-trap instruction
+replacement. The native SIGILL handler also uses the register-only A13 implementation
+in `runtime/xnuhost/src/arm64_emu_a13.rs` for missing SIMD operations, including half-precision
+vector comparisons and indexed multiplies. Hosted memory and system instructions stay in
+`arm64_emu_a13_host.rs`. Native execution needs no CPU model list or per-build instruction table.
+When `HWCAP_FPHP` is missing, the same page rewriter replaces half-to-integer and half-to-half
+register moves with ARMv8.0 lane-zero moves. The reverse integer-to-half direction still uses
+the emulator to mask the high bits. The startup line `isa_compat:` lists the detected gaps.
+
+In a standalone GSI, the first service launch after an `androidboot.bootreason=TZ-xpu-uio`
+reset records the Linux boot ID in `session/treble-xpu-boot` and returns before GPU startup.
+This leaves ADB available for recovery. A subsequent `oneios-tool phone gsi service start`
+in the same Linux boot can start the updated runtime. The guard never changes slot metadata.
+
+The optional `--turnip-sysmem-once` start creates an empty `session/turnip-sysmem-<boot-id>`
+directory. The GPU launcher removes it atomically before choosing the Mi A3 Turnip preset.
+Only the current Linux boot ID matches. An explicit driver environment still wins.
+The alternative `--turnip-auto-once` uses `session/turnip-auto-<boot-id>`
+to select uncompressed automatic tiling for one start. The GPU launcher
+consumes both markers on a conflict and keeps the system-memory preset.
+
+On the Mi A3's native 720x1560 mode at 2x, the supervisor passes both
+`--panel 720x1560@283` (measured physical density, overridable with `ikernel-ppi`)
+and `--phone-display 720x1560@2` (UIKit backing scale). The Rust iDroid port accepts
+360 and 406 point widths and even-point heights through 21:9. At launch the scale
+feeds the device tree's `/chosen/display-scale` and a changed mode invalidates the
+generated MobileGestalt display cache. Panel resolution and touch axes stay unchanged.
+
+The iOS framebuffer shim also publishes `IOMFBDisplayRefresh` at 60 Hz.
+As in iDroid, minimum and maximum are both 400,000 Mach ticks at 24 MHz and
+the two variable-step fields are zero. This describes the fixed display mode.
+Use the scanout and KMS measurements to check actual frame delivery. Higher
+refresh modes retain the previous APT timing.
+
+The Mi A3 profile defaults to a conventional notch. iKernel omits
+`island-notch-location` from the in-memory product node. For a 720x1560
+conventional notch at 2x, the product node also describes the 360x780-point
+artwork grid and a 75-pixel corner radius. The `-notch-2340` marker replaces
+`-notch` for this geometry and refreshes the cached traits once on upgrade.
+`ikernel-dynamic-island=1` keeps the firmware's original product traits.
+The Mi A3 Treble GSI selects `sysmem,noubwc` on staged Turnip. Use
+`ikernel-turnip-uncompressed=0` for the previous `nocb,sysmem` path.
+
+On this phone, default QoS in SpringBoard and backboardd retains CFS nice -8.
+Utility and background QoS still lower priority. Each image selects its scheduling
+tier at exec and children inherit it until exec. On kernels rejecting the clamp
+ABI with E2BIG, xnuhost stops repeating the UI thread scan. The thermal limits,
+KGSL floor control, realtime policy and Android fallback are unchanged.
+
+On phone boots a host thread in launchd handles threshold-based memory-object
+collection for all guest processes. A shared futex coalesces requests while
+the worker checks mappings. This keeps a scan of every guest process's maps
+out of ordinary shared-buffer allocations. Entry generation and port checks
+still guard reclamation. Exhaustion still triggers an immediate synchronous
+scan, and startup falls back to inline collection if thread creation fails.
+
+The loader reserves nearby atomic and RCpc2 stubs after mapping every Mach-O segment.
+It serializes publication with page replacement and fork so a child inherits both the branch
+and its target. Only equivalent loader rewrites survive shared-cache reuse. Guest writes
+still force a remap. The commpage uses the cached `hw.ncpu` count so forked launchers do
+not reenter bionic stdio to open `/sys/devices/system/cpu/possible`.
+
 On the Galaxy S26 Ultra, the native control link accepts an optional string `request_id` in
 `privacy_display.request` and echoes it in `privacy_display.response.json` on success or error
 for a decoded request. The [companion app](../userland/OneiOSApp/README.md) uses that ID to
@@ -2839,7 +2913,8 @@ given; `display=shm` is refused).
 | `ikernel-root` | `<parent of image>/ikernel-root` (e.g. `/data/ikernel-root`) | the firmware root iOS's files are read from (outside read-only manifest-sealed `image/`) |
 | `ikernel-scratch` | `<data>/ikernel-scratch` | shared memory objects and the battery and torch sockets |
 | `ikernel-program` | `/sbin/launchd` | the first program (a guest path) |
-| `ikernel-gpu-host` | `auto` (`<runtime>/bin/ikernel-gpuhost` if present, else `off`) | the GPU host; ikernel gets `--gpu @oneios-ikernel-gpu` |
+| `ikernel-gpu-engine` | `reims` | `reims\|nativemetal`: Metal GPU engine for iKernel. `reims` (default) uses Metal2Vulkan + Reims (`reims-graphics.bundle` + `ikernel-gpuhost`). `nativemetal` opts into [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) (direct KGSL `0x4147`, no `ikernel-gpuhost`) on Adreno 740/750 (SM8550/SM8650) when the verified bundle is staged, falling back to `reims` otherwise. Host-tested only. |
+| `ikernel-gpu-host` | `auto` (`<runtime>/bin/ikernel-gpuhost` if present, else `off`) | the GPU host (Reims engine); ikernel gets `--gpu @oneios-ikernel-gpu` |
 | `ikernel-gpu-driver` | `auto` (`<runtime>/lib` or `<runtime>/lib/ikernel-gpu` for Turnip, with the shim in `bin`, `lib`, or `lib/ikernel-gpu`) | custom Vulkan driver folder passed to `ikernel-gpuhost --driver DIR`. `off` uses the vendor Vulkan driver. Auto selection keeps the vendor driver on unsupported hardware. |
 | `decoder`, `decoder-codecs` | `auto`, `h264,hevc,vp9,av1` | VideoToolbox decoder formats advertised by the native codec socket. `decoder=off` leaves encoding available. |
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
@@ -2858,9 +2933,14 @@ still selects the backend default. Stage the guest, xnuhost and encoder
 from the same runtime. Host-tested only, phone not booted.
 
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
-S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu] [--log M] /sbin/launchd`; no RAM size, CPU set
+S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu | --gpu-engine nativemetal] [--log M] /sbin/launchd`; no RAM size, CPU set
 or GPU level. The start line `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off
-return-reserve=NMiB realtime=on|off` is what a phone run is checked by.
+return-reserve=NMiB realtime=on|off` is what a phone run is checked by. With `ikernel-gpu-engine=nativemetal` on
+Adreno 740/750 (SM8550/SM8650), xnuhost logs `ikernel: gpu engine: nativemetal (Adreno 740|750, chip_id=0x...)`,
+skips `ikernel-gpuhost`, and passes `--gpu-engine nativemetal` plus `--guest-env NATIVE_ADRENO_METAL_FORCE_PUBLISH=1`;
+ikernel logs `ikernel: gpu engine nativemetal ready (...)`. On unsupported GPUs or when the guest bundle is missing,
+xnuhost logs `ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims` and starts the
+default Reims path. Host-tested only (not yet phone-booted).
 
 The session (`ikernel_host/run.rs`, entered from `session::main` right after the versions line; nothing of the hosted
 machine runs):
@@ -3029,7 +3109,7 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   with no line. xnuhost watches the folder with inotify from before ikernel starts; when a socket appears it takes a
   shared `flock` on `PATH.lock` (the listener holds it exclusive from its bind to its `listen()`), then connects: no
   retry, no timer. Battery: onebridges::battery (nodes or health HAL; it wakes on change) as `IDBT`, the first report
-  at once (ikernel waits up to 2 s for it before launchd). On SM-S928, SM-S931, SM-F946 and SM-S948, `IDTR` prefers the camera
+  at once (ikernel waits up to 2 s for it before launchd). On SM-S918, SM-S928, SM-S931, SM-F946 and SM-S948, `IDTR` prefers the camera
   server's shared `bin/oneios-camera` helper and `IDTS` reports the rear flash strength steps. Other models try
   direct sysfs first. The flashlight choice is independent of the S24 Ultra's network and thermal policies.
   Disconnect releases the flashlight. See [backend selection and verification](../runtime/bridges/camera/README.md).
@@ -3518,3 +3598,37 @@ For SM-S948 iKernel capture, xnuhost preserves a fixed-rate wide camera
 request for 1920x1080 during start, restart and lens switch. Telephoto
 and variable-rate preview keep the 4:3 HAL workaround. The capture
 wire protocol is unchanged. See [rear video](hardware.md#ikernel-rear-video-and-43-capture).
+
+### Opt-in iKernel pipeline warmup
+
+The normal iKernel session does not record or replay a custom pipeline journal.
+To experiment, set `REIMS_VGPU_PRECOMPILE` in the supervisor environment to an
+absolute, private, writable directory for this GPU/driver/guest combination.
+Do not reuse a journal from another runtime or an untrusted source. An unset or
+empty value disables recording and replay; ordinary Mesa and Reims caches are
+unchanged. Keep the directory outside any source-control checkout.
+
+1. Record with no `hot.list`. Optionally set `REIMS_VGPU_PIPELINE_TRACE=1`,
+   exercise the workload, and return normally. Recording alone does not run replay.
+2. Run `oneios-tool warmup-select LOG --window START_NS:END_NS --max-keys 8`.
+   Windows use `CLOCK_MONOTONIC` nanoseconds and can be repeated. Check that the
+   keys are from the intended workload and match usable entries in the journal.
+   Write the selected lowercase keys, one per line, to `hot.list` in that
+   directory while the GPU host is stopped. No list is shipped.
+3. On the next session, the GPU host attempts those keys once in order. It
+   verifies and replays each selected entry before reading the next one. The
+   launcher's one-second monotonic budget includes GPU-host startup; boot
+   continues even if a file read or driver call already in progress finishes
+   later. Missing keys do not trigger a full-journal fallback.
+
+Request-specific progress releases the boot wait. Check each
+`pipeline-warmup` result and `overrun_ns` to establish what actually ran;
+`done` does not prove a pipeline cache hit. Android may defer compute until
+first dispatch or defer speculative render finishes under memory pressure.
+This does not replay animations or warm future draw variants. Trace measures
+actual blocking on a single identifiable pending pipeline; it neither identifies
+the physical frame that missed its deadline nor measures driver cache hits.
+
+To turn off replay but keep recording, remove or rename the local `hot.list`
+while the GPU host is stopped. Clear the environment setting to disable both.
+The feature is experimental and has no verified handset frame-time benefit.
