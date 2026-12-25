@@ -32,7 +32,7 @@ names — `fuxi_*`, `rw_*`, `unixnu_fp_*` — are kept so the tests compile):
 - launchd label: `org.unixnu.anisetted` → `com.oneios.anisetted`;
 - state dirs: `/private/var/db/unixnu-auth/...` → `/private/var/oneios/...`
   (ADI state `/private/var/oneios/adi`, mode 0700; FairPlay creds `/private/var/oneios/fairplay`);
-- resign helper dylib: `libunixnu-ldid.dylib` → `liboneios-ldid.dylib`;
+- resign helper dylib: `libunixnu-ldid.dylib` → `liboneios-ldid.dylib` (with a built-in pure-C in-process ad-hoc CodeDirectory page re-hasher `rw_fpdec_rehash_adhoc_file` fallback in `fpdec.c` when neither `liboneios-ldid.dylib` nor `ldid` is installed on the guest);
 - backend env: `UNIXNU_FPDEC_BACKEND` → `ONEIOS_FPDEC_BACKEND`.
 
 The daemon also honours `ONEIOS_ADI_DIR` and `ONEIOS_ANISETTE_PORT` from the

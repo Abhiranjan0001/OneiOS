@@ -18,13 +18,19 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    symlinks in `sapd-kit`), and all four Apple asset sizes and SHA-256 pins. Preparation is offline. When
    SAPD is disabled by boot-args or no staged kit is present, xnuhost logs an explicit `ikernel: sapd: off (...)`
    line instead of skipping silently.
-   Both `sapd-kit-<version>.tar.zst` and `oneios-runtime`'s `kernel/{,24A446/,24C69/}gpuaddon` archives carry
-   `oneios-anisetted` (`addons/oneios-anisetted`) alongside the Apple ID / FairPlay compat shims. If an existing
-   phone's staged `sapd-kit` or image add-on predates `oneios-anisetted`, `oneios-tool sapd native --runtime`
-   automatically extracts and verifies `oneios-anisetted` and any missing optional compat shims from the staged
-   runtime's `gpuaddon` so Apple ID sign-in works on the first boot after a runtime update without rebuilding the
-   image, while `oneios-tool image patches` flags the stale `sapd-kit` as `missing` (`sapd-kit/oneios-anisetted is
-   missing`) so the OneOS app atomically refreshes it via `sapd-kit <dir> replace` (host-tested only, #574).
+   Both `sapd-kit-<version>.tar.zst` (where `oneios-anisetted` is required) and `oneios-runtime`'s
+   `kernel/{,24A446/,24C69/}gpuaddon` archives (checked by `check-release-addons`) carry
+   `oneios-anisetted` (`addons/oneios-anisetted`) alongside all four Apple ID / FairPlay compat shims.
+   `oneios-tool sapd kit-fetch` also extracts and SHA-256 verifies Apple's `AOSKit_x86_64` NAC whitebox slice
+   from the same `OSXUpd10.9.pkg` into `sapd-home/fp-engines/AOSKit_x86_64` for iCloud qualification (`/nac/sign`),
+   and `oneios-tool sapd native --runtime` stages it alongside CoreFP. If an existing phone's staged `sapd-kit` or
+   image add-on predates `oneios-anisetted` (or has no `sapd-kit` yet, unless explicitly disabled),
+   `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted` and compat shims
+   from the staged runtime's `gpuaddon` so Apple ID works on the first boot after a runtime update without
+   rebuilding the image, while `oneios-tool image patches` flags any stale `sapd-kit` lacking `oneios-anisetted`
+   or `AOSKit_x86_64` as `missing` so the OneOS app atomically refreshes it via `sapd-kit <dir> replace`.
+   Native `ikernel` injects `liboneios-appleid.dylib` across the full hosted `0124` + `0136` auth, iCloud,
+   StoreKit, and `installd` daemon allowlist (host-tested only, #574).
 2. The tool writes the six payload files and a copy of the current launchd cache under
    `<ikernel-scratch>/native-sapd`. Only those mounts are presented read-only to the guest at
    `/private/var/oneios/native-sapd` and `/System/Library/xpc/launchd.plist`.
