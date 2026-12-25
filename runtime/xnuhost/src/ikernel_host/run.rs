@@ -1224,7 +1224,8 @@ fn run_children(
         }
     }
     let profile = config.host.as_ref().map_or("", |h| h.0.name);
-    let argv = options::argv_for_guest_display_with_engine(
+    let balanced_display = config.display_resolution == crate::config::DisplayResolution::Balanced;
+    let argv = options::argv_for_guest_display_with_engine_and_balanced(
         s,
         plan.panel,
         plan.ppi,
@@ -1234,6 +1235,7 @@ fn run_children(
         config.scale,
         gpu_engine,
         adreno,
+        balanced_display,
     );
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
