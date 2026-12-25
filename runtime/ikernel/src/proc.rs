@@ -782,11 +782,15 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
         gpath.to_bytes(),
         NATIVE_SAPD.load(Ordering::Relaxed),
         APPLEID_COMPAT.load(Ordering::Relaxed),
-        STORE_DOWNLOAD.load(Ordering::Relaxed),
+        true,
     ) && !env_has_key(&out[..n], b"ONEIOS_STORE_DOWNLOAD=")
         && n < out.len()
     {
-        out[n] = kStoreDownloadEnv.as_ptr();
+        out[n] = if STORE_DOWNLOAD.load(Ordering::Relaxed) {
+            kStoreDownloadEnv.as_ptr()
+        } else {
+            kStoreDownloadOffEnv.as_ptr()
+        };
         n += 1;
     }
     n
@@ -826,9 +830,9 @@ static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
 static NATIVE_SAPD: AtomicBool = AtomicBool::new(false);
-// oneios-appleid-compat (default on) and oneios-store-download (opt-in), read once at init from the env xnuhost sets.
+// oneios-appleid-compat and oneios-store-download (both default on, off with =0), read once at init from xnuhost env.
 static APPLEID_COMPAT: AtomicBool = AtomicBool::new(true);
-static STORE_DOWNLOAD: AtomicBool = AtomicBool::new(false);
+static STORE_DOWNLOAD: AtomicBool = AtomicBool::new(true);
 // Whether each native-sapd shim is actually staged. Resolved ONCE at init (the native-sapd mounts are in place
 // before pid 1 forks, so existence is stable for the session): every spawn then reads a cheap atomic, never a stat
 // (research finding 6 fix: PR #547's service_dylibs stat'd up to 5 dylibs on every spawn).
@@ -844,6 +848,7 @@ const kActivationDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/libone
 const kLocationDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-location.dylib";
 const kFairPlayDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-fairplay.dylib";
 const kStoreDownloadEnv: &CStr = c"ONEIOS_STORE_DOWNLOAD=1";
+const kStoreDownloadOffEnv: &CStr = c"ONEIOS_STORE_DOWNLOAD=0";
 
 fn strip_cryptex_prefix(path: &[u8]) -> &[u8] {
     path.strip_prefix(b"/private/preboot/Cryptexes/OS")
@@ -1241,8 +1246,10 @@ pub fn init_first(pid: i32) {
         pid == 1 && std::env::var("ONEIOS_IKERNEL_APPLEID_COMPAT").map(|v| v != "0").unwrap_or(true),
         Ordering::Relaxed,
     );
-    STORE_DOWNLOAD
-        .store(pid == 1 && std::env::var("ONEIOS_IKERNEL_STORE_DOWNLOAD").as_deref() == Ok("1"), Ordering::Relaxed);
+    STORE_DOWNLOAD.store(
+        pid == 1 && std::env::var("ONEIOS_IKERNEL_STORE_DOWNLOAD").map(|v| v != "0").unwrap_or(true),
+        Ordering::Relaxed,
+    );
     // Resolve shim existence ONCE here (the native-sapd mounts are already in place at pid 1): every later spawn
     // reads these atomics instead of stat'ing the dylibs (research finding 6).
     if sapd {

@@ -1247,12 +1247,10 @@ fn run_children(
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     // AppleAuthStore compat switches reach the ikernel child (proc.rs shim injection, iokit/fairplay.rs) as env:
-    // oneios-appleid-compat and oneios-fairplay default on (off with =0); oneios-store-download is opt-in (=1).
+    // oneios-appleid-compat, oneios-fairplay, and oneios-store-download all default on (off with =0).
     let appleid_compat = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-appleid-compat");
     let fairplay_on = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-fairplay");
-    let store_download =
-        config.boot_args.split_whitespace().filter_map(|tok| tok.strip_prefix("oneios-store-download=")).next_back()
-            == Some("1");
+    let store_download = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-store-download");
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_APPLEID_COMPAT", if appleid_compat { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_FAIRPLAY", if fairplay_on { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_STORE_DOWNLOAD", if store_download { "1" } else { "0" });

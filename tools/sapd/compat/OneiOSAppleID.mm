@@ -14,7 +14,7 @@
 //     ONEIOS_SAPD_URL), one consistent store User-Agent (env ONEIOS_STORE_UA), storefront
 //     suffix normalization (,32 -> ,29) on ACAccount and *.itunes.apple.com response headers,
 //     and the APSR reverse-push disable; the STDRDL/STDQ purchase-download path lands behind
-//     ONEIOS_STORE_DOWNLOAD=1 (opt-in until phone-proven).
+//     ONEIOS_STORE_DOWNLOAD=0 disables the STDQ/STDRDL store download path (default on).
 // Apple-side contracts identified by oosexgang/hakios-xnu-kernel.
 // AuthKit Anisette-v3 provider relay, the hardened no-poll loopback HTTP client, the FairPlay
 // dead-XPC guard, and the IOKit tri-state / disabled.plist classifier are ported on top of this
@@ -670,7 +670,7 @@ static NSString *oneios_store_user_agent(void)
 static BOOL oneios_store_download_enabled(void)
 {
     const char *env = getenv("ONEIOS_STORE_DOWNLOAD");
-    return env && strcmp(env, "1") == 0;
+    return !(env && strcmp(env, "0") == 0);
 }
 
 static oneios_os_version_t oneios_store_device_os_version(void)
