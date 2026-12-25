@@ -588,7 +588,7 @@ oneios-tool build ikernel jailbreak
 oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbreak/jb.tar.gz # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
 oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac,native-metal]
-oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS SDK host) -> guest-mac/
+oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS or Linux cross-compile with MACOS_SDK) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
 ```
 
@@ -601,8 +601,8 @@ See [Jailbreak support](jailbreak.md).
 | `rust` | Rust `runtime/ikernel` (`aarch64-linux-android`, static) | `bin/ikernel` |
 | `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
 | `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
-| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench` with `--guest-parts`, plus macOS-host-only `audio-mac,dns-mac,mac-input`. Omitting the option selects the eleven iOS parts. Linux uses the xtool SDK and embeds source for six Metal tests. `oneinstaller` builds the `userland/OneInstaller` submodule with Theos into `guest/Applications/OneInstaller.app` and needs the jailbreak bootstrap (`build ikernel jailbreak`) first. | Signed guest files under `guest/` (iOS) and `guest-mac/` (macOS) in root layout, benchmark pair under `bench/` |
-| `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` plus mandatory `UniXNU/NativeMetal` (`native-metal`, built via `build guest metal --build 24B156`, sharing `out/nativemetal`; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on a macOS host) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, `guest/System/Library/Extensions/NativeAdrenoMetal.bundle`, optional `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
+| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench` with `--guest-parts`, plus macOS guest helpers `audio-mac,dns-mac,mac-input` (native Xcode on macOS, or Linux cross-compile against `MACOS_SDK` / `out/macos-sdk/`). Omitting the option selects the eleven iOS parts and automatically adds the three macOS guest helpers whenever a full `MacOSX*.sdk` is present. Linux uses the xtool SDK and embeds source for six Metal tests. `oneinstaller` builds the `userland/OneInstaller` submodule with Theos into `guest/Applications/OneInstaller.app` and needs the jailbreak bootstrap (`build ikernel jailbreak`) first. | Signed guest files under `guest/` (iOS) and `guest-mac/` (macOS) in root layout, benchmark pair under `bench/` |
+| `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid's `gpu/sources.lock` and ordered `gpu/patches/*/series` plus mandatory `UniXNU/NativeMetal` (`native-metal`, built via `build guest metal --build 24B156`, sharing `out/nativemetal`; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip; `bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` on macOS or via Linux cross-compile against `MACOS_SDK` / `out/macos-sdk/`, automatically included in default `gpu` runs when a full `MacOSX*.sdk` is present) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle`, `guest/System/Library/Extensions/NativeAdrenoMetal.bundle`, `guest-mac/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
 On macOS hosts, Android GPU builds use the NDK's `llvm-ar` and `llvm-ranlib` for Cargo and jemalloc's Autoconf
@@ -1508,7 +1508,10 @@ Keep matching versions for rollback. Check `$T phone sums` after updating.
 On the S24 Ultra, the following builds and installs the DNS, camera and Island updates together.
 Omit unneeded guest parts and their matching file options. Running just `$T phone ikernel sync-v54`
 refreshes the existing root's policy, registry, identity and preferences, and applies 24B156's verified 3x
-`CADisplayMode preferredScale` patch for iKernel.
+`CADisplayMode preferredScale` patch for iKernel. For the S26 Ultra native cellular migration, also run
+`$T phone ikernel prepare-v54`: `sync-v54` removes the obsolete cell-data launchd job but does not remove its
+executable or synchronize the guarded dual-SIM cache adaptations. An obsolete executable also makes
+`prepare-v54 --check` request a guest refresh.
 
 ```sh
 $T build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app

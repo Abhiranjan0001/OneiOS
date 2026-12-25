@@ -2820,14 +2820,44 @@ pub fn sync_v54_cleanup_script() -> &'static str {
      done\n"
 }
 
-fn sync_native_cellular(conf: &str) -> Result<bool> {
+/// Resolve native cellular for guest preparation with the same opt-in
+/// precedence as xnuhost. The S26 opt-in applies only to the matched host.
+pub(super) fn sync_native_cellular_for_host(conf: &str, s26_ultra_host: bool) -> Result<bool> {
     let native = session_flag_opt(conf, "native-cellular")?;
     let s26 = session_flag_opt(conf, "s26-cellular")?.unwrap_or(false);
-    Ok(match native {
-        Some(false) => false,
-        Some(true) => true,
-        None => s26,
+    Ok(if s26_ultra_host { s26 && native != Some(false) } else { native == Some(true) })
+}
+
+pub(super) fn s26_ultra_host_match(model: &str, device: &str, soc_model: &str) -> bool {
+    model.eq_ignore_ascii_case("SM-S948B") && device == "m3q" && soc_model.eq_ignore_ascii_case("SM8850")
+}
+
+fn s26_ultra_adb_host_match(adb: &Adb) -> Result<bool> {
+    let props = adb.root_ok(
+        "getprop ro.product.model; getprop ro.product.device; getprop ro.soc.model",
+        "reading cellular host identity",
+    )?;
+    let mut lines = props.lines();
+    Ok(match (lines.next(), lines.next(), lines.next(), lines.next()) {
+        (Some(model), Some(device), Some(soc), None) => s26_ultra_host_match(model.trim(), device.trim(), soc.trim()),
+        _ => false,
     })
+}
+
+pub(super) fn current_s26_ultra_host_match() -> bool {
+    let property = |name: &str| {
+        std::process::Command::new("/system/bin/getprop")
+            .arg(name)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|value| value.trim().to_owned())
+    };
+    match (property("ro.product.model"), property("ro.product.device"), property("ro.soc.model")) {
+        (Some(model), Some(device), Some(soc_model)) => s26_ultra_host_match(&model, &device, &soc_model),
+        _ => false,
+    }
 }
 
 fn session_flag(conf: &str, key: &str, default: bool) -> Result<bool> {
@@ -3484,7 +3514,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
     let conf_local = work.join("xnuhost.conf");
     adb.pull(&format!("{pull_dir}/xnuhost.conf"), &conf_local.display().to_string())?;
     let conf_text = fs::read_to_string(&conf_local).with_context(|| conf_local.display().to_string())?;
-    let native_cellular = sync_native_cellular(&conf_text)?;
+    let native_cellular = sync_native_cellular_for_host(&conf_text, s26_ultra_adb_host_match(adb)?)?;
     let bb_local = work.join("baseband_version");
     let host_baseband = adb
         .pull(&format!("{pull_dir}/baseband_version"), &bb_local.display().to_string())
@@ -4740,6 +4770,21 @@ mod tests {
     }
 
     #[test]
+    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s26() {
+        assert!(!sync_native_cellular_for_host("", true).unwrap());
+        assert!(!sync_native_cellular_for_host("", false).unwrap());
+        assert!(sync_native_cellular_for_host("s26-cellular=1", true).unwrap());
+        assert!(!sync_native_cellular_for_host("s26-cellular=1", false).unwrap());
+        assert!(!sync_native_cellular_for_host("s26-cellular=0", true).unwrap());
+        assert!(!sync_native_cellular_for_host("native-cellular=0", true).unwrap());
+        assert!(!sync_native_cellular_for_host("native-cellular=1", true).unwrap());
+        assert!(sync_native_cellular_for_host("native-cellular=1", false).unwrap());
+        assert!(s26_ultra_host_match("SM-S948B", "m3q", "SM8850"));
+        assert!(!s26_ultra_host_match("SM-S948U", "m3q", "SM8850"));
+        assert!(!s26_ultra_host_match("SM-S948B", "m3q", "SM8850\n"));
+    }
+
+    #[test]
     fn sync_v54_lenses_use_single_complete_hal_observations_and_scoped_rollback() {
         let pair = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7\n\
                     oneios-camera-v1 role=front id_hex=31 parent_hex=- facing=front logical=0 orientation=270 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm=25 pixel_um=1.12 focal_mm=3.25 aperture=2.2";
@@ -4763,22 +4808,31 @@ mod tests {
 
     #[test]
     fn sync_v54_reads_native_cellular_from_session_config() {
-        assert!(!sync_native_cellular("").unwrap());
-        assert!(!sync_native_cellular("# native-cellular=1\n# s26-cellular=1\nother-native-cellular=1\n").unwrap());
+        assert!(!sync_native_cellular_for_host("", false).unwrap());
+        assert!(!sync_native_cellular_for_host(
+            "# native-cellular=1\n# s26-cellular=1\nother-native-cellular=1\n",
+            true
+        )
+        .unwrap());
         for value in ["1", "yes", "true"] {
-            assert!(sync_native_cellular(&format!("  native-cellular={value}\r\n")).unwrap());
-            assert!(sync_native_cellular(&format!("  s26-cellular={value}\r\n")).unwrap());
+            assert!(sync_native_cellular_for_host(&format!("  native-cellular={value}\r\n"), false).unwrap());
+            assert!(sync_native_cellular_for_host(&format!("  s26-cellular={value}\r\n"), true).unwrap());
         }
         for value in ["0", "no", "false"] {
-            assert!(!sync_native_cellular(&format!("native-cellular=1\nnative-cellular={value}\n")).unwrap());
-            assert!(!sync_native_cellular(&format!("s26-cellular=1\ns26-cellular={value}\n")).unwrap());
-            assert!(!sync_native_cellular(&format!("s26-cellular=1\nnative-cellular={value}\n")).unwrap());
-            assert!(!sync_native_cellular(&format!("native-cellular={value}\ns26-cellular=1\n")).unwrap());
+            assert!(!sync_native_cellular_for_host(&format!("native-cellular=1\nnative-cellular={value}\n"), false)
+                .unwrap());
+            assert!(!sync_native_cellular_for_host(&format!("s26-cellular=1\ns26-cellular={value}\n"), true).unwrap());
+            assert!(
+                !sync_native_cellular_for_host(&format!("s26-cellular=1\nnative-cellular={value}\n"), true).unwrap()
+            );
+            assert!(
+                !sync_native_cellular_for_host(&format!("native-cellular={value}\ns26-cellular=1\n"), true).unwrap()
+            );
         }
-        assert!(sync_native_cellular("s26-cellular=1\nnative-cellular=1\n").unwrap());
-        assert!(sync_native_cellular("native-cellular= 1").is_err());
-        assert!(sync_native_cellular("native-cellular=auto\nnative-cellular=1").is_err());
-        assert!(sync_native_cellular("s26-cellular=maybe").is_err());
+        assert!(sync_native_cellular_for_host("s26-cellular=1\nnative-cellular=1\n", true).unwrap());
+        assert!(sync_native_cellular_for_host("native-cellular= 1", false).is_err());
+        assert!(sync_native_cellular_for_host("native-cellular=auto\nnative-cellular=1", false).is_err());
+        assert!(sync_native_cellular_for_host("s26-cellular=maybe", true).is_err());
     }
 
     #[test]

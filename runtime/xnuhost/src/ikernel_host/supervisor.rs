@@ -14,9 +14,11 @@
 //! - always, at the end: SIGKILL to every descendant still there (the GPU host, the audio helper, orphans), each
 //!   reaped.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 
 use super::realtime::{self, Policy};
 
@@ -404,12 +406,20 @@ fn arm(timer: RawFd, ms: u32) {
     unsafe { libc::timerfd_settime(timer, 0, &spec, std::ptr::null_mut()) };
 }
 
-/// Take the next waitable child without blocking.
-fn reap_one() -> Option<(libc::pid_t, i32)> {
+/// A bridge worker will wait for this command itself. Give the child a private process group *before exec*
+/// so even an immediately exiting helper is outside the live supervisor's session-group sweep. The
+/// synchronous setup/return paths can use this too: the supervisor isn't waiting concurrently on its own thread.
+pub fn worker_command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.process_group(0);
+    cmd
+}
+
+fn reap_matching(which: libc::pid_t, flags: libc::c_int) -> Option<(libc::pid_t, i32)> {
     loop {
         let mut status = 0;
-        // SAFETY: waitpid for any child, without waiting.
-        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        // SAFETY: waitpid writes status, matches the thread or group selected by the caller, and never blocks.
+        let pid = unsafe { libc::waitpid(which, &mut status, libc::WNOHANG | flags) };
         if pid > 0 {
             return Some((pid, status));
         }
@@ -417,6 +427,14 @@ fn reap_one() -> Option<(libc::pid_t, i32)> {
             return None;
         }
     }
+}
+
+/// The main/supervisor thread forked launchd and the GPU and receives orphaned descendants as the
+/// process's subreaper. Collect those even if they started their own session. Also drain ordinary
+/// session-group helpers launched by other threads (e.g. the unowned audio helper). A worker's own
+/// command matches neither wait: it can still read its exact exit status after draining the output.
+fn reap_one() -> Option<(libc::pid_t, i32)> {
+    reap_matching(-1, libc::__WNOTHREAD).or_else(|| reap_matching(0, 0))
 }
 
 /// Tells `ikernel-gpuhost` return to One UI has started so it closes its Power HAL frame hint sessions before
@@ -544,6 +562,7 @@ pub fn kill_all() -> usize {
         }
         loop {
             let mut status = 0;
+            // Final destructive teardown is intentionally process-wide, including private worker groups.
             // SAFETY: waits for any child of ours.
             let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
             if pid < 0 {

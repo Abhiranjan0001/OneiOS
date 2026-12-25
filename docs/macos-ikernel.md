@@ -148,11 +148,13 @@ downloads the four IPSW members with `remotezip`, needs 65 GB free on `/data`, a
 - `--local` passes the script's `@@STEP` lines straight to its output, so the app shows each step while the
   download and fwprep run.
 - macOS needs the runtime's `lib/guest-mac/` with `reims-graphics.bundle` (GPU), `iDroidAudio.driver` (sound) and
-  `idroid-dns` (name lookup). `idroid-mac-input` is optional. They build only on a macOS host, so a Linux-only
-  runtime has none. Before it downloads anything, `prepare-macos` refuses such a runtime and names the missing
-  parts. `--guest-mac DIR` from a computer needs the same three. The release job runs
-  `.github/scripts/check-mac-guest.sh` on the package: a missing part is a warning and a line in the job summary,
-  and with `ONEIOS_REQUIRE_MAC_GUEST=1` it fails the job.
+  `idroid-dns` (name lookup). `idroid-mac-input` is optional. They build natively on macOS and cross-compile on Linux
+  using `clang`/`ld64`/`lipo` + `oneios_ios::sign` whenever a full `MacOSX*.sdk` is available (`MACOS_SDK` env var,
+  `MACOS_SDK_DIR`, `out/macos-sdk/`, or `darwin.artifactbundle`); `build ikernel gpu` and `build ikernel guest` include
+  them automatically when the SDK is present. A Linux build without a `MacOSX*.sdk` omits `lib/guest-mac/`, and
+  `prepare-macos` refuses such a runtime before its download and names the missing parts. `--guest-mac DIR` from a
+  computer needs the same three. The release job runs `.github/scripts/check-mac-guest.sh` on the package: a missing
+  part is a warning and a line in the job summary, and with `ONEIOS_REQUIRE_MAC_GUEST=1` it fails the job.
 
 Firmware preparation hard-links the patched OS cryptex's `dyld_shared_cache_arm64e*` files into its
 `System/Library/Caches/com.apple.dyld` path. iKernel probes this path before the native macOS

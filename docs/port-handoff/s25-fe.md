@@ -1,8 +1,9 @@
 # Galaxy S25 FE port assessment
 
-**2026-12-21 · Experimental hosted-2D host profile added (host-tested only, awaiting first phone boot on SM-S731B).**
+**2026-12-25 · Aligned `galaxy-s25-fe` with `galaxy-s24-exynos` iKernel defaults (`SM-S731*` + `r13s` + `s5e9945`, iOS 27.3 `24C69` / 27.2.1 `24B156`, treble display/haptics, pitch scanout, proactive zram reclaim; host-tested only, awaiting first phone boot).**
+Previous milestone: 2026-12-21 · Experimental hosted-2D host profile added.
 Initial assessment: 2026-12-15 ([OneiOS main at 0d770207](https://github.com/akshaynexus/OneiOS/commit/0d7702078db000a93301b1d206256d936cbe0dc7)).
-Target: **SM-S731B, hosted XNU, iPhone18,2 iOS 27.2.1 (`24B156`), 2D CPU composition over shared memory**.
+Target: **SM-S731* (`r13s`, Exynos 2400 `s5e9945`), iKernel (aligned with `galaxy-s24-exynos`) and hosted XNU 2D, iPhone18,2 iOS 27.3 (`24C69`) / 27.2.1 (`24B156`)**.
 The existing guest build is a credible starting point. The first port needs strict device selection,
 a working SurfaceFlinger session and a proven way back. Accelerated graphics and native iKernel
 each need separate work.

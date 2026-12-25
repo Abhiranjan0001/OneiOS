@@ -5011,6 +5011,9 @@ fn drm_frame_locked(
     if drm.closed {
         return false;
     }
+    // Any real guest frame (panel-link / UniXNU NativeMetal `scanout_write`, `flush`, or blob scanout)
+    // retires the DRM-native boot splash atomically under `Mutex<Drm>` before writing or queueing.
+    boot_splash_retire();
     drm.chain.damage_many(damage.rects());
     if drm.present == Present::Dirty {
         let front = drm.chain.front;
@@ -5985,7 +5988,7 @@ pub fn flip_dma_buf(fb: ImportedFb, in_fence_fd: Option<RawFd>, transfer: u32) -
                 &mut drm.hdr,
                 transfer,
             )?;
-            BOOT_SPLASH_ACTIVE.store(false, Ordering::Release);
+            boot_splash_retire();
             crate::input::frame_shown();
             Ok(out)
         }
@@ -6030,7 +6033,7 @@ pub fn flip_dma_buf(fb: ImportedFb, in_fence_fd: Option<RawFd>, transfer: u32) -
             // Wait for `DRM_EVENT_FLIP_COMPLETE` (consumed by `drm_events_main`) so the previously scanned buffer is
             // guaranteed off the glass before `scanout_link` releases it back to Vulkan or calls RMFB.
             wait_scanout_flip_complete(d, m, seq, std::time::Duration::from_millis(250));
-            BOOT_SPLASH_ACTIVE.store(false, Ordering::Release);
+            boot_splash_retire();
             crate::input::frame_shown();
             Ok(None)
         }
@@ -6040,8 +6043,42 @@ pub fn flip_dma_buf(fb: ImportedFb, in_fence_fd: Option<RawFd>, transfer: u32) -
     }
 }
 
+/// Retire the DRM-native boot splash so no later splash draw can overwrite a live guest frame or keep the
+/// status-watcher thread alive after shutdown.
+pub fn boot_splash_retire() {
+    BOOT_SPLASH_ACTIVE.store(false, Ordering::Release);
+}
+
+fn boot_splash_can_draw(
+    active: bool,
+    closed: bool,
+    present: Present,
+    bufs_len: usize,
+    w: u32,
+    h: u32,
+    chain: &Chain,
+) -> bool {
+    active
+        && !closed
+        && present == Present::Atomic
+        && bufs_len > 0
+        && w > 0
+        && h > 0
+        && chain.submitting.is_none()
+        && chain.inflight_len == 0
+        && chain.ready.is_none()
+}
+
+fn boot_splash_mark_drawn(chain: &mut Chain, idx: usize, w: u32, h: u32) {
+    chain.front = idx;
+    if idx < chain.stale.len() {
+        chain.stale[idx] = DamageSet::full(w, h);
+    }
+}
+
 /// Start the DRM-native OneiOS progress splash. It uses an existing spare dumb buffer and never allocates a second
-/// framebuffer or touches the guest's DMA-BUFs. The first successful guest flip retires it atomically.
+/// framebuffer or touches the guest's DMA-BUFs. The first successful guest flip (DMA-BUF or panel-link/dumb-buffer)
+/// retires it atomically.
 pub fn boot_splash_begin(step: u32, steps: u32, fraction_milli: u32, status: &str) -> bool {
     BOOT_SPLASH_ACTIVE.store(true, Ordering::Release);
     boot_splash_update(step, steps, fraction_milli, status)
@@ -6054,12 +6091,17 @@ pub fn boot_splash_update(step: u32, steps: u32, fraction_milli: u32, status: &s
     let Some(d) = DISPLAY.get() else { return false };
     let Some(m) = d.drm.as_ref() else { return false };
     let mut drm = lock_drm(m);
-    // A guest flip can win the DRM lock after the initial atomic check above. Do not then put a stale splash back
-    // over the guest's first frame.
-    if !BOOT_SPLASH_ACTIVE.load(Ordering::Acquire) {
-        return false;
-    }
-    if drm.closed || drm.present != Present::Atomic || drm.bufs.is_empty() || drm.w == 0 || drm.h == 0 {
+    // A guest flip (DMA-BUF or dumb-buffer) can win the DRM lock after the initial atomic check above. Do not then
+    // put a stale splash back over the guest's first frame or race `drm.chain`.
+    if !boot_splash_can_draw(
+        BOOT_SPLASH_ACTIVE.load(Ordering::Acquire),
+        drm.closed,
+        drm.present,
+        drm.bufs.len(),
+        drm.w,
+        drm.h,
+        &drm.chain,
+    ) {
         return false;
     }
     let idx = if drm.bufs.len() > 1 { (drm.chain.front + 1) % drm.bufs.len() } else { 0 };
@@ -6086,7 +6128,8 @@ pub fn boot_splash_update(step: u32, steps: u32, fraction_milli: u32, status: &s
     let Some(target) = drm.atomic else { return false };
     match kms::atomic_flip_in_fence(drm.fd.as_raw_fd(), target, buf.fb, 0, 0, None, (None, None), &mut drm.hdr, 0) {
         Ok(_) => {
-            drm.chain.front = idx;
+            let (w, h) = (drm.w, drm.h);
+            boot_splash_mark_drawn(&mut drm.chain, idx, w, h);
             true
         }
         Err(_) => false,
@@ -7262,6 +7305,7 @@ pub fn flush(x: u32, y: u32, w: u32, h: u32) {
 /// The socket removed, the active helper socket shut down, the DRM copy/flip threads woken to exit, and the DRM master
 /// given back.
 pub fn close() {
+    boot_splash_retire();
     let Some(d) = DISPLAY.get() else { return };
     d.headless.store(true, Ordering::Release);
     if let Some(listen) = d.listen.as_ref() {
@@ -7635,5 +7679,38 @@ mod scanout_kms_tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         // SAFETY: F_GETFD takes no third argument and fd remains owned by this test.
         assert!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } >= 0);
+    }
+
+    #[test]
+    fn boot_splash_retire_and_chain_guards_protect_nativemetal_dumb_frames() {
+        use super::{Chain, DamageSet, Present};
+        let mut chain = Chain::new(2, 1080, 2340);
+        assert!(super::boot_splash_can_draw(true, false, Present::Atomic, 2, 1080, 2340, &chain));
+        assert!(!super::boot_splash_can_draw(false, false, Present::Atomic, 2, 1080, 2340, &chain));
+        assert!(!super::boot_splash_can_draw(true, true, Present::Atomic, 2, 1080, 2340, &chain));
+        assert!(!super::boot_splash_can_draw(true, false, Present::Flip, 2, 1080, 2340, &chain));
+
+        // Drawing the splash into slot 1 updates front and keeps slot 1 marked full-stale so partial guest frames
+        // never leave leftover splash pixels.
+        chain.stale[1] = DamageSet::default();
+        super::boot_splash_mark_drawn(&mut chain, 1, 1080, 2340);
+        assert_eq!(chain.front, 1);
+        assert_eq!(chain.stale[1].bbox(), (0, 0, 1080, 2340));
+
+        // Once a guest dumb-buffer frame is queued (`ready`), being submitted, or in flight, splash draws are refused.
+        chain.ready = Some(0);
+        assert!(!super::boot_splash_can_draw(true, false, Present::Atomic, 2, 1080, 2340, &chain));
+        chain.ready = None;
+        chain.submitting = Some(0);
+        assert!(!super::boot_splash_can_draw(true, false, Present::Atomic, 2, 1080, 2340, &chain));
+        chain.submitting = None;
+        chain.inflight_len = 1;
+        assert!(!super::boot_splash_can_draw(true, false, Present::Atomic, 2, 1080, 2340, &chain));
+
+        // Explicit retirement flips BOOT_SPLASH_ACTIVE off for panel-link / NativeMetal frames and display::close().
+        super::BOOT_SPLASH_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        assert!(super::boot_splash_active());
+        super::boot_splash_retire();
+        assert!(!super::boot_splash_active());
     }
 }

@@ -1,33 +1,34 @@
-# Host profile for OneiOS on the Galaxy S25 FE (SM-S731B, r13s, Samsung Exynos 2400 / s5e9945, Xclipse 940).
+# Host profile for OneiOS on the Galaxy S25 FE (SM-S731*, r13s, Samsung Exynos 2400 / s5e9945, Xclipse 940).
 # Not Apple's IPSW profile. A hardware record for the port docs; no code reads it. What xnuhost does differently
 # on this phone comes from its row in runtime/bridges/hw/host_device.rs (galaxy-s25-fe, the source of truth:
 # docs/hardware.md 7h).
 #
-# Strict identity match: requires ro.product.model=SM-S731B, ro.product.device=r13s, and ro.soc.model=s5e9945
+# Strict identity match: requires ro.product.model=SM-S731*, ro.product.device=r13s, and ro.soc.model=s5e9945
 # together so other Exynos 2400 phones (S24/S24+/S24 FE/Flip7 FE) and the documented A56 model spoof
-# (SM-S731B on a56x/s5e8855) never pick this profile.
+# (SM-S731B on a56x/s5e8855) never pick this profile. Aligned with galaxy-s24-exynos (same s5e9945 / Xclipse 940 /
+# card1 exynos-drm / 8 GB RAM): iKernel uses treble display/haptics, linear FB pitch scanout, and proactive reclaim;
+# hosted XNU stays 2D.
 #
 # Marks as in docs/s25.md and docs/port-handoff/s25-fe.md: [F] read on a phone or in a source, [I] inferred,
 # [U] unknown until a mainline boot confirms it.
 
 [host]
 name = "galaxy-s25-fe"
-label = "Galaxy S25 FE (SM-S731B, Exynos 2400)"
-models = ["SM-S731B"]                # [F] exact match required alongside codename and SoC
+label = "Galaxy S25 FE (SM-S731, Exynos 2400)"
+models = ["SM-S731"]                 # [F] SM-S731* prefix required alongside codename and SoC
 devices = ["r13s"]                   # [F] ro.product.device
 socs = ["s5e9945"]                   # [F] ro.hardware / ro.soc.model (Exynos 2400)
 platforms = ["erd9945"]              # [F] ro.board.platform
-takeover = false                     # Hosted XNU only; Android takeover disabled until verified
+takeover = false                     # Experimental; awaiting first mainline phone boot
 form = "bar"
 kernel = "6.1.162-android14-11"      # [F] confirmed on issue #432
 root = "[U] (rooted Android required; not a port default)"
 
 [session]
-# Experimental hosted-only first target: iPhone18,2 iOS 27.2.1 (24B156), 2D CPU composition over shared memory.
-engine = "xnu"
-session_mode = "hosted"
-display = "shm"
-ios_profile = "24B156"
+# Experimental iKernel target aligned with galaxy-s24-exynos: iPhone18,2 iOS 27.3 (24C69) or 27.2.1 (24B156).
+# Hosted XNU stays gpu=2d.
+engine = "ikernel"
+ios_profile = "24C69"
 
 [cpu]
 # [F] Exynos 2400 ten-core cluster (1x Cortex-X4 + 5x Cortex-A720 + 4x Cortex-A520) with hardware PAC.

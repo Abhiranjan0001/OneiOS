@@ -6676,18 +6676,24 @@ firmware health as passing and both QMUX channels exchanged messages.
 Both SIM slots reported absent. Network service remains unverified.
 The separate 24A446 BBUpdater transport error remains unverified.
 
-### S25 Ultra data handoff
+### S25 Ultra and S26 Ultra data handoff
 
-The [native packet data fallback](cellular.md#s25-ultra-native-packet-data)
-is restricted to a matched SM-S938, pa3q and SM8750. Each session owns its
-network changes and preserves pre-existing Android routes, rules, addresses
-and link settings. The contributor reported Safari over cellular on an earlier
-build. The revised cleanup and Android connectivity after return still need
-an S25 Ultra test. The S24 Ultra keeps its existing modem path.
+The [native packet data fallback](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
+requires a matched SM-S938 / pa3q / SM8750 or SM-S948B / m3q / SM8850.
+Each session owns its network changes and preserves pre-existing Android routes,
+rules, addresses and link settings. The contributor reported Safari over cellular
+on an earlier S25 Ultra build; the revised cleanup and Android connectivity after
+return still need an S25 Ultra test. On S26 Ultra with iOS 27.3, the host bearer
+and DNS publication were observed across Wi-Fi transitions; Safari page loads,
+calls and SMS remain unverified. The S24 Ultra keeps its existing modem path.
 
 ### S26 Ultra baseband experiment
 
-The SM-S948B can explicitly request the existing native modem bridge under the [cellular experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). The bridge and earlier sound, calls, and data limitations on untested hardware are unchanged.
+The SM-S948B can explicitly request the native modem bridge under the
+[cellular experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra).
+The S26 Ultra host PDN and DNS publication have been observed on iOS 27.3;
+successful page loads, calls and SMS are not established by that observation.
+Other hardware retains its own cellular path.
 
 ### Base S26 mobile data in iKernel Takeover
 

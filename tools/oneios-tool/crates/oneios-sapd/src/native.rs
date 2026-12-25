@@ -220,15 +220,26 @@ fn prepare(
     let overlay_enabled = !sidecar && overlay.join(MARKER).try_exists()?;
     // --disable-sapd leaves the configuration without its marker in either the sidecar or the overlay.
     // A separately downloaded kit must never undo that choice.
-    if !sidecar && !overlay_enabled && overlay.join(CONF).try_exists()? {
+    let sidecar_disabled = sidecar && !files.contains_key(MARKER);
+    let overlay_disabled = !sidecar && !overlay_enabled && overlay.join(CONF).try_exists()?;
+    if sidecar_disabled || overlay_disabled {
         return Ok("off (no enabled service)");
     }
-    let kit_fallback = !sidecar && !overlay_enabled && kit_dir.is_some_and(|dir| dir.join(SAPD_DAEMON).is_file());
-    if (sidecar && !files.contains_key(MARKER)) || (!sidecar && !overlay_enabled && !kit_fallback) {
+    let kit_ready = kit_dir.is_some_and(|dir| dir.join(SAPD_DAEMON).is_file());
+    let sidecar_has_anisette = sidecar
+        && (files.contains_key(ANISETTE_ADDON_PATH) || files.contains_key(&format!("oneios/sapd/{ANISETTE_DAEMON}")));
+    let overlay_has_anisette =
+        overlay_enabled && overlay.join(format!("oneios/sapd/{ANISETTE_DAEMON}")).try_exists()?;
+    let kit_has_anisette = kit_dir.is_some_and(|dir| dir.join(ANISETTE_DAEMON).is_file());
+    // Use the staged /data/sapd-kit when the image carries no SAPD payload, OR when the staged kit provides
+    // oneios-anisetted (and updated Apple ID compat shims) that an older image add-on/overlay lacks (issue #563).
+    let use_kit = kit_ready
+        && ((!sidecar && !overlay_enabled) || (kit_has_anisette && !sidecar_has_anisette && !overlay_has_anisette));
+    if !sidecar && !overlay_enabled && !use_kit {
         return Ok("off (no enabled service)");
     }
     let mut payload = BTreeMap::new();
-    let source = if kit_fallback {
+    let source = if use_kit {
         let dir = kit_dir.expect("checked above");
         for (rel, limit) in wanted {
             let data = read_under(dir, &rel, limit)?;
@@ -613,6 +624,40 @@ mod tests {
         // A corrupt compat shim is rejected (not valid Mach-O).
         fs::write(kit_dir.join(APPLEID_DYLIB), b"not-a-macho").unwrap();
         assert!(prepare(&dir, &dir, &dir.join("out-bad-compat"), Some(&kit_dir), &[ASSET]).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staged_kit_with_anisette_upgrades_older_image_addon_without_overriding_disable() {
+        let (dir, mut files) = fixture("kit-upgrade-addon");
+        let sidecar = dir.join("kernel.kc.gpuaddon");
+        // Image has an older pre-v0.1.115 enabled SAPD add-on (no oneios-anisetted).
+        fs::write(&sidecar, addon::pack(&files).unwrap()).unwrap();
+
+        let kit_dir = dir.join("sapd-kit");
+        fs::create_dir_all(kit_dir.join("lib")).unwrap();
+        fs::create_dir_all(kit_dir.join(SAPD_ASSETS_DIR)).unwrap();
+        fs::write(kit_dir.join(SAPD_DAEMON), &files[2].2).unwrap();
+        fs::write(kit_dir.join(MESCAL_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(APPLEID_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(ANISETTE_DAEMON), &files[2].2).unwrap();
+        fs::write(kit_dir.join(SAPD_ASSETS_DIR).join("sample"), &files[4].2).unwrap();
+
+        let out = dir.join("out");
+        assert_eq!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap(), "ready (staged kit)");
+        assert!(out.join("payload/oneios-anisetted").is_file());
+        assert!(out.join("payload/lib/liboneios-appleid.dylib").is_file());
+        let cache = document(&out.join("launchd.plist")).unwrap();
+        assert!(cache.get("LaunchDaemons").unwrap().get(ANISETTE_JOB).is_some());
+
+        // When the image add-on itself already carries oneios-anisetted, keep using the image add-on.
+        files.push((format!("oneios/sapd/{ANISETTE_DAEMON}"), 0o755, files[2].2.clone()));
+        fs::write(&sidecar, addon::pack(&files).unwrap()).unwrap();
+        assert_eq!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap(), "ready (image add-on)");
+
+        // An explicit --disable-sapd sidecar (missing MARKER) is still honored even with a newer staged kit.
+        fs::write(&sidecar, addon::pack(&files[1..]).unwrap()).unwrap();
+        assert!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap().starts_with("off"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -119,9 +119,9 @@ fn device_images(name: &str) -> &'static [&'static str] {
         // 24B156 is unfinished groundwork (no J820 pins, class/prelink records or kernel build), so it is listed
         // in the image catalog but not offered to the device until those pieces exist.
         "galaxy-tab-s9-wifi" => &["ipados-24A446"],
-        "galaxy-s25-fe" => &["24B156"],
-        // iKernel has run iOS 27.3 (24C69, the default) and 27.2.1 (24B156) on the Exynos S24 (2026-12-21).
-        "galaxy-s24-exynos" => &["24C69", "24B156"],
+        // iKernel has run iOS 27.3 (24C69, the default) and 27.2.1 (24B156) on the Exynos S24 (2026-12-21);
+        // S25 FE shares Exynos 2400 (s5e9945) / Xclipse 940 and mirrors its iKernel defaults.
+        "galaxy-s25-fe" | "galaxy-s24-exynos" => &["24C69", "24B156"],
         _ => &["24C69", "24B156", "24A446"],
     }
 }
@@ -142,7 +142,7 @@ fn device_note(name: &str) -> Option<&'static str> {
         "galaxy-s24-exynos" => Some("On the Exynos Galaxy S24 (SM-S921B) this app makes iOS 27.3 (24C69) or 27.2.1 (24B156) and starts it with engine=ikernel (iKernel takeover): a contributor's SM-S921B ran sessions of up to 30 minutes at 120 Hz with touch and the camera, reclaiming into zram during the session, and returned to One UI in place each time. Hosted XNU stays 2D. A return that fails restarts the phone into One UI."),
         "galaxy-a35" => Some("Experimental hosted-only Galaxy A35 5G (SM-A356B, Exynos 1380): iOS 16.5 (20F66), 2D display. A contributor reached the lock screen; touch and return to One UI still need verification."),
         "galaxy-a56" => Some("On the Galaxy A56 this app makes and starts iOS 16.5 (20F66), not iOS 27. iOS 16.5 reached the lock screen there only in another fork (Musicalista/OneiOS-A56), and touch did not work there; this app's A56 path has not run on an A56 yet. A return that fails restarts the phone into One UI."),
-        "galaxy-s25-fe" => Some("Experimental hosted-only Galaxy S25 FE (SM-S731B / r13s, Exynos 2400 / s5e9945): iOS 27.2.1 (24B156), 2D display (720x1560 @2x, 60 Hz; 1080x2340@120 fallback). Boot, touch, hardware bridges, and in-place return to One UI are not yet verified on mainline; takeover and 3D acceleration are not supported. A return that fails restarts the phone into One UI."),
+        "galaxy-s25-fe" => Some("Experimental Galaxy S25 FE (SM-S731* / r13s, Exynos 2400 / s5e9945): offers iOS 27.3 (24C69) and 27.2.1 (24B156) with iKernel settings aligned to the Exynos Galaxy S24 (1080x2340@120 fallback, treble display/haptics, pitch scanout, proactive zram reclaim); hosted XNU stays 2D. Boot, touch, hardware bridges, and in-place return to One UI are not yet verified on an S25 FE. A return that fails restarts the phone into One UI."),
         _ => None,
     }
 }
@@ -201,21 +201,26 @@ mod tests {
     }
 
     #[test]
-    fn s25_fe_offers_only_24b156_and_stays_experimental() {
-        assert_eq!(device_images("galaxy-s25-fe"), &["24B156"]);
+    fn s25_fe_offers_24c69_and_24b156_and_stays_experimental() {
+        assert_eq!(device_images("galaxy-s25-fe"), &["24C69", "24B156"]);
         assert!(!device_tested("galaxy-s25-fe"));
         let v = manifest_json();
         let devices = v["devices"].as_array().expect("devices array");
         let fe = devices.iter().find(|d| d["name"] == "galaxy-s25-fe").expect("galaxy-s25-fe row in manifest");
-        assert_eq!(fe["models"], json!(["SM-S731B"]));
+        assert_eq!(fe["models"], json!(["SM-S731"]));
         assert_eq!(fe["devices"], json!(["r13s"]));
         assert_eq!(fe["socs"], json!(["s5e9945"]));
         assert_eq!(fe["platforms"], json!(["erd9945"]));
         assert_eq!(fe["takeover"], false);
         assert_eq!(fe["tested"], false);
-        assert_eq!(fe["images"], json!(["24B156"]));
+        assert_eq!(fe["images"], json!(["24C69", "24B156"]));
         let note = fe["note"].as_str().expect("galaxy-s25-fe warning note");
-        assert!(note.contains("Galaxy S25 FE") && note.contains("24B156") && note.contains("hosted-only"));
+        assert!(
+            note.contains("Galaxy S25 FE")
+                && note.contains("24C69")
+                && note.contains("24B156")
+                && note.contains("iKernel")
+        );
     }
 
     #[test]

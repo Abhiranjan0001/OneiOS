@@ -1090,3 +1090,63 @@ equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1
 [ -s "$stage/session/return.request" ] || fail 'battery safeguard did not request return under boot pace'
 cleanup
 echo 'ikernel boot CPU pace test: pass (62% during boot, lifts to 100% after boot, battery 55 C safeguard overrides)'
+
+# 28. iKernel DRM boot splash feeder (--bootui with ready=drm): advances through NativeMetal iKernel log
+#     stages past 0% instead of staying frozen on Starting xnuhost, and stops cleanly on first frame.
+new_fixture 300 280
+mkdir -p "$stage/control/bootui"
+printf 'starting\n' > "$stage/control/state"
+printf 'gen-drm-1\n' > "$stage/control/bootui/generation"
+printf 'drm\n' > "$stage/control/bootui/ready"
+printf '1 12 0.000\n' > "$stage/control/bootui/progress"
+cat > "$stage/session/xnuhost.log" <<'EOF'
+[    0.100] xnuhost I xnuhost: session ABI 1, mode takeover, pid 4242
+[    0.110] xnuhost I ikernel: cpus=8 ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=1792MiB realtime=on
+[    0.120] xnuhost I ikernel: gpu engine: nativemetal (Adreno 750, chip_id=0x43051401)
+[    0.150] xnuhost I ikernel: started, pid 4250
+[    1.200] xnuhost I ikernel: panel link on 127.0.0.1:27042
+[    1.210] xnuhost I ikernel: panel link: connected to 127.0.0.1:27042
+[    2.100] xnuhost I ikernel: panel power on, refresh 120 Hz
+[    2.500] xnuhost I guest ready: first frame
+EOF
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --bootui 2>&1) ||
+    fail 'ikernel DRM --bootui feeder failed on NativeMetal boot log'
+contains 'boot screen: iKernel first frame ready; native DRM status feeder ends'
+equals_file "$stage/control/bootui/status" 'iOS is up: handing the screen to it'
+equals_file "$stage/control/bootui/progress" '12 12 1.000'
+[ -e "$stage/control/bootui/stop" ] || fail 'ikernel DRM --bootui did not write stop marker on first frame'
+cleanup
+
+# Verify an in-progress NativeMetal log (before first frame) advances to step 10 with nonzero progress.
+new_fixture 300 280
+mkdir -p "$stage/control/bootui"
+printf 'starting\n' > "$stage/control/state"
+printf 'gen-drm-2\n' > "$stage/control/bootui/generation"
+printf 'drm\n' > "$stage/control/bootui/ready"
+printf '1 12 0.000\n' > "$stage/control/bootui/progress"
+cat > "$stage/session/xnuhost.log" <<'EOF'
+[    0.100] xnuhost I xnuhost: session ABI 1, mode takeover, pid 4242
+[    0.120] xnuhost I ikernel: gpu engine: nativemetal (Adreno 750, chip_id=0x43051401)
+[    0.150] xnuhost I ikernel: started, pid 4250
+[    1.200] xnuhost I ikernel: panel link on 127.0.0.1:27042
+EOF
+# Flip state away from starting on the next loop tick so --bootui exits after recording step 10.
+(
+    n=0
+    while [ "$n" -lt 40 ] && [ ! -s "$stage/control/bootui/status" ]; do
+        sleep 0.1
+        n=$((n + 1))
+    done
+    printf 'returning\n' > "$stage/control/state"
+) &
+helper_pid=$!
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --bootui 2>&1) ||
+    fail 'ikernel DRM --bootui feeder failed on partial NativeMetal boot log'
+wait "$helper_pid" 2>/dev/null || true
+equals_file "$stage/control/bootui/status" 'Starting the display (backboardd)'
+case "$(cat "$stage/control/bootui/progress")" in
+    '10 12 0.'*[1-9]*) ;;
+    *) fail "expected step 10 with nonzero progress, got '$(cat "$stage/control/bootui/progress")'" ;;
+esac
+cleanup
+echo 'ikernel DRM boot splash feeder test: pass (NativeMetal log stages advance past 0% and stop on first frame)'
