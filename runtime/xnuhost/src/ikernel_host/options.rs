@@ -793,7 +793,7 @@ pub fn argv_for_guest_with_engine(
     argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, gpu_engine, adreno)
 }
 
-/// `adreno` false (no KGSL): backboardd stays off the GPU host (`--gpu-not backboardd`).
+/// `full_gpu` false (Mali / non-Adreno non-Xclipse): backboardd stays off the GPU host (`--gpu-not backboardd`).
 #[allow(clippy::too_many_arguments)]
 pub fn argv_for_guest_display_with_engine(
     s: &Settings,
@@ -804,7 +804,7 @@ pub fn argv_for_guest_display_with_engine(
     profile: &str,
     scale: u32,
     gpu_engine: GpuEngine,
-    adreno: bool,
+    full_gpu: bool,
 ) -> Vec<String> {
     argv_for_guest_display_with_engine_and_balanced(
         s,
@@ -815,7 +815,7 @@ pub fn argv_for_guest_display_with_engine(
         profile,
         scale,
         gpu_engine,
-        adreno,
+        full_gpu,
         false,
     )
 }
@@ -833,7 +833,7 @@ pub fn argv_for_guest_display_with_engine_and_balanced(
     profile: &str,
     scale: u32,
     gpu_engine: GpuEngine,
-    adreno: bool,
+    full_gpu: bool,
     balanced_display: bool,
 ) -> Vec<String> {
     let mut a = vec![
@@ -910,8 +910,8 @@ pub fn argv_for_guest_display_with_engine_and_balanced(
             if s.gpu_host().is_some() {
                 a.push("--gpu".into());
                 a.push(GPU_SOCKET.into());
-                // No Adreno (no KGSL): the GPU draws for the apps alone, the window server composites on the CPU.
-                if !adreno {
+                // Mali / non-full-floor GPU: the GPU draws for the apps alone, the window server composites on the CPU.
+                if !full_gpu {
                     a.push("--gpu-not".into());
                     a.push("backboardd".into());
                 }

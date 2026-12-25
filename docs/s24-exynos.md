@@ -50,6 +50,11 @@ Each in its own commit:
    buffer). A dump of the buffer (`dmabuf_size` 10,186,752) was a clean Lock Screen at 4352 bytes a row. The
    framebuffer is now 1088 wide with the 4352 pitch, and the plane's source rectangle (the panel's 1080 from the
    modeset) leaves the padding off the panel: a clean picture since 2026-12-20 06:27.
+5. **Full GPU floor and standard `XRGB8888` panel pixels** (`runtime/xnuhost/src/ikernel_host/{run,panel}.rs`,
+   #575, host-tested only): Xclipse 940 (`sgpu` / `DrmAmdgpu`) keeps the full Metal2Vulkan floor and GPU-composited
+   `backboardd` (not Pixel 6 Pro's Mali-G78 `M2V_SMALL_FLOOR=1` + `--gpu-not backboardd` fallback, which broke GPU
+   presents and triggered `ogl-context.cpp:1309` software-GL aborts) and standard `rgba_to_bgrx` `IDFB` conversion
+   (not Pixel 6 Pro's `[0, R, G, B]` shift, which turned white pixels yellow on `exynos-drmdpu`).
 
 ## Memory
 

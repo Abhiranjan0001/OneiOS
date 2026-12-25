@@ -176,12 +176,69 @@ fn verify_binary(rel: &str, data: &[u8], trust: Option<&json::Value>) -> Result<
     Ok(())
 }
 
+fn supplement_from_runtime(
+    image: &Path,
+    runtime_dir: Option<&Path>,
+    payload: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<bool> {
+    let Some(runtime) = runtime_dir else { return Ok(false) };
+    if OPTIONAL_COMPAT.iter().all(|(rel, _)| payload.contains_key(*rel)) {
+        return Ok(false);
+    }
+    let build = json::load(image.join("manifest.json"))
+        .ok()
+        .and_then(|m| m.get("build").and_then(json::Value::as_str).map(str::to_owned));
+    let mut candidates = Vec::new();
+    if let Some(build) = build {
+        if !build.is_empty() && build.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            candidates.push(runtime.join("kernel").join(build).join("gpuaddon"));
+        }
+    }
+    candidates.push(runtime.join("kernel/gpuaddon"));
+    let Some(addon_path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return Ok(false);
+    };
+    let blob = read(&addon_path, addon::ADDON_MAX as u64)?;
+    let mut added_anisette = false;
+    for (name, _, data) in addon::read_selected(&blob, |name, size| {
+        if !is_optional_compat_addon_entry(name) {
+            return Ok(false);
+        }
+        ensure!(size <= BIN_LIMIT, "{name} too large");
+        Ok(true)
+    })? {
+        for (rel, addon_rel) in OPTIONAL_COMPAT {
+            if !payload.contains_key(rel) && (name == addon_rel || name == format!("oneios/sapd/{rel}")) {
+                verify_binary(rel, &data, None)?;
+                if rel == ANISETTE_DAEMON {
+                    added_anisette = true;
+                }
+                payload.insert(rel.to_owned(), data);
+                break;
+            }
+        }
+    }
+    Ok(added_anisette)
+}
+
 // Only fixed names reach disk. Do not expand Metal, camera, auth or other service records.
+#[cfg(test)]
 fn prepare(
     image: &Path,
     root: &Path,
     out: &Path,
     kit_dir: Option<&Path>,
+    assets: &[kit::Asset],
+) -> Result<&'static str> {
+    prepare_with_runtime(image, root, out, kit_dir, None, assets)
+}
+
+fn prepare_with_runtime(
+    image: &Path,
+    root: &Path,
+    out: &Path,
+    kit_dir: Option<&Path>,
+    runtime_dir: Option<&Path>,
     assets: &[kit::Asset],
 ) -> Result<&'static str> {
     let mut wanted = BTreeMap::from([(SAPD_DAEMON.to_owned(), BIN_LIMIT), (MESCAL_DYLIB.to_owned(), BIN_LIMIT)]);
@@ -305,6 +362,7 @@ fn prepare(
             "ready (image overlay)"
         }
     };
+    let _ = supplement_from_runtime(image, runtime_dir, &mut payload)?;
     let has_anisette = payload.contains_key(ANISETTE_DAEMON);
     let Some(cache) = session_cache(root, has_anisette)? else {
         return Ok("off (unsupported root or existing job policy)");
@@ -357,7 +415,7 @@ fn install(out: &Path, rel: &str, data: &[u8], mode: u32) -> Result<()> {
 }
 
 pub fn main(args: &[String]) -> i32 {
-    let (mut image, mut root, mut out, mut kit_dir) = (None, None, None, None);
+    let (mut image, mut root, mut out, mut kit_dir, mut runtime_dir) = (None, None, None, None, None);
     let mut i = 0;
     while i < args.len() {
         let Some(value) = args.get(i + 1) else { return usage() };
@@ -366,12 +424,13 @@ pub fn main(args: &[String]) -> i32 {
             "--root" => root = Some(Path::new(value)),
             "--out" => out = Some(Path::new(value)),
             "--kit" => kit_dir = Some(Path::new(value)),
+            "--runtime" => runtime_dir = Some(Path::new(value)),
             _ => return usage(),
         }
         i += 2;
     }
     let (Some(image), Some(root), Some(out)) = (image, root, out) else { return usage() };
-    match prepare(image, root, out, kit_dir, &kit::ASSETS) {
+    match prepare_with_runtime(image, root, out, kit_dir, runtime_dir, &kit::ASSETS) {
         Ok(state) => {
             println!("sapd-native: {state}");
             0
@@ -384,7 +443,9 @@ pub fn main(args: &[String]) -> i32 {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR [--kit KIT_DIR]");
+    eprintln!(
+        "usage: oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR [--kit KIT_DIR] [--runtime RUNTIME_DIR]"
+    );
     2
 }
 
@@ -645,6 +706,39 @@ mod tests {
         // An explicit --disable-sapd sidecar (missing MARKER) is still honored even with a newer staged kit.
         fs::write(&sidecar, addon::pack(&files[1..]).unwrap()).unwrap();
         assert!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap().starts_with("off"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_addon_supplements_missing_anisette_for_stale_staged_kit() {
+        let (dir, files) = fixture("runtime-supplement-anisette");
+        fs::remove_dir_all(dir.join("overlay/userland/sapd")).unwrap();
+        // Stale pre-v0.1.115 staged kit: has sapd-ios + Mescal + assets, NO oneios-anisetted or compat shims.
+        let kit_dir = dir.join("sapd-kit");
+        fs::create_dir_all(kit_dir.join("lib")).unwrap();
+        fs::create_dir_all(kit_dir.join(SAPD_ASSETS_DIR)).unwrap();
+        fs::write(kit_dir.join(SAPD_DAEMON), &files[2].2).unwrap();
+        fs::write(kit_dir.join(MESCAL_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(SAPD_ASSETS_DIR).join("sample"), &files[4].2).unwrap();
+
+        // New runtime package carries addons/oneios-anisetted + addons/liboneios-appleid.dylib in kernel/gpuaddon.
+        let runtime_dir = dir.join("runtime");
+        fs::create_dir_all(runtime_dir.join("kernel")).unwrap();
+        let rt_addon = vec![
+            (ANISETTE_ADDON_PATH.to_owned(), 0o755, files[2].2.clone()),
+            (APPLEID_ADDON_PATH.to_owned(), 0o755, files[3].2.clone()),
+        ];
+        fs::write(runtime_dir.join("kernel/gpuaddon"), addon::pack(&rt_addon).unwrap()).unwrap();
+
+        let out = dir.join("out");
+        assert_eq!(
+            prepare_with_runtime(&dir, &dir, &out, Some(&kit_dir), Some(&runtime_dir), &[ASSET]).unwrap(),
+            "ready (staged kit)"
+        );
+        assert!(out.join("payload/oneios-anisetted").is_file());
+        assert!(out.join("payload/lib/liboneios-appleid.dylib").is_file());
+        let cache = document(&out.join("launchd.plist")).unwrap();
+        assert!(cache.get("LaunchDaemons").unwrap().get(ANISETTE_JOB).is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 }
