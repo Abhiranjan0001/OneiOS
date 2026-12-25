@@ -386,13 +386,8 @@ impl Bridge {
             && !self.paths.scratch.is_empty();
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
-            *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) = NetUplink::start_with_policy(
-                "wlan0",
-                &self.paths.scratch,
-                root_parent,
-                self.paths.s24_ultra,
-                native_pdn,
-            );
+            *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
+                NetUplink::start_with_policy(&self.paths.scratch, root_parent, self.paths.s24_ultra, native_pdn);
         }
         if self.paths.cell_iradio {
             *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start();

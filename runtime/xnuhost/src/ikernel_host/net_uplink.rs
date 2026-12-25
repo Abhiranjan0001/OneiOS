@@ -225,27 +225,47 @@ pub struct NetUplink {
     stopped: AtomicBool,
 }
 
+struct UplinkStart {
+    ifname: String,
+    native_pdn: bool,
+}
+
+impl UplinkStart {
+    fn discover(root: &str, native_pdn: bool) -> Self {
+        let ifname = onebridges::hw::treble::discover_wifi_iface(root).unwrap_or_else(|| "wlan0".to_owned());
+        Self { ifname, native_pdn }
+    }
+}
+
 impl NetUplink {
     /// Starts the takeover uplink manager using the discovered primary Wi-Fi STA interface (falling back to `"wlan0"`),
     /// writing `<scratch>/resolv.conf` and `<scratch>/uplink.state` (and `<root_parent>/network-v4` when
     /// `root_parent` is given).
     pub fn start(scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
-        let iface = onebridges::hw::treble::discover_wifi_iface("").unwrap_or_else(|| "wlan0".to_owned());
-        Self::start_with_iface(&iface, scratch, root_parent, s24_ultra)
-    }
-
-    /// Starts the takeover uplink manager for a specific Wi-Fi interface name (normally `"wlan0"`).
-    pub fn start_with_iface(ifname: &str, scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
-        Self::start_with_policy(ifname, scratch, root_parent, s24_ultra, false)
+        Self::start_with_policy(scratch, root_parent, s24_ultra, false)
     }
 
     pub(super) fn start_with_policy(
-        ifname: &str,
         scratch: &str,
         root_parent: Option<&str>,
         s24_ultra: bool,
         native_pdn: bool,
     ) -> Option<Self> {
+        Self::start_resolved(UplinkStart::discover("", native_pdn), scratch, root_parent, s24_ultra)
+    }
+
+    /// Starts the takeover uplink manager for a specific Wi-Fi interface name (normally `"wlan0"`).
+    pub fn start_with_iface(ifname: &str, scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
+        Self::start_resolved(
+            UplinkStart { ifname: ifname.to_owned(), native_pdn: false },
+            scratch,
+            root_parent,
+            s24_ultra,
+        )
+    }
+
+    fn start_resolved(start: UplinkStart, scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
+        let ifname = start.ifname.as_str();
         if scratch.is_empty() {
             return None;
         }
@@ -300,7 +320,7 @@ impl NetUplink {
 
         // 3. Discover any active Cellular data interface (`rmnet_data*` / `v4-rmnet_data*`).
         let pdn_path = format!("{scratch_trimmed}/{PDN_DNS_STATE_NAME}");
-        let (cell_link, discovery) = current_cellular_link(&pdn_path, native_pdn);
+        let (cell_link, discovery) = current_cellular_link(&pdn_path, start.native_pdn);
 
         // 4. Collect Cellular DNS props (if active) and build the route/DNS plan (Wi-Fi starts idle for iOS).
         let extra_dns = cell_link.as_ref().filter(|_| !discovery.modem_record()).map(|c| {
@@ -4856,6 +4876,23 @@ mod tests {
         }
         link.dns = p.dns;
         true
+    }
+
+    #[test]
+    fn primary_wifi_discovery_keeps_native_pdn_policy_on_alternate_sta_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("oneios-uplink-sta-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+        let check = |name: &str| {
+            for native_pdn in [false, true] {
+                let start = UplinkStart::discover(root, native_pdn);
+                assert_eq!((start.ifname.as_str(), start.native_pdn), (name, native_pdn));
+            }
+        };
+        check("wlan0");
+        std::fs::create_dir_all(dir.join("sys/class/net/swlan0/wireless")).unwrap();
+        check("swlan0");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
