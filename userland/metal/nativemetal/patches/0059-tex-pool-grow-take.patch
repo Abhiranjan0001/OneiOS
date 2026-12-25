@@ -1,0 +1,62 @@
+From b2657ae8e1982e6ce3f6051afa4b596c6fa6c940 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 25 Dec 2026 05:30:00 +0530
+Subject: [PATCH] metal: growing compositor textures take an idle one up to
+ twice their size
+
+The texture pool's miss log (0058) on the Tab S9 (p58): backboardd's misses are
+RGBA16Float UBWC render targets with no CPU view that grow every frame while a
+sheet opens (10.5, 14.7, 16.8, 21, 25 MiB ...), with 7-9 idle textures and the
+pool a third full at each miss: the idle ones were smaller, or larger than the
+request's class. In the compositor a texture now takes the smallest idle one up
+to twice its size (under the 32 MiB single-texture cap), never a whole multiple
+of its layout (metal-plan would read that as an array and skip the colour clear).
+Off with NM_V2_TEX_POOL_CLASSES=0.
+---
+ .../NativeAdrenoMetalV2.mm                    | 20 +++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 46c0db5..01af4f2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -6188,7 +6188,17 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+                     : UINT64_MAX;
+             const uint64_t classBytes =
+                 nm_v2_tex_pool_classes_on() ? nm_v2_tex_pool_class_bytes(allocBytes) : allocBytes;
+-            const uint64_t maxTakeBytes = std::max<uint64_t>(maxBucketBytes, classBytes);
++            // OneiOS 0059: a sheet that opens asks for a larger render target every frame (p58, backboardd:
++            // 10.5, 14.7, 16.8, 21, 25 MiB ... with 7-9 idle textures and the pool a third full at each miss), so
++            // only an idle texture larger than the request's class could serve it. In the compositor a texture takes
++            // the smallest idle one up to twice its size (under the single-texture cap); the spare part is held only
++            // while the texture lives.
++            const uint64_t growBytes = nm_v2_tex_pool_classes_on()
++                ? std::min<uint64_t>((allocBytes <= (UINT64_MAX / 2ULL)) ? (allocBytes * 2ULL) : UINT64_MAX,
++                                     nm_v2_owned_tex_pool_max_single_bytes())
++                : 0ULL;
++            const uint64_t maxTakeBytes =
++                std::max<uint64_t>(std::max<uint64_t>(maxBucketBytes, classBytes), growBytes);
+             auto bestIt = pool.end();
+             uint64_t bestBytes = UINT64_MAX;
+             BOOL bestSameLayout = NO;
+@@ -6196,12 +6206,14 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+                 const NMV2PooledOwnedBo &e = *it;
+                 // Keep size-bucketed UBWC_4 reuse strictly CPU-mapped or exact-size so
+                 // `ubwc_flag_init_target` always matches exact single-slice total_bo_bytes.
+-                // OneiOS 0057: a no-CPU UBWC_4 texture of the same class may be larger: its flag init and
+-                // colour clear run on the GPU timeline for a single slice at least the layout's size.
++                // OneiOS 0057/0059: a no-CPU UBWC_4 texture may be larger (up to twice, 0059): its flag init and
++                // colour clear run on the GPU timeline for a single slice at least the layout's size. Never a whole
++                // multiple of the layout: `ubwc_flag_init_target` would read that as an array and not clear it.
+                 const BOOL cpuOk = e.res.cpu_ptr != nullptr ||
+                     (!requireCpuPtr && (layout != NM_LAYOUT_UBWC_4 || e.allocBytes == allocBytes ||
+                                         (nm_v2_tex_pool_classes_on() && e.noCpuMap && e.layout == layout &&
+-                                         e.allocBytes <= classBytes)));
++                                         e.allocBytes <= maxTakeBytes && allocBytes != 0ULL &&
++                                         (e.allocBytes % allocBytes) != 0ULL)));
+                 if (e.epoch != _ownedBoPoolEpoch || e.kind != NM_RES_TEXTURE_2D || !cpuOk ||
+                     e.allocBytes < allocBytes || e.allocBytes > maxTakeBytes) {
+                     continue;
+-- 
+2.53.0
+

@@ -221,6 +221,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    128 textures (was 128 MiB and 64, sized for 16 GiB tablets; backboardd keeps two to four of each 20-32 MiB class
    in flight during a sheet animation). `NM_V2_LOG_BO_POOL=1` also logs texture pool misses to iOS's log
    (`nmv2-texpool miss#N bytes= class= layout= fmt= WxH cpu= idle=count/cap idle_bytes=bytes/cap largest_idle=`).
+59. `0059-tex-pool-grow-take.patch`: in the compositor a texture takes the smallest idle pooled texture up to twice its
+   size (under the 32 MiB single-texture cap), Private UBWC ones too but never a whole multiple of the layout. The
+   0058 miss log (p58) showed backboardd's misses were RGBA16Float UBWC render targets growing every frame while a
+   sheet opens, with the pool a third full. Off with `NM_V2_TEX_POOL_CLASSES=0`.
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via

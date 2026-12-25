@@ -1253,3 +1253,10 @@ trail.
   `oneios-tool ioslog show FOLDER` (`phone pull-log` expects the S24's Data image). The miss log showed the pool a
   third full at every miss: the misses were RGBA16Float UBWC render targets with no CPU view that grow every frame
   while a sheet opens (10.5, 14.7, 16.8, 21, 25 MiB ...).
+- V2 patch 0059 (2026-12-25, booted on the Tab S9, p59): in the compositor a texture takes the smallest idle pooled
+  texture up to twice its size (under the 32 MiB cap; a Private UBWC one never a whole multiple of its layout, which
+  `metal-plan` would read as an array and not clear). p59 against p58: backboardd's pool hits/misses 377/170 (were
+  266/255), buffers of 1 MiB or more 193 a session (277; 503 before 0057), the GPU host's fence waits for backboardd
+  1.4 s in 10 s with a 12.8 ms longest (4.8 s, 17.5 ms). Portrait Notification Centre drags 119/119/120 fps with no
+  frame over 17 ms (110/114/118), landscape drags 106/115/116, flings 106-118; 0 errors, 0 host refusals, 0 GPU
+  faults. The landscape Home Screen and a landscape edge swipe draw as before.
