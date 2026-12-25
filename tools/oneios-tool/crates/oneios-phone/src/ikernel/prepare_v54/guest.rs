@@ -109,6 +109,82 @@ fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+/// The launchd cache key prefix of the jobs mirrored from `/var/jb/Library/LaunchDaemons`: launchd loads only cache
+/// keys under /System/Library/LaunchDaemons (a key under /var/jb is ignored; the Tab S9, 2026-12-25), and checks no
+/// file behind the key.
+const JB_DAEMONS: &str = "/System/Library/LaunchDaemons/oneios-jb.";
+/// The prefix an earlier build used, which launchd ignored; such keys are removed.
+const JB_DAEMONS_OLD: &str = "/var/jb/Library/LaunchDaemons/";
+
+/// Packages' launchd jobs (`/var/jb/Library/LaunchDaemons/*.plist`, what a jailbreak's launchd hook loads on other
+/// ports) mirrored into the launchd cache, which launchd reads at boot: each job whose program is under `/var/jb`
+/// and whose label no system job uses goes in under `JB_DAEMONS` + its file name; jobs of removed packages, or all of
+/// them when `enabled` is false, come out. Returns the labels loaded.
+fn configure_jb_daemons(cache: &Path, root: &Path, enabled: bool) -> Result<Vec<String>> {
+    use oneios_fwprep::plistx::{marshal_binary, unmarshal};
+    let mut doc = unmarshal(&fs::read(cache)?).map_err(|e| anyhow::anyhow!("reading launchd.plist: {e}"))?;
+    let jobs = doc
+        .as_dictionary_mut()
+        .and_then(|d| d.get_mut("LaunchDaemons"))
+        .and_then(|v| v.as_dictionary_mut())
+        .context("missing LaunchDaemons")?;
+    let before = jobs.clone();
+    let ours: Vec<String> =
+        jobs.keys().filter(|k| k.starts_with(JB_DAEMONS) || k.starts_with(JB_DAEMONS_OLD)).cloned().collect();
+    for key in &ours {
+        jobs.remove(key);
+    }
+    let label_of = |v: &plist::Value| {
+        v.as_dictionary().and_then(|d| d.get("Label")).and_then(|v| v.as_string()).map(str::to_owned)
+    };
+    let mut loaded = Vec::new();
+    let dir = root.join("private/var/jb/Library/LaunchDaemons");
+    if enabled && optional(&dir)?.is_some_and(|m| m.is_dir()) {
+        let mut names: Vec<String> = fs::read_dir(&dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".plist") && !n.starts_with('.'))
+            .collect();
+        names.sort();
+        let taken: Vec<String> = jobs.values().filter_map(label_of).collect();
+        for name in names {
+            let job = match fs::read(dir.join(&name))
+                .map_err(|e| e.to_string())
+                .and_then(|b| unmarshal(&b).map_err(|e| e.to_string()))
+            {
+                Ok(job) => job,
+                Err(e) => {
+                    println!("iKernel jailbreak jobs: skipping {name}: {e}");
+                    continue;
+                }
+            };
+            let Some(label) = label_of(&job) else {
+                println!("iKernel jailbreak jobs: skipping {name}: no Label");
+                continue;
+            };
+            let d = job.as_dictionary().expect("label_of read a dictionary");
+            let program = d.get("Program").and_then(|v| v.as_string()).or_else(|| {
+                d.get("ProgramArguments").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_string())
+            });
+            if !program.is_some_and(|p| p.starts_with("/var/jb/") && !p.contains("/../")) {
+                println!("iKernel jailbreak jobs: skipping {name}: its program is not under /var/jb");
+                continue;
+            }
+            if taken.contains(&label) || loaded.contains(&label) {
+                println!("iKernel jailbreak jobs: skipping {name}: label {label} is taken");
+                continue;
+            }
+            jobs.insert(format!("{JB_DAEMONS}{name}"), job);
+            loaded.push(label);
+        }
+    }
+    if *jobs != before {
+        fs::write(cache, marshal_binary(&doc).map_err(|e| anyhow::anyhow!("writing launchd.plist: {e}"))?)?;
+    }
+    Ok(loaded)
+}
+
 /// com.oneios.uicache on a root the V54 guest kit does not cover (the Galaxy Tab S9's iPadOS root): adds or removes
 /// the job in the root's launchd cache as the session switch and the installed helper say. Returns whether the cache
 /// needed a change; with `write` false nothing is written.
@@ -120,7 +196,7 @@ pub(super) fn tablet_jailbreak_jobs(stage: &Path, root: &Path, config: &str, wri
         && optional(&helper)?
             .is_some_and(|m| m.is_file() && m.mode() & 0o111 != 0 && helper.canonicalize().is_ok_and(|p| p == helper));
     let cache = root.join(LAUNCHD);
-    if !uicache && optional(&cache)?.is_none() {
+    if !jailbreak && optional(&cache)?.is_none() {
         // No launchd cache holds no job to remove.
         return Ok(false);
     }
@@ -128,8 +204,9 @@ pub(super) fn tablet_jailbreak_jobs(stage: &Path, root: &Path, config: &str, wri
     let before = fs::read(&cache)?;
     let tmp = root.join("System/Library/xpc/.launchd.plist.oneios-jb");
     fs::write(&tmp, &before)?;
-    let changed = match configure_uicache(&tmp, uicache) {
-        Ok(()) => fs::read(&tmp)? != before,
+    let result = configure_uicache(&tmp, uicache).and_then(|()| configure_jb_daemons(&tmp, root, jailbreak));
+    let (changed, daemons) = match result {
+        Ok(daemons) => (fs::read(&tmp)? != before, daemons),
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -138,7 +215,7 @@ pub(super) fn tablet_jailbreak_jobs(stage: &Path, root: &Path, config: &str, wri
     if changed && write {
         fs::set_permissions(&tmp, Permissions::from_mode(0o644))?;
         fs::rename(&tmp, &cache)?;
-        println!("iKernel jailbreak jobs: com.oneios.uicache {uicache}");
+        println!("iKernel jailbreak jobs: com.oneios.uicache {uicache}, packages' daemons [{}]", daemons.join(", "));
     } else {
         fs::remove_file(&tmp)?;
     }
@@ -497,6 +574,7 @@ impl Payload {
                 m.is_file() && m.mode() & 0o111 != 0 && uicache.canonicalize().is_ok_and(|p| p == uicache)
             });
         configure_uicache(&tmp.join(LAUNCHD), uicache_enabled)?;
+        configure_jb_daemons(&tmp.join(LAUNCHD), root, self.jailbreak)?;
         let grid = tmp.join(pack::IKERNEL_ISLAND);
         let model = if grid.is_file() && super::super::session_flag(config, "ikernel-home-grid", true)? {
             Some(android_model()?)
@@ -1104,6 +1182,68 @@ mod tests {
 
     const LS: &str =
         "private/var/mobile/Containers/Data/InternalDaemon/ls/Library/Caches/com.apple.LaunchServices-1.csstore";
+
+    #[test]
+    fn packages_launch_daemons_follow_var_jb_and_the_jailbreak_switch() {
+        use oneios_fwprep::plistx::{b, dict, marshal_binary, marshal_xml, s, strs, unmarshal};
+        let (stage, _guard) = super::super::tests::fixture();
+        let root = stage.as_path();
+        let system = dict([("Label", s("com.apple.akd")), ("Program", s("/usr/libexec/akd"))]);
+        let mut doc = dict([("LaunchDaemons", dict([("/System/Library/LaunchDaemons/akd.plist", system)]))]);
+        let cache = root.join("launchd.plist");
+        fs::write(&cache, marshal_binary(&doc).unwrap()).unwrap();
+        let daemons = "private/var/jb/Library/LaunchDaemons";
+        let job = |label: &str, program: &str| {
+            marshal_xml(&dict([
+                ("Label", s(label)),
+                ("ProgramArguments", strs(&[program, "--port", "6969"])),
+                ("RunAtLoad", b(true)),
+            ]))
+            .unwrap()
+        };
+        member(
+            root,
+            &format!("{daemons}/dev.idroid.ext.anisetted.plist"),
+            &job("dev.idroid.ext.anisetted", "/var/jb/usr/libexec/idroid-anisetted"),
+        );
+        member(root, &format!("{daemons}/evil.plist"), &job("evil", "/usr/sbin/evil"));
+        member(root, &format!("{daemons}/clash.plist"), &job("com.apple.akd", "/var/jb/usr/bin/x"));
+        member(root, &format!("{daemons}/broken.plist"), b"not a plist");
+        let read = || unmarshal(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = |v: &plist::Value| {
+            let mut k: Vec<String> =
+                v.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(configure_jb_daemons(&cache, root, true).unwrap(), ["dev.idroid.ext.anisetted"]);
+        assert_eq!(
+            jobs(&read()),
+            [
+                "/System/Library/LaunchDaemons/akd.plist",
+                "/System/Library/LaunchDaemons/oneios-jb.dev.idroid.ext.anisetted.plist"
+            ]
+        );
+        // Unchanged input writes nothing new; a removed package's job comes out.
+        let once = fs::read(&cache).unwrap();
+        configure_jb_daemons(&cache, root, true).unwrap();
+        assert_eq!(fs::read(&cache).unwrap(), once);
+        fs::remove_file(root.join(format!("{daemons}/dev.idroid.ext.anisetted.plist"))).unwrap();
+        assert!(configure_jb_daemons(&cache, root, true).unwrap().is_empty());
+        assert_eq!(jobs(&read()), ["/System/Library/LaunchDaemons/akd.plist"]);
+        // Turning the jailbreak off removes every mirrored job.
+        doc.as_dictionary_mut().unwrap()["LaunchDaemons"]
+            .as_dictionary_mut()
+            .unwrap()
+            .insert(format!("{JB_DAEMONS}old.plist"), dict([("Label", s("old"))]));
+        doc.as_dictionary_mut().unwrap()["LaunchDaemons"]
+            .as_dictionary_mut()
+            .unwrap()
+            .insert(format!("{JB_DAEMONS_OLD}older.plist"), dict([("Label", s("older"))]));
+        fs::write(&cache, marshal_binary(&doc).unwrap()).unwrap();
+        assert!(configure_jb_daemons(&cache, root, false).unwrap().is_empty());
+        assert_eq!(jobs(&read()), ["/System/Library/LaunchDaemons/akd.plist"]);
+    }
 
     #[test]
     fn companion_migration_registers_only_the_new_copy_and_keeps_mobile_metadata() {

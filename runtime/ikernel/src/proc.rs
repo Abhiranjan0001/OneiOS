@@ -984,6 +984,58 @@ fn service_dylib(program: &CStr) -> Option<&'static [u8]> {
     wants_ultra_island_dylib(path, is_program_base(path, b"SpringBoard") && guest_dylib_exists(kUltraIslandDylibPath))
 }
 
+/// The jailbreak's tweak injector (`/var/jb/usr/lib/TweakInject.dylib`) for `program`, when `ikernel-tweaks=1`, a
+/// tweak is installed and `program` is a tweak target (SpringBoard, an app, or an executable a tweak's filter names:
+/// iauth's AuthCompat hooks akd and accountsd). Nothing called the jailbreak module's injection rules before
+/// (Tab S9 2026-12-25: AuthCompat was in no process).
+fn tweak_injector(program: &CStr) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    static GATES: OnceLock<crate::jailbreak::JailbreakGates> = OnceLock::new();
+    // The tweak folders' mtimes and the filter executables read with them.
+    static FILTERS: std::sync::Mutex<(Vec<Option<std::time::SystemTime>>, Vec<String>)> =
+        std::sync::Mutex::new((Vec::new(), Vec::new()));
+    let root = std::path::Path::new(std::ffi::OsStr::from_bytes(path::root().to_bytes()));
+    let gates = *GATES.get_or_init(|| crate::jailbreak::JailbreakGates::resolve_current(root));
+    if !gates.jailbreak_enabled || !gates.tweaks_enabled {
+        return None;
+    }
+    let exe = program.to_str().ok()?;
+    let stamps: Vec<_> = crate::jailbreak::TWEAK_DIRS
+        .iter()
+        .map(|d| {
+            crate::jailbreak::resolve_guest_path(root, d)
+                .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        })
+        .collect();
+    let filters = {
+        let mut cache = FILTERS.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0 != stamps {
+            *cache = (stamps, crate::jailbreak::tweak_filter_executables(root));
+        }
+        cache.1.clone()
+    };
+    let plan = crate::jailbreak::extra_dyld_inserts_with(exe, root, &[], gates, false, &filters);
+    if !plan.tweak_injected {
+        return None;
+    }
+    let injector = plan.extra_dylibs.last()?.clone();
+    let c_injector = CString::new(injector.clone()).ok()?;
+    logf!("ikernel: tweaks: injecting %s into %s", c_injector.as_ptr(), program.as_ptr());
+    Some(injector)
+}
+
+/// The `DYLD_INSERT_LIBRARIES` parts for a new image: OneiOS's service dylib, then the jailbreak's tweak injector.
+fn spawn_inserts(program: &CStr) -> (Option<&'static [u8]>, Option<Vec<u8>>) {
+    let service = service_dylib(program);
+    let joined = match (service, tweak_injector(program)) {
+        (None, None) => None,
+        (Some(s), None) => Some(s.to_vec()),
+        (None, Some(t)) => Some(t.into_bytes()),
+        (Some(s), Some(t)) => Some([s, b":", t.as_bytes()].concat()),
+    };
+    (service, joined)
+}
+
 fn wants_ultra_island_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
     (exists && is_program_base(path, b"SpringBoard")).then_some(kUltraIslandDylibPath.to_bytes())
 }
@@ -3031,9 +3083,9 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[3], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let insert = service_dylib(effective_gpath);
+    let (insert, inserts) = spawn_inserts(effective_gpath);
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_env_strings(a[4], &added[..nadded], insert) };
+    let envp = unsafe { copy_env_strings(a[4], &added[..nadded], inserts.as_deref()) };
     if insert == Some(kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
@@ -3551,9 +3603,9 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[1], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let insert = service_dylib(effective_gpath);
+    let (insert, inserts) = spawn_inserts(effective_gpath);
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_env_strings(a[2], &added[..nadded], insert) };
+    let envp = unsafe { copy_env_strings(a[2], &added[..nadded], inserts.as_deref()) };
     if insert == Some(kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };

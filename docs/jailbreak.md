@@ -143,6 +143,13 @@ On a root the V54 guest kit does not cover (the Galaxy Tab S9's iPadOS root), `p
 `com.oneios.uicache` launchd job to the root's launchd cache itself when the jailbreak is on, and removes it when it
 is off, so Sileo is registered at every guest start.
 
+Packages' launchd daemons (`/var/jb/Library/LaunchDaemons/*.plist`, which a jailbreak's launchd hook loads on
+other ports) are mirrored into the same launchd cache at each switch while the jailbreak is on. Each job goes in
+under the key `/System/Library/LaunchDaemons/oneios-jb.FILE`: launchd ignored keys under `/var/jb` (Tab S9
+2026-12-25). Only jobs whose program is under `/var/jb` and whose label no system job uses are taken; jobs of
+removed packages, and all of them when the jailbreak is off, come out. Tested on the Tab S9 (2026-12-25): iauth's
+`idroid-anisetted` (`READY listening on http://127.0.0.1:6969`) and `idroid-nacd` (port 19836) started at boot.
+
 Sileo runs apt and dpkg as root through a persona spawn (Security Boundaries below). Tested on the Galaxy Tab S9
 (SM-X710, 2026-12-25): Sileo loaded the Procursus repository, installed `htop` 3.3.0
 (`Status: install ok installed`, `/var/jb/usr/bin/htop` present), removed it and installed it again; the iPad
@@ -155,12 +162,20 @@ with `oneios-tool ios sign`.
 
 When both `jailbreak` and `tweaks` are opted in:
 
-1. `ikernel` checks whether the executable is SpringBoard (`/System/Library/CoreServices/SpringBoard.app/SpringBoard`)
-   or a foreground UIKit `.app/` bundle (excluding `.appex/` extensions and system daemons).
+1. At every spawn and exec (`proc::tweak_injector`), `ikernel` checks whether the executable is SpringBoard
+   (`/System/Library/CoreServices/SpringBoard.app/SpringBoard`), a foreground UIKit `.app/` bundle (excluding
+   `.appex/` extensions), or a program whose file name an installed tweak's filter plist lists under
+   `Filter` > `Executables` (XML plists beside a tweak `.dylib`; re-read when a tweak folder changes). The last case
+   covers daemon tweaks such as iauth's `AuthCompat` (`akd`, `accountsd`, `appleaccountd`, `cdpd`, ...).
 2. `ikernel` only injects `/var/jb/usr/lib/TweakInject.dylib` (or fallback `/var/jb/usr/lib/ellekit/libinjector.dylib`)
    when the injector exists **and** at least one third-party `.dylib` is present in `/var/jb/usr/lib/TweakInject` or
-   `/var/jb/Library/MobileSubstrate/DynamicLibraries`.
-3. Every injected process is flagged `Proc::tweak_injected = true` in the process table.
+   `/var/jb/Library/MobileSubstrate/DynamicLibraries`, merged after OneiOS's own dylibs in `DYLD_INSERT_LIBRARIES`.
+   Each injection logs `ikernel: tweaks: injecting /var/jb/usr/lib/TweakInject.dylib into PROGRAM`. The injector
+   applies each tweak's own filter.
+3. Before 2026-12-25 nothing called these rules, so no tweak was injected into any process. The per-process
+   `tweak_injected` flag and the crash counting below are not wired into the process table yet: today Safe Mode is
+   entered only through its marker files (`/var/jb/.oneios_safe_mode` and the ElleKit markers), and
+   `ikernel-tweaks=0` turns injection off.
 
 ### Automatic Safe Mode Recovery
 

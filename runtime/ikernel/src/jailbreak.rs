@@ -560,6 +560,50 @@ pub fn is_tweak_target(exe: &str) -> bool {
     PREFIXES.iter().any(|p| exe.starts_with(p))
 }
 
+/// The executable names installed tweaks ask for in their filter plist (`Filter` > `Executables`), beside each
+/// tweak `.dylib` in `TWEAK_DIRS`: daemons such as `akd` or `accountsd` that `is_tweak_target` alone does not
+/// cover (iauth's AuthCompat, Tab S9 2026-12-25). Reads XML plists; a binary or unreadable one adds nothing.
+pub fn tweak_filter_executables(root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for dir in TWEAK_DIRS {
+        let Some(host) = resolve_guest_path(root, dir) else { continue };
+        let Ok(entries) = fs::read_dir(&host) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("plist") || !path.with_extension("dylib").is_file() {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else { continue };
+            for name in filter_executables_xml(&text) {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `<string>`s of the `Executables` array of an XML tweak filter plist.
+fn filter_executables_xml(text: &str) -> Vec<String> {
+    let Some(at) = text.find("<key>Executables</key>") else { return Vec::new() };
+    let rest = text[at + "<key>Executables</key>".len()..].trim_start();
+    let Some(body) = rest.strip_prefix("<array>") else { return Vec::new() };
+    let body = &body[..body.find("</array>").unwrap_or(body.len())];
+    body.split("<string>")
+        .skip(1)
+        .filter_map(|s| s.split("</string>").next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `is_tweak_target`, or a program whose file name an installed tweak's filter lists (`tweak_filter_executables`).
+pub fn is_tweak_target_with(exe: &str, filter_executables: &[String]) -> bool {
+    is_tweak_target(exe) || exe.rsplit('/').next().is_some_and(|base| filter_executables.iter().any(|e| e == base))
+}
+
 /// Computes the extra `DYLD_INSERT_LIBRARIES` entries for `exe` (`proc.rs` hook).
 ///
 /// Key invariants:
@@ -570,7 +614,7 @@ pub fn is_tweak_target(exe: &str) -> bool {
 ///   1. Both `gates.jailbreak_enabled` and `gates.tweaks_enabled` are `true`,
 ///   2. `safe_mode_active` is `false`, `_SafeMode=1` / `_MSSafeMode=1` are absent from
 ///      `existing_env`, and no Safe Mode marker file exists under `root`,
-///   3. `is_tweak_target(exe)` is `true`,
+///   3. `is_tweak_target(exe)` is `true` (`extra_dyld_inserts_with`: or a tweak's filter names it),
 ///   4. An ElleKit injector dylib exists in `root`, and
 ///   5. At least one `.dylib` tweak is present in `/var/jb/usr/lib/TweakInject` or
 ///      `/var/jb/Library/MobileSubstrate/DynamicLibraries`.
@@ -581,6 +625,19 @@ pub fn extra_dyld_inserts_for(
     gates: JailbreakGates,
     safe_mode_active: bool,
 ) -> DyldInsertPlan {
+    extra_dyld_inserts_with(exe, root, existing_env, gates, safe_mode_active, &[])
+}
+
+/// `extra_dyld_inserts_for`, also targeting the programs installed tweaks name in their filter
+/// (`is_tweak_target_with`): what `proc.rs` calls at spawn and exec.
+pub fn extra_dyld_inserts_with(
+    exe: &str,
+    root: &Path,
+    existing_env: &[&str],
+    gates: JailbreakGates,
+    safe_mode_active: bool,
+    filter_executables: &[String],
+) -> DyldInsertPlan {
     let mut plan = DyldInsertPlan::default();
 
     // 1. OneiOS's own system shim stays intact regardless of jailbreak/Safe Mode state.
@@ -589,7 +646,7 @@ pub fn extra_dyld_inserts_for(
     }
 
     // 2. Opt-in third-party ElleKit injection.
-    if !gates.jailbreak_enabled || !gates.tweaks_enabled || !is_tweak_target(exe) {
+    if !gates.jailbreak_enabled || !gates.tweaks_enabled || !is_tweak_target_with(exe, filter_executables) {
         return plan;
     }
 
@@ -997,6 +1054,55 @@ mod tests {
         assert_eq!(
             on_springboard_crash(&state, "/Applications/Calculator.app/Calculator", true, 11, t0 + 106_000_000_000),
             CrashOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn daemons_a_tweak_filter_names_get_the_injector() {
+        let root = TempRoot::new("filter");
+        root.write("private/var/jb/usr/lib/TweakInject.dylib", b"injector");
+        root.write("private/var/jb/usr/lib/TweakInject/AuthCompat.dylib", b"tweak");
+        root.write(
+            "private/var/jb/usr/lib/TweakInject/AuthCompat.plist",
+            b"<plist><dict><key>Filter</key><dict><key>Bundles</key><array><string>com.apple.Preferences</string>\
+              </array><key>Executables</key>\n\t<array>\n\t\t<string>akd</string>\n\t\t<string>accountsd</string>\
+              <string>../x</string></array></dict></dict></plist>",
+        );
+        // A filter without its dylib adds nothing.
+        root.write(
+            "private/var/jb/usr/lib/TweakInject/Gone.plist",
+            b"<key>Executables</key><array><string>lsd</string></array>",
+        );
+        let filters = tweak_filter_executables(&root.0);
+        assert_eq!(filters, ["akd", "accountsd"]);
+
+        let both = JailbreakGates { jailbreak_enabled: true, tweaks_enabled: true };
+        let akd = extra_dyld_inserts_with(
+            "/System/Library/PrivateFrameworks/AuthKit.framework/akd",
+            &root.0,
+            &[],
+            both,
+            false,
+            &filters,
+        );
+        assert!(akd.tweak_injected);
+        assert_eq!(akd.extra_dylibs, ["/var/jb/usr/lib/TweakInject.dylib"]);
+        // Other daemons, the old entry point, tweaks off, and Safe Mode get nothing.
+        assert!(!extra_dyld_inserts_with("/usr/libexec/lsd", &root.0, &[], both, false, &filters).tweak_injected);
+        assert!(
+            !extra_dyld_inserts_for(
+                "/System/Library/PrivateFrameworks/AuthKit.framework/akd",
+                &root.0,
+                &[],
+                both,
+                false
+            )
+            .tweak_injected
+        );
+        let jb_only = JailbreakGates { jailbreak_enabled: true, tweaks_enabled: false };
+        assert!(!extra_dyld_inserts_with("/usr/libexec/akd", &root.0, &[], jb_only, false, &filters).tweak_injected);
+        assert!(
+            extra_dyld_inserts_with("/usr/libexec/akd", &root.0, &[], both, true, &filters).suppressed_by_safe_mode
         );
     }
 

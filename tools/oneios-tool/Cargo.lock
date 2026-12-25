@@ -1597,6 +1597,7 @@ dependencies = [
  "oneios-package",
  "oneios-switches",
  "oneios-tweaks",
+ "plist",
  "regex",
  "serde_json",
  "sha2 0.10.9",
