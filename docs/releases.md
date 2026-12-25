@@ -4,7 +4,11 @@
 
 Stop iOS and install **OneOS 0.5.243** (versionCode **372**, [OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [app pin `f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b)) together with **OneiOS runtime 0.1.119** and **SAPD kit 0.1.119**. Keep your existing iKernel image and data.
 
-> **Validation status:** **Host-tested and live-CDN verified (not yet phone-booted).** Verified with `oneios-sapd` host tests (58/58), a live `oneios-tool sapd kit-fetch` run against `sapd-kit-0.1.118` and Apple's `OSXUpd10.9.pkg`, and `oneios-tool release 0.1.119 --skip-tests` package/ELF/add-on checks.
+> **Validation status:** **Host-tested and live-CDN verified (not yet phone-booted on Galaxy A57 or S24 Ultra).** Verified with `xnuhost` `ikernel_host::` + `display::` (530/530) + Clippy `-D warnings`, `oneios-sapd` host tests (58/58), a live `oneios-tool sapd kit-fetch` run against `sapd-kit-0.1.118` and Apple's `OSXUpd10.9.pkg`, and `oneios-tool release 0.1.119 --skip-tests` package/ELF/add-on checks.
+
+### Exynos DPU Display Shearing Fix ([#584](https://github.com/akshaynexus/OneiOS/issues/584), [#587](https://github.com/akshaynexus/OneiOS/pull/587))
+
+- **Auto-enable `FB_WIDTH_FROM_PITCH` on all Exynos DPU KMS hosts** ([`b2ee617f`](https://github.com/akshaynexus/OneiOS/commit/b2ee617f), [#587](https://github.com/akshaynexus/OneiOS/pull/587)) — Fixes the `v0.1.118` regression on automatic Exynos Xclipse profiles such as Galaxy A57 (`SM-A576B` / `a57x` on `s5e8865`, `exynos-drmdpu`) where restoring full-floor direct zero-copy scanout sheared the whole 1080x2340 display diagonally into ~17 horizontal bands because linear gralloc buffers (`stride 4352 = 1088 * 4`) were imported with `ADDFB2` width `1080` instead of `1088`. Exposes `display::is_exynos_drm()` and enables `FB_WIDTH_FROM_PITCH` automatically after `display::init()` on all Exynos DPU hosts (while keeping Qualcomm `msm_drm` / S24 Ultra untouched and preserving `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0` as an explicit rollback).
 
 ### SAPD Kit / iCloud NAC Fetch Fix ([#583](https://github.com/akshaynexus/OneiOS/issues/583), [#585](https://github.com/akshaynexus/OneiOS/pull/585))
 
@@ -12,7 +16,7 @@ Stop iOS and install **OneOS 0.5.243** (versionCode **372**, [OneOS #49](https:/
 
 ### Validation
 
-Passed `cargo fmt --all --check`, `oneios-sapd` (58/58, including `aoskit_fetch_stops_as_soon_as_entry_is_complete_in_truncated_bzip2_slice`), `.github/scripts/check-invariants.sh`, `.github/scripts/check-tracked-files.sh`, live `oneios-tool sapd kit-fetch` placing all 16 files including SHA-256-verified `sapd-home/fp-engines/AOSKit_x86_64`, and `oneios-tool release 0.1.119 --skip-tests`. Not yet phone-booted.
+Passed `cargo fmt --all --check`, `xnuhost` `ikernel_host::` + `display::` (530/530) + Clippy `-D warnings`, `oneios-sapd` (58/58, including `aoskit_fetch_stops_as_soon_as_entry_is_complete_in_truncated_bzip2_slice`), `.github/scripts/check-invariants.sh`, `.github/scripts/check-tracked-files.sh`, live `oneios-tool sapd kit-fetch` placing all 16 files including SHA-256-verified `sapd-home/fp-engines/AOSKit_x86_64`, and `oneios-tool release 0.1.119 --skip-tests`. Not yet phone-booted.
 
 ## v0.1.118
 
