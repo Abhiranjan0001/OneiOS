@@ -402,7 +402,13 @@ impl Bridge {
             // The uplink (just started) replans when the link's own bearer comes up (report 68: cell=[down]).
             data.notifier =
                 self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(NetUplink::cell_notifier);
-            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start(data);
+            let cell = CellLink::start(data);
+            if cell.is_none() && owner == CellOwner::IRadio {
+                if let Some(uplink) = self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    uplink.iradio_start_failed();
+                }
+            }
+            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = cell;
         }
         let boost = KgslBoost::start(self.paths.gpu_level, self.paths.gpu_anim_hold_ms);
         if let (Some(k), Some(control)) = (&boost, &self.control) {

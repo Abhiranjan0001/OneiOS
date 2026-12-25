@@ -264,6 +264,17 @@ pub(super) enum CellOwner {
     NativePdn,
     IRadio,
 }
+
+impl CellOwner {
+    fn select_legacy_after_iradio_start_failure(&mut self, live_bearer: bool) -> bool {
+        if *self != Self::IRadio || live_bearer {
+            return false;
+        }
+        *self = Self::Legacy;
+        true
+    }
+}
+
 struct UplinkStart {
     ifname: String,
     owner: CellOwner,
@@ -488,6 +499,20 @@ impl NetUplink {
             .as_ref()
             .map(|c| CellNotifier(CellNotifyTarget::Wifi(Arc::downgrade(&c.ctl))))
             .or_else(|| self.pdn_only.as_ref().map(PdnOnly::notifier))
+    }
+
+    /// Replans through legacy discovery only if IRadio failed before owning a live bearer.
+    pub(super) fn iradio_start_failed(&self) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(control) = &self.control {
+            if !control.ctl.stop.load(Ordering::Acquire) {
+                control.ctl.enqueue(Cmd::IRadioStartFailed);
+            }
+        } else if let Some(poller) = &self.pdn_only {
+            poller.iradio_start_failed();
+        }
     }
 
     /// Cleanly restores every route, `ip rule`, power-save setting, sysctl, and supplicant handle so One UI
@@ -1532,7 +1557,7 @@ fn verified_iradio_link(
     // but RIL supplies its own per-call DNS; an empty list replaces an old one.
     let proof = PdnDns { ifname: &b.ifname, ip: b.ipv4, dns: b.dns.clone() };
     let (cell, _) = locate(Some(&proof));
-    let cell = cell.filter(|c| c.ifname == b.ifname && c.ip == b.ipv4 && c.prefix == b.prefix).map(|mut c| {
+    let cell = cell.filter(|c| c.ifname == b.ifname && c.ip == b.ipv4).map(|mut c| {
         c.gateway = gateway(&b.ifname);
         c.dns = b.dns.clone();
         c
@@ -1906,7 +1931,40 @@ fn discover_cellular_link(pdn: Option<&PdnDns<'_>>) -> (Option<InterfaceLink>, C
 /// The first installation can encounter an absent table and an absent selector. Only those
 /// documented "nothing to remove" responses are success; do not turn I/O/permission errors
 /// into a published, but unreachable, cellular network.
+fn checked_v4_plan_op(cmd: &[String]) -> Option<(&str, &str)> {
+    let kind = cmd.get(1)?.as_str();
+    let operation = cmd.get(2)?.as_str();
+    if cmd.first()?.as_str() != "-4" {
+        return None;
+    }
+    let has = |key, value| cmd.windows(2).any(|w| w[0] == key && w[1] == value);
+    let table208 = cmd.windows(2).any(|w| w[0] == "table" && w[1].parse::<u32>().ok() == Some(TABLE_IKERNEL));
+    let rule208 = has("from", "all")
+        && cmd.windows(2).any(|w| w[0] == "lookup" && w[1].parse::<u32>().ok() == Some(TABLE_IKERNEL))
+        && cmd.windows(2).any(|w| w[0] == "pref" && w[1].parse::<u32>().ok() == Some(RULE_PRIORITY));
+    let route_replace = cmd.get(3).is_some_and(|target| {
+        !target.is_empty() && !matches!(target.as_str(), "dev" | "via" | "src" | "metric" | "table" | "proto" | "scope")
+    }) && cmd.windows(2).any(|w| w[0] == "dev" && !w[1].is_empty())
+        && table208;
+    let scoped = match (kind, operation) {
+        ("route", "flush") => table208,
+        ("route", "replace") => route_replace,
+        ("rule", "add" | "del") => rule208,
+        _ => false,
+    };
+    scoped.then_some((kind, operation))
+}
+
 fn run_v4_plan_op(cmd: &[String]) -> bool {
+    let Some((kind, operation)) = checked_v4_plan_op(cmd) else {
+        loge!(
+            "ikernel: net uplink: refusing malformed table208 command kind={} operation={} argc={}",
+            cmd.get(1).map(String::as_str).unwrap_or("<missing>"),
+            cmd.get(2).map(String::as_str).unwrap_or("<missing>"),
+            cmd.len()
+        );
+        return false;
+    };
     let out = super::supervisor::worker_command("ip")
         .env("PATH", "/system/bin:/vendor/bin:/sbin:/usr/sbin:/bin:/usr/bin")
         .args(cmd)
@@ -1917,7 +1975,7 @@ fn run_v4_plan_op(cmd: &[String]) -> bool {
                 return true;
             }
             let err = String::from_utf8_lossy(&out.stderr);
-            let missing = match (cmd[1].as_str(), cmd[2].as_str()) {
+            let missing = match (kind, operation) {
                 ("route", "flush") => {
                     err.contains("FIB table does not exist") || err.contains("No such file or directory")
                 }
@@ -1937,8 +1995,8 @@ fn run_v4_plan_op(cmd: &[String]) -> bool {
         let class = cmd.windows(2).find(|w| w[0] == "dev").map(|w| kind_of(&w[1], None));
         loge!(
             "ikernel: net uplink: table208 {} {} class={class:?} exit={status:?} errno={errno:?} failures={n}",
-            cmd[1],
-            cmd[2]
+            kind,
+            operation
         );
     }
     false
@@ -3331,6 +3389,8 @@ trait Radio: Send {
     /// The session's own cellular bearer came up (`cell_link.rs`): its resolvers, then the plan again with the
     /// cellular link as it is now (the start found none).
     fn cell_changed(&mut self, _bearer: HostLink) {}
+    /// IRadio did not start; only an idle IRadio-owned route may switch to legacy discovery.
+    fn iradio_start_failed(&mut self) {}
     /// The way back to One UI: restores everything this session changed.
     fn teardown(&mut self);
 }
@@ -3344,6 +3404,8 @@ enum Cmd {
     Sup(u64, SupEvent),
     /// The cellular bearer changed ([`CellNotifier`]).
     Cell(HostLink),
+    /// IRadio failed before taking ownership; allow only an idle IRadio plan to discover legacy cellular.
+    IRadioStartFailed,
 }
 
 impl Cmd {
@@ -3836,6 +3898,7 @@ impl Worker {
             Cmd::Join(req) => self.join(req),
             Cmd::Disconnect => self.disconnect(),
             Cmd::Cell(bearer) => self.radio.cell_changed(bearer),
+            Cmd::IRadioStartFailed => self.radio.iradio_start_failed(),
             Cmd::Sup(selection, ev) => {
                 if selection != self.radio.selection() {
                     return;
@@ -4584,6 +4647,7 @@ impl SupSink {
 #[derive(Default)]
 struct PdnSignal {
     stop: AtomicBool,
+    iradio_start_failed: AtomicBool,
     pending: Mutex<Option<HostLink>>,
 }
 struct PdnOnly {
@@ -4597,6 +4661,9 @@ impl PdnOnly {
         let done = signal.clone();
         let handle = std::thread::Builder::new().name("pdn-uplink".into()).spawn(move || {
             while !done.stop.load(Ordering::Acquire) {
+                if done.iradio_start_failed.swap(false, Ordering::AcqRel) {
+                    radio.iradio_start_failed();
+                }
                 let bearer = done.pending.lock().unwrap_or_else(PoisonError::into_inner).take();
                 if let Some(bearer) = bearer {
                     radio.cell_changed(bearer);
@@ -4611,6 +4678,13 @@ impl PdnOnly {
 
     fn notifier(&self) -> CellNotifier {
         CellNotifier(CellNotifyTarget::CellularOnly(Arc::downgrade(&self.signal), self.handle.thread().clone()))
+    }
+
+    fn iradio_start_failed(&self) {
+        if !self.signal.stop.load(Ordering::Acquire) {
+            self.signal.iradio_start_failed.store(true, Ordering::Release);
+            self.handle.thread().unpark();
+        }
     }
 
     fn stop(self) {
@@ -5013,6 +5087,15 @@ impl Radio for RealRadio {
         } else {
             logi!("ikernel: net uplink: cellular bearer reported, but no cellular interface carries an IPv4 address");
         }
+    }
+
+    fn iradio_start_failed(&mut self) {
+        let live_bearer = self.iradio_bearer.is_some() || self.plan.cell.is_some();
+        if self.torn_down || !self.owner.select_legacy_after_iradio_start_failure(live_bearer) {
+            return;
+        }
+        logi!("ikernel: net uplink: IRadio failed to start; falling back to legacy cellular discovery");
+        self.replan(self.plan.wifi.clone());
     }
 
     fn teardown(&mut self) {
@@ -6257,13 +6340,13 @@ mod tests {
     }
 
     #[test]
-    fn iradio_identity_rejects_reused_addresses_prefix_and_sibling_preserves_empty_dns() {
+    fn iradio_requires_live_name_and_ip_but_uses_kernel_prefix_and_call_dns() {
         let mut b = iradio_fixture();
         let l = InterfaceLink {
             ifname: b.ifname.clone(),
             ip: b.ipv4,
-            prefix: b.prefix,
-            netmask: prefix_to_netmask(b.prefix),
+            prefix: 24,
+            netmask: prefix_to_netmask(24),
             mtu: 1500,
             gateway: None,
             dns: vec![Ipv4Addr::new(198, 51, 100, 53)],
@@ -6277,7 +6360,6 @@ mod tests {
         for wrong in [
             InterfaceLink { ifname: "rmnet_data0".into(), ..l.clone() },
             InterfaceLink { ip: Ipv4Addr::new(192, 0, 2, 1), ..l.clone() },
-            InterfaceLink { prefix: 32, netmask: prefix_to_netmask(32), ..l.clone() },
         ] {
             assert_eq!(
                 verified_iradio_link(
@@ -6302,7 +6384,9 @@ mod tests {
             },
         );
         assert_eq!(reason, CellDiscovery::IRadio { matched: true });
-        assert!(chosen.unwrap().dns.is_empty());
+        let chosen = chosen.unwrap();
+        assert_eq!(chosen.prefix, 24, "the kernel's actual prefix is authoritative");
+        assert!(chosen.dns.is_empty());
     }
 
     #[test]
@@ -6314,6 +6398,35 @@ mod tests {
         assert!(bearer.is_some(), "an early notification is held until the link gets its address");
         forget_withdrawn_iradio(&mut bearer, found, waiting);
         assert!(bearer.is_none(), "a later call needs its own notification, even with the same address");
+    }
+
+    #[test]
+    fn failed_iradio_start_falls_back_only_before_ownership() {
+        let mut owner = CellOwner::IRadio;
+        assert!(owner.select_legacy_after_iradio_start_failure(false));
+        assert_eq!(owner, CellOwner::Legacy);
+
+        let mut working = CellOwner::IRadio;
+        assert!(!working.select_legacy_after_iradio_start_failure(true));
+        assert_eq!(working, CellOwner::IRadio);
+
+        let mut native = CellOwner::NativePdn;
+        assert!(!native.select_legacy_after_iradio_start_failure(false));
+        assert_eq!(native, CellOwner::NativePdn);
+    }
+
+    #[test]
+    fn invalid_v4_commands_are_rejected_without_running_ip() {
+        assert!(checked_v4_plan_op(&[]).is_none());
+        assert!(checked_v4_plan_op(&["-4".into(), "route".into()]).is_none());
+        assert!(checked_v4_plan_op(&["-4".into(), "route".into(), "flush".into()]).is_none());
+        assert!(checked_v4_plan_op(&["-4".into(), "route".into(), "replace".into(), "table".into(), "208".into()])
+            .is_none());
+        assert!(
+            checked_v4_plan_op(&["-4".into(), "route".into(), "flush".into(), "table".into(), "main".into()]).is_none()
+        );
+        assert!(!run_v4_plan_op(&[]));
+        assert!(!run_v4_plan_op(&["-4".into(), "route".into()]));
     }
 
     #[test]

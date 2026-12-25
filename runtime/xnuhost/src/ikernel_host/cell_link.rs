@@ -105,12 +105,18 @@ impl CellLink {
         logi!("ikernel: {}", state.summary_line());
         let owned = Arc::new(Mutex::new(Owned::default()));
         let data = if options.enabled {
-            let (client, owned) = (Arc::clone(&client), Arc::clone(&owned));
-            std::thread::Builder::new()
+            let (data_client, data_owned) = (Arc::clone(&client), Arc::clone(&owned));
+            match std::thread::Builder::new()
                 .name("oneios-cell-data".into())
-                .spawn(move || bring_up(&client, &owned, options.notifier.as_ref()))
-                .map_err(|e| loge!("ikernel: cell: data: cannot start its thread: {e}"))
-                .ok()
+                .spawn(move || bring_up(&data_client, &data_owned, options.notifier.as_ref()))
+            {
+                Ok(thread) => Some(thread),
+                Err(e) => {
+                    loge!("ikernel: cell: data: cannot start its thread: {e}");
+                    client.close();
+                    return None;
+                }
+            }
         } else {
             logi!("ikernel: cell: data: left to the native modem bridge or off (ONEIOS_CELL_DATA=0)");
             None
@@ -141,17 +147,17 @@ impl CellLink {
 
 /// One attempt at the session start (event-driven: one request, one answer; no retry loop).
 fn bring_up(client: &RadioClient, owned: &Mutex<Owned>, notifier: Option<&CellNotifier>) {
-    let call = match data::plan(&client.state()) {
+    let (call, already_active) = match data::plan(&client.state()) {
         DataCallPlan::Active(dc) => {
             logi!("ikernel: cell: data: rild already has active call cid {} on {}", dc.cid, dc.ifname);
-            dc
+            (dc, true)
         }
         DataCallPlan::Setup(network) => {
             // Empty: the network's default APN, which on LTE/NR is the attach bearer's. ONEIOS_CELL_APN names another.
             let apn = std::env::var("ONEIOS_CELL_APN").unwrap_or_default();
             let profile = DataProfileInfo::internet(&apn);
             match client.setup_data_call(network, &profile, false, DataRequestReason::Normal, SETUP_TIMEOUT) {
-                Ok(dc) if dc.cause == 0 => dc,
+                Ok(dc) if dc.cause == 0 => (dc, false),
                 Ok(dc) => {
                     logi!(
                         "ikernel: cell: data: setupDataCall ({network:?}, APN {}) refused: cause {} (retry hint {} ms)",
@@ -179,6 +185,17 @@ fn bring_up(client: &RadioClient, owned: &Mutex<Owned>, notifier: Option<&CellNo
             return;
         }
     };
+    if already_active {
+        // rild's existing bearer is untrusted until the uplink matches its name and IP to the live interface.
+        // Do not add an address or claim cleanup ownership for a call that may be stale.
+        let stopping = owned.lock().unwrap_or_else(PoisonError::into_inner).stopping;
+        if !stopping {
+            if let Some(n) = notifier {
+                n.bearer_changed(link);
+            }
+        }
+        return;
+    }
     let mut g = owned.lock().unwrap_or_else(PoisonError::into_inner);
     if g.stopping {
         return;
