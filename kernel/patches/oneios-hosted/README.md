@@ -3287,8 +3287,10 @@ daemon/app list and marks those images get-task-allow so `dyld` honours the inse
   `DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-appleid.dylib` for the auth/store/cdpd/cloudd/apsd
   daemon leaf names 0124's lists omit (`cdpd`, `cloudd`, `apsd`, `identityservicesd`, `fileproviderd`,
   `installd`, `passd`, `nehelper`, `Passwords`, the setup-flow apps, ...), reusing 0124's `oneios_exec_leaf()`
-  and `ONEIOS_APPLEID_INJECT_ENV`. The leaf set is disjoint from 0124's, so no daemon is injected twice. The gate
-  is evaluated before any `imgp` field is read.
+  and `ONEIOS_APPLEID_INJECT_ENV`, and upgrades 0124's `mobileactivationd` injection to colon-join
+  `liboneios-activation.dylib:liboneios-appleid.dylib` when `oneios-auth-compat` is on so the sign-in/activation
+  compat hooks load without duplicating `DYLD_INSERT_LIBRARIES`. The leaf set is disjoint from 0124's, so no
+  daemon gets two `DYLD_INSERT_LIBRARIES` entries. The gate is evaluated before any `imgp` field is read.
 
 Allowlists OneiOS's **split** dylibs (`liboneios-appleid.dylib`), never AppleAuthStore's combined
 `libunixnu_apple_auth_store.dylib`.

@@ -460,6 +460,8 @@ impl<'a> SapdBuild<'a> {
 
 struct CompatSpec {
     source: &'static str,
+    /// Additional source files linked into the SAME dylib as `source` (same compile flags).
+    extra_sources: &'static [&'static str],
     dylib: &'static str,
     identifier: &'static str,
     frameworks: &'static [&'static str],
@@ -471,6 +473,9 @@ struct CompatSpec {
 const COMPAT_SPECS: [CompatSpec; 4] = [
     CompatSpec {
         source: "OneiOSAppleID.mm",
+        // The iOS-27 clean sign-in/sign-out hooks (GPL-3.0, ported from tiann/iauth) ship in the
+        // same AppleID shim; they call thin bridges exported from OneiOSAppleID.mm.
+        extra_sources: &["OneiOSSignInCompat.mm"],
         dylib: "liboneios-appleid.dylib",
         identifier: "org.oneios.compat.appleid",
         frameworks: &["CoreFoundation", "Foundation", "Security"],
@@ -479,6 +484,7 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
     },
     CompatSpec {
         source: "OneiOSActivation.mm",
+        extra_sources: &[],
         dylib: "liboneios-activation.dylib",
         identifier: "org.oneios.compat.activation",
         frameworks: &["CoreFoundation", "Foundation"],
@@ -487,6 +493,7 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
     },
     CompatSpec {
         source: "OneiOSLocation.mm",
+        extra_sources: &[],
         dylib: "liboneios-location.dylib",
         identifier: "org.oneios.compat.location",
         frameworks: &["Foundation"],
@@ -495,6 +502,7 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
     },
     CompatSpec {
         source: "../fairplay_serve.c",
+        extra_sources: &[],
         dylib: oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB,
         identifier: "org.oneios.compat.fairplay",
         frameworks: &["CoreFoundation", "IOKit"],
@@ -530,6 +538,12 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
         let src = compat_dir.join(spec.source);
         if !src.is_file() {
             return Err(format!("compat: missing {}", src.display()).into());
+        }
+        for extra in spec.extra_sources {
+            let esrc = compat_dir.join(extra);
+            if !esrc.is_file() {
+                return Err(format!("compat: missing {}", esrc.display()).into());
+            }
         }
     }
 
@@ -576,7 +590,11 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
                 }
                 clang.arg("-lMobileGestalt");
             }
-            clang.arg(compat_dir.join(spec.source)).arg("-o").arg(&output);
+            clang.arg(compat_dir.join(spec.source));
+            for extra in spec.extra_sources {
+                clang.arg(compat_dir.join(extra));
+            }
+            clang.arg("-o").arg(&output);
             ios.apply(&mut clang);
             checked(&mut clang, &format!("compile {}", spec.dylib))
         })

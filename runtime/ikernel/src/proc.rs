@@ -942,14 +942,32 @@ fn classify_service_dylibs(
         if compat_on {
             if matches!(
                 leaf,
-                b"akd" | b"adid" | b"accountsd" | b"appstored" | b"itunesstored" | b"amsaccountsd" | b"AppStore"
+                b"akd"
+                    | b"adid"
+                    | b"accountsd"
+                    | b"appleaccountd"
+                    | b"appstored"
+                    | b"itunesstored"
+                    | b"amsaccountsd"
+                    | b"AppStore"
+                    | b"cdpd"
+                    | b"cloudd"
+                    | b"apsd"
+                    | b"identityservicesd"
+                    | b"Preferences"
             ) && avail.appleid
             {
                 out[n] = kAppleIdDylibPath.to_bytes();
                 n += 1;
-            } else if leaf == b"mobileactivationd" && avail.activation {
-                out[n] = kActivationDylibPath.to_bytes();
-                n += 1;
+            } else if leaf == b"mobileactivationd" {
+                if avail.activation {
+                    out[n] = kActivationDylibPath.to_bytes();
+                    n += 1;
+                }
+                if avail.appleid {
+                    out[n] = kAppleIdDylibPath.to_bytes();
+                    n += 1;
+                }
             } else if leaf == b"locationd" && avail.location {
                 out[n] = kLocationDylibPath.to_bytes();
                 n += 1;
@@ -5337,15 +5355,33 @@ pub(crate) mod tests {
             assert!(!wants_store_download_env(path, true, true, false));
         }
 
-        // AuthKit and CoreADI get only liboneios-appleid.dylib and never ONEIOS_STORE_DOWNLOAD=1.
-        for path in [b"/System/Library/PrivateFrameworks/AuthKit.framework/akd".as_slice(), b"/usr/libexec/adid"] {
+        // AuthKit, CoreADI, iCloud/APNs and sign-in compat daemons get only liboneios-appleid.dylib and never
+        // ONEIOS_STORE_DOWNLOAD=1.
+        for path in [
+            b"/System/Library/PrivateFrameworks/AuthKit.framework/akd".as_slice(),
+            b"/usr/libexec/adid",
+            b"/System/Library/PrivateFrameworks/AppleAccount.framework/Support/appleaccountd",
+            b"/System/Library/PrivateFrameworks/CoreCDP.framework/Support/cdpd",
+            b"/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd",
+            b"/System/Library/PrivateFrameworks/ApplePushService.framework/apsd",
+            b"/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd",
+            b"/Applications/Preferences.app/Preferences",
+        ] {
             assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 1);
             assert_eq!(slots[0], kAppleIdDylibPath.to_bytes());
             assert!(!wants_store_download_env(path, true, true, true));
         }
 
-        // Scoped single-purpose shims.
-        assert_eq!(classify_service_dylibs(b"/usr/libexec/mobileactivationd", true, true, all, &mut slots), 1);
+        // mobileactivationd gets both activation + appleid (for sign-in/local-activation hooks);
+        // locationd and fairplayd.H2 stay single-purpose.
+        assert_eq!(classify_service_dylibs(b"/usr/libexec/mobileactivationd", true, true, all, &mut slots), 2);
+        assert_eq!(slots[0], kActivationDylibPath.to_bytes());
+        assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
+        let no_appleid_act = CompatAvail { appleid: false, ..all };
+        assert_eq!(
+            classify_service_dylibs(b"/usr/libexec/mobileactivationd", true, true, no_appleid_act, &mut slots),
+            1
+        );
         assert_eq!(slots[0], kActivationDylibPath.to_bytes());
         assert_eq!(classify_service_dylibs(b"/usr/libexec/locationd", true, true, all, &mut slots), 1);
         assert_eq!(slots[0], kLocationDylibPath.to_bytes());

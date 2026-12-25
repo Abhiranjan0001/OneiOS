@@ -7,8 +7,11 @@
 #      (oneios-auth-compat=, oneios-store-compat=, default on) are read FIRST, before the code-signature blob is
 #      fetched or dereferenced (CLAUDE.md guard rule).
 #   2. bsd/kern/kern_exec.c: adds DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-appleid.dylib for
-#      the auth/store/cdpd/cloudd/apsd daemon leaf names 0124's lists omit (reusing 0124's oneios_exec_leaf and
-#      ONEIOS_APPLEID_INJECT_ENV). Disjoint from 0124's leaf set, so no daemon is injected twice.
+#      the auth/store/cdpd/cloudd/apsd/identityservicesd daemon leaf names 0124's lists omit (reusing 0124's
+#      oneios_exec_leaf and ONEIOS_APPLEID_INJECT_ENV), and upgrades 0124's mobileactivationd injection to
+#      colon-join liboneios-activation.dylib:liboneios-appleid.dylib when oneios-auth-compat is on so the
+#      sign-in/activation compat hooks load without duplicating DYLD_INSERT_LIBRARIES. Disjoint from 0124's
+#      leaf set, so no daemon gets two DYLD_INSERT_LIBRARIES entries.
 # Allowlists OneiOS's SPLIT dylibs (liboneios-appleid.dylib), NOT AppleAuthStore's combined dylib.
 # Adapted from UniXNU/AppleAuthStore@ceacc01 (patches/xnu/apple-auth-store-inject.patch, MPL-2.0). Applies on
 # top of 0124 (kern_exec.c) and 0129 (mac_base.c). README.md, "0136".
@@ -119,7 +122,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6897,7 +6897,60 @@ oneios_sapd_inject_target(struct image_params *imgp)
+@@ -6897,7 +6897,62 @@ oneios_sapd_inject_target(struct image_params *imgp)
  	return mask;
  }
  #endif /* XNU_HOSTED */
@@ -131,6 +134,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * insert because 0136's AMFI __mac_syscall(#90) allowlist grants the insertion policy bits for their
 + * code-signing identities. This leaf set is disjoint from 0124's, so no daemon is injected twice.
 + */
++#define ONEIOS_ACTIVATION_APPLEID_INJECT_ENV \
++	"DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-activation.dylib:/System/Library/Extensions/liboneios-appleid.dylib"
 +static TUNABLE(int, oneios_auth_compat, "oneios-auth-compat", 1);
 +static TUNABLE(int, oneios_store_compat, "oneios-store-compat", 1);
 +
@@ -180,7 +185,19 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  /*
   * exec_extract_strings
   *
-@@ -7296,6 +7296,29 @@ exec_extract_strings(struct image_params *imgp)
+@@ -7308,5 +7363,11 @@ exec_extract_strings(struct image_params *imgp)
+ 	int sapd_mask = oneios_sapd_inject_target(imgp);
+ 	const char *env = sapd_mask ? oneios_sapd_inject_env(sapd_mask) : NULL;
++	if (oneios_auth_compat != 0 && sapd_mask == ONEIOS_INJECT_ACTIVATION) {
++		static int oneios_auth_appleid_present = 0;
++		if (oneios_path_present(ONEIOS_APPLEID_DYLIB_PATH, &oneios_auth_appleid_present)) {
++			env = ONEIOS_ACTIVATION_APPLEID_INJECT_ENV;
++		}
++	}
+ 	if (env != NULL) {
+ 		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(env), UIO_SYSSPACE, TRUE);
+ 		if (error) {
+@@ -7320,6 +7381,29 @@ exec_extract_strings(struct image_params *imgp)
  		printf("OneiOS sapd-inject: %s gets %s\n", oneios_exec_leaf(imgp), env);
  	}
  #endif /* XNU_HOSTED */
