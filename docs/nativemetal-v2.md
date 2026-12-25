@@ -1244,3 +1244,12 @@ trail.
   landscape Home Screen and Notification Centre draw as before (the grey bands of the landscape weather widget and
   the dock's vertical seams are the same in p36's shot). Gestures within run-to-run noise (portrait drags
   114/113/117, landscape 109/115/115 fps). The GPU host's import cost per new buffer is unchanged.
+- V2 patch 0058 (2026-12-25, booted on the Tab S9, p58): the compositor's texture pool holds 256 MiB and 128
+  textures on iOS with size classes on (was 128 MiB and 64), and `NM_V2_LOG_BO_POOL=1` (through
+  `ikernel-native-metal-env`) logs texture pool misses to iOS's log (`nmv2-texpool miss#`). backboardd's buffers of
+  1 MiB or more 396 -> 277 a session, pool hits/misses 266/255, gestures 110-122 fps, 0 errors. Read the log of a
+  Tab S9 session by copying `private/var/db/uuidtext`, `diagnostics/timesync` and the session's
+  `diagnostics/Persist` and `Special` files out of `ikernel-root` into a folder `db/` and running
+  `oneios-tool ioslog show FOLDER` (`phone pull-log` expects the S24's Data image). The miss log showed the pool a
+  third full at every miss: the misses were RGBA16Float UBWC render targets with no CPU view that grow every frame
+  while a sheet opens (10.5, 14.7, 16.8, 21, 25 MiB ...).

@@ -1,0 +1,86 @@
+From a6a13a54630505fc7775f4c8fbf2ff9ee2533520 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 25 Dec 2026 05:40:00 +0530
+Subject: [PATCH] metal: a 256 MiB compositor texture pool with size classes,
+ misses logged
+
+With size classes (0057) backboardd keeps two to four textures of each 20-32 MiB
+class in flight during a sheet animation (the Tab S9, p57: pool_h=253
+pool_m=370), more than the 128 MiB / 64-texture cap sized for 16 GiB tablets
+holds. On iOS with NM_V2_TEX_POOL_CLASSES on, the compositor's texture pool
+holds 256 MiB and 128 textures; the buffers live in the GPU host.
+NM_V2_LOG_BO_POOL=1 also logs texture pool misses (what was asked, how full the
+pool was) to the iOS log.
+---
+ .../NativeAdrenoMetalV2.mm                    | 38 +++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 23297c1..46c0db5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2953,9 +2953,16 @@ static inline uint64_t nm_v2_owned_pool_bucket_bytes(uint64_t reqBytes) {
+ // floor on 16 GiB tablets (OPD2404) while scaling up to 160 MiB / 128 count / 10s on 24+ GiB
+ // macOS UMA desktops (and 48 MiB single-RT on macOS WindowServer for FP16 fullscreen resize).
+ static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
++static inline BOOL nm_v2_tex_pool_classes_on(void);
+ static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
+     if (nm_v2_is_window_server_proc()) {
+         if (nm_v2_is_xlarge_uma_macos()) return 160ULL * 1024ULL * 1024ULL;
++#if !TARGET_OS_OSX
++        // OneiOS 0058: with size classes (0057) the compositor keeps two to four textures of each 20-32 MiB class
++        // in flight during a sheet animation (the Tab S9: about 250 MiB), and the 128 MiB cap evicted the ones the
++        // next frames asked for. The pool's buffers live in the GPU host, not in iOS's locked RAM.
++        if (nm_v2_tex_pool_classes_on()) return 256ULL * 1024ULL * 1024ULL;
++#endif
+         return 128ULL * 1024ULL * 1024ULL;
+     }
+     return 64ULL * 1024ULL * 1024ULL;
+@@ -2999,6 +3006,9 @@ static inline uint64_t nm_v2_tex_pool_alloc_bytes(BOOL poolEligible, uint64_t by
+ }
+ static inline size_t nm_v2_owned_tex_pool_max_count(void) {
+     if (nm_v2_is_window_server_proc() && nm_v2_is_xlarge_uma_macos()) return 128u;
++#if !TARGET_OS_OSX
++    if (nm_v2_is_window_server_proc() && nm_v2_tex_pool_classes_on()) return 128u;
++#endif
+     return 64u;
+ }
+ static inline uint64_t nm_v2_owned_tex_pool_idle_ttl_ns(void) {
+@@ -6231,6 +6241,34 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         _diagOwnedPoolHits.fetch_add(1ULL, std::memory_order_relaxed);
+     } else {
+         _diagOwnedPoolMisses.fetch_add(1ULL, std::memory_order_relaxed);
++        // OneiOS 0058: NM_V2_LOG_BO_POOL=1 also logs texture pool misses (the first 32, then every 64th) to iOS's
++        // log with what was asked and how full the pool was, to tell a full pool from a size or layout mismatch.
++        if (kind == NM_RES_TEXTURE_2D && nm_v2_log_bo_pool_enabled()) {
++            static std::atomic<uint64_t> sTexMisses{0ULL};
++            const uint64_t n = sTexMisses.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
++            if (n <= 32ULL || (n % 64ULL) == 0ULL) {
++                size_t idleCount = 0;
++                uint64_t idleBytes = 0ULL;
++                uint64_t largestIdle = 0ULL;
++                NMV2_LOCK_RAW(_ownedBoPoolLock) {
++                    idleCount = _idleOwnedTexBos.size();
++                    idleBytes = _idleOwnedTexBoBytes;
++                    for (const NMV2PooledOwnedBo &e : _idleOwnedTexBos) {
++                        if (e.allocBytes > largestIdle) largestIdle = e.allocBytes;
++                    }
++                }
++                os_log(nm_v2_os_log(),
++                       "nmv2-texpool miss#%llu bytes=%llu class=%llu layout=%u fmt=%u %ux%u cpu=%d "
++                       "idle=%zu/%zu idle_bytes=%llu/%llu largest_idle=%llu",
++                       (unsigned long long)n, (unsigned long long)allocBytes,
++                       (unsigned long long)(nm_v2_tex_pool_classes_on() ? nm_v2_tex_pool_class_bytes(allocBytes)
++                                                                        : allocBytes),
++                       (unsigned)layout, (unsigned)pixelFormat, (unsigned)width, (unsigned)height,
++                       requireCpuPtr ? 1 : 0, idleCount, (size_t)kNMV2OwnedTexPoolMaxCount,
++                       (unsigned long long)idleBytes, (unsigned long long)nm_v2_owned_tex_pool_max_bytes(),
++                       (unsigned long long)largestIdle);
++            }
++        }
+     }
+     return found;
+ }
+-- 
+2.53.0
+

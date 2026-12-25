@@ -217,6 +217,10 @@ Each logical change is kept in its own reviewable patch applied in filename orde
    and colour clear run on the GPU timeline); a single-slice UBWC texture in a larger BO is colour-cleared like an
    exact-size one (`metal-plan` `ubwc_flag_init_target`). backboardd asked for a render target a little taller on
    nearly every frame of a sheet animation, so a freed one never fit. `NM_V2_TEX_POOL_CLASSES=0` turns it off.
+58. `0058-tex-pool-compositor-cap.patch`: on iOS with size classes on, the compositor's texture pool holds 256 MiB and
+   128 textures (was 128 MiB and 64, sized for 16 GiB tablets; backboardd keeps two to four of each 20-32 MiB class
+   in flight during a sheet animation). `NM_V2_LOG_BO_POOL=1` also logs texture pool misses to iOS's log
+   (`nmv2-texpool miss#N bytes= class= layout= fmt= WxH cpu= idle=count/cap idle_bytes=bytes/cap largest_idle=`).
 
 Runtime-independent OneiOS iOS 27 hooks (`BacklightMode.inc`, `DisplayWide.inc`, `ScreenRecord.inc`,
 `DisplayLinks.inc`, `SnapshotFormat.inc`) are compiled alongside the upstream frontend via
