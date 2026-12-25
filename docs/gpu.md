@@ -9,6 +9,10 @@ The [Tab S9 NativeAdreno Metal trial](tab-s9.md#nativeadreno-metal-trial)
 connects one guest app to Android KGSL through the NativeAdreno ABI v2.
 The [host protocol](../runtime/ikernel-gpuhost/PROTOCOL.md#nativeadreno-abi-bring-up)
 describes the shared CPU buffer mappings and fence replies.
+For the processes it serves, iKernel answers the accelerator's `MetalPluginName` and `MetalPluginClassName`
+with `NativeAdrenoMetal` and `NativeAdrenoMetalDevice`. This holds both for whole-dictionary reads and for the
+single-property fast path (`single_property`). Every other key keeps the fast path. Without this answer,
+backboardd loaded `reims-graphics`, and the V2 compositor never connected.
 ## Automatic profile graphics
 
 Unlisted phones using an automatic profile take the native iKernel path. The guest's Reims Metal bundle

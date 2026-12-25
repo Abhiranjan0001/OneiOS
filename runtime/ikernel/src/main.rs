@@ -624,7 +624,9 @@ mod main_cpp {
                     c"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
                         .as_ptr();
             }
-            if !display.is_null() {
+            // The host passes the iPhone layout to every iOS root. An iPad root keeps its own display and the
+            // --panel size: taking the identity's size there would draw 2064x2752 for a 1600x2560 panel.
+            if !display.is_null() && identity::phone() {
                 if !identity::configure_display(cstr(display)) {
                     usage();
                 }

@@ -2999,6 +2999,19 @@ fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
 fn single_property<'a>(node: c_int, key: &[u8], snapshot: &'a mut Value, sample: bool) -> Option<&'a Value> {
     let n = &g_nodes()[node as usize];
     let props = &n.props;
+    // NativeAdreno swaps the accelerator's Metal plug-in for its processes, as properties_for does; every other key
+    // keeps the fast path.
+    if crate::native_adreno::enabled() && conforms(n, gpu::kServiceClass.to_bytes()) {
+        let name: &[u8] = match key {
+            b"MetalPluginName" => b"NativeAdrenoMetal",
+            b"MetalPluginClassName" => b"NativeAdrenoMetalDevice",
+            _ => b"",
+        };
+        if !name.is_empty() {
+            *snapshot = vstr(name);
+            return Some(snapshot);
+        }
+    }
     if node == reg().g_car_touch || node == reg().g_backlight || node == reg().g_battery {
         return properties_for(node, snapshot, sample).get(key);
     }

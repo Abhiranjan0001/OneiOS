@@ -2824,6 +2824,11 @@ and `--phone-display 720x1560@2` (UIKit backing scale). The Rust iDroid port acc
 feeds the device tree's `/chosen/display-scale` and a changed mode invalidates the
 generated MobileGestalt display cache. Panel resolution and touch axes stay unchanged.
 
+The supervisor passes `--phone-display 1179x2556@3` to every iOS root. iKernel applies it only when the root's
+identity is an iPhone. An iPad root (the Tab S9's iPad17,3) ignores it and keeps its own `/chosen` display and
+the `--panel` size. Applying the identity's 2064x2752 there instead of the panel's 1600x2560 drew about 39% more
+pixels per frame and halved the home screen's gesture rate (Tab S9 boot, 2026-12-25).
+
 The iOS framebuffer shim also publishes `IOMFBDisplayRefresh` at 60 Hz.
 As in iDroid, minimum and maximum are both 400,000 Mach ticks at 24 MHz and
 the two variable-step fields are zero. This describes the fixed display mode.

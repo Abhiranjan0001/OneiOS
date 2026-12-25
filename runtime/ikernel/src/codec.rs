@@ -4473,8 +4473,8 @@ impl Client {
             // ReplayKit can request a specific HEVC bit depth before submitting its first frame.
             if is_hevc(s.codec) {
                 match s.properties.hints.get("ProfileLevel").map(String::as_str) {
-                    Some("HEVC_Main10_AutoLevel") if sample_bytes != 2 => return VT_UNSUPPORTED_FORMAT,
-                    Some("HEVC_Main_AutoLevel") if sample_bytes == 2 => return VT_UNSUPPORTED_FORMAT,
+                    Some("HEVC_Main10_AutoLevel") if sample_bytes != 2 => return Err(VT_UNSUPPORTED_FORMAT),
+                    Some("HEVC_Main_AutoLevel") if sample_bytes == 2 => return Err(VT_UNSUPPORTED_FORMAT),
                     _ => {}
                 }
             }
