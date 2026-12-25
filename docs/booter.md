@@ -2942,9 +2942,15 @@ or GPU level. The start line `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncap
 return-reserve=NMiB realtime=on|off` is what a phone run is checked by. With `ikernel-gpu-engine=nativemetal` on
 Adreno 740/750 (SM8550/SM8650), xnuhost logs `ikernel: gpu engine: nativemetal (Adreno 740|750, chip_id=0x...)`,
 skips `ikernel-gpuhost`, and passes `--gpu-engine nativemetal` plus `--guest-env NATIVE_ADRENO_METAL_FORCE_PUBLISH=1`;
-ikernel logs `ikernel: gpu engine nativemetal ready (...)`. On unsupported GPUs or when the guest bundle is missing,
+ikernel logs `ikernel: gpu engine nativemetal ready (...)`, moving its internal `surface_ram` memfd and
+`/dev/kgsl-3d0` / `/dev/udmabuf` descriptors above the `POSIX_SPAWN_CLOEXEC_DEFAULT` `0..1024` sweep (`>= 2000`)
+so child processes such as `backboardd` keep access to the shared IOSurface pool across `posix_spawn` (#567,
+#571, host-tested only). On unsupported GPUs or when the guest bundle is missing,
 xnuhost logs `ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims` and starts the
-default Reims path. During iKernel DRM Takeover, `oneios_switch.sh --bootui` advances the DRM-native boot splash
+default Reims path. Under Reims, Adreno (`KgslAdreno`) and Samsung Xclipse (`DrmAmdgpu` / `sgpu`) hosts use the
+full Vulkan floor with GPU-composited `backboardd` and standard `DRM_FORMAT_XRGB8888` `IDFB` conversion; only
+Mali/non-full-floor hosts (such as Pixel 6 Pro's Mali-G78) use `M2V_SMALL_FLOOR=1` and `--gpu-not backboardd`,
+and only `pixel-6-pro` enables the shifted `[0, R, G, B]` panel quirk (#575, host-tested only). During iKernel DRM Takeover, `oneios_switch.sh --bootui` advances the DRM-native boot splash
 through iKernel's log stages (`ikernel: gpu engine:`, `ikernel: started, pid`, `ikernel: panel link on`,
 `ikernel: panel power on`, `guest ready: first frame`) and `display.rs` retires `BOOT_SPLASH_ACTIVE` atomically on the
 first guest frame whether it arrives via Reims DMA-BUF scanout (`flip_dmabuf`) or the panel-link / NativeMetal

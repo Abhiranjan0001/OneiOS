@@ -1132,6 +1132,10 @@ fn run_children(
     let s = &config.ikernel;
     let env = env();
     bridge.panel.set_scanout_owner(super::scanout_link::drm_kms_owner());
+    let profile = config.host.as_ref().map_or("", |h| h.0.name);
+    // Only Pixel 6 Pro's dumb buffer expects [0, R, G, B] (raw << 8); Exynos/Adreno/other DRM_FORMAT_XRGB8888
+    // panels take standard [B, G, R, 0xff] (applying raw << 8 on Exynos turns white into yellow).
+    bridge.panel.set_shifted_panel(profile == "pixel-6-pro");
     wire_panel_color(&bridge.panel);
     // 4. the GPU host first (Reims mode): ikernel connects to it at its first Vulkan call.
     // Under opt-in NativeMetal (`ikernel-gpu-engine=nativemetal`), ikernel drives KGSL directly
@@ -1145,8 +1149,11 @@ fn run_children(
         return EXIT_SETUP;
     }
     let mut gpu_pid: Option<libc::pid_t> = None;
-    // No Adreno (no KGSL): a Mali such as the Pixel 6 Pro's G78. Asked once for the GPU host's floor and the command line.
-    let adreno = std::path::Path::new("/dev/kgsl-3d0").exists();
+    // Full Vulkan hardware (Adreno KGSL and Samsung Xclipse/amdgpu) runs both apps and backboardd on the GPU
+    // with the full floor. Only Mali/other non-Adreno non-amdgpu GPUs (e.g. Pixel 6 Pro's Mali-G78) fall back
+    // to M2V_SMALL_FLOOR=1 and `--gpu-not backboardd`.
+    let gpu_probe = onebridges::hw::treble::probe_gpu("", &Default::default());
+    let gpu_full_floor = gpu_runs_window_server(&gpu_probe.accel, profile);
     let standalone = !config.session.is_empty() && Path::new("/system/etc/init/oneios-treble.rc").is_file();
     if gpu_engine == GpuEngine::Reims {
         if let Some(path) = s.gpu_host() {
@@ -1155,7 +1162,6 @@ fn run_children(
             let argv =
                 gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"), output_mode, s.gpu_adapt);
             let mut gpu_base = env.clone();
-            let profile = config.host.as_ref().map_or("", |h| h.0.name);
             if profile == "xiaomi-mi-a3" && standalone {
                 let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
                 turnip_render_path(
@@ -1190,9 +1196,10 @@ fn run_children(
             if let Some(tu) = gpu_env.iter().find(|v| v.starts_with("TU_DEBUG=")) {
                 logi!("ikernel: gpu host: {}", tu);
             }
-            // No Adreno (no KGSL): a Mali such as the G78 sits under the full floor by shaderOutputLayer and 512-thread
-            // workgroups alone; the small floor takes it, and the GPU then draws for the apps only.
-            if !adreno {
+            // Mali GPUs (e.g. Pixel 6 Pro's G78) sit under the full floor by shaderOutputLayer and 512-thread
+            // workgroups alone; the small floor takes them, and the GPU then draws for the apps only.
+            // Adreno and Xclipse/amdgpu (e.g. Galaxy S24 Exynos) keep the full floor and GPU backboardd.
+            if !gpu_full_floor {
                 set_env_var(&mut gpu_env, "M2V_SMALL_FLOOR", "1");
             }
             logi!("ikernel: gpu host: {}", argv.join(" "));
@@ -1229,7 +1236,6 @@ fn run_children(
             }
         }
     }
-    let profile = config.host.as_ref().map_or("", |h| h.0.name);
     let balanced_display = config.display_resolution == crate::config::DisplayResolution::Balanced;
     let argv = options::argv_for_guest_display_with_engine_and_balanced(
         s,
@@ -1240,7 +1246,7 @@ fn run_children(
         profile,
         config.scale,
         gpu_engine,
-        adreno,
+        gpu_full_floor,
         balanced_display,
     );
     logi!("ikernel: {}", argv.join(" "));
@@ -1317,6 +1323,19 @@ fn run_children(
     let code = supervisor::exit_code(end);
     logi!("ikernel: end: {} process(es) killed, exit {}", n, code);
     code
+}
+
+/// Returns `true` when the host GPU supports the full Metal2Vulkan floor and GPU-composited `backboardd`
+/// (`KgslAdreno`, Samsung Xclipse `DrmAmdgpu` / `sgpu`, `DrmMsm`, or a known Xclipse host profile).
+/// Mali GPUs such as Pixel 6 Pro's G78 return `false`, keeping `M2V_SMALL_FLOOR=1` and `--gpu-not backboardd`.
+fn gpu_runs_window_server(accel: &onebridges::hw::treble::GpuAccel, profile: &str) -> bool {
+    use onebridges::hw::treble::GpuAccel;
+    match accel {
+        GpuAccel::KgslAdreno | GpuAccel::DrmAmdgpu { .. } | GpuAccel::DrmMsm { .. } => true,
+        _ => {
+            matches!(profile, "galaxy-s24-exynos" | "galaxy-s25-fe" | "galaxy-s26-exynos" | "galaxy-a56" | "galaxy-a55")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2001,5 +2020,22 @@ mod tests {
         let mut s24_stock_env = Vec::new();
         apply_scanout_ubwc_env(&mut s24_stock_env, &s, true, false, true, true);
         assert!(s24_stock_env.is_empty());
+    }
+
+    #[test]
+    fn xclipse_and_adreno_keep_backboardd_on_gpu_while_mali_uses_small_floor() {
+        use onebridges::hw::treble::GpuAccel;
+        assert!(gpu_runs_window_server(&GpuAccel::KgslAdreno, "galaxy-s24-ultra"));
+        assert!(gpu_runs_window_server(
+            &GpuAccel::DrmAmdgpu { render_node: "/dev/dri/renderD128".into(), driver: "sgpu".into() },
+            "galaxy-s24-exynos"
+        ));
+        assert!(gpu_runs_window_server(&GpuAccel::Software2d, "galaxy-s24-exynos"));
+        assert!(gpu_runs_window_server(&GpuAccel::Software2d, "galaxy-s25-fe"));
+        assert!(!gpu_runs_window_server(&GpuAccel::MaliProp, "pixel-6-pro"));
+        assert!(!gpu_runs_window_server(
+            &GpuAccel::DrmMali { render_node: "/dev/dri/renderD128".into(), driver: "panfrost".into() },
+            ""
+        ));
     }
 }
