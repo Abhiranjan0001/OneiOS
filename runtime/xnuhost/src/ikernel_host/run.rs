@@ -664,19 +664,25 @@ pub fn main(config: &Config) -> i32 {
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
     configure_hw_backends(&config.hw);
-    // The exact Exynos row alone requests a framebuffer width matching its padded linear stride.
-    let pitch_width =
-        !is_macos && config.host.as_ref().is_some_and(|h| h.0.env.contains(&"ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"));
-    super::scanout_link::set_fb_width_from_pitch(pitch_width);
-    if pitch_width {
-        logi!("ikernel: scanout: galaxy-s24-exynos: framebuffers as wide as their pitch");
-    }
     // The 8 GB Exynos S24 row reclaims into zram for the session (docs/s24-exynos.md "Memory"); stopped at the end.
     if config.host.as_ref().is_some_and(|h| h.0.env.contains(&"ONEIOS_PROACTIVE_RECLAIM=1")) {
         super::s24_reclaim::start();
     }
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
+    // Exynos DPU (`exynos-drm` / `exynos-drmdpu`) reads linear framebuffers at `width * 4` bytes per row regardless
+    // of the `ADDFB2` pitch (docs/s24-exynos.md, #584). Enable pitch-derived framebuffer width automatically on all
+    // Exynos DRM hosts (including automatic profiles like Galaxy A57 SM-A576B) as well as any row or env override,
+    // leaving Qualcomm `msm_drm` / S24 Ultra untouched. Must be set before `Bridge` starts `scanout_link`.
+    let row_env = config.host.as_ref().map_or(&[][..], |h| h.0.env);
+    let pitch_override = std::env::var("ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH").ok();
+    let exynos_drm = display::is_exynos_drm();
+    let pitch_width = fb_width_from_pitch_enabled(is_macos, row_env, pitch_override.as_deref(), exynos_drm);
+    super::scanout_link::set_fb_width_from_pitch(pitch_width);
+    if pitch_width {
+        let reason = if exynos_drm { "exynos-drm" } else { "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1" };
+        logi!("ikernel: scanout: {reason}: framebuffers as wide as their pitch");
+    }
     start_boot_splash_monitor();
     let explicit_ppi = s.was_set("ikernel-ppi").then_some(s.ppi);
     let mut plan = guest_display_plan(width, height, hz, config.panel_rotate, guest_os, s.panel, explicit_ppi);
@@ -1323,6 +1329,24 @@ fn run_children(
     let code = supervisor::exit_code(end);
     logi!("ikernel: end: {} process(es) killed, exit {}", n, code);
     code
+}
+
+/// Returns `true` when linear 4-byte SDR scanout framebuffers should register `ADDFB2` with `width = stride / 4`
+/// while keeping the KMS plane's `SRC_W` at the panel's visible width.
+///
+/// Samsung's Exynos DPU (`exynos-drm` / `exynos-drmdpu`) ignores padded `ADDFB2` pitch on linear buffers and reads
+/// `width * 4` bytes per row, shearing e.g. `1080x2340` stride `4352` (`1088 * 4`) into ~17 diagonal bands (#584).
+/// Enabled automatically whenever `display::is_exynos_drm()` is true or the host row / environment sets
+/// `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1`; explicit `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0` disables it as a rollback.
+fn fb_width_from_pitch_enabled(is_macos: bool, row_env: &[&str], env_override: Option<&str>, exynos_drm: bool) -> bool {
+    if is_macos {
+        return false;
+    }
+    match env_override {
+        Some("0") => false,
+        Some("1") => true,
+        _ => exynos_drm || row_env.contains(&"ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"),
+    }
 }
 
 /// Returns `true` when the host GPU supports the full Metal2Vulkan floor and GPU-composited `backboardd`
@@ -2037,5 +2061,28 @@ mod tests {
             &GpuAccel::DrmMali { render_node: "/dev/dri/renderD128".into(), driver: "panfrost".into() },
             ""
         ));
+    }
+
+    #[test]
+    fn exynos_drm_enables_fb_width_from_pitch_for_automatic_and_named_hosts() {
+        // Automatic Exynos profile (e.g. Galaxy A57 SM-A576B / a57x on exynos-drmdpu, issue #584): no host row env,
+        // enabled automatically from the opened Exynos KMS driver.
+        assert!(fb_width_from_pitch_enabled(false, &[], None, true));
+
+        // Named Exynos rows with or without the legacy env flag both enable it.
+        assert!(fb_width_from_pitch_enabled(false, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], None, false));
+        assert!(fb_width_from_pitch_enabled(false, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], None, true));
+
+        // Explicit rollback env var disables it even on Exynos DPU.
+        assert!(!fb_width_from_pitch_enabled(false, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], Some("0"), true));
+
+        // Explicit opt-in env var enables it on non-Exynos hosts.
+        assert!(fb_width_from_pitch_enabled(false, &[], Some("1"), false));
+
+        // Qualcomm msm_drm (e.g. Galaxy S24 Ultra) and other non-Exynos hosts stay untouched.
+        assert!(!fb_width_from_pitch_enabled(false, &[], None, false));
+
+        // macOS guest path stays unchanged.
+        assert!(!fb_width_from_pitch_enabled(true, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], Some("1"), true));
     }
 }

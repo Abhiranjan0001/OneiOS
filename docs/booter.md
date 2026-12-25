@@ -2415,8 +2415,12 @@ including refresh/interface suffixes such as `1080x2340x120xvi`, `1260x2800x60cm
 row's fallback, `sensors-hz=20`, and `ram-session-reserve=2048M`) and never inherits `takeover: true`, `gpu=2d`,
 `clocks-top=oneui`, `boot-args-add`, `pen=auto`, `ipsw-profile`, `panel-rotate`, or brightness caps.
 With `hw-backend-display=treble`, `drm_init` opens the first `/dev/dri/card0..7` with a connected built-in panel (the
-Exynos Xclipse layout: `sgpu` on `card0` with no connectors, `exynos-drm` with `DSI-1` on `card1`; Galaxy A57,
-#498/#551). If the opened card has no usable connector, its one error line is `display: no connected KMS connector on
+Exynos Xclipse layout: `sgpu` on `card0` with no connectors, `exynos-drm` / `exynos-drmdpu` with `DSI-1` on `card1`;
+Galaxy A57, #498/#551/#584). On any Exynos DPU KMS driver (`display::is_exynos_drm()`), iKernel also resets the CRTC
+and its planes before the initial modeset and registers linear 4-byte SDR scanout framebuffers with `ADDFB2` width =
+`stride / 4` (while keeping plane `SRC_W` at the panel width; rollback `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0`) so
+padded gralloc strides such as 4352 on a 1080-wide panel do not shear diagonally. If the opened card has no usable
+connector, its one error line is `display: no connected KMS connector on
 <card> (driver <name>, N connector(s): <id> <type>-<n> <reason> (<modes> modes), ...)`, or `0 connectors: a GPU-only
 card`.
 The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, runs a read-only

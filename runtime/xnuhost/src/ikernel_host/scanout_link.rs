@@ -238,10 +238,11 @@ pub fn listen_seqpacket(addr: &str) -> std::io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// The host row's ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1 (galaxy-s24-exynos), set by `run` from the row's env list.
+/// Enabled by `run` on Exynos DPU (`exynos-drm` / `exynos-drmdpu`) hosts or when `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1`.
 static FB_WIDTH_FROM_PITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `run`: linear frames get a framebuffer as wide as their pitch (the host row asks for it).
+/// `run`: linear 4-byte SDR frames get a framebuffer as wide as their pitch (`stride / 4`) on Exynos DPU hosts or when
+/// `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1` is set (`=0` disables as rollback).
 pub fn set_fb_width_from_pitch(on: bool) {
     FB_WIDTH_FROM_PITCH.store(on, std::sync::atomic::Ordering::Relaxed);
 }
