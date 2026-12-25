@@ -70,6 +70,26 @@ static inline int oneios_appleid_wants_anisette_c(const char *progname)
 }
 
 /*
+ * Processes that get the iOS-27 clean sign-in / sign-out compatibility hooks (the BAA attestation
+ * exemption, the cdpd repair-loop guard, the IDSSignInController 180 s APNs stall kill, the Find-My
+ * veto override, the fast legacy sign-out path, and the mobileactivationd local-activation state).
+ * These daemons are exactly the ones iauth's AuthCompat injects the matching hooks into; the UI
+ * sign-out flow runs in Preferences. Each hook is also class-gated (objc_getClass returns Nil where
+ * the framework is not loaded) and ABI-checked by oneios_replace_method, so this predicate only
+ * decides where the shim bothers to look. Kept separate from the anisette/keychain/store rosters so
+ * their host tests are unchanged.
+ */
+static inline int oneios_appleid_wants_signin_compat_c(const char *progname)
+{
+    if (!progname || progname[0] == '\0')
+        return 0;
+    return !strcmp(progname, "akd") || !strcmp(progname, "adid") || !strcmp(progname, "accountsd") ||
+           !strcmp(progname, "appleaccountd") || !strcmp(progname, "cdpd") ||
+           !strcmp(progname, "mobileactivationd") || !strcmp(progname, "identityservicesd") ||
+           !strcmp(progname, "Preferences");
+}
+
+/*
  * Decide whether to hook -[AMSUserAgent _sharedComponentFairPlayDeviceType] -> nil.
  * Unlike a FairPlay-less port, OneiOS ships a real kernel FairPlayIOKit bridge (hosted 0118)
  * that serves Apple's real fairplayd.H2. Keep AMSUserAgent native whenever 0118 is present

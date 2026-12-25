@@ -46,10 +46,32 @@ const SESSION_TTL: Duration = Duration::from_secs(540);
 /// Maximum AOSKit slice size we will read/inflate (the real slice is ~3 MiB).
 const MAX_AOSKIT_BYTES: usize = 16 * 1024 * 1024;
 
+/// The per-device NAC identity fields passed to the C shim
+/// (`oneios_nac_identity_fields_t` in `corefp/nac_uc_api.c`). A `has_*` of 0
+/// leaves the engine's default (MacBookPro13,3) value for that field.
+#[repr(C)]
+#[derive(Clone)]
+pub struct NacIdentityFields {
+    serial_number: [c_char; 32],
+    mlb: [c_char; 32],
+    platform_uuid: [c_char; 64],
+    mac_address: [u8; 6],
+    has_serial: u8,
+    has_mlb: u8,
+    has_uuid: u8,
+    has_mac: u8,
+}
+
 extern "C" {
     /// OneiOS shim (`corefp/nac_uc_api.c`): build the engine with sapd's Unicorn
-    /// vtable, platform callbacks and the default identity.
-    fn oneios_nac_engine_create(aoskit: *const u8, aoskit_len: usize, out: *mut *mut c_void) -> c_int;
+    /// vtable, platform callbacks and either a per-device identity (`fields`) or
+    /// the engine default (`fields` null).
+    fn oneios_nac_engine_create_id(
+        aoskit: *const u8,
+        aoskit_len: usize,
+        fields: *const NacIdentityFields,
+        out: *mut *mut c_void,
+    ) -> c_int;
     /// Vendored engine (`corefp/absinthe_nac.c`).
     fn fuxi_nac_engine_destroy(eng: *mut c_void);
     fn fuxi_nac_init(
@@ -94,6 +116,98 @@ pub extern "C" fn oneios_nac_log(msg: *const c_char) {
     crate::service::log(&format!("sapd[nac]: {}", text.to_string_lossy()));
 }
 
+/// The on-device Anisette provider's state directory (oneios-anisetted). The NAC
+/// identity is bound to the identity provisioned there so the `X-Mme-Device-Id`,
+/// serial, MLB and Wi-Fi MAC the NAC presents match the rest of the stack.
+pub const ADI_STATE_DIR: &str = "/private/var/oneios/adi";
+
+/// Apple-silicon serial alphabet (uppercase alphanumerics without I/O/L/U).
+const SERIAL_ALPHA: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// A per-device NAC identity derived from oneios-anisetted's provisioned state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NacIdentity {
+    /// `IOPlatformUUID` == `X-Mme-Device-Id` (the provisioned `device_id`).
+    pub platform_uuid: String,
+    /// A 10-character Apple-silicon serial.
+    pub serial_number: String,
+    /// A 17-character MLB serial.
+    pub mlb: String,
+    /// A locally-administered Wi-Fi MAC.
+    pub mac_address: [u8; 6],
+}
+
+impl NacIdentity {
+    /// Derive the identity from the provisioned device id (36-char UUID ==
+    /// `X-Mme-Device-Id`) and hardware hex. Deterministic per device so the NAC
+    /// presents a stable Mac identity bound to oneios-anisetted's provisioning.
+    /// Matches the AppleAuthStore/iauth `SyntheticIdentity` derivation.
+    pub fn derive(device_id: &str, hw_hex: &str) -> NacIdentity {
+        let mut seed = String::with_capacity(hw_hex.len() + device_id.len() + 16);
+        seed.push_str(hw_hex);
+        seed.push(':');
+        seed.push_str(device_id);
+        seed.push_str(":nac-arm64-v1");
+        let d1 = Sha256::digest(seed.as_bytes());
+        let d2 = Sha256::digest(format!("{seed}:2").as_bytes());
+
+        let mut serial = String::with_capacity(10);
+        for i in 0..10 {
+            serial.push(SERIAL_ALPHA[(d1[16 + i] & 31) as usize] as char);
+        }
+        let mut mlb = String::with_capacity(17);
+        mlb.push_str("C02");
+        for i in 0..14 {
+            mlb.push(SERIAL_ALPHA[(d2[i] & 31) as usize] as char);
+        }
+        let mac = [0x02, d2[14], d2[15], d2[16], d2[17], d2[18]];
+        NacIdentity { platform_uuid: device_id.to_string(), serial_number: serial, mlb, mac_address: mac }
+    }
+
+    fn to_fields(&self) -> NacIdentityFields {
+        fn copy<const N: usize>(s: &str) -> ([c_char; N], u8) {
+            let mut buf = [0 as c_char; N];
+            let bytes = s.as_bytes();
+            let n = bytes.len().min(N - 1);
+            for (i, &b) in bytes.iter().take(n).enumerate() {
+                buf[i] = b as c_char;
+            }
+            (buf, u8::from(n > 0))
+        }
+        let (serial_number, has_serial) = copy::<32>(&self.serial_number);
+        let (mlb, has_mlb) = copy::<32>(&self.mlb);
+        let (platform_uuid, has_uuid) = copy::<64>(&self.platform_uuid);
+        NacIdentityFields {
+            serial_number,
+            mlb,
+            platform_uuid,
+            mac_address: self.mac_address,
+            has_serial,
+            has_mlb,
+            has_uuid,
+            has_mac: 1,
+        }
+    }
+}
+
+/// Load the per-device NAC identity from oneios-anisetted's `state.json` in
+/// `state_dir` (default [`ADI_STATE_DIR`], or `$ONEIOS_ADI_DIR`). Returns `None`
+/// when the provider has not provisioned yet, so the engine keeps its default
+/// identity rather than failing.
+pub fn load_identity(state_dir: Option<&Path>) -> Option<NacIdentity> {
+    let dir = state_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("ONEIOS_ADI_DIR").map(std::path::PathBuf::from))
+        .unwrap_or_else(|| std::path::PathBuf::from(ADI_STATE_DIR));
+    let data = std::fs::read(dir.join("state.json")).ok()?;
+    let device_id = json_string_field(&data, "device_id").ok()?;
+    let hw_hex = json_string_field(&data, "hw_hex").ok()?;
+    if device_id.len() != 36 || hw_hex.is_empty() {
+        return None;
+    }
+    Some(NacIdentity::derive(&device_id, &hw_hex))
+}
+
 /// A live NAC engine (opaque C handle). Used from one thread at a time behind
 /// the service lock; `Send` lets the warm-up build it on a background thread.
 pub struct NacEngine {
@@ -103,12 +217,21 @@ pub struct NacEngine {
 unsafe impl Send for NacEngine {}
 
 impl NacEngine {
-    /// Load, verify and map the AOSKit slice into a fresh Unicorn engine.
+    /// Load, verify and map the AOSKit slice into a fresh Unicorn engine with the
+    /// engine's default identity.
     pub fn new(aoskit: &[u8]) -> crate::Result<NacEngine> {
+        NacEngine::new_with_identity(aoskit, None)
+    }
+
+    /// Load, verify and map the AOSKit slice, binding `identity` (per-device) when
+    /// present, else the engine's default (MacBookPro13,3) identity.
+    pub fn new_with_identity(aoskit: &[u8], identity: Option<&NacIdentity>) -> crate::Result<NacEngine> {
         verify_aoskit(aoskit)?;
+        let fields = identity.map(NacIdentity::to_fields);
+        let fields_ptr = fields.as_ref().map(|f| f as *const NacIdentityFields).unwrap_or(ptr::null());
         let mut handle: *mut c_void = ptr::null_mut();
-        // SAFETY: aoskit lives for the call; handle is written on success only.
-        let rc = unsafe { oneios_nac_engine_create(aoskit.as_ptr(), aoskit.len(), &mut handle) };
+        // SAFETY: aoskit and fields live for the call; handle is written on success only.
+        let rc = unsafe { oneios_nac_engine_create_id(aoskit.as_ptr(), aoskit.len(), fields_ptr, &mut handle) };
         if rc != 0 || handle.is_null() {
             bail!("NAC engine create failed (rc={rc})");
         }
@@ -206,7 +329,16 @@ impl NacSigner {
     /// warm-up) so a build with no network still constructs.
     pub fn new(home_override: Option<&Path>) -> crate::Result<NacSigner> {
         let aoskit = engines::load_aoskit(home_override)?;
-        let engine = NacEngine::new(&aoskit)?;
+        // Bind the NAC identity to oneios-anisetted's provisioned state when present; otherwise
+        // the engine keeps its default identity (a no-provisioning build still constructs).
+        let identity = load_identity(None);
+        if let Some(id) = &identity {
+            crate::service::log(&format!(
+                "sapd[nac]: per-device identity bound (uuid={} serial={})",
+                id.platform_uuid, id.serial_number
+            ));
+        }
+        let engine = NacEngine::new_with_identity(&aoskit, identity.as_ref())?;
         Ok(NacSigner { engine, ctx: 0, established: None, cached_cert: Vec::new() })
     }
 
@@ -445,5 +577,59 @@ mod tests {
     fn nac_urls_are_icloud_setup() {
         assert!(NAC_CERT_URL.starts_with("https://setup.icloud.com/setup/qualify/cert"));
         assert!(NAC_SESSION_URL.starts_with("https://setup.icloud.com/setup/qualify/session"));
+    }
+
+    #[test]
+    fn identity_derivation_is_deterministic_and_well_formed() {
+        let dev = "A1B2C3D4-E5F6-4789-ABCD-EF0123456789";
+        let hw = "0011223344556677889900aabbccddee";
+        let a = NacIdentity::derive(dev, hw);
+        let b = NacIdentity::derive(dev, hw);
+        assert_eq!(a, b, "derivation must be stable per device");
+        // IOPlatformUUID == X-Mme-Device-Id (the provisioned device_id).
+        assert_eq!(a.platform_uuid, dev);
+        // 10-char Apple-silicon serial, 17-char MLB starting C02, no I/O/L/U.
+        assert_eq!(a.serial_number.len(), 10, "{}", a.serial_number);
+        assert_eq!(a.mlb.len(), 17, "{}", a.mlb);
+        assert!(a.mlb.starts_with("C02"), "{}", a.mlb);
+        for c in a.serial_number.chars().chain(a.mlb.chars()) {
+            assert!(SERIAL_ALPHA.contains(&(c as u8)), "serial char {c:?} not in alphabet");
+        }
+        // Locally-administered unicast Wi-Fi MAC (bit 1 set, bit 0 clear in the first octet).
+        assert_eq!(a.mac_address[0], 0x02);
+        // A different device id yields a different identity.
+        assert_ne!(NacIdentity::derive("00000000-0000-4000-8000-000000000000", hw).serial_number, a.serial_number);
+    }
+
+    #[test]
+    fn identity_fields_are_nul_terminated_c_strings() {
+        let id = NacIdentity::derive("A1B2C3D4-E5F6-4789-ABCD-EF0123456789", "deadbeef");
+        let f = id.to_fields();
+        assert_eq!(f.has_serial, 1);
+        assert_eq!(f.has_mlb, 1);
+        assert_eq!(f.has_uuid, 1);
+        assert_eq!(f.has_mac, 1);
+        // Every field must contain a NUL within its buffer.
+        assert!(f.serial_number.iter().any(|&c| c == 0));
+        assert!(f.mlb.iter().any(|&c| c == 0));
+        assert!(f.platform_uuid.iter().any(|&c| c == 0));
+    }
+
+    #[test]
+    fn identity_loads_from_state_json() {
+        let dir = std::env::temp_dir().join(format!("sapd-nac-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("state.json"),
+            br#"{"hw_hex":"0011223344556677","device_id":"A1B2C3D4-E5F6-4789-ABCD-EF0123456789","store_guid":"aabbccddeeff"}"#,
+        )
+        .unwrap();
+        let id = load_identity(Some(&dir)).expect("identity from state.json");
+        assert_eq!(id.platform_uuid, "A1B2C3D4-E5F6-4789-ABCD-EF0123456789");
+        assert_eq!(id, NacIdentity::derive("A1B2C3D4-E5F6-4789-ABCD-EF0123456789", "0011223344556677"));
+        // A missing/short device_id yields None (engine keeps its default identity).
+        std::fs::write(dir.join("state.json"), br#"{"hw_hex":"00","device_id":"short"}"#).unwrap();
+        assert!(load_identity(Some(&dir)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -685,6 +685,46 @@ Host-tested only, not phone-booted: `tools/sapd/compat/tests/test_compat_policy.
 Darwin XPC regression test `test_fp_dead_xpc.m` syntax-checks against the SDK but must be run on a macOS host (it needs
 libxpc at runtime).
 
+### 4f. The iOS-27 clean sign-in / sign-out hooks (`tools/sapd/compat/OneiOSSignInCompat.mm`; 2026-12-25)
+
+**Why.** Even with usable Anisette (4e), iOS 27 sign-in/sign-out still stalls on a hosted-XNU phone that has no
+Apple SEP, no hardware APNs registration and missing cloud/backup daemons: sign-in hangs ~180 s on
+`IDSSignInController` waiting for APNs, `cdpd` loops its CloudKit repair, BAA attestation is demanded of a "VM",
+and sign-out blocks on absent dataclass daemons or is refused with `ACErrorDeniedByPlugin`. The hooks here make
+the no-Mac flow complete. They are **ported from `tiann/iauth@88c16e9` `src/auth_compat.mm` (GPL-3.0-or-later)**
+and live in their own file `tools/sapd/compat/OneiOSSignInCompat.mm`, which keeps iauth's GPL-3.0 SPDX header —
+the GPL code is **never merged into** the BSD-2-Clause-Patent `OneiOSAppleID.mm` (it only calls three thin
+bridges there: OneiOS's ABI-checked method replacement and the on-device Anisette data).
+
+On by default in the auth daemons, `cdpd`, `mobileactivationd`, `identityservicesd` and the Settings sign-out UI
+(`oneios_appleid_wants_signin_compat_c`); `ONEIOS_APPLEID_SIGNIN_COMPAT=0` turns them off. Every hook is
+class-gated (a no-op where the framework is absent) and goes through `oneios_replace_method` (refused-and-logged
+once on an unexpected ABI, never force-patched):
+
+- **BAA attestation exemption** — `AKDevice isStrongDeviceIdentitySupported` → NO,
+  `AKStrongDeviceIdentitySigner _shouldExcludeBAAForProcessName:requestHostName:completion:` → excludes,
+  `AKNativeAnisetteService _isProcessExemptedFromVMBAA` → YES, `AKBAAAttestationData`
+  `updateFromAnisetteData:`/`encodeWithCoder:`/`allHeaders` (filled from the provider), and the
+  `refreshBAADeviceTokenWithCompletion:` no-ops on `AKAnisetteProvisioningService`/`Controller`.
+- **cdpd repair-loop prevention** — `CDPDClientHandler` `handleCloudDataProtectionState…`/`repairCloudDataProtectionState…`/`repairPDPState…`
+  short-circuit when interactive, `shouldPerform{,Authenticated,SilentEscrowRecord}Repair…` → NO,
+  `CDPDStateMachine shouldAllowCDPEnrollment` → NO.
+- **APNs stall kill** — `IDSSignInController signInTimeout` capped at ≤5 s, and the two `signInUsername:…waitUntilRegistered:…`
+  entry points forced to `waitUntilRegistered=NO`.
+- **Find-My veto override** — `ACDAccountNotifier canRemoveAccount:inStore:error:` turns a Find-My
+  `ACErrorDeniedByPlugin` (com.apple.accounts 17) for an AppleAccount into success.
+- **Fast legacy sign-out path** — `+[AAFeatureFlags isBetterSignOutEnabled]` → NO,
+  `+[AAUIFeatureFlags isSignOutRedesignEnabled]` → NO, `-[AAUISignOutController _dataclassOptions]` → `@{}`.
+- **mobileactivationd local activation** — `DeviceType should_hactivate` → YES and
+  `MobileActivationDaemon getActivationStateWithCompletionBlock:` → `Activated`.
+
+Host-tested only (not phone-booted): `OneiOSSignInCompat.mm` and `OneiOSAppleID.mm` compile clean against the
+on-host iOS SDK (`clang -target arm64-apple-ios17.0 -isysroot iPhoneOS26.5.sdk -fsyntax-only -fobjc-arc -Wall
+-Wextra -Werror`); the process roster is covered by `test_compat_logic.c`
+(`oneios_appleid_wants_signin_compat_c`). The actual hook effect needs a phone boot, and for the daemons not
+already injected (`mobileactivationd`, `identityservicesd`) `liboneios-appleid.dylib` must be added to the
+exec-time inject allowlist (Stream D kernel patch / Stream E `proc.rs`) — see `docs/research/stream-F-notes.md`.
+
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
 Everything they publish at 27.0.1 is iPad17,3 (J820AP). Checked against the iPhone18,2 device tree of the

@@ -127,31 +127,87 @@ static void shim_log(void *ctx, const char *msg) {
     }
 }
 
-/* Create the NAC engine with OneiOS's Unicorn vtable and platform callbacks and
- * the engine's default (MacBookPro13,3) identity. Keeps all fuxi_* struct layout
- * on the C side; Rust holds only the opaque engine pointer. Returns the engine's
+/* Per-device NAC identity, filled on the Rust side from oneios-anisetted's provisioned
+ * state.json (tools/sapd/src/nac.rs) and passed down to bind the NAC identity to the device:
+ * IOPlatformUUID == X-Mme-Device-Id, with a per-device Apple-silicon serial, MLB and Wi-Fi MAC
+ * derived from the provisioned hardware id. A `has_*` flag of 0 leaves the engine's default
+ * (MacBookPro13,3) value for that field. Mirrored by `NacIdentityFields` in nac.rs. */
+typedef struct {
+    char serial_number[32];
+    char mlb[32];
+    char platform_uuid[64];
+    uint8_t mac_address[6];
+    uint8_t has_serial;
+    uint8_t has_mlb;
+    uint8_t has_uuid;
+    uint8_t has_mac;
+} oneios_nac_identity_fields_t;
+
+static void shim_fill_api_plat(fuxi_uc_api_t *api, fuxi_nac_platform_t *plat) {
+    memset(api, 0, sizeof(*api));
+    api->open = shim_uc_open;
+    api->close = shim_uc_close;
+    api->mem_map = shim_uc_mem_map;
+    api->mem_write = shim_uc_mem_write;
+    api->mem_read = shim_uc_mem_read;
+    api->reg_write = shim_uc_reg_write;
+    api->reg_read = shim_uc_reg_read;
+    api->emu_start = shim_uc_emu_start;
+    api->emu_stop = shim_uc_emu_stop;
+    api->hook_add = shim_uc_hook_add;
+    api->strerror = shim_uc_strerror;
+
+    memset(plat, 0, sizeof(*plat));
+    plat->user_ctx = NULL;
+    plat->fill_random = shim_fill_random;
+    plat->now_unix_usec = shim_now_unix_usec;
+    plat->log_msg = shim_log;
+}
+
+static void shim_copy_field(char *dst, size_t dst_sz, const char *src) {
+    if (!dst || dst_sz == 0) {
+        return;
+    }
+    size_t n = 0;
+    while (src != NULL && src[n] != '\0' && n + 1 < dst_sz) {
+        dst[n] = src[n];
+        n++;
+    }
+    dst[n] = '\0';
+}
+
+/* Create the NAC engine with OneiOS's Unicorn vtable and platform callbacks and a per-device
+ * identity (or the engine's default MacBookPro13,3 identity when `f` is NULL). Keeps all fuxi_*
+ * struct layout on the C side; Rust holds only the opaque engine pointer. Returns the engine's
  * own status code (0 on success). */
-int oneios_nac_engine_create(const uint8_t *aoskit, size_t aoskit_len, fuxi_nac_engine_t **out) {
+int oneios_nac_engine_create_id(const uint8_t *aoskit, size_t aoskit_len,
+                                const oneios_nac_identity_fields_t *f, fuxi_nac_engine_t **out) {
     fuxi_uc_api_t api;
-    memset(&api, 0, sizeof(api));
-    api.open = shim_uc_open;
-    api.close = shim_uc_close;
-    api.mem_map = shim_uc_mem_map;
-    api.mem_write = shim_uc_mem_write;
-    api.mem_read = shim_uc_mem_read;
-    api.reg_write = shim_uc_reg_write;
-    api.reg_read = shim_uc_reg_read;
-    api.emu_start = shim_uc_emu_start;
-    api.emu_stop = shim_uc_emu_stop;
-    api.hook_add = shim_uc_hook_add;
-    api.strerror = shim_uc_strerror;
-
     fuxi_nac_platform_t plat;
-    memset(&plat, 0, sizeof(plat));
-    plat.user_ctx = NULL;
-    plat.fill_random = shim_fill_random;
-    plat.now_unix_usec = shim_now_unix_usec;
-    plat.log_msg = shim_log;
+    shim_fill_api_plat(&api, &plat);
 
-    return fuxi_nac_engine_create(&api, &plat, aoskit, aoskit_len, NULL, out);
+    if (f == NULL) {
+        return fuxi_nac_engine_create(&api, &plat, aoskit, aoskit_len, NULL, out);
+    }
+
+    fuxi_nac_identity_t id;
+    fuxi_nac_identity_default(&id);
+    if (f->has_serial) {
+        shim_copy_field(id.serial_number, sizeof(id.serial_number), f->serial_number);
+    }
+    if (f->has_mlb) {
+        shim_copy_field(id.mlb, sizeof(id.mlb), f->mlb);
+    }
+    if (f->has_uuid) {
+        shim_copy_field(id.platform_uuid, sizeof(id.platform_uuid), f->platform_uuid);
+    }
+    if (f->has_mac) {
+        memcpy(id.mac_address, f->mac_address, sizeof(id.mac_address));
+    }
+    return fuxi_nac_engine_create(&api, &plat, aoskit, aoskit_len, &id, out);
+}
+
+/* Back-compat wrapper: the engine's default identity. */
+int oneios_nac_engine_create(const uint8_t *aoskit, size_t aoskit_len, fuxi_nac_engine_t **out) {
+    return oneios_nac_engine_create_id(aoskit, aoskit_len, NULL, out);
 }

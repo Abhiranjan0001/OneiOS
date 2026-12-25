@@ -246,6 +246,44 @@ The AOSKit slice is SHA-256-pinned (`src/nac.rs` `AOSKIT_SHA256`); `libstoreapi.
 required SAP symbols (`src/engines.rs` `REQUIRED_SAP_SYMBOLS`); both ELFs must be ELF64 little-endian
 AArch64. sapd verifies whatever it loads before mapping it.
 
+### Per-device NAC identity
+
+The NAC engine presents a Mac identity to Apple. By default it is the engine's built-in (MacBookPro13,3)
+identity. When oneios-anisetted has provisioned (`/private/var/oneios/adi/state.json`, or
+`$ONEIOS_ADI_DIR`), `NacSigner::new` binds a **per-device** identity derived from that state
+(`src/nac.rs` `NacIdentity::derive`, matching the AppleAuthStore/iauth `SyntheticIdentity` derivation): the
+provisioned `device_id` becomes `IOPlatformUUID` (== `X-Mme-Device-Id`), and `hw_hex` seeds a deterministic
+per-device 10-char serial, 17-char MLB and locally-administered Wi-Fi MAC. The fields are handed to the C
+engine through `oneios_nac_engine_create_id` (`corefp/nac_uc_api.c`); a field the loader cannot derive keeps
+the engine default. A no-provisioning build still constructs (identity falls back to the default). The log
+line `sapd[nac]: per-device identity bound (uuid=… serial=…)` records it.
+
+### The no-Mac arm64 AppleAccount source (`src/ipsw.rs`)
+
+`tiann/iauth`'s standalone `idroid-nacd` proves iCloud NAC can be signed on the phone with **zero Mac and no
+tethered relay** by running the *arm64* `AppleAccount` (macOS 27.0.1 `26A434`) under Unicorn ARM64, with the
+arm64 `AppleAccount` extracted directly from Apple's public restore IPSW over HTTP Range (no Apple file ever
+committed, CLAUDE.md). `src/ipsw.rs` is OneiOS's Rust port of that acquisition path on top of sapd's existing
+range client (`httpc::RangedFile`):
+
+- Pins the extracted `AppleAccount` by **SHA-256** (`3ce4f8ab…`, `4,771,992 B`) — the real integrity gate,
+  independent of which mirror served the IPSW — and the pinned `UniversalMac_27.0.1_26A434_Restore.ipsw`
+  (`docs/references.md`).
+- `ensure_appleaccount` resolves the verified image in order: the cache in the state dir
+  (`AppleAccount_26A434`) → a verified staged copy in an `fp-engines` directory (the build/kit stages it,
+  still no Mac) → a live fetch+extract from the pinned IPSW.
+- The live fetch's **locate** step (open the remote IPSW as a zip over Range, read its central directory,
+  pick the System `*.dmg`) is implemented and host-tested. The **extraction** back-half (AEA-decrypt → APFS
+  → dyld-shared-cache export of `AppleAccount`) and the **arm64 NAC engine** that would consume it are the
+  remaining pieces (`ExtractError::NotImplemented`; see `docs/research/stream-F-notes.md`). Until they land,
+  the phone loads a staged/cached `AppleAccount_26A434` and the shipping NAC engine keeps using the x86-64
+  AOSKit slice above (no capability downgrade).
+
+```sh
+sapd nac-image status [--state-dir DIR]   # is the arm64 AppleAccount available (cache or staged)? + the pins
+sapd nac-image fetch  [--state-dir DIR]   # cache -> staged -> live IPSW extract; verify; report what is missing
+```
+
 ## Memory during warm-up
 
 The engine requests a 64 MiB translation cache before initialization (Unicorn 2.1's `UC_CTL_TCG_BUFFER_SIZE`).

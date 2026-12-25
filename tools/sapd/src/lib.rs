@@ -40,6 +40,7 @@ pub mod assets;
 pub mod cpio;
 pub mod engines;
 pub mod httpc;
+pub mod ipsw;
 pub mod machimage;
 pub mod machine;
 pub mod nac;

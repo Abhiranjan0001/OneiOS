@@ -23,6 +23,9 @@
 // fp_dead_xpc.h (all SPDX MIT); the ObjC++ glue below is OneiOS's (BSD-2-Clause-Patent).
 #import "OneiOSAppleID.h"
 #import "AbsintheBag.h"
+#if !ONEIOS_APPLEID_TEST
+#import "OneiOSSignInCompat.h"
+#endif
 
 #import <Security/Security.h>
 #include <arpa/inet.h>
@@ -108,6 +111,7 @@ static char oneios_store_context_key;
 #if !ONEIOS_APPLEID_TEST
 static unsigned oneios_active_roles;
 static BOOL oneios_active_anisette;
+static BOOL oneios_active_signin_compat;
 #endif
 
 static constexpr NSUInteger kOneiOSAMSBagValueTypeArray = 0;
@@ -2936,6 +2940,40 @@ static BOOL oneios_appleid_activate_anisette(NSError **error)
 }
 
 /* ============================================================================
+ * Bridges for the GPL-3.0-or-later sign-in / sign-out compat hooks
+ * (OneiOSSignInCompat.mm). The hook bodies stay in that GPL file (iauth code is
+ * never laundered into this BSD-2-Clause-Patent file); these thin forwarders give
+ * them OneiOS's ABI-checked method replacement and the on-device Anisette data so
+ * nothing is duplicated.
+ * ============================================================================ */
+
+BOOL oneios_signin_replace_method(Class target, const char *selectorName, const char *expectedRet,
+                                  const char *const *expectedArgs, unsigned argCount, IMP replacement,
+                                  IMP *originalOut, BOOL *hookedFlag, NSString *label, NSError **error)
+{
+    os_unfair_lock_lock(&oneios_appleid_lock);
+    BOOL ok = oneios_replace_method(target, selectorName, expectedRet, expectedArgs, argCount, replacement,
+                                    originalOut, hookedFlag, label, error);
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    return ok;
+}
+
+BOOL oneios_signin_anisette_available(void)
+{
+    return oneios_anisette_base_url() != nil;
+}
+
+NSDictionary *oneios_signin_anisette_headers(void)
+{
+    return oneios_fetch_anisette_headers();
+}
+
+id oneios_signin_build_baa(NSDictionary *hdrs)
+{
+    return oneios_build_ak_baa_attestation_data(hdrs);
+}
+
+/* ============================================================================
  * FairPlay dead-XPC guard: when no fairplayd can ever answer (no kernel FairPlay
  * bridge, no Apple SEP hardware, and the fairplayd LaunchDaemons are absent or
  * disabled in disabled.plist), hand clients a cancelled XPC connection so AMS /
@@ -3106,6 +3144,11 @@ static void oneios_appleid_apply(void)
             if (!oneios_appleid_activate_anisette(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
         }
+        if (oneios_active_signin_compat) {
+            error = nil;
+            if (!oneios_appleid_activate_signin_compat(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(signin-compat): %{public}@", error);
+        }
         error = nil;
         if ((oneios_active_roles & kOneiOSAppleIDRoleKeychain) &&
             !oneios_appleid_activate_keychain_classes(objc_getClass("ACDKeychain"), objc_getClass("ACDKeychainManager"),
@@ -3164,7 +3207,15 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
     const char *name = getprogname();
     unsigned roles = oneios_appleid_roles_for_process(name);
     oneios_active_anisette = oneios_appleid_wants_anisette_c(name) ? YES : NO;
-    if (roles == kOneiOSAppleIDRoleNone && !oneios_active_anisette)
+    /* The iOS-27 sign-in/sign-out compat hooks are on by default for the auth daemons, cdpd,
+     * mobileactivationd, identityservicesd and the Settings sign-out UI; ONEIOS_APPLEID_SIGNIN_COMPAT=0
+     * turns them off (documented rollback). */
+    oneios_active_signin_compat = NO;
+    if (oneios_appleid_wants_signin_compat_c(name)) {
+        const char *sc = getenv("ONEIOS_APPLEID_SIGNIN_COMPAT");
+        oneios_active_signin_compat = (sc && !strcmp(sc, "0")) ? NO : YES;
+    }
+    if (roles == kOneiOSAppleIDRoleNone && !oneios_active_anisette && !oneios_active_signin_compat)
         return;
     if (roles & kOneiOSAppleIDRoleFairPlay) {
         BOOL hasBridge = oneios_kernel_has_fairplay_bridge();
@@ -3178,7 +3229,7 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
         }
     }
     oneios_active_roles = roles;
-    if (oneios_active_roles == kOneiOSAppleIDRoleNone && !oneios_active_anisette)
+    if (oneios_active_roles == kOneiOSAppleIDRoleNone && !oneios_active_anisette && !oneios_active_signin_compat)
         return;
     _dyld_register_func_for_add_image(oneios_appleid_image_added);
 }

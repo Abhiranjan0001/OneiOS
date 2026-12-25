@@ -17,6 +17,15 @@
 //!           and extracts them; sapd does not download the APK).
 //!       With no --flavor, only the four CoreFP files are fetched (the original
 //!           default behaviour, unchanged).
+//!   sapd nac-image status [--state-dir DIR]
+//!       Report whether the no-Mac arm64 AppleAccount (macOS 27.0.1 26A434) is
+//!       available: a verified cache in the state dir, or a verified staged copy
+//!       in an fp-engines directory. Prints the pins (SHA-256, size, IPSW).
+//!   sapd nac-image fetch [--state-dir DIR]
+//!       Make the arm64 AppleAccount available (cache -> staged -> live IPSW
+//!       extract) and verify it. The live IPSW extract back-half is not yet
+//!       ported into sapd (ipsw.rs); until then this stages/verifies an existing
+//!       copy and reports exactly what is missing.
 //!   sapd --help
 //!
 //! Build: oneios-tool build guest sapd (host and aarch64-apple-ios). No Python,
@@ -27,7 +36,8 @@ use std::path::{Path, PathBuf};
 use sapd::service::Service;
 use sapd::signer::Config;
 
-const USAGE: &str = "usage: sapd [serve] | sapd assets fetch [--flavor macos|android] DIR | sapd --help";
+const USAGE: &str = "usage: sapd [serve] | sapd assets fetch [--flavor macos|android] DIR | \
+                     sapd nac-image status|fetch [--state-dir DIR] | sapd --help";
 
 /// The sapd-home override the reference uses on the phone: `$SAPD_HOME`, or the
 /// binary's sibling `sapd-home` when it holds the asset cache. On the phone the
@@ -55,6 +65,9 @@ fn main() {
         None | Some("serve") => serve(),
         Some("assets") if args.get(1).map(String::as_str) == Some("fetch") => {
             assets_fetch_cmd(&args[2..]);
+        }
+        Some("nac-image") => {
+            nac_image_cmd(&args[1..]);
         }
         Some("--help" | "-h") => {
             println!("{USAGE}");
@@ -145,4 +158,79 @@ fn verify_android(dir: &Path) -> sapd::Result<()> {
     let found = sapd::engines::verify_android_engines(Some(dir))?;
     eprintln!("sapd: Android SAP engines verified (ELF64 AArch64 + SAP exports) in {}", found.display());
     Ok(())
+}
+
+/// `sapd nac-image status|fetch [--state-dir DIR]`: the no-Mac arm64 AppleAccount source.
+fn nac_image_cmd(args: &[String]) {
+    use sapd::ipsw;
+    let mut sub: Option<&str> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("{USAGE}");
+                    std::process::exit(2);
+                };
+                state_dir = Some(PathBuf::from(value));
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                eprintln!("sapd: unknown option {other}\n{USAGE}");
+                std::process::exit(2);
+            }
+            other if sub.is_none() => {
+                sub = Some(other);
+                i += 1;
+            }
+            other => {
+                eprintln!("sapd: unexpected argument {other}\n{USAGE}");
+                std::process::exit(2);
+            }
+        }
+    }
+    // Default state dir: the on-device Anisette provider's dir (where the NAC identity lives too).
+    let state_dir = state_dir.unwrap_or_else(|| PathBuf::from(sapd::nac::ADI_STATE_DIR));
+    eprintln!(
+        "sapd nac-image: AppleAccount {} ({} B) sha256={}",
+        ipsw::APPLE_ACCOUNT_BUILD,
+        ipsw::APPLE_ACCOUNT_SIZE,
+        ipsw::APPLE_ACCOUNT_SHA256
+    );
+    eprintln!("sapd nac-image: pinned IPSW {}", ipsw::IPSW_URL);
+    let home = home_override();
+    match sub {
+        Some("status") => match ipsw::load_cached(&state_dir) {
+            Ok(Some(_)) => {
+                eprintln!("sapd nac-image: verified cache present at {}", ipsw::cache_path(&state_dir).display())
+            }
+            Ok(None) => {
+                if sapd::ipsw::load_staged(home.as_deref()).is_some() {
+                    eprintln!("sapd nac-image: verified staged copy present in an fp-engines dir (not yet cached)");
+                } else {
+                    eprintln!("sapd nac-image: NOT available (no verified cache or staged copy)");
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("sapd nac-image: cache invalid: {e:#}");
+                std::process::exit(1);
+            }
+        },
+        Some("fetch") => match ipsw::ensure_appleaccount(&state_dir, home.as_deref()) {
+            Ok(_) => eprintln!(
+                "sapd nac-image: arm64 AppleAccount available and verified at {}",
+                ipsw::cache_path(&state_dir).display()
+            ),
+            Err(e) => {
+                eprintln!("sapd nac-image: not available: {e:#}");
+                std::process::exit(1);
+            }
+        },
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
 }

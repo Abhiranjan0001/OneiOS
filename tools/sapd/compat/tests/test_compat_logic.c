@@ -49,6 +49,24 @@ static void test_anisette_provider_procs(void)
     assert(oneios_appleid_wants_anisette_c(NULL) == 0);
 }
 
+static void test_signin_compat_procs(void)
+{
+    // The iOS-27 sign-in / sign-out compatibility hooks are scoped to the auth daemons, cdpd,
+    // mobileactivationd, identityservicesd and the Settings (Preferences) sign-out UI.
+    assert(oneios_appleid_wants_signin_compat_c("akd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("adid") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("accountsd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("appleaccountd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("cdpd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("mobileactivationd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("identityservicesd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("Preferences") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("cloudd") == 0);
+    assert(oneios_appleid_wants_signin_compat_c("SpringBoard") == 0);
+    assert(oneios_appleid_wants_signin_compat_c("") == 0);
+    assert(oneios_appleid_wants_signin_compat_c(NULL) == 0);
+}
+
 static void test_fairplay_agent_guard(void)
 {
     // Kernel 0118 FairPlayIOKit bridge present -> keep AMSUserAgent native by default.
@@ -288,6 +306,7 @@ int main(void)
 {
     test_appleid_roles();
     test_anisette_provider_procs();
+    test_signin_compat_procs();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();
