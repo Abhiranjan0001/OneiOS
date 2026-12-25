@@ -358,10 +358,22 @@ impl Bridge {
             drop(mic.take());
             *mic = MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
         }
+        // Use the same policy for the QMI producer and the route consumer. In native
+        // mode an existing IMS/other-SIM rmnet isn't the requested data connection.
+        let native_pdn = self.paths.s25_pdn
+            && self.paths.baseband_enabled
+            && !self.paths.baseband_sim
+            && !self.paths.baseband_socket.is_empty()
+            && !self.paths.scratch.is_empty();
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
-            *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
-                NetUplink::start(&self.paths.scratch, root_parent, self.paths.s24_ultra);
+            *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) = NetUplink::start_with_policy(
+                "wlan0",
+                &self.paths.scratch,
+                root_parent,
+                self.paths.s24_ultra,
+                native_pdn,
+            );
         }
         if self.paths.cell_iradio {
             *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start();
@@ -454,7 +466,7 @@ impl Bridge {
             *self.baseband.lock().unwrap_or_else(|e| e.into_inner()) = BasebandServer::start_configured(
                 self.paths.baseband_socket.clone(),
                 self.paths.baseband_sim,
-                self.paths.s25_pdn.then(|| self.paths.scratch.clone()),
+                native_pdn.then(|| self.paths.scratch.clone()),
                 self.paths.s26_slot_preferences_root.clone(),
             );
         }
