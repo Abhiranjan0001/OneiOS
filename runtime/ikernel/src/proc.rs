@@ -364,6 +364,8 @@ struct Proc {
     jetsam_band: i16,
     jetsam_assigned: bool,
     memorystatus_entitled: bool,
+    // com.apple.private.persona-mgmt: may spawn into a persona (XNU's PERSONA_MGMT_ENTITLEMENT).
+    persona_entitled: bool,
     // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
     // starts with none).
     children_ru: libc::rusage,
@@ -617,6 +619,7 @@ fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
     // Read once per image, outside the shared process lock. RunningBoard can
     // update many bands when the lock-screen scene changes.
     let entitled = trap::entitlement(path, c"com.apple.private.memorystatus", &mut [0; 16]);
+    let persona_entitled = trap::entitlement(path, c"com.apple.private.persona-mgmt", &mut [0; 16]);
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe {
@@ -628,6 +631,7 @@ fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
             set_comm(s, path);
             (*s).uuid = uuid;
             (*s).memorystatus_entitled = entitled;
+            (*s).persona_entitled = persona_entitled;
             // XNU's exec_handle_sugid: every exec clears the taint. No image here is run set-ID, so none sets it again.
             (*s).cred.sugid = false;
             if !replacing {
@@ -651,6 +655,20 @@ unsafe fn by_pid(t: *mut Table, pid: i32) -> *mut Proc {
         }
     }
     null_mut()
+}
+
+/// XNU's posix_spawn takes persona attributes only from root or a holder of
+/// com.apple.private.persona-mgmt: an app could otherwise spawn any program as uid 0. Sileo holds
+/// it and spawns apt and dpkg this way, which is how its packages install as root here.
+fn persona_spawn_allowed() -> bool {
+    let t = table_ptr();
+    // SAFETY: t is the live shared process table; self_ptr() is this process's slot, and the lock
+    // guards its credentials.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let s = self_ptr();
+        (*s).cred.euid == 0 || (*s).persona_entitled
+    }
 }
 
 /// posix_spawn's persona attributes (_posix_spawn_persona_info: id, flags, uid, gid): the
@@ -2957,6 +2975,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                 persona[2],
                 persona[3]
             );
+            if !persona_spawn_allowed() {
+                ilog!(kLoad, "posix_spawn %s: persona refused (not root, no persona-mgmt)", gpath);
+                return Sys::fail(d::EPERM_);
+            }
         }
     }
     let setexec = (flags & 0x40) != 0;
@@ -3466,6 +3488,7 @@ pub fn fork() -> Sys {
         (*p).comm = (*s).comm;
         (*p).uuid = (*s).uuid;
         (*p).memorystatus_entitled = (*s).memorystatus_entitled;
+        (*p).persona_entitled = (*s).persona_entitled;
         reset_watch_slot(t, ps);
         (*s).forks = (*s).forks.wrapping_add(1);
         (pid, slot, ps, Wakes::of(s, null()))
@@ -5056,6 +5079,25 @@ pub(crate) mod tests {
             assert_eq!(query(27, 0, size), Sys::fail(d::EINVAL_));
             assert_eq!(query(28, addr, size), Sys::fail(d::ESRCH_));
             assert_eq!(query(27, u64::MAX - 4, size), Sys::fail(d::EFAULT_));
+        }
+    }
+
+    #[test]
+    fn persona_spawn_needs_root_or_the_persona_entitlement() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(27);
+        // SAFETY: the test owns its single process slot.
+        unsafe {
+            let p = self_ptr();
+            (*p).cred.euid = 0;
+            (*p).persona_entitled = false;
+            assert!(persona_spawn_allowed());
+            (*p).cred.euid = 501;
+            assert!(!persona_spawn_allowed());
+            (*p).persona_entitled = true;
+            assert!(persona_spawn_allowed());
+            (*p).exited = true;
         }
     }
 

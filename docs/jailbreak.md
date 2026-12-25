@@ -168,10 +168,12 @@ To prevent a broken tweak from boot-looping SpringBoard:
 
 ## Security Boundaries
 
-- **No ambient root elevation or setuid in `ikernel`:** `allow_jb_setuid` always returns `false`. Privileged Sileo
-  package operations are designed to go through a peer-authenticated `AF_UNIX` (`SOL_LOCAL` / `LOCAL_PEERPID`) guest
-  service (`pkgd.sock`), matching upstream `tiann/iDroid#1381`, never unrestricted `giveMeRoot` wrappers or path-based
-  kernel elevation.
+- **No ambient root elevation or setuid in `ikernel`:** `allow_jb_setuid` always returns `false`. Sileo gets root
+  for apt and dpkg the way it does on rootless jailbreaks: it spawns them with a persona override
+  (`posix_spawnattr_set_persona_uid_np(0)`), which iKernel accepts, as XNU does, only from root or a process
+  signed with `com.apple.private.persona-mgmt` (Sileo is). Any other app's persona spawn fails with `EPERM`.
+  `giveMeRoot` is not used. iKernel answers `LOCAL_PEERPID` / `LOCAL_PEEREPID` on `AF_UNIX` sockets from Linux
+  `SO_PEERCRED`, for guest services that authenticate their peer.
 - **Scoped `CS_STATUS` relaxation:** `cs_status_flags` only drops `CS_HARD | CS_KILL | CS_RESTRICT | CS_REQUIRE_LV` and
   sets `CS_DEBUGGED` for processes with `Proc::tweak_injected == true`. Unrelated processes — including non-injected
   `/var/jb` binaries and processes that set `DYLD_INSERT_LIBRARIES` themselves — retain unmodified hardened platform

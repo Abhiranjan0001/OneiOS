@@ -3635,6 +3635,38 @@ fn connect_socket(fd: c_int, dst: &mut Address, web_quic: bool) -> Sys {
     result
 }
 
+/// Darwin `SOL_LOCAL` (`sys/un.h`).
+const DARWIN_SOL_LOCAL: c_int = 0;
+/// Darwin `LOCAL_PEERPID`: the pid of the process that connected or listened.
+const LOCAL_PEERPID: c_int = 0x002;
+/// Darwin `LOCAL_PEEREPID`: the effective pid (the same process here: no delegation).
+const LOCAL_PEEREPID: c_int = 0x003;
+
+/// The guest pid of an `AF_UNIX` socket's peer, written as a Darwin `pid_t`. A peer outside the guest is `ESRCH`.
+unsafe fn local_peer_pid(fd: c_int, a: &[u64]) -> Sys {
+    if a[3] == 0 || a[4] == 0 || !vm::range_in_guest(a[4], size_of::<u32>() as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
+    if gp::<u32>(a[4]).read_unaligned() < size_of::<i32>() as u32 {
+        return Sys::fail(d::EINVAL_);
+    }
+    if !vm::range_in_guest(a[3], size_of::<i32>() as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = size_of::<libc::ucred>() as socklen_t;
+    if getsockopt(fd, SOL_SOCKET, libc::SO_PEERCRED, ptr::from_mut(&mut cred).cast(), &mut len) < 0 {
+        return Sys::fail(d::err(errno()));
+    }
+    let pid = if cred.pid > 0 { crate::proc::guest_pid_of(cred.pid) } else { -1 };
+    if pid <= 0 {
+        return Sys::fail(d::err(libc::ESRCH));
+    }
+    gp::<i32>(a[3]).write_unaligned(pid);
+    gp::<u32>(a[4]).write_unaligned(size_of::<i32>() as u32);
+    Sys::ok(0)
+}
+
 unsafe fn advisory_option(a: &[u64], get: bool) -> Sys {
     if get && a[3] != 0 && a[4] != 0 {
         if !vm::range_in_guest(a[4], size_of::<u32>() as u64) {
@@ -4359,6 +4391,14 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 _ => return Sys::fail(d::ENOPROTOOPT_),
             };
             return necp_socket_uuid(fd, a, get, stream);
+        }
+        // SOL_LOCAL LOCAL_PEERPID / LOCAL_PEEREPID: the connected peer's guest pid, from Linux SO_PEERCRED. A peer
+        // daemon authenticates its caller with it; the advisory answer below would say pid 0.
+        if domain == AF_UNIX && level == DARWIN_SOL_LOCAL && matches!(opt, LOCAL_PEERPID | LOCAL_PEEREPID) {
+            if !get {
+                return Sys::fail(d::ENOPROTOOPT_);
+            }
+            return local_peer_pid(fd, a);
         }
         // A private loopback socket (lo_convert) has its socket-level options, time limits included.
         if domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)
