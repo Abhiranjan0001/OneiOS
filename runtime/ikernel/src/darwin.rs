@@ -840,6 +840,16 @@ fn owner_for_path(hp: &[u8], mac: bool) -> (u32, u32) {
             return user;
         }
     }
+    if !mac {
+        for sub in [b"/private/var/oneios/adi".as_slice(), b"/private/var/oneios/fairplay".as_slice()] {
+            if let Some(i) = find(hp, sub) {
+                let m = &hp[i + sub.len()..];
+                if m.is_empty() || m[0] == b'/' {
+                    return user;
+                }
+            }
+        }
+    }
     if let Some(i) = find(hp, b"/Users/") {
         let u = &hp[i + 7..];
         if !u.is_empty() && u != b"Shared" && !u.starts_with(b"Shared/") {
@@ -1111,5 +1121,16 @@ mod tests {
 
         g_macos_ssv.store(prev, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios_oneios_adi_and_fairplay_state_dirs_default_to_mobile_owner() {
+        assert_eq!(owner_for_path(b"/private/var/oneios/adi", false), (501, 501));
+        assert_eq!(owner_for_path(b"/private/var/oneios/adi/state.json", false), (501, 501));
+        assert_eq!(owner_for_path(b"/private/var/oneios/fairplay", false), (501, 501));
+        assert_eq!(owner_for_path(b"/private/var/oneios/fairplay/cred.bin", false), (501, 501));
+        assert_eq!(owner_for_path(b"/private/var/oneios/native-sapd", false), (0, 0));
+        assert_eq!(owner_for_path(b"/private/var/oneios/adi-other", false), (0, 0));
+        assert_eq!(owner_for_path(b"/private/var/oneios/adi", true), (0, 0));
     }
 }

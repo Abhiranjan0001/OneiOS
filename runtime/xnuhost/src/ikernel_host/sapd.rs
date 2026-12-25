@@ -91,21 +91,75 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     let mut session = Session(Vec::new());
     session.bind(&out.join("payload"), &payload)?;
     session.bind(&out.join("launchd.plist"), &cache)?;
-    logi!("ikernel: sapd: {}: org.oneios.sapd and Mescal client mounted read-only", reply.trim());
+    let has_anisette = out.join("payload/oneios-anisetted").is_file();
+    if has_anisette {
+        logi!(
+            "ikernel: sapd: {}: org.oneios.sapd, com.oneios.anisetted (127.0.0.1:6969) and compat shims mounted read-only",
+            reply.trim()
+        );
+    } else {
+        logi!(
+            "ikernel: sapd: {}: org.oneios.sapd and Mescal client mounted read-only (no oneios-anisetted)",
+            reply.trim()
+        );
+    }
     Ok(Some(session))
+}
+
+fn ensure_guest_state_dir(oneios_dir: &Path, name: &str) -> io::Result<()> {
+    let dir = oneios_dir.join(name);
+    if !dir.try_exists()? {
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other(format!("guest SAPD state path {name} crosses a link")));
+    }
+    // Match ikernel's guest owner xattr (`user.idroid.owner` = [501, 501] mobile:mobile) so oneios-anisetted
+    // and sapd-ios (both running as mobile) can read/write ADI state and FairPlay credentials. Ignore ENOTSUP
+    // on filesystems without user xattrs because ikernel's darwin::owner_for_path also defaults these paths to mobile.
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(c_path) = CString::new(dir.as_os_str().as_encoded_bytes()) {
+            let owner: [u32; 2] = [501, 501];
+            // SAFETY: c_path is NUL-terminated and owner points to 8 valid bytes.
+            unsafe {
+                libc::lsetxattr(
+                    c_path.as_ptr(),
+                    c"user.idroid.owner".as_ptr(),
+                    owner.as_ptr().cast(),
+                    std::mem::size_of_val(&owner),
+                    0,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn mountpoint(root: &Path) -> io::Result<PathBuf> {
     let mut dir = root.to_owned();
-    for part in ["private", "var", "oneios", "native-sapd"] {
+    for part in ["private", "var", "oneios"] {
         dir.push(part);
-        if !dir.try_exists()? && matches!(part, "oneios" | "native-sapd") {
+        if !dir.try_exists()? && part == "oneios" {
             fs::create_dir(&dir)?;
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
         }
         if !dir.symlink_metadata()?.is_dir() {
             return Err(io::Error::other("guest SAPD mountpoint crosses a link"));
         }
+    }
+    // Pre-create mobile-writable state dirs under root-owned /private/var/oneios so oneios-anisetted and
+    // sapd-ios never fail with EACCES trying to mkdir inside /private/var/oneios (issue #563).
+    ensure_guest_state_dir(&dir, "adi")?;
+    ensure_guest_state_dir(&dir, "fairplay")?;
+    dir.push("native-sapd");
+    if !dir.try_exists()? {
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+    }
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("guest SAPD mountpoint crosses a link"));
     }
     Ok(dir)
 }
@@ -191,6 +245,12 @@ mod tests {
         assert!(!base.join("native-sapd").exists());
         fs::remove_file(guest.join("private/var/oneios")).unwrap();
         assert_eq!(mountpoint(&guest).unwrap(), guest.join("private/var/oneios/native-sapd"));
+        assert!(guest.join("private/var/oneios/adi").symlink_metadata().unwrap().is_dir());
+        assert!(guest.join("private/var/oneios/fairplay").symlink_metadata().unwrap().is_dir());
+        // Symlinked adi state directory is rejected.
+        fs::remove_dir(guest.join("private/var/oneios/adi")).unwrap();
+        std::os::unix::fs::symlink(&base, guest.join("private/var/oneios/adi")).unwrap();
+        assert!(mountpoint(&guest).is_err());
         fs::remove_dir_all(base).unwrap();
     }
 

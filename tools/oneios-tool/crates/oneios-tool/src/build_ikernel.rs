@@ -530,6 +530,164 @@ pub(crate) fn ios_allocator(root: &Path) -> Result<PathBuf> {
     })
 }
 
+/// True when `dir` is a full macOS SDK (headers + Metal framework), rejecting partial header-only stubs such as the
+/// 2-header CoreAudio overlay inside xtool's iOS `darwin.artifactbundle`.
+pub(crate) fn is_full_macos_sdk(dir: &Path) -> bool {
+    dir.join("usr/include/stdio.h").is_file() && dir.join("System/Library/Frameworks/Metal.framework").is_dir()
+}
+
+fn pick_newest_macos_sdk(base: &Path) -> Option<PathBuf> {
+    if is_full_macos_sdk(base) {
+        return Some(base.to_path_buf());
+    }
+    let entries = fs::read_dir(base).ok()?;
+    let mut sdks: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("MacOSX") && name.ends_with(".sdk"))
+                && is_full_macos_sdk(path)
+        })
+        .collect();
+    sdks.sort_by_key(|path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let versioned = name["MacOSX".len()..].chars().next().is_some_and(|c| c.is_ascii_digit());
+        let nums: Vec<u64> = name
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| part.parse::<u64>().ok())
+            .collect();
+        (versioned, nums)
+    });
+    sdks.pop()
+}
+
+/// Resolve a full macOS SDK on macOS (`xcrun --sdk macosx`) or Linux (`MACOS_SDK`, `MACOS_SDK_DIR`,
+/// `out/macos-sdk`, or `darwin.artifactbundle/Developer/Platforms/MacOSX.platform/Developer/SDKs`).
+pub(crate) fn resolve_macos_sdk(root: &Path) -> Result<PathBuf> {
+    let explicit = std::env::var_os("MACOS_SDK").filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(sdk) = explicit {
+        if is_full_macos_sdk(&sdk) {
+            return Ok(sdk);
+        }
+        return Err(format!(
+            "MACOS_SDK={} is not a full macOS SDK (expected usr/include/stdio.h and System/Library/Frameworks/Metal.framework)",
+            sdk.display()
+        ));
+    }
+    if cfg!(target_os = "macos") {
+        let output = Command::new("xcrun")
+            .args(["--sdk", "macosx", "--show-sdk-path"])
+            .output()
+            .map_err(|e| format!("macOS guest build requires xcrun --sdk macosx: {e}"))?;
+        if output.status.success() {
+            let sdk = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            if is_full_macos_sdk(&sdk) {
+                return Ok(sdk);
+            }
+        }
+    }
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("MACOS_SDK_DIR").filter(|v| !v.is_empty()) {
+        search_dirs.push(PathBuf::from(dir));
+    }
+    search_dirs.push(root.join("out/macos-sdk"));
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        search_dirs.push(PathBuf::from(home).join(
+            ".config/swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/MacOSX.platform/Developer/SDKs",
+        ));
+    }
+    for dir in &search_dirs {
+        if let Some(sdk) = pick_newest_macos_sdk(dir) {
+            return Ok(sdk);
+        }
+    }
+    Err(format!(
+        "macOS guest cross-compile needs a full MacOSX.sdk: set MACOS_SDK=/path/to/MacOSX*.sdk or unpack it under {}/out/macos-sdk/",
+        root.display()
+    ))
+}
+
+/// Linux cross-compilation toolchain for macOS guest binaries (`clang`/`clang++`, Apple `ld64`, `lipo`,
+/// `codesign_allocate`), reusing OneiOS's existing `out/ios-toolchain` setup with no macOS runner.
+pub(crate) struct MacCrossToolchain {
+    pub sdk: PathBuf,
+    pub clang: PathBuf,
+    pub clangxx: PathBuf,
+    pub ld: PathBuf,
+    pub ld_version: String,
+    pub lipo: PathBuf,
+    pub allocate: PathBuf,
+}
+
+impl MacCrossToolchain {
+    pub(crate) fn load(root: &Path, sdk: PathBuf) -> Result<Self> {
+        let ios = crate::build_guest::IosEnv::load(root).map_err(|e| e.to_string())?;
+        let clangxx = if let Some(v) = std::env::var_os("IOS_CLANGXX").filter(|v| !v.is_empty()) {
+            PathBuf::from(v)
+        } else {
+            let name = ios.clang.file_name().and_then(|n| n.to_str()).unwrap_or("clang");
+            let derived_name = if let Some(rest) = name.strip_prefix("clang-") {
+                format!("clang++-{rest}")
+            } else {
+                format!("{name}++")
+            };
+            let sibling = ios.clang.with_file_name(&derived_name);
+            if oneios_ios::is_executable(&sibling) {
+                sibling
+            } else {
+                PathBuf::from(derived_name)
+            }
+        };
+        let lipo = ios.cctools.join("lipo");
+        if !oneios_ios::is_executable(&lipo) {
+            return Err(format!(
+                "macOS guest cross-compile needs lipo at {} (run scripts/setup/ios-toolchain.sh --ld)",
+                lipo.display()
+            ));
+        }
+        let allocate = ios_allocator(root)?;
+        Ok(Self { sdk, clang: ios.clang, clangxx, ld: ios.ld, ld_version: ios.ld_version, lipo, allocate })
+    }
+
+    pub(crate) fn apply_link_args(&self, cmd: &mut Command) {
+        cmd.arg(format!("--ld-path={}", self.ld.display()));
+        if !self.ld_version.is_empty() {
+            cmd.arg(format!("-mlinker-version={}", self.ld_version));
+        }
+        cmd.args(["-Wl,-fixup_chains", "-Qunused-arguments"]);
+    }
+}
+
+/// Return a PrivateFrameworks search directory containing `IOGPU.framework` for macOS two-level linking.
+/// Uses `<mac_sdk>/System/Library/PrivateFrameworks` when present; otherwise writes a minimal macOS `IOGPU.tbd`
+/// stub into `<cache_dir>/compat/IOGPU.framework/IOGPU.tbd`.
+pub(crate) fn ensure_macos_iogpu_tbd(cache_dir: &Path, mac_sdk: &Path) -> Result<PathBuf> {
+    let sdk_priv = mac_sdk.join("System/Library/PrivateFrameworks");
+    if sdk_priv.join("IOGPU.framework").is_dir() {
+        return Ok(sdk_priv);
+    }
+    let compat = cache_dir.join("compat");
+    let fw_dir = compat.join("IOGPU.framework");
+    fs::create_dir_all(&fw_dir).map_err(|e| format!("{}: {e}", fw_dir.display()))?;
+    const STUB: &str = "\
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-macos, arm64e-macos ]
+install-name:    '/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU'
+exports:
+  - targets:         [ arm64-macos, arm64e-macos ]
+    objc-classes:    [ IOGPUMetalDevice ]
+...
+";
+    let tbd = fw_dir.join("IOGPU.tbd");
+    if fs::read_to_string(&tbd).ok().as_deref() != Some(STUB) {
+        fs::write(&tbd, STUB).map_err(|e| format!("{}: {e}", tbd.display()))?;
+    }
+    Ok(compat)
+}
+
 /// Run `work` over `items` with at most `jobs` threads in parallel, returning the first error if any fails.
 pub(crate) fn run_parallel<T: Sync, F: Fn(&T) -> Result<()> + Sync>(items: &[T], jobs: usize, work: F) -> Result<()> {
     let workers = jobs.max(1).min(items.len().max(1));
@@ -1843,6 +2001,34 @@ mod tests {
         stage_mac_guest(&src, &out).unwrap();
         assert!(!out.join(pack::MAC_GUEST).exists());
         assert!(!out.join("lib/guest").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_sdk_picker_rejects_partial_stub_and_picks_newest_full_sdk() {
+        let dir = std::env::temp_dir().join(format!("oneios-macos-sdk-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Partial CoreAudio-only stub (like xtool's iOS darwin.artifactbundle) must be rejected.
+        let stub = dir.join("MacOSX.sdk");
+        fs::create_dir_all(stub.join("System/Library/Frameworks/CoreAudio.framework")).unwrap();
+        assert!(!is_full_macos_sdk(&stub));
+        assert_eq!(pick_newest_macos_sdk(&dir), None);
+
+        // Full versioned SDKs are accepted and the highest version wins.
+        for name in ["MacOSX15.2.sdk", "MacOSX26.5.sdk"] {
+            let sdk = dir.join(name);
+            fs::create_dir_all(sdk.join("usr/include")).unwrap();
+            fs::write(sdk.join("usr/include/stdio.h"), b"/* ok */").unwrap();
+            fs::create_dir_all(sdk.join("System/Library/Frameworks/Metal.framework")).unwrap();
+        }
+        assert_eq!(pick_newest_macos_sdk(&dir), Some(dir.join("MacOSX26.5.sdk")));
+
+        // ensure_macos_iogpu_tbd generates a macOS IOGPU.tbd stub when PrivateFrameworks/IOGPU.framework is absent.
+        let cache = dir.join("cache");
+        let priv_dir = ensure_macos_iogpu_tbd(&cache, &dir.join("MacOSX26.5.sdk")).unwrap();
+        let tbd = fs::read_to_string(priv_dir.join("IOGPU.framework/IOGPU.tbd")).unwrap();
+        assert!(tbd.contains("arm64-macos, arm64e-macos"));
+        assert!(tbd.contains("IOGPUMetalDevice"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

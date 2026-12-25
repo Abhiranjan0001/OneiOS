@@ -3817,12 +3817,12 @@ pub(crate) fn plan_mac_units(idroid_src: &Path, parts: &[GuestPart]) -> Result<V
                     plist_copy: None,
                     dest_rel: PathBuf::from("guest-mac/usr/libexec/idroid-dns"),
                     expected_arch: "arm64e",
-                    min_ios: "27.0".into(),
-                    target: "arm64e-apple-macos27.0".into(),
+                    min_ios: "15.0".into(),
+                    target: "arm64e-apple-macos15.0".into(),
                     flags: [
                         "-arch",
                         "arm64e",
-                        "-mmacosx-version-min=27.0",
+                        "-mmacosx-version-min=15.0",
                         "-O1",
                         "-Wall",
                         "-fblocks",
@@ -3877,28 +3877,34 @@ pub(crate) fn plan_mac_units(idroid_src: &Path, parts: &[GuestPart]) -> Result<V
     Ok(units)
 }
 
-fn resolve_macos_sdk() -> Result<PathBuf> {
-    if !cfg!(target_os = "macos") {
-        return Err(
-            "macOS guest parts (audio-mac, dns-mac, mac-input) require a macOS host with the macOS SDK (xcrun --sdk macosx)"
-                .into(),
-        );
+/// Strip macOS-only `-arch <arch>` pairs when cross-compiling on Linux where `-target <arch>-apple-macos...`
+/// already specifies the architecture.
+fn strip_arch_flags(flags: &[String]) -> Vec<&str> {
+    let mut out = Vec::with_capacity(flags.len());
+    let mut i = 0;
+    while i < flags.len() {
+        if flags[i] == "-arch" && i + 1 < flags.len() {
+            i += 2;
+            continue;
+        }
+        out.push(flags[i].as_str());
+        i += 1;
     }
-    let output = Command::new("xcrun")
-        .args(["--sdk", "macosx", "--show-sdk-path"])
-        .output()
-        .map_err(|e| format!("macOS guest build requires xcrun --sdk macosx: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "macOS guest build requires the macOS SDK (xcrun --sdk macosx failed: {})",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+    out
 }
 
-fn build_mac_unit(ctx: &Ctx, mac_sdk: &Path, unit: &GuestUnit) -> Result<Vec<PathBuf>> {
-    let stamp = unit_stamp(unit, mac_sdk, Path::new(""), "macos-xcrun-v1")?;
+fn build_mac_unit(
+    ctx: &Ctx,
+    mac_sdk: &Path,
+    cross: Option<&crate::build_ikernel::MacCrossToolchain>,
+    unit: &GuestUnit,
+) -> Result<Vec<PathBuf>> {
+    let tag = if let Some(tc) = cross {
+        format!("macos-linux-cross-v1:{}", tc.ld_version)
+    } else {
+        "macos-xcrun-v1".to_owned()
+    };
+    let stamp = unit_stamp(unit, mac_sdk, Path::new(""), &tag)?;
     let staged = ctx.cache.join("guest/stage").join(&unit.dest_rel);
     let stamp_path = ctx.cache.join("guest/stamps").join(format!("{}.sha256", unit.cache_key));
 
@@ -3920,23 +3926,50 @@ fn build_mac_unit(ctx: &Ctx, mac_sdk: &Path, unit: &GuestUnit) -> Result<Vec<Pat
         let _ = fs::remove_file(&staged_tmp);
         let temp = job::temp(staged_tmp.clone());
 
-        let mut cmd = Command::new("xcrun");
-        cmd.args(["-sdk", "macosx", "clang"]).args(&unit.flags).args(&unit.sources).arg("-o").arg(&staged_tmp);
-        let log = ctx.cache.join(format!("logs/guest-{}.log", unit.cache_key));
-        logged(&mut cmd, &log, &format!("xcrun clang ({})", unit.label), |_| {})?;
-        let dsym = PathBuf::from(format!("{}.dSYM", staged_tmp.display()));
-        if dsym.exists() {
-            let _ = fs::remove_dir_all(&dsym);
-        }
+        if let Some(tc) = cross {
+            let mut cmd = Command::new(&tc.clang);
+            cmd.current_dir(&ctx.root).args(["-target", &unit.target]).arg("-isysroot").arg(&tc.sdk);
+            tc.apply_link_args(&mut cmd);
+            cmd.args(strip_arch_flags(&unit.flags)).args(&unit.sources).arg("-o").arg(&staged_tmp);
+            let log = ctx.cache.join(format!("logs/guest-{}.log", unit.cache_key));
+            logged(&mut cmd, &log, &format!("clang macOS cross ({})", unit.label), |_| {})?;
 
-        let mut sign = Command::new("codesign");
-        sign.args(["-f", "-s", "-", "-i", &unit.sign_id]);
-        if let Some(ent) = &unit.entitlements {
-            sign.arg("--entitlements").arg(ent);
+            let bytes = fs::read(&staged_tmp).map_err(|e| format!("{}: {e}", staged_tmp.display()))?;
+            let macho = MachO::parse(&bytes).map_err(|e| format!("{}: invalid Mach-O: {e:#}", unit.label))?;
+            if macho.arch() != unit.expected_arch {
+                return Err(format!(
+                    "{}: built Mach-O arch is {}, expected {}",
+                    unit.label,
+                    macho.arch(),
+                    unit.expected_arch
+                ));
+            }
+            let ent_bytes = match &unit.entitlements {
+                Some(path) => Some(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
+                None => None,
+            };
+            let staged_str = staged_tmp.to_str().ok_or_else(|| format!("{}: non-UTF-8 path", staged_tmp.display()))?;
+            oneios_ios::sign::sign(staged_str, &unit.sign_id, ent_bytes.as_deref(), &tc.allocate)
+                .map_err(|e| format!("sign {}: {e:#}", unit.label))?;
+        } else {
+            let mut cmd = Command::new("xcrun");
+            cmd.args(["-sdk", "macosx", "clang"]).args(&unit.flags).args(&unit.sources).arg("-o").arg(&staged_tmp);
+            let log = ctx.cache.join(format!("logs/guest-{}.log", unit.cache_key));
+            logged(&mut cmd, &log, &format!("xcrun clang ({})", unit.label), |_| {})?;
+            let dsym = PathBuf::from(format!("{}.dSYM", staged_tmp.display()));
+            if dsym.exists() {
+                let _ = fs::remove_dir_all(&dsym);
+            }
+
+            let mut sign = Command::new("codesign");
+            sign.args(["-f", "-s", "-", "-i", &unit.sign_id]);
+            if let Some(ent) = &unit.entitlements {
+                sign.arg("--entitlements").arg(ent);
+            }
+            sign.arg(&staged_tmp);
+            let sign_log = ctx.cache.join(format!("logs/guest-{}-sign.log", unit.cache_key));
+            logged(&mut sign, &sign_log, &format!("codesign ({})", unit.label), |_| {})?;
         }
-        sign.arg(&staged_tmp);
-        let sign_log = ctx.cache.join(format!("logs/guest-{}-sign.log", unit.cache_key));
-        logged(&mut sign, &sign_log, &format!("codesign ({})", unit.label), |_| {})?;
 
         fs::rename(temp.path(), &staged)
             .map_err(|e| format!("{} -> {}: {e}", temp.path().display(), staged.display()))?;
@@ -4326,17 +4359,22 @@ fn android_netbench(ctx: &Ctx, unit: &GuestUnit) -> Result<PathBuf> {
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let parts = resolve_parts(&ctx.guest_parts);
     let ios_parts: Vec<GuestPart> = parts.iter().copied().filter(|p| !is_mac_guest_part(*p)).collect();
-    let mac_parts: Vec<GuestPart> = parts.iter().copied().filter(|p| is_mac_guest_part(*p)).collect();
-    let needs_idroid = parts.iter().any(|p| {
-        !matches!(
-            p,
-            GuestPart::Gpsd
-                | GuestPart::UltraIsland
-                | GuestPart::CameraZoom
-                | GuestPart::OneiosApp
-                | GuestPart::Netbench
-        )
-    });
+    let mut mac_parts: Vec<GuestPart> = parts.iter().copied().filter(|p| is_mac_guest_part(*p)).collect();
+    if mac_parts.is_empty() && ctx.guest_parts.is_empty() && crate::build_ikernel::resolve_macos_sdk(&ctx.root).is_ok()
+    {
+        mac_parts.extend([GuestPart::AudioMac, GuestPart::DnsMac, GuestPart::MacInput]);
+    }
+    let needs_idroid = !mac_parts.is_empty()
+        || parts.iter().any(|p| {
+            !matches!(
+                p,
+                GuestPart::Gpsd
+                    | GuestPart::UltraIsland
+                    | GuestPart::CameraZoom
+                    | GuestPart::OneiosApp
+                    | GuestPart::Netbench
+            )
+        });
     let idroid_src = if needs_idroid { ctx.source()? } else { ctx.root.clone() };
     let mut outputs = Vec::new();
 
@@ -4442,11 +4480,16 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     }
 
     if !mac_parts.is_empty() {
-        let mac_sdk = resolve_macos_sdk()?;
+        let mac_sdk = crate::build_ikernel::resolve_macos_sdk(&ctx.root)?;
+        let cross = if cfg!(target_os = "macos") {
+            None
+        } else {
+            Some(crate::build_ikernel::MacCrossToolchain::load(&ctx.root, mac_sdk.clone())?)
+        };
         let mac_units = plan_mac_units(&idroid_src, &mac_parts)?;
         job::step(&format!("compile & sign macOS guest ({} binaries)", mac_units.len()));
         for unit in &mac_units {
-            outputs.extend(build_mac_unit(ctx, &mac_sdk, unit)?);
+            outputs.extend(build_mac_unit(ctx, &mac_sdk, cross.as_ref(), unit)?);
         }
     }
 
