@@ -8,7 +8,9 @@
 
 #[cfg(target_os = "android")]
 mod ndk {
-    use onebridges::audio::aaudio_helper::{AAudio, AStream, StreamRequest, VolumeCalls, AAUDIO_ERROR_DISCONNECTED};
+    use onebridges::audio::aaudio_helper::{
+        AAudio, AStream, AudioServices, StreamRequest, VolumeCalls, AAUDIO_ERROR_DISCONNECTED, AUDIO_SERVICE_NAMES,
+    };
     use std::ffi::{c_char, c_void, CStr};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -99,6 +101,33 @@ mod ndk {
         let p = *F.get_or_init(|| symbol(c"libaaudio.so", c"AAudioStream_isMMapUsed") as usize);
         // SAFETY: AAudioStream_isMMapUsed's signature (AAudioTesting.h).
         (p != 0).then(|| unsafe { std::mem::transmute::<usize, MmapUsed>(p) })
+    }
+
+    // ---- servicemanager's look at audioserver's services (#551) -------------------------------------------------
+    type CheckService = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type DecStrong = unsafe extern "C" fn(*mut c_void);
+
+    /// libbinder_ndk's AServiceManager_checkService and AIBinder_decStrong (libbinder's ProcessState, the one
+    /// libaudioclient uses: no second binder descriptor). None on a system without them (before Android 11).
+    fn service_check() -> Option<(CheckService, DecStrong)> {
+        static F: OnceLock<(usize, usize)> = OnceLock::new();
+        let (c, d) = *F.get_or_init(|| {
+            // SAFETY: dlopen/dlsym with NUL-terminated names; the library stays loaded for the process.
+            unsafe {
+                let h = libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW);
+                if h.is_null() {
+                    return (0, 0);
+                }
+                (
+                    libc::dlsym(h, c"AServiceManager_checkService".as_ptr()) as usize,
+                    libc::dlsym(h, c"AIBinder_decStrong".as_ptr()) as usize,
+                )
+            }
+        });
+        // SAFETY: the NDK's signatures of these two functions (android/binder_manager.h, binder_ibinder.h).
+        (c != 0 && d != 0).then(|| unsafe {
+            (std::mem::transmute::<usize, CheckService>(c), std::mem::transmute::<usize, DecStrong>(d))
+        })
     }
 
     // ---- libaudioclient's AudioSystem (fix-audio-volume) -------------------------------------------------------
@@ -360,6 +389,23 @@ mod ndk {
             // SAFETY: the function found under its mangled name (the signature it names).
             let rc = unsafe { std::mem::transmute::<usize, InitStream>(volume().init)(STREAM_MUSIC, 0, steps) };
             (rc, steps)
+        }
+        fn audio_services(&self) -> Option<AudioServices> {
+            let (check, dec) = service_check()?;
+            let mut there = [false; 3];
+            for (name, slot) in AUDIO_SERVICE_NAMES.iter().zip(there.iter_mut()) {
+                let Ok(cname) = std::ffi::CString::new(*name) else { continue };
+                // SAFETY: AServiceManager_checkService (API 30) with a NUL-terminated name: a binder with a strong
+                // reference of ours, or null; never waits. The reference is given back at once.
+                unsafe {
+                    let b = check(cname.as_ptr());
+                    if !b.is_null() {
+                        *slot = true;
+                        dec(b);
+                    }
+                }
+            }
+            Some(AudioServices { flinger: there[0], policy: there[1], aaudio: there[2] })
         }
         fn set_speaker_index_only(&self, index: i32) -> i32 {
             let v = volume();

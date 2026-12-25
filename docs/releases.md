@@ -1,5 +1,12 @@
 # Releases
 
+## Unreleased
+
+- **App pin: OneOS [#46](https://github.com/akshaynexus/OneOS/pull/46) ([`dedfa04c`](https://github.com/akshaynexus/OneOS/commit/dedfa04cc7ad46647b1df5de55e717df28776e54)).** Picking Hosted XNU (or Gunyah) writes `engine=xnu`, so the pick sticks now that no `engine=` means iKernel. Host-tested only.
+- **App pin: OneOS [#45](https://github.com/akshaynexus/OneOS/pull/45) ([`2c51faba`](https://github.com/akshaynexus/OneOS/commit/2c51fabad4a70645d45bed3e5d1fbd10fbc5955f)).** With no `engine=` set, the app shows iKernel, matching the switch's new default ([#529](https://github.com/akshaynexus/OneiOS/issues/529)); an explicit `engine=xnu` still shows Hosted XNU. Host-tested only.
+- **App pin: OneOS [#44](https://github.com/akshaynexus/OneOS/pull/44) ([`e6af19c0`](https://github.com/akshaynexus/OneOS/commit/e6af19c0b1a10402274ffca38b2563dff199dcdd)).** The app refuses phones whose Mali GPU cannot run iOS's Metal (Galaxy A15 SM-A155M, Moto G06, Galaxy A16 SM-A165F, Galaxy A33 SM-A336E, and any Mali with Vulkan below 1.3), tells the user the GPU is unsupported (tracked in [#549](https://github.com/akshaynexus/OneiOS/issues/549)) and files no report for it. Host-tested only.
+- **App pin: OneOS [#43](https://github.com/akshaynexus/OneOS/pull/43) ([`930401d5`](https://github.com/akshaynexus/OneOS/commit/930401d5ae8dbc649b14cffe2739d901aa2290ad)), with [#42](https://github.com/akshaynexus/OneOS/pull/42) and #41's iKernel GPU engine picker.** #43 fixes a race in the oneios-tool stand-in that failed `OneiosToolSessionTest` on slow CI runners (test only). Update the kernel lists the staged runtime's `kernel/<build>/xnu.macho` from disk. A stale app cache said runtime 0.1.114 had no 24C69 kernel; that runtime ships `kernel/24C69/xnu.macho` and lists it under `kernels` ([#525](https://github.com/akshaynexus/OneiOS/issues/525), [#526](https://github.com/akshaynexus/OneiOS/issues/526), tracker reports 94, 95). Read-only status tasks no longer block iOS storage as "another task is in progress" ([#492](https://github.com/akshaynexus/OneiOS/issues/492), report 77). Not yet checked on those phones.
+
 ## v0.1.114
 
 Stop iOS and install **OneOS 0.5.221** (versionCode **350**, [app pin](https://github.com/akshaynexus/OneOS/commit/1fbb07d0dd8259af75e80d5b2b37a0cd7c051ce7)) together with **OneiOS runtime 0.1.114**. Keep your existing iKernel image and data. Named device profiles (including Galaxy S24 Ultra) keep their existing defaults unchanged.

@@ -2814,9 +2814,28 @@ pub extern "C" fn idroid_fast_svc_dispatch(th: *mut ThreadHost, uc: *mut ucontex
     call_leave(th, uc);
 }
 
+/// Puts the interrupted code's errno back when a host signal handler returns. The handler can run between an
+/// iKernel system call and its errno read (system calls themselves are emulated inside the SIGSYS handler), and its
+/// fault paths wait on futexes (`vm::write_held`, `memobj::on_remote_fault`) that leave EAGAIN or ETIMEDOUT behind:
+/// a missing file then answered EAGAIN instead of ENOENT and Safari aborted (#495, tracker report 79).
+struct KeepErrno(c_int);
+
+impl KeepErrno {
+    fn new() -> Self {
+        Self(errno())
+    }
+}
+
+impl Drop for KeepErrno {
+    fn drop(&mut self) {
+        set_errno(self.0);
+    }
+}
+
 /// Called by entry.S's idroid_signal_entry (SA_SIGINFO|SA_ONSTACK handler) with the host's TPIDR_EL0 and x18.
 #[no_mangle]
 pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, ctx: *mut c_void) {
+    let _errno = KeepErrno::new();
     let uc = ctx as *mut ucontext_t;
     // SAFETY: si and ctx are the live signal's siginfo and ucontext.
     let (pc, si_code, addr) = unsafe { ((*uc).uc_mcontext.pc, (*si).si_code, (*si).si_addr() as u64) };
@@ -3068,6 +3087,40 @@ pub unsafe extern "C" fn idroid_guest_cas32(addr: *mut u32, expected: *mut u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_handler_puts_back_errno_after_waiting_for_a_held_write() {
+        // #495: a write fault taken while make_shareable holds the range waits on a futex inside the handler. The
+        // interrupted iKernel call must still read its own errno (ENOENT here), not ETIMEDOUT or EAGAIN.
+        const CHILD: &str = "IKERNEL_KEEP_ERRNO_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stderr.contains("errno kept"), "{stderr}");
+            return;
+        }
+        let page = vm::test_guest_page();
+        // Held longer than one 100 ms wait, so the handler's futex wait times out at least once.
+        vm::test_hold(page, page + vm::kPage, true);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            vm::test_hold(page, page + vm::kPage, false);
+        });
+        // SAFETY: POD signal records; si_addr is the first union member, after three ints and padding.
+        let (mut si, mut uc) = unsafe { (core::mem::zeroed::<libc::siginfo_t>(), core::mem::zeroed::<ucontext_t>()) };
+        si.si_signo = libc::SIGSEGV;
+        si.si_code = SEGV_ACCERR;
+        unsafe { ptr::write((&raw mut si).cast::<u8>().add(16).cast::<u64>(), page) };
+        set_errno(libc::ENOENT);
+        idroid_signal_dispatch(libc::SIGSEGV, &raw mut si, (&raw mut uc).cast());
+        assert_eq!(errno(), libc::ENOENT);
+        release.join().unwrap();
+        eprintln!("errno kept");
+    }
 
     #[test]
     fn bpf_and_thread_host_layouts() {

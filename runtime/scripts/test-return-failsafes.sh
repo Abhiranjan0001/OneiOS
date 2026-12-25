@@ -469,3 +469,27 @@ if grep -nE "printf '%s\\\\n'.*>.*(SHMEM_EN|CPUFREQ_MAX_LIMIT_NODE|UDC_FILE)" "$
     fail "3c: found unsafe printf '%s\\n' write to sysfs/configfs node"
 fi
 echo "return-failsafes test: pass (3c: no printf '%s\\n' writes to sysfs/configfs nodes)"
+
+# --- Test 4: the watcher's dmesg notes keep the OOM killer's line when the session's own lines crowd in (#551) ---
+# Report 99 (S23 Ultra): six binder "returned -11" lines of xnuhost's pid filled every place the watcher kept, so an
+# OOM kill of ikernel-gpuhost a moment earlier could not be seen.
+new_fixture
+cat > "$FIXTURE/bin/dmesg" <<'DMESG'
+#!/bin/sh
+echo "[20249.700000] Out of memory: Killed process 19474 (ikernel-gpuhos) total-vm:9000000kB, anon-rss:2000000kB"
+echo "[20249.710000] oom_reaper: reaped process 19474 (ikernel-gpuhos), now anon-rss:0kB"
+for i in 1 2 3 4 5 6 7 8; do echo "[20249.90000$i] binder: 19399:19422 ioctl c0306201 7bdd61f920 returned -11"; done
+echo "[20249.923598] wacom_w90xx 60-0056: [sec_input] enabled_store: [xnuhost] device already enabled"
+DMESG
+printf '#!/bin/sh\nexit 0\n' > "$FIXTURE/bin/logcat"
+chmod 700 "$FIXTURE/bin/dmesg" "$FIXTURE/bin/logcat"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_SH="$TEST_SH" "$TEST_SH" "$SWITCH" --death-notes 19399 2>&1) || {
+    printf '%s\n' "$OUTPUT" >&2
+    fail "4: --death-notes failed"
+}
+contains "kernel: [20249.700000] Out of memory: Killed process 19474 (ikernel-gpuhos)"
+contains "kernel: [20249.710000] oom_reaper: reaped process 19474"
+contains "kernel: [20249.923598] wacom_w90xx 60-0056: [sec_input] enabled_store: [xnuhost]"
+not_contains "returned -11"
+cleanup
+echo "return-failsafes test: pass (4: the OOM killer's dmesg line survives the session's binder lines)"

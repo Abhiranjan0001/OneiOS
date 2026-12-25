@@ -20,12 +20,18 @@
 //! stop) kills the helper, also one that hangs and would never see its socket's end. Session ids are never reused, so
 //! a late reply cannot be taken for a new open.
 //!
+//! An open says why it was refused ([`Backend::open_checked`], issue #551): the helper answered no
+//! ([`Refusal::Config`]), it hung or died in the open ([`Refusal::Hung`]), not now ([`Refusal::Busy`]), or no more
+//! helpers this session ([`Refusal::Off`], at once). xnuhost's iKernel codec link remembers the lasting ones and
+//! answers the same open at once. The HELLO carries the media services the helper found ([`MEDIA_SERVICES`]);
+//! [`Backend::refusal_note`] names the missing ones for the refusal line.
+//!
 //! The decoder (2026-11-24) is the same helper's: [`HelperBackend`] is a [`DecodeBackend`] too. Right after the HELLO
 //! the device sends the media pool (ENC_MSG_POOL, the RAM's memfd by SCM_RIGHTS, [`HelperBackend::set_pool`]): the
 //! helper writes the decoded pictures straight into the guest's CAPTURE buffers there, and says each one
 //! (DEC_MSG_FRAME), which the receive thread hands to the session's [`DecodeSink`]; the frames go over the socket
 //! (they are small).
-use crate::backend::{Backend, Coding, EncoderConfig, Polled, Session, Wakeup};
+use crate::backend::{Backend, Coding, EncoderConfig, Polled, Refusal, Session, Wakeup};
 use crate::decoder::{CapLayout, DecEvent, DecodeBackend, DecodeSink, Decoder};
 use crate::link::*;
 use crate::pod::Pod;
@@ -94,6 +100,8 @@ struct State {
     /// helpers killed for a hang this session
     hangs: u32,
     off_said: bool,
+    /// the HELLO's media services of the helper that started last: registered, asked about ([`MEDIA_SERVICES`])
+    services: (u32, u32),
     next_id: u32,
     pid: libc::pid_t,
     /// a third end of the helper's socket, for the shutdown of a kill (the writer's may be held by a write)
@@ -350,11 +358,16 @@ impl Shared {
         // The HELLO only: the receive thread waits without a limit. Every write: a helper that stops reading fails it.
         let timeouts = stream.set_read_timeout(io).and_then(|()| stream.set_write_timeout(io));
         let hello = timeouts.and_then(|()| EncMsg::receive(&mut stream));
-        if !hello.is_ok_and(|h| h.type_ == ENC_MSG_HELLO && h.a == ENC_LINK_VERSION) {
-            loge!("encoder: the helper {} (pid {pid}) sent no HELLO in {HELPER_IO_MS} ms: killed", self.path);
-            kill_and_wait(pid);
-            return Err(libc::EPROTO);
-        }
+        let hello = match hello {
+            Ok(h) if h.type_ == ENC_MSG_HELLO && h.a == ENC_LINK_VERSION => h,
+            _ => {
+                loge!("encoder: the helper {} (pid {pid}) sent no HELLO in {HELPER_IO_MS} ms: killed", self.path);
+                kill_and_wait(pid);
+                return Err(libc::EPROTO);
+            }
+        };
+        // The media services it found (issue #551); an older helper sends (0, 0): none asked.
+        st.services = (hello.b & hello.c, hello.c);
         // The media pool, always (none: no descriptor, size 0): the helper maps it for its decoders (2026-11-24).
         if let Err(e) = self.send_pool(&stream) {
             loge!("encoder: the helper {} (pid {pid}) took no pool: {}: killed", self.path, xh_core::sys::strerror(e));
@@ -471,12 +484,20 @@ impl HelperBackend {
     }
 
     /// An OPEN or DEC_OPEN (`open`, its session filled in here) of a new session, and its reply (OPEN_MS at most; a
-    /// helper that misses it is killed). The session's id and coding, None when refused.
-    fn open_session(&self, mut open: EncMsg, payload: &[u8], sink: Option<DecodeSink>) -> Option<(u32, Coding)> {
+    /// helper that misses it is killed). The session's id and coding, or why it was refused (issue #551: the caller
+    /// remembers a refused or hung configuration, and the give-up, and answers the same open at once).
+    fn open_session(
+        &self,
+        mut open: EncMsg,
+        payload: &[u8],
+        sink: Option<DecodeSink>,
+    ) -> Result<(u32, Coding), Refusal> {
         let shared = &self.shared;
         let mut st = shared.lock();
-        shared.start(&mut st).ok()?;
-        let index = st.slots.iter().position(|s| !s.used)?;
+        if shared.start(&mut st).is_err() {
+            return Err(if st.hangs >= HELPER_HANGS { Refusal::Off } else { Refusal::Busy });
+        }
+        let index = st.slots.iter().position(|s| !s.used).ok_or(Refusal::Busy)?;
         st.next_id = st.next_id.wrapping_add(1).max(1); // 0 is no session
         let id = st.next_id;
         st.slots[index] = Slot { used: true, id, sink, ..Slot::default() };
@@ -491,7 +512,7 @@ impl HelperBackend {
             if st.alive() {
                 shared.kill(&mut st, "took no OPEN");
             }
-            return None;
+            return Err(Refusal::Busy);
         }
         let limit = Duration::from_millis(u64::from(shared.open_ms));
         st = shared
@@ -508,9 +529,10 @@ impl HelperBackend {
             if let Some(s) = st.slot_of(id) {
                 *s = Slot::default();
             }
-            return None;
+            // Answered no: the configuration. No answer: the helper hung in it (killed above) or died in it.
+            return Err(if done { Refusal::Config } else { Refusal::Hung });
         }
-        Some((id, coding))
+        Ok((id, coding))
     }
 }
 
@@ -525,7 +547,7 @@ impl DecodeBackend for HelperBackend {
             return None; // the helper would have nowhere to put the pictures
         }
         let open = EncMsg { a: codec, b: width, c: height, ..EncMsg::new(DEC_MSG_OPEN, 0) };
-        let (id, coding) = self.open_session(open, &[], Some(sink))?;
+        let (id, coding) = self.open_session(open, &[], Some(sink)).ok()?;
         Some(Box::new(HelperDecoder(HelperSession { shared: Arc::clone(&self.shared), id, coding })))
     }
 }
@@ -580,10 +602,37 @@ impl Backend for HelperBackend {
         height: u32,
         config: &EncoderConfig,
     ) -> Option<Box<dyn Session>> {
+        self.open_checked(codec, input, width, height, config).ok()
+    }
+
+    fn open_checked(
+        &self,
+        codec: u32,
+        input: u32,
+        width: u32,
+        height: u32,
+        config: &EncoderConfig,
+    ) -> Result<Box<dyn Session>, Refusal> {
         let open = EncMsg { a: codec, b: width, c: height, ..EncMsg::new(ENC_MSG_OPEN, 0) };
         let payload = EncOpenPayload::new(input, config);
         let (id, coding) = self.open_session(open, payload.as_bytes(), None)?;
-        Some(Box::new(HelperSession { shared: Arc::clone(&self.shared), id, coding }))
+        Ok(Box::new(HelperSession { shared: Arc::clone(&self.shared), id, coding }))
+    }
+
+    /// The media services the last helper found not registered at its start (its HELLO), the likely wait of an open
+    /// that hung in `AMediaCodec_createCodecByName` in takeover (issue #551). None: all there, or none asked.
+    fn refusal_note(&self) -> Option<String> {
+        let (present, checked) = self.shared.lock().services;
+        let missing = missing_media_services(present, checked);
+        if missing.is_empty() {
+            return None;
+        }
+        let why = if present & MEDIA_SVC_RESOURCE_MANAGER == 0 && checked & MEDIA_SVC_RESOURCE_MANAGER != 0 {
+            " (no media.resource_manager: MediaCodec's create waits for it; mediaserver, which registers it, looks stopped)"
+        } else {
+            ""
+        };
+        Some(format!("not registered when the helper started: {}{why}", missing.join(", ")))
     }
 
     /// The helper started at a guest's first virtio-media session (its transport's check at boot), not at the first

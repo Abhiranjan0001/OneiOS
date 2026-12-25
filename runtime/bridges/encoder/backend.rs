@@ -176,6 +176,39 @@ pub trait Session: Send {
     }
 }
 
+/// Why an open was refused ([`Backend::open_checked`]), so a caller knows what it may remember (issue #551: after the
+/// helper's give-up a guest asked again for the same HEVC 96x96 encoder 137 times in 5.6 s, and each open was asked of
+/// the backend and logged again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The encoder answered no to this configuration: the same open is refused again this session.
+    Config,
+    /// The encoder hung in this open, or its helper died in it (the helper was killed): the same open would hang again.
+    Hung,
+    /// Not now (a killed helper not gone yet, no free session, a helper that did not start or took no message): a
+    /// later open may work.
+    Busy,
+    /// No encoder for the rest of this session (the helper hung [`crate::backend_helper::HELPER_HANGS`] times).
+    Off,
+}
+
+impl Refusal {
+    /// The words for a log line.
+    pub fn text(self) -> &'static str {
+        match self {
+            Refusal::Config => "refused the configuration",
+            Refusal::Hung => "hung in the open",
+            Refusal::Busy => "busy",
+            Refusal::Off => "off for this session",
+        }
+    }
+
+    /// Whether the same open gets the same answer for the rest of the session (worth remembering).
+    pub fn lasting(self) -> bool {
+        self != Refusal::Busy
+    }
+}
+
 /// A backend (`br_encoder_backend`).
 pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
@@ -194,6 +227,23 @@ pub trait Backend: Send + Sync {
     ) -> Option<Box<dyn Session>> {
         let _ = config;
         self.open(codec, input, width, height)
+    }
+    /// Like [`Self::open_with_config`], saying why it was refused. Backends that do not override it say
+    /// [`Refusal::Config`] for every refusal.
+    fn open_checked(
+        &self,
+        codec: u32,
+        input: u32,
+        width: u32,
+        height: u32,
+        config: &EncoderConfig,
+    ) -> Result<Box<dyn Session>, Refusal> {
+        self.open_with_config(codec, input, width, height, config).ok_or(Refusal::Config)
+    }
+    /// What a refusal line may add (the helper: the Android media services that were not registered when it started,
+    /// the likely reason its MediaCodec open waited). None: nothing to add.
+    fn refusal_note(&self) -> Option<String> {
+        None
     }
     /// A guest opened a virtio-media session (a vCPU calls it): the backend may get ready for an encoder's open (the
     /// helper backend starts its helper, which loads MediaCodec then). Never waits long.

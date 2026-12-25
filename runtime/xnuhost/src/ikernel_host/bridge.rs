@@ -29,7 +29,7 @@ use super::brightness_link::BrightnessServer;
 use super::bt_link::BtServer;
 use super::camera_link::{CameraServer, SharedCamera};
 use super::carplay_link::{CarPlayConfig, CarPlayServer};
-use super::cell_link::CellLink;
+use super::cell_link::{CellLink, DataOptions};
 use super::childlog::Event;
 use super::codec_link::{CodecConfig, CodecServer};
 use super::control_link::{BridgeState, Bridges, ControlReporter};
@@ -38,7 +38,7 @@ use super::gnss_link::GnssServer;
 use super::haptic::HapticServer;
 use super::kgsl_boost::KgslBoost;
 use super::mic_link::{self, MicLink};
-use super::net_uplink::NetUplink;
+use super::net_uplink::{CellOwner, NetUplink};
 use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
@@ -384,13 +384,25 @@ impl Bridge {
             && !self.paths.baseband_sim
             && !self.paths.baseband_socket.is_empty()
             && !self.paths.scratch.is_empty();
+        let cell_env = std::env::var("ONEIOS_CELL_DATA").ok();
+        let mut data = DataOptions::new(self.paths.baseband_enabled, cell_env.as_deref(), None);
+        let owner = if native_pdn {
+            CellOwner::NativePdn
+        } else if self.paths.cell_iradio && data.enabled {
+            CellOwner::IRadio
+        } else {
+            CellOwner::Legacy
+        };
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
             *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
-                NetUplink::start_with_policy(&self.paths.scratch, root_parent, self.paths.s24_ultra, native_pdn);
+                NetUplink::start_with_policy(&self.paths.scratch, root_parent, self.paths.s24_ultra, owner);
         }
         if self.paths.cell_iradio {
-            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start();
+            // The uplink (just started) replans when the link's own bearer comes up (report 68: cell=[down]).
+            data.notifier =
+                self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(NetUplink::cell_notifier);
+            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start(data);
         }
         let boost = KgslBoost::start(self.paths.gpu_level, self.paths.gpu_anim_hold_ms);
         if let (Some(k), Some(control)) = (&boost, &self.control) {

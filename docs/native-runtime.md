@@ -487,8 +487,11 @@ must reuse the root without extracting the image again.
   across a persistent worker strip pool (`strips.rs`, never single-threaded per frame) into `display::scanout_write`.
   `IDPW` drives `onebridges::brightness` (backlight and touch IC power, restored on exit).
 - **Touch and side keys:** reads `/dev/input/event*` in one `poll` loop without `EVIOCGRAB` (side keys keep reaching
-  One UI's return readers). Multitouch protocol B (`IDTM` + `IDTC`, resynced via `EVIOCGMTSLOTS` after `SYN_DROPPED`)
-  and volume/power buttons (`IDKY`, no autorepeat; power key wakes the touch IC).
+  One UI's return readers). Multitouch protocol B (`IDTM` + `IDTC`, resynced via `EVIOCGMTSLOTS` after `SYN_DROPPED`),
+  and protocol A for a touchscreen without `ABS_MT_SLOT` (contacts ended by `SYN_MT_REPORT`, matched to slots by
+  tracking id, an unlisted contact lifts; HONOR `input_mt_wrapper`, #509), and volume/power buttons (`IDKY`, no
+  autorepeat; power key wakes the touch IC). The selection line names the protocol; the first touch frame sent to iOS
+  and the touch rotation in effect (with Android's `.idc` `touch.orientation`, read only) are logged once.
 - **Motion sensors:** `onebridges::sensors` (SSC over QRTR), forwarding accelerometer, gyro, and magnetometer samples
   (`IDTM` + `IDSN`) only at the intervals iOS requests with `IDSR`. Orientation (`IDSN` sensor 5, UIDeviceOrientation
   1..6) is computed from gravity as iDroid does (60-degree hysteresis) and sent on change whenever iOS asks for it, even
@@ -987,6 +990,20 @@ On signal delivery and sigsuspend, the child-reap flags are read before
 attempting a destructive exchange. A thread only claims a pending request
 when the exchange succeeds. This avoids writing shared cache lines on the
 common empty path. Child exit notification and waitpid semantics are unchanged.
+
+### errno across host signals (2026-12-25)
+
+The host signal handler (`idroid_signal_dispatch`) now puts the interrupted code's
+`errno` back when it returns. System calls are emulated inside the SIGSYS handler,
+and the handler's fault paths (`vm::write_held`, `memobj::on_remote_fault`) wait on
+futexes that leave ETIMEDOUT or EAGAIN behind. A fault that landed between a host
+`stat` and its `errno` read could turn a missing file's ENOENT into EAGAIN.
+Safari's libc++ `std::filesystem` throws on that and aborts (#495, tracker report 79:
+`posix_stat ... Resource temporarily unavailable` for a missing LinguisticData asset bundle).
+`do_stat` also takes `errno` right after the host call, before the device
+stand-ins make system calls of their own. Host tests: a SIGSEGV on a held write
+keeps the caller's ENOENT (it read ETIMEDOUT without the fix), and `stat` of the
+missing asset path answers ENOENT. Not yet phone-booted.
 
 ### Region lookups and Mach message storage (2026-12-15)
 
