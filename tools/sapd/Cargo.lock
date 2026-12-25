@@ -473,6 +473,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bzip2-rs",
+ "cc",
  "flate2",
  "hex",
  "libc",

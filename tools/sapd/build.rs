@@ -51,4 +51,21 @@ fn main() {
     if target.contains("linux") && target.contains("x86_64") {
         println!("cargo:rustc-link-lib=dylib=atomic");
     }
+
+    // The vendored Absinthe/NAC engine (corefp/absinthe_nac.c, MPL-2.0) and the
+    // OneiOS Unicorn vtable shim (corefp/nac_uc_api.c). Both are platform-neutral
+    // C; the shim binds fuxi_uc_api_t to the Unicorn symbols linked above and
+    // provides the platform callbacks (tools/sapd/src/nac.rs). On iOS the
+    // vendored engine is built with the Unicorn headers' exact enum values; on
+    // the host the numeric constants in absinthe_nac.h (Unicorn 2.1.x) are used.
+    println!("cargo:rerun-if-changed=corefp/absinthe_nac.c");
+    println!("cargo:rerun-if-changed=corefp/absinthe_nac.h");
+    println!("cargo:rerun-if-changed=corefp/nac_uc_api.c");
+    cc::Build::new()
+        .file("corefp/absinthe_nac.c")
+        .file("corefp/nac_uc_api.c")
+        .include("corefp")
+        .flag_if_supported("-std=c11")
+        .warnings(true)
+        .compile("oneios_nac");
 }

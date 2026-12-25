@@ -38,9 +38,11 @@
 
 pub mod assets;
 pub mod cpio;
+pub mod engines;
 pub mod httpc;
 pub mod machimage;
 pub mod machine;
+pub mod nac;
 pub mod protocol;
 pub mod service;
 pub mod shims;

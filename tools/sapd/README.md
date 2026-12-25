@@ -2,13 +2,40 @@
 
 The App Store's storefront-signing service, in Rust (OneiOS's port of ipatool v2.7.0's SAP engine;
 docs/sapd.md). On the iOS boot it listens on `127.0.0.1:8099` and signs the App Store / Weather chain's
-requests so the catalog can be browsed without an Apple ID.
+requests so the catalog can be browsed without an Apple ID. The signer is **mandatory and on by default**
+(no opt-in): it always starts, and a missing asset or engine *health-degrades* one engine (reported on
+`/health`, 503 on that engine's sign) rather than taking the service silently off. It never grabs side
+keys, reboots, or touches the way back to One UI.
+
+Two engines run behind the one port:
+
+- **SAP / Mescal** — Apple's x86-64 CoreFP under Unicorn x86-64. `POST /sign` → the App Store
+  `X-Apple-ActionSignature`. This is the original engine.
+- **Absinthe / NAC** — Apple's OS X 10.9 **AOSKit** x86-64 slice under the same Unicorn, driven by
+  `src/nac.rs` with the vendored engine in `corefp/absinthe_nac.c` (MPL-2.0). It runs the live
+  `setup.icloud.com/setup/qualify/{cert,session}` handshake and `POST /nac/sign` (aliases
+  `/absinthe-sign`, `/absinthe`) returns the iCloud NAC signature AuthKit's Anisette v3 / GrandSlam
+  validation-data flow needs. Health: `GET /nac/healthz`, `GET /nac/readyz`, and the unified
+  `GET /health` JSON for both engines.
 
 Build and everything else: `docs/sapd.md`, `oneios-tool build guest sapd`, `scripts/sapd/host-test.sh`.
 The legacy `scripts/sapd/build.sh` entry point only dispatches to the Rust build.
 
-Subcommands: `sapd serve` (the HTTP service, default), `sapd assets fetch DIR` (verify and reuse a complete
-cache of the four pinned Apple files, downloading only when it is absent or invalid).
+Subcommands:
+- `sapd serve` — the HTTP service (default).
+- `sapd assets fetch DIR` — verify/reuse the four pinned CoreFP files (the original default, unchanged).
+- `sapd assets fetch --flavor macos DIR` — also fetch + verify the AOSKit x86-64 NAC slice into
+  `DIR/fp-engines/AOSKit_x86_64.zlib` (byte-range download, SHA-256 pinned).
+- `sapd assets fetch --flavor android DIR` — verify the staged arm64-v8a Apple Music SAP engines
+  (`libCoreFP.so` + `libstoreapi.so`) under `DIR/fp-engines`. The download/extract of those ELFs from the
+  Apple Music APK is the build's job (`oneios-tool build guest sapd --flavor android`, ported to Rust in
+  `build_sapd_android.rs`); sapd verifies what is staged (ELF64 AArch64 + the five SAP exports).
+
+**Engine flavors and `fp-engines`.** The CoreFP/NAC engines load from the first `fp-engines` directory that
+exists: `$ONEIOS_FP_ENGINES`, then `<sapd-home>/fp-engines`, then the phone override
+`/private/var/oneios/fp-engines`, then the shipped fallback `/usr/libexec/oneios-fp-engines`. The **macos**
+flavor is the x86-64 CoreFP + AOSKit slice; the **android** flavor is Apple Music's arm64-v8a
+`libCoreFP.so` + `libstoreapi.so`. `macos` stays the default behaviour.
 
 ### Native takeover DNS
 

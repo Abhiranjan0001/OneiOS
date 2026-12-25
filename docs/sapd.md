@@ -141,12 +141,20 @@ key. Apple's servers still decide what a given signature may buy. Specifically:
 - **Works**: storefront / catalog / Today / Weather browse as content (the reference manifest is hakios's
   "App Store catalog", checked on Darwin 27). The `X-Apple-ActionSignature` header is present and
   authorised.
-- **Not attempted**: app download/install, Apple Music content streaming, playback licenses, any purchase
-  bypass. Those stay **gated by Apple's server-side device recognition** — the same honest line:
+- **Not attempted in sapd**: app download/install, Apple Music content streaming, playback licenses, any
+  purchase bypass. Those stay **gated by Apple's server-side device recognition** — the same honest line:
   Apple's servers accept or refuse the signature. This is the design, not a secret.
 
+**The DRM boundary now that fpdec and the kernel pager exist.** sapd still only *signs* — both the SAP
+(Mescal) engine and the Absinthe (NAC) engine produce the signatures/validation data Apple's software
+would produce on a recognized device. FairPlay *decryption* is a separate concern and lives elsewhere:
+the offline `fpdec` decryptor (in `oneios-anisetted`) and the in-kernel `apple_protect_pager` FairPlay
+driver (hosted XNU). sapd does not decrypt content and does not call those paths; keeping the signer and
+the decryptor apart is deliberate so each stays auditable.
+
 Signing happens on the phone's own Wi-Fi (sapd does the small SAP setup handshake with Apple once, then
-signs from then on). Nothing runs on a host computer.
+signs from then on; the NAC engine does the iCloud qualify handshake and re-establishes its session every
+nine minutes). Nothing runs on a host computer.
 
 ## What it is
 
@@ -171,13 +179,72 @@ update package and verified by size + SHA-256), `xar` + `cpio` (the container re
 verified to match go-macho's lists exactly for CoreFP/CommerceKit/CommerceCore), `unicorn` (the Unicorn C
 API FFI), `machine` + `shims` (the SAP guest: memory regions, scratch, SysV calls, the entry points, and
 the shim services the Apple binaries import), `protocol` (the SAP setup certificate GET + exchange POST),
-`signer`, `service` (the HTTP `/sign` + `/healthz` surface on the loopback).
+`signer`, `service` (the HTTP `/sign` + `/healthz` surface on the loopback, plus the NAC routes and the
+unified `/health`), `nac` (the Absinthe/NAC signer and iCloud handshake over the vendored
+`corefp/absinthe_nac.c`), and `engines` (the engine flavors, the `fp-engines` directory resolution, the
+AOSKit fetch and the Android-engine ELF verification).
 
 One port from [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) (MIT, (c) 2026
 dipa-studio), which builds its own store chain on this crate: `Xar::open_file_at` opens the payload's
 bzip2 stream with a direct mid-payload seek (one ranged request) where read-and-discard would pull every
 skipped byte through the reader. Their hardware-ID override patch is **not** taken: OneiOS's compiled-in
 `SAP_HARDWARE_ID` marker is the identity the working auth chain is bound to.
+
+## Mandatory, on by default
+
+The signer is **mandatory and on by default** — there is no opt-in flag any more. `sapd serve` always
+binds `127.0.0.1:8099` and logs `sapd: mandatory signer active (SAP/Mescal + Absinthe/NAC)`. A missing or
+invalid asset does **not** take the service silently off; it *health-degrades* the affected engine:
+
+- `GET /health` returns one JSON object for both engines, e.g.
+  `{"mandatory":true,"sap":{"ready":true},"nac":{"ready":false,"available":false,"reason":"…"}}`.
+  `available:false` means the engine's asset/engine is missing or invalid (a latched, non-recoverable
+  state for this boot); `ready:false,available:true` means it is still warming (network/handshake).
+- The affected engine's sign returns `503` with the reason; the other engine keeps working.
+- The hosted and native launchd jobs start sapd unconditionally (Stream A's `oneios-fwprep`); the way back
+  to One UI is never affected (no side-key grab, no reboot, no realtime, bind mounts always torn down).
+
+## Absinthe / NAC engine and the engine flavors
+
+A second engine runs behind the same port: the **Absinthe / NAC** signer (`src/nac.rs`), the iCloud
+validation-data counterpart of the SAP signer. It runs Apple's **OS X 10.9 AOSKit x86-64** slice (the
+"whitebox NAC") inside the same Unicorn x86-64, driven by the vendored, platform-neutral C engine
+`tools/sapd/corefp/absinthe_nac.c` (MPL-2.0, vendored from UniXNU/AppleAuthStore@ceacc01) through the
+OneiOS Unicorn vtable shim `tools/sapd/corefp/nac_uc_api.c`. The handshake is live against
+`setup.icloud.com/setup/qualify/{cert,session}` (NACInit → base64 request in `X-MMe-Nas-Session` →
+`session-info` → NACKeyEstablishment), with the session re-established every nine minutes.
+
+HTTP surface added for it (loopback only): `POST /nac/sign` (aliases `/absinthe-sign`, `/absinthe`),
+`GET /nac/healthz`, `GET /nac/readyz`, and the unified `GET /health`.
+
+**Engine flavors.** Two flavors of the Apple FairPlay/SAP engine are supported, selected by what is staged
+in the `fp-engines` directory:
+
+| Flavor | Engine files | Arch | NAC whitebox |
+|---|---|---|---|
+| **macos** (default) | `CoreFP` + `CommerceKit` + `CommerceCore` + `CoreFP.icxs` (OS X 10.9) | x86-64 | `AOSKit_x86_64.zlib` |
+| **android** | `libCoreFP.so` + `libstoreapi.so` (Apple Music APK, arm64-v8a) | aarch64 | (n/a) |
+
+`macos` is the default behaviour and is unchanged for the four CoreFP files. `fp-engines` is resolved from
+the first directory that exists: `$ONEIOS_FP_ENGINES`, then `<sapd-home>/fp-engines`, then the phone
+override `/private/var/oneios/fp-engines`, then the shipped fallback `/usr/libexec/oneios-fp-engines`.
+
+**Fetching the engine assets (no Python).** The AOSKit slice is fetched by sapd's own verified byte-range +
+XAR/cpio/bzip2 readers; the Apple Music arm64-v8a ELFs are fetched + extracted + verified by the Rust build
+module `tools/oneios-tool/crates/oneios-tool/src/build_sapd_android.rs` (the replacement for the retired
+`fetch-fp-engines.py` / `extract-fp-engines.py` / `fetch-aoskit.py`). Neither the APK nor any Apple file is
+committed. Commands:
+
+```sh
+sapd assets fetch DIR                    # the four CoreFP files only (original default, unchanged)
+sapd assets fetch --flavor macos DIR     # + the AOSKit x86-64 NAC slice (DIR/fp-engines/AOSKit_x86_64.zlib)
+sapd assets fetch --flavor android DIR   # verify the staged arm64-v8a engines (ELF64 AArch64 + 5 SAP exports)
+oneios-tool build guest sapd --flavor android   # download + extract + stage the arm64-v8a engines
+```
+
+The AOSKit slice is SHA-256-pinned (`src/nac.rs` `AOSKIT_SHA256`); `libstoreapi.so` must export the five
+required SAP symbols (`src/engines.rs` `REQUIRED_SAP_SYMBOLS`); both ELFs must be ELF64 little-endian
+AArch64. sapd verifies whatever it loads before mapping it.
 
 ## Memory during warm-up
 
