@@ -2370,7 +2370,7 @@ fn protected_daemon(path: &[u8]) -> bool {
         Some(slash) => &path[slash + 1..],
         None => path,
     };
-    const kCore: [&[u8]; 43] = [
+    const kCore: [&[u8]; 53] = [
         b"launchd",
         b"SpringBoard",
         b"backboardd",
@@ -2414,6 +2414,19 @@ fn protected_daemon(path: &[u8]) -> bool {
         b"idroid-dns",
         b"cameracaptured",
         b"ikernel-gpsd",
+        // Apple ID sign-in and App Store installs: jetsam took akd, accountsd, amsaccountsd, appstored and storekitd
+        // 127 times in two Tab S9 sessions (2026-12-25), each time in the middle of a sign-in or a purchase
+        // ("Couldn't communicate with a helper application"). An iPad keeps them out of jetsam's early bands.
+        b"akd",
+        b"accountsd",
+        b"appleaccountd",
+        b"amsaccountsd",
+        b"appstored",
+        b"storekitd",
+        b"itunesstored",
+        b"installd",
+        b"fairplayd.A2",
+        b"adid",
     ];
     for &k in &kCore {
         if base == k {
@@ -2663,6 +2676,13 @@ const TABLET_WEBKIT: [&[u8]; 4] = [
     b"/System/Library/ExtensionKit/Extensions/WebContentEnhancedSecurityExtension.appex/com.apple.WebKit.WebContent.EnhancedSecurity",
 ];
 
+// Severe pressure skips the growing wait between kills of one program only for a memory hog. A small daemon that
+// launchd starts again freed nothing the last time: killing it every 20 s cost the X710 kswapd at 110% and 498 kills
+// (locationd, searchd, geod, sharingd six times each) while Safari held 743 MB (2026-12-25).
+fn skips_backoff(severe: bool, private_kb: c_long) -> bool {
+    severe && private_kb >= kHogKb
+}
+
 // Keep active widget hosts out of the first round of tablet cleanup. At 10-11%
 // available the X710 was killing eight extensions at once, then relaunching them.
 fn shed_budget(pct: c_long, tablet: bool) -> usize {
@@ -2858,7 +2878,7 @@ fn shed_under_pressure() {
                     continue;
                 }
                 let key = ShedHistory::key(cbuf(&v.path).to_bytes());
-                if history.pass(key, now, severe, reserve_at_risk) != Some(fallback) {
+                if history.pass(key, now, skips_backoff(severe, v.private_kb), reserve_at_risk) != Some(fallback) {
                     continue;
                 }
                 // The task can have gained foreground priority or exec'd a new
@@ -5434,6 +5454,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn severe_pressure_keeps_backing_off_from_a_relaunching_daemon() {
+        let mut history = ShedHistory::new();
+        let k = ShedHistory::key(b"/usr/libexec/locationd");
+        let now = 1_000_000_000;
+        // Killed, relaunched and killed again 20 s later: the next wait is 40 s.
+        history.record(k, now);
+        history.record(k, now + kCooldownNs);
+        let back = now + kCooldownNs + kCooldownNs * 3 / 2;
+        // A 40 MB daemon keeps its wait even under severe pressure; a WebContent hog does not.
+        assert_eq!(history.pass(k, back, skips_backoff(true, 40 * 1024), false), None);
+        assert_eq!(history.pass(k, back, skips_backoff(true, 700 * 1024), false), Some(false));
+        assert!(!skips_backoff(false, 700 * 1024));
+    }
+
+    #[test]
     fn mac_keeps_the_wallpaper_and_interactive_extensions_attached() {
         for bundle in ["Wallpaper", "WallpaperImageExtension", "WallpaperAerialsExtension", "PrivacySettings"] {
             let path = format!("/System/Library/ExtensionKit/Extensions/{bundle}.appex/{bundle}");
@@ -6056,6 +6091,16 @@ pub(crate) mod tests {
         assert!(protected_daemon(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
         assert!(protected_daemon(b"/usr/libexec/containermanagerd"));
         assert!(!protected_daemon(b"/usr/libexec/some-other-daemon"));
+        for store in [
+            b"/System/Library/PrivateFrameworks/AuthKit.framework/akd".as_slice(),
+            b"/System/Library/Frameworks/Accounts.framework/accountsd",
+            b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
+            b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
+            b"/System/Library/Frameworks/StoreKit.framework/Support/storekitd",
+        ] {
+            assert!(protected_daemon(store));
+            assert_eq!(pressure_tier_for(store, true, true, false), None);
+        }
 
         assert_eq!(parse_meminfo_kb(b"MemTotal:       11738624 kB\n", b"MemTotal:"), Some(11738624));
         assert_eq!(parse_meminfo_kb(b"MemAvailable:    4123456 kB\n", b"MemAvailable:"), Some(4123456));

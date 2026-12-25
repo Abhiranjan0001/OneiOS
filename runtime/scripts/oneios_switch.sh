@@ -1230,7 +1230,15 @@ takeover_memory() {
     rm -f "$CTL/base/swappiness"
     v=$(takeover_conf takeover-swappiness)
     sw_from="takeover-swappiness=$v"
-    if [ -z "$v" ] && [ "${ONEIOS_ENGINE:-${ENGINE:-xnu}}" = ikernel ]; then
+    if [ -z "$v" ] && [ "${ONEIOS_ENGINE:-${ENGINE:-xnu}}" = ikernel ] && [ "${P_MODEL:-}" = SM-X710 ] &&
+        [ "$(takeover_conf ikernel-ram-lock)" != 0 ]; then
+        # Tab S9: iKernel pins iOS's anonymous memory (ikernel-ram-lock, on by default), so swap can only take One
+        # UI's idle memory. Zero swappiness there left reclaim nothing but the file cache: kswapd at 110% CPU
+        # re-reading iOS's shared cache (465 MB of file pages, 178 M refaults) while 7.7 GB of zram sat empty
+        # (2026-12-25, Safari). One UI's own value stays.
+        echo "Android takeover: vm.swappiness kept at $(cat "$P/sys/vm/swappiness" 2>/dev/null || echo -) (iOS's memory is pinned: ikernel-ram-lock)"
+        return 0
+    elif [ -z "$v" ] && [ "${ONEIOS_ENGINE:-${ENGINE:-xnu}}" = ikernel ]; then
         # Zero-swap default for engine=ikernel: prevents Samsung's aggressive default vm.swappiness (130-160) from
         # swapping iOS/ikernel anonymous pages to zram (especially on kernels where cgroup v2 memory.swap.max is not
         # exposed). Explicit takeover-swappiness=keep or takeover-swappiness=N in xnuhost.conf always wins, and

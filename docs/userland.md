@@ -1484,6 +1484,23 @@ Tab S9 (2026-12-25), after boot at the lock screen: locking everything first pin
 available (22 jetsam kills, One UI's page cache at 250 MB, `low file detected`); with file maps unlocked, 1.79 GB
 pinned, 2.03 GB available, no jetsam kills, swap out 0 KiB/s.
 
+With iOS's memory pinned, the switch no longer applies iKernel's zero-swappiness default on the Tab S9
+(`oneios_switch.sh` `takeover_memory`, SM-X710 with `ikernel-ram-lock` not 0): One UI's own value (130) stays, so
+reclaim swaps One UI's idle memory instead of dropping iOS's library pages. With swappiness 0 and Safari open
+(2026-12-25) kswapd ran at 110% CPU, 465 MB of file pages were left and the kernel refaulted 62,000 pages a second
+while 7.7 GB of zram sat empty. `takeover-swappiness=N` still overrides it.
+
+Two jetsam changes from the same session (498 kills in one boot):
+
+- Under severe pressure (under 6% available) the growing wait between kills of one program (20 s, doubling to
+  640 s for a program that keeps coming back) is skipped only for a process holding at least 256 MB private
+  (`skips_backoff`). Before, every relaunching daemon (locationd, searchd, geod, sharingd: six kills each) was
+  killed again every 20 s, and each relaunch cost more than it freed.
+- The Apple ID and App Store chain is never shed: `akd`, `accountsd`, `appleaccountd`, `amsaccountsd`,
+  `appstored`, `storekitd`, `itunesstored`, `installd`, `fairplayd.A2`, `adid` (`protected_daemon`). Jetsam had taken
+  them 127 times in two sessions, in the middle of sign-ins and of an App Store purchase (`Couldn't communicate with
+  a helper application`).
+
 S24 Ultra Boot 32 recorded `SIGKILL requested by guest pid 26 (runningboardd)
 namespace 20 code 0x3e9` at 318038.334 and 318051.501 for the two Passbook
 widget instances (PIDs 127 and 158). This identifies the watchdog but does
