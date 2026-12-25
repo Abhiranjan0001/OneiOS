@@ -814,7 +814,8 @@ What limits it after 0040 (2026-12-24, the Tab S9, V2 only):
   each second waiting for the compositor's GPU writes; a present (the host's copy) takes up to 12-17 ms. CoreAnimation
   has two framebuffers and no retire fence on its swaps, so SwapBegin's pacing keeps it from drawing ahead while a
   swap is queued. Patch 0043 can set CA's `CA_FORCE_TRIPLE_BUFFERED_LATENCY`, but CA kept two framebuffers and drags
-  ran no faster (r0050), so it is opt-in.
+  ran no faster (r0050), so it was opt-in; since 2026-12-26 it is on by default with the V2 compositor (see "Triple
+  buffering is on by default" below).
 - Patch 0044: the heavy first pass of a CoreAnimation frame (6-8 full-screen draws without framebuffer fetch, 2.1-4.8 ms
   in sysmem) was meant to get the same timed GMEM promotion. Frames 2.8-7.4 ms of GPU time; drags still 78-80 fps
   (r0051). Since 0041 the compositor's GPU time per frame fell from 8-9 ms to 3-7 ms with drags staying at about
@@ -1267,3 +1268,31 @@ trail.
   114/118/114 fps and flings 120, landscape drags 110/118/116 and flings 120/116/114; 0 errors, 0 refusals, 0 GPU
   faults. p60's landscape flings (78/34/47, 5-11 frames each) did not repeat in p60b: noise of the scripted fling.
   The landscape Today View's full-screen blur, drawn into reused 32 MiB textures, draws clean.
+
+### Triple buffering is on by default (2026-12-26, booted on the Tab S9)
+
+- xnuhost now gives iOS `NM_V2_CA_TRIPLE_BUFFER=1` (V2 patch 0043, CoreAnimation's
+  `CA_FORCE_TRIPLE_BUFFERED_LATENCY`) whenever `ikernel-native-adreno` and `ikernel-native-adreno-compositor` are on
+  and `ikernel-native-metal-env` does not name it (`default_ca_triple_buffer`,
+  `runtime/xnuhost/src/ikernel_host/options.rs`; test `the_v2_compositor_gets_triple_buffering_unless_turned_off`).
+  Off switch: `ikernel-native-metal-env=NM_V2_CA_TRIPLE_BUFFER=0`.
+- Why now: on the v0.1.117 runtime (iPadOS 24C69, p60 add-on) the GPU ran at 719 MHz but only 24-75 % busy during
+  Notification Centre drags, and backboardd's Metal work was 1.5 ms of a 33.9 ms frame (the V2 CPU profile,
+  `/tmp/nm_cpuprof_trigger_PID`): frames waited on the two framebuffers, not on the GPU. Since patches 0059/0060 cut
+  the compositor's buffer churn, a third framebuffer lets it draw ahead.
+- A/B on the tablet, each boot measured after the first frame (the portrait bench, then two 2 s Notification Centre
+  drags; busy seconds only):
+
+  | Boot | Portrait bench busy fps | >20 ms gaps | NC drag busy fps |
+  |---|---|---|---|
+  | baseline | 91.3 | 91 | 70.3 |
+  | baseline, again | 62.6 | 305 | 45.7 |
+  | `NATIVE_METAL_SCHEDULED_PRESENT=1` | 73.4 | 137 | 81.8 |
+  | `NM_V2_CA_TRIPLE_BUFFER=1` | 92.4 | 85 | 81.9 |
+  | `NM_V2_CA_TRIPLE_BUFFER=1`, again | 85.9 | 144 | 98.9 |
+
+  Scheduled present (off by default on A740 for ring-preemption safety) sped up the compositor but not the bench, and
+  stays off.
+- Found on the way: V2's `CAWindowServerDisplay` begin/finishExternalUpdate hooks never fired on 24C69 (`ws_frames=0`,
+  `finishCalls=0`, `WS_SUBMIT async=0 inline=92`), so the window server's mid-frame submits stay on its main thread
+  (about 0.9 ms a frame). Not fixed yet.

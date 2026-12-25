@@ -88,6 +88,19 @@ pub fn default_panel_ubwc(s: &Settings) -> Option<&'static str> {
     (s.native_adreno && s.native_adreno_compositor && !named).then_some(PANEL_UBWC_ON)
 }
 
+/// NativeMetal V2 as the compositor has CoreAnimation keep three framebuffers (V2 patch 0043 sets
+/// CA_FORCE_TRIPLE_BUFFERED_LATENCY from it), so backboardd renders the next frame while the GPU and the panel still
+/// hold two. Booted on the Tab S9 2026-12-26 (iPadOS 24C69, v0.1.117 runtime), two boots each: the Notification Centre
+/// drag 70.3/45.7 -> 81.9/98.9 busy fps, the portrait bench 91.3/62.6 -> 92.4/85.9. On by default with the compositor;
+/// `ikernel-native-metal-env=NM_V2_CA_TRIPLE_BUFFER=0` turns it off.
+pub const CA_TRIPLE_BUFFER_ON: &str = "NM_V2_CA_TRIPLE_BUFFER=1";
+
+/// The triple-buffering `--guest-env` entry, unless V2 is not the compositor or the env setting names it.
+pub fn default_ca_triple_buffer(s: &Settings) -> Option<&'static str> {
+    let named = s.native_metal_env.split(',').any(|e| e.starts_with("NM_V2_CA_TRIPLE_BUFFER="));
+    (s.native_adreno && s.native_adreno_compositor && !named).then_some(CA_TRIPLE_BUFFER_ON)
+}
+
 /// macOS WindowServer / CoreAnimation rendering environment passed via `ikernel --guest-env`
 /// (matching iDroid `Gpu.java:740-753`; omits iOS-only `CA_DISABLE_PRECOMPILED_PIPELINES`,
 /// `CA_DISABLE_COMPRESSED_CG_IMAGES`, and `CA_VIBRANT_CLAMP_LIMIT`).
@@ -1044,7 +1057,7 @@ pub fn argv_for_guest_display_with_engine_and_balanced(
             a.push(entry.to_owned());
         }
     }
-    if let Some(kv) = default_panel_ubwc(s) {
+    for kv in [default_panel_ubwc(s), default_ca_triple_buffer(s)].into_iter().flatten() {
         a.push("--guest-env".into());
         a.push(kv.into());
     }
@@ -1157,6 +1170,26 @@ mod tests {
         assert!(argv(&s, panel, true).windows(2).any(|w| w == ["--guest-env", "NM_V2_PANEL_UBWC=0"]));
         s.set("ikernel-native-metal-env", "CA_VIBRANT_CLAMP_LIMIT=1").unwrap();
         assert!(on(&s), "other entries keep it on");
+    }
+
+    #[test]
+    fn the_v2_compositor_gets_triple_buffering_unless_turned_off() {
+        let panel = Panel { width: 1600, height: 2560, hz: 120 };
+        let on = |s: &Settings| argv(s, panel, true).windows(2).any(|w| w == ["--guest-env", CA_TRIPLE_BUFFER_ON]);
+        let mut s = Settings { program: DEFAULT_PROGRAM.to_owned(), ..Default::default() };
+        assert!(!on(&s), "not without NativeAdreno");
+        s.set("ikernel-native-adreno", "1").unwrap();
+        assert!(!on(&s), "apps alone: backboardd is not on V2");
+        s.set("ikernel-native-adreno-compositor", "1").unwrap();
+        assert!(on(&s), "on by default with the V2 compositor");
+        assert!(argv(&s, panel, true).windows(2).any(|w| w == ["--guest-env", PANEL_UBWC_ON]), "beside the UBWC one");
+        assert_eq!(argv(&s, panel, true).last().map(String::as_str), Some(DEFAULT_PROGRAM), "the program stays last");
+        s.set("ikernel-native-metal-env", "NM_V2_CA_TRIPLE_BUFFER=0").unwrap();
+        assert!(!on(&s), "the off switch");
+        assert!(argv(&s, panel, true).windows(2).any(|w| w == ["--guest-env", "NM_V2_CA_TRIPLE_BUFFER=0"]));
+        assert!(argv(&s, panel, true).windows(2).any(|w| w == ["--guest-env", PANEL_UBWC_ON]), "UBWC stays on");
+        s.set("ikernel-native-metal-env", "NM_V2_PANEL_UBWC=0").unwrap();
+        assert!(on(&s), "turning UBWC off keeps triple buffering");
     }
 
     #[test]
