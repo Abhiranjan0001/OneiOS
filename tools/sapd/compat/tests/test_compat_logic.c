@@ -292,6 +292,12 @@ static void test_type_matching(void)
     assert(oneios_type_matches_c("INT", "Q") == 1);
     assert(oneios_type_matches_c("INT", "@") == 0);
 
+    /* Void return: `v`, or `Vv` (`oneway void` on XPC protocol methods). */
+    assert(oneios_type_matches_c("v", "v") == 1);
+    assert(oneios_type_matches_c("v", "Vv") == 1);
+    assert(oneios_type_matches_c("v", "@") == 0);
+    assert(oneios_type_matches_c("v", NULL) == 0);
+
     /* Everything else is the encoding itself, byte for byte. */
     assert(oneios_type_matches_c(":", ":") == 1);
     assert(oneios_type_matches_c("^@", "^@") == 1);

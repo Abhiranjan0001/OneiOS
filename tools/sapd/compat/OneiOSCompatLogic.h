@@ -285,7 +285,8 @@ static inline int oneios_type_is_integer_c(const char *type)
  *   "INT"   any integer encoding (above);
  *   "@"     an object: `@`, or a block `@?`. A completion handler is declared `@?`, and a hook that takes
  *           an `id` parameter passes the block through unchanged, so both are the same hook;
- *   else    the encoding itself, byte for byte (`:` for a selector, `^@` for an `NSError **`, `v`, `d`, `q`).
+ *   "v"     void: `v`, or `Vv` (`oneway void`, used on XPC protocol methods such as AKAnisetteProvisioningService);
+ *   else    the encoding itself, byte for byte (`:` for a selector, `^@` for an `NSError **`, `d`, `q`).
  * A NULL `actual` (the runtime gave no type) never matches. */
 static inline int oneios_type_matches_c(const char *expected, const char *actual)
 {
@@ -297,6 +298,8 @@ static inline int oneios_type_matches_c(const char *expected, const char *actual
         return oneios_type_is_integer_c(actual);
     if (!strcmp(expected, "@"))
         return !strcmp(actual, "@") || !strcmp(actual, "@?");
+    if (!strcmp(expected, "v"))
+        return !strcmp(actual, "v") || !strcmp(actual, "Vv");
     return !strcmp(expected, actual);
 }
 
