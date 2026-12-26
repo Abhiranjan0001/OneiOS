@@ -141,6 +141,42 @@ static inline int oneios_location_is_target_process_c(const char *progname)
     return progname != NULL && strcmp(progname, "locationd") == 0;
 }
 
+/* NSURLComponents supplies a lowercased percentEncodedHost. Never accept an escaped
+ * delimiter, a lookalike suffix, an empty label or a non-default TLS port. */
+static inline int oneios_icloud_signing_target_c(const char *scheme, const char *host, long long port,
+                                                int has_userinfo_or_fragment)
+{
+    if (!scheme || strcmp(scheme, "https") || !host || port != 443 || has_userinfo_or_fragment)
+        return 0;
+    size_t len = strlen(host);
+    if (!len || len > 253)
+        return 0;
+    for (const char *label = host;;) {
+        if (!strcmp(label, "icloud.com") || !strcmp(label, "icloud.com.cn"))
+            return 1;
+        const char *end = strchr(label, '.');
+        if (!end || end == label || end - label > 63 || *label == '-' || end[-1] == '-')
+            return 0;
+        for (const char *c = label; c < end; ++c) {
+            if ((*c < 'a' || *c > 'z') && (*c < '0' || *c > '9') && *c != '-')
+                return 0;
+        }
+        label = end + 1;
+    }
+}
+
+/* Validate the byte count too. A JSON string may contain an embedded NUL. */
+static inline int oneios_icloud_field_c(const char *value, size_t bytes)
+{
+    if (!value || !bytes || bytes > 1024)
+        return 0;
+    for (size_t i = 0; i < bytes; ++i) {
+        if ((unsigned char)value[i] < 0x20 || (unsigned char)value[i] > 0x7e)
+            return 0;
+    }
+    return value[0] != ' ' && value[bytes - 1] != ' ';
+}
+
 /* --- Store sign-in and download decisions (from ios-redfin libmescal.m) --- */
 
 /* True for the *.itunes.apple.com store endpoints (strict suffix, as in redfin: the bare
@@ -285,8 +321,7 @@ static inline int oneios_type_is_integer_c(const char *type)
  *   "INT"   any integer encoding (above);
  *   "@"     an object: `@`, or a block `@?`. A completion handler is declared `@?`, and a hook that takes
  *           an `id` parameter passes the block through unchanged, so both are the same hook;
- *   "v"     void: `v`, or `Vv` (`oneway void`, used on XPC protocol methods such as AKAnisetteProvisioningService);
- *   else    the encoding itself, byte for byte (`:` for a selector, `^@` for an `NSError **`, `d`, `q`).
+ *   else    the encoding itself, byte for byte (`:` for a selector, `^@` for an `NSError **`, `v`, `d`, `q`).
  * A NULL `actual` (the runtime gave no type) never matches. */
 static inline int oneios_type_matches_c(const char *expected, const char *actual)
 {
@@ -296,10 +331,10 @@ static inline int oneios_type_matches_c(const char *expected, const char *actual
         return oneios_type_is_bool_c(actual);
     if (!strcmp(expected, "INT"))
         return oneios_type_is_integer_c(actual);
-    if (!strcmp(expected, "@"))
-        return !strcmp(actual, "@") || !strcmp(actual, "@?");
     if (!strcmp(expected, "v"))
         return !strcmp(actual, "v") || !strcmp(actual, "Vv");
+    if (!strcmp(expected, "@"))
+        return !strcmp(actual, "@") || !strcmp(actual, "@?");
     return !strcmp(expected, actual);
 }
 
