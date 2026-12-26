@@ -475,7 +475,11 @@ listens on `127.0.0.1:8099` (loopback only) and answers `POST /sign`, so storefr
 Weather browse as content **without an Apple ID**. It is a OneiOS-native port (Rust, `tools/sapd`, built
 by `scripts/sapd/build.sh` into `out/sapd`) of ipatool v2.7.0's SAP engine; hakios's `inject_mescal.m` /
 `inject_store.c` (built from a pinned hakios commit) hook the AMS Mescal classes in the store/AMS
-daemons and delegate signing to sapd, falling back to the phone's own path when sapd is absent.
+daemons and delegate signing to sapd, falling back to the phone's own path when sapd is absent. In a native iKernel
+session `mescal_client` (`runtime/ikernel/src/proc.rs`) picks the programs by their exact path. `accountsd` is one of
+them because App Store sign-in is signed inside it (`auth.itunes.apple.com/auth/v1/native`); iOS 27.3 (`24C69`) has it
+at `Accounts.framework/accountsd`, without `Support/`, so runtime 0.1.120 left it out and the request went unsigned
+(`Failed to add Mescal headers`, `AMSErrorDomain` 12).
 
 - `oneios-tool build image ... --patch-sapd out/sapd`
   stages it from local materials: a `oneios-init` service
@@ -664,10 +668,6 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   refused once with its encoding logged, never force-patched. Config: `ONEIOS_ANISETTE_URL` (default
   `http://127.0.0.1:6969`); Type-2 store AMD (`X-Apple-AMD`/`-M`, injected into `+[AMSAnisette
   _headersForRequest:account:type:]` for `type == 2`) from `ONEIOS_AMD_URL` (default `<base>/store`).
-- **Native App Store sign-in.** In `accountsd`, the [Store account route](sapd.md#native-app-store-sign-in)
-  covers both asynchronous `AMSURLSession` task creators on iOS 27.3 and older data task calls.
-  Account requests keep Apple's headers and completion handlers. Only the exact native sign-in POST
-  can change path. `ONEIOS_APPLEID_SIGNIN_COMPAT=0` disables that change.
 - **iCloud web sign-in.** The [AppleAuthStore callback fix](https://github.com/UniXNU/AppleAuthStore/pull/10)
   applies to `AKAppleIDServerResourceLoadDelegate signRequest:withCompletionHandler:`. The delegate receives
   a block taking `BOOL` and `NSError *`. The shim forwards both values on the original queue and leaves a
@@ -677,6 +677,14 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   I/O, saves no one-time tokens and never sends the private provider key names. The sign-in rollback
   `ONEIOS_APPLEID_SIGNIN_COMPAT=0` disables this hook. Host tests cover URL scope, header values and the
   block argument encoding. The arm64e library was built and checked against iOS 27 stubs, not phone-booted.
+- **The store's machines (`OneiOSStoreMachine.mm`, GPL-3.0-or-later, from `tiann/iauth`).** The store knows a machine per
+  device (type 2, `X-Apple-AMD`) and one per account (type 1, `X-Apple-MD`). When it does not know one, it answers with
+  an action: provision (`SP`), sync (`SM`) or erase (`RP`). iOS runs those in CoreADI, which cannot finish a provisioning
+  here, and only the type-2 headers came from the provider. In the store processes and the sign-in daemons, both kinds of
+  headers and the two CoreADI steps of `-[AMSAnisetteProvisionTask performProvisioning]` now go to the provider
+  (`/md`, `/store`, `/start`, `/finish`, `/erase`); iOS still sends the request between them. An erase is done at most
+  every 15 s per type. Proof lines, in sapd's log: `store machine: type 1 start, provider 200, ok 1` and `store machine:
+  type 1 finish, Apple's answer complete 1, provider 200`. Built, not phone-booted.
 - **Loopback-only by default.** A configured Anisette/AMD URL that is not `http://127.0.0.1:<port>` or
   `http://localhost:<port>` is refused (the shim logs it and does nothing) unless `ONEIOS_ANISETTE_ALLOW_REMOTE=1` is
   set; even then a remote request never runs on the main thread.
@@ -696,6 +704,60 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   present; `ONEIOS_FP_DEAD_XPC=1`/`=0` forces it on/off. `tools/sapd/fairplay_serve.c` uses the same IOResources-first
   tri-state, so a transient IOKit miss at `fairplayd` startup no longer sends it into the fast-fail loop (it passes
   through with the 15 s exit-fallback armed) and a genuinely absent kext still fast-fails.
+- **One machine per sign-in request (`OneiOSGsaIdentity.mm`).** The one-time password belongs to the machine the provider
+  provisioned (its client info, device id and local user hash, returned as `X-Redwood-GSA-*` and `X-Apple-I-MD-LU`).
+  Without this, AuthKit sent that password beside the iPhone's own description, which Apple's server can refuse with
+  `ec -22410` (`AKAuthenticationServerError`, shown in Settings as an unknown error). The hooks on
+  `-[AIASSession requestWithURL:data:clientInfo:...]` (the SRP requests: headers and the body's `cpd`) and on
+  `-[NSMutableURLRequest ak_add...]` (the sign-in web pages) replace the description, only for `gsa.apple.com`,
+  `gsas.apple.com` and `idmsa.apple.com` (`oneios_is_gsa_host_c`); App Store requests keep iOS's own headers. Proof line,
+  from akd: `OneiOSGsaIdentity: sign-in request uses the provider's machine (cpd=1)`. Adapted from
+  `UniXNU/AppleAuthStore`. A provider that does not return `X-Redwood-GSA-*` leaves the requests unchanged. On an
+  SM-S928B (native iKernel, iOS 27.3 `24C69`, 2026-12-26) the password and the two-factor code were accepted.
+- **The iCloud token exchange (`OneiOSICloudSignIn.mm`).** After the code, AppleAccount trades the sign-in token for an
+  iCloud one at `setup.icloud.com/setup/signin/v2/login`. In the same session that request got HTTP 400, twice, and
+  Settings showed "could not communicate with the server": it described the iPhone although the token belongs to the
+  provider's machine, and its NAC signature had failed (`Failed to initialize context: -42184`). The hooks on
+  `-[AARequest urlRequest]`, its two login subclasses and `-[AAURLSessionContext URLSession:task:
+  getAppleIDHeadersForResponse:completionHandler:]` describe the provider's machine, only for `setup.icloud.com` and
+  `pNN-setup.icloud.com` (`oneios_is_icloud_setup_host_c`); the ones on `_additionalAbsintheHeadersForData:...` and
+  `-[AAAbsintheSigner signatureForData:completion:]` take the signature from sapd (`POST /nac/sign`), and leave the
+  header out when sapd has none. Proof lines, from Preferences: `OneiOSSignIn: iCloud token exchange:
+  AALoginAccountRequest names the provider's machine 1, serial 1` and `OneiOSICloudSignIn: NAC <n> bytes -> sapd <n>
+  bytes`. On the same phone, later that day, the machine and the signature were there (`NAC 676 bytes -> sapd 1205
+  bytes`) and the answer changed to HTTP 409, `ICLOUD_UNSUPPORTED_DEVICE` in Settings. sapd had signed with the OS X
+  10.9 AOSKit engine, the only one `sapd kit-fetch` installed; `tiann/iauth`
+  gets HTTP 200 for this request with the arm64 AppleAccount engine, so `kit-fetch` now installs that one too
+  (docs/sapd.md). The next boot signed with it (`NAC 676 bytes -> sapd 1077 bytes`) and still got the 409: sapd's
+  handshake for that engine named the other engine's machine. It no longer does, and the answer on the next boot was
+  the same 409.
+- **The machine's serial number.** Each of those requests still named two machines: iOS 27.3's
+  `-[AAURLSessionContext _additionalHeadersForRequest:withFlowID:completion:]` adds `X-Apple-I-SRL-NO` with this
+  phone's own serial (12 characters, `/private/var/db/idroid/device-identity`), while the NAC signature is made with
+  the serial derived for the provisioned machine (10 characters). sapd now serves the serial its engine signs with
+  (`GET /identity`), `oneios_gsa_identity_headers` carries it, and the hooks above replace the phone's: always on the
+  iCloud requests, and on AuthKit's (`-[NSMutableURLRequest ak_addDeviceSerialNumberHeader]`, the SRP headers and
+  `cpd`) where iOS sends one. Whether that is what the 409 was about is [U]: the shims are built, not phone-booted. Proof
+  line: `iCloud token exchange: iOS's own serial 1, replaced 1`.
+- **iCloud's terms page.** An account with new terms gets HTTP 409 `MOBILEME_TERMS_OF_SERVICE_UPDATE` for the token
+  exchange, and Settings opens Apple's page for them. On the SM-S928B (iOS 27.3 `24C69`, 2026-12-26) that page got HTTP
+  401 twice and stayed on its spinner. AppleAccountUI loads it in a session whose context is AuthKit's
+  `AKAppleIDSession`, not `AAURLSessionContext`, so its headers still described the phone. `-[AKAppleIDSession
+  URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]` is hooked too now, for iCloud's setup hosts
+  only. Accepting the terms stays with the user. Proof line: `iCloud page: first request 0, headers 1, provider's machine
+  1` with no `iCloud page: answered 401` after it. On the phone the page opened and the terms were accepted (SM-S928B,
+  iOS 27.3 `24C69`, 2026-12-26). To reproduce the fault: sign in from Settings with an account that has never opened
+  iCloud, enter the password and the code, and wait on the terms page.
+- **Still refused: an account without iCloud.** With the terms accepted, the same account's next token request got HTTP
+  409 `ICLOUD_UNSUPPORTED_DEVICE`. It had only been used on iCloud.com, and others report this code as "Cannot create
+  another iCloud account with this device", so Apple may only refuse to create the iCloud account from here (a guess). An
+  account that already has iCloud from an Apple device is not tested yet.
+- **Apple's answers (`OneiOSSignInAnswer.mm`).** iOS logs them as `<private>`, and the last seconds of its log are lost
+  when the session is stopped right after a failed sign-in. Both sign-ins now leave their steps and the answer in
+  sapd's log too, which stays readable from One UI (`/private/var/tmp/oneios-sapd.log`, lines `note: iCloud token
+  exchange: ...` and `note: store sign-in: ...`): `HTTP <n> bytes=<n> reason=<code> nac=<code> keys=[...] codes=[...]
+  error=<domain/code < ...>`. Only the names of the body's keys and its error codes are written
+  (`oneios_answer_code_is_loggable_c`), never another value.
 - **Keychain downgrade roster.** The `akpu`->`cku` keychain downgrade (4c, the passcode-free guest) now also covers
   `cdpd`, `cloudd` and `apsd` (keychain-only role, no store/bag/FairPlay work), matching the vendored
   `rw_proc_needs_kc_compat` roster.
@@ -721,7 +783,10 @@ bridges there: OneiOS's ABI-checked method replacement and the on-device Anisett
 On by default in the auth daemons, `cdpd`, `mobileactivationd`, `identityservicesd` and the Settings sign-out UI
 (`oneios_appleid_wants_signin_compat_c`); `ONEIOS_APPLEID_SIGNIN_COMPAT=0` turns them off. Every hook is
 class-gated (a no-op where the framework is absent) and goes through `oneios_replace_method` (refused-and-logged
-once on an unexpected ABI, never force-patched):
+once on an unexpected ABI, never force-patched). The check accepts a `V` (`oneway`) qualifier in front of the
+method's return type, since it does not change the calling convention: iOS 27.3 declares
+`refreshBAADeviceTokenWithCompletion:` (`Vv24@0:8@?16`) and
+`shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:` that way, and both were refused before:
 
 - **Sign-in retry limits (opt-in)** ([iAuth #6](https://github.com/tiann/iauth/pull/6)). **Off by default**
   (`ONEIOS_APPLEID_SIGNIN_RETRY_LIMIT=1` enables them): pacing Anisette erase/sync completions by 1–16 s and

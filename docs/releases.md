@@ -1270,7 +1270,7 @@ MIT with `fpdec` MPL-2.0 (from `UniXNU/AppleAuthStore@ceacc01`) and links `apple
 3.6.2 (Apache-2.0 OR GPL-2.0-or-later); the hakios inject sources are MIT for hakios's own work and APSL-2.0
 where they extend XNU; the compatibility shims under `tools/sapd/compat` are BSD-2-Clause-Patent with MIT AuthKit
 Anisette / FairPlay guards from `UniXNU/AppleAuthStore@ceacc01` and GPL-3.0-or-later iOS 27 sign-in/sign-out hooks
-in `OneiOSSignInCompat.mm` from `tiann/iauth@88c16e9`. `xnuhost` also links the shared BSD-2-Clause-Patent AWDL core,
+in `OneiOSSignInCompat.mm` and store machine hooks in `OneiOSStoreMachine.mm` from `tiann/iauth@88c16e9`. `xnuhost` also links the shared BSD-2-Clause-Patent AWDL core,
 whose attribution and license are in the runtime archive's `NOTICE`. `oneios-init` and `oneios-oslog` are
 OneiOS's `userland/helpers` (MIT).
 

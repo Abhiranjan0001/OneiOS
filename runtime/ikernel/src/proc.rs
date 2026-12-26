@@ -909,6 +909,8 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         | b"/Applications/Weather.app/Extensions/WeatherWidget.appex/WeatherWidget"
         | b"/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace"
         | b"/Applications/Music.app/Music"
+        // iOS 27.3 (24C69) has accountsd at the framework's root; App Store sign-in is signed inside it.
+        | b"/System/Library/Frameworks/Accounts.framework/accountsd"
         | b"/System/Library/Frameworks/Accounts.framework/Support/accountsd"
         | b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored"
         | b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd"
@@ -5545,6 +5547,7 @@ pub(crate) mod tests {
         // Store + Apple ID daemons get colon-joined Mescal + AppleID shims, and the opt-in store-download env.
         for path in [
             b"/Applications/AppStore.app/AppStore".as_slice(),
+            b"/System/Library/Frameworks/Accounts.framework/accountsd",
             b"/System/Library/Frameworks/Accounts.framework/Support/accountsd",
             b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
             b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",

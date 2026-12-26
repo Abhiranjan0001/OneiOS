@@ -202,10 +202,6 @@ the same day on fix/audio-volume-rt, section 2 "Audio" above).
 
 ### Apple sign-in updates (2026-12-26)
 
-- [AppleAuthStore's native account route](https://github.com/UniXNU/AppleAuthStore/blob/6721554e9f47249c95f2895f1f7b8e636168aee5/compat/AppleAuthStoreCompat.mm#L6037-L6088)
-  (MIT file) is shared by the Apple ID shim's older and asynchronous AMS request handlers.
-  The [OneiOS implementation](sapd.md#native-app-store-sign-in) keeps the headers supplied by AMS
-  and limits routing to the same HTTPS origin. Host-tested only.
 - [AppleAuthStore #10](https://github.com/UniXNU/AppleAuthStore/pull/10)
   ([`6721554`](https://github.com/UniXNU/AppleAuthStore/commit/6721554e9f47249c95f2895f1f7b8e636168aee5),
   MIT file). The OneiOS adaptation in `OneiOSAppleID.mm` preserves the two-argument AuthKit callback and

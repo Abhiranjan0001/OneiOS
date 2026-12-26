@@ -27,6 +27,13 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    and `oneios-tool sapd native --runtime` stages it alongside CoreFP. The runtime can supply missing
    compatibility libraries and start `oneios-anisetted` even before a kit is installed, unless disabled.
    `oneios-tool image patches` flags a stale `sapd-kit` lacking `oneios-anisetted`
+   then the arm64 `AppleAccount_26A434` beside it (as `sapd nac-fetch` does, about 55 MB of ranged reads). sapd
+   prefers the second one; when it cannot be fetched the command says so and keeps the kit with AOSKit alone.
+   and `oneios-tool sapd native --runtime` stages it alongside CoreFP. If an existing phone's staged `sapd-kit` or
+   image add-on predates `oneios-anisetted` (or has no `sapd-kit` yet, unless explicitly disabled),
+   `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted` and compat shims
+   from the staged runtime's `gpuaddon` so Apple ID works on the first boot after a runtime update without
+   rebuilding the image, while `oneios-tool image patches` flags any stale `sapd-kit` lacking `oneios-anisetted`
    or `AOSKit_x86_64` as `missing` so the OneOS app atomically refreshes it via `sapd-kit <dir> replace`.
    Native `ikernel` injects `liboneios-appleid.dylib` across the full hosted `0124` + `0136` auth, iCloud,
    StoreKit, and `installd` daemon allowlist (host-tested only, #574).
@@ -78,26 +85,10 @@ OneOS 0.5.243, runtime 0.1.121 and native iOS 27.3 (24C69) describes a working c
 and a failed sign-in. The session shows the staged kit mounted and injection requested for
 `akd` and `accountsd`. It contains no sign-in error chain. The cause on that phone is unconfirmed.
 
-In 0.1.121 the older Apple Media Services task handlers applied the download User-Agent to native
-sign-in. The two asynchronous task creation methods on 24C69 could skip those handlers entirely.
-The Apple ID shim now handles both forms, with and without a signpost ID. In `accountsd` it uses
-[AppleAuthStore's account route](https://github.com/UniXNU/AppleAuthStore/blob/6721554e9f47249c95f2895f1f7b8e636168aee5/compat/AppleAuthStoreCompat.mm#L6037-L6088)
-for an exact HTTPS POST to `auth.itunes.apple.com/auth/v1/native` on port 443 when the Anisette
-provider is configured. It changes only the path on a copy to `/auth/v1/native/fast`. The original
-query, headers, cookies, body or stream, activity and both completion handlers stay with AMS.
-Apple handles the sign-in challenge and result. A nested task creation cannot append `/fast` again.
-
-`ONEIOS_APPLEID_SIGNIN_COMPAT=0` leaves the original path in use. The download User-Agent and
-purchase body parser never apply to the authentication host, even with this override.
-The first routed request in each process logs `OneiOSAppleID: accountsd routed native Store sign-in`
-without account data. That line confirms dispatch only. Confirm success with the Store account
-state after any two-factor challenge.
-
-Host checks matched the two method signatures in 24C69 and exercised the task handlers with
-mock requests and callbacks, including failure delivery. A local replay using the 0.1.121
-image add-on selected the rebuilt library from the updated runtime with and without a staged
-kit. The Darwin fixture in `tools/sapd/compat/tests/test_store_auth.mm` was syntax-checked
-against the iOS SDK. No live account or device was used.
+For one day `accountsd` sent this sign-in to `/auth/v1/native/fast` (AppleAuthStore's route, host-tested only). On a
+Galaxy S24 Ultra (SM-S928B, iOS 27.3 `24C69`, 2026-12-26) Apple's front door dropped requests to that address with empty
+301, 204, 429 and 503 answers, and took the same account at iOS's own address, `/auth/v1/native`, from a request that
+names Apple Configurator. The Apple ID shim's list below has the details.
 
 ### Account lookups after a Store request
 
@@ -286,10 +277,17 @@ validation-data counterpart of the SAP signer. It runs Apple's **OS X 10.9 AOSKi
 `tools/sapd/corefp/absinthe_nac.c` (MPL-2.0, vendored from UniXNU/AppleAuthStore@ceacc01) through the
 OneiOS Unicorn vtable shim `tools/sapd/corefp/nac_uc_api.c`. The handshake is live against
 `setup.icloud.com/setup/qualify/{cert,session}` (NACInit → base64 request in `X-MMe-Nas-Session` →
-`session-info` → NACKeyEstablishment), with the session re-established every nine minutes.
+`session-info` → NACKeyEstablishment), with the session re-established every nine minutes. The x86-64 engine's
+handshake names its machine in `X-MMe-Client-Info` (`NAC_CLIENT_INFO`, a MacBookPro13,3); the arm64 engine's sends
+no such header, as in `tiann/iauth`, because its session request already carries a Mac14,2.
 
 HTTP surface added for it (loopback only): `POST /nac/sign` (aliases `/absinthe-sign`, `/absinthe`),
-`GET /nac/healthz`, `GET /nac/readyz`, and the unified `GET /health`.
+`GET /nac/healthz`, `GET /nac/readyz`, and the unified `GET /health`. `GET /identity` answers
+`{"serial":...,"store_guid":...}`: the serial of the provisioned machine the engine signs for and the provider's store
+GUID (404 before provisioning), so that the sign-in shims describe the same machine (docs/userland.md 4e). The engine is
+rebuilt before a signature when the provider has provisioned another machine since. `POST /note` writes the body to
+sapd's log as one `note: ...` line (printable ASCII, 600 characters at most); the sign-in shims record Apple's answers
+with it.
 
 **Engine flavors.** Two flavors of the Apple FairPlay/SAP engine are supported, selected by what is staged
 in the `fp-engines` directory:
@@ -556,6 +554,65 @@ the remaining hooks of the same activator from being installed, and the activato
   - In `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore`: hooks `ISAMSBagShim` (`arrayForKey:` and
     `_bagValueForKey:valueType:`) to return a frozen `AMSBagValue` with the 11 `absinthe-requests` rules from
     `tools/sapd/compat/AbsintheBag.h` whenever the key is missing or an `AMSFailingBagValue`.
+  - In those and `accountsd`: the store sign-in goes to iOS's own address, `POST auth.itunes.apple.com/auth/v1/native`,
+    as Apple Configurator 2.21 with the store machine's headers, as `ipatool` 2.8.3 signs in (its issue 642). Phone-proven
+    on SM-S928B, iOS 27.3 `24C69`, 2026-12-26: the account was signed in to the App Store. Proof lines in sapd's log:
+    `store sign-in: sent as Configurator (store machine 1, store GUID 1)`, then `store sign-in: HTTP 200` with `bytes`
+    above 0 and `passwordToken` among the names. `ONEIOS_STORE_UA` overrides the user agent. The hook is on
+    `-[AMSURLSession createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:
+    requestCompletionHandler:]`, which every task of 27.3 goes through; the `dataTaskWithRequest:...` methods only wrap it.
+    An earlier way, `/auth/v1/native/fast/` as the Mac App Store, was dropped by Apple's front door on the same phone
+    (empty 301, 204, 429 and 503 answers) and is gone.
+  - Apple's front door can drop a sign-in without looking at the account: an empty 200 or 204, a redirect, 403, 404, 429
+    or 5xx, for which AppleMediaServices logs `Environment: (null)`. iOS then goes back to the choice of sign-in method
+    without a message. Such an answer is followed by up to two more requests, each after 30 s, or 50 s for a 429
+    (`oneios_store_signin_repeat_delay_c`); any other answer by none. `accountsd` makes its URL sessions without HTTP/3,
+    as the clients that work do (`OneiOSStoreSignIn.mm`). Proof line: `store sign-in: sent again in 30 s`.
+  - iOS signs in again for each store request that is answered with 401. When the store did not take the session, that was
+    29 accepted sign-ins in 80 s (same phone and day), then HTTP 429. After four accepted sign-ins in
+    120 s `accountsd` sends no more (`oneios_store_signin_allowed_c`); the next one gets
+    `NSURLErrorResourceUnavailable`. The limit was phone-booted while it still counted sign-ins that Apple's front door had
+    dropped, and then held one back right after a purchase; that it counts accepted ones only is host-tested. Proof line
+    in sapd's log: `store sign-in: not sent, 4 accepted in the last 120 s already`.
+  - What uses the session names the same client as the sign-in: purchases, `pd`, `entitlements` and `ts.itunes.apple.com`.
+    When the sign-in was Configurator's and the purchase the Mac App Store's, `buyProduct` answered
+    `MZCommerce.ASN.MissingPasswordToken` (2070) and `pd` 401 (same phone and day). An app's purchase also goes to
+    `MZFinance.woa/wa/buyProduct`, as `ipatool` sends it, instead of `MZBuy.woa`. That the client was the cause is the
+    likely reading, not proven: the log of that boot does not show whether the token was sent. With
+    one client `pd` answers 200 and the purchase of a free app `status=0` (phone-booted, same phone and day).
+    AppleMediaServices compresses a purchase before our hook sees it and, on 27.3, reads the answer in
+    `-[AMSURLProtocolHandler decodeMutableData:task:completionHandler:]`; both are handled.
+  - After such a purchase the shim asks for the download itself (`volumeStoreDownloadProduct`). On 27.3 the task is made
+    after the hooked method returned, so it did not know which app was bought (`STDQ ... adamId=(null)` in iOS's log) and
+    sent nothing; the hook now also takes the task from the creation handler. The download is host-tested, not
+    phone-booted. Proof lines in sapd's log: `store purchase: sent to /WebObjects/MZFinance.woa/wa/buyProduct (token 1,
+    account 1, cookies 1, store machine 1, GUID 1)`, then `store purchase: HTTP 200` with
+    `status=0` and `store download: HTTP 200` with `songList` among the names. To reproduce the fault: sign in to the App Store, tap Get on a free
+    app and give the password; the button keeps turning.
+  - An app the account already has (the cloud button) is asked for at `buylite.itunes.apple.com/buy/v1/confirmBuy` on 27.3,
+    as iOS's own client. The store answered each time with `MZCommerce.ASN.Redownload.BadPasswordToken`, and iOS showed
+    "Sign-In Required" over and over (same phone and day). That request now becomes the same
+    `volumeStoreDownloadProduct` as after a purchase, on the account's server (`itspod` in its cookies). Phone-booted
+    (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): TestFlight was downloaded and installed. iOS cannot open it: the app is
+    encrypted by Apple and the iKernel loader refuses it (`cryptid=1`). Proof lines in sapd's log: `store download: sent to`, then `store download: HTTP 200` with `songList`.
+    To reproduce the fault: tap Get on a free app, give the password, then tap the cloud.
+  - The answer with HTTP 200 was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
+    `buy.itunes.apple.com/.../convertWizard`. The Mac user agent went out on that request too, so Apple sent the Mac's
+    page (`finance-app.itunes.apple.com/account/convert`, which iOS's bag leaves out of `commerce-ui-urls`) and the Mac's
+    storefront (`,13`), and the App Store logged `Unhandled page url` and went back to Today. The account pages
+    (`convertWizard`, `signupWizard`) now keep iOS's own user agent (`oneios_store_is_account_wizard_c`), and a `,13`
+    storefront (and Configurator's `,34`) is turned back into iOS's `,29` as `,32` already was. Host-tested, not phone-booted. To reproduce the
+    fault: sign in to the App Store with an account never used in the store, and tap Review.
+  - In the same processes a purchase does not wait for a reverse push, which held each `buyProduct` back for 36 s
+    (SM-S928B, iOS 27.3 `24C69`): `-[AMSURLRequestProperties reversePushType]` answers 1, which
+    `-[AMSURLSession shouldEnableReversePushForTask:]` reads as "disabled by caller". The 0 it answered before means "not
+    said". The `reversePushSamplingPercentageForTask:` hook is only installed where that method returns a number.
+    Phone-booted on the same phone; proof line in iOS's log: `Reverse push disabled by caller`.
+  - In the same processes `+[AMSDevice deviceGUID]` and `uniqueDeviceId` answer the provider's store GUID, 12 hex digits
+    as on a Mac, instead of this phone's identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's
+    body names it, and the purchases after it have to name the same one. Without a provisioned machine iOS's own answer
+    stays. Proof line: `OneiOSStoreGuid: the store GUID is the provisioned machine's`.
+    Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): `store GUID 1` in the sign-in's proof line.
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`); when 0118 is present, `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` is kept native
     so real `fairplayd.H2` flows are untouched (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0`).
@@ -664,7 +721,8 @@ addon).** Verified live on the phone:
   3. Keep synchronous hooks (`signData:bag:error:`, `AMSMescalFairPlay signData:error:`) on
      `pthread_mutex_t` + `pthread_cond_timedwait` (no Mach trap 38, denied by `Autobox`) with a bounded 20 s
      timeout and direct error return instead of falling back to broken in-process FairPlay SAP crypto.
-  4. Hook lazy-loaded `AppleMediaServices` and fix ARC ownership/parameter typing on
+  4. Hook lazy-loaded `AppleMediaServices` (`MESCAL_LATE_ARM`: from objc's load-image callback, since dyld's comes
+     before the classes are registered and left `accountsd` "watching nothing") and fix ARC ownership/parameter typing on
      `-[AMSMescalFairPlay initWithMescalType:logKey:error:]` (`NSInteger` + `ns_consumed` / `ns_returns_retained`).
 - `tools/sapd/src/service.rs` builds `Signer::new()` outside the state mutex (coalescing concurrent `/sign`
   callers onto a `Condvar` while keeping `/healthz` and `/readyz` non-blocking, returning `503 Service

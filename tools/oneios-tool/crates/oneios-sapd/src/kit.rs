@@ -39,8 +39,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::{
-    ACTIVATION_DYLIB, AOSKIT_REL, AOSKIT_SHA256, APPLEID_DYLIB, ASSET_NAMES, FAIRPLAY_DYLIB, LOCATION_DYLIB,
-    MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON, STORE_DYLIB,
+    nac_fetch, ACTIVATION_DYLIB, AOSKIT_REL, AOSKIT_SHA256, APPLEID_DYLIB, APPLE_ACCOUNT_REL, ASSET_NAMES,
+    FAIRPLAY_DYLIB, LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON, STORE_DYLIB,
 };
 
 /// The repository the kit is published on.
@@ -291,9 +291,30 @@ impl Placed {
 
 // ------------------------------------------------------------------------------------------------- the run
 
-/// The whole command: the kit into `opts.out`, Apple's four files beside it. `DIR` is left empty when this fails.
+/// The whole command: the kit into `opts.out`, Apple's files beside it. `DIR` is left empty when this fails.
 pub fn run(io: &dyn KitIo, opts: &Opts) -> Result<Outcome> {
-    run_with_apple(io, opts, &ASSETS, &APPLE_SOURCE)
+    let mut outcome = run_with_apple(io, opts, &ASSETS, &APPLE_SOURCE)?;
+    if let Outcome::Placed(placed) = &mut outcome {
+        match fetch_apple_account(&opts.out) {
+            Ok(file) => placed.push(file),
+            // sapd falls back to AOSKit, so the rest of the kit is still worth installing.
+            Err(e) => eprintln!("sapd kit-fetch: no arm64 AppleAccount, iCloud sign-in will be refused: {e:#}"),
+        }
+    }
+    Ok(outcome)
+}
+
+/// The arm64 `AppleAccount` NAC engine beside AOSKit. sapd prefers it: iCloud's sign-in answers AOSKit's
+/// signature with `ICLOUD_UNSUPPORTED_DEVICE`.
+fn fetch_apple_account(dir: &Path) -> Result<Placed> {
+    let dest = dir.join(APPLE_ACCOUNT_REL);
+    let out = dest.parent().ok_or_else(|| anyhow!("{} has no parent", dest.display()))?.to_path_buf();
+    nac_fetch::fetch(&nac_fetch::Opts { out, ipsw: None, key_cache: None })?;
+    Ok(Placed {
+        path: APPLE_ACCOUNT_REL.to_owned(),
+        sha256: nac_fetch::APPLE_ACCOUNT_SHA256.to_owned(),
+        bytes: nac_fetch::APPLE_ACCOUNT_SIZE,
+    })
 }
 
 /// [`run`] with the assets and the package they are taken from given (the tests' own pins).

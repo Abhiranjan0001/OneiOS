@@ -5180,7 +5180,10 @@ oneios-tool sapd kit-fetch --out DIR [--release TAG]
                                             #  NOTICE; the zstd stream is read with ruzstd, so the phone needs no zstd
                                             #  program), then fetches Apple's four pinned SAP files from Apple's OS X 10.9
                                             #  update package into DIR/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/
-                                            #  and checks each one's size and SHA-256. DIR must be absent or empty and
+                                            #  and checks each one's size and SHA-256, and the two NAC engines into
+                                            #  DIR/sapd-home/fp-engines/ (AOSKit_x86_64, and AppleAccount_26A434 as
+                                            #  sapd nac-fetch does; without the second it warns and goes on).
+                                            #  DIR must be absent or empty and
                                             #  nothing outside it is written. One `@@KIT file: PATH SHA256 BYTES` line per
                                             #  file, then `@@KIT placed: N files`; `@@KIT none: WHY` (exit 0, nothing
                                             #  written) when no kit release is published; `@@KIT error: WHY` (exit 1); exit 3

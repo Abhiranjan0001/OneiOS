@@ -17,7 +17,7 @@ boot-arg `oneios-anisette=0` (which stops the binary being staged), and
 | --- | --- | --- |
 | `oneios_anisetted.mm` | MIT | `anisetted/unixnu_anisetted.mm`, adapted for OneiOS |
 | `anisetted_http.h` | MIT | `anisetted/anisetted_http.h`, adapted |
-| `auth_native.h` | MIT | Native account request matching from the same header, shared with the Apple ID shim |
+| `auth_native.h` | MIT | Native account request matching from the same header |
 | `fpdec.c`, `fpdec.h` | MPL-2.0 | `anisetted/fpdec.c` / `.h` (offline FairPlay decryptor) |
 | `apple-auth-store-v1-md.patch` | (applies to apple-auth, MIT) | kept verbatim; applied to the pinned apple-auth checkout at build time |
 | `com.oneios.anisetted.plist` | MIT | `anisetted/org.unixnu.anisetted.plist`, adapted |
