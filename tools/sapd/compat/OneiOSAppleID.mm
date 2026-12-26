@@ -3110,7 +3110,7 @@ extern "C" xpc_connection_t oneios_orig_xpc_create_mach(const char *name, dispat
     __asm__("_xpc_connection_create_mach_service");
 
 static xpc_connection_t oneios_xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq,
-                                                                  uint64_t flags)
+                                                                  uint64_t flags) XPC_RETURNS_RETAINED
 {
     if (name != NULL && strncmp(name, "com.apple.fairplayd", 19) == 0 &&
         (flags & XPC_CONNECTION_MACH_SERVICE_LISTENER) == 0 && oneios_fp_guard_is_armed()) {
