@@ -1675,6 +1675,12 @@ to a missing still input. The [camera provider](../userland/ikernel-camera/still
 limits the still sink's source dictionary to the recognized inputs, leaving
 the preview graph and unknown configurations unchanged.
 
+The reverse occurs on the S22 Ultra. The coordinator has a telephoto output only
+when the device has a telephoto stream and the session's sources include it, but
+`isBravoVariant` alone makes the sink join that output, and `cameracaptured`
+aborts with `Output can't be nil`. Where the two disagree, the provider hides the
+telephoto stream from that one sink while it is built.
+
 On SM-S928B, Boot 48 enumerated the four rear lenses and front camera.
 The earlier `Input can't be nil` abort did not recur in the captured attempt.
 The preview connection from `BWDockKitNode` to `BWPreviewStitcherNode`

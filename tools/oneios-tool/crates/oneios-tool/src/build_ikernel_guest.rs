@@ -5780,6 +5780,12 @@ int main(void) {
   assert(oneios_still_port_mask(7, STILL_WIDE, STILL_TELE) == (STILL_WIDE | STILL_TELE));
   assert(oneios_still_port_mask(7, STILL_ULTRA, 0) == STILL_ULTRA);
   assert(oneios_still_port_mask(7, STILL_TELE, 0) == STILL_TELE);
+  // A device with a tele stream whose sources leave it out builds a single-stream sink.
+  assert(oneios_still_lacks_tele(true, true, false));
+  assert(oneios_still_lacks_tele(true, false, false));
+  assert(!oneios_still_lacks_tele(true, true, true));
+  assert(!oneios_still_lacks_tele(false, true, false));
+  assert(!oneios_still_lacks_tele(false, false, false));
   for (unsigned mask = 1; mask <= 7; ++mask) {
     assert(oneios_still_port_mask(mask, 0, 0) == mask);
     for (unsigned base = 1; base <= 4; base *= 2) {
