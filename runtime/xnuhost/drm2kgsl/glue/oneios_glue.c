@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include "virgl_context.h"
@@ -18,6 +19,7 @@
 #include "virgl_util.h"
 #include "drm_hw.h"
 #include "drm2kgsl/drm2kgsl_renderer.h"
+#include "drm2kgsl/msm_kgsl.h"
 #include "oneios_drm2kgsl.h"
 #include "oneios_gpu_policy.h"
 #include "oneios_glue.h"
@@ -88,6 +90,23 @@ int oneios_d2k_probe(int fd, void *capset, size_t max, struct oneios_d2k_caps *c
   if (max < sizeof c) return -EINVAL;
   int r = drm2kgsl_renderer_probe(fd, &c);       // keeps its own descriptor for the VBO
   if (r) return r < 0 ? r : -r;
+  // Turnip matches the Adreno 730 by its exact chip ID (0x07030001); the probe clears the patch byte. Keep the raw
+  // value for that chip only, as the KGSL-SVM path does (gpu3d_kgsl_svm/uapi.rs). Any failure leaves the probe's value.
+  {
+    struct kgsl_devinfo di;
+    struct kgsl_device_getproperty gp;
+    memset(&di, 0, sizeof di);
+    memset(&gp, 0, sizeof gp);
+    gp.type = KGSL_PROP_DEVICE_INFO;
+    gp.value = &di;
+    gp.sizebytes = sizeof di;
+    if (ioctl(fd, IOCTL_KGSL_DEVICE_GETPROPERTY, &gp) == 0 && di.chip_id == 0x07030001u &&
+        c.u.msm.chip_id != di.chip_id) {
+      line(1, "drm2kgsl: chip id 0x%llx -> 0x%x (exact, as Turnip's table lists it)",
+           (unsigned long long)c.u.msm.chip_id, di.chip_id);
+      c.u.msm.chip_id = di.chip_id;
+    }
+  }
   memcpy(capset, &c, sizeof c);
   *caps = (struct oneios_d2k_caps){ .chip_id = c.u.msm.chip_id, .gpu_id = c.u.msm.gpu_id, .va_start = c.u.msm.va_start,
                                     .va_size = c.u.msm.va_size, .priorities = c.u.msm.priorities };

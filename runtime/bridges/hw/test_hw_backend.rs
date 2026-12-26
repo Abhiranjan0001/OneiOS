@@ -122,6 +122,9 @@ fn host_device() {
                     || v.starts_with("ONEIOS_THERMAL_SOC_SAMPLES=")
                     || v.starts_with("ONEIOS_THERMAL_SKIN=")
                     || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
+                    || v.starts_with("ONEIOS_AUDIO_MMAP=")
+                    || v.starts_with("METAL2VULKAN_")
+                    || v.starts_with("ONEIOS_HAPTIC_LEVEL_MAX=")
                     || v.starts_with("ONEIOS_CAMERA_RAW=")
                     || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
                     || v.starts_with("ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=")
@@ -197,7 +200,7 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe, galaxy-s24-exynos, pixel-6-pro"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-s22-ultra, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe, galaxy-s24-exynos, pixel-6-pro"
     );
     for (model, dev, soc, want) in [
         ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
@@ -262,7 +265,11 @@ fn host_device() {
         ("a35-model-only", "SM-A356B", "", "", "", "Samsung", "unknown"),
         ("s22-plus", "SM-S906U1", "g0q", "taro", "SM8450", "QTI", "galaxy-s22-plus"),
         ("s22-plus-exynos", "SM-S906B", "g0s", "s5e9925", "s5e9925", "Samsung", "unknown"),
-        ("s22-other-device", "SM-S908U", "b0q", "taro", "SM8450", "QTI", "unknown"),
+        ("s22-ultra", "SM-S908U1", "b0q", "taro", "SM8450", "QTI", "galaxy-s22-ultra"),
+        ("s22-ultra-carrier", "SM-S908U", "b0q", "taro", "SM8450", "QTI", "galaxy-s22-ultra"),
+        ("s22-ultra-exynos", "SM-S908B", "b0s", "s5e9925", "s5e9925", "Samsung", "unknown"),
+        ("s22-ultra-wrong-device", "SM-S908U1", "g0q", "taro", "SM8450", "QTI", "unknown"),
+        ("s22-other-device", "SM-S901U", "r0q", "taro", "SM8450", "QTI", "unknown"),
         ("s22-only-platform", "", "", "taro", "", "", "unknown"),
         ("s23", "SM-S911B", "dm1q", "kalama", "SM8550", "QTI", "galaxy-s23"),
         ("s23-plat", "", "", "kalama", "", "", "galaxy-s23"),

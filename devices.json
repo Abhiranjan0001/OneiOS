@@ -313,6 +313,30 @@
     },
     {
       "devices": [
+        "b0q"
+      ],
+      "images": [
+        "24C69",
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S22 Ultra (SM-S908, SM8450)",
+      "models": [
+        "SM-S908"
+      ],
+      "name": "galaxy-s22-ultra",
+      "note": "The Snapdragon Galaxy S22 Ultra (SM-S908 / b0q / SM8450) has an experimental profile. Measured on SM-S908U1: 1440x3088@120 panel, 5.10 kernel, ~12 GB RAM. Takeover boots on SM-S908U1.",
+      "platforms": [
+        "taro"
+      ],
+      "socs": [
+        "SM8450"
+      ],
+      "takeover": true,
+      "tested": false
+    },
+    {
+      "devices": [
         "a35x"
       ],
       "images": [

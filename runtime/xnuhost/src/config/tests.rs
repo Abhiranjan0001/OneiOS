@@ -2399,7 +2399,9 @@ fn session_mode() {
                 | "galaxy-s26"
                 | "galaxy-s23"
         );
-        assert_eq!(e.takeover, want_takeover, "{}", e.name);
+        // Tested on SM-S908U1, but opt-in: the row allows takeover and does not default to it.
+        let opt_in = e.name == "galaxy-s22-ultra";
+        assert_eq!(e.takeover, want_takeover || opt_in, "{}", e.name);
         assert_eq!(e.config.contains(&"session-mode=takeover"), want_takeover, "{}", e.name);
     }
 

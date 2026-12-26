@@ -458,7 +458,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // A SoC or platform is a fallback only when the Android phone identity is incomplete.
-static TABLE: [HostDevice; 24] = [
+static TABLE: [HostDevice; 25] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -1046,6 +1046,34 @@ static TABLE: [HostDevice; 24] = [
         env: NONE,
         takeover: false,
     },
+
+    // Galaxy S22 Ultra (Snapdragon 8 Gen 1 / SM8450). Measured 2026-12-15 on SM-S908U1 / b0q.
+    // Kernel 5.10.236 non-GKI (no /dev/udmabuf), Adreno 730, 1440x3088@120 panel, ~12 GB RAM.
+    // Same SoC/platform family as galaxy-s22-plus; exact match required so the Ultra does not
+    // inherit the Plus 1080p panel or the broad SM8450 fallback. Takeover verified on SM-S908U1.
+    HostDevice {
+        name: "galaxy-s22-ultra",
+        label: "Galaxy S22 Ultra (SM-S908, SM8450)",
+        models: &["SM-S908"],
+        devices: &["b0q"],
+        socs: &["SM8450"],
+        platforms: &["taro"],
+        // Boot args the S24 Ultra row already runs (SM8650, same guest userland and Metal plug-in): kept render pipeline states and a
+        // background replay of them (prewarm), async binary-archive compile, malloc reclaim for backboardd and SpringBoard, the icon
+        // cache generation and page fault-around. cpufreq-classes (0x3c8 is SM8650's cluster map) and the sensor switches stay out.
+        // An explicit boot-args-add in xnuhost.conf wins per word. In use on SM-S908U1; their effect there is not measured.
+        // METAL2VULKAN_*: docs/gpu.md "In-place colour reads and texture tests on Turnip". Together 6 to 8% less GPU time per
+        // heavy job on SM-S908U1 (2026-12-20, 1440x3088, the previous translator base).
+        config: &[
+            "panel-fallback=1440x3088@120",
+            "gpu=auto",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-fault-around=8",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1", "ONEIOS_AUDIO_MMAP=off", "ONEIOS_HAPTIC_LEVEL_MAX=160", "METAL2VULKAN_PLAIN_TEXTURES=1", "METAL2VULKAN_FETCH_ONCE=1", "METAL2VULKAN_RASTER_ORDER=all"],
+        takeover: true,
+    },
     HostDevice {
         name: "galaxy-a35",
         label: "Galaxy A35 5G (SM-A356B, Exynos 1380)",
@@ -1439,9 +1467,9 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    // Do not apply this unverified port to other SM8450 phones or the Exynos S22+.
+    // The S22+ and S22 Ultra rows need the exact model, board and SoC: not other SM8450 phones, not the Exynos models.
     if let Some(e) = TABLE.iter().find(|e| {
-        e.name == "galaxy-s22-plus"
+        matches!(e.name, "galaxy-s22-plus" | "galaxy-s22-ultra")
             && e.models.iter().any(|m| f.model.starts_with(m))
             && any_case(e.devices, &f.device)
             && any_case(e.socs, &f.soc_model)
@@ -1469,9 +1497,12 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
     let candidates = || {
-        TABLE
-            .iter()
-            .filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"))
+        TABLE.iter().filter(|e| {
+            !matches!(
+                e.name,
+                "galaxy-s22-plus" | "galaxy-s22-ultra" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"
+            )
+        })
     };
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
