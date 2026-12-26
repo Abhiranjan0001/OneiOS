@@ -835,6 +835,10 @@ mod ffi {
                 }
                 Ok(()) => {}
             }
+            if !crate::core::system_server_running() {
+                // cameraserver (kept up with takeover-stops=) cannot ask system_server for the CAMERA permission.
+                cam_log!("ndk: {}", crate::android::register_permission_checker_stub());
+            }
             if self.manager.is_null() {
                 // SAFETY: a plain NDK constructor.
                 self.manager = unsafe { ACameraManager_create() };

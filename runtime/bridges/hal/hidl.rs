@@ -388,6 +388,20 @@ impl<'a> HidlReader<'a> {
         Some(unsafe { std::slice::from_raw_parts(child.buffer as *const u8, size as usize) })
     }
 
+    /// The next buffer object's bytes (a struct, a fixed array, or what a hidl_string or hidl_vec embeds).
+    pub fn buffer(&mut self) -> Option<&'a [u8]> {
+        let o = BufferObject::parse(self.next_object(BUFFER_OBJECT)?);
+        if o.kind != TYPE_PTR || (o.buffer == 0 && o.length != 0) {
+            self.bad = true;
+            return None;
+        }
+        if o.length == 0 {
+            return Some(&[]);
+        }
+        // SAFETY: a buffer of o.length bytes the parcel carries (HidlReader::new's contract).
+        Some(unsafe { std::slice::from_raw_parts(o.buffer as *const u8, o.length as usize) })
+    }
+
     /// The next strong binder: a handle, or None for a null or local object (bad when there is none).
     pub fn handle(&mut self) -> Option<u32> {
         let o = super::aidl::FlatObject::parse(self.next_object(FLAT_OBJECT)?);

@@ -75,7 +75,36 @@ fn finish(p: &mut impl Parcel, end: i32) -> Option<()> {
     (p.position() <= end && p.set_position(end)).then_some(())
 }
 
-pub(super) struct ResultQueue {
+/// One grantor's checks: bounds, the cursors' alignment and size, no overlap with an earlier one.
+fn check_grant(
+    i: usize,
+    fd: usize,
+    offset: usize,
+    extent: usize,
+    grants: &mut Vec<Grant>,
+    lengths: &mut [usize; 2],
+) -> Option<()> {
+    let last = offset.checked_add(extent)?;
+    if last > MAX_MAPPING
+        || extent == 0
+        || match i {
+            0 | 1 => offset % 8 != 0 || extent != 8,
+            3 => offset % 4 != 0 || extent != 4,
+            _ => false,
+        }
+    {
+        return None;
+    }
+    if grants.iter().any(|g| g.fd == fd && g.offset < last && offset < g.offset + g.extent) {
+        return None;
+    }
+    let len = lengths.get_mut(fd)?;
+    *len = (*len).max(last);
+    grants.push(Grant { fd, offset, extent });
+    Some(())
+}
+
+pub(crate) struct ResultQueue {
     maps: Vec<Mapping>,
     read_ptr: Grant,
     write_ptr: Grant,
@@ -97,23 +126,7 @@ impl ResultQueue {
             let offset = usize::try_from(p.read_i32()?).ok()?;
             let extent = usize::try_from(p.read_i64()?).ok()?;
             finish(p, grant_end)?;
-            let last = offset.checked_add(extent)?;
-            if last > MAX_MAPPING
-                || extent == 0
-                || match i {
-                    0 | 1 => offset % 8 != 0 || extent != 8,
-                    3 => offset % 4 != 0 || extent != 4,
-                    _ => false,
-                }
-            {
-                return None;
-            }
-            if grants.iter().any(|g| g.fd == fd && g.offset < last && offset < g.offset + g.extent) {
-                return None;
-            }
-            let len = lengths.get_mut(fd)?;
-            *len = (*len).max(last);
-            grants.push(Grant { fd, offset, extent });
+            check_grant(i as usize, fd, offset, extent, &mut grants, &mut lengths)?;
         }
         let handle_end = begin(p, end)?;
         let num_fds = usize::try_from(p.read_i32()?).ok()?;
@@ -140,6 +153,31 @@ impl ResultQueue {
             return None;
         }
         finish(p, end)?;
+        Self::map_all(&grants, &lengths, files)
+    }
+
+    /// A queue from grantors `(descriptor index, offset, extent)` (read pointer, write pointer, data, optional event
+    /// word) and the descriptors they index, from a transport that is not an AIDL parcel (HIDL's `MQDescriptorSync`).
+    /// The checks are those of `from_parcel`.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn from_parts(raw: &[(usize, usize, usize)], files: Vec<File>) -> Option<Self> {
+        if !matches!(raw.len(), 3 | 4) {
+            return None;
+        }
+        let mut grants: Vec<Grant> = Vec::new();
+        let mut lengths = [0; 2];
+        for (i, &(fd, offset, extent)) in raw.iter().enumerate() {
+            check_grant(i, fd, offset, extent, &mut grants, &mut lengths)?;
+        }
+        let num_fds = files.len();
+        if !(1..=2).contains(&num_fds) || lengths[..num_fds].contains(&0) || lengths[num_fds..].iter().any(|&n| n != 0)
+        {
+            return None;
+        }
+        Self::map_all(&grants, &lengths, files)
+    }
+
+    fn map_all(grants: &[Grant], lengths: &[usize; 2], files: Vec<File>) -> Option<Self> {
         if files.len() == 2 {
             let a = files[0].metadata().ok()?;
             let b = files[1].metadata().ok()?;
@@ -160,7 +198,7 @@ impl ResultQueue {
         unsafe { &*self.maps[grant.fd].base.add(grant.offset).cast::<AtomicU64>() }
     }
 
-    pub(super) fn read(&mut self, size: usize) -> Option<Vec<u8>> {
+    pub(crate) fn read(&mut self, size: usize) -> Option<Vec<u8>> {
         let capacity = self.ring.extent;
         if size == 0 || size > capacity || size > MAX_RESULT {
             return None;
