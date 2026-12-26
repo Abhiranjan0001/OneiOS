@@ -201,6 +201,20 @@ returns immediately. The native multi-wait path is unchanged. The 12-patch
 Mesa tree was `10c68ecf`. The Android driver built and 18 host checks
 covered deadlines, wakeups, pending work, native waits and device loss.
 
+[Turnip 0012](../../runtime/ikernel-gpuhost/patches/mesa/0012-turnip-count-written-colour-targets.patch)
+counts colour targets up to the last one a draw writes. iOS attaches two extra
+targets to nearly every full-screen pass and most draws write only the first;
+on the Adreno 730 each counted target costs fill rate even with an empty write
+mask. On SM-S908U1 the mean time of a heavy GPU job fell by 7 to 10%. It applies
+to every Turnip GPU and was run only on the Adreno 730.
+
+[Turnip 0013](../../runtime/ikernel-gpuhost/patches/mesa/0013-turnip-read-raw-tables-through-the-texture-unit.patch)
+sends reorderable fragment reads of raw addresses through buffer descriptors, so
+small Metal argument tables use the texture unit's cache. On SM-S908U1 the mean
+time of a heavy GPU job fell by another 6 to 7%, and by about 11% on the lock
+screen. It is on by default for the Adreno 730 only; `TU_RAW_WINDOWS=1` or `=0`
+overrides that on any A7xx.
+
 On December 15 the two builds matched on all four trees. Repeating source preparation with
 `--src "$PWD/external/ikernel-oneios"` also matched. The patched trees were `e53d5850`
 (Reims), `188e6df2` (Metal2Vulkan) and `ce317f95` (Mesa). Host checks passed
