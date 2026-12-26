@@ -723,14 +723,14 @@ On by default in the auth daemons, `cdpd`, `mobileactivationd`, `identityservice
 class-gated (a no-op where the framework is absent) and goes through `oneios_replace_method` (refused-and-logged
 once on an unexpected ABI, never force-patched):
 
-- **Sign-in retry limits** ([iAuth #6](https://github.com/tiann/iauth/pull/6)). In `akd` and `adid`,
-  each native Anisette service shares a budget between erase and sync calls. The first result is immediate.
-  Successful repeats are delivered asynchronously after 1, 2, 4, 8 and 16 seconds. Errors pass through
-  immediately. Further calls return `EAGAIN` until 60 seconds after the last admitted call. In `accountsd`,
-  each Apple Account gets six explicitly silent renewal starts per minute. A further attempt returns a
-  failed renewal with `EAGAIN`. Interactive, forced or ambiguous requests keep their normal behavior.
-  No credential or result is cached. The limits were host-tested in `kernel/tests/host.sh` and cross-built
-  for arm64e. Phone behavior remains unverified.
+- **Sign-in retry limits (opt-in)** ([iAuth #6](https://github.com/tiann/iauth/pull/6)). **Off by default**
+  (`ONEIOS_APPLEID_SIGNIN_RETRY_LIMIT=1` enables them): pacing Anisette erase/sync completions by 1–16 s and
+  returning `EAGAIN` after six calls stalled Apple ID sign-in on device and surfaced "An Unknown Error Occurred".
+  When enabled, each native Anisette service in `akd` and `adid` shares a budget between erase and sync calls (first
+  result immediate, repeats delayed 1, 2, 4, 8, 16 s, errors immediate, further calls return `EAGAIN` for 60 s), and
+  `accountsd` caps explicitly silent Apple Account renewals at six per minute with `EAGAIN` while leaving interactive,
+  forced, or ambiguous requests untouched. No credential or result is cached. Default-off gating and limits are
+  host-tested in `kernel/tests/host.sh` and cross-built for arm64e.
 - **BAA attestation exemption** — `AKDevice isStrongDeviceIdentitySupported` → NO,
   `AKStrongDeviceIdentitySigner _shouldExcludeBAAForProcessName:requestHostName:completion:` → excludes,
   `AKNativeAnisetteService _isProcessExemptedFromVMBAA` → YES, `AKBAAAttestationData`

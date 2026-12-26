@@ -5,6 +5,16 @@
 #include <assert.h>
 #include <stdio.h>
 
+static void test_retry_limit_gate(void)
+{
+    assert(!oneios_signin_retry_limit_enabled(NULL));
+    assert(!oneios_signin_retry_limit_enabled(""));
+    assert(!oneios_signin_retry_limit_enabled("0"));
+    assert(!oneios_signin_retry_limit_enabled("2"));
+    assert(!oneios_signin_retry_limit_enabled("true"));
+    assert(oneios_signin_retry_limit_enabled("1"));
+}
+
 static void test_reset_backoff(void)
 {
     oneios_reset_run service = {0}, other = {0};
@@ -78,6 +88,7 @@ static void test_renewal_capacity(void)
 
 int main(void)
 {
+    test_retry_limit_gate();
     test_reset_backoff();
     test_renewal_limits();
     test_renewal_capacity();

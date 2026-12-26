@@ -214,8 +214,10 @@ the same day on fix/audio-volume-rt, section 2 "Audio" above).
 - [iAuth #6](https://github.com/tiann/iauth/pull/6)
   ([`dc9228b`](https://github.com/tiann/iauth/commit/dc9228b5911317964c0e497ba459767aba7d352a),
   GPL-3.0-or-later). The separate `OneiOSSignInCompat.mm` and `OneiOSSignInRetry.h` adapt the retry
-  limits for native resets and silent renewals. They preserve AuthKit failures and never replay a cached
-  success. Fetch the source with `scripts/setup/get-references.sh iauth`. Host-tested only.
+  limits for native resets and silent renewals (kept **off by default** and opt-in via
+  `ONEIOS_APPLEID_SIGNIN_RETRY_LIMIT=1` because default throttling stalled Apple ID sign-in and triggered
+  "An Unknown Error Occurred"). They preserve AuthKit failures and never replay a cached success. Fetch the
+  source with `scripts/setup/get-references.sh iauth`. Host-tested only.
 
 ### The ios-sweet fork network
 

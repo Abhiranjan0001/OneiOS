@@ -30,6 +30,7 @@
 #import <objc/message.h>
 #import <os/log.h>
 #import <pthread.h>
+#include <stdlib.h>
 #include <time.h>
 
 #define SIGNIN_LOG(fmt, ...) os_log(OS_LOG_DEFAULT, "OneiOSSignInCompat: " fmt, ##__VA_ARGS__)
@@ -544,16 +545,19 @@ BOOL oneios_appleid_activate_signin_compat(NSError **error) {
         @"-[AKNativeAnisetteService _isProcessExemptedFromVMBAA]", &firstError);
 
     const char *process = getprogname();
-    if (process && (!strcmp(process, "akd") || !strcmp(process, "adid"))) {
-      reg(nat, "eraseAnisetteWithCompletion:", "v", kArgsErase, 3, reinterpret_cast<IMP>(hook_nat_erase),
-          &g_orig_nat_erase, &g_h_nat_erase, @"-[AKNativeAnisetteService eraseAnisetteWithCompletion:]", &firstError);
-      reg(nat, "syncAnisetteWithSIMData:completion:", "v", kArgsSync, 4, reinterpret_cast<IMP>(hook_nat_sync),
-          &g_orig_nat_sync, &g_h_nat_sync, @"-[AKNativeAnisetteService syncAnisetteWithSIMData:completion:]", &firstError);
-    }
-    if (process && !strcmp(process, "accountsd")) {
-      reg(objc_getClass("ACDAccountStore"), "renewCredentialsForAccount:options:completion:", "v", kArgsRenew, 5,
-          reinterpret_cast<IMP>(hook_acd_renew), &g_orig_acd_renew, &g_h_acd_renew,
-          @"-[ACDAccountStore renewCredentialsForAccount:options:completion:]", &firstError);
+    if (oneios_signin_retry_limit_enabled(getenv("ONEIOS_APPLEID_SIGNIN_RETRY_LIMIT"))) {
+      if (process && (!strcmp(process, "akd") || !strcmp(process, "adid"))) {
+        reg(nat, "eraseAnisetteWithCompletion:", "v", kArgsErase, 3, reinterpret_cast<IMP>(hook_nat_erase),
+            &g_orig_nat_erase, &g_h_nat_erase, @"-[AKNativeAnisetteService eraseAnisetteWithCompletion:]", &firstError);
+        reg(nat, "syncAnisetteWithSIMData:completion:", "v", kArgsSync, 4, reinterpret_cast<IMP>(hook_nat_sync),
+            &g_orig_nat_sync, &g_h_nat_sync, @"-[AKNativeAnisetteService syncAnisetteWithSIMData:completion:]",
+            &firstError);
+      }
+      if (process && !strcmp(process, "accountsd")) {
+        reg(objc_getClass("ACDAccountStore"), "renewCredentialsForAccount:options:completion:", "v", kArgsRenew, 5,
+            reinterpret_cast<IMP>(hook_acd_renew), &g_orig_acd_renew, &g_h_acd_renew,
+            @"-[ACDAccountStore renewCredentialsForAccount:options:completion:]", &firstError);
+      }
     }
 
     Class baa = objc_getClass("AKBAAAttestationData");

@@ -15,6 +15,14 @@ enum {
     ONEIOS_RENEW_ID_BYTES = 128
 };
 
+/* Off by default: pacing native Anisette erase/sync resets (1..16 s) and returning EAGAIN
+ * after six calls can stall Apple ID sign-in and surface "An Unknown Error Occurred".
+ * Opt in explicitly with ONEIOS_APPLEID_SIGNIN_RETRY_LIMIT=1. */
+static inline bool oneios_signin_retry_limit_enabled(const char *env)
+{
+    return env != NULL && strcmp(env, "1") == 0;
+}
+
 typedef struct {
     uint64_t last_ms;
     unsigned count;
