@@ -442,9 +442,21 @@ pub(crate) fn apply_patch(dir: &Path, file: &Path) -> Result<()> {
 }
 
 pub(crate) fn checked(command: &mut Command, what: &str) -> Result<()> {
-    let status = command
-        .status()
-        .map_err(|e| format!("{what}: could not start {}: {e}", command.get_program().to_string_lossy()))?;
+    let status = if let Some(stage) = oneios_common::progress::active_stage() {
+        oneios_common::progress::run_command_with_stage(command, &stage, true)
+    } else if !oneios_common::progress::is_cli_suppressed() {
+        let task = oneios_common::progress::TaskProgress::new(what);
+        let res = oneios_common::progress::run_command_with_progress(command, &task, true);
+        match &res {
+            Ok(s) if s.success() => task.finish(),
+            Ok(s) => task.fail(format!("{what}: {s}")),
+            Err(e) => task.fail(e.to_string()),
+        }
+        res
+    } else {
+        command.status()
+    }
+    .map_err(|e| format!("{what}: could not start {}: {e}", command.get_program().to_string_lossy()))?;
     if status.success() {
         Ok(())
     } else {
@@ -675,21 +687,31 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         force,
         jobs: workers(),
     };
+    let stage_names: Vec<String> = chosen.iter().map(|c| format!("Build gunyah {c:?}").to_lowercase()).collect();
+    let stage = oneios_common::progress::stage_pipeline("Build Gunyah stack", &stage_names);
     if ctx.jobs > 1 && chosen == components("host").unwrap() {
+        stage.enter_stage(0);
         return match build_independent(&ctx, &["crosvm", "edk2", "host-mods", "hugepage"], builder) {
-            Ok(()) => 0,
+            Ok(()) => {
+                stage.finish();
+                0
+            }
             Err(error) => {
+                stage.fail(error.clone());
                 eprintln!("build gunyah: {error}");
                 1
             }
         };
     }
-    for component in chosen {
+    for (idx, component) in chosen.into_iter().enumerate() {
+        stage.enter_stage(idx);
         if let Err(error) = execute(&ctx, component, builder) {
+            stage.fail(error.clone());
             eprintln!("build gunyah: {error}");
             return 1;
         }
     }
+    stage.finish();
     0
 }
 

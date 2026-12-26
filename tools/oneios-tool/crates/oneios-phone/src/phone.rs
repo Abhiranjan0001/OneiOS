@@ -650,26 +650,39 @@ pub fn stage(adb: &Adb, kind: &str, dir: &str) -> Result<()> {
         "image" => image_script(dir)?,
         _ => bail!("stage runtime|runtime-asis|image DIR"),
     };
+    let stage_names: Vec<&str> = if kind == "image" {
+        vec!["Check phone & clear temp", "Push files via adb", "Stage on phone", "Verify staged image"]
+    } else {
+        vec!["Check phone & clear temp", "Push files via adb", "Stage on phone"]
+    };
+    let tracker = oneios_common::progress::stage_pipeline(format!("Stage {kind} on phone"), &stage_names);
+    tracker.enter_stage(0);
     adb.need_root()?;
     adb.refuse_in_session()?;
     let r = adb.shell(&format!("rm -rf {TMP}"))?;
     if !r.ok() {
+        tracker.fail(format!("cannot clear {TMP} on the phone"));
         bail!("cannot clear {TMP} on the phone: {}", last_lines(&r.err, 2));
     }
+    tracker.enter_stage(1);
     adb.push(dir, TMP)?;
+    tracker.enter_stage(2);
     let r = adb.root(&script)?;
     print!("{}", r.out);
     eprint!("{}", r.err);
     if !r.ok() {
+        tracker.fail(format!("staging stopped on the phone with status {}", r.status));
         bail!("staging stopped on the phone with status {} (the files pushed are still in {TMP})", r.status);
     }
     if kind == "image" {
+        tracker.enter_stage(3);
         // said now, not at the switch: the files staged may need a manifest of their own
         match image_check(adb) {
             Ok(n) => println!("image: manifest.json and the {n} files it lists agree"),
             Err(e) => eprintln!("warning: {e:#}"),
         }
     }
+    tracker.finish();
     Ok(())
 }
 

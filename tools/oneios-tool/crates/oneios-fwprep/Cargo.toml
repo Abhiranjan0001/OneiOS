@@ -20,6 +20,7 @@ memmap2.workspace = true
 # go-plist
 plist = { version = "1", default-features = false }
 # The HPKE open of the archive key (aea.go's DecryptFCS) is oneios-image's unwrap_key (MIT, our own code).
+oneios-common = { path = "../oneios-common" }
 oneios-image = { path = "../oneios-image" }
 # aea: the key service (net/http), HKDF/HMAC-SHA256, AES-256-CTR, the segment codecs (lzfse-cgo, xz, zlib).
 ureq = "2"

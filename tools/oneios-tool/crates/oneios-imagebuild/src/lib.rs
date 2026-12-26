@@ -1468,15 +1468,24 @@ pub fn main(args: &[String]) -> i32 {
         }
         Ok(())
     };
+    let stage_names: Vec<&str> = if archive.is_some() {
+        vec!["Assemble & verify iOS image set", "Pack & verify image archive"]
+    } else {
+        vec!["Assemble & verify iOS image set"]
+    };
+    let stage = oneios_common::progress::stage_pipeline("Build iOS image", &stage_names);
+    stage.enter_stage(0);
     match build_with_kits(&parsed, &space, &kits, &host) {
         Ok(built) => {
             if let Some(archive) = archive {
+                stage.enter_stage(1);
                 job::step("pack");
                 let result = oneios_image::pack_archive(&parsed.out, &archive).and_then(|_| {
                     job::step("verify-archive");
                     oneios_image::check_archive(&archive)
                 });
                 if let Err(error) = result {
+                    stage.fail(error.to_string());
                     eprintln!("image build: {error}");
                     return 1;
                 }
@@ -1493,13 +1502,16 @@ pub fn main(args: &[String]) -> i32 {
                 built.kernel_sha256.as_deref().unwrap_or("none"),
                 built.seed_sha256
             );
+            stage.finish();
             0
         }
         Err(Stop::Refused(code, text)) => {
+            stage.fail(format!("refused ({code}): {text}"));
             eprintln!("image build: refused ({code}): {text}");
             2
         }
         Err(e) => {
+            stage.fail(e.to_string());
             eprintln!("image build: {e}");
             1
         }

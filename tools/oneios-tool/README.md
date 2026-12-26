@@ -58,6 +58,17 @@ resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, re
 - `oneios-tool phone gsi standalone <start|stop|status> [--engine ikernel|xnu]` — live ADB standalone Treble Boot.
 `build --progress json` emits `@@BUILD_PROGRESS ` records on stderr for the desktop GUI and other clients.
 Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
+Long-running build, release, fetch, GSI, image, fwprep, and phone commands also report live progress, stages,
+and ETA through `akcode-progress` (`oneios-common/src/progress.rs`):
+- In AK Code (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL` / `T3CODE_THREAD_ID`) and interactive OSC 9;4
+  terminals, updates stream via loopback HTTP and/or OSC 9;4 with RAII cleanup on drop or failure.
+- When `stderr` is non-interactive or `T3CODE_THREAD_ID` is set, throttled plain-text single-line milestones
+  go to `stderr` only on stage transitions, every >=10% step or >=15s elapsed, and on done/error
+  (`[oneios progress] 42% | Stage 2/4: ... | ... | ETA ...`), keeping `stdout` clean and forwarding child
+  subprocess output (`curl`, `git`, `ninja`, `cmake`, `cargo`, `adb`, `fastboot`).
+- Passing `--quiet` / `-q`, `--json`, `--progress off`, `--progress json`, or setting `AKCODE_PROGRESS=0`
+  disables AK Code and agent progress emission so machine-readable output and `serve`/`mcp` protocols stay
+  untouched.
 The guest builder uses `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`) by default for `xnuhost` (zero `metal2vulkan`/Turnip
 linkage). `--metal-rt` (or `--metal-runtime rt`) selects the `metal2vulkan-rt` + Turnip fallback, and `--no-metal-rt`
 explicitly selects the legacy `624bab3` backend. Run `oneios-tool build guest nativemetal test` for the

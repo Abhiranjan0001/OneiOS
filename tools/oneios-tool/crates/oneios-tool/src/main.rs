@@ -198,8 +198,13 @@ enum Tool {
 /// The words are taken off the command line; the exit status of a wrong one is 2.
 fn own_options(args: &mut Vec<String>) -> Result<(), String> {
     let mut nice: Option<i32> = cfg!(target_os = "android").then_some(10);
-    while let Some(option @ ("--jobs" | "--nice")) = args.get(1).map(String::as_str) {
+    while let Some(option @ ("--jobs" | "--nice" | "--quiet" | "-q")) = args.get(1).map(String::as_str) {
         let option = option.to_string();
+        if matches!(option.as_str(), "--quiet" | "-q") {
+            oneios_common::progress::set_quiet(true);
+            args.drain(1..2);
+            continue;
+        }
         let value = args.get(2).cloned().ok_or(format!("{option} needs a number"))?;
         match option.as_str() {
             "--jobs" => {
@@ -237,8 +242,18 @@ fn main() {
         eprintln!("oneios-tool: {text}");
         std::process::exit(2);
     }
+    let (quiet, json_mode, progress_off, progress_json) = oneios_common::progress::detect_cli_suppression(&args);
+    oneios_common::progress::set_cli_flags(
+        quiet || oneios_common::progress::is_cli_suppressed(),
+        json_mode,
+        progress_off,
+        progress_json,
+    );
     if args.get(1).map(String::as_str) == Some("build") {
-        let mut mode = if args.get(2).map(String::as_str) == Some("all") && std::io::stderr().is_terminal() {
+        let mut mode = if args.get(2).map(String::as_str) == Some("all")
+            && std::io::stderr().is_terminal()
+            && !oneios_common::progress::is_agent_env()
+        {
             build_progress::Mode::Bars
         } else {
             build_progress::Mode::Text
@@ -257,24 +272,24 @@ fn main() {
             args.drain(2..4);
         }
         build_progress::install(mode);
-        match args.get(2).map(String::as_str) {
-            Some("all") => std::process::exit(match build_root() {
+        let early_status = match args.get(2).map(String::as_str) {
+            Some("all") => Some(match build_root() {
                 Ok(root) => build_all::run(&root, &args[3..]),
                 Err(error) => {
                     eprintln!("build all: {error}");
                     2
                 }
             }),
-            Some("image") => std::process::exit(oneios_imagebuild::main(&args[3..])),
-            Some("runtime") => std::process::exit(build_runtime::run(&args[3..])),
-            Some("guest") => std::process::exit(match build_root() {
+            Some("image") => Some(oneios_imagebuild::main(&args[3..])),
+            Some("runtime") => Some(build_runtime::run(&args[3..])),
+            Some("guest") => Some(match build_root() {
                 Ok(root) => build_guest::run(&root, &args[3..]),
                 Err(error) => {
                     eprintln!("build guest: {error}");
                     2
                 }
             }),
-            Some("gsi") => std::process::exit(match build_root() {
+            Some("gsi") => Some(match build_root() {
                 Ok(root) => build_gsi::run(&root, &args[3..]),
                 Err(error) => {
                     eprintln!("build gsi: {error}");
@@ -282,37 +297,41 @@ fn main() {
                 }
             }),
             Some("gunyah") if args.get(3).map(String::as_str) == Some("prepare") => {
-                std::process::exit(build_gunyah::prepare(&args[4..]))
+                Some(build_gunyah::prepare(&args[4..]))
             }
-            Some("gunyah") => std::process::exit(match build_root() {
+            Some("gunyah") => Some(match build_root() {
                 Ok(root) => build_gunyah::run(&root, &args[3..]),
                 Err(error) => {
                     eprintln!("build gunyah: {error}");
                     2
                 }
             }),
-            Some("package") => std::process::exit(match build_root() {
+            Some("package") => Some(match build_root() {
                 Ok(root) => build_package::run(&root, &args[3..]),
                 Err(error) => {
                     eprintln!("build package: {error}");
                     2
                 }
             }),
-            Some("helpers") => std::process::exit(match build_root() {
+            Some("helpers") => Some(match build_root() {
                 Ok(root) => build_helpers::run(&root, &args[3..]),
                 Err(error) => {
                     eprintln!("build helpers: {error}");
                     2
                 }
             }),
-            Some("kit") => std::process::exit(match build_root() {
+            Some("kit") => Some(match build_root() {
                 Ok(root) => build_kit::run(&root, &args[3..]),
                 Err(error) => {
                     eprintln!("build kit: {error}");
                     2
                 }
             }),
-            _ => {}
+            _ => None,
+        };
+        if let Some(status) = early_status {
+            build_progress::finish(status == 0, None);
+            std::process::exit(status);
         }
     }
     // `sym kernel` has its own command line (oneios-ksym): `sym`'s words may start with a hyphen (an address may be
@@ -380,8 +399,22 @@ fn main() {
     // `image build` (oneios-imagebuild: build.sh's steps in one process) is not one of imagetool.py's commands,
     // whose command line `image` keeps as it was.
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("build") {
-        std::process::exit(oneios_imagebuild::main(&args[3..]));
+        let guard = oneios_common::progress::install_job_sink("image build");
+        let status = oneios_imagebuild::main(&args[3..]);
+        if status != 0 {
+            if let Some(g) = guard {
+                g.fail("image build failed");
+            }
+        } else {
+            drop(guard);
+        }
+        std::process::exit(status);
     }
+    let job_title = match args.get(1).map(String::as_str) {
+        Some(cmd @ ("image" | "prelink" | "remotezip" | "phone" | "corefp" | "sapd" | "fwprep")) => Some(cmd),
+        _ => None,
+    };
+    let job_guard = job_title.and_then(oneios_common::progress::install_job_sink);
     let status = match Top::try_parse_from(&args) {
         Ok(top) => match top.tool {
             Tool::Mcp => {
@@ -490,6 +523,14 @@ fn main() {
             }
         },
     };
+    if status != 0 {
+        if let Some(g) = job_guard {
+            g.fail("command failed");
+        }
+    } else {
+        drop(job_guard);
+    }
+    build_progress::finish(status == 0, None);
     std::process::exit(status);
 }
 

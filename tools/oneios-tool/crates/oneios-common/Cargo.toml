@@ -12,3 +12,4 @@ serde_json.workspace = true
 sha2.workspace = true
 # job: the process's nice value and scheduling class (setpriority, sched_getscheduler)
 libc.workspace = true
+akcode-progress.workspace = true

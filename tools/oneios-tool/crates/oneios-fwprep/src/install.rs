@@ -760,6 +760,19 @@ fn install_root(
 ) -> Result<()> {
     // CI and the app's fwprep.log both capture stderr. Keep the progress
     // protocol on stdout independent of the timings.
+    let stages: Vec<&str> = if open_cryptex.is_some() {
+        vec![
+            "Extract System volume",
+            "Extract OS & App cryptex",
+            "Prepare dyld shared cache",
+            "Generate IOKit registry",
+            "Prepare Data volume",
+        ]
+    } else {
+        vec!["Extract System volume", "Prepare dyld shared cache", "Generate IOKit registry", "Prepare Data volume"]
+    };
+    let stage = oneios_common::progress::stage_pipeline(format!("fwprep install ({device})"), &stages);
+    let mut stage_idx = 0usize;
     let mut current = "";
     let mut started = Instant::now();
     let mut step = |name: &'static str| {
@@ -769,6 +782,10 @@ fn install_root(
         current = name;
         started = Instant::now();
         println!("step {name}");
+        if name != "done" {
+            stage.enter_stage(stage_idx);
+            stage_idx += 1;
+        }
     };
 
     // The System volume, with what restore leaves of the Data volume under private/var.
@@ -854,6 +871,7 @@ fn install_root(
     }
     cleanup();
     step("done");
+    stage.finish();
     Ok(())
 }
 
@@ -882,6 +900,10 @@ fn alias_macos_cache(root: &Path, cache_dir: &Path) -> Result<()> {
 
 pub fn progress_bytes(files: i64, bytes: i64) {
     println!("progress {bytes} {files}");
+    if let Some(stage) = oneios_common::progress::active_stage() {
+        let human = oneios_common::progress::format_bytes(bytes.max(0) as u64);
+        stage.set_stage_detail(format!("{human} ({files} files)"));
+    }
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ use oneios_common::job;
 use oneios_package::pack;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -392,11 +392,15 @@ pub(crate) fn logged(
         let pump = |stream: Box<dyn Read + Send>| {
             let file = file.clone();
             let progress = &progress;
+            let active_stage = oneios_common::progress::active_stage();
             scope.spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(io::Result::ok) {
+                let _ = oneios_common::progress::read_lines_cr_lf(stream, |line| {
                     let _ = writeln!(file.lock().unwrap(), "{line}");
-                    progress(&line);
-                }
+                    progress(line);
+                    if let Some(stage) = &active_stage {
+                        let _ = stage.feed_line(line);
+                    }
+                });
             });
         };
         pump(Box::new(stdout));
@@ -1493,8 +1497,11 @@ pub fn main(args: Args, root: &Path) -> i32 {
         }
     };
     let ctx = Ctx::new(root, out, jobs, args.src, args.gpu_parts, args.guest_parts, args.fwprep_ref);
+    let stage_names: Vec<String> = targets.iter().map(|t| format!("Build ikernel {}", name(*t))).collect();
+    let stage = oneios_common::progress::stage_pipeline("Build iKernel", &stage_names);
     let mut outcomes = Vec::new();
-    for target in targets {
+    for (idx, target) in targets.into_iter().enumerate() {
+        stage.enter_stage(idx);
         let _prefix = job::step_prefix(name(target));
         let outcome = build_one(&ctx, target);
         match &outcome {
@@ -1522,11 +1529,13 @@ pub fn main(args: Args, root: &Path) -> i32 {
         .collect();
     println!("build ikernel: {} (in {})", summary.join(", "), ctx.out.display());
     if failed(&outcomes, args.rust_optional) {
+        stage.fail("ikernel target failed");
         1
     } else {
         if outcomes.iter().any(|(_, o)| matches!(o, Outcome::Failed(_))) {
             eprintln!("build ikernel: a Rust port did not compile (--rust-optional: not a failure of this run)");
         }
+        stage.finish();
         0
     }
 }

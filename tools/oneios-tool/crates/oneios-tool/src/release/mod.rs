@@ -5,6 +5,7 @@ mod publish;
 mod runtime;
 
 use clap::Args as ClapArgs;
+use oneios_common::progress::{self, StageTracker};
 use serde_json::{json, Value};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -118,7 +119,7 @@ impl Budget {
 }
 
 fn default_mode() -> Mode {
-    if std::io::stderr().is_terminal() {
+    if std::io::stderr().is_terminal() && !progress::is_agent_env() {
         Mode::Bars
     } else {
         Mode::Text
@@ -157,6 +158,7 @@ struct Context {
     ndk: Option<PathBuf>,
     path: Option<std::ffi::OsString>,
     gunyah_host_cache_key: Option<String>,
+    stage: Option<Arc<StageTracker>>,
 }
 
 impl Context {
@@ -198,7 +200,11 @@ impl Lane {
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = self.ctx.command(program);
         let jobs = self.jobs().to_string();
-        command.env("JOBS", &jobs).env("CARGO_BUILD_JOBS", &jobs).env("RAYON_NUM_THREADS", jobs);
+        command
+            .env("JOBS", &jobs)
+            .env("CARGO_BUILD_JOBS", &jobs)
+            .env("RAYON_NUM_THREADS", jobs)
+            .env("AKCODE_PROGRESS", "0");
         command
     }
 
@@ -239,6 +245,9 @@ impl Lane {
     }
 
     fn phase(&self, label: &str) {
+        if let Some(stage) = &self.ctx.stage {
+            stage.set_stage_detail(format!("{}: {label}", self.name));
+        }
         self.progress(&json!({"lane": self.name, "phase": label}));
     }
 
@@ -256,9 +265,15 @@ impl Lane {
         if let Some(mut record) = line.strip_prefix(PREFIX).and_then(|body| serde_json::from_str::<Value>(body).ok()) {
             if let Some(fields) = record.as_object_mut() {
                 fields.insert("lane".into(), self.name.into());
+                if let Some(stage) = &self.ctx.stage {
+                    let _ = stage.feed_line(line);
+                }
                 self.progress(&record);
                 return Ok(());
             }
+        }
+        if let Some(stage) = &self.ctx.stage {
+            let _ = stage.feed_line(line);
         }
         // A real terminal gets a stable dashboard. Unabridged child output
         // stays in the lane log; pipes and --progress text still stream it.
@@ -538,6 +553,7 @@ fn preflight(root: &Path, args: &Args) -> Result<Context> {
         ndk,
         path,
         gunyah_host_cache_key: None,
+        stage: None,
     };
     let host = needs_gunyah_build(args);
     if host {
@@ -585,7 +601,8 @@ fn kit(lane: &mut Lane, _: &Args) -> Result<()> {
 
 #[cfg(unix)]
 fn execute(root: &Path, args: &Args) -> Result<()> {
-    let ctx = Arc::new(preflight(root, args)?);
+    let mut ctx = preflight(root, args)?;
+    progress::set_progress_mode_flags(ctx.mode == Mode::Off, ctx.mode == Mode::Json);
     // Component builders also use shared repo outputs, so lock across versions.
     let _guard = lock(root, "active")?;
     if ctx.out.exists() {
@@ -614,23 +631,36 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
     .into_iter()
     .filter_map(|(name, enabled)| enabled.then_some(name))
     .collect();
+    let waves: Vec<Vec<&'static str>> = lanes.chunks(ctx.jobs).map(|w| w.to_vec()).collect();
+    let mut stage_names: Vec<String> =
+        waves.iter().map(|w| format!("Build release lanes ({})", w.join(", "))).collect();
+    let publish_stage_idx = stage_names.len();
+    stage_names.push(if args.build_only { "Finalize local release" } else { "Publish GitHub release" }.to_owned());
+    let stage = progress::stage_pipeline(format!("OneiOS Release {}", ctx.tag), &stage_names);
+    ctx.stage = Some(stage.stage().clone());
+    let ctx = Arc::new(ctx);
     let (sender, receiver) = mpsc::sync_channel::<Result<()>>(1);
     let (mut sender, mut receiver) = (Some(sender), Some(receiver));
     let mut errors = Vec::new();
-    for wave in lanes.chunks(ctx.jobs) {
-        let budget = Arc::new(Budget { total: ctx.jobs, active: Mutex::new(wave.to_vec()) });
+    for (wave_idx, wave) in waves.iter().enumerate() {
+        stage.enter_stage(wave_idx);
+        let wave_total = wave.len();
+        let wave_done = std::sync::atomic::AtomicUsize::new(0);
+        let budget = Arc::new(Budget { total: ctx.jobs, active: Mutex::new(wave.clone()) });
         let mut wave_errors = thread::scope(|scope| {
             let workers: Vec<_> = wave
                 .iter()
                 .map(|&name| {
                     let ctx = ctx.clone();
                     let budget = budget.clone();
+                    let wave_done_ref = &wave_done;
                     let ready = if name == "gunyah" { sender.take() } else { None };
                     let prerequisite = if name == "runtime" && use_gunyah { receiver.take() } else { None };
                     (
                         name,
                         scope.spawn(move || {
                             let mode = ctx.mode;
+                            let stage_ref = ctx.stage.clone();
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let mut lane = Lane::new(ctx, name)?;
                                 lane.budget = Some(budget.clone());
@@ -648,6 +678,12 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                             }))
                             .unwrap_or_else(|_| Err("worker panicked".into()));
                             budget.finish(name);
+                            if result.is_ok() {
+                                let finished = wave_done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                if let Some(s) = &stage_ref {
+                                    s.set_stage_counts(finished as u64, wave_total as u64, "lanes");
+                                }
+                            }
                             if let Some(ready) = ready {
                                 let _ = ready.send(result.clone());
                             }
@@ -670,7 +706,8 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
         });
         errors.append(&mut wave_errors);
     }
-    after_prerequisites(errors, &ctx.out, || {
+    let final_result = after_prerequisites(errors, &ctx.out, || {
+        stage.enter_stage(publish_stage_idx);
         let mut lane = Lane::new(ctx.clone(), "release")?;
         match publish::finish(&mut lane, args) {
             Ok(()) => {
@@ -682,7 +719,12 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                 Err(format!("{error}; see {}/logs/release.log", lane.ctx.out.display()))
             }
         }
-    })
+    });
+    match &final_result {
+        Ok(()) => stage.finish(),
+        Err(err) => stage.fail(err.clone()),
+    }
+    final_result
 }
 
 pub fn main(args: Args, root: &Path) -> i32 {
@@ -762,6 +804,7 @@ mod tests {
             ndk: None,
             path: None,
             gunyah_host_cache_key: None,
+            stage: None,
         };
         let lane = Lane::new(Arc::new(context), "apk").unwrap();
         let status = lane.run_redacted(

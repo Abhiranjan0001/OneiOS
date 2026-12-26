@@ -337,6 +337,7 @@ struct Job<'a> {
     map: bool,
     zero_sums: HashMap<u64, String>,
     last_line: Instant,
+    ak_progress: oneios_common::progress::TaskProgress,
 }
 
 fn gib(n: u64) -> f64 {
@@ -426,12 +427,14 @@ impl Job<'_> {
         self.clear(i)?;
         let cmd = self.adb.root_cmd(&format!("{} | {BUSYBOX} gzip -1 -c", range_reader(&self.head, i)));
         let (name, begun, total) = (self.name(i), Instant::now(), self.head.size);
-        let (file, mut last, terminal) = (&self.file, self.last_line, io::stderr().is_terminal());
+        let (file, mut last, terminal, ak_progress) =
+            (&self.file, self.last_line, io::stderr().is_terminal(), &self.ak_progress);
         let ((written, longer), wire) = self.stream(&cmd, |wire| {
             let seen = wire.seen.clone();
             let mut unpacked = flate2::read::MultiGzDecoder::new(BufReader::with_capacity(1 << 20, wire));
             // not a byte past the range is written, whatever the stream gives
             let written = sparse::copy_at((&mut unpacked).take(len), file, at, |size, data| {
+                ak_progress.set(at.saturating_add(size));
                 if last.elapsed() >= Duration::from_secs(2) {
                     last = Instant::now();
                     let over_adb = seen.get();
@@ -637,6 +640,8 @@ impl Job<'_> {
             rate(covered, elapsed),
             rate(self.wire.get(), elapsed)
         );
+        let covered_total: u64 = self.progress.chunks.iter().filter_map(|c| c.copied.as_ref().map(|x| x.len)).sum();
+        self.ak_progress.set(covered_total);
         self.last_line = Instant::now();
     }
 }
@@ -732,6 +737,9 @@ pub fn pull_data(adb: &Adb, out: &str, o: &Options) -> Result<()> {
         File::options().read(true).write(true).open(&part).with_context(|| part.clone())?
     };
     let n = head.chunks();
+    let ak_progress = oneios_common::progress::TaskProgress::new("Pull Data store from phone")
+        .with_total(head.size)
+        .with_unit("bytes");
     let mut job = Job {
         adb,
         o,
@@ -747,6 +755,7 @@ pub fn pull_data(adb: &Adb, out: &str, o: &Options) -> Result<()> {
         map: true,
         zero_sums: HashMap::new(),
         last_line: Instant::now(),
+        ak_progress,
     };
     let done_before = (0..n).filter(|i| job.progress.done(*i)).count();
     let copied_before = job.progress.chunks.iter().filter(|c| c.copied.is_some()).count();
@@ -803,6 +812,7 @@ pub fn pull_data(adb: &Adb, out: &str, o: &Options) -> Result<()> {
     job.file.sync_all().with_context(|| part.clone())?;
     fs::rename(&part, out).with_context(|| out.to_string())?;
     fs::remove_file(&list).with_context(|| list.clone())?;
+    job.ak_progress.finish_ref();
 
     let copied: Vec<&Copied> = job.progress.chunks.iter().filter_map(|c| c.copied.as_ref()).collect();
     let (written, wire_all): (u64, u64) = (copied.iter().map(|c| c.data).sum(), copied.iter().map(|c| c.wire).sum());

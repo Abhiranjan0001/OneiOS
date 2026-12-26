@@ -66,7 +66,10 @@ The CLI prints build phases, completed work, speed, and the estimated time left 
 total. Interactive `build all` defaults to `--progress bars`: one live bar per lane with phase, amount, speed,
 ETA, and elapsed time. `--progress text` selects plain lines, `--progress json` emits the same updates as JSON
 records prefixed with `@@BUILD_PROGRESS ` for the GUI and other clients, and `--progress off` hides progress
-while retaining tool output and errors. Non-terminal output never uses ANSI redraws.
+while retaining tool output and errors. Non-terminal and agent (`T3CODE_THREAD_ID`) sessions avoid ANSI cursor
+redraws, report stages and ETA to AK Code (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL`) or OSC 9;4 terminals,
+and emit throttled `[oneios progress]` milestone lines on `stderr` (disabled by `--quiet`, `--json`,
+`--progress off`, `--progress json`, or `AKCODE_PROGRESS=0`).
 `scripts/bg.sh NAME "$T" build …` saves the output to `logs/NAME.log` for `tail -f`.
 
 Kernel and Android compilation use the CPUs available to the process. Android shares its job budget between
@@ -3462,6 +3465,8 @@ commands. Each phone command, including the typing worker, has a 120 s deadline
 for execution and output collection, with a 1 MiB limit each for stdout and stderr. On timeout the
 server stops the command's process group. Run `cargo test -p oneios-mcp` from `tools/oneios-tool`
 for the synthetic tests. See [the CLI README](../tools/oneios-tool/README.md) for setup.
+
+**Live progress and ETA (`akcode-progress`).** Long-running `oneios-tool` commands (`build all|fetch|kernel|runtime|ikernel|gsi|guest|gunyah|image|package|kit`, `release`, `phone stage|pull-data|gsi flash`, `fwprep`, and subprocesses such as `curl`, `git`, `ninja`, `cmake`, `cargo`, `adb`, and `fastboot`) auto-detect AK Code (`T3CODE_PROGRESS_URL`, `AKCODE_PROGRESS_URL`, `T3CODE_THREAD_ID`), interactive OSC 9;4 terminals, and non-interactive coding-agent stderr via `oneios-common/src/progress.rs`. Loopback HTTP and OSC 9;4 report live stage percentages and ETAs with RAII cleanup on exit or error; non-interactive or agent sessions print throttled single-line `[oneios progress]` milestones to `stderr` (stage transitions, >=10% steps, >=15s heartbeats, done/error) while keeping `stdout` clean. Pass `--quiet` / `-q`, `--json`, `--progress off`, `--progress json`, or `AKCODE_PROGRESS=0` to disable emission completely (`serve` and `mcp` suppress it automatically).
 
 ## 11. Desktop GUI (`tools/oneios-gui`)
 
