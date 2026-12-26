@@ -3040,6 +3040,17 @@ struct DarwinMsghdrX {
 
 const _: () = assert!(size_of::<DarwinMsghdrX>() == 56);
 
+// sendmsg_x and recvmsg_x: IP datagram sockets, and connected utun control sockets. NetworkExtension drains a
+// tunnel only with recvmsg_x; refused, its packets stay queued and the socket's EVFILT_READ fires without end.
+fn takes_datagram_batches(fd: c_int) -> Result<(), c_int> {
+    match get_socket_int(fd, SO_DOMAIN) {
+        None => Err(d::err(errno())),
+        Some(AF_INET | AF_INET6) if get_socket_int(fd, SO_TYPE) == Some(SOCK_DGRAM) => Ok(()),
+        Some(AF_UNIX) if utun::is_tunnel(fd) => Ok(()),
+        _ => Err(d::EOPNOTSUPP_),
+    }
+}
+
 // Reuse sendmsg's address, scope and control conversion. Return the
 // completed prefix if the next datagram would block or has a bad vector.
 fn send_datagrams(fd: c_int, addr: u64, count: u64, flags: u32) -> Sys {
@@ -3050,10 +3061,8 @@ fn send_datagrams(fd: c_int, addr: u64, count: u64, flags: u32) -> Sys {
     if !vm::range_in_guest(addr, count * size_of::<DarwinMsghdrX>() as u64) {
         return Sys::fail(d::EFAULT_);
     }
-    match get_socket_int(fd, SO_DOMAIN) {
-        None => return Sys::fail(d::err(errno())),
-        Some(AF_INET | AF_INET6) if get_socket_int(fd, SO_TYPE) == Some(SOCK_DGRAM) => {}
-        _ => return Sys::fail(d::EOPNOTSUPP_),
+    if let Err(e) = takes_datagram_batches(fd) {
+        return Sys::fail(e);
     }
     let mut host_flags = message_flags(flags);
     for i in 0..count {
@@ -3081,10 +3090,8 @@ fn receive_datagrams(fd: c_int, addr: u64, count: u32, flags: u32) -> Sys {
     if !vm::range_in_guest(addr, u64::from(count) * size_of::<DarwinMsghdrX>() as u64) {
         return Sys::fail(d::EFAULT_);
     }
-    match get_socket_int(fd, SO_DOMAIN) {
-        None => return Sys::fail(d::err(errno())),
-        Some(AF_INET | AF_INET6) if get_socket_int(fd, SO_TYPE) == Some(SOCK_DGRAM) => {}
-        _ => return Sys::fail(d::EOPNOTSUPP_),
+    if let Err(e) = takes_datagram_batches(fd) {
+        return Sys::fail(e);
     }
     let mut received = 0;
     let mut host_flags = message_flags(flags);

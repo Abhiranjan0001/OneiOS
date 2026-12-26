@@ -438,6 +438,10 @@ of leaving a stale tunnel route at the same prefix.
 A socket scoped by `IP_BOUND_IF` or `IPV6_BOUND_IF` installs its private
 table before sending, even when no guest route or policy is published.
 IPv4-mapped IPv6 destinations use the IPv4 tunnel table.
+The connected socket also takes `recvmsg_x` and `sendmsg_x`: NetworkExtension reads a
+tunnel only with `recvmsg_x`, and packets it cannot read keep the socket readable, so
+`identityservicesd` spins on its read event.
+
 An explicit NECP `utun` scope follows the tunnel's configured address families.
 NECP `COPY_INTERFACE` returns the live tunnel's name, index, MTU, delegate,
 multicast capability and scoped default routes. Unbound remote endpoint
