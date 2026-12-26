@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sat, 26 Dec 2026 10:20:00 -0800
+Subject: [PATCH] Copy BGRA8 render targets read as attachments on the Adreno
+ 730 instead of lying linear in place
+
+Guest screenshots came out with red and blue exchanged everywhere outside glass.
+The screenshot target is an IOSurface-backed, mutable B8G8R8A8 render target that
+its own pass may read as an attachment. As a linear image in place it comes out
+exchanged on Turnip; as an optimal image of its own it comes out right.
+
+The cause is narrowed to Turnip's linear swapped-format attachments in such passes,
+not proven. A DriverBug row makes the device use the copied form, at the cost of a
+copy in and out of each pass that uses such a target. The row names the Adreno 730,
+the only device measured. Other Turnip devices keep the linear image.
+---
+ crates/metal2vulkan-runtime/src/device.rs     |   6 +
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |  43 ++++++-
+ crates/metal2vulkan-runtime/src/floor.rs      |   8 ++
+ .../src/tests/driver_bugs.rs                  | 105 +++++++++++++-----
+ .../src/tests/one_path.rs                     |   6 +-
+ crates/metal2vulkan-runtime/src/texture.rs    |  14 +++
+ 6 files changed, 149 insertions(+), 33 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 2b5b9167..7bf35dc0 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -367,6 +367,9 @@ pub(crate) struct Core {
+     /// `OPTIMAL` images opt out of AFBC (via `VK_EXT_image_compression_control` when supported,
+     /// otherwise by probing `EXTENDED_USAGE | MUTABLE_FORMAT | STORAGE`).
+     pub(crate) avoid_optimal_color_afbc: bool,
++    /// `DriverBug::LinearSwappedColorAttachments` applies: a B8G8R8A8 colour render target that a
++    /// pass may read as an attachment takes the copied form, not a linear image in place.
++    pub(crate) copy_linear_swapped_inputs: bool,
+     /// `VK_EXT_image_compression_control` is enabled on this device for `avoid_optimal_color_afbc`,
+     /// allowing `VK_IMAGE_COMPRESSION_DISABLED_EXT` without adding `MUTABLE_FORMAT | STORAGE`
+     /// (which would also disable Mali Transaction Elimination / CRC on PanVK).
+@@ -1415,6 +1418,9 @@ impl Device {
+             linear_plane_pitch: (capabilities.driver_bugs)
+                 .contains(&crate::floor::DriverBug::LinearPlanePitch),
+             avoid_optimal_color_afbc,
++            copy_linear_swapped_inputs: capabilities
++                .driver_bugs
++                .contains(&floor::DriverBug::LinearSwappedColorAttachments),
+             avoid_optimal_color_afbc_via_ext,
+             keep_declared_shared_heap_coherence: capabilities
+                 .driver_bugs
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index c9039ea0..0d06c44e 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -12,19 +12,22 @@ use crate::floor::DriverBug;
+ 
+ /// One row of [`ROWS`]: `bug` on the drivers of `driver` from version `first` (Vulkan's
+ /// `driverVersion`, in the driver's own encoding) up to and not at `fixed`, or every later version
+-/// where no fixed driver exists, optionally excluding exact `driverInfo` byte strings.
++/// where no fixed driver exists, optionally excluding exact `driverInfo` byte strings, and
++/// optionally on the devices of the exact `deviceName` `device` alone.
+ struct Row {
+     bug: DriverBug,
+     driver: vk::DriverId,
+     first: u32,
+     fixed: Option<u32>,
+     driver_info_exclude: &'static [&'static str],
++    device: Option<&'static str>,
+ }
+ 
+ /// The rows, each written `DriverBug { ... }` with one field a line: `bug`; `driver`; `versions`,
+ /// `first..fixed` or, while no fixed driver exists, `first..`; optionally
+ /// `driver_info_exclude`, skipping drivers whose Vulkan `driverInfo` matches any of those exact
+-/// byte strings; `repro`, the minimal repro's path in this repository or its https reference;
++/// byte strings; optionally `device`, the exact `deviceName` of the one device where the bug was
++/// measured; `repro`, the minimal repro's path in this repository or its https reference;
+ /// `report`, where the repro was filed, its https reference; and `dies`, where the range is closed,
+ /// the test of this crate that holds the row applies inside its range and not at the fixed version.
+ /// The macro keeps `repro`, `report` and `dies` in the source, for the reader and
+@@ -36,6 +39,12 @@ macro_rules! rows {
+     (@fixed $fixed:literal) => {
+         Some($fixed)
+     };
++    (@device) => {
++        None
++    };
++    (@device $device:literal) => {
++        Some($device)
++    };
+     (@exclude) => {
+         &[]
+     };
+@@ -47,6 +56,7 @@ macro_rules! rows {
+         driver: $driver:expr,
+         versions: $first:literal..$($fixed:literal)?,
+         $(driver_info_exclude: &[$($exclude:literal),* $(,)?],)?
++        $(device: $device:literal,)?
+         repro: $repro:literal,
+         $(report: $report:literal,)?
+         $(dies: $dies:literal,)?
+@@ -57,6 +67,7 @@ macro_rules! rows {
+             first: $first,
+             fixed: rows!(@fixed $($fixed)?),
+             driver_info_exclude: rows!(@exclude $([$($exclude),*])?),
++            device: rows!(@device $($device)?),
+         },)*]
+     };
+ }
+@@ -201,6 +212,19 @@ const ROWS: &[Row] = rows! {
+         versions: 0..,
+         repro: "crates/metal2vulkan-runtime/src/tests/fetch.rs",
+     },
++    // Mesa Turnip (Adreno 730, iOS guest screenshots): a linear in-place B8G8R8A8 (mutable
++    // UNORM/SRGB) render target that a pass may read as an attachment of its own pass holds its
++    // colours with red and blue exchanged; as an optimal image of its own it is right. Cause
++    // narrowed to Turnip's tile-memory handling of linear swapped-format attachments, not
++    // proven. No fixed version is known, so the range stays open. Only this device was measured,
++    // and the copied form costs a copy in and out of a pass, so the row names it.
++    DriverBug {
++        bug: DriverBug::LinearSwappedColorAttachments,
++        driver: vk::DriverId::MESA_TURNIP,
++        versions: 0..,
++        device: "Turnip Adreno (TM) 730",
++        repro: "crates/metal2vulkan-runtime/src/tests/fetch.rs",
++    },
+     DriverBug {
+         bug: DriverBug::NonCoherentHostImports,
+         driver: vk::DriverId::ARM_PROPRIETARY,
+@@ -216,8 +240,13 @@ const ROWS: &[Row] = rows! {
+ };
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
+-/// `driverInfo` bytes `info`, in the table's order.
+-pub(crate) fn applying_to(driver: vk::DriverId, version: u32, info: &[u8]) -> Vec<DriverBug> {
++/// `driverInfo` bytes `info` on the device named `device`, in the table's order.
++pub(crate) fn applying_to(
++    driver: vk::DriverId,
++    version: u32,
++    info: &[u8],
++    device: &[u8],
++) -> Vec<DriverBug> {
+     (ROWS.iter())
+         .filter(|row| row.driver == driver && row.first <= version)
+         .filter(|row| row.fixed.is_none_or(|fixed| version < fixed))
+@@ -226,6 +255,7 @@ pub(crate) fn applying_to(driver: vk::DriverId, version: u32, info: &[u8]) -> Ve
+                 .iter()
+                 .any(|excluded| info == excluded.as_bytes())
+         })
++        .filter(|row| row.device.is_none_or(|name| device == name.as_bytes()))
+         .map(|row| row.bug)
+         .collect()
+ }
+@@ -239,5 +269,8 @@ pub(crate) fn applying(
+     let info = vulkan12
+         .driver_info_as_c_str()
+         .map_or(&[][..], std::ffi::CStr::to_bytes);
+-    applying_to(vulkan12.driver_id, properties.driver_version, info)
++    let device = properties
++        .device_name_as_c_str()
++        .map_or(&[][..], std::ffi::CStr::to_bytes);
++    applying_to(vulkan12.driver_id, properties.driver_version, info, device)
+ }
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 4081689a..c398ffe6 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1449,6 +1449,14 @@ pub enum DriverBug {
+     /// A by-region barrier inside an ordered subpass drains the tile. Flag every pipeline
+     /// in that subpass for rasterization order and keep the first load-to-read barrier.
+     InPassBarrierDrain,
++    /// Mesa Turnip: a mutable-format B8G8R8A8 colour render target lying in place as a linear
++    /// image over host memory comes out with red and blue exchanged when a pass may read it as an
++    /// attachment of its own pass (render pass objects with input attachments, held in tile
++    /// memory), and right as a tiled image of its own. The cause is narrowed to Turnip's
++    /// handling of linear B8G8R8A8 attachments in such passes (the input-attachment descriptor's
++    /// forced WZYX swap alone is not it: changing that did not fix it); it is not proven. The
++    /// device takes the copied form for such a target.
++    LinearSwappedColorAttachments,
+ }
+ 
+ /// No Metal counterpart: one item of the floor that a device lacks.
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 0bdef8d9..4280e26e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -12,8 +12,9 @@ use crate::texture::{misread_pitch, SLICE_BYTES, SLICE_TEXELS};
+ #[test]
+ fn multisample_tile_read_bug_range() {
+     let driver = vk::DriverId::IMAGINATION_PROPRIETARY;
+-    let affected =
+-        |id, version| applying_to(id, version, b"").contains(&DriverBug::MultisampleTileRead);
++    let affected = |id, version| {
++        applying_to(id, version, b"", ADRENO_730).contains(&DriverBug::MultisampleTileRead)
++    };
+     assert!(!affected(driver, 0x006a_5135));
+     assert!(affected(driver, 0x006a_5136));
+     assert!(!affected(driver, 0x006a_5137));
+@@ -23,6 +24,9 @@ fn multisample_tile_read_bug_range() {
+     ));
+ }
+ 
++/// The `deviceName` of the one device the Turnip row names.
++const ADRENO_730: &[u8] = b"Turnip Adreno (TM) 730";
++
+ /// The two rows that cover every version of the proprietary Mali driver.
+ const MALI_ALL: [DriverBug; 2] = [
+     DriverBug::InPassBarrierDrain,
+@@ -59,6 +63,7 @@ fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
+             DriverBug::NonCoherentHostImports,
+         ],
+         vk::DriverId::QUALCOMM_PROPRIETARY => &[DriverBug::StaleAttachmentReads],
++        vk::DriverId::MESA_TURNIP => &[DriverBug::LinearSwappedColorAttachments],
+         _ => &[],
+     }
+ }
+@@ -99,7 +104,7 @@ fn each_row_applies_to_its_own_driver_alone() {
+             .into_iter()
+             .chain((0..=64).map(vk::DriverId::from_raw))
+         {
+-            let bugs = applying_to(driver, version, b"");
++            let bugs = applying_to(driver, version, b"", ADRENO_730);
+             let id = driver.as_raw();
+             assert_eq!(bugs, rows_of(driver), "driver ID {id} at {version:#x}");
+         }
+@@ -174,23 +179,30 @@ fn the_linear_plane_pitch_row_misreads_a_slice_off_its_alignment() {
+ #[test]
+ fn mali_optimal_color_afbc_bug_range() {
+     let mali = vk::DriverId::ARM_PROPRIETARY;
+-    assert_eq!(applying_to(mali, 0x0c40_0fff, b""), MALI_ALL);
+-    assert!(applying_to(mali, 0x0c40_1000, b"").contains(&DriverBug::OptimalColorAfbc));
++    assert_eq!(applying_to(mali, 0x0c40_0fff, b"", ADRENO_730), MALI_ALL);
++    assert!(applying_to(mali, 0x0c40_1000, b"", ADRENO_730).contains(&DriverBug::OptimalColorAfbc));
++    assert!(
++        applying_to(mali, 0x0c40_1000, b"v1.r49p1-01eac0", ADRENO_730)
++            .contains(&DriverBug::OptimalColorAfbc)
++    );
+     assert!(
+-        applying_to(mali, 0x0c40_1000, b"v1.r49p1-01eac0").contains(&DriverBug::OptimalColorAfbc)
++        applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0", ADRENO_730)
++            .contains(&DriverBug::OptimalColorAfbc)
+     );
+     assert!(
+-        applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0").contains(&DriverBug::OptimalColorAfbc)
++        applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0.deadbeef", ADRENO_730)
++            .contains(&DriverBug::OptimalColorAfbc)
+     );
+-    assert!(applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0.deadbeef")
+-        .contains(&DriverBug::OptimalColorAfbc));
+     for verified in MALI_R49P1_03BET0_VERIFIED {
+-        assert_eq!(applying_to(mali, 0x0c40_1000, verified), MALI_ALL);
++        assert_eq!(
++            applying_to(mali, 0x0c40_1000, verified, ADRENO_730),
++            MALI_ALL
++        );
+     }
+-    assert_eq!(applying_to(mali, 0x0c40_1001, b""), MALI_ALL);
++    assert_eq!(applying_to(mali, 0x0c40_1001, b"", ADRENO_730), MALI_ALL);
+     assert_eq!(
+-        applying_to(vk::DriverId::MESA_TURNIP, 0x0c40_1000, b""),
+-        Vec::<DriverBug>::new()
++        applying_to(vk::DriverId::MESA_TURNIP, 0x0c40_1000, b"", ADRENO_730),
++        rows_of(vk::DriverId::MESA_TURNIP)
+     );
+ }
+ 
+@@ -200,20 +212,32 @@ fn mali_optimal_color_afbc_bug_range() {
+ #[test]
+ fn mali_declared_shared_heap_coherence_bug_range() {
+     let mali = vk::DriverId::ARM_PROPRIETARY;
+-    assert_eq!(applying_to(mali, 0x0c40_0fff, b""), MALI_ALL);
+-    assert!(applying_to(mali, 0x0c40_1000, b"").contains(&DriverBug::DeclaredSharedHeapCoherence));
+-    assert!(applying_to(mali, 0x0c40_1000, b"v1.r49p1-01eac0")
+-        .contains(&DriverBug::DeclaredSharedHeapCoherence));
+-    assert!(applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0")
+-        .contains(&DriverBug::DeclaredSharedHeapCoherence));
+-    assert!(applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0.deadbeef")
++    assert_eq!(applying_to(mali, 0x0c40_0fff, b"", ADRENO_730), MALI_ALL);
++    assert!(applying_to(mali, 0x0c40_1000, b"", ADRENO_730)
+         .contains(&DriverBug::DeclaredSharedHeapCoherence));
++    assert!(
++        applying_to(mali, 0x0c40_1000, b"v1.r49p1-01eac0", ADRENO_730)
++            .contains(&DriverBug::DeclaredSharedHeapCoherence)
++    );
++    assert!(
++        applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0", ADRENO_730)
++            .contains(&DriverBug::DeclaredSharedHeapCoherence)
++    );
++    assert!(
++        applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0.deadbeef", ADRENO_730)
++            .contains(&DriverBug::DeclaredSharedHeapCoherence)
++    );
+     for verified in MALI_R49P1_03BET0_VERIFIED {
+-        assert_eq!(applying_to(mali, 0x0c40_1000, verified), MALI_ALL);
++        assert_eq!(
++            applying_to(mali, 0x0c40_1000, verified, ADRENO_730),
++            MALI_ALL
++        );
+     }
+-    assert_eq!(applying_to(mali, 0x0c40_1001, b""), MALI_ALL);
+-    assert!(!applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000, b"")
+-        .contains(&DriverBug::DeclaredSharedHeapCoherence));
++    assert_eq!(applying_to(mali, 0x0c40_1001, b"", ADRENO_730), MALI_ALL);
++    assert!(
++        !applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000, b"", ADRENO_730)
++            .contains(&DriverBug::DeclaredSharedHeapCoherence)
++    );
+ }
+ 
+ /// `applying` reads `vulkan12.driver_info` as NUL-terminated bytes without requiring valid UTF-8,
+@@ -350,7 +374,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+ 
+ #[test]
+ fn panvk_optimal_color_afbc_bug() {
+-    let bugs = applying_to(vk::DriverId::MESA_PANVK, 0, b"");
++    let bugs = applying_to(vk::DriverId::MESA_PANVK, 0, b"", ADRENO_730);
+     assert_eq!(
+         bugs,
+         [
+@@ -359,3 +383,34 @@ fn panvk_optimal_color_afbc_bug() {
+         ]
+     );
+ }
++
++/// Mesa Turnip takes the linear-swapped-attachments row at every version on the Adreno 730 alone, and
++/// no other driver does.
++#[test]
++fn turnip_linear_swapped_color_attachments_bug() {
++    for version in [0, 1, 0x0200_0000, u32::MAX] {
++        assert_eq!(
++            applying_to(vk::DriverId::MESA_TURNIP, version, b"", ADRENO_730),
++            vec![DriverBug::LinearSwappedColorAttachments]
++        );
++        for device in [
++            &b""[..],
++            b"Turnip Adreno (TM) 740",
++            b"Turnip Adreno (TM) 750",
++        ] {
++            assert_eq!(
++                applying_to(vk::DriverId::MESA_TURNIP, version, b"", device),
++                []
++            );
++        }
++    }
++    for driver in (0..=64).map(vk::DriverId::from_raw) {
++        assert_eq!(
++            applying_to(driver, 0, b"", ADRENO_730)
++                .contains(&DriverBug::LinearSwappedColorAttachments),
++            driver == vk::DriverId::MESA_TURNIP,
++            "driver ID {}",
++            driver.as_raw()
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 861a6022..c1c93262 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -137,15 +137,15 @@ const ALLOWED: &[(&str, &str)] = &[
+     ("metal2vulkan-runtime/src/driver_bugs.rs", "driver: vk::DriverId,"),
+     (
+         "metal2vulkan-runtime/src/driver_bugs.rs",
+-        "pub(crate) fn applying_to(driver: vk::DriverId, version: u32, info: &[u8]) -> Vec<DriverBug> {",
++        ".driver_info_as_c_str()",
+     ),
+     (
+         "metal2vulkan-runtime/src/driver_bugs.rs",
+-        ".driver_info_as_c_str()",
++        "applying_to(vulkan12.driver_id, properties.driver_version, info, device)",
+     ),
+     (
+         "metal2vulkan-runtime/src/driver_bugs.rs",
+-        "applying_to(vulkan12.driver_id, properties.driver_version, info)",
++        ".device_name_as_c_str()",
+     ),
+     // The translator's `DeviceDescription`, which carries the identity for reports; nothing that
+     // derives reads it (`from_queries_derives_one_profile_whatever_the_identity`).
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 1ba524e3..8edd6a8f 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3957,6 +3957,20 @@ fn check_over(
+     bytes_per_row: u64,
+ ) -> Result<Result<Laid, OverCause>, Error> {
+     over_rows(d, plan, buffer, offset, bytes_per_row)?;
++    // DriverBug::LinearSwappedColorAttachments: a B8G8R8A8 colour render target a pass may read as
++    // an attachment comes out with red and blue exchanged as a linear image in place on Turnip:
++    // an image of its own, optimal, instead (counted as a copy for its reach, `RenderReach`).
++    if core.copy_linear_swapped_inputs
++        && plan
++            .usage
++            .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT)
++        && matches!(
++            plan.image_format(),
++            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
++        )
++    {
++        return Ok(Err(OverCause::RenderReach));
++    }
+     let (block, copy) = buffer.held();
+     // An image bound in imported memory is made for the import's handle
+     // (VUID-vkBindImageMemory-memory-02989), so in the undefined layout

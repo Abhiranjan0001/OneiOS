@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sat, 26 Dec 2026 05:48:23 -0800
+Subject: [PATCH] Order every pipeline of an ordered subpass when the host asks
+
+A framebuffer read after a draw whose pipeline has no rasterization-order flag
+waits on an in-pass barrier. Drivers with the in-pass barrier bug already get
+the flag on every pipeline of an ordered subpass, so only a rendering's first
+read pays for one.
+
+METAL2VULKAN_RASTER_ORDER=all asks for the same on any device with
+VK_EXT_rasterization_order_attachment_access. On Turnip each ordinary draw of
+the pass then flushes per overlapping primitive instead. On SM-S908U1 it
+removed 74% of the in-pass waits.
+
+Off by default. It changes pipeline state, not shaders.
+---
+ crates/metal2vulkan-runtime/src/device.rs       |  5 +++--
+ crates/metal2vulkan-runtime/src/floor.rs        | 17 +++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/one_path.rs  |  5 +++++
+ 3 files changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 99011d13..2b5b9167 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1404,9 +1404,10 @@ impl Device {
+             unified_layouts: capabilities.unified_layouts,
+             raster_order: capabilities.raster_order,
+             raster_order_all: capabilities.raster_order
+-                && capabilities
++                && (capabilities
+                     .driver_bugs
+-                    .contains(&crate::floor::DriverBug::InPassBarrierDrain),
++                    .contains(&crate::floor::DriverBug::InPassBarrierDrain)
++                    || floor::raster_orders_all()),
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index ae9a122b..4081689a 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1075,6 +1075,23 @@ pub(crate) fn count_ordinary(extended: bool, pixel: bool) {
+     }
+ }
+ 
++/// OneiOS: whether every pipeline of an ordered subpass takes the rasterization-order flag
++/// (`Core::raster_order_all`), for a device A/B, from `METAL2VULKAN_RASTER_ORDER=all` in the host's
++/// environment, read once. Unset, a driver with `DriverBug::InPassBarrierDrain` alone. With it a read in place after a
++/// draw that read none waits on no in-pass barrier (`RenderCommandEncoder::in_place_ordered`); on
++/// Turnip each such draw flushes per overlapping primitive instead (`GRAS_SC_CNTL`,
++/// `FLUSH_PER_OVERLAP`).
++pub(crate) fn raster_orders_all() -> bool {
++    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ALL.get_or_init(|| {
++        let all = std::env::var("METAL2VULKAN_RASTER_ORDER").is_ok_and(|v| v == "all");
++        if all {
++            eprintln!("metal2vulkan: METAL2VULKAN_RASTER_ORDER=all: every pipeline of an ordered subpass is ordered");
++        }
++        all
++    })
++}
++
+ /// A compute workgroup's threads, in all and along each of the first two axes, under the
+ /// small floor ([`small`]).
+ pub(crate) const SMALL_WORKGROUP: u32 = 512;
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index b6291ea5..861a6022 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -83,6 +83,11 @@ const DEVICE_TYPE: &[&str] = &["device_type", "deviceType"];
+ /// The lines that may hold what the scan finds on them, each by its crate's path and its text
+ /// with the comment removed and trimmed.
+ const ALLOWED: &[(&str, &str)] = &[
++    // OneiOS: a device A/B the host asks for by name (floor.rs). It names no device.
++    (
++        "metal2vulkan-runtime/src/floor.rs",
++        "let all = std::env::var(\"METAL2VULKAN_RASTER_ORDER\").is_ok_and(|v| v == \"all\");",
++    ),
+     // The small floor (floor.rs, `small`): what the host asks for a guest that draws with less,
+     // a watch's. It names no device: which devices are over it is decided by Vulkan's queries.
+     (

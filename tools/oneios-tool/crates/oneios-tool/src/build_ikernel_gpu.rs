@@ -1798,6 +1798,8 @@ mod tests {
                 "0009-turnip-grow-private-scratch-safely.patch",
                 "0010-turnip-release-partial-cache-probes.patch",
                 "0011-turnip-block-emulated-timeline-wait-any.patch",
+                "0012-turnip-count-written-colour-targets.patch",
+                "0013-turnip-read-raw-tables-through-the-texture-unit.patch",
             ]
         );
         for (patch, marker) in patches.iter().zip([
@@ -1812,6 +1814,8 @@ mod tests {
             "tu_bo_init_new(dev, NULL, &bo",
             "vk_pipeline_cache_object_unref(&builder->device->vk, &shader->base)",
             "vk_sync_type_is_vk_sync_timeline(waits[0].sync->type)",
+            "past the last one this draw writes",
+            "TU_RAW_WINDOWS",
         ]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
@@ -1965,6 +1969,10 @@ int main() {}
                 "0009-exchange-bgra10-xr-in-place-reads-once.patch",
                 "fn an_in_place_xr_colour_exchanges_red_and_blue_once",
             ),
+            ("0010-skip-texture-tests-no-binding-needs.patch", "pub(crate) fn ordinary_textures"),
+            ("0011-read-a-colour-input-once.patch", "fn a_color_input_is_read_once_where_the_consumer_asks"),
+            ("0012-order-every-pipeline-of-an-ordered-subpass.patch", "pub(crate) fn raster_orders_all"),
+            ("0013-copy-linear-bgra-attachments-on-turnip.patch", "LinearSwappedColorAttachments"),
         ];
         assert_eq!(m2v.len(), expected.len());
         for (patch, (name, marker)) in m2v.iter().zip(expected) {
