@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use super::supplicant_hidl::HidlSta;
+
 pub const SUP_SERVICE: &str = "android.hardware.wifi.supplicant.ISupplicant/default";
 pub const SUP_MANAGER: &str = "android.os.IServiceManager";
 pub const SUP_ISUPPLICANT: &str = "android.hardware.wifi.supplicant.ISupplicant";
@@ -720,6 +722,7 @@ pub struct Supplicant {
     pin: BssidPin,
     added_iface: bool,
     network_id: i32,
+    hidl: Option<HidlSta>, // set instead of the AIDL handles on a phone with only the HIDL supplicant
 }
 
 impl Supplicant {
@@ -757,6 +760,7 @@ impl Supplicant {
             network: None,
             pin: BssidPin::default(),
             added_iface: false,
+            hidl: None,
             network_id: 0,
         };
         s.connect_service(wait_ms).ok()?;
@@ -809,6 +813,9 @@ impl Supplicant {
         let mut waited = 0;
         let found = loop {
             let rc = self.call_handle(0, SM_GET_SERVICE, &parcel_get_service(SUP_SERVICE));
+            if matches!(rc, Err(e) if e.rc == -libc::ENOENT) && self.connect_hidl() {
+                return Ok(());
+            }
             if !matches!(rc, Err(e) if e.rc == -libc::ENOENT) || waited >= wait_ms {
                 break rc;
             }
@@ -866,7 +873,35 @@ impl Supplicant {
         Ok(())
     }
 
+    /// No AIDL service: the HIDL one, if the phone has it.
+    fn connect_hidl(&mut self) -> bool {
+        let (events, gone) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
+        let look_only = self.look_only();
+        // alive before the calls: callbacks and a death can arrive during them
+        self.shared.lock().dead = false;
+        match HidlSta::connect(
+            &self.ifname,
+            look_only,
+            Box::new(move |e| events.callback(&e)),
+            Box::new(move || gone.death(DEATH_COOKIE)),
+        ) {
+            Ok(sta) => {
+                br_info!("wifi: supplicant: using the HIDL service (this phone has no AIDL one)");
+                self.hidl = Some(sta);
+                true
+            }
+            Err(e) => {
+                self.shared.lock().dead = true;
+                if e.errno() != -libc::ENOENT {
+                    br_error!("wifi: supplicant (HIDL): {e}");
+                }
+                false
+            }
+        }
+    }
+
     fn drop_handles(&mut self) {
+        self.hidl = None;
         self.pin = BssidPin::default();
         for h in [self.network.take(), self.iface.take(), self.service.take()].into_iter().flatten() {
             self.conn.release(h);
@@ -895,6 +930,9 @@ impl Supplicant {
             s.joined = false;
             s.dead
         };
+        if let Some(h) = self.hidl.as_mut().filter(|_| !dead) {
+            return h.leave().map_err(|e| e.errno());
+        }
         let Some(iface) = self.iface.filter(|_| !dead) else { return Err(-libc::ENODEV) };
         let rc = self.call(iface, STA_DISCONNECT, &parcel_empty(SUP_STA_IFACE), None);
         self.forget_network();
@@ -944,6 +982,9 @@ impl Supplicant {
             br_error!("wifi: join: the network is WPA3 only and iOS gave a WPA2 key, not the password: not joined")
         })?;
         let _ = self.leave(); // one network at a time
+        if self.hidl.is_some() {
+            return self.join_hidl(join, &plan);
+        }
         let iface = self.iface.ok_or(-libc::ENODEV)?;
         let n = self
             .call_handle(iface, STA_ADD_NETWORK, &parcel_empty(SUP_STA_IFACE))
@@ -1037,6 +1078,22 @@ impl Supplicant {
         Ok(())
     }
 
+    fn join_hidl(&mut self, join: &OwJoin, plan: &Plan) -> Result<(), i32> {
+        let sta = self.hidl.as_mut().ok_or(-libc::ENODEV)?;
+        let id = sta.configure(join, plan).map_err(|e| e.errno())?;
+        {
+            let mut s = self.shared.lock();
+            s.start_selection();
+            s.keyed = plan.key_mgmt != KM_NONE && plan.key_mgmt != KM_OWE;
+        }
+        if let Err(e) = sta.select() {
+            self.shared.lock().joining = false;
+            return Err(e.errno());
+        }
+        br_info!("wifi: join: network {id} in the supplicant (HIDL), {}: selected", plan.kind);
+        Ok(())
+    }
+
     pub fn frequency(&self) -> u32 {
         self.shared.lock().frequency.max(0) as u32
     }
@@ -1054,6 +1111,9 @@ impl Supplicant {
 
     /// The interface's address, its networks' ids (at most `max`) and the signal poll; for the tool.
     pub fn status(&self, max: usize) -> Result<Status, i32> {
+        if let Some(h) = &self.hidl {
+            return h.status(max).map_err(|e| e.errno());
+        }
         let iface = self.iface.ok_or(-libc::ENODEV)?;
         let mac = self
             .conn
@@ -1095,6 +1155,9 @@ impl Drop for Supplicant {
     /// dead client's callback).
     fn drop(&mut self) {
         if !self.look_only() && !self.is_dead() {
+            if let Some(h) = self.hidl.as_mut() {
+                h.close();
+            }
             let _ = self.leave();
             if let (true, Some(service)) = (self.added_iface, self.service) {
                 // IfaceInfo: type (STA 0), name

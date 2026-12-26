@@ -24,6 +24,7 @@ pub mod proto; // drivers/net/oneios_wifi_proto.h
 pub mod sim; // wifi/sim.c
 pub mod station; // wifi/station.c
 pub mod supplicant; // wifi/supplicant.c, supplicant.h
+pub mod supplicant_hidl; // HIDL supplicant for phones with no AIDL one (no C original)
 pub mod traffic; // the counts and the `wifi: 60 s:` line (no C original)
 pub mod uplink; // the guest's frames that wait for wlan0's send buffer (no C original)
 pub mod wlan; // wifi/wlan.c
