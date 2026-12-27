@@ -1418,6 +1418,9 @@ with Xcode and uploads `ci-ikernel-guest-mac`. The Linux packaging job consumes 
 guest cache hit and runs `.github/scripts/check-mac-guest.sh` with `ONEIOS_REQUIRE_MAC_GUEST=1`.
 Local `oneios-tool release` checks for a full macOS SDK or a complete prebuilt guest before building
 and checks the extracted archive before publishing. See [building](building.md) for local staging.
+When the local publisher lacks the SDK, run **Build OneMacOS guest** on the release commit.
+Confirm the run's head SHA, then extract only `ci-ikernel-guest-mac` into `out/ikernel/guest-mac/`.
+This runs the same producer as the release workflow without starting another runtime or APK build.
 
 The hosted guest seed is [v0.1.123](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.123)
 from [055a7f22](https://github.com/akshaynexus/OneiOS/commit/055a7f22556475d49e7712c33423be08d5b7e833).

@@ -671,7 +671,8 @@ With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`
 To build the macOS files alone, run
 `oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input`.
 The Linux cross-build signs both Reims slices with the same Info.plist and resource envelope as it stages.
-For a host without the SDK, extract the matching `ci-ikernel-guest-mac` artifact into
+For a host without the SDK, dispatch **Build OneMacOS guest** on the release revision in GitHub Actions.
+Verify that run's commit and extract its `ci-ikernel-guest-mac` artifact into
 `out/ikernel/guest-mac/`. If using `IKERNEL_DIR`, put the files in its `guest-mac/` or `lib/guest-mac/`.
 Runtime staging validates them and keeps them separate from iOS in `lib/guest-mac/`.
 Local iOS-only builds can omit them. Publishing a runtime requires graphics, audio and DNS for
