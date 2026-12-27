@@ -2057,6 +2057,14 @@ fn host_device() {
     assert!(!tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 896 << 20);
     assert_eq!(tabs9.ram_task_cost, 3 << 20);
     assert!(tabs9.boot_args.split_whitespace().any(|arg| arg == "oneios-prewarm-max=256"));
+    // The Apple ID stack is off by default on the Tab S9; an explicit boot-args-add with =1 in xnuhost.conf wins.
+    assert!(boot_arg_is_zero(&tabs9.boot_args, "oneios-sapd-inject"));
+    assert!(boot_arg_is_zero(&tabs9.boot_args, "oneios-appleid-compat"));
+    let appleid_on = rig
+        .finish_sets(Some(&tabs9_props), None, &["boot-args-add=oneios-sapd-inject=1 oneios-appleid-compat=1"])
+        .unwrap();
+    assert!(!boot_arg_is_zero(&appleid_on.boot_args, "oneios-sapd-inject"));
+    assert!(!boot_arg_is_zero(&appleid_on.boot_args, "oneios-appleid-compat"));
     // Replay the X710's 5412 MiB after display connect with the recorded locked-session settings.
     let terms = FitTerms { reserve: 1536 << 20, awake: 150, ..tabs9.fit_terms() };
     let fit = ram_fit(5412 << 20, &terms);

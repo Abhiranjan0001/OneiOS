@@ -29,6 +29,15 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
 
 ## Current Tab S9 defaults and known limits
 
+- The Apple ID stack is off by default (owner decision, 2026-12-27). The profile adds `oneios-sapd-inject=0
+  oneios-appleid-compat=0` to the boot arguments, so the native SAPD session (`oneios-anisetted` on 127.0.0.1:6969, the
+  compat-shim mounts and the launchd cache bind) does not start and no shim is injected into the account and store
+  daemons. On this tablet iCloud answered `ICLOUD_UNSUPPORTED_DEVICE` (HTTP 409 on `/setup/signin/v2/login`) and the
+  App Store's first-use review failed (`convertWizard`, AMS error 305) with both OneiOS's stack and iDroid's iauth
+  0.6.0. Apps install by sideloading (OneInstaller, TrollStore Lite). To turn the stack back on, put
+  `boot-args-add=oneios-sapd-inject=1 oneios-appleid-compat=1` in `xnuhost.conf`; an explicit value there wins.
+  Host test: `config::tests` (the Tab S9 profile asserts). Previously the line was set in `xnuhost.conf` by hand and
+  the app rewrote the file on the next switch, dropping it.
 - `panel-fallback=2560x1600@60`, `scale=2`, `display-present=window`, and the default display format. The 60 Hz guest default reduces display work during bring-up. Set `hz=120` in the session configuration to restore 120 Hz. The display helper rotates the landscape guest onto Android's portrait layer space; `touch-rotate=270` and `pen-rotate=270` apply the inverse input mapping.
 - Session 8 (d34b477a) reached 2048 MiB guest RAM with 896 MiB reserved for GPU sizing. This estimate is not a cap.
   KGSL reported 1058 MiB held and host MemAvailable reached a low of 1753 MiB. Keep automatic sizing and host headroom.

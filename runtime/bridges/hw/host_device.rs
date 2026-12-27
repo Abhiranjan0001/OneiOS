@@ -1257,7 +1257,11 @@ static TABLE: [HostDevice; 25] = [
             "thermal-cap-uclamp-max=640",
             "thermal-cap-dwell-ms=30000",
             "session-mode=takeover",
-            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd,com.apple.momentsd,com.apple.coreduetd,com.apple.mediastream.mstreamd,com.apple.photoanalysisd,com.apple.spotlightknowledged,com.apple.spotlightknowledged.updater,com.apple.knowledgeconstructiond,com.apple.siriinferenced,com.apple.siriknowledged oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-max=256 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-bb-idle-ms=5000 oneios-bb-idle-max-mib=160 oneios-bb-bo-cache-mb=96",
+            // Owner decision 2026-12-27: the Apple ID stack is off on this tablet. oneios-sapd-inject=0 keeps the
+            // native SAPD session (oneios-anisetted on 127.0.0.1:6969, the compat-shim mounts, the launchd cache bind)
+            // from starting; oneios-appleid-compat=0 keeps the shims out of the account and store daemons. iCloud
+            // answers ICLOUD_UNSUPPORTED_DEVICE either way. A boot-args-add in xnuhost.conf with =1 turns it back on.
+            "boot-args-add=oneios-sapd-inject=0 oneios-appleid-compat=0 oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd,com.apple.momentsd,com.apple.coreduetd,com.apple.mediastream.mstreamd,com.apple.photoanalysisd,com.apple.spotlightknowledged,com.apple.spotlightknowledged.updater,com.apple.knowledgeconstructiond,com.apple.siriinferenced,com.apple.siriknowledged oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-max=256 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-bb-idle-ms=5000 oneios-bb-idle-max-mib=160 oneios-bb-bo-cache-mb=96",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
