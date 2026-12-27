@@ -276,6 +276,19 @@ show 13 and 7 successful scans respectively with native runtime 0.1.123. Both
 delivered a 2,280-byte scan result. Neither recorded a join request or a rejected
 association. The captures lack the guest Wi-Fi daemon's reason for stopping there.
 
+Those two sessions and [#646](https://github.com/akshaynexus/OneiOS/issues/646)
+on 24C69 all logged `unhandled APPLE80211 req=29 set=0` after receiving scan
+records. The native bridge only handled the write side of DEAUTH. A read
+now returns a versioned record with a zero reason and peer before the first
+join, or the reported reason and former peer after an involuntary disconnect.
+The record is independent of the current AP and clears on power-off or a new
+join. Reading it never disconnects the radio or advances a scan.
+
+The host socket replay now reads request 29 between a scan result and a
+simulated association. The native control tests also cover link loss and
+reset. Phone not booted. The captures do not establish whether this error
+alone stopped the guest from attempting to join.
+
 A host test found a scan mismatch with two WPA2 networks whose 32-byte names
 differed by one non-UTF-8 byte. Converting the names to text made them identical
 and the bridge could no longer match the selected network. The native bridge now

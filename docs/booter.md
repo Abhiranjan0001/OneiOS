@@ -3144,6 +3144,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   number on every queued callback. It also checks for a newer request when
   publishing the result so a correction during a radio call stays pending.
   The worker releases the queue lock before calling the radio or starting DHCP.
+  Native `wifi.sock` operation 20 returns the last involuntary disconnection reason
+  and peer for Apple80211 GET 29. Power-off and a new join clear the record.
   DHCP has a separate deadline and
   sends the address event after configuring the lease and routing. If the
   initial address request fails, the radio worker retries after 500 ms with exponential backoff

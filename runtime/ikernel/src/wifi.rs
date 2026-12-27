@@ -40,6 +40,7 @@ pub const CTL_OP_SCAN_CLEAR: u16 = 16;
 const CTL_OP_AWDL_REQUEST: u16 = 17;
 const CTL_OP_AWDL_SUBSCRIBE: u16 = 18;
 const CTL_OP_CURRENT_BSS: u16 = 19;
+const CTL_OP_LAST_DEAUTH: u16 = 20;
 const CTL_AWDL_SOCK_NAME: &str = "awdl.sock";
 pub(crate) const AWDL_MAX_REQUEST: usize = 4096;
 pub const CTL_REPLY: u16 = 0x8000;
@@ -1122,7 +1123,14 @@ fn call_on(conn: &mut Conn, op: u16, payload: &[u8]) -> Result<(i32, Vec<u8>), c
     }
     // State replies have a fixed size. Association identity reads must not
     // allocate a full 32 KiB scan page for each small control response.
-    let mut buf = vec![0u8; if op == CTL_OP_GET_STATE { CTL_REPLY_HDR_LEN + CTL_STATE_LEN } else { CTL_MAX_MSG }];
+    let mut buf = vec![
+        0u8;
+        if matches!(op, CTL_OP_GET_STATE | CTL_OP_LAST_DEAUTH) {
+            CTL_REPLY_HDR_LEN + CTL_STATE_LEN
+        } else {
+            CTL_MAX_MSG
+        }
+    ];
     loop {
         // SAFETY: receives one packet into our buffer (SO_RCVTIMEO bounds the wait).
         let n = unsafe { libc::recv(conn.fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
@@ -1375,6 +1383,21 @@ pub(crate) fn link_state(fallback: impl FnOnce() -> WifiState) -> WifiState {
 }
 
 fn request_get(ty: i32, capacity: usize, fallback: impl FnOnce() -> WifiState) -> Answer {
+    if ty == IOC_DEAUTH {
+        // GET 29 is a read, even before the first association. apple80211_deauth_data
+        // contains a version, a reason, a six-byte peer address and two pad bytes.
+        let mut record = u32s(&[1, 0, 0, 0]);
+        match call(CTL_OP_LAST_DEAUTH, &[]) {
+            Ok((0, b)) if b.len() == 10 => {
+                record[4..8].copy_from_slice(&le_u32(&b, 0).to_ne_bytes());
+                record[8..14].copy_from_slice(&b[4..]);
+            }
+            Ok((rc, _)) if rc == -libc::EOPNOTSUPP => {} // older hosts keep no history
+            Err(_) => {}                                 // no live control
+            _ => return Answer::Err(d::EIO_),
+        }
+        return Answer::Out(record);
+    }
     // wifid drains the independent background batch before a foreground scan.
     // We do no offloaded scans. End its empty cursor without querying the radio
     // or consuming/restarting the foreground reader (iDroid d0164e72).
@@ -3085,6 +3108,7 @@ mod tests {
                 let (op, seq) = (le_u16(m, 0), le_u32(m, 4));
                 let (rc, payload): (i32, Vec<u8>) = match op {
                     CTL_OP_GET_STATE => (0, host_state.lock().unwrap().clone()),
+                    CTL_OP_LAST_DEAUTH => (0, vec![0; 10]),
                     CTL_OP_SET_POWER => {
                         let on = m[CTL_HDR_LEN];
                         power_sets.lock().unwrap().push(on);
@@ -3149,6 +3173,7 @@ mod tests {
         assert_eq!(userclient_request(false, &short, &[], 139, WifiState::default), Err(d::EINVAL_));
         let network = read(IOC_SCAN_RESULT).unwrap();
         assert_eq!(&network[0x60..0x65], b"\x04Home");
+        assert_eq!(read(IOC_DEAUTH), Ok(u32s(&[1, 0, 0, 0])));
         assert_eq!(read(IOC_BATCH_SCAN_RESULT), Err(d::EIO_));
         assert_eq!(read(IOC_SCAN_RESULT), Err(d::EIO_), "the foreground cursor must not restart");
         assert_eq!(&read(IOC_SCAN_RESULT).unwrap()[0x60..0x65], b"\x04Home");
@@ -3158,6 +3183,7 @@ mod tests {
         join[0x10..0x14].copy_from_slice(&4u32.to_ne_bytes());
         join[0x14..0x18].copy_from_slice(&network[0x61..0x65]);
         assert_eq!(set(IOC_ASSOCIATE, &join, ASSOC_REQUEST27_LEN), Ok(()));
+        assert_eq!(read(IOC_DEAUTH), Ok(u32s(&[1, 0, 0, 0])));
         assert_eq!(read(IOC_SSID), Ok(b"Home".to_vec()));
         clear_scan_view();
         set_sock_path_for_test(None);

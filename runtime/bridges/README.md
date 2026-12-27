@@ -5,6 +5,9 @@ keeps event delivery in xnuhost and pins results per guest reader. The supplican
 callback holds its own session's sink. Its weak control reference and the quiet
 flag on teardown keep it separate from a new takeover
 ([iDroid callback lifecycle](https://github.com/tiann/iDroid/commit/686d425c)).
+Native `wifi.sock` operation 20 returns a little-endian 32-bit reason and the six-byte
+peer address for the last involuntary link loss. Apple80211 GET 29 reads this
+record without changing scan or association state.
 
 The crate `onebridges` (Rust, in the runtime's workspace `runtime/Cargo.toml`; `runtime/RUST.md`). What each device
 is, on the phone and for iOS: `docs/hardware.md`. The kernel side (C, built into the hosted kernel): `drivers/`. The

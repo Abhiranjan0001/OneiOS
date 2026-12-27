@@ -2878,6 +2878,7 @@ fn path_exists(p: &str) -> bool {
 //   15 DISCONNECT  ()                     -> ()
 //   16 SCAN_CLEAR  ()                     -> ()
 //   19 CURRENT_BSS ()                     -> GET_SCAN page for the actual association only
+//   20 LAST_DEAUTH ()                     -> u32 reason, [6] peer (all zero if none)
 //
 // A GET_SCAN entry: [6] bssid, u8 ssid_len, [32] ssid, i16 rssi, i16 noise, u16 freq_mhz, u16 beacon_interval,
 // u16 capability, u32 age_ms, u16 ie_len, ie_len bytes of whole information elements (at most MAX_SCAN_IES).
@@ -2894,6 +2895,7 @@ pub const CTL_OP_JOIN: u16 = 14;
 pub const CTL_OP_DISCONNECT: u16 = 15;
 pub const CTL_OP_SCAN_CLEAR: u16 = 16;
 const CTL_OP_CURRENT_BSS: u16 = 19;
+const CTL_OP_LAST_DEAUTH: u16 = 20;
 pub const CTL_REPLY: u16 = 0x8000;
 pub const CTL_HDR_LEN: usize = 8;
 pub const CTL_REPLY_HDR_LEN: usize = 12;
@@ -3433,6 +3435,8 @@ struct ScanCache {
     // CURRENT_NETWORK must keep the associated AP's RSN and capabilities even when
     // a subsequent scan omits it or SCANCACHE_CLEAR clears the discovery list.
     current: Option<ScannedBss>,
+    // Keep a departed AP separate from the current identity and the discovery list.
+    last_deauth: [u8; 10],
     generation: u32,
     list: Vec<ScannedBss>,
     /// Only a fresh dump resets this anchor. Reuse advances generation, never the observation.
@@ -3640,6 +3644,10 @@ impl Ctl {
         {
             let mut cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
             cache.current = None;
+            if involuntary && old.link == LINK_UP && reason != 0 {
+                cache.last_deauth[..4].copy_from_slice(&reason.to_le_bytes());
+                cache.last_deauth[4..].copy_from_slice(&old.bssid);
+            }
             if power == Some(false) {
                 *cache = ScanCache { generation: cache.generation.wrapping_add(1), ..Default::default() };
             }
@@ -3756,6 +3764,10 @@ impl Ctl {
                 self.enqueue(if reuse { Cmd::ScanReused } else { Cmd::Scan(ssid) });
                 Some((0, Vec::new()))
             }
+            CTL_OP_LAST_DEAUTH => {
+                let cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
+                Some((0, cache.last_deauth.to_vec()))
+            }
             CTL_OP_CURRENT_BSS => {
                 let cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
                 Some((0, encode_scan_page(cache.generation, cache.current.as_slice(), 0, Duration::ZERO)))
@@ -3785,6 +3797,7 @@ impl Ctl {
                     return Some((-libc::ENXIO, Vec::new()));
                 }
                 // The join is under way from the request on: ASSOCIATE_RESULT reads "running" at once.
+                self.scan.lock().unwrap_or_else(PoisonError::into_inner).last_deauth = [0; 10];
                 self.with_live(|l| {
                     l.assoc_result = ASSOC_RUNNING;
                     if l.link != LINK_UP {
@@ -6631,6 +6644,28 @@ mod tests {
         worker.update_address(Some(&link));
         assert_eq!(ctl.live_snapshot(), before);
         assert_eq!(*log.lock().unwrap(), ["configure len=5"]);
+    }
+
+    #[test]
+    fn deauth_query_is_read_only_and_scoped_to_the_previous_link() {
+        let ctl = Ctl::new(LiveWifi { powered: true, link: LINK_UP, bssid: [2; 6], ..Default::default() });
+        let get = || ctl.request(-1, CTL_OP_LAST_DEAUTH, &[]).unwrap();
+        assert_eq!(get(), (0, vec![0; 10]));
+        assert_eq!(ctl.live_snapshot().link, LINK_UP);
+        for reset in [CTL_OP_JOIN, CTL_OP_SET_POWER] {
+            ctl.with_live(|l| {
+                l.link = LINK_UP;
+                l.bssid = [2; 6];
+            });
+            assert!(ctl.clear_link(None, true, 4));
+            ctl.request(-1, CTL_OP_SCAN_CLEAR, &[]);
+            assert_eq!(get(), (0, vec![4, 0, 0, 0, 2, 2, 2, 2, 2, 2]));
+            assert_eq!(ctl.live_snapshot().bssid, [0; 6]);
+            let request =
+                if reset == CTL_OP_JOIN { jreq(b"Cafe", KEY_NONE, &[], true).encode().to_vec() } else { vec![0] };
+            assert_eq!(ctl.request(-1, reset, &request).unwrap().0, 0);
+            assert_eq!(get(), (0, vec![0; 10]));
+        }
     }
 
     #[test]
