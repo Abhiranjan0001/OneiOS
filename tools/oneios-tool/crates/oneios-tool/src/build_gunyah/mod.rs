@@ -442,21 +442,11 @@ pub(crate) fn apply_patch(dir: &Path, file: &Path) -> Result<()> {
 }
 
 pub(crate) fn checked(command: &mut Command, what: &str) -> Result<()> {
-    let status = if let Some(stage) = oneios_common::progress::active_stage() {
-        oneios_common::progress::run_command_with_stage(command, &stage, true)
-    } else if !oneios_common::progress::is_cli_suppressed() {
-        let task = oneios_common::progress::TaskProgress::new(what);
-        let res = oneios_common::progress::run_command_with_progress(command, &task, true);
-        match &res {
-            Ok(s) if s.success() => task.finish(),
-            Ok(s) => task.fail(format!("{what}: {s}")),
-            Err(e) => task.fail(e.to_string()),
-        }
-        res
-    } else {
-        command.status()
-    }
-    .map_err(|e| format!("{what}: could not start {}: {e}", command.get_program().to_string_lossy()))?;
+    // Callers (gen_kapi.awk, u_format_table.py, minijail, unzip -p) attach `.stdout(file)` to capture generated
+    // sources and binaries directly; do not replace their stdio with pipes.
+    let status = command
+        .status()
+        .map_err(|e| format!("{what}: could not start {}: {e}", command.get_program().to_string_lossy()))?;
     if status.success() {
         Ok(())
     } else {
@@ -766,6 +756,18 @@ mod tests {
         assert_ne!(first, patch_signature("c0ffee", std::slice::from_ref(&a)).unwrap());
         assert_ne!(first, patch_signature("decaf", &[]).unwrap());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn checked_preserves_stdout_file_redirect() {
+        let out_path = std::env::temp_dir().join(format!("gunyah-checked-stdout-{}.txt", std::process::id()));
+        let file = fs::File::create(&out_path).unwrap();
+        let _stage = oneios_common::progress::stage_pipeline("test", &["gen".to_owned()]);
+        checked(Command::new("sh").args(["-c", "printf 'generated-abi-header\n'"]).stdout(file), "redirect test")
+            .unwrap();
+        let got = fs::read_to_string(&out_path).unwrap();
+        let _ = fs::remove_file(&out_path);
+        assert_eq!(got, "generated-abi-header\n");
     }
 
     #[test]
