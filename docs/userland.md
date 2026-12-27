@@ -1064,6 +1064,27 @@ Only the first SpringBoard on the Galaxy S25 FE profile with iOS 27.3 loads it. 
 [startup check](native-runtime.md#s25-fe-springboard-startup) uses Darwin notifications and a main-queue
 callback. It never triggers solely because the display is static.
 
+## Import a saved Wi-Fi network
+
+In the packaged UIKit OneiOS app, tap **Import Saved Wi-Fi (Opt-In)**, approve reading
+the saved network names and choose one. For a personal network, enter its password
+in the secure field. Confirm **Save** to let iOS add the configuration and try to
+join if it is nearby. Check the connection in Settings. A successful save alone
+does not prove association or DHCP.
+
+This requires matching switch scripts, xnuhost and the signed companion. The switch
+prepares a private host list before takeover. The guest receives names only on request. It handles
+UTF-8 SSIDs in the primary Android user's readable Wi-Fi XML stores for open and
+WPA personal networks, including hidden networks. Unreadable stores, non-UTF-8
+names and unsupported security types are skipped. Android passwords are never
+copied to the guest. The app uses the public NetworkExtension hotspot configuration
+API. No configuration is applied at startup or when the picker is cancelled.
+
+[Galaxy S23 report #647](https://github.com/akshaynexus/OneiOS/issues/647) reached
+the old host's unconditional refusal. Host tests cover request handling, deduplication,
+XML escapes, hex names, malformed data and filtering. The app cross-built and signed
+on Linux. Network selection, saving and association still need a phone boot.
+
 ## VPN consent on the software guest
 
 The signed `vpn-auth` guest helper is inserted into `nehelper` when present.

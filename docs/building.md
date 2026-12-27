@@ -2957,6 +2957,10 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+For [saved Wi-Fi selection](userland.md#import-a-saved-wi-fi-network), build
+`oneios-tool build ikernel guest --guest-parts oneios-app`. The UIKit companion links
+NetworkExtension and needs the matching xnuhost, switch and return scripts.
+
 `oneios-tool release-notes` prints the [public release notes](#public-release-notes) as Markdown to stdout
 without building or publishing. Supply both APK fields for the main release when it includes the app.
 Use `--kit` to preview the separate SAPD kit body.

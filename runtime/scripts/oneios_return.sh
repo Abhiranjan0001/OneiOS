@@ -125,6 +125,7 @@ sync_bounded() {
 # Unlinks any copied host Wi-Fi credential files staged for ikernel's net_uplink so saved
 # credentials never persist on disk across returns, early exits, or failsafe reboots.
 scrub_ikernel_wifi_creds() {
+    rm -f "$CTL/wifi-choices.json" 2>/dev/null
     rm -f "$S/data/ikernel-scratch/WifiConfigStore.xml" \
           "$S/data/ikernel-scratch/WifiConfigStore-legacy.xml" \
           "$S/data/ikernel-scratch/wpa_supplicant.conf" \

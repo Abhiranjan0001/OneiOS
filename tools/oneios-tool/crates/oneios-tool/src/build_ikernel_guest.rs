@@ -3876,6 +3876,8 @@ pub(crate) fn plan_units(
                         "CoreGraphics",
                         "-framework",
                         "QuartzCore",
+                        "-framework",
+                        "NetworkExtension",
                     ]
                     .into_iter()
                     .map(str::to_owned)
@@ -5568,6 +5570,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             Some(Path::new("guest/Applications/OneiOS.app/Info.plist"))
         );
         assert!(app.entitlements.is_some());
+        assert!(app.flags.windows(2).any(|pair| pair == ["-framework", "NetworkExtension"]));
         let audio = by_key("audio");
         assert_eq!(audio.sources, [cache.join("guest/audio/idroid_audio.c")]);
         assert_eq!(

@@ -652,6 +652,15 @@ pub fn main() -> i32 {
     if argv.get(1).map(String::as_str) == Some("--prop-wait") {
         return crate::propwait::main(&argv[2..]);
     }
+    if argv.get(1).map(String::as_str) == Some("--prepare-wifi-picker") {
+        return match crate::ikernel_host::control_link::prepare_wifi_picker(
+            std::path::Path::new("/"),
+            std::path::Path::new("/data/local/tmp/oneios/control"),
+        ) {
+            Ok(()) => 0,
+            Err(_) => EXIT_SETUP,
+        };
+    }
     // --ro-bind PATH...: remount existing bind mounts read-only via mount(2) directly (BusyBox 1.36 on KernelSU/S25/S26
     // fails to match single-file bind mounts in /proc/mounts; burugou05-wq/OneiOS e85405f1).
     if argv.get(1).map(String::as_str) == Some("--ro-bind") {

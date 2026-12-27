@@ -3,12 +3,13 @@
  * OneiOS Companion App (org.oneios.ControlCenter)
  * Native arm64e iOS 27 UIKit system app following Apple iOS 27 Human Interface Guidelines.
  * Compiled on Linux against standard iOS frameworks only (UIKit, Foundation,
- * CoreFoundation, CoreGraphics, QuartzCore). Zero Apple private headers.
+ * CoreFoundation, CoreGraphics, QuartzCore, NetworkExtension). Zero Apple private headers.
  */
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <NetworkExtension/NEHotspotConfigurationManager.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <notify.h>
@@ -370,21 +371,6 @@ static NSString *oneios_trigger_return_to_oneui(void) {
                                       fileErr ?: @"no active OneiOS session"];
 }
 
-static NSString *oneios_trigger_import_wifi(void) {
-    NSString *json = @"{\"action\":\"import_wifi\",\"reason\":\"user opted in to import saved Wi-Fi networks\",\"source\":\"org.oneios.ControlCenter\",\"version\":1}\n";
-    NSData *payload = [json dataUsingEncoding:NSUTF8StringEncoding];
-    NSString *sockReply = nil;
-    if (oneios_send_control_socket(payload, &sockReply)) {
-        return sockReply.length ? sockReply : @"Wi-Fi import request sent over control.sock.";
-    }
-    NSString *reqPath = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSImportWifiReqFile];
-    NSString *fileErr = nil;
-    if (oneios_atomic_write_data(reqPath, payload, &fileErr)) {
-        return [NSString stringWithFormat:@"Queued opt-in Wi-Fi import at %@.", reqPath];
-    }
-    return [NSString stringWithFormat:@"Host control bridge unavailable (%@).",
-                                      fileErr ?: @"no active OneiOS session"];
-}
 
 static NSString *oneios_trigger_pen_button(NSString *mapping, NSString *requestID) {
     NSMutableDictionary *request = [@{
@@ -650,6 +636,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     NSArray<NSArray<NSString *> *> *_bridgeDefs;
     NSString *_actionStatusText;
     NSString *_privacyRequestID;
+    NSString *_wifiRequestID;
     NSString *_privacyError;
     BOOL _privacyEnablePending;
     BOOL _privacyEnableValue;
@@ -894,6 +881,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 - (void)onTelemetryUpdated {
     [self updateHeaderMetrics];
     if (_privacyRequestID) [self checkPrivacyReply];
+    if (_wifiRequestID) [self checkWifiReply];
     if (_penRequestID) [self checkPenReply];
     if (_touchRequestID) [self checkTouchReply];
     if (!self.tableView.isDragging && !self.tableView.isDecelerating) {
@@ -1597,38 +1585,99 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)promptImportWifi {
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"Import Saved Wi-Fi"
-                         message:@"Request the OneiOS host bridge to import saved Android Wi-Fi networks into iOS? This is strictly opt-in."
-                  preferredStyle:UIAlertControllerStyleAlert];
+- (void)saveWifiNetwork:(NSDictionary *)network {
+    NSString *name = as_string(network[@"ssid"]);
+    BOOL secured = [as_number(network[@"secured"]) boolValue];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:name
+        message:secured ? @"Enter the Wi-Fi password to save this network in iOS."
+                        : @"Save this open network in iOS? It may join automatically."
+        preferredStyle:UIAlertControllerStyleAlert];
+    if (secured) {
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.secureTextEntry = YES;
+            field.textContentType = UITextContentTypePassword;
+            field.placeholder = @"Wi-Fi password";
+        }];
+    }
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Import"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-                                                (void)action;
-                                                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                                                    NSString *msg = oneios_trigger_import_wifi();
-                                                    dispatch_async(dispatch_get_main_queue(), ^{
-                                                        [weakSelf updateActionFooter:msg];
-                                                    });
-                                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
-                                                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                                                                       NSString *respPath = oneios_resolve_read_path(kOneiOSImportWifiRespFile);
-                                                                       NSData *resp = [NSData dataWithContentsOfFile:respPath];
-                                                                       if (resp.length > 0) {
-                                                                           NSDictionary *d = as_dict([NSJSONSerialization JSONObjectWithData:resp options:0 error:nil]);
-                                                                           NSString *hostMsg = as_string(d[@"message"]);
-                                                                           if (hostMsg.length > 0) {
-                                                                               dispatch_async(dispatch_get_main_queue(), ^{
-                                                                                   [weakSelf updateActionFooter:hostMsg];
-                                                                               });
-                                                                           }
-                                                                       }
-                                                                   });
-                                                });
-                                            }]];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSString *password = weakAlert.textFields.firstObject.text;
+        if (secured && !password.length) {
+            [self updateActionFooter:@"Password required. Network was not saved."];
+            return;
+        }
+        NEHotspotConfiguration *config = secured ?
+            [[NEHotspotConfiguration alloc] initWithSSID:name passphrase:password isWEP:NO] :
+            [[NEHotspotConfiguration alloc] initWithSSID:name];
+        config.hidden = [as_number(network[@"hidden"]) boolValue];
+        config.joinOnce = NO;
+        [self updateActionFooter:@"Waiting for iOS to save the network…"];
+        [NEHotspotConfigurationManager.sharedManager applyConfiguration:config completionHandler:^(NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self updateActionFooter:error ? [NSString stringWithFormat:@"Could not save network. %@", error.localizedDescription]
+                                               : @"Network saved. Check the connection in Settings > Wi-Fi."];
+            });
+        }];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)checkWifiReply {
+    NSString *requestID = _wifiRequestID;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *path = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSImportWifiRespFile];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) return;
+        NSDictionary *reply = as_dict([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
+        if (![requestID isEqualToString:as_string(reply[@"request_id"])]) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self->_wifiRequestID isEqualToString:requestID]) return;
+            self->_wifiRequestID = nil;
+            [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+            [self updateActionFooter:as_string(reply[@"message"]) ?: @"Wi-Fi import failed."];
+            if (![as_number(reply[@"ok"]) boolValue]) return;
+            UIAlertController *picker = [UIAlertController alertControllerWithTitle:@"Saved Wi-Fi Networks"
+                message:@"Choose a network to add to iOS." preferredStyle:UIAlertControllerStyleAlert];
+            for (id item in as_array(reply[@"networks"])) {
+                NSDictionary *network = as_dict(item);
+                NSString *name = as_string(network[@"ssid"]);
+                NSNumber *secured = as_number(network[@"secured"]);
+                if (!name.length || !secured) continue;
+                NSString *title = [name stringByAppendingString:secured.boolValue ? @" (Personal)" : @" (Open)"];
+                [picker addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                    [self saveWifiNetwork:network];
+                }]];
+            }
+            [picker addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+            [self presentViewController:picker animated:YES completion:nil];
+        });
+    });
+}
+
+- (void)promptImportWifi {
+    if (_wifiRequestID) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Import Saved Wi-Fi"
+        message:@"Read saved network names from Android? Choose one to save in iOS. Protected networks require you to enter the password."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Show Networks" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSString *requestID = NSUUID.UUID.UUIDString;
+        self->_wifiRequestID = requestID;
+        [self updateActionFooter:@"Reading saved network names…"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *request = @{@"action":@"import_wifi", @"request_id":requestID, @"version":@1};
+            NSData *data = [NSJSONSerialization dataWithJSONObject:request options:0 error:NULL];
+            NSString *path = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSImportWifiReqFile];
+            BOOL sent = data && oneios_atomic_write_data(path, data, NULL);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, sent ? 5 * NSEC_PER_SEC : 0), dispatch_get_main_queue(), ^{
+                if (![self->_wifiRequestID isEqualToString:requestID]) return;
+                self->_wifiRequestID = nil;
+                [self updateActionFooter:sent ? @"No Wi-Fi list received. Check that the runtime and app are up to date."
+                                             : @"Could not request the Wi-Fi list."];
+            });
+        });
+    }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 

@@ -2885,6 +2885,14 @@ On the Galaxy S26 Ultra, the native control link accepts an optional string `req
 for a decoded request. The [companion app](../userland/OneiOSApp/README.md) uses that ID to
 ignore replies from earlier updates.
 
+Before hiding Android data, the native iOS switch runs `xnuhost --prepare-wifi-picker` once.
+It extracts eligible names, security flags and hidden flags from Android shared and user 0 Wi-Fi
+XML stores to `control/wifi-choices.json` (0600, read-only in the session, removed on return).
+The native control link accepts `import_wifi.request` with action `import_wifi` and a nonempty
+`request_id` up to 64 bytes, then returns the ID and network choices (`ssid`, `secured`, `hidden`) in
+a mode 0600 `import_wifi.response.json`. The [UIKit picker](userland.md#import-a-saved-wi-fi-network)
+removes the matched reply. Only the count is logged. The guest never receives the Android store.
+
 The native control link accepts `touch_rotate.request` (`action: touch_rotate`, `degrees` 0, 90, 180 or 270,
 optional `request_id`; issue #520) in an iOS touch session: xnuhost turns the session's touch to that angle at once
 and saves `touch-rotate=N` in the separate `config/xnuhost.conf`, then writes `touch_rotate.response.json` (`ok`,

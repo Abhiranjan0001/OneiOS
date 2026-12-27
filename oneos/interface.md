@@ -232,6 +232,11 @@ posted` and leaves the boot screen visible under its empty layer, until `session
 matches is unchanged. A helper started again in a session that is already ready posts at once. The fork's rule
 (`display_up`), its 30 s rule for a renderer that never drew and the dead-man timer need no change.
 
+**Native iOS Wi-Fi picker.** Just before the session namespace hides One UI data, the switch invokes
+`xnuhost --prepare-wifi-picker`. It writes only available Android network names, protection and hidden
+flags to `control/wifi-choices.json` (0600). This optional step can fail without blocking launch.
+The return deletes the file on both normal and failsafe paths. See [the request format](../docs/booter.md).
+
 **The boot screen's files (`control/bootui/`, the fork's `oneios_switch.sh`; a bar since 2026-11-22).** Root's,
 written only by the switch, its feeder (`--bootui`) and the return; the guest cannot write there. `title`,
 `system_name`, `status` (one line: the step running now, a panic, or why xnuhost ended), `hint` (the way back),

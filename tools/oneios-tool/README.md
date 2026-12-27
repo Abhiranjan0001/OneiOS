@@ -190,6 +190,8 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
 - **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench`
   or omit `--guest-parts` for the fourteen default iOS parts (all except `oneinstaller`).
+  The `oneios-app` build links NetworkExtension and signs the UIKit companion with the
+  hotspot configuration entitlement for [saved Wi-Fi selection](../../docs/userland.md#import-a-saved-wi-fi-network).
   `oneios-tool build ikernel guest --guest-parts status-bar` builds only the signed
   [2× notch helper](../../docs/userland.md#split-status-bar) in `guest/usr/libexec/`.
   `oneios-tool build ikernel guest --guest-parts boot-guard` builds the signed

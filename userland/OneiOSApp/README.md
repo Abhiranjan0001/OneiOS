@@ -36,7 +36,7 @@ opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog
   - Per-cluster CPU utilization and clocks (`Little cpu0-1`, `Mid cpu2-4`, `Big cpu5-6`, `Prime cpu7`), GPU clock (MHz) and busy %, RAM usage, and swap-out rate (`0 KiB/s`).
   - Hardware bridge status pills: Wi-Fi, Bluetooth, Camera, Audio, GNSS/GPS, Cellular, Brightness/ALS, Haptics, and DT2W/AOD.
   - Subsystem Tools & Reporting card:
-    - Opt-in **Import Saved Wi-Fi Networks** button with confirmation alert (iOS boots cleanly unassociated by default; sends `{"action":"import_wifi"}` over `/private/var/run/oneios/control.sock` with atomic fallback to `/private/var/run/oneios/import_wifi.request`).
+    - The packaged UIKit app supports [Import Saved Wi-Fi](../../docs/userland.md#import-a-saved-wi-fi-network). Select a saved Android network, enter its password if protected and confirm the iOS save. The SwiftUI project uses the older request without a selection UI.
     - **Send Attested Tracker Report** sheet launcher.
   - Return to Android (One UI) action card with confirmation alert, communicating over `/private/var/run/oneios/control.sock` with atomic fallback to `/private/var/run/oneios/return.request`.
   - **Privacy Display (Galaxy S26 Ultra)** switches in the Linux UIKit companion's Overview: **Privacy Display** controls the panel mode and **Maximum Privacy** selects level 1 (maximum) versus level 0 (normal), reading live state from `telemetry.json` and atomically writing `privacy_display.request`; the host writes `/sys/class/lcd/panel/screen_mode` and replies with `privacy_display.response.json`. Both switches remain disabled until the matching reply, a write error or a five-second timeout. The Display footer reports errors. A request still waiting on disk is preserved.
@@ -136,7 +136,8 @@ codesign --force --sign - \
 | `/private/var/run/oneios/return.request` | App -> Host | Atomic plain-text fallback trigger watched by the One UI return watcher. |
 | `/private/var/run/oneios/attest.request` | App -> Host | Atomic JSON fallback request for `oneios-tool` tracker challenge PoW attestation. |
 | `/private/var/run/oneios/attest.response.json` | Host -> App | JSON attestation response (`{ metrics, attestation, fingerprint }`) paired with `attest.request`. |
-| `/private/var/run/oneios/import_wifi.request` | App -> Host | Atomic JSON fallback trigger for opt-in saved Wi-Fi network import. |
+| `/private/var/oneios/run/import_wifi.request` | App -> Host | Atomic UIKit request with `action` set to `import_wifi` and a fresh `request_id`. |
+| `/private/var/oneios/run/import_wifi.response.json` | Host -> App | Matching ID, status and network choices. No passwords. |
 | `/private/var/oneios/run/privacy_display.request` | App -> Host | Atomic JSON request (`action: privacy_display`, optional `enable: true/false`, optional `level: 0/1`, optional `request_id` string) for the S26 Ultra panel privacy mode and level. |
 | `/private/var/oneios/run/privacy_display.response.json` | Host -> App | Result of the last privacy request (`ok`, `enabled`, `mode`, `level`, `message`). Echoes the supplied `request_id` on success or rejection. |
 | `/private/var/oneios/run/pen_button.request` | App -> Host | Atomic JSON request (`action: pen_button`, `mapping`: `none`, `action_button`, `media_play_pause`, `media_next`, `media_previous`, `volume_up`, `volume_down`, or `mute`, optional `request_id` string) for the S Pen side-button action. |

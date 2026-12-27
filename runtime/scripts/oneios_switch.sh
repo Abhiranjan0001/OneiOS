@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# Native iOS prepares a root-only Wi-Fi network picker before the stage hides Android data.
 # iKernel takeover tries a temporary speaker volume handoff. ONEIOS_AUDIO_HOST_VOLUME=keep disables it.
 # The OneiOS session: One UI's framework stops and xnuhost (XNU as a process,
 # from the OneiOS runtime package) starts with the staged image or a verified native root.
@@ -3432,6 +3433,18 @@ return_asked && end_for_return "xnuhost was started"
 
 echo "=== [4/5] $(date +%T) Starting xnuhost ==="
 if [ "$ENGINE" = ikernel ]; then screen status "Starting iKernel"; else screen status "Starting xnuhost"; fi
+# xnuhost cannot read One UI's /data once --inner mounts the stage over it.
+# Prepare only picker metadata in the root-only control directory. The control
+# link shares names with iOS only on request. Failure must never prevent a boot.
+rm -f "$CTL/wifi-choices.json"
+if [ "$ENGINE" = ikernel ] && [ -z "$MACOS_IKERNEL_ROOT" ] && [ "${ONEIOS_GUEST_OS:-ios}" = ios ]; then
+    case "$(takeover_conf ikernel-os)" in
+        ''|ios|auto)
+            "$STAGE/runtime/$R_XNUHOST" --prepare-wifi-picker >/dev/null 2>&1 ||
+                echo "Saved Wi-Fi picker unavailable"
+            ;;
+    esac
+fi
 # A new mount namespace made from init's; --inner binds the stage over /data
 # there and execs xnuhost, so the pid it writes is xnuhost's own.
 "$BB" setsid "$BB" unshare -m /system/bin/sh "$SELF" --inner </dev/null >>"$SESSION/xnuhost.log" 2>&1 &
