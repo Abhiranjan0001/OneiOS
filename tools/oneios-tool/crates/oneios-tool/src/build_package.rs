@@ -87,7 +87,21 @@ fn tool() -> Result<PathBuf> {
 }
 
 fn checked(command: &mut Command, what: &str) -> Result<()> {
-    let status = command.status().map_err(|error| {
+    let status = if let Some(stage) = oneios_common::progress::active_stage() {
+        oneios_common::progress::run_command_with_stage(command, &stage, true)
+    } else if !oneios_common::progress::is_cli_suppressed() {
+        let task = oneios_common::progress::TaskProgress::new(what);
+        let res = oneios_common::progress::run_command_with_progress(command, &task, true);
+        match &res {
+            Ok(s) if s.success() => task.finish(),
+            Ok(s) => task.fail(format!("{what}: {s}")),
+            Err(e) => task.fail(e.to_string()),
+        }
+        res
+    } else {
+        command.status()
+    }
+    .map_err(|error| {
         Failure::new(format!("{what}: could not start {}: {error}", command.get_program().to_string_lossy()))
     })?;
     if status.success() {
@@ -951,6 +965,12 @@ fn notices(
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file() {
             notice.push_str("The OneiOS Ultra layout helper is built from userland/ultra-island (MIT, LICENSE).\n");
         }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_STATUS_BAR).is_file() {
+            notice.push_str("The split status bar helper comes from tiann/iDroid guest/panel/StatusBar.m (GPL-3.0-or-later, LICENSE.ikernel).\n");
+        }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_BOOT_GUARD).is_file() {
+            notice.push_str("The SpringBoard startup guard is built from userland/boot-guard (GPL-3.0-or-later, LICENSE.ikernel).\n");
+        }
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).is_dir() {
             notice.push_str("The OneiOS companion app is built from userland/OneiOSApp/LinuxUIKit (MIT, LICENSE).\n");
         }
@@ -1238,6 +1258,16 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     fs::create_dir_all(stage.join("bin"))?;
     let scratch = Scratch(work.clone());
     let epoch = source_epoch(&root)?;
+    let pkg_stage = oneios_common::progress::stage_pipeline(
+        format!("Build runtime package {version}"),
+        &[
+            "Build runtime & phone tool",
+            "Validate binaries & catalogs",
+            "Stage kernels, guests & notices",
+            "Generate manifest & pack archive",
+        ],
+    );
+    pkg_stage.enter_stage(0);
 
     let workers = jobs();
     let placeholder = if let Some(source) = test_stage {
@@ -1270,9 +1300,11 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
         copy_file(&gunyah, &stage.join("bin/oneios-gunyah"))?;
         mode(&stage.join("bin/oneios-gunyah"), 0o755)?;
     }
+    pkg_stage.enter_stage(1);
     validate_binaries(&stage)?;
     catalogs(&root, &stage)?;
     scripts(&root, &stage)?;
+    pkg_stage.enter_stage(2);
     gunyah_lib(&root, &stage, with_gunyah)?;
     let have_kernel = kernel(&root, &stage)?;
     let have_metal = guests(&root, &stage, have_kernel)?;
@@ -1280,6 +1312,7 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     validate_gunyah(&stage, with_gunyah)?;
     validate_ikernel(&stage, with_ikernel)?;
     elf_check(&root, &stage, &ndk)?;
+    pkg_stage.enter_stage(3);
     job::step("runtime manifest");
     let commit =
         stdout(Command::new("git").arg("-C").arg(&root).args(["rev-parse", "HEAD"]), "git commit")?.trim().to_owned();
@@ -1329,6 +1362,7 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     println!("package: {} ({} bytes)", out.join(&tool_name).display(), out.join(&tool_name).metadata()?.len());
     println!("{tool_hash}  {tool_name}");
     io::stdout().flush()?;
+    pkg_stage.finish();
     Ok(())
 }
 

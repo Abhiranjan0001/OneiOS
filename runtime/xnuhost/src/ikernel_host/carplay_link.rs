@@ -25,11 +25,11 @@
 //! - Never grabs side keys, never touches `/sys/power`, never runs realtime threads, and closes every socket, relay
 //!   stream, shared-memory mapping, and encoder session on [`CarPlayServer::stop`] or `Drop`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io;
 use std::mem::{offset_of, size_of, MaybeUninit};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::ptr;
@@ -43,6 +43,8 @@ use oneencoder::backend_helper::HelperBackend;
 use oneencoder::backend_stub::StubBackend;
 use oneencoder::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12};
 use xh_core::{loge, logi};
+
+mod lan;
 
 // ---- Shared Wire Protocol Constants (`OCPL` + `OAVC`) ---------------------------------------------------------------
 
@@ -595,6 +597,7 @@ impl Default for CarPlayConfig {
 }
 
 struct SessionClient {
+    id: lan::ClientId,
     fd: OwnedFd,
     framer: OcplFramer,
     tx_queue: VecDeque<Vec<u8>>,
@@ -616,68 +619,22 @@ impl SessionClient {
     }
 }
 
-struct TcpRelay {
-    stream_id: u32,
-    owner_fd: RawFd,
-    stream: TcpStream,
-    tx_buf: VecDeque<Vec<u8>>,
-    tx_offset: usize,
-}
-
-fn resolve_ifindex(ifname: &str) -> u32 {
-    let Ok(c) = CString::new(ifname) else { return 0 };
-    // SAFETY: NUL-terminated interface name.
-    unsafe { libc::if_nametoindex(c.as_ptr()) }
-}
-
-fn bind_socket_to_iface(fd: RawFd, ifname: &str, addr: IpAddr) {
-    if ifname.is_empty() || addr.is_loopback() {
-        return;
-    }
-    let idx = resolve_ifindex(ifname);
-    if idx == 0 {
-        return;
-    }
-    let host_idx = idx.to_be();
-    match addr {
-        IpAddr::V4(_) => {
-            // SAFETY: scoping IPv4 socket to `wlan0` interface index without requiring CAP_NET_RAW.
-            unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_IP,
-                    libc::IP_UNICAST_IF,
-                    (&host_idx as *const u32).cast(),
-                    size_of::<u32>() as libc::socklen_t,
-                );
-            }
-        }
-        IpAddr::V6(_) => {
-            // SAFETY: scoping IPv6 socket to `wlan0` interface index.
-            unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_IPV6,
-                    libc::IPV6_UNICAST_IF,
-                    (&host_idx as *const u32).cast(),
-                    size_of::<u32>() as libc::socklen_t,
-                );
-            }
-        }
+fn enqueue_tcp_close(clients: &mut [SessionClient], owner: lan::ClientId, stream_id: u32) {
+    if let Some(c) = clients.iter_mut().find(|c| c.id == owner) {
+        c.enqueue(WIRE_CP_TCP_CLOSE, &stream_id.to_le_bytes());
     }
 }
 
 fn run_session_loop(listener: OwnedFd, stop_fd: OwnedFd, cfg: CarPlayConfig) {
     let mut clients: Vec<SessionClient> = Vec::new();
-    let mut tcp_relays: HashMap<u32, TcpRelay> = HashMap::new();
-    let mut udp_relay: Option<(RawFd, UdpSocket, SocketAddr)> = None;
-    let mut route: Option<RouteRegistration> = None;
+    let mut next_client_id: lan::ClientId = 1;
+    let mut lan = lan::LanRelayTable::new();
     let mut session_state: u8 = 0; // Idle
     let mut geometry = cfg.geometry;
-    let wlan_idx = resolve_ifindex(&cfg.wlan_iface);
+    let wlan_idx = lan::resolve_ifindex(&cfg.wlan_iface);
 
     loop {
-        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(2 + clients.len() + tcp_relays.len() + 1);
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(2 + clients.len() + MAX_TCP_RELAYS + MAX_CARPLAY_CLIENTS);
         pfds.push(libc::pollfd { fd: stop_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         pfds.push(libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         let client_start = pfds.len();
@@ -688,23 +645,7 @@ fn run_session_loop(listener: OwnedFd, stop_fd: OwnedFd, cfg: CarPlayConfig) {
             }
             pfds.push(libc::pollfd { fd: c.fd.as_raw_fd(), events: ev, revents: 0 });
         }
-        let relay_ids: Vec<u32> = tcp_relays.keys().copied().collect();
-        let relay_start = pfds.len();
-        for &id in &relay_ids {
-            let r = &tcp_relays[&id];
-            let mut ev = libc::POLLIN;
-            if !r.tx_buf.is_empty() {
-                ev |= libc::POLLOUT;
-            }
-            pfds.push(libc::pollfd { fd: r.stream.as_raw_fd(), events: ev, revents: 0 });
-        }
-        let udp_slot = if let Some((_, ref sock, _)) = udp_relay {
-            let idx = pfds.len();
-            pfds.push(libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-            Some(idx)
-        } else {
-            None
-        };
+        let (polled_tcp, polled_udp) = lan.push_pollfds(&mut pfds);
 
         // SAFETY: blocking event-driven `poll(2)` until stop eventfd or socket activity.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
@@ -726,15 +667,17 @@ fn run_session_loop(listener: OwnedFd, stop_fd: OwnedFd, cfg: CarPlayConfig) {
                 if clients.len() >= MAX_CARPLAY_CLIENTS {
                     break;
                 }
+                let id = next_client_id;
+                next_client_id = next_client_id.wrapping_add(1).max(1);
                 let mut client =
-                    SessionClient { fd, framer: OcplFramer::new(), tx_queue: VecDeque::new(), tx_offset: 0 };
+                    SessionClient { id, fd, framer: OcplFramer::new(), tx_queue: VecDeque::new(), tx_offset: 0 };
                 let state_pkt = StatePacket {
                     state: session_state,
-                    flags: u8::from(route.is_some_and(|r| r.active)),
+                    flags: u8::from(lan.active_route().is_some()),
                     fps: geometry.fps as u16,
                     width: geometry.width,
                     height: geometry.height,
-                    iface_index: wlan_idx,
+                    iface_index: lan.active_route().map_or(wlan_idx, |r| r.reg.iface_index),
                 };
                 client.enqueue(WIRE_CP_STATE, &state_pkt.encode());
                 clients.push(client);
@@ -742,12 +685,12 @@ fn run_session_loop(listener: OwnedFd, stop_fd: OwnedFd, cfg: CarPlayConfig) {
         }
 
         // Handle client writes & reads for clients that were included in `pfds`.
-        let mut dropped_clients: Vec<RawFd> = Vec::new();
-        let mut inbound_msgs: Vec<(RawFd, u16, Vec<u8>)> = Vec::new();
+        let mut dropped_clients: Vec<lan::ClientId> = Vec::new();
+        let mut inbound_msgs: Vec<(lan::ClientId, u16, Vec<u8>)> = Vec::new();
         for (i, client) in clients.iter_mut().take(polled_clients).enumerate() {
             let rev = pfds[client_start + i].revents;
             if (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 && (rev & libc::POLLIN) == 0 {
-                dropped_clients.push(client.fd.as_raw_fd());
+                dropped_clients.push(client.id);
                 continue;
             }
             if (rev & libc::POLLOUT) != 0 {
@@ -760,7 +703,7 @@ fn run_session_loop(listener: OwnedFd, stop_fd: OwnedFd, cfg: CarPlayConfig) {
                     if n < 0 {
                         let e = io::Error::last_os_error();
                         if e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::Interrupted {
-                            dropped_clients.push(client.fd.as_raw_fd());
+                            dropped_clients.push(client.id);
                         }
                         break;
                     }
@@ -779,23 +722,24 @@ fn run_session_loop(listener: OwnedFd, stop_fd: OwnedFd, cfg: CarPlayConfig) {
                 let n = unsafe { libc::recv(client.fd.as_raw_fd(), tmp.as_mut_ptr().cast(), tmp.len(), 0) };
                 if n <= 0 {
                     if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
-                        dropped_clients.push(client.fd.as_raw_fd());
+                        dropped_clients.push(client.id);
                     }
                 } else {
                     match client.framer.push(&tmp[..n as usize]) {
                         Ok(frames) => {
                             for (kind, payload) in frames {
-                                inbound_msgs.push((client.fd.as_raw_fd(), kind, payload));
+                                inbound_msgs.push((client.id, kind, payload));
                             }
                         }
-                        Err(OcplFrameError) => dropped_clients.push(client.fd.as_raw_fd()),
+                        Err(OcplFrameError) => dropped_clients.push(client.id),
                     }
                 }
             }
         }
 
         // Dispatch decoded OCPL messages.
-        for (client_fd, kind, payload) in inbound_msgs {
+        let mut stop_requested = false;
+        for (client_id, kind, payload) in inbound_msgs {
             match kind {
                 WIRE_CP_HELLO => {
                     if session_state == 0 {
@@ -812,34 +756,30 @@ fn run_session_loop(listener: OwnedFd, stop_fd: OwnedFd, cfg: CarPlayConfig) {
                     }
                     let state_pkt = StatePacket {
                         state: session_state,
-                        flags: u8::from(route.is_some_and(|r| r.active)),
+                        flags: u8::from(lan.active_route().is_some()),
                         fps: geometry.fps as u16,
                         width: geometry.width,
                         height: geometry.height,
-                        iface_index: wlan_idx,
+                        iface_index: lan.active_route().map_or(wlan_idx, |r| r.reg.iface_index),
                     };
-                    if let Some(c) = clients.iter_mut().find(|c| c.fd.as_raw_fd() == client_fd) {
+                    if let Some(c) = clients.iter_mut().find(|c| c.id == client_id) {
                         c.enqueue(WIRE_CP_STATE, &state_pkt.encode());
                     }
                 }
                 WIRE_CP_ROUTE_REGISTER => {
                     if let Some(reg) = RouteRegistration::decode(&payload) {
-                        if reg.active && reg.is_permitted(cfg.allow_loopback_target) {
-                            route = Some(reg);
-                            session_state = 3; // WifiHandover
-                        } else {
-                            route = None;
-                            tcp_relays.clear();
-                            udp_relay = None;
-                            session_state = 1;
+                        let (active, retired) = lan.apply_route(client_id, reg, cfg.allow_loopback_target);
+                        for key in retired {
+                            enqueue_tcp_close(&mut clients, key.owner, key.stream_id);
                         }
+                        session_state = if active { 3 } else { 1 };
                         let state_pkt = StatePacket {
                             state: session_state,
-                            flags: u8::from(route.is_some()),
+                            flags: u8::from(active),
                             fps: geometry.fps as u16,
                             width: geometry.width,
                             height: geometry.height,
-                            iface_index: route.map_or(wlan_idx, |r| r.iface_index),
+                            iface_index: lan.active_route().map_or(wlan_idx, |r| r.reg.iface_index),
                         };
                         for c in &mut clients {
                             c.enqueue(WIRE_CP_STATE, &state_pkt.encode());
@@ -851,83 +791,52 @@ fn run_session_loop(listener: OwnedFd, stop_fd: OwnedFd, cfg: CarPlayConfig) {
                     session_state = session_state.max(2); // IapHandshake
                     let single_client = clients.len() == 1;
                     for c in &mut clients {
-                        if c.fd.as_raw_fd() != client_fd || single_client {
+                        if c.id != client_id || single_client {
                             c.enqueue(WIRE_CP_IAP_DATA, &payload);
                         }
                     }
                 }
                 WIRE_CP_TCP_OPEN => {
-                    if payload.len() >= 4 && tcp_relays.len() < MAX_TCP_RELAYS {
+                    if payload.len() >= 4 && !dropped_clients.contains(&client_id) {
                         let stream_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                        if let Some(reg) = route.filter(|r| r.active && r.is_permitted(cfg.allow_loopback_target)) {
-                            let target = SocketAddr::new(reg.addr, reg.port);
-                            match TcpStream::connect_timeout(&target, Duration::from_millis(1200)) {
-                                Ok(stream) => {
-                                    let _ = stream.set_nodelay(true);
-                                    let _ = stream.set_nonblocking(true);
-                                    bind_socket_to_iface(stream.as_raw_fd(), &cfg.wlan_iface, reg.addr);
-                                    tcp_relays.insert(
-                                        stream_id,
-                                        TcpRelay {
-                                            stream_id,
-                                            owner_fd: client_fd,
-                                            stream,
-                                            tx_buf: VecDeque::new(),
-                                            tx_offset: 0,
-                                        },
-                                    );
-                                    session_state = 4; // Streaming
-                                }
-                                Err(_) => {
-                                    if let Some(c) = clients.iter_mut().find(|c| c.fd.as_raw_fd() == client_fd) {
-                                        c.enqueue(WIRE_CP_TCP_CLOSE, &stream_id.to_le_bytes());
-                                    }
-                                }
+                        match lan.open_tcp(
+                            client_id,
+                            stream_id,
+                            &cfg.wlan_iface,
+                            cfg.allow_loopback_target,
+                            stop_fd.as_raw_fd(),
+                        ) {
+                            Ok(()) => session_state = 4, // Streaming
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                                stop_requested = true;
+                                break;
                             }
-                        } else if let Some(c) = clients.iter_mut().find(|c| c.fd.as_raw_fd() == client_fd) {
-                            c.enqueue(WIRE_CP_TCP_CLOSE, &stream_id.to_le_bytes());
+                            Err(_) => enqueue_tcp_close(&mut clients, client_id, stream_id),
                         }
                     }
                 }
                 WIRE_CP_TCP_DATA => {
                     if payload.len() > 4 {
                         let stream_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                        if let Some(relay) = tcp_relays.get_mut(&stream_id) {
-                            if relay.owner_fd == client_fd && relay.tx_buf.len() < CLIENT_TX_QUEUE_MAX {
-                                relay.tx_buf.push_back(payload[4..].to_vec());
-                            }
-                        }
+                        lan.queue_tcp_data(client_id, stream_id, &payload[4..]);
                     }
                 }
                 WIRE_CP_TCP_CLOSE => {
                     if payload.len() >= 4 {
                         let stream_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                        tcp_relays.remove(&stream_id);
+                        let _ = lan.close_tcp(client_id, stream_id);
                     }
                 }
                 WIRE_CP_UDP_RELAY => {
-                    if let Some(reg) = route.filter(|r| r.active && r.is_permitted(cfg.allow_loopback_target)) {
-                        let target = SocketAddr::new(reg.addr, reg.port);
-                        if udp_relay.as_ref().is_none_or(|(_, _, dst)| *dst != target) {
-                            let bind_addr = match reg.addr {
-                                IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                                IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-                            };
-                            if let Ok(sock) = UdpSocket::bind(bind_addr) {
-                                let _ = sock.set_nonblocking(true);
-                                bind_socket_to_iface(sock.as_raw_fd(), &cfg.wlan_iface, reg.addr);
-                                udp_relay = Some((client_fd, sock, target));
-                            }
-                        }
-                        if let Some((_, ref sock, dst)) = udp_relay {
-                            let _ = sock.send_to(&payload, dst);
-                        }
+                    if !dropped_clients.contains(&client_id) {
+                        let _ = lan.send_udp(client_id, &payload, &cfg.wlan_iface, cfg.allow_loopback_target);
                     }
                 }
                 WIRE_CP_TEARDOWN => {
-                    tcp_relays.clear();
-                    udp_relay = None;
-                    route = None;
+                    let retired = lan.teardown_all();
+                    for key in retired {
+                        enqueue_tcp_close(&mut clients, key.owner, key.stream_id);
+                    }
                     session_state = 0;
                     let state_pkt = StatePacket {
                         state: session_state,
@@ -937,25 +846,34 @@ fn run_session_loop(listener: OwnedFd, stop_fd: OwnedFd, cfg: CarPlayConfig) {
                         height: geometry.height,
                         iface_index: wlan_idx,
                     };
-                    if let Some(c) = clients.iter_mut().find(|c| c.fd.as_raw_fd() == client_fd) {
+                    for c in &mut clients {
                         c.enqueue(WIRE_CP_STATE, &state_pkt.encode());
                     }
                 }
                 _ => {}
             }
         }
+        if stop_requested {
+            drain_eventfd(stop_fd.as_raw_fd());
+            break;
+        }
 
-        // Pump active LAN TCP relays.
-        let mut closed_relays: Vec<(u32, RawFd)> = Vec::new();
-        for (i, &id) in relay_ids.iter().enumerate() {
-            let Some(relay) = tcp_relays.get_mut(&id) else { continue };
-            let rev = pfds[relay_start + i].revents;
+        // Pump active LAN TCP relays, verifying each relay's generation against its polled snapshot so stale
+        // readiness from a closed or replaced stream can never touch a replacement with a reused stream_id.
+        let mut closed_relays: Vec<(lan::StreamKey, lan::RelayGen)> = Vec::new();
+        for polled in polled_tcp {
+            let rev = pfds[polled.slot].revents;
+            if rev == 0 {
+                continue;
+            }
+            let Some(relay) = lan.tcp_for_poll_mut(polled) else { continue };
+            let mut close_now = false;
             if (rev & libc::POLLOUT) != 0 {
                 use std::io::Write;
                 while let Some(front) = relay.tx_buf.front() {
                     match relay.stream.write(&front[relay.tx_offset..]) {
                         Ok(0) => {
-                            closed_relays.push((id, relay.owner_fd));
+                            close_now = true;
                             break;
                         }
                         Ok(n) => {
@@ -969,74 +887,97 @@ fn run_session_loop(listener: OwnedFd, stop_fd: OwnedFd, cfg: CarPlayConfig) {
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(_) => {
-                            closed_relays.push((id, relay.owner_fd));
+                            close_now = true;
                             break;
                         }
                     }
                 }
             }
-            if (rev & libc::POLLIN) != 0 {
+            if !close_now && (rev & libc::POLLIN) != 0 {
                 use std::io::Read;
                 let mut buf = [0u8; 4096];
                 match relay.stream.read(&mut buf) {
-                    Ok(0) => closed_relays.push((id, relay.owner_fd)),
+                    Ok(0) => close_now = true,
                     Ok(n) => {
                         let mut frame = Vec::with_capacity(4 + n);
-                        frame.extend_from_slice(&relay.stream_id.to_le_bytes());
+                        frame.extend_from_slice(&relay.key.stream_id.to_le_bytes());
                         frame.extend_from_slice(&buf[..n]);
-                        if let Some(c) = clients.iter_mut().find(|c| c.fd.as_raw_fd() == relay.owner_fd) {
+                        if let Some(c) = clients.iter_mut().find(|c| c.id == relay.key.owner) {
                             c.enqueue(WIRE_CP_TCP_DATA, &frame);
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => closed_relays.push((id, relay.owner_fd)),
+                    Err(_) => close_now = true,
                 }
             }
-            if (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 && (rev & libc::POLLIN) == 0 {
-                closed_relays.push((id, relay.owner_fd));
+            if !close_now && (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 && (rev & libc::POLLIN) == 0
+            {
+                close_now = true;
+            }
+            if close_now {
+                closed_relays.push((polled.key, polled.gen));
             }
         }
-        for (id, owner) in closed_relays {
-            if tcp_relays.remove(&id).is_some() {
-                if let Some(c) = clients.iter_mut().find(|c| c.fd.as_raw_fd() == owner) {
-                    c.enqueue(WIRE_CP_TCP_CLOSE, &id.to_le_bytes());
-                }
+        for (key, gen) in closed_relays {
+            if lan.remove_tcp_if_gen(key, gen) {
+                enqueue_tcp_close(&mut clients, key.owner, key.stream_id);
             }
         }
 
-        // Pump active LAN UDP relay.
-        if let Some(slot) = udp_slot {
-            if (pfds[slot].revents & libc::POLLIN) != 0 {
-                if let Some((owner_fd, ref sock, _)) = udp_relay {
-                    let mut buf = [0u8; 4096];
-                    if let Ok((n, _from)) = sock.recv_from(&mut buf) {
-                        if let Some(c) = clients.iter_mut().find(|c| c.fd.as_raw_fd() == owner_fd) {
+        // Pump active LAN UDP relays, checking both generation token and registered receiver peer address.
+        for polled in polled_udp {
+            let rev = pfds[polled.slot].revents;
+            if (rev & libc::POLLIN) == 0 {
+                continue;
+            }
+            let Some(relay) = lan.udp_for_poll(polled) else { continue };
+            let mut buf = [0u8; 4096];
+            for _ in 0..8 {
+                match relay.socket.recv_from(&mut buf) {
+                    Ok((n, from)) if from == relay.target => {
+                        if let Some(c) = clients.iter_mut().find(|c| c.id == relay.owner) {
                             c.enqueue(WIRE_CP_UDP_RELAY, &buf[..n]);
                         }
                     }
+                    Ok(_) => {} // Drop datagrams from any source other than the registered endpoint.
+                    Err(_) => break,
                 }
             }
         }
 
-        // Remove disconnected clients and their owned relays cleanly.
+        // Remove disconnected clients and retire their relays (and any route they owned) cleanly.
         if !dropped_clients.is_empty() {
-            clients.retain(|c| !dropped_clients.contains(&c.fd.as_raw_fd()));
-            tcp_relays.retain(|_, r| !dropped_clients.contains(&r.owner_fd));
-            if udp_relay.as_ref().is_some_and(|(owner, _, _)| dropped_clients.contains(owner)) {
-                udp_relay = None;
+            clients.retain(|c| !dropped_clients.contains(&c.id));
+            let mut route_revoked = false;
+            for dropped in dropped_clients {
+                let (revoked, other_retired) = lan.retire_client(dropped);
+                route_revoked |= revoked;
+                for key in other_retired {
+                    enqueue_tcp_close(&mut clients, key.owner, key.stream_id);
+                }
             }
             if clients.is_empty() {
-                tcp_relays.clear();
-                udp_relay = None;
-                route = None;
+                let _ = lan.teardown_all();
                 session_state = 0;
+            } else if route_revoked {
+                session_state = 1;
+                let state_pkt = StatePacket {
+                    state: session_state,
+                    flags: 0,
+                    fps: geometry.fps as u16,
+                    width: geometry.width,
+                    height: geometry.height,
+                    iface_index: wlan_idx,
+                };
+                for c in &mut clients {
+                    c.enqueue(WIRE_CP_STATE, &state_pkt.encode());
+                }
             }
         }
     }
 
     // Explicit teardown before thread exit: release every socket immediately.
-    tcp_relays.clear();
-    drop(udp_relay);
+    let _ = lan.teardown_all();
     clients.clear();
 }
 
@@ -1390,7 +1331,7 @@ impl Drop for CarPlayServer {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, UdpSocket};
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::AtomicUsize;
 
@@ -1715,6 +1656,166 @@ mod tests {
         assert_eq!(kind, WIRE_CP_UDP_RELAY);
         assert_eq!(payload, b"carplay-udp-ping");
         udp_server.join().unwrap();
+
+        drop(client);
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_replacement_retires_old_tcp_and_udp_relays_and_guards_stream_ownership() {
+        let dir = unique_dir("replace-own");
+        let cp_sock = dir.join("carplay.sock").display().to_string();
+        let avc_sock = dir.join("avc.sock").display().to_string();
+
+        let tcp1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp1_port = tcp1.local_addr().unwrap().port();
+        let tcp2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp2_port = tcp2.local_addr().unwrap().port();
+        let udp1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp1_port = udp1.local_addr().unwrap().port();
+
+        let cfg = CarPlayConfig {
+            carplay_socket: cp_sock.clone(),
+            avc_socket: avc_sock,
+            encoder_sim: true,
+            allow_loopback_target: true,
+            wlan_iface: "lo".to_owned(),
+            avc_input_cap: 64 * 1024,
+            avc_output_cap: 64 * 1024,
+            ..CarPlayConfig::default()
+        };
+        let mut srv = CarPlayServer::start(cfg).expect("start CarPlayServer");
+
+        let mut c1 = UnixStream::connect(&cp_sock).expect("connect c1");
+        let mut c2 = UnixStream::connect(&cp_sock).expect("connect c2");
+        c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(read_ocpl_frame(&mut c1).0, WIRE_CP_STATE);
+        assert_eq!(read_ocpl_frame(&mut c2).0, WIRE_CP_STATE);
+
+        // Register route 1 (TCP) and open stream 7 from c1.
+        let reg1 =
+            RouteRegistration { addr: IpAddr::V4(Ipv4Addr::LOCALHOST), port: tcp1_port, iface_index: 1, active: true };
+        c1.write_all(&encode_wire_frame(WIRE_CP_ROUTE_REGISTER, &reg1.encode()).unwrap()).unwrap();
+        assert_eq!(read_ocpl_frame(&mut c1).0, WIRE_CP_STATE);
+        assert_eq!(read_ocpl_frame(&mut c2).0, WIRE_CP_STATE);
+
+        c1.write_all(&encode_wire_frame(WIRE_CP_TCP_OPEN, &7u32.to_le_bytes()).unwrap()).unwrap();
+        let (mut peer1, _) = tcp1.accept().unwrap();
+        peer1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        // Client 2 cannot close or write to Client 1's stream 7.
+        c2.write_all(&encode_wire_frame(WIRE_CP_TCP_CLOSE, &7u32.to_le_bytes()).unwrap()).unwrap();
+        let mut spoof = 7u32.to_le_bytes().to_vec();
+        spoof.extend_from_slice(b"spoof");
+        c2.write_all(&encode_wire_frame(WIRE_CP_TCP_DATA, &spoof).unwrap()).unwrap();
+
+        let mut legit = 7u32.to_le_bytes().to_vec();
+        legit.extend_from_slice(b"ok-1");
+        c1.write_all(&encode_wire_frame(WIRE_CP_TCP_DATA, &legit).unwrap()).unwrap();
+        let mut rx = [0u8; 4];
+        peer1.read_exact(&mut rx).unwrap();
+        assert_eq!(&rx, b"ok-1");
+
+        // Replace active route with route 2: old TCP socket must be closed immediately and c1 notified.
+        let reg2 =
+            RouteRegistration { addr: IpAddr::V4(Ipv4Addr::LOCALHOST), port: tcp2_port, iface_index: 1, active: true };
+        c1.write_all(&encode_wire_frame(WIRE_CP_ROUTE_REGISTER, &reg2.encode()).unwrap()).unwrap();
+        assert_eq!(read_ocpl_frame(&mut c1), (WIRE_CP_TCP_CLOSE, 7u32.to_le_bytes().to_vec()));
+        assert_eq!(read_ocpl_frame(&mut c1).0, WIRE_CP_STATE);
+        assert_eq!(read_ocpl_frame(&mut c2).0, WIRE_CP_STATE);
+        let mut eof = [0u8; 1];
+        assert_eq!(peer1.read(&mut eof).unwrap(), 0, "old TCP relay must close on route replacement");
+
+        // Reuse stream_id 7 on the new route.
+        c1.write_all(&encode_wire_frame(WIRE_CP_TCP_OPEN, &7u32.to_le_bytes()).unwrap()).unwrap();
+        let (mut peer2, _) = tcp2.accept().unwrap();
+        peer2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut msg2 = 7u32.to_le_bytes().to_vec();
+        msg2.extend_from_slice(b"ok-2");
+        c1.write_all(&encode_wire_frame(WIRE_CP_TCP_DATA, &msg2).unwrap()).unwrap();
+        peer2.read_exact(&mut rx).unwrap();
+        assert_eq!(&rx, b"ok-2");
+
+        // Replace with UDP route, send one datagram, then revoke route and ensure old UDP peer is ignored.
+        let reg_udp =
+            RouteRegistration { addr: IpAddr::V4(Ipv4Addr::LOCALHOST), port: udp1_port, iface_index: 1, active: true };
+        c1.write_all(&encode_wire_frame(WIRE_CP_ROUTE_REGISTER, &reg_udp.encode()).unwrap()).unwrap();
+        assert_eq!(read_ocpl_frame(&mut c1), (WIRE_CP_TCP_CLOSE, 7u32.to_le_bytes().to_vec()));
+        assert_eq!(read_ocpl_frame(&mut c1).0, WIRE_CP_STATE);
+        assert_eq!(read_ocpl_frame(&mut c2).0, WIRE_CP_STATE);
+        assert_eq!(peer2.read(&mut eof).unwrap(), 0, "TCP relay must close on second route replacement");
+
+        udp1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c1.write_all(&encode_wire_frame(WIRE_CP_UDP_RELAY, b"udp-1").unwrap()).unwrap();
+        let mut ubuf = [0u8; 16];
+        let (n, relay_addr) = udp1.recv_from(&mut ubuf).unwrap();
+        assert_eq!(&ubuf[..n], b"udp-1");
+
+        // A stranger UDP sender must not be forwarded to the client.
+        let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        stranger.send_to(b"stranger", relay_addr).unwrap();
+        udp1.send_to(b"udp-ok", relay_addr).unwrap();
+        assert_eq!(read_ocpl_frame(&mut c1), (WIRE_CP_UDP_RELAY, b"udp-ok".to_vec()));
+
+        // Revoke route -> UDP socket retired; reply from udp1 must not reach c1.
+        let revoke = RouteRegistration { active: false, ..reg_udp };
+        c1.write_all(&encode_wire_frame(WIRE_CP_ROUTE_REGISTER, &revoke.encode()).unwrap()).unwrap();
+        assert_eq!(read_ocpl_frame(&mut c1).0, WIRE_CP_STATE);
+        assert_eq!(read_ocpl_frame(&mut c2).0, WIRE_CP_STATE);
+        let _ = udp1.send_to(b"late-udp", relay_addr);
+        c1.write_all(&encode_wire_frame(WIRE_CP_HELLO, &[]).unwrap()).unwrap();
+        assert_eq!(read_ocpl_frame(&mut c1).0, WIRE_CP_STATE, "revoked UDP relay must not deliver late packets");
+
+        drop(c1);
+        drop(c2);
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_interface_rejects_tcp_and_udp_without_fallback() {
+        let dir = unique_dir("bad-iface");
+        let cp_sock = dir.join("carplay.sock").display().to_string();
+        let avc_sock = dir.join("avc.sock").display().to_string();
+
+        let cfg = CarPlayConfig {
+            carplay_socket: cp_sock.clone(),
+            avc_socket: avc_sock,
+            encoder_sim: true,
+            allow_loopback_target: false,
+            wlan_iface: "oneios_missing_if0".to_owned(),
+            avc_input_cap: 64 * 1024,
+            avc_output_cap: 64 * 1024,
+            ..CarPlayConfig::default()
+        };
+        let mut srv = CarPlayServer::start(cfg).expect("start CarPlayServer");
+        let mut client = UnixStream::connect(&cp_sock).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(read_ocpl_frame(&mut client).0, WIRE_CP_STATE);
+
+        // RFC 5737 TEST-NET-1 peer: non-loopback, permitted by route policy, must fail interface scoping immediately.
+        let reg = RouteRegistration {
+            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            port: 7000,
+            iface_index: 4,
+            active: true,
+        };
+        client.write_all(&encode_wire_frame(WIRE_CP_ROUTE_REGISTER, &reg.encode()).unwrap()).unwrap();
+        assert_eq!(read_ocpl_frame(&mut client).0, WIRE_CP_STATE);
+
+        let started = Instant::now();
+        client.write_all(&encode_wire_frame(WIRE_CP_TCP_OPEN, &9u32.to_le_bytes()).unwrap()).unwrap();
+        assert_eq!(read_ocpl_frame(&mut client), (WIRE_CP_TCP_CLOSE, 9u32.to_le_bytes().to_vec()));
+        assert!(started.elapsed() < Duration::from_millis(500), "missing interface must fail before connect timeout");
+
+        // UDP send on missing interface must fail cleanly and leave the session responsive.
+        client.write_all(&encode_wire_frame(WIRE_CP_UDP_RELAY, b"blocked").unwrap()).unwrap();
+        client.write_all(&encode_wire_frame(WIRE_CP_TEARDOWN, &[]).unwrap()).unwrap();
+        let (kind, payload) = read_ocpl_frame(&mut client);
+        assert_eq!(kind, WIRE_CP_STATE);
+        assert_eq!(StatePacket::decode(&payload).unwrap().state, 0);
 
         drop(client);
         srv.stop();

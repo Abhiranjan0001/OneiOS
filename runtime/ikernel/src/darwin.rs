@@ -628,7 +628,7 @@ pub fn is_macos_sealed_guest_path(guest_path: &CStr) -> bool {
         g.starts_with(s) && (g.len() == len || g[len] == b'/')
     };
     (pfx(b"/System") && !pfx(b"/System/Volumes/Data") && !pfx(b"/System/Volumes/Hardware"))
-        || pfx(b"/usr")
+        || (pfx(b"/usr") && !pfx(b"/usr/local"))
         || pfx(b"/bin")
         || pfx(b"/sbin")
 }
@@ -775,7 +775,7 @@ pub fn get_guest_flags(host_path: Option<&CStr>, fd: c_int, follow: bool) -> u32
 
 // Linux cannot store user.* on a symbolic link. Use the enclosing
 // directory's owner, including a user's staging area outside the home.
-fn default_owner(host_path: Option<&CStr>, fd: c_int, link: bool) -> (u32, u32) {
+fn default_owner(host_path: Option<&CStr>, fd: c_int, inherit_parent: bool) -> (u32, u32) {
     let mut buf = [0u8; 4096];
     // A descriptor, or a file named through one (/proc/self/fd/N): where it is says whose.
     let through_fd = host_path.is_some_and(|p| p.to_bytes().starts_with(b"/proc/self/fd/"));
@@ -797,7 +797,7 @@ fn default_owner(host_path: Option<&CStr>, fd: c_int, link: bool) -> (u32, u32) 
     } else {
         host_path.map_or(&[][..], |p| p.to_bytes())
     };
-    let hp = if link {
+    let hp = if inherit_parent {
         if let Some(slash) = hp.iter().rposition(|&b| b == b'/') {
             let parent = &hp[..slash.max(1)];
             let mut path = [0u8; path::kMax];
@@ -969,7 +969,11 @@ pub fn apply_guest_mode(
             st.st_uid = own[0];
             st.st_gid = own[1];
         } else {
-            (st.st_uid, st.st_gid) = default_owner(host_path, fd, s_islnk(st.st_mode));
+            (st.st_uid, st.st_gid) = default_owner(
+                host_path,
+                fd,
+                matches!(st.st_mode & libc::S_IFMT, libc::S_IFLNK | libc::S_IFSOCK | libc::S_IFIFO),
+            );
         }
     }
     if !need_mode || s_islnk(st.st_mode) {
@@ -1067,12 +1071,34 @@ mod tests {
     }
 
     #[test]
+    fn socket_and_fifo_inherit_guest_directory_owner() {
+        use std::ffi::CString;
+        let dir = std::env::temp_dir().join(format!("oneios-owner-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let parent = CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        let child = CString::new(dir.join("test").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(set_owner(Some(&parent), -1, 704, 705, true, false), 0);
+        for mode in [libc::S_IFLNK, libc::S_IFSOCK, libc::S_IFIFO, libc::S_IFREG] {
+            // SAFETY: the synthetic stat contains only scalar fields.
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            st.st_mode = mode;
+            apply_guest_mode(&mut st, Some(&child), -1, false, true, false);
+            assert_eq!((st.st_uid, st.st_gid) == (704, 705), mode != libc::S_IFREG);
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn macos_ssv_unseals_hardware_persists_darwin_owner_and_tracks_document_id() {
         if !crate::kevent::tests::isolated_kevent_test() {
             return;
         }
         let prev = g_macos_ssv.swap(true, Ordering::Relaxed);
         assert!(is_macos_sealed_guest_path(c"/System/Library/CoreServices"));
+        assert!(!is_macos_sealed_guest_path(c"/usr/local"));
+        assert!(!is_macos_sealed_guest_path(c"/usr/local/bin/tool"));
+        assert!(is_macos_sealed_guest_path(c"/usr/locality"));
+        assert!(is_macos_sealed_guest_path(c"/usr/bin"));
         assert!(!is_macos_sealed_guest_path(c"/System/Volumes/Data/foo"));
         assert!(!is_macos_sealed_guest_path(c"/System/Volumes/Hardware"));
         assert!(!is_macos_sealed_guest_path(c"/System/Volumes/Hardware/xart"));

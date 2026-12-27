@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # iKernel takeover tries a temporary speaker volume handoff. ONEIOS_AUDIO_HOST_VOLUME=keep disables it.
 # The OneiOS session: One UI's framework stops and xnuhost (XNU as a process,
-# from the OneiOS runtime package) starts with the staged iOS image set.
+# from the OneiOS runtime package) starts with the staged image or a verified native root.
 # docs/oneios.md; the contract with xnuhost is OneiOS's oneos/interface.md
 # (session ABI 1). Modelled on oneos_switch.sh: every refusal comes before the
 # first change, One UI's zygote is stopped and kept stopped, and the way back
@@ -11,7 +11,9 @@
 #   oneios_switch.sh --check    the preflight only; changes nothing
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
 # --check only validates an installed root or the inputs for that preparation.
+# An installed 24B156 or 24C69 iKernel root can run after hosted image removal.
 # Automatic phone profiles require iKernel, DRM takeover and hardware Metal.
+# ONEIOS_GPU_UNSUPPORTED identifies a known device or a confirmed Metal requirement failure before takeover.
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
 #   oneios_switch.sh --watch    (internal) the watcher that returns to One UI
 #   oneios_switch.sh --keys D TOK        (internal) Volume Up + Volume Down, from device D's events
@@ -81,6 +83,8 @@ SESSION="$STAGE/session"
 CTL="$STAGE/control"
 SELF="$STAGE/oneios_switch.sh"
 ABI=1
+# Capability checked by the app before offering to remove the hosted image.
+ONEIOS_IKERNEL_WITHOUT_IMAGE=1
 APP="${ONEIOS_APP:-0}"
 [ "$APP" = 1 ] || APP=0
 MODE="${1:-session}"
@@ -520,6 +524,11 @@ stage_checks() {
     elif [ -n "${ONEIOS_TEST_XNUHOST:-}" ]; then
         read_host_info "$ONEIOS_TEST_XNUHOST"
     fi
+    # The default engine must see the 20F66 exception on its first selection.
+    # This hint never replaces the full hosted stage checks below.
+    IC="$STAGE/image.conf"
+    I_BUILD=
+    if [ -f "$IC" ] && root_only "$IC"; then I_BUILD=$(conf "$IC" build); fi
     engine_select
     if [ "$ENGINE" = gunyah ]; then
         # Gunyah boots a separate guest disk with its own local preparation.
@@ -534,42 +543,30 @@ stage_checks() {
         I_FORMAT=ikernel-macos I_VERSION=macOS I_BUILD=ikernel
         return 0
     fi
+    if [ "$ENGINE" = ikernel ] && [ -d "$STAGE/ikernel-root" ] && hosted_image_absent; then
+        native_ios_stage
+        return 0
+    fi
 
     # The image set: its format must be one this runtime boots.
-    # For engine=ikernel without a hosted image set, read identity from ikernel-root instead.
-    IC="$STAGE/image.conf"
-    IK_ID="$STAGE/ikernel-root/System/Library/Caches/idroid/identity"
-    IK_ONLY=0
-    _eng=${ONEIOS_ENGINE:-}
-    if [ -z "$_eng" ] && [ -f "$STAGE/conf/xnuhost.conf" ]; then
-        _eng=$(grep -E '^[[:space:]]*engine=' "$STAGE/conf/xnuhost.conf" 2>/dev/null | tail -n 1 | sed 's/^[[:space:]]*engine=//' | tr -d ' \t\r')
-    fi
-    if [ "$_eng" = ikernel ] && [ ! -f "$IC" ] && [ -f "$IK_ID" ]; then
-        IK_ONLY=1
-        I_FORMAT=1
-        I_VERSION=$(sed -n 's/^os_version=//p' "$IK_ID" | head -n 1)
-        I_BUILD=$(sed -n 's/^os_build=//p' "$IK_ID" | head -n 1)
-        echo "iOS image: skipped hosted image/ check (engine=ikernel root ${I_VERSION:-?} ${I_BUILD:-?})"
+    checking "Checking staged iOS image…"
+    [ -f "$IC" ] && [ -d "$STAGE/image" ] && [ ! -L "$STAGE/image" ] ||
+        refuse "no iOS image set is staged: import the one you built with OneiOS's scripts in the OneOS app"
+    root_only "$IC" && root_only "$STAGE/image" || refuse "the staged image set is not root's"
+    I_FORMAT=$(conf "$IC" format)
+    I_VERSION=$(conf "$IC" version)
+    I_BUILD=$(conf "$IC" build)
+    case "$I_FORMAT" in ''|*[!0-9]*) refuse "the image set has no format number (image.conf)" ;; esac
+    case ",$R_FORMATS," in
+        *",$I_FORMAT,"*) ;;
+        *) refuse "the image set is format $I_FORMAT, the runtime ${R_VERSION:-?} boots format(s) ${R_FORMATS:-none}: build the image again or take a matching runtime" ;;
+    esac
+    if [ "$QUICK" = 1 ]; then
+        checking "Checking staged iOS image list…"
     else
-        checking "Checking staged iOS image…"
-        [ -f "$IC" ] && [ -d "$STAGE/image" ] && [ ! -L "$STAGE/image" ] ||
-            refuse "no iOS image set is staged: import the one you built with OneiOS's scripts in the OneOS app"
-        root_only "$IC" && root_only "$STAGE/image" || refuse "the staged image set is not root's"
-        I_FORMAT=$(conf "$IC" format)
-        I_VERSION=$(conf "$IC" version)
-        I_BUILD=$(conf "$IC" build)
-        case "$I_FORMAT" in ''|*[!0-9]*) refuse "the image set has no format number (image.conf)" ;; esac
-        case ",$R_FORMATS," in
-            *",$I_FORMAT,"*) ;;
-            *) refuse "the image set is format $I_FORMAT, the runtime ${R_VERSION:-?} boots format(s) ${R_FORMATS:-none}: build the image again or take a matching runtime" ;;
-        esac
-        if [ "$QUICK" = 1 ]; then
-            checking "Checking staged iOS image list…"
-        else
-            checking "Verifying iOS image hashes…"
-        fi
-        check_list image ids
+        checking "Verifying iOS image hashes…"
     fi
+    check_list image ids
 }
 # <runtime|image> <full|ids>: $STAGE/<kind>.sha256 lists exactly the files of
 # $STAGE/<kind>, each root's. full: every SHA-256 again (the runtime is small).
@@ -894,6 +891,7 @@ engine_pick() {
                 *) refuse "automatic profiles require ikernel-gpu-host=auto" ;;
             esac
             [ "$(takeover_conf gpu)" != 2d ] || refuse "automatic profiles require hardware Metal. Remove gpu=2d"
+            check_known_mali
         fi
     fi
     [ "$ENGINE" != gunyah ] || gunyah_pick
@@ -938,9 +936,72 @@ native_root_failure() { # <exit status> <step>
         END { print substr(reason, 1, 400) }')
     refuse "${native_reason:-iKernel $2 failed (oneios-tool exit $1). Check the staged runtime.}"
 }
-# An image set that passes the hosted checks is not an extracted iKernel
-# filesystem. Check the same guest links/cache the loader will use. Keep the
-# app's status and switch --check paths read-only, including on first install.
+# A partial import, a stale record or a dangling link still needs the hosted checks.
+hosted_image_absent() {
+    for _entry in image image.conf image.ids image.sha256; do
+        [ ! -e "$STAGE/$_entry" ] && [ ! -L "$STAGE/$_entry" ] || return 1
+    done
+}
+
+# Both V54 checks must give one unambiguous status even if the Android linker
+# also warns on stderr. Never invoke update-v54 without --check here.
+native_v54_status() { # <command> <step>
+    native_tool="$STAGE/runtime/bin/oneios-tool"
+    [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
+        refuse "iKernel needs the matching runtime's bin/oneios-tool"
+    native_result=$("$native_tool" phone ikernel "$1" --local "$STAGE" --check </dev/null 2>&1) ||
+        native_root_failure "$?" "$2"
+    native_result=$(printf '%s\n' "$native_result" | awk '
+        !/^WARNING: linker: / { count++; result = $0 }
+        END { if (count == 1) print result }')
+}
+
+# Only the standard iPhone installation can stand alone. update-v54 checks
+# the stopped session, exchange journal, root, DeviceTree, build and volume
+# markers. Check the sibling disk here too, as for V54 slot selection.
+native_ios_stage() {
+    checking "Checking installed iKernel iOS without a hosted image…"
+    for _dir in runtime/bin ikernel-root disks; do
+        [ -d "$STAGE/$_dir" ] && root_only "$STAGE/$_dir" ||
+            refuse "iKernel needs a root-owned $_dir directory without links or write access by others"
+    done
+    for _dir in config data data/ikernel-scratch; do
+        [ -e "$STAGE/$_dir" ] || [ -L "$STAGE/$_dir" ] || continue
+        [ -d "$STAGE/$_dir" ] && root_only "$STAGE/$_dir" || refuse "unsafe iKernel directory: $_dir"
+    done
+    _conf="$STAGE/config/xnuhost.conf"
+    if [ -e "$_conf" ] || [ -L "$_conf" ]; then
+        [ -f "$_conf" ] && root_only "$_conf" || refuse "unsafe iKernel config/xnuhost.conf"
+    fi
+    [ -z "${ONEIOS_CONFIG:-}" ] && [ "${ONEIOS_GUEST_OS:-ios}" = ios ] ||
+        refuse "without a hosted image, use the installed iOS root and the staged config"
+    case "$(takeover_conf ikernel-os)" in
+        ''|auto|ios) ;;
+        *) refuse "without a hosted image, select iOS or prepare the macOS root" ;;
+    esac
+    case "$(takeover_conf ikernel-root)" in
+        ''|/data/ikernel-root|/data/ikernel-root/) ;;
+        *) refuse "without a hosted image, iOS requires the default iKernel root" ;;
+    esac
+    for _bin in ikernel ikernel-gpuhost; do
+        _exe="$STAGE/runtime/bin/$_bin"
+        [ -f "$_exe" ] && [ -x "$_exe" ] && root_only "$_exe" ||
+            refuse "the installed iKernel root needs staged runtime bin/$_bin"
+    done
+    for _file in ikernel-root/.system-volume ikernel-root/private/var/.data-volume disks/disk0s1; do
+        [ -f "$STAGE/$_file" ] && root_only "$STAGE/$_file" || refuse "missing or unsafe iKernel file: $_file"
+    done
+    [ "$(od -An -tx1 -j32 -N4 "$STAGE/disks/disk0s1" 2>/dev/null | tr -d ' \n')" = 4e585342 ] ||
+        refuse "invalid iKernel APFS disk (disks/disk0s1)"
+    native_v54_status update-v54 "installed build check"
+    case "$native_result" in
+        'iKernel: installed 24B156') I_VERSION=27.2.1 I_BUILD=24B156 ;;
+        'iKernel: installed 24C69') I_VERSION=27.3 I_BUILD=24C69 ;;
+        *) refuse "iKernel did not confirm an installed 24B156 or 24C69 root" ;;
+    esac
+    I_FORMAT=ikernel-ios
+}
+
 # Standalone macOS iKernel root detection: when engine=ikernel and ikernel-root in xnuhost.conf points to an existing
 # macOS root (System/Library/CoreServices/SystemVersion.plist containing <string>macOS</string>), preflight validates
 # the staged runtime (including bin/ikernel and bin/ikernel-gpuhost) and `ikernel --root ... --check-root` without
@@ -973,8 +1034,12 @@ macos_ikernel_root_detect() {
     return 0
 }
 native_root_check() {
+    if [ "${I_FORMAT:-}" = ikernel-ios ]; then
+        [ "$ENGINE" = ikernel ] && hosted_image_absent ||
+            refuse "the engine or hosted image changed during iKernel preflight"
+    fi
     [ "$ENGINE" = ikernel ] || return 0
-    if macos_ikernel_root_detect; then
+    if [ "${I_FORMAT:-}" != ikernel-ios ] && macos_ikernel_root_detect; then
         checking "Checking the iKernel macOS guest filesystem…"
         _ik="$STAGE/runtime/bin/ikernel"
         _gh="$STAGE/runtime/bin/ikernel-gpuhost"
@@ -993,19 +1058,18 @@ native_root_check() {
         return 0
     fi
     checking "Checking the iKernel guest filesystem…"
-    native_tool="$STAGE/runtime/bin/oneios-tool"
-    [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
-        refuse "iKernel needs the matching runtime's bin/oneios-tool"
-    native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" --check </dev/null 2>&1) ||
-        native_root_failure "$?" "root check"
-    # Android's dynamic linker may warn on stderr even on success. Still
-    # require exactly one status line before allowing preparation or takeover.
-    native_result=$(printf '%s\n' "$native_result" | awk '
-        !/^WARNING: linker: / { count++; result = $0 }
-        END { if (count == 1) print result }')
+    native_v54_status prepare-v54 "root check"
     case "$native_result" in
         'iKernel root ready') ;;
         'iKernel root needs preparation '*)
+            if [ "${I_FORMAT:-}" = ikernel-ios ]; then
+                # Only refreshes reached after the installed root's loader check.
+                case "$native_result" in
+                    'iKernel root needs preparation before takeover (V54 guest update)'|\
+                    'iKernel root needs preparation before takeover (refresh iOS storage)') ;;
+                    *) refuse "without a hosted image, iKernel requires an existing, verified iOS root" ;;
+                esac
+            fi
             [ "${ONEIOS_NATIVE_PREPARED:-0}" != 1 ] || refuse "iKernel root is still missing after preparation"
             checking "$native_result"
             [ "$MODE" = session ] || return 0
@@ -1343,6 +1407,96 @@ inner_cgroup_setup() {
         echo "oneios inner: cpuctl / (uclamp.max $(cat "$T/dev/cpuctl/cpu.uclamp.max" 2>/dev/null || echo -))"
     fi
 }
+# OneOS takes just the first 400 characters of a refusal. Keep the marker first and
+# the Mali tracking advice in that line even with older versions of the app.
+unsupported_metal() {
+    _m_note=""
+    case "$1 $HOST_INFO " in
+        *[Mm][Aa][Ll][Ii][-:[:space:]]*) _m_note=" See OneiOS #549 for Mali support. No new report needed." ;;
+    esac
+    refuse "ONEIOS_GPU_UNSUPPORTED: This GPU does not meet iKernel's hardware Metal requirements. ${1%.}.$_m_note"
+}
+
+# Only automatic profiles require this path. Match the reported model families
+# or exact codenames, never a shared SoC, a driver name or Vulkan 1.3 alone.
+check_known_mali() {
+    # Match OneOS model codes (SM-A346E, A346E/DS, etc.) without matching a
+    # firmware version that happens to start with the same characters.
+    _m_model=${P_MODEL-$(getprop ro.product.model 2>/dev/null)}
+    _m_device=${P_DEVICE-$(getprop ro.product.device 2>/dev/null)}
+    [ -n "$_m_model" ] || _m_model=$(getprop ro.product.vendor.model 2>/dev/null)
+    [ -n "$_m_device" ] || _m_device=$(getprop ro.product.vendor.device 2>/dev/null)
+    _m_id=$(printf '%s\n%s\n' "$_m_model" "$_m_device" | awk '
+        { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+        NR == 1 {
+            model = toupper($0)
+            sub(/^(SAMSUNG )?(SM[-_ ]?)?/, "", model)
+            if (model ~ /^A(075|245)F(\/DSN?)?$/) code = substr(model, 1, 5)
+            else if (model ~ /^[AX][0-9][0-9][0-9]([A-Z]1?|0)?(\/DSN?)?$/) code = substr(model, 1, 4)
+        }
+        NR == 2 { print code ":" tolower($0) }')
+    case "$_m_id" in
+        A346:*|*:a34x)
+            unsupported_metal "Galaxy A34 (Mali-G68 MC4) lacks shaderOutputLayer and allows 512 of the required 1024 workgroup invocations." ;;
+        A266:*|*:a26x|X510:*|*:gts9fewifi)
+            unsupported_metal "Mali-G68 lacks shaderInt64 and shaderOutputLayer and allows 512 of the required 1024 workgroup invocations." ;;
+        X115:*|*:gta9|A165:*|*:a16|A175:*|*:a17|A075F:*|*:a07|A245F:*|*:a24)
+            unsupported_metal "This Mali-G57 MC2 driver lacks a required Vulkan feature or compute limit." ;;
+        A336:*|*:a33x)
+            unsupported_metal "Galaxy A33 (Mali-G68) reports Vulkan 1.1. Hardware Metal needs Vulkan 1.3." ;;
+        A155:*|*:a15|*:lagos)
+            unsupported_metal "The Mali driver on this model exposes no compatible hardware Metal device." ;;
+    esac
+}
+
+metal_preflight_failure() {
+    case "$_m_rc" in
+        124) refuse "hardware Metal preflight failed: ikernel-gpuhost --check-metal timed out" ;;
+        137|143) refuse "hardware Metal preflight failed: ikernel-gpuhost --check-metal was terminated (exit $_m_rc)" ;;
+    esac
+    # Reims logs all rejected candidates at info level, even if a later one
+    # works. Only a failed probe (exit 1) and a concrete requirement count.
+    # Read the entire output before bounding the reason, including on noisy ICDs.
+    _m_reason=$(printf '%s\n' "$_m_out" | awk -v rc="$_m_rc" '
+        {
+            gsub(/[[:cntrl:]\\]/, " ")
+            if (sub(/^.*MTLCreateSystemDefaultDevice: /, "") || /metal2vulkan-runtime refused it \(/) {
+                sub(/^.*metal2vulkan-runtime refused it \(/, "")
+                sub(/\)(; refused .*)?$/, "")
+                sub(/; BelowFloor.*/, "")
+                device = $0
+            }
+        }
+        /^WARNING: linker: / || /^gpu-host: --driver .* not used:/ { next }
+        /not a candidate for the rt platform/ { next }
+        /Could not open module param file/ || /Successfully parsed .*environment variable/ { next }
+        {
+            if (rc == 1 && (/below the runtime\047s floor/ ||
+                    /Vulkan 1\.[012](\.[0-9]+)?(,| is)? below (Vulkan )?1\.3/ ||
+                    /(^|: |; )(it lacks|lacks|missing) (required )?(VkPhysicalDevice[[:alnum:]]*Features\.|shaderInt64|shaderOutputLayer)/ ||
+                    /missing required (Vulkan )?extension VK_/ ||
+                    /maxComputeWorkGroup(Invocations|Size\[[012]\]) [0-9]+, below [0-9]+/)) {
+                sub(/the device is below the runtime\047s floor: it lacks Vulkan /, "Vulkan ")
+                sub(/the device is below the runtime\047s floor: it lacks /, "missing ")
+                gsub(/VkPhysicalDevice[[:alnum:]]*Features\./, "")
+                unsupported = $0
+                exit
+            }
+        }
+        /^gpu-host: hardware Metal unavailable/ { host = $0 }
+        /VK_ERROR_/ && !device { device = $0 }
+        NF && length(reason) < 360 { reason = reason (reason == "" ? "" : " | ") $0 }
+        END {
+            if (unsupported) print "unsupported " substr(unsupported, 1, 220)
+            else print "error " substr(device ? device : (host ? host : reason), 1, 360)
+        }')
+    case "$_m_reason" in
+        "unsupported "*) unsupported_metal "${_m_reason#unsupported }" ;;
+    esac
+    _m_reason=${_m_reason#error }
+    refuse "hardware Metal preflight failed: ${_m_reason:-ikernel-gpuhost --check-metal exited $_m_rc}"
+}
+
 metal_preflight_check() {
     [ "$AUTOMATIC" = 1 ] || [ "${ONEIOS_REQUIRE_METAL:-0}" = 1 ] || return 0
     _gh="$STAGE/runtime/bin/ikernel-gpuhost"
@@ -1378,15 +1532,10 @@ metal_preflight_check() {
         _m_out=$(ONEIOS_REQUIRE_METAL=1 LD_LIBRARY_PATH="$_ld" $_m_tmo "$_gh" --check-metal </dev/null 2>&1)
         _m_rc=$?
     fi
-    if [ "$_m_rc" != 0 ]; then
-        _m_reason=$(printf '%s\n' "$_m_out" | awk '
-            /^WARNING: linker: / { next }
-            /^gpu-host: --driver .* not used:/ { next }
-            { gsub(/[[:cntrl:]]/, " ") }
-            NF && length(reason) < 360 { reason = reason (reason == "" ? "" : " | ") $0 }
-            END { print substr(reason, 1, 360) }')
-        refuse "hardware Metal preflight failed: ${_m_reason:-ikernel-gpuhost --check-metal exited $_m_rc (GPU does not meet Vulkan 1.3 / metal2vulkan requirements)}"
-    fi
+    [ "$_m_rc" = 0 ] || metal_preflight_failure
+    # A terminated probe can exit 0 through the GPU host SIGTERM handler.
+    printf '%s\n' "$_m_out" | grep -Fxq 'gpu-host: hardware Metal ready' ||
+        refuse "hardware Metal preflight failed: ikernel-gpuhost --check-metal did not confirm readiness"
     _m_gpu=$(printf '%s\n' "$_m_out" | grep -m1 '^reims-vgpu: hardware Metal via Vulkan on ' || true)
     if [ -n "$_m_gpu" ]; then
         echo "Hardware Metal preflight: ok (${_m_gpu#reims-vgpu: })"
@@ -2652,7 +2801,23 @@ case "$MODE" in
         kd=$2 tok=$3
         KS="$CTL/keys"
         reader_start
-        getevent -lq "$kd" 2>/dev/null | while read -r typ code val rest; do
+        # A removed evdev fd can keep getevent alive in a tight error loop.
+        # Watch the path identity separately so only this device's reader dies.
+        key_stream() {
+            node="$T$kd"
+            identity=$(stat -c '%d:%i' "$node" 2>/dev/null) || return 0
+            getevent -lq "$kd" 2>/dev/null &
+            ge=$!
+            while command kill -0 "$ge" 2>/dev/null; do
+                current=$(stat -c '%d:%i' "$node" 2>/dev/null) || current=
+                [ "$current" = "$identity" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
+                cur=""; IFS= read -r cur 2>/dev/null < "$KS/session" || :
+                [ "$cur" = "$tok" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
+                sleep 1
+            done
+            wait "$ge" 2>/dev/null
+        }
+        key_stream | while read -r typ code val rest; do
             [ "$(cat "$KS/session" 2>/dev/null)" = "$tok" ] || reader_end
             case "$code" in KEY_VOLUMEUP) k=up ;; KEY_VOLUMEDOWN) k=down ;; *) continue ;; esac
             # DOWN and UP only (getevent -l's names, or the bare values). The
@@ -2847,7 +3012,10 @@ if [ -n "$T" ]; then
     stage_checks
     [ -z "$HOST_INFO" ] || echo "Host profile: $HOST_INFO"
     engine_pick
-    [ "$MODE" != --check ] || native_root_check
+    if [ "$MODE" = --check ] || [ "$I_FORMAT" = ikernel-ios ]; then
+        MODE=--check
+        native_root_check
+    fi
     echo "TEST ROOT: stage checks passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image $I_VERSION $I_BUILD format $I_FORMAT); nothing was started"
     exit 0
 fi
@@ -2856,7 +3024,7 @@ command -v sha256sum >/dev/null 2>&1 || refuse "no sha256sum"
 
 # Mainly tested on: the Galaxy S24 Ultra (docs/oneios.md, "Scope"): e3q on an
 # SM8650, the SM-S928 models. The owner (2026-11-16): another phone may try it,
-# told what to expect; nothing here refuses one any more. The Galaxy A56
+# subject to the automatic profile's hardware Metal checks. The Galaxy A56
 # (SM-A566 models, a56x on an s5e8855; docs/oneios.md, "Galaxy A56") has a path
 # of its own: iOS 16.5 (20F66), OneiOS's galaxy-a56 host row. Untested on an A56.
 P_MODEL=$(getprop ro.product.model)

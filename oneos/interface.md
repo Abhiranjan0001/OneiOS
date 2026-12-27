@@ -1,4 +1,4 @@
-# What the OneOS fork expects (session ABI 1)
+# What the OneiOS Android manager expects (session ABI 1)
 
 Owner: oneos. The fork is `akshaynexus/OneOS`, branch `oneios` (`/home/akshay/Documents/GitHub/OneOS`), and the
 submodule `app/` of this repository (`.gitmodules`: `branch = oneios`; CI builds the head of that branch, not the
@@ -13,11 +13,18 @@ Anything below that the booter, release-kernel or image-build cannot meet: chang
 
 ## 1. Runtime package (release-kernel packs it, booter's xnuhost is in it)
 
+- Starting in v0.1.121, the full manager is `com.akshaynexus.oneios` and its launcher is
+  `com.akshaynexus.oneios/com.fahadali.oneos.ui.MainActivity`. The probe has the suffix `.probe`.
+  Android guest packages are independent. Install the first full APK alongside the previous
+  `com.fahadali.oneos`. The new manager can import supported preferences from a matching signer in
+  the same Android user. Both managers use the same root-owned iOS stage. Stop iOS and close the
+  other manager before migrating or changing files.
+
 - Release asset of `akshaynexus/OneiOS`: `oneios-runtime-<version>-arm64.tar.zst`, and next to it
   `oneios-runtime-<version>-arm64.tar.zst.sha256` holding one `sha256sum` line (`<64 hex>  <file name>`).
   `<version>` is `[0-9A-Za-z][0-9A-Za-z._-]*`. The app takes the latest release, or a pinned tag.
   The app can also import the same `.tar.zst` from a file ("I have the file"), for builds before a release.
-- The same release also carries the fork's APK, `OneOS-oneios-<versionName>-debug.apk` and its `.sha256`, built from
+- The same release also carries the fork's APK, `OneiOS-<versionName>-debug.apk` and its `.sha256`, built from
   the head of `oneios` by the same run (from 2026-11-15; `docs/releases.md`). Their names match no runtime pattern,
   so the app's runtime download ignores them. A release built "apk only" has no runtime and is never marked latest:
   the latest release always has the runtime asset. The notes name the fork commit and the APK's versionName and
@@ -367,6 +374,23 @@ staged runtime changes. The existing OneOS root script installs the runtime's
 switch script and reads the same preflight progress messages. The protocol
 is unchanged. See [first switch](../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
 
+The exact line `ONEIOS_IKERNEL_WITHOUT_IMAGE=1` in the staged `oneios_switch.sh`
+advertises support for starting iOS from the installed iKernel root alone. The
+app must also verify the installation before offering hosted image removal.
+Retain `ikernel-root/`, `disks/`, `config/` and `data/` including `ikernel-scratch/`.
+Preserve any settings still in the image before removing it. A remaining
+`image/`, `image.conf`, `image.ids` or `image.sha256`, including a dangling link,
+keeps the iOS switch on the hosted image checks.
+
+With all four absent, both quick and full preflight require the standard,
+root-owned iOS installation, its APFS disk, matching runtime tools and GPU host.
+The switch requires `phone ikernel update-v54 --local STAGE --check` to confirm
+`24B156` or `24C69`, then checks the loader with
+`phone ikernel prepare-v54 --local STAGE --check`. It reports `format ikernel-ios`
+with the installed version. A real switch may refresh storage or guest files
+before repeating preflight. First installation still requires a complete image.
+Host-tested with both builds. Phone takeover and return remain unverified.
+
 - **Automatic takeover mode:** `engine=ikernel` automatically drives the panel via DRM takeover at its native mode
   (`display=drm` is forced unless given; `display=shm` is refused), without SurfaceFlinger or the hosted display helper.
   The switch's session ABI (`--session-abi 1`, `--runtime`, `--image`, `--data`, `--session`, mount namespace, cgroup,
@@ -471,8 +495,9 @@ integrity and the return safeguards before launch and uses the Gunyah stage inst
    /data/local/tmp/oneios/session/wifi.state`: it puts wlan0's GRO and `disable_ipv6` back and removes the file.
    Without it nothing breaks (`docs/hardware.md` section 3, "Return": IPv6 off is how One UI's framework itself
    leaves wlan0 between networks, GRO off only costs receive speed); a clean stop of xnuhost does it itself.
-3. Checks that nothing of the session is left and One UI's vold, keystore2, surfaceflinger and SELinux mode
-   are as they were at the switch, on the same boot. Then starts One UI's zygote in place.
+3. Checks that nothing of the session is left and One UI's vold, keystore2, servicemanager and SELinux mode
+   are as they were at the switch, on the same boot. Restarts the display and other services before starting
+   One UI's zygote in place.
    - **shmem THP restore (2026-12-24, host-tested only, not phone-booted):** `shmem_restore` writes the saved
      bare mode to `/sys/kernel/mm/transparent_hugepage/shmem_enabled` with the shell builtin `echo` (one
      `write()` syscall rather than Toybox `printf`'s two writes that triggered `EINVAL` on the trailing
@@ -484,6 +509,14 @@ integrity and the return safeguards before launch and uses the Gunyah stage inst
      `hwcomposer-3-0`, `composer-hal-3-0`, `composer-3-0`), `control/base/props` and live `getprop` matching
      `running|stopped|restarting`, and a `/vendor/etc/init/*.rc` fallback for `android.hardware.graphics.composer`
      (#486, #514, #507, #505), using `ctl.start` when stopped and `ctl.restart` when running.
+   - **HIDL composer registration (2026-12-27, host-tested, not booted).** After init reports a successful
+     start or restart, Gate B gives [`lshal wait`](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/cmds/lshal/WaitCommand.cpp)
+     10 seconds to retrieve `android.hardware.graphics.composer@2.1::IComposer/default`, the base interface
+     [Android 17 SurfaceFlinger requests](https://android.googlesource.com/platform/frameworks/native/+/android-17.0.0_r1/services/surfaceflinger/DisplayHardware/HidlComposerHal.cpp).
+     If that fails, one five-second `lshal list -i -S --types=b --neat` fallback accepts only an exact HIDL 2.x
+     default composer with status `alive`. The init service must still be running. AIDL composer checks stay
+     unchanged. Both paths require a new SurfaceFlinger process and a registered `SurfaceFlinger` service.
+     See the [Galaxy S23 return reports](../docs/s23.md#return-to-one-ui-on-android-17).
    - **`audioserver` restart and Gate C deferral (2026-12-24, host-tested only, not phone-booted):** Gate B
      records the old `audioserver` PID, uses `ctl.restart audioserver` when running (or `ctl.start` when
      stopped) so vendor HAL `onrestart` hooks run, and verifies `init.svc.audioserver=running` with a fresh PID
@@ -629,6 +662,13 @@ It requires the prefix `host-info: device=automatic takeover=untested engine=ike
 and prints `Automatic profile: iKernel with hardware Metal required` when the takeover checks pass.
 OneOS requires that exact line as well as successful preflight. The detached switch checks again,
 records `control/base/require-metal` and passes the requirement to the inner xnuhost.
+
+For a known unsupported device or a confirmed GPU capability failure, the switch emits
+`PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED: <reason>`. Root passes the first 400 characters of
+the reason including the marker to OneOS in `@@RESULT ready 0` or the switch refusal. Keep the marker
+first so truncation cannot turn this into a generic setup failure. OneOS can show **GPU not supported**
+and keep the logs local. A timeout, a missing helper or an unexplained driver failure keeps the regular
+error and reporting path. This uses session ABI 1.
 
 The GPU host must confirm a hardware Metal device before iKernel can start. A missing helper,
 old library, software renderer or missing scanout fails setup. The normal return and battery
@@ -824,7 +864,7 @@ the phone": why there and not in the APK). The fork runs it for one flow at a ti
 ### Native iOS 27.3 update
 
 OneOS reads the installed iKernel build separately from the hosted image.
-The hosted manifest stays on 24B156 after a native upgrade. For a stopped,
+If retained, the hosted manifest stays on 24B156 after a native upgrade. For a stopped,
 standard V54 installation, `status` runs the verified runtime tool's
 `phone ikernel update-v54 --local STAGE --check`. The optional
 `@@RESULT native` record carries one of these values.

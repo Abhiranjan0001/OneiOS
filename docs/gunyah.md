@@ -390,10 +390,26 @@ is recorded as `out/gunyah/logs/edk2-gunyah-submodules.log` or `out/gunyah/logs/
 EDK2 BaseTools and the firmware compile also use that build job budget.
 
 `oneios-tool build gunyah` fetches each pinned project into `out/gunyah/src` at its commit and applies the patches. The
-pins are Rust constants in `tools/oneios-tool/crates/oneios-tool/src/build_gunyah/mod.rs`. The host modules build in the
-pinned Android DDK containers (`android14-6.1`, `android15-6.6` and `android16-6.12`), so the host needs Docker for `host-mods` and `hugepage`. crosvm needs the Android NDK
+pins are Rust constants in `tools/oneios-tool/crates/oneios-tool/src/build_gunyah/mod.rs`. The default module builder
+uses pinned Android DDK containers (`android14-6.1`, `android15-6.6` and `android16-6.12`). Only `host-mods` and
+`hugepage` use Docker. crosvm needs the Android NDK
 (`ANDROID_NDK_HOME`), Rust 1.85.1 (`rustup toolchain install 1.85.1`), meson and libclang. The firmware needs edk2's
 usual tools (gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev) and Clang. The disk needs dosfstools and mtools.
+
+For a native module build, run `oneios-tool build gunyah host-mods hugepage --no-docker`. The same flag
+works for `host` and `all`, including child builds. This adapts [NoNameBuilder's native DDK work](https://github.com/akshaynexus/OneiOS/pull/561)
+([source](https://github.com/akshaynexus/OneiOS/commit/ec859354)). The tool checks the sizes and SHA-256
+digests in `build_gunyah/ddk.rs` before unpacking the source trees, kernel headers and x86-64 Clang
+toolchains. The first x86-64 Linux build downloads about 3.2 GB. Future builds reuse `out/gunyah/ddk`.
+Use a build path without spaces. Arm64 hosts need native Clang and LLVM on PATH.
+
+Install make and awk. To compile the static arm64 `kapi_check` helper, use `aarch64-linux-gnu-gcc`
+(or native GCC on arm64 Linux), ar or llvm-ar, tar and xz. The tool unpacks pinned Debian packages into
+a private sysroot. Without an arm64 compiler, it can use unzip to extract the pinned v12 helper only
+if the source and ABI inputs match that release. Both the archive and the executable are verified.
+
+With `pahole` on the compiler's PATH, Kbuild retains its module BTF settings. On hosts without
+it, the native builder skips module BTF generation using [the change from #561](https://github.com/akshaynexus/OneiOS/commit/130c5f39).
 
 ### On-phone setup with the guest kit
 

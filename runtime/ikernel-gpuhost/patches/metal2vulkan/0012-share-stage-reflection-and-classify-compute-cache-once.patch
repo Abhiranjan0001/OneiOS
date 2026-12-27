@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Mon, 14 Dec 2026 10:00:00 +0530
-Subject: [PATCH] Share ordered stage reflection and classify compute cache entries once
+Subject: [PATCH] Share ordered stage reflection and classify compute cache
+ entries once
 
 Apply the portable ideas of Switch e492265, f3ff871 and 9d6b215 to
 the pinned translator and runtime. Keep reflection with the existing
@@ -10,12 +11,11 @@ graphs after unlocking. Keep the compiler's validation and budget path
 intact. Classify a variant file from one snapshot and carry its original
 request digest through a miss instead of rebuilding keys and rereading.
 
----
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index b00803714a86329d3620793e49a5f681a34da25a..1c7ed1caff9cb13cb63f250bceca21a83929a964 100644
+index 682f83937d35d79b080d8051fb59092a062d16fd..4bc4d28d84deec311ab017334553ee9ddb858d96 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
-@@ -453,12 +453,14 @@ impl Store {
+@@ -562,12 +562,14 @@ impl Store {
 
      /// Whether the directory holds `bytes` as `file`, reading it only where its length is
      /// theirs; a file that differs stays.
@@ -30,7 +30,7 @@ index b00803714a86329d3620793e49a5f681a34da25a..1c7ed1caff9cb13cb63f250bceca21a8
      pub(crate) fn holds_one<T: Copy>(
          self: &Arc<Self>,
          file: &str,
-@@ -1447,6 +1449,12 @@ unsafe fn data_size(device: &ash::Device, cache: vk::PipelineCache) -> u64 {
+@@ -1824,6 +1826,12 @@ unsafe fn data_size(device: &ash::Device, cache: vk::PipelineCache) -> u64 {
      }
  }
 
@@ -43,7 +43,7 @@ index b00803714a86329d3620793e49a5f681a34da25a..1c7ed1caff9cb13cb63f250bceca21a8
  impl Caches {
      /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes; its
      /// removal thread counts in `counters`' thread gauge.
-@@ -1661,14 +1669,29 @@ impl Caches {
+@@ -2041,14 +2049,29 @@ impl Caches {
          key: &[u8],
          decode: impl FnOnce(&[u8]) -> Option<T>,
      ) -> Option<T> {
@@ -79,8 +79,8 @@ index b00803714a86329d3620793e49a5f681a34da25a..1c7ed1caff9cb13cb63f250bceca21a8
 +        })
      }
 
-     /// The next lowering, refusal or record waiting for the reaper to write it; none while a test
-@@ -1697,6 +1720,7 @@ impl Caches {
+     /// Queues `bytes` for the reaper to write as `file`; false where the queue has no room
+@@ -2096,6 +2119,7 @@ impl Caches {
      /// Why the translator refused the lowering of key digest `key` on a device before, where it
      /// did: one lookup of its translation file, read only where its length is a marker's
      /// ([`REFUSALS`]).
@@ -88,7 +88,7 @@ index b00803714a86329d3620793e49a5f681a34da25a..1c7ed1caff9cb13cb63f250bceca21a8
      pub(crate) fn refused(&self, key: &[u8]) -> Option<VariantRefusal> {
          let store = self.store.as_ref()?;
          store.holds_one(&Caches::translation_file(key), &REFUSALS)
-@@ -1708,14 +1732,6 @@ impl Caches {
+@@ -2107,14 +2131,6 @@ impl Caches {
          self.store.as_ref()
      }
 
@@ -101,13 +101,13 @@ index b00803714a86329d3620793e49a5f681a34da25a..1c7ed1caff9cb13cb63f250bceca21a8
 -    }
 -
      /// On the reaper, first: makes the device's `VkPipelineCache` empty, which creations waiting
-     /// for a cache take at once; then, where the device has a blob that checks, whose data begins
-     /// with the header the device's driver writes and that the driver takes, makes a cache from
+     /// for a cache take at once, and reads the store's file names ([`Store::list`]); then, where the
+     /// device has a blob that checks, whose data begins with the header the device's driver writes
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e282354d71f 100644
+index 6714112110fda6beb4639ccf56f4b573e3890133..f5e6c3039fd63146c4830a9f868af211a0723b4a 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -1401,34 +1401,40 @@ impl Compiled {
+@@ -1532,34 +1532,40 @@ impl Compiled {
                  // (emulated simdgroups, a vote word its workgroup memory cannot hold) is kept like
                  // a lowering, and so is its answer that the kernel observes it, which a device on
                  // the directory then reads in place of asking.
@@ -118,7 +118,7 @@ index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e28
 -                } else if let Some(kept) = kept(&core, function, &inputs) {
 -                    Found::Lowered(kept)
 -                } else if core.caches.observed(&variant_key) {
--                    Found::Unlowered
+-                    Found::Observing
 -                } else {
 -                    let observes = translating(&core, TranslatorCall::Kernel, || {
 -                        translator.kernel_observes_partition(function, &inputs, &budget, entries)
@@ -127,7 +127,7 @@ index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e28
 -                    core.note_entries();
 -                    if observes? {
 -                        cache::keep_observer(&core, &variant_key);
--                        Found::Unlowered
+-                        Found::Observing
 -                    } else {
 -                        match lower(&inputs) {
 -                            Ok(variant) => Found::Lowered(variant),
@@ -175,7 +175,7 @@ index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e28
                          }
                      }
                  };
-@@ -1518,7 +1524,6 @@ impl Compiled {
+@@ -1639,7 +1645,6 @@ impl Compiled {
                      descriptor,
                      function,
                      &plain.kernel_variant(KernelVariant::EmulatedSimdgroups),
@@ -183,7 +183,7 @@ index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e28
                      &whole.interface,
                  )
              });
-@@ -1673,15 +1678,9 @@ fn grid_tiles(pipeline: &ComputePipeline) -> bool {
+@@ -1795,15 +1800,9 @@ fn grid_tiles(pipeline: &ComputePipeline) -> bool {
          .any(|dependency| dependency.fact == RuntimeFact::GridTiles)
  }
 
@@ -202,7 +202,7 @@ index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e28
      if kept.is_some() {
          core.counters.count(Metric::TranslationsLoaded);
      }
-@@ -1690,19 +1689,29 @@ fn kept(
+@@ -1812,22 +1811,29 @@ fn kept(
 
  /// What a state's make first finds of a kernel's variant.
  enum Found {
@@ -212,10 +212,13 @@ index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e28
      Lowered(CompiledFunction),
      /// The translator refused it, at this make or on a device on the cache directory before.
      Refused(VariantRefusal),
--    /// Not lowered yet: the emulated-SIMD-group variant, which is lowered once the content's
--    /// module is, or an observing kernel's partial-threadgroups one, lowered before the plain
--    /// module its state keeps beside it.
+-    /// Not lowered yet, and not asked of the cache directory: the emulated-SIMD-group variant,
+-    /// which is lowered once the content's module is.
 -    Unlowered,
+-    /// An observing kernel's partial-threadgroups variant, of which the cache directory holds
+-    /// neither lowering nor refusal: lowered before the plain module its state keeps beside it,
+-    /// with no second lookup, whose file the reaper may be writing the observer's answer to.
+-    Observing,
 +}
 +
 +fn cached_variant(core: &Core, key: &FunctionCompileKey) -> Option<Found> {
@@ -238,7 +241,7 @@ index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e28
  /// translator's refusal is kept too. `whole` is the content's module, which a state numbers its
  /// samplers from.
  fn lower_variant(
-@@ -1710,10 +1719,11 @@ fn lower_variant(
+@@ -1835,10 +1841,11 @@ fn lower_variant(
      descriptor: &ComputePipelineDescriptor,
      function: &FunctionDescriptor,
      inputs: &LoweringInputs,
@@ -249,18 +252,20 @@ index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e28
 +    let key = core.translator.function_compile_key(function, inputs);
 +    let found = cached_variant(core, &key).unwrap_or(Found::Checked(*key.digest()));
      match link_variant(core, descriptor, function, inputs, found) {
-         Ok((_, pipeline)) => beside(core, made_variant(core, pipeline, required), whole),
+         Ok((_, pipeline)) => beside(made_variant(core, pipeline, required), whole),
          Err(lowered) => lowered,
-@@ -1734,18 +1744,14 @@ fn link_variant(
+@@ -1859,20 +1866,14 @@ fn link_variant(
      let compiled = match found {
          Found::Lowered(compiled) => compiled,
          Found::Refused(why) => return Err(Lowered::Refused(why)),
--        Found::Unlowered => {
+-        found @ (Found::Unlowered | Found::Observing) => {
 -            let key = *translator.function_compile_key(function, inputs).digest();
--            if let Some(why) = core.caches.refused(&key) {
+-            let asked = matches!(found, Found::Observing);
+-            if let Some(why) = (!asked).then(|| core.caches.refused(&key)).flatten() {
 -                core.counters.count(Metric::TranslationsLoaded);
 -                return Err(Lowered::Refused(why));
 -            }
+-            let lower = if asked { lower_anew } else { lower };
 -            match lower(
 +        Found::Checked(key) => {
 +            match lower_miss(
@@ -273,27 +278,31 @@ index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e28
                  TranslatorCall::Kernel,
              ) {
                  Ok(compiled) => compiled,
-@@ -1824,18 +1830,30 @@ pub(crate) fn lower(
+@@ -1950,30 +1951,30 @@ pub(crate) fn lower(
      entries: &StageEntries,
      of: TranslatorCall,
  ) -> Result<CompiledFunction, TranslationError> {
--    if let Some(kept) = kept(core, function, inputs) {
+-    match kept(core, function, inputs) {
+-        Some(kept) => Ok(kept),
+-        None => lower_anew(core, function, inputs, budget, entries, of),
 +    let key = core.translator.function_compile_key(function, inputs);
 +    if let Some(kept) = kept(core, key.digest()) {
-         return Ok(kept);
++        return Ok(kept);
      }
 +    lower_miss(core, function, inputs, budget, entries, key.digest(), of)
-+}
-+
+ }
+
+-/// [`lower`], the cache directory asked before: the kernel lowered now, and kept.
+-fn lower_anew(
 +fn lower_miss(
-+    core: &Core,
-+    function: &FunctionDescriptor,
-+    inputs: &LoweringInputs,
-+    budget: &Budget,
-+    entries: &StageEntries,
+     core: &Core,
+     function: &FunctionDescriptor,
+     inputs: &LoweringInputs,
+     budget: &Budget,
+     entries: &StageEntries,
 +    key: &Hash256,
-+    of: TranslatorCall,
-+) -> Result<CompiledFunction, TranslationError> {
+     of: TranslatorCall,
+ ) -> Result<CompiledFunction, TranslationError> {
      let translator = &core.translator;
 -    let key = translator.function_compile_key(function, inputs);
      core.counters.count(Metric::Translations);
@@ -307,19 +316,19 @@ index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e28
      Ok(lowered)
  }
 
-@@ -3075,7 +3093,6 @@ impl Compiled {
-                 descriptor,
-                 function,
-                 &lazy.inputs,
--                Found::Unlowered,
-                 &self.whole.interface,
-             );
-             if dispatch {
+@@ -3311,7 +3312,6 @@ impl Compiled {
+             descriptor,
+             function,
+             &lazy.inputs,
+-            Found::Unlowered,
+             &self.whole.interface,
+         );
+         if dispatch {
 diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
-index 340101bb06909d2c886f5811441377519192ddb3..6f984ea5999447e9bf397b5df56997336c1a58bd 100644
+index d5a7aea533a018eda619e289e5fc73c8af71332c..cb72e80ddeb9f493de14cbc387f73c35bf3c9922 100644
 --- a/crates/metal2vulkan-runtime/src/tests/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
-@@ -775,6 +775,9 @@ fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
+@@ -1007,6 +1007,9 @@ fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
          let before = opens();
          assert_eq!(caches.refused(&key), Some(why));
          assert_eq!(opens() - before, 1, "{why:?}");
@@ -329,7 +338,7 @@ index 340101bb06909d2c886f5811441377519192ddb3..6f984ea5999447e9bf397b5df5699733
      }
      let before = opens();
      assert_eq!(caches.refused(&[0xee; 32]), None);
-@@ -783,9 +786,24 @@ fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
+@@ -1015,9 +1018,24 @@ fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
          "{} opens for a missing file",
          opens() - before
      );
@@ -355,10 +364,10 @@ index 340101bb06909d2c886f5811441377519192ddb3..6f984ea5999447e9bf397b5df5699733
 
  #[test]
 diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
-index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a39d64a41 100644
+index d119006a8264c3cba14c666f3d3d8565ed94e988..eec1ac6a4ca6d0dcedfbe83af0ae1754ee4f8280 100644
 --- a/crates/metal2vulkan/src/pipeline/compile.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile.rs
-@@ -1147,8 +1147,9 @@ impl StageEntries {
+@@ -1154,8 +1154,9 @@ impl StageEntries {
          let mut kept = lock();
          // Another caller may have decoded the same module meanwhile: the bytes decide the decode,
          // so its decode is this one and the two share what is kept.
@@ -370,7 +379,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
          }
          kept.decodes_read += 1;
          kept.decode_bytes = kept.decode_bytes.saturating_add(spent.held());
-@@ -1157,7 +1158,9 @@ impl StageEntries {
+@@ -1164,7 +1165,9 @@ impl StageEntries {
              spent,
              decoded,
          });
@@ -381,7 +390,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
          Ok(mine)
      }
 
-@@ -1193,7 +1196,9 @@ impl StageEntries {
+@@ -1200,7 +1203,9 @@ impl StageEntries {
              returns_value,
              spent,
          });
@@ -392,7 +401,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
          Ok(returns_value)
      }
 
-@@ -1252,7 +1257,9 @@ impl StageEntries {
+@@ -1259,7 +1264,9 @@ impl StageEntries {
              specialized: Arc::clone(&specialized),
              ordered: None,
          });
@@ -403,7 +412,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
          Ok(specialized)
      }
 
-@@ -1290,7 +1297,9 @@ impl StageEntries {
+@@ -1297,7 +1304,9 @@ impl StageEntries {
              return Ok(theirs);
          }
          kept.keep_ordered(&air_hash, fd, depth, open_cl, (spent, Arc::clone(&ordered)));
@@ -414,7 +423,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
          Ok(ordered)
      }
 
-@@ -1331,7 +1340,9 @@ impl StageEntries {
+@@ -1337,7 +1346,9 @@ impl StageEntries {
              push_end: end,
              spent,
          });
@@ -425,7 +434,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
          Ok(end)
      }
 
-@@ -1388,7 +1399,9 @@ impl StageEntries {
+@@ -1399,7 +1410,9 @@ impl StageEntries {
              uniform: value.clone(),
              spent,
          });
@@ -436,7 +445,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
          Ok(value)
      }
 
-@@ -1554,7 +1567,9 @@ impl Kept {
+@@ -1568,7 +1581,9 @@ impl Kept {
      /// uniform-varying sets until the bounds hold, never the
      /// last one of any: a bound below one would make the object useless to the creation that is
      /// asking now.
@@ -447,7 +456,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
          while self.entries.len() > 1
              && (self.entries.len() > KEPT_ENTRIES || self.bytes > KEPT_ENTRY_BYTES)
          {
-@@ -1563,22 +1578,25 @@ impl Kept {
+@@ -1577,22 +1592,25 @@ impl Kept {
              self.bytes = self
                  .bytes
                  .saturating_sub(gone.spent.held().saturating_add(ordered));
@@ -476,7 +485,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
      }
  }
 
-@@ -2978,7 +2996,7 @@ struct Specialized {
+@@ -3010,7 +3028,7 @@ struct Specialized {
      air_hash: Hash256,
      entry: String,
      spec: air::Entry,
@@ -485,7 +494,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
  }
 
  /// Decode, cross-check a metallib function's container tags, and specialize: the AIR hash, the
-@@ -3014,7 +3032,10 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
+@@ -3046,7 +3064,10 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
          air_hash: r.air_hash,
          entry: req.entry,
          spec,
@@ -497,7 +506,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
      })
  }
 
-@@ -3313,7 +3334,7 @@ fn lower_bounded<K>(
+@@ -3328,7 +3349,7 @@ fn lower_bounded<K>(
      let KeptAnswers {
          reflection,
          slot_writes,
@@ -506,7 +515,7 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
      // Decoded AIR is not needed past emission: the compile's hold on it goes (a creation's object
      // keeps its own).
      drop(ordered);
-@@ -3590,11 +3611,33 @@ fn kept_reflection(
+@@ -3616,11 +3637,33 @@ fn kept_reflection(
  }
 
  /// What [`kept_reflection`] keeps of one compiled entry for its artifact.
@@ -541,10 +550,10 @@ index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a
      let mut c = StrategyCensus::default();
      for (name, (uses, words)) in plan.census() {
 diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
-index 2886fc39cad08c974434bd5a0b0ca6924d2eac15..b8d026fb30e84513f3676c452b2d557f141848c7 100644
+index ee8cf4ec3780113cdb422042a9bac498fa642a90..6e80b99d08dfe18ed3153b1ea67446c0363ac417 100644
 --- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
-@@ -1167,6 +1167,8 @@ fn a_compile_from_a_creations_entries_is_the_plain_compile() {
+@@ -1250,6 +1250,8 @@ fn a_compile_from_a_creations_entries_is_the_plain_compile() {
          );
      }
      assert_eq!(fresh.counts().0, 1);

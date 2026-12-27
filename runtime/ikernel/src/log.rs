@@ -27,13 +27,15 @@ impl Log {
     pub const kCaller: Log = Log(1 << 6); // with trap: the guest return address of each call
     pub const kFrames: Log = Log(1 << 7); // the display: swaps a second and how long each waited for its picture;
                                           // a moving finger's samples a second and how they were spaced
+    pub const kMach: Log = Log(1 << 8); // Mach message tracing
+    pub const kLaunch: Log = Log(1 << 9); // process image entry and spawn tracing
 }
 
 // Silent by default (pass --log missing,trap,... to enable): unbuffered kMissing writes
 // otherwise emit hundreds of thousands of lines per boot. Fatal/crash/dump logf() lines
 // are unconditional.
 pub static g_log_mask: AtomicU32 = AtomicU32::new(0);
-/// --only PROG,PROG: the detailed kinds (trap, enter, vm, path) only in these programs.
+/// --only PROG,PROG: the detailed kinds only in these programs.
 pub static g_log_only: Global<[u8; 256]> = Global::new([0; 256]);
 static g_full: AtomicU32 = AtomicU32::new(0);
 
@@ -51,7 +53,8 @@ pub fn log_program(base: &CStr) {
     if g_full.load(Ordering::Relaxed) == 0 {
         g_full.store(g_log_mask.load(Ordering::Relaxed), Ordering::Relaxed);
     }
-    const kDetail: u32 = Log::kTrap.0 | Log::kEnter.0 | Log::kVm.0 | Log::kPath.0 | Log::kCaller.0;
+    const kDetail: u32 =
+        Log::kTrap.0 | Log::kEnter.0 | Log::kVm.0 | Log::kPath.0 | Log::kCaller.0 | Log::kMach.0 | Log::kLaunch.0;
     let base = base.to_bytes();
     let only = cbuf(only).to_bytes();
     let mut matched = false;

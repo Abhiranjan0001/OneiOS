@@ -213,6 +213,7 @@ struct ButtonReports {
     count: u32,
     pending: [ButtonReport; 32],
     car: car_touch::Shared,
+    parameters: HidParameters,
 }
 static g_buttons: Global<*mut ButtonReports> = Global::new(core::ptr::null_mut());
 static g_pen_enabled: AtomicBool = AtomicBool::new(false);
@@ -292,6 +293,20 @@ struct PlatformIdentity {
 }
 
 static g_platform_identity: Global<Option<PlatformIdentity>> = Global::new(None);
+
+fn apply_display_model(nodes: &mut [Node], dt_root: c_int, board: &CStr, model: &CStr) {
+    let data = vbytes(model.to_bytes_with_nul());
+    let compatible = vbytes(&[board.to_bytes_with_nul(), model.to_bytes_with_nul(), b"AppleARM\0"].concat());
+    for (i, n) in nodes.iter_mut().enumerate() {
+        if i as c_int == dt_root || n.cls == b"AppleARMPE" || conforms(n, b"IOPlatformExpert") {
+            set_prop(&mut n.props, b"model", data.clone());
+            set_prop(&mut n.props, b"compatible", compatible.clone());
+        }
+        if n.name == b"product" {
+            set_prop(&mut n.props, b"sub-product-type", data.clone());
+        }
+    }
+}
 
 fn apply_platform_identity(nodes: &mut [Node], dt_root: c_int, id: &PlatformIdentity) {
     let platform = nodes
@@ -703,6 +718,9 @@ impl<'a> BinParser<'a> {
     }
 
     fn one(&mut self, v: &mut Value, end: &mut bool, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
         if let Some(budget) = &mut self.attachment_budget {
             if depth > 16 || *budget < size_of::<Value>() {
                 return false;
@@ -1034,7 +1052,7 @@ impl<'a> XmlParser<'a> {
 
     fn parse(&mut self, v: &mut Value) -> bool {
         self.skip();
-        self.value(v)
+        self.value(v, 0)
     }
 
     fn skip(&mut self) {
@@ -1087,6 +1105,11 @@ impl<'a> XmlParser<'a> {
                     i += 4;
                     continue;
                 }
+                if t[i..].starts_with(b"&quot;") || t[i..].starts_with(b"&apos;") {
+                    r.push(if t[i + 1] == b'q' { b'"' } else { b'\'' });
+                    i += 6;
+                    continue;
+                }
                 if t[i..].starts_with(b"&amp;") {
                     r.push(b'&');
                     i += 5;
@@ -1099,13 +1122,24 @@ impl<'a> XmlParser<'a> {
         r
     }
 
-    fn value(&mut self, v: &mut Value) -> bool {
+    fn closing(&mut self, expected: &[u8]) -> bool {
+        let (mut close, mut empty) = (false, false);
+        let mut name = Vec::new();
+        self.tag(&mut name, &mut close, &mut empty) && close && !empty && name == expected
+    }
+    fn value(&mut self, v: &mut Value, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
         let mut name = Vec::new();
         let (mut close, mut empty) = (false, false);
         if !self.tag(&mut name, &mut close, &mut empty) || close {
             return false;
         }
         if name == b"true" || name == b"false" {
+            if !empty && !self.closing(&name) {
+                return false;
+            }
             v.t = T::kBool;
             v.b = name == b"true";
             return true;
@@ -1129,23 +1163,25 @@ impl<'a> XmlParser<'a> {
                     return false;
                 }
                 if c2 {
-                    return true;
+                    return n2 == name && !e2;
                 }
                 if v.t == T::kDict {
-                    if n2 != b"key" {
+                    if n2 != b"key" || e2 {
                         return false;
                     }
                     let k = self.text();
-                    self.tag(&mut n2, &mut c2, &mut e2);
+                    if !self.closing(b"key") {
+                        return false;
+                    }
                     let mut val = Value::default();
-                    if !self.value(&mut val) {
+                    if !self.value(&mut val, depth + 1) {
                         return false;
                     }
                     v.dict.push((k, val));
                 } else {
                     self.p_ = save;
                     let mut val = Value::default();
-                    if !self.value(&mut val) {
+                    if !self.value(&mut val, depth + 1) {
                         return false;
                     }
                     v.arr.push(val);
@@ -1153,10 +1189,8 @@ impl<'a> XmlParser<'a> {
             }
         }
         let t = if empty { Vec::new() } else { self.text() };
-        if !empty {
-            let mut n2 = Vec::new();
-            let (mut c2, mut e2) = (false, false);
-            self.tag(&mut n2, &mut c2, &mut e2);
+        if !empty && !self.closing(&name) {
+            return false;
         }
         if name == b"string" {
             v.t = T::kString;
@@ -1165,7 +1199,8 @@ impl<'a> XmlParser<'a> {
         }
         if name == b"integer" {
             v.t = T::kNumber;
-            v.num = strtoull0(&t);
+            let Some(num) = xml_integer(&t) else { return false };
+            v.num = num;
             return true;
         }
         if name == b"data" {
@@ -1192,12 +1227,17 @@ impl<'a> XmlParser<'a> {
     }
 }
 
-/// strtoull(s, nullptr, 0) on bytes.
-fn strtoull0(t: &[u8]) -> u64 {
-    let mut s = t.to_vec();
-    s.push(0);
-    // SAFETY: a NUL-terminated buffer.
-    unsafe { libc::strtoull(s.as_ptr().cast(), core::ptr::null_mut(), 0) as u64 }
+fn xml_integer(t: &[u8]) -> Option<u64> {
+    let s = std::ffi::CString::new(t).ok()?;
+    let mut end = core::ptr::null_mut();
+    crate::sys::set_errno(0);
+    // SAFETY: s is terminated and strtoull returns an end pointer within it.
+    let n = unsafe { libc::strtoull(s.as_ptr(), &mut end, 0) };
+    if crate::sys::errno() == libc::ERANGE || end.cast_const() == s.as_ptr() {
+        return None;
+    }
+    let tail = &t[end as usize - s.as_ptr() as usize..];
+    tail.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')).then_some(n as u64)
 }
 
 // ---- registry ---------------------------------------------------------------------------------
@@ -1221,6 +1261,7 @@ struct Node {
     parent: c_int,
     children: Vec<c_int>,
     car_touch: bool,
+    car_controls: bool,
 }
 
 /// The C++'s per-process registry globals (made at the first load, read after it).
@@ -1231,11 +1272,20 @@ struct Registry {
     g_battery: c_int, // the power source (kernel/battery.h)
     g_backlight: c_int,
     g_car_touch: c_int,
+    g_car_controls: c_int,
 }
 
 impl Registry {
     const fn empty() -> Self {
-        Self { g_nodes: Vec::new(), boot_uuid: None, g_dt_root: -1, g_battery: -1, g_backlight: -1, g_car_touch: -1 }
+        Self {
+            g_nodes: Vec::new(),
+            boot_uuid: None,
+            g_dt_root: -1,
+            g_battery: -1,
+            g_backlight: -1,
+            g_car_touch: -1,
+            g_car_controls: -1,
+        }
     }
 }
 
@@ -1914,7 +1964,11 @@ fn sync_display_timing_on(nodes: &mut [Node], is_mac: bool) {
 // IOKit and statfs should describe the same filesystem for that mount.
 fn size_disk() {
     if let Some(capacity) = crate::bsd_fs::storage::capacity() {
-        apply_disk_size(building_nodes(), Some(capacity), true, crate::bsd_fs::storage::has_update_volume());
+        apply_disk_size(
+            building_nodes(),
+            Some(capacity),
+            DiskProfile::Phone { update: crate::bsd_fs::storage::has_update_volume() },
+        );
         publish_boot_storage_device(building_nodes());
         return;
     }
@@ -1922,8 +1976,14 @@ fn size_disk() {
     if path::resolve(c"/private/var", true, &mut hp, None, None) != 0 {
         return;
     }
-    let is_phone = identity::get().machine().to_bytes().starts_with(b"iPhone");
-    apply_disk_size(building_nodes(), disk_capacity(cbuf(&hp)), is_phone, false);
+    let profile = if identity::mac() {
+        DiskProfile::Mac
+    } else if identity::phone() {
+        DiskProfile::Phone { update: false }
+    } else {
+        DiskProfile::Other
+    };
+    apply_disk_size(building_nodes(), disk_capacity(cbuf(&hp)), profile);
 }
 
 // SpaceAttribution walks from the boot volume up to IOBlockStorageDevice,
@@ -1955,6 +2015,7 @@ fn publish_boot_storage_device(nodes: &mut Vec<Node>) {
             children: vec![disk as c_int],
             props: Value::default(),
             car_touch: false,
+            car_controls: false,
         });
         nodes[parent as usize].children[slot] = index;
         nodes[disk].parent = index;
@@ -2008,7 +2069,13 @@ fn disk_capacity(host_path: &CStr) -> Option<u64> {
     (hs.f_blocks as u64).checked_mul(hs.f_bsize as u64).filter(|&size| size != 0)
 }
 
-fn apply_disk_size(nodes: &mut [Node], capacity: Option<u64>, is_phone: bool, has_update: bool) {
+enum DiskProfile {
+    Phone { update: bool },
+    Mac,
+    Other,
+}
+
+fn apply_disk_size(nodes: &mut [Node], capacity: Option<u64>, profile: DiskProfile) {
     let Some(size) = capacity.filter(|&size| size != 0) else { return };
     for node in nodes {
         let volume = |bsd: &[u8], role: &[u8]| {
@@ -2017,9 +2084,14 @@ fn apply_disk_size(nodes: &mut [Node], capacity: Option<u64>, is_phone: bool, ha
                     roles.t == T::kArray && roles.arr.iter().any(|entry| entry.t == T::kString && entry.s == role)
                 })
         };
-        let shared = is_phone
-            && node.cls == b"AppleAPFSVolume"
-            && (volume(b"disk0s1s2", b"Data") || (has_update && volume(b"disk0s1s5", b"Update")));
+        let shared = match profile {
+            DiskProfile::Phone { update } => {
+                node.cls == b"AppleAPFSVolume"
+                    && (volume(b"disk0s1s2", b"Data") || (update && volume(b"disk0s1s5", b"Update")))
+            }
+            DiskProfile::Mac => matches!(node.cls.as_slice(), b"AppleAPFSMedia" | b"AppleAPFSVolume"),
+            DiskProfile::Other => false,
+        };
         if node.cls != b"IOMedia" && !shared {
             continue;
         }
@@ -2226,6 +2298,10 @@ fn load_registry_once(build: impl FnOnce()) {
 
 static PHONE_NOTCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn phone_notch() -> bool {
+    PHONE_NOTCH.load(Ordering::Relaxed)
+}
+
 pub fn set_phone_notch(enabled: bool) {
     PHONE_NOTCH.store(enabled, Ordering::Relaxed);
 }
@@ -2286,10 +2362,14 @@ fn build_registry() {
         fatal!("IOKit registry: bad file");
     }
     add_node(&root, -1);
-    if PHONE_NOTCH.load(Ordering::Relaxed) {
+    if phone_notch() {
         for node in building_nodes().iter_mut().filter(|n| n.name == b"product") {
             apply_panel_shape(&mut node.props, true, kPanelWidth(), kPanelHeight(), identity::display_scale());
         }
+    }
+    if let Some(model) = identity::model_override() {
+        let dt_root = reg().g_dt_root;
+        apply_display_model(building_nodes(), dt_root, identity::get().board(), model);
     }
     // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
     if identity::display_scale() != 3 {
@@ -2308,6 +2388,9 @@ fn build_registry() {
     sanitize_camera_orientation();
     sync_display_timing();
     prune_unbacked_display_subsystems();
+    if identity::mac() {
+        prepare_mac_volume_group(building_nodes());
+    }
     size_disk();
     add_virtual_services();
     // SAFETY: build_registry runs under REGISTRY_LOCK.
@@ -2996,6 +3079,109 @@ fn read_battery(props: &mut Value) {
     }
 }
 
+const HID_ACCEL_KEYS: [&[u8]; 6] = [
+    b"HIDTrackpadAcceleration",
+    b"HIDPointerAcceleration",
+    b"HIDMouseAcceleration",
+    b"HIDScrollAcceleration",
+    b"HIDTrackpadScrollAcceleration",
+    b"HIDMouseScrollAcceleration",
+];
+
+#[derive(Clone, Copy, Default)]
+struct HidParameters {
+    values: [i64; 6],
+    valid: u8,
+}
+
+fn hid_fixed(v: &Value) -> Option<i64> {
+    match v.t {
+        T::kNumber if v.is_float() => {
+            let n = v.real();
+            n.is_finite().then(|| (n.clamp(-1024.0, 1024.0) * 65536.0).round() as i64)
+        }
+        T::kNumber if v.bits == 32 => Some(v.num as i32 as i64),
+        T::kNumber => Some(v.num as i64),
+        T::kData if v.s.len() == 4 => Some(i32::from_le_bytes(v.s.as_slice().try_into().ok()?) as i64),
+        T::kData if v.s.len() == 8 => Some(i64::from_le_bytes(v.s.as_slice().try_into().ok()?)),
+        _ => None,
+    }
+}
+
+fn built_in_trackpad(n: &Node) -> bool {
+    !n.car_touch
+        && !n.car_controls
+        && conforms(n, b"IOHIDEventService")
+        && num_of(&n.props, b"PrimaryUsagePage") == u64::from(kUsagePageGenericDesktop)
+        && num_of(&n.props, b"PrimaryUsage") == u64::from(kUsagePointer)
+        && n.props.get(b"Built-In").is_some_and(|v| v.t == T::kBool && v.b)
+}
+
+fn set_hid_parameters(v: &Value) {
+    let mut update = HidParameters::default();
+    for dict in [Some(v), v.get(b"HIDParameters")].into_iter().flatten().filter(|d| d.t == T::kDict) {
+        for (i, &key) in HID_ACCEL_KEYS.iter().enumerate() {
+            if let Some(fixed) = dict.get(key).and_then(hid_fixed) {
+                update.values[i] = fixed;
+                update.valid |= 1 << i;
+            }
+        }
+    }
+    if update.valid == 0 {
+        return;
+    }
+    // SAFETY: the input arena is created before the first guest fork. The
+    // shared lock covers the complete update, never parsing or allocation.
+    unsafe {
+        let b = *g_buttons.get();
+        if b.is_null() {
+            return;
+        }
+        let _hold = shm::Hold::new(&(*b).lock);
+        for (i, &val) in update.values.iter().enumerate() {
+            if update.valid & (1 << i) != 0 {
+                (*b).parameters.values[i] = val;
+            }
+        }
+        (*b).parameters.valid |= update.valid;
+    }
+}
+
+fn hid_parameters(n: &Node, snapshot: &mut Value) -> bool {
+    let system = conforms(n, b"IOHIDSystem");
+    if !system && !built_in_trackpad(n) {
+        return false;
+    }
+    // SAFETY: take a local copy under the shared input lock.
+    let hp = unsafe {
+        let b = *g_buttons.get();
+        if b.is_null() {
+            return false;
+        }
+        let _hold = shm::Hold::new(&(*b).lock);
+        (*b).parameters
+    };
+    let mask = if system { hp.valid } else { hp.valid & ((1 << 0) | (1 << 4)) };
+    if mask == 0 {
+        return false;
+    }
+    *snapshot = n.props.clone();
+    let mut nested = if system { n.props.get(b"HIDParameters").cloned().unwrap_or_default() } else { Value::default() };
+    for (i, &key) in HID_ACCEL_KEYS.iter().enumerate() {
+        if mask & (1 << i) != 0 {
+            let val = make_num(hp.values[i] as u64, 64);
+            if system {
+                set_prop(&mut nested, key, val.clone());
+            }
+            set_prop(snapshot, key, val);
+        }
+    }
+    if system {
+        set_prop(snapshot, b"HIDParameters", nested);
+    }
+    true
+}
+
 fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
     properties_for(node, snapshot, true)
 }
@@ -3019,7 +3205,10 @@ fn single_property<'a>(node: c_int, key: &[u8], snapshot: &'a mut Value, sample:
             return Some(snapshot);
         }
     }
-    if node == reg().g_car_touch || node == reg().g_backlight || node == reg().g_battery {
+    if (key == b"HIDParameters" || HID_ACCEL_KEYS.contains(&key)) && hid_parameters(n, snapshot) {
+        return snapshot.get(key);
+    }
+    if car_touch::external(node) || node == reg().g_backlight || node == reg().g_battery {
         return properties_for(node, snapshot, sample).get(key);
     }
     if n.cls == b"RgfxAccelerator" {
@@ -3083,9 +3272,12 @@ fn properties_for<'a>(node: c_int, snapshot: &'a mut Value, sample: bool) -> &'a
         set_prop(snapshot, b"MetalPluginClassName", vstr(b"NativeAdrenoMetalDevice"));
         return snapshot;
     }
-    if node == reg().g_car_touch {
+    if hid_parameters(&g_nodes()[node as usize], snapshot) {
+        return snapshot;
+    }
+    if car_touch::external(node) {
         *snapshot = props.clone();
-        car_touch::published().properties(snapshot);
+        car_touch::published(node).properties(snapshot);
         return snapshot;
     }
     if g_nodes()[node as usize].cls == b"RgfxAccelerator" {
@@ -3162,6 +3354,39 @@ fn plane_bit(plane: &[u8]) -> c_int {
     }
 }
 
+// The registry outlives the GPU handshake. Recheck the peer at every
+// discovery route, including power-plane paths and recursive iterators.
+fn registry_present(n: &Node) -> bool {
+    car_touch::present(n) && (n.cls != b"AppleCamera" || n.name != b"iDroidCamera" || gpu::camera_preview_available())
+}
+
+#[cfg(test)]
+pub(crate) fn assert_camera_discovery(available: bool) {
+    // Called only in the isolated GPU peer-lifetime test.
+    let saved = std::mem::take(building_nodes());
+    *building_nodes() = vec![
+        Node { planes: 1, parent: -1, children: vec![1, 2], ..Node::default() },
+        Node {
+            name: b"iDroidCamera".to_vec(),
+            cls: b"AppleCamera".to_vec(),
+            planes: 1,
+            parent: 0,
+            children: vec![3],
+            ..Node::default()
+        },
+        Node { name: b"OtherCamera".to_vec(), cls: b"AppleCamera".to_vec(), planes: 1, parent: 0, ..Node::default() },
+        Node { planes: 1, parent: 1, ..Node::default() },
+    ];
+    assert_eq!(matches(1, &Value::default()), available);
+    assert!(matches(2, &Value::default()));
+    assert_eq!(from_path(b"IOService:/iDroidCamera"), if available { 1 } else { -1 });
+    assert_eq!(from_path(b"IOPower:/iDroidCamera"), if available { 1 } else { -1 });
+    assert_eq!(from_path(b"IOService:/OtherCamera"), 2);
+    assert_eq!(registry_walk(g_nodes(), 0, 1, 1).contains(&3), available);
+    assert_eq!(registry_walk(g_nodes(), 3, 1, 2).contains(&1), available);
+    *building_nodes() = saved;
+}
+
 fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
     g_nodes()[i as usize]
         .children
@@ -3169,7 +3394,7 @@ fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
         .copied()
         .filter(|&c| {
             let n = &g_nodes()[c as usize];
-            n.planes & bit != 0 && car_touch::present(n)
+            n.planes & bit != 0 && registry_present(n)
         })
         .collect()
 }
@@ -3187,7 +3412,7 @@ fn registry_walk(nodes: &[Node], start: c_int, bit: c_int, options: u32) -> Vec<
             let parent = node.parent;
             if parent == start
                 || entries.contains(&parent)
-                || !nodes.get(parent as usize).is_some_and(|p| p.planes & bit != 0)
+                || !nodes.get(parent as usize).is_some_and(|p| p.planes & bit != 0 && registry_present(p))
             {
                 break;
             }
@@ -3203,7 +3428,7 @@ fn registry_walk(nodes: &[Node], start: c_int, bit: c_int, options: u32) -> Vec<
     while let Some(current) = queue.pop_front() {
         let Some(node) = nodes.get(current as usize) else { continue };
         for &index in &node.children {
-            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0 && car_touch::present(entry)) {
+            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0 && registry_present(entry)) {
                 entries.push(index);
                 if recursive {
                     queue.push_back(index);
@@ -3263,7 +3488,7 @@ fn from_path(path: &[u8]) -> c_int {
             None => &rest[..],
         };
         for (k, n) in g_nodes().iter().enumerate() {
-            if n.planes & 1 != 0 && (n.name == last || n.cls == last) && car_touch::present(n) {
+            if n.planes & 1 != 0 && (n.name == last || n.cls == last) && registry_present(n) {
                 return k as c_int;
             }
         }
@@ -3333,7 +3558,7 @@ fn prop_match(props: &Value, want: &Value) -> bool {
 
 fn matches(i: c_int, m: &Value) -> bool {
     let n = &g_nodes()[i as usize];
-    if !car_touch::present(n) {
+    if !registry_present(n) {
         return false;
     }
     // A program kept from the GPU finds no accelerator, and Metal gives it no device.
@@ -3512,14 +3737,14 @@ impl<T> ObjectList<T> {
 struct Iterator_ {
     items: Vec<c_int>,
     pos: AtomicUsize,
-    car_data: Option<u64>,
+    car_data: [Option<u64>; 2],
     live: bool,
 }
 
 impl Iterator_ {
     fn new(items: Vec<c_int>, live: bool) -> Self {
-        let car = reg().g_car_touch;
-        let car_data = (car >= 0 && items.contains(&car)).then(|| car_touch::object_data(car));
+        let car_data = [reg().g_car_touch, reg().g_car_controls]
+            .map(|car| (car >= 0 && items.contains(&car)).then(|| car_touch::object_data(car)));
         Self { items, pos: AtomicUsize::new(0), car_data, live }
     }
 
@@ -3529,7 +3754,7 @@ impl Iterator_ {
 
     fn next_data(&self) -> Option<u64> {
         let i = self.next()?;
-        Some(self.car_data.filter(|&data| data as c_int == i).unwrap_or(i as u64))
+        Some(self.car_data.into_iter().flatten().find(|&data| data as c_int == i).unwrap_or(i as u64))
     }
 }
 
@@ -3663,52 +3888,47 @@ struct Reader {
 
 impl Reader {
     fn new(rq: &Request) -> Self {
-        // SAFETY: data and data_size describe the request's inline bytes.
-        Reader { p_: rq.data, end_: unsafe { rq.data.add(rq.data_size as usize) } }
+        let len = if rq.data.is_null() { 0 } else { rq.data_size as usize };
+        Reader { p_: rq.data, end_: rq.data.wrapping_add(len) }
     }
     fn left(&self) -> usize {
         (self.end_ as usize).saturating_sub(self.p_ as usize)
     }
+    fn take(&mut self, n: usize) -> &[u8] {
+        let left = self.left();
+        if n > left {
+            self.p_ = self.end_;
+            return &[];
+        }
+        if n == 0 {
+            return &[];
+        }
+        let start = self.p_;
+        self.p_ = self.p_.wrapping_add(((n + 3) & !3).min(left));
+        // SAFETY: n bytes remain in the borrowed inline request, and n is nonzero.
+        unsafe { core::slice::from_raw_parts(start, n) }
+    }
     fn u32(&mut self) -> u32 {
-        // SAFETY: as the C++, the routine's fixed layout says these bytes are there.
-        let v = unsafe { core::ptr::read_unaligned(self.p_ as *const u32) };
-        self.p_ = self.p_.wrapping_add(4);
-        v
+        u32::from_ne_bytes(self.take(4).try_into().unwrap_or_default())
     }
     fn u64(&mut self) -> u64 {
-        // SAFETY: as u32.
-        let v = unsafe { core::ptr::read_unaligned(self.p_ as *const u64) };
-        self.p_ = self.p_.wrapping_add(8);
-        v
+        u64::from_ne_bytes(self.take(8).try_into().unwrap_or_default())
     }
     fn cstr(&mut self) -> Vec<u8> {
-        // c_string[*:N]: offset, count, bytes (count includes the NUL)
-        self.u32();
-        let n = self.u32();
-        // SAFETY: as u32.
-        let mut s = unsafe { core::slice::from_raw_parts(self.p_, n as usize) }.to_vec();
-        self.p_ = self.p_.wrapping_add(((n + 3) & !3u32) as usize);
+        self.u32(); // offset
+        let mut s = self.inband();
         while s.last() == Some(&0) {
             s.pop();
         }
         s
     }
     fn inband(&mut self) -> Vec<u8> {
-        let n = self.u32();
-        // SAFETY: as u32.
-        let s = unsafe { core::slice::from_raw_parts(self.p_, n as usize) }.to_vec();
-        self.p_ = self.p_.wrapping_add(((n + 3) & !3u32) as usize);
-        s
+        let n = self.u32() as usize;
+        self.take(n).to_vec()
     }
     fn scalars(&mut self) -> Vec<u64> {
-        let n = self.u32();
-        let mut v = vec![0u64; n as usize];
-        if n != 0 {
-            // SAFETY: as u32.
-            unsafe { core::ptr::copy_nonoverlapping(self.p_, v.as_mut_ptr() as *mut u8, n as usize * 8) };
-        }
-        self.p_ = self.p_.wrapping_add(n as usize * 8);
-        v
+        let n = self.u32() as usize;
+        self.take(n * 8).chunks_exact(8).map(|w| u64::from_ne_bytes(w.try_into().unwrap())).collect()
     }
 
     fn interest(&mut self, type_: &mut Vec<u8>, refs: &mut [u64; 8], wide: bool) -> bool {
@@ -3826,9 +4046,13 @@ fn ool_reply(out: &mut ReplySpec, bytes: Vec<u8>) {
 struct FrontBuffer {
     id: u32,
     picture: hostlink::Picture,
+    retired: bool,
+    missed_scan: bool,
 }
 // its fields under the lock
 static g_front: Mutex<FrontBuffer> = Mutex::new(FrontBuffer {
+    retired: false,
+    missed_scan: false,
     id: 0,
     picture: hostlink::Picture { pixels: core::ptr::null(), width: 0, height: 0, bytes_per_row: 0, rgba16f: false },
 });
@@ -3851,11 +4075,15 @@ thread_local! {
 fn front_lock(out: &mut hostlink::Picture) -> bool {
     let id;
     {
-        let f = front();
+        let mut f = front();
         id = f.id;
+        if id == 0 {
+            f.missed_scan |= f.retired;
+            return false;
+        }
         let mut lay = iosurface::Props::default();
         let mut base: *mut c_void = core::ptr::null_mut();
-        if id == 0 || !iosurface::hold(id, &mut lay, &mut base) {
+        if !iosurface::hold(id, &mut lay, &mut base) {
             return false;
         }
         *out = f.picture;
@@ -3868,6 +4096,21 @@ fn front_lock(out: &mut hostlink::Picture) -> bool {
     }
     true
 }
+// A concurrent scan holds a separate reference. Stop new scans before
+// releasing the producer's fence and drop our hold outside the front lock.
+fn retire_front() {
+    let old = {
+        let mut f = front();
+        if f.id == 0 {
+            return;
+        }
+        f.retired = true;
+        f.picture.pixels = core::ptr::null();
+        std::mem::take(&mut f.id)
+    };
+    iosurface::unhold(old);
+}
+
 fn front_unlock() {
     let id = t_front_read.with(|t| t.replace(0));
     if id != 0 {
@@ -4003,6 +4246,8 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     }
     if let Some(picture) = cpu_picture(surface) {
         let mut f = front();
+        f.retired = false;
+        let missed_scan = std::mem::take(&mut f.missed_scan);
         if f.id != surface.id {
             let old = f.id;
             f.id = std::mem::take(&mut surface.id); // transfer the queued swap's hold to the CPU front
@@ -4016,8 +4261,8 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
         }
         hostlink::set_scanout(front_lock, front_unlock);
         result.has_cpu_front = true;
-        if !result.on_host {
-            hostlink::changed(false);
+        if !result.on_host || missed_scan {
+            hostlink::changed(result.on_host);
         }
     }
     if result.on_host || result.has_cpu_front {
@@ -4432,7 +4677,7 @@ fn frames_note(taken_ms: u64, queued_ms: u64) {
 /// Mailbox-coalesce queued non-blank swaps so a temporary GPU stall (e.g. heavy wallpaper or
 /// Liquid Glass pass) never leaves `show_swaps` draining dozens of stale frames sequentially.
 /// Move stale swaps out whole so releasing surface holds cannot block the queue lock.
-/// The caller retains their retire events until the newest swap is ready.
+/// The caller retires evented swaps in order when a hidden front must be freed first.
 fn pop_coalesced_swap(queue: &mut VecDeque<Swap>, superseded: &mut Vec<Swap>) -> Option<Swap> {
     let mut swap = queue.pop_front()?;
     if !swap.blank {
@@ -4468,6 +4713,52 @@ fn enqueue_blank_swap(queue: &mut VecDeque<Swap>) {
     queue.push_back(Swap { blank: true, signals: dropped_signals, ..Default::default() });
 }
 
+const HIDDEN_RETRY_NS: u64 = 100_000_000;
+
+fn fast_retire_hidden(last: u64, now: u64, on_host: bool, older: &[Swap], next: &Swap) -> bool {
+    let evented = |s: &Swap| {
+        !s.blank
+            && s.unresolved_waits == 0
+            && s.unresolved_signals == 0
+            && (!s.waits.is_empty() || !s.signals.is_empty())
+    };
+    !on_host
+        && last != 0
+        && now.saturating_sub(last) < HIDDEN_RETRY_NS
+        && !older.is_empty()
+        && evented(next)
+        && next.surface.as_ref().and_then(cpu_picture).is_some()
+        && older.iter().all(evented)
+}
+
+// The compositor may be waiting to reuse the current front to finish
+// rendering the first stale swap. Release that front before any waits.
+fn retire_hidden_chain(
+    shown: &mut Vec<SwapEvent>,
+    older: &mut Vec<Swap>,
+    mut release: impl FnMut(),
+    mut wait: impl FnMut(&SwapEvent),
+    mut signal: impl FnMut(&SwapEvent),
+) {
+    if !shown.is_empty() {
+        release();
+        for e in shown.drain(..) {
+            signal(&e);
+        }
+    }
+    for old in older.drain(..) {
+        for e in &old.waits {
+            wait(e);
+        }
+        for e in &old.signals {
+            signal(e);
+        }
+        if let Some(client) = old.frame_info.upgrade() {
+            client.completed(old.id, 0);
+        }
+    }
+}
+
 extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
     // SwapEnd starts this worker once per process. Publish readiness outside the frame loop.
     if program_name() == b"backboardd\0" {
@@ -4478,6 +4769,7 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
     let mut settle = false;
     let mut shown_surface = None; // the GPU can keep the source when it gives no copy notice
     let mut superseded = Vec::new();
+    let mut last_attempt_ns = 0;
     loop {
         let (mut swap, taken_ns) = {
             let mut hold = swaps_lock();
@@ -4512,6 +4804,7 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
             (swap, taken_ns)
         };
         if swap.blank {
+            last_attempt_ns = 0;
             // The GPU's host shows the surface no longer, so the compositor may let go of it.
             if (shown_surface.is_some() || g_front_on_host.load(Ordering::SeqCst))
                 && gpu::present_surface(0, None, 0, 0)
@@ -4529,13 +4822,34 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
             settle = false;
             continue;
         }
-        for old in &mut superseded {
-            old.surface = None;
+        if fast_retire_hidden(
+            last_attempt_ns,
+            taken_ns,
+            shown_surface.is_some() || g_front_on_host.load(Ordering::SeqCst),
+            &superseded,
+            &swap,
+        ) {
+            retire_hidden_chain(
+                &mut shown,
+                &mut superseded,
+                retire_front,
+                |e| {
+                    gpu::event_wait(e.name, e.value, kSwapWaitMs);
+                },
+                swap_event_signal,
+            );
+        } else {
+            for old in &mut superseded {
+                old.surface = None;
+            }
         }
         let by_host = gpu::present() && !gpu::is_nativemetal();
         let here = swap.waits_here(by_host && crate::features::on(crate::features::Feature::QueuedPresent));
         let ready = swap.waits[..here].iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
         let result = show_swap(&mut swap, by_host, ready);
+        if ready {
+            last_attempt_ns = frames_now_ns();
+        }
         let ready = ready && !result.not_rendered;
         // Superseded swaps were submitted before `swap`; once `swap` has completed (or timed out),
         // release their retire events so the compositor can reuse their surfaces immediately.
@@ -4826,6 +5140,11 @@ struct FrameInfoClient {
 
 impl FrameInfoClient {
     fn presented(&self, id: u32) {
+        self.completed(id, commpage::absolute_time());
+    }
+
+    // Zero denotes a retired frame that never reached scanout.
+    fn completed(&self, id: u32, presented_at: u64) {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
@@ -4834,7 +5153,7 @@ impl FrameInfoClient {
         if ipc::port_is_receive(self.port) && ipc::peek(self.port, &mut pending, None) {
             return;
         }
-        let args = [1, u64::from(id), commpage::absolute_time()];
+        let args = [1, u64::from(id), presented_at];
         for disposition in [kMachMsgTypeMakeSend, kMachMsgTypeCopySend] {
             let msg = async_message(self.port, disposition, &self.reference, &args);
             if ipc::kernel_send(self.port, disposition, &msg[..100 + 8 * args.len()], 0)
@@ -5388,6 +5707,7 @@ struct HidState {
     ringer_on: bool,      // the switch's position: at ring until the host says otherwise
     fingers: [FingerState; 5],
     car: car_touch::ReaderState,
+    controls: car_touch::ControlReader,
     stylus: StylusState,
     trackpad: TrackpadState,
     buttons: pointer::Buttons,
@@ -5411,6 +5731,7 @@ impl HidState {
             ringer_on: true,
             fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; 5],
             car: car_touch::ReaderState::new(),
+            controls: car_touch::ControlReader::new(),
             buttons: pointer::Buttons::new(),
             stylus: StylusState {
                 in_range: false,
@@ -5477,7 +5798,7 @@ fn hid_service_idx(st: &mut HidState, node: c_int) -> usize {
 }
 
 fn hid_service_for_idx(st: &HidState, page: u32, usage: u32) -> Option<usize> {
-    st.hid.iter().position(|h| h.usage_page == page && h.usage == usage && h.node != reg().g_car_touch)
+    st.hid.iter().position(|h| h.usage_page == page && h.usage == usage && !car_touch::external(h.node))
 }
 
 fn now_ns() -> u64 {
@@ -5990,11 +6311,14 @@ fn stylus_from_host(
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
 // volume), down or up.
 fn enqueue_key(d: &mut HidService, usage_page: u32, usage: u32, down: bool, timestamp: u64) {
+    if usage_page == kUsagePageConsumer && usage == 0x40 && !down && d.node != reg().g_car_controls {
+        crate::home_cores::begin();
+    }
     let ts = if timestamp != 0 { timestamp } else { mach_time_of(&mut d.input_time, 0) };
     let q = HidKeyboardEvent {
         h: HidEventHeader {
             timestamp: ts,
-            sender: g_nodes()[d.node as usize].id,
+            sender: car_touch::registry_id(car_touch::object_data(d.node)),
             options: kHidOptAbsolute,
             attribute_length: 0,
             event_count: 1,
@@ -6035,6 +6359,11 @@ fn wheel_from_host(d: &mut HidService, dx: f32, dy: f32, time_ns: u64) {
     if !(dx > -4096.0 && dx < 4096.0 && dy > -4096.0 && dy < 4096.0) {
         return;
     }
+    let ts = mach_time_of(&mut d.input_time, time_ns);
+    scroll_event(d, dx, dy, 0.0, ts);
+}
+
+fn scroll_event(d: &mut HidService, dx: f32, dy: f32, dz: f32, timestamp: u64) {
     #[repr(C, packed)]
     struct ScrollEntry {
         h: HidEventHeader,
@@ -6042,8 +6371,8 @@ fn wheel_from_host(d: &mut HidService, dx: f32, dy: f32, time_ns: u64) {
     }
     let q = ScrollEntry {
         h: HidEventHeader {
-            timestamp: mach_time_of(&mut d.input_time, time_ns),
-            sender: g_nodes()[d.node as usize].id,
+            timestamp,
+            sender: car_touch::registry_id(car_touch::object_data(d.node)),
             options: 0,
             attribute_length: 0,
             event_count: 1,
@@ -6053,6 +6382,7 @@ fn wheel_from_host(d: &mut HidService, dx: f32, dy: f32, time_ns: u64) {
             type_: 6, // scroll
             x: (dx * 65536.0) as i32,
             y: (dy * 65536.0) as i32,
+            z: (dz * 65536.0) as i32,
             ..Default::default()
         },
     };
@@ -6532,6 +6862,7 @@ fn hid_node_of(page: u32, usage: u32) -> c_int {
         if matches!((p, u), (Some(p), Some(u)) if p.num == page as u64 && u.num == usage as u64)
             && conforms(nd, b"IOHIDEventService")
             && !nd.car_touch
+            && !nd.car_controls
         {
             return n as c_int;
         }
@@ -6565,10 +6896,10 @@ fn set_motion_interval(m: &MotionSensor, us: u32) -> u32 {
     }
 }
 
-// What a motion service's clients last asked for, if they did.
+// BackBoard restores the first advertised rate on disconnect. An unused service must start off.
 fn motion_interval_of(m: &MotionSensor) -> Option<u32> {
     if m.sensor != hostlink::kCompassMotion {
-        return hostlink::sensor_interval_of(m.sensor);
+        return Some(hostlink::sensor_interval_of(m.sensor).unwrap_or(0));
     }
     let i = kCompassUsages.iter().position(|&u| u == m.usage)?;
     // SAFETY: allocated in shared memory by init() before the first fork (null in a test that has not).
@@ -6578,8 +6909,35 @@ fn motion_interval_of(m: &MotionSensor) -> Option<u32> {
             return None;
         }
         let _hold = shm::Hold::new(&(*latest).lock);
-        (*latest).rate_set[i].then_some((*latest).rate_us[i])
+        Some(if (*latest).rate_set[i] { (*latest).rate_us[i] } else { 0 })
     }
+}
+
+fn guest_input(addr: u64, count: u64, maximum: u64) -> Option<Vec<u8>> {
+    if count == 0 || count > maximum || !vm::range_in_guest(addr, count) {
+        return None;
+    }
+    let mut buf = vec![0; count as usize];
+    crate::trap::copy_in(buf.as_mut_ptr().cast(), addr, buf.len()).then_some(buf)
+}
+
+fn property_input(rq: &Request) -> Option<Vec<u8>> {
+    if rq.bits & 0x80000000 == 0 || rq.size < 24 + 4 + 16 || rq.body.is_null() {
+        return None;
+    }
+    // SAFETY: MIG supplies the checked inline descriptor. Its referenced
+    // bytes are guest memory and must be copied before parsing.
+    let desc = unsafe { core::slice::from_raw_parts(rq.body.cast::<u8>(), 20) };
+    if u32::from_ne_bytes(desc[..4].try_into().unwrap()) == 0 || desc[15] != 1 {
+        return None;
+    }
+    let addr = u64::from_ne_bytes(desc[4..12].try_into().unwrap());
+    let size = u32::from_ne_bytes(desc[16..20].try_into().unwrap());
+    guest_input(addr, u64::from(size), 1 << 20)
+}
+
+fn guest_output(addr: u64, bytes: &[u8]) -> bool {
+    bytes.is_empty() || crate::trap::copy_out(addr, bytes.as_ptr().cast(), bytes.len())
 }
 
 // Properties the HID event system sets on a service (io_registry_entry_set_properties or
@@ -6588,29 +6946,14 @@ fn motion_interval_of(m: &MotionSensor) -> Option<u32> {
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
 fn motion_properties(node: c_int, rq: &Request) {
-    if (rq.bits & 0x80000000) == 0 || rq.size < 24 + 4 + 16 {
-        return;
-    }
-    // SAFETY: rq.size >= 44 guarantees body has at least 20 bytes.
-    let (count, desc_type, addr, size) = unsafe {
-        let count = core::ptr::read_unaligned(rq.body as *const u32);
-        let desc_type = *rq.body.add(4 + 11);
-        let addr = core::ptr::read_unaligned(rq.body.add(4) as *const u64);
-        let size = core::ptr::read_unaligned(rq.body.add(4 + 12) as *const u32);
-        (count, desc_type, addr, size)
-    };
-    if count == 0 || desc_type != 1
-    /* MACH_MSG_OOL_DESCRIPTOR */
-    {
-        return;
-    }
-    if !vm::range_in_guest(addr, size as u64) {
-        return;
-    }
-    // SAFETY: range_in_guest checked [addr, addr + size) is inside guest memory.
-    let raw = unsafe { core::slice::from_raw_parts(addr as *const u8, size as usize) };
+    let Some(raw) = property_input(rq) else { return };
     let mut v = Value::default();
-    if !parse_matching(raw, &mut v) {
+    if !parse_matching(&raw, &mut v) {
+        return;
+    }
+    let service = &g_nodes()[node as usize];
+    if conforms(service, b"IOHIDSystem") || built_in_trackpad(service) {
+        set_hid_parameters(&v);
         return;
     }
     let Some(interval) = v.get(b"ReportInterval") else { return };
@@ -7035,6 +7378,7 @@ fn submit_button(report: ButtonReport) -> i32 {
 extern "C" fn deliver_buttons(_: *mut c_void) -> *mut c_void {
     let display_owner = car_touch::reader();
     let mut source = 0;
+    let mut controls = 0;
     loop {
         let mut action = None;
         let mut report = ButtonReport::default();
@@ -7052,7 +7396,7 @@ extern "C" fn deliver_buttons(_: *mut c_void) -> *mut c_void {
                     (*b).head = ((*b).head + 1) % (*b).pending.len() as u32;
                     (*b).count -= 1;
                 } else if display_owner {
-                    action = (*b).car.next(&mut source);
+                    action = (*b).car.next_input(&mut source, &mut controls);
                 }
             }
             if !have && action.is_none() {
@@ -7088,8 +7432,8 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
             if cn.car.source != 0 {
                 return car_touch::EXCLUSIVE;
             }
-            if d.s.as_slice() != DESCRIPTOR {
-                if cn.home_button || scalars.len() != 1 {
+            if d.s.as_slice() != DESCRIPTOR || props.get(b"isCarPlayDevice").is_some_and(|v| v.t == T::kBool && v.b) {
+                if cn.home_button || scalars.len() > 1 {
                     return kIOReturnUnsupported;
                 }
                 return car_touch::create(cn, &props, &d.s);
@@ -7104,7 +7448,7 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
         2 => {
             // HandleReport
             if cn.car.source != 0 {
-                return car_touch::report(&cn.car, scalars, input);
+                return car_touch::report(&mut cn.car, scalars, input);
             }
             if !cn.home_button {
                 return kIOReturnNoDevice;
@@ -7138,6 +7482,7 @@ fn accepting(cls: &[u8]) -> bool {
             | b"IOPMrootDomain"
             | b"IOMobileFramebufferShim"
             | b"IOHIDSystem"
+            | b"com_apple_filesystems_lifs"
             | b"AppleARMBacklight"
             | b"AppleSPUHapticsAudioDriver"
             | b"IONetworkStack"
@@ -7269,6 +7614,135 @@ fn hash_bytes(s: &[u8]) -> u64 {
     h
 }
 
+// Also handle a retained tree before its first firmware refresh. Only
+// discard the generated, unmounted snapshot, keeping node indices stable.
+fn prepare_mac_volume_group(nodes: &mut [Node]) {
+    let Some(system) = nodes.iter().position(|n| n.cls == b"AppleAPFSVolume" && n.name == b"Macintosh HD") else {
+        return;
+    };
+    let parent = nodes[system].parent;
+    let Some(group) = nodes[system]
+        .props
+        .get(b"VolGroupUUID")
+        .or_else(|| nodes[system].props.get(b"UUID"))
+        .filter(|v| v.t == T::kString && !v.s.is_empty())
+        .cloned()
+    else {
+        return;
+    };
+    let snapshots = nodes[system].children.clone();
+    for index in snapshots {
+        if nodes
+            .get(index as usize)
+            .is_some_and(|v| v.cls == b"AppleAPFSSnapshot" && v.name == b"com.apple.os.update-0000000000000000")
+        {
+            nodes[index as usize] = Node::default();
+            nodes[system].children.retain(|&i| i != index);
+        }
+    }
+    for n in nodes {
+        if n.parent == parent
+            && n.cls == b"AppleAPFSVolume"
+            && matches!(n.name.as_slice(), b"Macintosh HD" | b"Data")
+            && n.props.get(b"VolGroupUUID").is_none()
+        {
+            set_prop(&mut n.props, b"VolGroupUUID", group.clone());
+        }
+    }
+}
+
+fn apfs_members<'a>(nodes: &'a [Node], container: &'a Node) -> impl Iterator<Item = &'a Node> {
+    container.children.iter().filter_map(|&idx| nodes.get(idx as usize)).filter(|n| n.cls == b"AppleAPFSVolume")
+}
+
+fn apfs_space_info(nodes: &[Node], container: &Node, size: u64, free: u64) -> Option<Value> {
+    let disk = nodes.get(container.parent as usize)?.props.get(b"BSD Name")?;
+    if disk.t != T::kString || disk.s.is_empty() {
+        return None;
+    }
+    let mut info = Value { t: T::kDict, ..Value::default() };
+    let mut volumes = 0;
+    for volume in apfs_members(nodes, container) {
+        let Some(name) = volume.props.get(b"BSD Name").filter(|v| v.t == T::kString && !v.s.is_empty()) else {
+            continue;
+        };
+        let role = num_of(&volume.props, b"RoleValue");
+        let mut entry = Value { t: T::kDict, ..Value::default() };
+        set_prop(&mut entry, b"Role", make_num(role, 32));
+        for (key, value) in [
+            (b"fs_free".as_slice(), free),
+            (b"fs_quota", 0),
+            (b"fs_reserve", 0),
+            (b"fs_size", size),
+            (b"fs_used", crate::bsd_fs::storage::apfs_used(role, size, free)),
+        ] {
+            set_prop(&mut entry, key, make_num(value, 64));
+        }
+        set_prop(&mut info, &name.s, entry);
+        volumes += 1;
+    }
+    let mut totals = Value { t: T::kDict, ..Value::default() };
+    set_prop(&mut totals, b"Max volume count", make_num(100, 32));
+    set_prop(&mut totals, b"Volume count", make_num(volumes, 32));
+    set_prop(&mut totals, b"blksize", make_num(4096, 32));
+    for (key, value) in
+        [(b"free".as_slice(), free), (b"reserve", 0), (b"size", size), (b"used", size.saturating_sub(free))]
+    {
+        set_prop(&mut totals, key, make_num(value, 64));
+    }
+    info.dict.insert(0, (disk.s.clone(), totals));
+    Some(info)
+}
+
+fn reply_apfs_space(out: &mut ReplySpec, info: &Value) {
+    let mut bytes = Vec::new();
+    xml(&mut bytes, info);
+    bytes.push(0);
+    ool_reply(out, bytes);
+    out.inband(&[]);
+    out.u32(0);
+    out.u32(out.ool_len);
+}
+
+// Selector 44 returns indices into the same list as selector 9. Only
+// actual volumes count, even when a container has other child services.
+fn apfs_group(nodes: &[Node], container: &Node, input: &[u8], output: &mut [u8]) -> Result<u32, i32> {
+    if input.len() < 17 || output.len() < 108 {
+        return Err(kIOReturnBadArgument);
+    }
+    output[..108].fill(0);
+    let limit = input[16].min(100);
+    let mut found = false;
+    for (index, volume) in apfs_members(nodes, container).enumerate() {
+        let Some(uuid) = volume.props.get(b"VolGroupUUID").filter(|v| v.t == T::kString) else { continue };
+        let mut bytes = [0; 16];
+        if crate::device_id::parse_uuid(&uuid.s, &mut bytes, &mut [0; 37]) && bytes == input[..16] {
+            found = true;
+            if output[0] < limit && index <= u8::MAX as usize {
+                output[8 + output[0] as usize] = index as u8;
+                output[0] += 1;
+            }
+        }
+    }
+    if found {
+        Ok(108)
+    } else {
+        Err(kIOReturnNotFound)
+    }
+}
+
+/// Only the synthetic volumes present in the boot registry can answer
+/// DiskArbitration's metadata probes. External images use their own tools.
+pub(crate) fn apfs_volume(bsd: &str) -> Option<(String, String)> {
+    load();
+    let n = g_nodes().iter().find(|n| {
+        n.cls == b"AppleAPFSVolume"
+            && n.props.get(b"BSD Name").is_some_and(|v| v.t == T::kString && v.s == bsd.as_bytes())
+    })?;
+    let uuid = n.props.get(b"UUID").filter(|v| v.t == T::kString).map_or(&[][..], |v| v.s.as_slice());
+    Some((String::from_utf8_lossy(&n.name).into_owned(), String::from_utf8_lossy(uuid).into_owned()))
+}
+
 /// The sealed Mac System volume, independent of the session identifier.
 pub(crate) fn boot_volume_uuid() -> Option<&'static CStr> {
     load();
@@ -7339,7 +7813,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
     }
     let cidx = rq.kobj_data as usize;
     let conn = if kind == Kobj::kIoConnect { conns().get(cidx) } else { None };
-    if node >= 0 && node == reg().g_car_touch && rq.id != 2871 && !car_touch::current(rq.kobj_data) {
+    if car_touch::external(node) && rq.id != 2871 && !car_touch::current(rq.kobj_data) {
         out.ret = kIOReturnNoDevice;
         return true;
     }
@@ -7518,7 +7992,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             if node >= 0 && type_ == b"IOGeneralInterest" {
-                if node == reg().g_car_touch {
+                if car_touch::external(node) {
                     car_touch::interest(rq, refs, out);
                     return true;
                 }
@@ -7762,8 +8236,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let buf = rd.u64();
                 let bufsize = rd.u64();
                 if buf != 0 && bufsize >= bytes.len() as u64 {
-                    // SAFETY: caller-supplied guest output buffer of bufsize bytes.
-                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
+                    if !crate::trap::copy_out(buf, bytes.as_ptr().cast(), bytes.len()) {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
+                    }
                     ool_reply(out, Vec::new());
                     out.u64(bytes.len() as u64);
                     out.u32(0);
@@ -7814,8 +8290,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let buf = rd.u64();
                 let bufsize = rd.u64();
                 if buf != 0 && bufsize >= bytes.len() as u64 {
-                    // SAFETY: caller-supplied guest output buffer of bufsize bytes.
-                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
+                    if !crate::trap::copy_out(buf, bytes.as_ptr().cast(), bytes.len()) {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
+                    }
                     ool_reply(out, Vec::new());
                     out.u64(bytes.len() as u64);
                     out.u32(0);
@@ -7996,7 +8474,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             // The event queue.
             let mut st = hid_lock();
-            if c_node == reg().g_car_touch && st.car.owner != Some(cidx) {
+            if car_touch::external(c_node)
+                && (if c_node == reg().g_car_controls { st.controls.owner } else { st.car.owner }) != Some(cidx)
+            {
                 out.ret = kIOReturnNoDevice;
                 return true;
             }
@@ -8019,7 +8499,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 unsafe { *q = kHidQueueSize };
                 st.hid[h_idx].queue = q;
                 replay_environment_reading(&mut st.hid[h_idx]);
-                if c_node == reg().g_car_touch {
+                if car_touch::external(c_node) {
                     state.report_queue = addr;
                     car_touch::open_reader(&mut st, h_idx);
                 }
@@ -8116,7 +8596,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                 } else if conforms(&g_nodes()[c_node as usize], b"IOHIDEventService") {
                     let mut st = hid_lock();
-                    if c_node == reg().g_car_touch && st.car.owner != Some(cidx) {
+                    if car_touch::external(c_node)
+                        && (if c_node == reg().g_car_controls { st.controls.owner } else { st.car.owner }) != Some(cidx)
+                    {
                         out.ret = kIOReturnNoDevice;
                         return true;
                     }
@@ -8149,8 +8631,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     state.frame_info = None;
                     vsync_close(cidx);
                 }
-                if g_nodes()[c_node as usize].cls == b"IOHIDResource" || c_node == reg().g_car_touch {
-                    if c_node == reg().g_car_touch {
+                if g_nodes()[c_node as usize].cls == b"IOHIDResource" || car_touch::external(c_node) {
+                    if car_touch::external(c_node) {
                         car_touch::close_reader(&mut hid_lock(), cidx);
                     }
                     let cn = &mut *state;
@@ -8181,28 +8663,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             if rq.id == 2828 || rq.id == 2821 {
                 let n = if rq.id == 2828 { node } else { conn.map_or(-1, |c| c.node) };
-                if n >= 0 && conforms(&g_nodes()[n as usize], b"IOHIDEventService") {
+                if n >= 0
+                    && (conforms(&g_nodes()[n as usize], b"IOHIDEventService")
+                        || conforms(&g_nodes()[n as usize], b"IOHIDSystem"))
+                {
                     motion_properties(n, rq);
                 } else if n >= 0
                     && (conforms(&g_nodes()[n as usize], b"AppleARMBacklight")
                         || g_nodes()[n as usize].cls == b"IOMobileFramebufferShim"
                         || g_nodes()[n as usize].name == b"disp0")
                 {
-                    if (rq.bits & 0x80000000) != 0 && rq.size >= 24 + 4 + 16 {
-                        // SAFETY: rq.size >= 44 guarantees one OOL descriptor header.
-                        let (count, desc_type, addr, size) = unsafe {
-                            (
-                                core::ptr::read_unaligned(rq.body as *const u32),
-                                *rq.body.add(4 + 11),
-                                core::ptr::read_unaligned(rq.body.add(4) as *const u64),
-                                core::ptr::read_unaligned(rq.body.add(4 + 12) as *const u32),
-                            )
-                        };
-                        if count != 0 && desc_type == 1 && vm::range_in_guest(addr, size as u64) {
-                            // SAFETY: range_in_guest validated [addr, addr + size).
-                            let raw = unsafe { core::slice::from_raw_parts(addr as *const u8, size as usize) };
-                            let _ = crate::brightness::on_set_properties(raw);
-                        }
+                    if let Some(raw) = property_input(rq) {
+                        let _ = crate::brightness::on_set_properties(&raw);
                     }
                 }
                 out.u32(0); // result
@@ -8352,17 +8824,20 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.u32(0); // result
                 return true;
             }
-            if node == reg().g_car_touch {
+            if car_touch::external(node) {
                 if !car_touch::reader() || type_ != kHidEventServiceClientType {
                     out.ret = kIOReturnUnsupported;
                     return true;
                 }
                 let mut st = hid_lock();
-                if st.car.source != (rq.kobj_data >> 32) as u32 {
+                let controls = node == reg().g_car_controls;
+                let (source, owner) =
+                    if controls { (st.controls.source, st.controls.owner) } else { (st.car.source, st.car.owner) };
+                if source != (rq.kobj_data >> 32) as u32 {
                     out.ret = kIOReturnNoDevice;
                     return true;
                 }
-                if st.car.owner.is_some() {
+                if owner.is_some() {
                     out.ret = car_touch::EXCLUSIVE;
                     return true;
                 }
@@ -8372,7 +8847,11 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ret = kIOReturnNoResources;
                     return true;
                 }
-                st.car.owner = Some(index);
+                if controls {
+                    st.controls.owner = Some(index);
+                } else {
+                    st.car.owner = Some(index);
+                }
                 out.ports.push(port);
                 out.u32(0);
                 return true;
@@ -8458,6 +8937,45 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             true
         }
+        2872 => {
+            // io_connect_method_var_output. APFSExtendedSpaceInfo expects
+            // NUL-terminated IOCF XML in the kernel-allocated descriptor.
+            let Some(cn) = conn else {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            };
+            let container = &g_nodes()[cn.node as usize];
+            if rd.left() < 8 {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            }
+            let selector = rd.u32();
+            let count = rd.u32() as usize;
+            if count > 16 || rd.left() < count * 8 {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            }
+            if container.cls != b"AppleAPFSContainer" || selector != 8 {
+                out.ret = kIOReturnUnsupported;
+                return true;
+            }
+            let mut hp = [0; path::kMax];
+            // SAFETY: resolved host path and local statfs output buffer.
+            let mut st: libc::statfs = unsafe { core::mem::zeroed() };
+            if path::resolve(c"/private/var", true, &mut hp, None, None) != 0
+                || unsafe { libc::statfs(cbuf(&hp).as_ptr(), &mut st) } != 0
+            {
+                out.ret = kIOReturnNotFound;
+                return true;
+            }
+            let (size, free) = crate::bsd_fs::storage::container_space(&st);
+            if let Some(info) = apfs_space_info(g_nodes(), container, size, free) {
+                reply_apfs_space(out, &info);
+            } else {
+                out.ret = kIOReturnNotFound;
+            }
+            true
+        }
         2865 | 2866 => {
             // io_connect_method, io_connect_async_method
             // The GPU bundle's calls are every frame's: in the log only with the traps.
@@ -8527,9 +9045,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.ret = kIOReturnBadArgument;
                 return true;
             }
-            if ool_in != 0 && ool_in_size != 0 && ool_in_size <= (64u64 << 20) {
-                // SAFETY: caller-provided OOL input buffer in guest address space.
-                inband = unsafe { core::slice::from_raw_parts(ool_in as *const u8, ool_in_size as usize) }.to_vec();
+            if ool_in_size != 0 {
+                let Some(bytes) = guest_input(ool_in, ool_in_size, 64 << 20) else {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                };
+                inband = bytes;
             }
             let mut inband_out = rd.u32();
             let mut scalar_out = rd.u32();
@@ -8628,11 +9149,11 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 scalar_out = nsc as u32;
                 if ool_addr != 0 && ool_out != 0 {
                     let n = resp.struct_out.len().min(ool_out as usize);
-                    if n > 0 && vm::range_in_guest(ool_addr, n as u64) {
-                        // SAFETY: range_in_guest validated [ool_addr, ool_addr + n).
-                        unsafe { core::ptr::copy_nonoverlapping(resp.struct_out.as_ptr(), ool_addr as *mut u8, n) };
-                        ool_written = n as u64;
+                    if !guest_output(ool_addr, &resp.struct_out[..n]) {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
                     }
+                    ool_written = n as u64;
                     inband_out = 0;
                 } else {
                     let n = resp.struct_out.len().min(obytes.len());
@@ -8681,11 +9202,29 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
                 let idx = u32::from_le_bytes(inband[0..4].try_into().unwrap());
                 const kRoles: [u16; 7] = [0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140];
-                if idx >= 7 {
+                let container = &g_nodes()[cn.node as usize];
+                let role = if identity::mac() {
+                    apfs_members(g_nodes(), container)
+                        .nth(idx as usize)
+                        .and_then(|v| v.props.get(b"RoleValue"))
+                        .and_then(|v| u16::try_from(v.integer()).ok())
+                } else {
+                    kRoles.get(idx as usize).copied()
+                };
+                let Some(role) = role else {
                     out.ret = kIOReturnNotFound;
                     return true;
+                };
+                obytes[..2].copy_from_slice(&role.to_le_bytes());
+                inband_out = 2;
+            } else if cls == b"AppleAPFSContainer" && selector == 44 {
+                match apfs_group(g_nodes(), &g_nodes()[cn.node as usize], &inband, &mut obytes) {
+                    Ok(length) => inband_out = length,
+                    Err(code) => {
+                        out.ret = code;
+                        return true;
+                    }
                 }
-                obytes[0..2].copy_from_slice(&kRoles[idx as usize].to_le_bytes());
             } else if cn.type_ == kSpuHidDriverClientType {
                 match selector {
                     // The driver class's command: done, with an empty reply.
@@ -8762,12 +9301,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     return true;
                 }
                 if ool_addr != 0 && ool_out != 0 {
-                    if (so.len() as u64) > ool_out || !vm::range_in_guest(ool_addr, so.len() as u64) {
+                    if (so.len() as u64) > ool_out || !guest_output(ool_addr, &so) {
                         out.ret = kIOReturnBadArgument;
                         return true;
                     }
-                    // SAFETY: range_in_guest checked [ool_addr, ool_addr + so.len()).
-                    unsafe { core::ptr::copy_nonoverlapping(so.as_ptr(), ool_addr as *mut u8, so.len()) };
                     ool_written = so.len() as u64;
                     inband_out = 0;
                 } else {
@@ -8809,13 +9346,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         out.ret = kIOReturnNoSpace;
                         return true;
                     }
-                    if !so.is_empty() {
-                        if !vm::range_in_guest(ool_addr, so.len() as u64) {
-                            out.ret = kIOReturnBadArgument;
-                            return true;
-                        }
-                        // SAFETY: the guest range above covers the complete serialized result.
-                        unsafe { core::ptr::copy_nonoverlapping(so.as_ptr(), ool_addr as *mut u8, so.len()) };
+                    if !guest_output(ool_addr, &so) {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
                     }
                     ool_written = so.len() as u64;
                     inband_out = 0;
@@ -9145,12 +9678,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     };
                     let qsize = core::mem::size_of::<HidKeyboardEvent>();
                     if ool_addr != 0 && ool_out != 0 {
-                        if ool_out < qsize as u64 || !vm::range_in_guest(ool_addr, qsize as u64) {
+                        if ool_out < qsize as u64 || !guest_output(ool_addr, as_bytes(&q)) {
                             out.ret = kIOReturnBadArgument;
                             return true;
                         }
-                        // SAFETY: range_in_guest checked [ool_addr, ool_addr + qsize).
-                        unsafe { core::ptr::copy_nonoverlapping(as_bytes(&q).as_ptr(), ool_addr as *mut u8, qsize) };
                         ool_written = qsize as u64;
                         inband_out = 0;
                     } else {
@@ -9184,13 +9715,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     Ok(resp) => {
                         if ool_addr != 0 && ool_out != 0 {
                             let n = resp.len().min(ool_out as usize);
-                            if n > 0 && !vm::range_in_guest(ool_addr, n as u64) {
+                            if !guest_output(ool_addr, &resp[..n]) {
                                 out.ret = kIOReturnBadArgument;
                                 return true;
-                            }
-                            if n > 0 {
-                                // SAFETY: range_in_guest validated [ool_addr, ool_addr + n).
-                                unsafe { core::ptr::copy_nonoverlapping(resp.as_ptr(), ool_addr as *mut u8, n) };
                             }
                             ool_written = n as u64;
                             inband_out = 0;
@@ -9341,7 +9868,7 @@ mod tests {
             let mut snapshot = Value::default();
             node_properties(node, &mut snapshot).get(key).map(|v| v.num)
         };
-        assert_eq!(prop(2, b"ReportInterval"), Some(8333), "nobody has set it");
+        assert_eq!(prop(2, b"ReportInterval"), Some(0), "nobody has set it");
         assert_eq!(prop(2, b"QueueSize"), Some(u64::from(kHidQueueSize)));
         let [first, second] = nodes.map(|n| motion_sensor_of_node(n).unwrap());
         assert_eq!(set_motion_interval(first, 50_000), 50_000);
@@ -9415,22 +9942,124 @@ mod tests {
 
         let mut no_capacity = fixture.clone();
         assert_eq!(disk_capacity(c""), None);
-        apply_disk_size(&mut no_capacity, disk_capacity(c""), true, false);
-        apply_disk_size(&mut no_capacity, Some(0), true, false);
+        apply_disk_size(&mut no_capacity, disk_capacity(c""), DiskProfile::Phone { update: false });
+        apply_disk_size(&mut no_capacity, Some(0), DiskProfile::Phone { update: false });
         assert_eq!(sizes(&no_capacity), [PLACEHOLDER; 6]);
 
         let mut non_phone = fixture.clone();
-        apply_disk_size(&mut non_phone, Some(HOST_SIZE), false, false);
+        apply_disk_size(&mut non_phone, Some(HOST_SIZE), DiskProfile::Other);
         assert_eq!(sizes(&non_phone), [HOST_SIZE, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
 
+        let mut mac = [
+            media(b"AppleAPFSMedia", b"disk3", b"Container"),
+            media(b"AppleAPFSVolume", b"disk3s1", b"System"),
+            media(b"AppleAPFSVolume", b"disk3s5", b"Data"),
+            media(b"AppleAPFSSnapshot", b"disk3s1s1", b"System"),
+        ];
+        apply_disk_size(&mut mac, Some(HOST_SIZE), DiskProfile::Mac);
+        assert_eq!(sizes(&mac), [HOST_SIZE, HOST_SIZE, HOST_SIZE, PLACEHOLDER]);
         let mut phone = fixture;
-        apply_disk_size(&mut phone, Some(HOST_SIZE), true, false);
+        apply_disk_size(&mut phone, Some(HOST_SIZE), DiskProfile::Phone { update: false });
         assert_eq!(sizes(&phone), [HOST_SIZE, HOST_SIZE, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
         let mut update = [media(b"AppleAPFSVolume", b"disk0s1s5", b"Update")];
-        apply_disk_size(&mut update, Some(HOST_SIZE), true, false);
+        apply_disk_size(&mut update, Some(HOST_SIZE), DiskProfile::Phone { update: false });
         assert_eq!(sizes(&update), [PLACEHOLDER]);
-        apply_disk_size(&mut update, Some(HOST_SIZE), true, true);
+        apply_disk_size(&mut update, Some(HOST_SIZE), DiskProfile::Phone { update: true });
         assert_eq!(sizes(&update), [HOST_SIZE]);
+    }
+
+    #[test]
+    fn iokit_guest_descriptors_reject_truncation_and_unmapped_buffers() {
+        let page = vm::test_guest_page();
+        let mut header = [0u8; 20];
+        header[..4].copy_from_slice(&1u32.to_ne_bytes());
+        header[4..12].copy_from_slice(&page.to_ne_bytes());
+        header[15] = 1;
+        header[16..].copy_from_slice(&4u32.to_ne_bytes());
+        let mut rq = Request { bits: 0x80000000, size: 44, body: header.as_ptr().cast(), ..Default::default() };
+        assert!(guest_output(page, b"test"));
+        assert_eq!(property_input(&rq).unwrap(), b"test");
+        rq.size = 43;
+        assert!(property_input(&rq).is_none());
+        rq.size = 44;
+        assert!(guest_input(page, (1 << 20) + 1, 1 << 20).is_none());
+        assert!(guest_input(u64::MAX, 4, 1 << 20).is_none());
+        // SAFETY: this test owns the scratch page and now unmaps it.
+        assert_eq!(unsafe { libc::munmap(page as *mut _, vm::kPage as usize) }, 0);
+        assert!(property_input(&rq).is_none());
+        assert!(!guest_output(page, b"no"));
+        assert!(guest_output(0, &[]));
+    }
+
+    #[test]
+    fn apfs_space_output_uses_one_shared_pool_and_a_terminated_xml_reply() {
+        let mut nodes = vec![
+            Node::default(),
+            Node { parent: 0, children: vec![2, 3, 4, -1], ..Node::default() },
+            Node { cls: b"AppleAPFSVolume".to_vec(), ..Node::default() },
+            Node::default(),
+            Node { cls: b"AppleAPFSVolume".to_vec(), ..Node::default() },
+        ];
+        set_prop(&mut nodes[0].props, b"BSD Name", vstr(b"disk1"));
+        for (index, role, name) in [(2, 1, b"disk1s1"), (4, 0x40, b"disk1s2")] {
+            set_prop(&mut nodes[index].props, b"BSD Name", vstr(name));
+            set_prop(&mut nodes[index].props, b"RoleValue", make_num(role, 32));
+        }
+        let info = apfs_space_info(&nodes, &nodes[1], 10_000, 3_500).unwrap();
+        assert_eq!(num_of(info.get(b"disk1").unwrap(), b"Volume count"), 2);
+        assert_eq!(num_of(info.get(b"disk1").unwrap(), b"used"), 6_500);
+        assert_eq!(num_of(info.get(b"disk1s1").unwrap(), b"fs_used"), 0);
+        assert_eq!(num_of(info.get(b"disk1s2").unwrap(), b"fs_used"), 6_500);
+        let mut out = ReplySpec::default();
+        reply_apfs_space(&mut out, &info);
+        assert!(out.has_ool);
+        assert_eq!(out.payload.len(), 12);
+        assert_eq!(&out.payload[8..], &out.ool_len.to_ne_bytes());
+        // SAFETY: this thread still owns the most recent reply.
+        let bytes = unsafe { core::slice::from_raw_parts(out.ool.cast::<u8>(), out.ool_len as usize) };
+        assert!(bytes.starts_with(b"<dict>"));
+        assert!(bytes.ends_with(b"</dict>\0"));
+        nodes[1].parent = -1;
+        assert!(apfs_space_info(&nodes, &nodes[1], 0, 0).is_none());
+    }
+
+    #[test]
+    fn mac_volume_group_preserves_ids_and_filters_non_volumes() {
+        let mut nodes = vec![
+            Node { children: vec![1, 2, 3, 4], ..Node::default() },
+            Node {
+                cls: b"AppleAPFSVolume".to_vec(),
+                name: b"Macintosh HD".to_vec(),
+                parent: 0,
+                children: vec![5],
+                ..Node::default()
+            },
+            Node::default(),
+            Node { cls: b"AppleAPFSVolume".to_vec(), name: b"Data".to_vec(), parent: 0, ..Node::default() },
+            Node { cls: b"AppleAPFSVolume".to_vec(), name: b"VM".to_vec(), parent: 0, ..Node::default() },
+            Node {
+                cls: b"AppleAPFSSnapshot".to_vec(),
+                name: b"com.apple.os.update-0000000000000000".to_vec(),
+                parent: 1,
+                ..Node::default()
+            },
+        ];
+        set_prop(&mut nodes[1].props, b"UUID", vstr(b"aBaBaBaB-abab-abab-abab-abababababab"));
+        set_prop(&mut nodes[3].props, b"UUID", vstr(b"custom-data"));
+        prepare_mac_volume_group(&mut nodes);
+        assert!(nodes[1].children.is_empty());
+        assert_eq!(nodes[3].props.get(b"UUID").unwrap().s, b"custom-data");
+        let mut output = [255; 108];
+        let mut input = [0xab; 17];
+        assert_eq!(apfs_group(&nodes, &nodes[0], &input, &mut output), Ok(108));
+        assert_eq!(&output[..11], &[2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+        input[16] = 1;
+        assert_eq!(apfs_group(&nodes, &nodes[0], &input, &mut output), Ok(108));
+        assert_eq!((output[0], output[9]), (1, 0));
+        input[0] = 0;
+        assert_eq!(apfs_group(&nodes, &nodes[0], &input, &mut output), Err(kIOReturnNotFound));
+        assert_eq!(apfs_group(&nodes, &nodes[0], &input[..16], &mut output), Err(kIOReturnBadArgument));
+        assert_eq!(apfs_group(&nodes, &nodes[0], &input, &mut output[..107]), Err(kIOReturnBadArgument));
     }
 
     #[test]
@@ -9442,17 +10071,21 @@ mod tests {
         let name = b"kern.bootuuid";
         let read = |value: &mut [u8; 64], size: &mut usize| {
             let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
-            crate::bsd_sysctl::sysctlbyname(
-                &mut ctx,
-                &[
-                    name.as_ptr() as u64,
-                    name.len() as u64,
-                    value.as_mut_ptr() as u64,
-                    core::ptr::from_mut(size) as u64,
-                    0,
-                    0,
-                ],
-            )
+            let page = crate::vm::test_guest_page();
+            unsafe {
+                core::ptr::copy_nonoverlapping(name.as_ptr(), page as *mut u8, name.len());
+                let len = (page + 64) as *mut usize;
+                len.write(*size);
+                let result =
+                    crate::bsd_sysctl::sysctlbyname(&mut ctx, &[page, name.len() as u64, page + 128, len as u64, 0, 0]);
+                *size = len.read();
+                if result.err == 0 {
+                    assert!(*size <= value.len());
+                    core::ptr::copy_nonoverlapping((page + 128) as *const u8, value.as_mut_ptr(), *size);
+                }
+                libc::munmap(page as *mut _, crate::vm::kPage as usize);
+                result
+            }
         };
         let media = |class: &[u8], name: &[u8], id: Value| {
             let mut n = Node { cls: class.to_vec(), name: name.to_vec(), ..Node::default() };
@@ -9471,7 +10104,22 @@ mod tests {
         assert_eq!(read(&mut value, &mut size), Sys::fail(crate::darwin::ENOENT_));
         REGISTRY_READY.store(false, Ordering::Release);
         let uuid = c"DAC03225-0000-4000-8000-00000000DA74";
-        load_registry_once(|| building_nodes().push(media(b"AppleAPFSVolume", b"Macintosh HD", vstr(uuid.to_bytes()))));
+        load_registry_once(|| {
+            let mut n = media(b"AppleAPFSVolume", b"Macintosh HD", vstr(uuid.to_bytes()));
+            set_prop(&mut n.props, b"BSD Name", vstr(b"disk1s1"));
+            building_nodes().push(n);
+        });
+        assert!(accepting(b"com_apple_filesystems_lifs"));
+        assert_eq!(apfs_volume("disk1s1"), Some(("Macintosh HD".into(), uuid.to_str().unwrap().into())));
+        assert_eq!(apfs_volume("disk1s1s1"), None);
+        let old = crate::darwin::g_macos_ssv.swap(true, Ordering::Relaxed);
+        let args = [c"apfs.util".as_ptr(), c"-p".as_ptr(), c"/dev/rdisk1s1".as_ptr(), core::ptr::null()];
+        let probe =
+            crate::diskimage::plan_exec(c"/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util", &args)
+                .unwrap();
+        assert_eq!(probe.target.as_deref(), Some("disk1s1"));
+        assert!(crate::diskimage::plan_exec(c"/sbin/fsck_apfs", &args).is_none());
+        crate::darwin::g_macos_ssv.store(old, Ordering::Relaxed);
         assert_eq!(read(&mut value, &mut size), Sys::ok(0));
         assert_eq!(size, 37);
         assert_eq!(&value[..size], uuid.to_bytes_with_nul());
@@ -9522,7 +10170,7 @@ mod tests {
         set_prop(&mut nodes[1].props, b"Whole", vflag(true));
         set_prop(&mut nodes[1].props, b"Size", make_num(128 << 30, 64));
         let size = 48_335_224_832;
-        apply_disk_size(&mut nodes, Some(size), true, true);
+        apply_disk_size(&mut nodes, Some(size), DiskProfile::Phone { update: true });
         publish_boot_storage_device(&mut nodes);
         publish_boot_storage_device(&mut nodes);
         assert_eq!(nodes.len(), 6);
@@ -9769,6 +10417,23 @@ mod tests {
     }
 
     #[test]
+    fn model_display_metadata_preserves_root_board_and_hardware_fields() {
+        let mut nodes = [
+            Node { cls: b"AppleARMPE".to_vec(), ..Default::default() },
+            Node::default(),
+            Node { name: b"product".to_vec(), ..Default::default() },
+        ];
+        set_prop(&mut nodes[2].props, b"fdr-product-type", vbytes(b"iPhone14,7\0"));
+        apply_display_model(&mut nodes, 1, c"D27AP", c"iPhone18,2");
+        for n in &nodes[..2] {
+            assert_eq!(n.props.get(b"model").unwrap().s, b"iPhone18,2\0");
+            assert_eq!(n.props.get(b"compatible").unwrap().s, b"D27AP\0iPhone18,2\0AppleARM\0");
+        }
+        assert_eq!(nodes[2].props.get(b"sub-product-type").unwrap().s, b"iPhone18,2\0");
+        assert_eq!(nodes[2].props.get(b"fdr-product-type").unwrap().s, b"iPhone14,7\0");
+    }
+
+    #[test]
     fn conventional_notch_preserves_product_display_metadata() {
         let mut props = Value::default();
         set_prop(&mut props, b"island-notch-location", vbytes(&144u32.to_le_bytes()));
@@ -9835,6 +10500,7 @@ mod tests {
                 g_battery: -1,
                 g_backlight: -1,
                 g_car_touch: -1,
+                g_car_controls: -1,
             },
         );
         // SAFETY: this test has the exclusive registry fixture.
@@ -9876,12 +10542,14 @@ mod tests {
         reply_cstr(&mut property, b"");
         reply_cstr(&mut property, b"bootstage");
         property.u32(0);
-        let mut buffer = [0u8; 32];
-        property.u64(buffer.as_mut_ptr() as u64);
-        property.u64(buffer.len() as u64);
+        let page = crate::vm::test_guest_page();
+        property.u64(page);
+        property.u64(32);
         call(Kobj::kIoObject, control, 2889, &property.payload);
         let mut stage = Value::default();
-        assert!(BinParser::new(&buffer).parse(&mut stage));
+        // SAFETY: the reply occupies the first 32 bytes of the test guest mapping.
+        let buffer = unsafe { core::slice::from_raw_parts(page as *const u8, 32) };
+        assert!(BinParser::new(buffer).parse(&mut stage));
         assert_eq!((stage.t, stage.bits, stage.num), (T::kNumber, 32, u64::from(baseband::bootstage())));
 
         let check_client = |node, class: &[u8]| {
@@ -10192,6 +10860,58 @@ mod tests {
         assert!(!equal(&vstr(b"D27AP"), &vbytes(b"D28AP\0")));
     }
 
+    #[test]
+    fn xml_requires_matching_closures_and_complete_numbers() {
+        let parse = |s: &str| {
+            let mut v = Value::default();
+            XmlParser::new(s.as_bytes()).parse(&mut v).then_some(v)
+        };
+        for bad in [
+            "<true></false>",
+            "<array></dict>",
+            "<dict><key/> <true/></dict>",
+            "<dict><key>foo</x><true/></dict>",
+            "<string>open",
+            "<integer> </integer>",
+            "<integer>18446744073709551616</integer>",
+            "<integer>09</integer>",
+            "<integer>5x</integer>",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+        assert_eq!(parse("<integer> 0x20 </integer>").unwrap().num, 32);
+        assert_eq!(parse("<string>&quot;&apos;</string>").unwrap().s, b"\"'");
+        for depth in [64, 65] {
+            let s = format!("{}<true></true>{}", "<array>".repeat(depth), "</array>".repeat(depth));
+            assert_eq!(parse(&s).is_some(), depth == 64);
+        }
+    }
+
+    #[test]
+    fn reader_bounds_inline_fields_and_binary_nesting() {
+        for len in 0..=12 {
+            let buf = [0xff; 12];
+            let rq = Request { data: buf.as_ptr(), data_size: len, ..Default::default() };
+            assert!(Reader::new(&rq).cstr().is_empty());
+            assert!(Reader::new(&rq).inband().is_empty());
+            assert!(Reader::new(&rq).scalars().is_empty());
+            if len < 8 {
+                assert_eq!(Reader::new(&rq).u64(), 0)
+            }
+        }
+        let buf = [1, 0, 0, 0, b'a'];
+        let mut rd = Reader::new(&Request { data: buf.as_ptr(), data_size: 5, ..Default::default() });
+        assert_eq!(rd.inband(), b"a");
+        assert_eq!(rd.left(), 0);
+        for depth in [64, 65] {
+            let mut bytes = vec![0xd3, 0, 0, 0];
+            for _ in 0..depth {
+                bytes.extend_from_slice(&0x82000001u32.to_le_bytes())
+            }
+            bytes.extend_from_slice(&0x8b000001u32.to_le_bytes());
+            assert_eq!(BinParser::new(&bytes).parse(&mut Value::default()), depth == 64);
+        }
+    }
     #[test]
     fn reader_interest_narrow_and_wide() {
         let mut buf = Vec::new();
@@ -10569,6 +11289,44 @@ mod tests {
         assert_eq!(swap.waits_here(true), 2);
         swap.waits.clear();
         assert_eq!(swap.waits_here(true), 0);
+    }
+
+    #[test]
+    fn hidden_evented_replacements_retire_before_waiting_for_reused_surfaces() {
+        let event = |name| SwapEvent { name, value: 1 };
+        let mut shown = vec![event(1)];
+        let mut older = vec![Swap { waits: vec![event(2)], signals: vec![event(3)], ..Default::default() }];
+        let mut next = Swap { waits: vec![event(4)], ..Default::default() };
+        assert!(!fast_retire_hidden(1, 2, false, &older, &next));
+        let layout = iosurface::Props {
+            width: 1,
+            height: 1,
+            element_width: 1,
+            element_height: 1,
+            bytes_per_row: 4,
+            bytes_per_element: 4,
+            pixel_format: 0x42475241,
+            alloc_size: 4,
+            ..Default::default()
+        };
+        next.surface = Some(SwapSurface { id: 0, base: 0, transfer: 0, layout });
+        assert!(!fast_retire_hidden(1, 2, true, &older, &next));
+        assert!(!fast_retire_hidden(0, 2, false, &older, &next));
+        assert!(!fast_retire_hidden(1, 1 + HIDDEN_RETRY_NS, false, &older, &next));
+        next.blank = true;
+        assert!(!fast_retire_hidden(1, 2, false, &older, &next));
+        next.blank = false;
+        assert!(fast_retire_hidden(1, HIDDEN_RETRY_NS, false, &older, &next));
+        let order = std::cell::RefCell::new(Vec::new());
+        retire_hidden_chain(
+            &mut shown,
+            &mut older,
+            || order.borrow_mut().push(0),
+            |e| order.borrow_mut().push(e.name),
+            |e| order.borrow_mut().push(e.name),
+        );
+        assert_eq!(order.into_inner(), [0, 1, 2, 3]);
+        assert!(shown.is_empty() && older.is_empty());
     }
 
     #[test]
@@ -11602,13 +12360,15 @@ mod tests {
             reply_cstr(&mut req, b"IOService");
             reply_cstr(&mut req, key);
             req.u32(3); // kIORegistryIterateRecursively | kIORegistryIterateParents
-            let mut buf = [0u8; 64];
-            req.u64(buf.as_mut_ptr() as u64);
-            req.u64(buf.len() as u64);
+            let page = crate::vm::test_guest_page();
+            req.u64(page);
+            req.u64(64);
             let reply = call(Kobj::kIoObject, accel, 2889, &req.payload);
             assert_eq!(reply.ret, 0);
             let mut val = Value::default();
-            assert!(BinParser::new(&buf).parse(&mut val));
+            // SAFETY: the reply occupies the first 64 bytes of the test guest mapping.
+            let buf = unsafe { core::slice::from_raw_parts(page as *const u8, 64) };
+            assert!(BinParser::new(buf).parse(&mut val));
             assert_eq!(val.t, T::kData);
             assert_eq!(val.s, expected.to_le_bytes());
         }
@@ -11858,6 +12618,50 @@ mod tests {
         unsafe { *g_conns.get() = saved_conns };
         *building_registry() = saved_reg;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn macos_trackpad_and_system_share_only_supported_hid_parameters() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        init_input();
+        REGISTRY_READY.store(true, Ordering::Release);
+        let mut system = Node { cls: b"IOHIDSystem".to_vec(), ..Default::default() };
+        let mut defaults = Value::default();
+        set_prop(&mut defaults, b"HIDClickTime", make_num(123, 64));
+        set_prop(&mut system.props, b"HIDParameters", defaults);
+        let mut pad = Node { cls: b"IOHIDEventService".to_vec(), ..Default::default() };
+        set_prop(&mut pad.props, b"PrimaryUsagePage", make_num(1, 32));
+        set_prop(&mut pad.props, b"PrimaryUsage", make_num(2, 32));
+        set_prop(&mut pad.props, b"Built-In", vflag(true));
+        let mut external = pad.clone();
+        set_prop(&mut external.props, b"Built-In", vflag(false));
+        building_registry().g_nodes = vec![system, pad, external];
+        let mut input = Value::default();
+        set_prop(&mut input, HID_ACCEL_KEYS[0], make_num(1, 32));
+        set_prop(&mut input, HID_ACCEL_KEYS[2], make_num(u32::MAX as u64, 32));
+        let mut params = Value::default();
+        set_prop(&mut params, HID_ACCEL_KEYS[0], make_num(1.5f64.to_bits(), 63));
+        set_prop(
+            &mut params,
+            HID_ACCEL_KEYS[4],
+            Value { t: T::kData, s: (-65536i32).to_le_bytes().to_vec(), ..Default::default() },
+        );
+        set_prop(&mut input, b"HIDParameters", params);
+        set_hid_parameters(&input);
+        let mut snapshot = Value::default();
+        let props = node_properties(0, &mut snapshot);
+        let nested = props.get(b"HIDParameters").unwrap();
+        assert_eq!(num_of(nested, b"HIDClickTime"), 123);
+        assert_eq!(num_of(nested, HID_ACCEL_KEYS[0]), 98304);
+        assert_eq!(num_of(props, HID_ACCEL_KEYS[2]) as i64, -1);
+        assert_eq!(single_property(1, HID_ACCEL_KEYS[4], &mut snapshot, false).unwrap().num as i64, -65536);
+        assert!(single_property(1, HID_ACCEL_KEYS[2], &mut snapshot, false).is_none());
+        assert!(single_property(2, HID_ACCEL_KEYS[0], &mut snapshot, false).is_none());
+        assert_eq!(hid_fixed(&make_num(f64::NAN.to_bits(), 63)), None);
+        assert_eq!(hid_fixed(&make_num(2048f64.to_bits(), 63)), Some(1024 << 16));
     }
 
     #[test]

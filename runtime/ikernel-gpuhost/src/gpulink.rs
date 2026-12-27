@@ -69,6 +69,7 @@ pub const SURFACE_POLLING: u64 = 1;
 pub const SURFACE_POLL: u32 = 18;
 /// Echo a disconnected client ID once its context is drained.
 pub const SURFACE_CLIENT_GONE: u32 = 19;
+pub const SURFACE_PUBLISH: u32 = 20;
 
 /// `struct Request`: 48 bytes of header, then 16 scalars.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

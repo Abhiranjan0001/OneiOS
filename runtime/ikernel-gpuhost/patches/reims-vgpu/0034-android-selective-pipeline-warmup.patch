@@ -1,26 +1,14 @@
-From d8ac1404383c83fdec77d4130093978d02bb1898 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dot <dot@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 10:09:34 +0700
 Subject: [PATCH] Android: implement opt-in, bounded selective pipeline warmup
 
----
- .../src/core/platform/resource.rs             |  12 +
- .../src/rt_platform/pipeline.rs               |   8 +-
- .../src/rt_platform/render_pipeline.rs        |  19 +-
- crates/reims-vgpu/Cargo.toml                  |   3 +
- crates/reims-vgpu/src/graphics.rs             | 397 +++++++--
- crates/reims-vgpu/src/graphics/compile.rs     |  53 +-
- .../reims-vgpu/src/graphics/decode/library.rs |  66 +-
- crates/reims-vgpu/src/graphics/decode/mod.rs  |  24 +-
- crates/reims-vgpu/src/graphics/precompile.rs  | 816 ++++++++++++++++--
- crates/reims-vgpu/src/graphics/tests.rs       | 200 +++++
- 10 files changed, 1407 insertions(+), 191 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
-index cbd7fd2..014b990 100644
+index cc82d0f95e2df7e9c1efc38a749956786a5ed10b..aebcb2d0648f92d924af4600ea10d90fecfe799d 100644
 --- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
 +++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
-@@ -612,6 +612,12 @@ pub trait ComputePipeline<P: Platform>: Handle {
+@@ -674,6 +674,12 @@ pub trait ComputePipeline<P: Platform>: Handle {
      ///
      /// [`new_compute_pipeline_state_full`]: super::device::GpuDevice::new_compute_pipeline_state_full
      fn finish(&self) -> Result<(), String>;
@@ -31,9 +19,9 @@ index cbd7fd2..014b990 100644
 +        self.finish().map(|()| true)
 +    }
  }
- 
+
  /// The function of a render pipeline a texture slot is bound for, as the render encoder's
-@@ -689,6 +695,12 @@ pub trait RenderPipeline: Handle {
+@@ -751,6 +757,12 @@ pub trait RenderPipeline: Handle {
      ///
      /// [`DisplayPipelineCache`]: crate::core::display::pipeline::DisplayPipelineCache
      fn finish(&self) -> Result<(), String>;
@@ -44,13 +32,13 @@ index cbd7fd2..014b990 100644
 +        self.finish().map(|()| true)
 +    }
  }
- 
+
  /// One function-constant value, keyed by its index (`setConstantValue:type:atIndex:`).
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
-index 287c6e0..ca0fcf7 100644
+index 5c23dae454eb5e9ac5d29d70c6f1c2d9ceeabcd4..fbb33989eed92b093636333435dd932e17b824ef 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
-@@ -661,6 +661,10 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
+@@ -694,6 +694,10 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
      /// here, a Vulkan one, as its text ([`finished`]): rt keeps nothing, and the state's first
      /// dispatch makes the pipeline again.
      fn finish(&self) -> Result<(), String> {
@@ -61,7 +49,7 @@ index 287c6e0..ca0fcf7 100644
          // On Android, iOS daemons such as cameracaptured eagerly create thousands of
          // compute pipeline states at startup that are never dispatched. Calling
          // vkCreateShaderModule + vkCreateComputePipelines up front for every one of
-@@ -669,11 +673,11 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
+@@ -702,11 +706,11 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
          // dispatch / pre-pass (`prepare_dispatch`), which already handles it.
          #[cfg(target_os = "android")]
          {
@@ -76,10 +64,10 @@ index 287c6e0..ca0fcf7 100644
      }
  }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-index ec43630..09fc9ad 100644
+index f429531dc24b0cfcd40f17c45fc528776c6b11d0..dbfac590b5de6a49e5493dcf20c1228ff2bf805c 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-@@ -637,13 +637,24 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+@@ -874,13 +874,24 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
      /// the make (rt's `Metrics::first_use_unfinished_waits`), failing as a draw rt refuses where
      /// that make fails too.
      fn finish(&self) -> Result<(), String> {
@@ -107,15 +95,15 @@ index ec43630..09fc9ad 100644
 +        finish().map(|()| true)
      }
  }
- 
+
 diff --git a/crates/reims-vgpu/Cargo.toml b/crates/reims-vgpu/Cargo.toml
-index cd1c242..46c4bea 100644
+index 32baa007c602b0d8f9ec4c42e2beae64a05eec9d..a729d23c4152d6acf9d88705333fb02f5633d474 100644
 --- a/crates/reims-vgpu/Cargo.toml
 +++ b/crates/reims-vgpu/Cargo.toml
-@@ -45,6 +45,9 @@ reims-vgpu-vulkan.workspace = true
+@@ -42,6 +42,9 @@ reims-vgpu-vulkan.workspace = true
  # The platform's runtime, metal2vulkan-runtime: the pool's block source over it (`pool::rt_blocks`).
  metal2vulkan-runtime.workspace = true
- 
+
 +[target.'cfg(unix)'.dependencies]
 +libc.workspace = true
 +
@@ -123,19 +111,21 @@ index cd1c242..46c4bea 100644
  # and the lines a fault writes (`faults.rs`): its exception handler, the loader's and the unwind's
  # queries, the thread's name and stderr.
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 240ac20..c6e1633 100644
+index 6ab2adc56f5abdb5fa3a76eaad81d2326f1a384b..356917c0227563d67a8536df01b297c3b0123f19 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -240,12 +240,92 @@ mod walks;
- 
+@@ -250,13 +250,92 @@ mod walks;
+
  /// What the precompile replay made of one kept create.
  enum Replayed {
 -    /// Made, its driver work done.
 +    /// Made, its pipeline-create driver work done.
      Made,
+-    /// Not warm, and kept for a later replay: made, and its driver work failed, so its draws
+-    /// would make it again; or not tried, as its marker could not be written.
 +    /// The platform deferred Vulkan creation (compute or Android render pressure).
 +    Deferred,
-     /// Made, and its driver work failed: its draws would make it again.
++    /// Made, and its driver work failed: its draws would make it again.
      Unfinished,
      /// Not made.
      Unmade,
@@ -218,17 +208,17 @@ index 240ac20..c6e1633 100644
 +    }
 +    wait_idle(Duration::from_nanos(deadline_ns - now)) && now_ns() < deadline_ns
  }
- 
+
  /// Keeps a pipeline create's form (taken when it was prepared) for the precompile replay, once
-@@ -1492,6 +1572,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+@@ -1553,6 +1632,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                  colors: (0..count).map(|_| Mutex::default()).collect(),
                  pool,
                  pending: Pending::default(),
 +                pipeline_trace_keys: Mutex::default(),
                  answers,
+                 #[cfg(test)]
                  region: Arc::clone(&region),
-                 icb_worker: Worker::new("reims-vgpu.icb-create"),
-@@ -2646,6 +2727,8 @@ struct GraphicsControl<P: ApiPlatform> {
+@@ -3095,6 +3175,8 @@ struct GraphicsControl<P: ApiPlatform> {
      /// The pipelines being compiled, from their create's hand-over to the pool to their store,
      /// which a command buffer naming one waits for.
      pending: Pending,
@@ -237,7 +227,7 @@ index 240ac20..c6e1633 100644
      /// The answers it gave keyed pipeline creates, kept from one run of the host to the next
      /// (`answers`): learnt as each make finishes ([`Self::store_made`]), handed to the kext on
      /// `PIPELINE_ANSWERS` ([`Self::pipeline_answers`]).
-@@ -3904,6 +3987,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -4417,6 +4499,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              let decoder = self.decoder();
              // Its compiles first, so none stores a pipeline in the table its close empties.
              self.pending.cancel_context(context);
@@ -249,7 +239,7 @@ index 240ac20..c6e1633 100644
              let (dropped, closed) = decoder.close_tables(&self.device, context);
              self.pool.context_closed(context);
              self.presents.context_gone(context);
-@@ -4140,6 +4228,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -4653,6 +4740,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  self.pending.resetting();
                  let _alone = self.reset_gate.write();
                  self.pending.reset();
@@ -259,17 +249,17 @@ index 240ac20..c6e1633 100644
                  let decoder = self.decoder();
                  // After the closes before it let go of their objects, as the guest's next creates
                  // may take the texture resource ids and GPU addresses they held.
-@@ -5024,6 +5115,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
-                 if r#type == RGFX_CMD_OBJECT_DESTROY {
-                     let (_, _, obj_id) = message_identity(message);
-                     self.pending.cancel(obj_id);
+@@ -5600,6 +5690,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                         self.presents.queue_gone(obj_id);
+                         self.queue_sinks.write().remove(&obj_id);
+                     }
 +                    if precompile::trace_enabled() {
 +                        self.pipeline_trace_keys.lock().remove(&obj_id);
 +                    }
-                     // A queue's destroy: nothing more of it finishes for a present to wait for,
-                     // and no more of its buffers is begun.
-                     self.presents.queue_gone(obj_id);
-@@ -5467,8 +5561,27 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 }
+                 let foreign = foreign_queue(poster, message);
+                 // An ICB_WRITE's records and an ICB_SLOTS's slots run on the control ring, ahead
+@@ -6044,8 +6137,27 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  // of the lane's walks; its views then name those stored since.
                  if matches!(&begun, Ok(Ok(_))) && !awaited.is_empty() {
                      control.pool.prioritize(&awaited);
@@ -295,10 +285,10 @@ index 240ac20..c6e1633 100644
 +                            wait_ns,
 +                        );
 +                    }
+                     drop(compiling);
                      if let Some(from) = from {
                          let waited = control.pool.now().saturating_duration_since(from);
-                         compile::lane_waited(&awaited, waited);
-@@ -5652,9 +5765,27 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6233,9 +6345,27 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              let prepared = decoder.prepare_pipeline(message).map(|job| {
                  // Its libraries as its ids name them now: the guest may release one once it has
                  // its reply, before the compile below is done.
@@ -327,10 +317,10 @@ index 240ac20..c6e1633 100644
                  (self.pending.begin(job.obj_id), job, kept)
              });
              // One the bundle posted unanswered stands refused: its draws are dropped, and the
-@@ -5711,10 +5842,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6292,10 +6422,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          }
      }
- 
+
 -    /// Starts the thread that waits for the app's `force` and replays the kept creates
 -    /// ([`Self::precompile`]), where the host keeps them.
 +    /// Starts request-scoped warmup in the background, independent of the ready handshake.
@@ -343,7 +333,7 @@ index 240ac20..c6e1633 100644
              return;
          }
          let weak = Arc::downgrade(control);
-@@ -5723,89 +5856,163 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6304,88 +6436,162 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              .spawn(move || {
                  reims_vgpu_vulkan::pacing::name_this_thread();
                  reims_vgpu_vulkan::os::lower_this_thread();
@@ -363,7 +353,7 @@ index 240ac20..c6e1633 100644
 +                Self::precompile(&weak, warmup);
              });
      }
- 
+
 -    /// Makes every kept create again, one at a time, in the context no guest process has, while
 -    /// no compile of the guest's waits; then lets go of what it made. What stays is the store's
 -    /// lowerings and the driver's cache.
@@ -396,17 +386,16 @@ index 240ac20..c6e1633 100644
 -            // The marker is written and cleared inside the admitted entry: a host that is
 -            // quiescing for its exit waits for both, and one that refuses the entry writes none.
 -            let outcome = entry::run(|_| {
--                precompile::making(Some(&kept.hash));
 -                let decoder = me
 -                    .decoders
 -                    .sender(Some(precompile::CONTEXT), Sinks::default());
 -                let outcome = me.precompile_one(&decoder, kept, &mut libraries, base, &mut next_id);
--                precompile::making(None);
+-                precompile::made();
 -                outcome
 -            });
 -            match outcome {
 -                Ok(Replayed::Made) => made += 1,
--                // The driver's finish failed: kept, as a later replay may make it.
+-                // Kept, as a later replay may make it.
 -                Ok(Replayed::Unfinished) => skipped += 1,
 -                Ok(Replayed::Unmade) | Err(_) => {
 -                    skipped += 1;
@@ -454,7 +443,6 @@ index 240ac20..c6e1633 100644
 +                        expired_before_admit = true;
 +                        return None;
 +                    }
-+                    precompile::making(Some(&kept.hash));
 +                    let decoder = me
 +                        .decoders
 +                        .sender(Some(precompile::CONTEXT), Sinks::default());
@@ -467,7 +455,7 @@ index 240ac20..c6e1633 100644
 +                        warmup.deadline_ns,
 +                        &mut driver_overrun_ns,
 +                    );
-+                    precompile::making(None);
++                    precompile::made();
 +                    Some(outcome)
 +                });
 +                let outcome = match outcome {
@@ -569,9 +557,9 @@ index 240ac20..c6e1633 100644
          );
 -        precompile::prune_now();
      }
- 
+
      /// Lets go of everything the replay made: its pipelines, and its libraries into the cache.
-@@ -5827,28 +6034,48 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6407,33 +6613,53 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          libraries: &mut HashMap<decode::LibraryKey, u64>,
          base: u64,
          next_id: &mut u64,
@@ -591,8 +579,11 @@ index 240ac20..c6e1633 100644
              }
 -            let bytes = precompile::blob(key).ok_or("no bytes kept")?;
 +            let blob = precompile::blob(key).ok_or("invalid or missing journal library")?;
+             if !precompile::making(&entry.hash, Some(key)) {
+                 return Ok(Replayed::Unfinished);
+             }
              let id = take_id();
--            let job = decoder.prepare_library_bytes(id, bytes, Some(*key));
+-            let job = decoder.prepare_library_bytes(id, 0, bytes, Some(*key));
 -            let made =
 -                refusing(|| make_library::<P>(&self.device, &job)).map_err(|r| r.to_string())?;
 +            let job = blob.prepare(decoder, id);
@@ -617,14 +608,16 @@ index 240ac20..c6e1633 100644
              if status != RGFX_STATUS_OK {
                  return Err(format!("library refused ({status})"));
              }
+             // Done with, before the next one's bytes are read: a host ended there is no fault of it.
+             precompile::made();
              libraries.insert(*key, id);
 +            if ended_ns >= deadline_ns {
 +                return Ok(Replayed::NotStarted);
 +            }
          }
-         let ids = entry
-             .libraries
-@@ -5858,16 +6085,28 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         if !precompile::making(&entry.hash, None) {
+             return Ok(Replayed::Unfinished);
+@@ -6446,18 +6672,28 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          let job = decoder
              .prepare_pipeline(&message)
              .map_err(|e| format!("{e:?}"))?;
@@ -640,13 +633,15 @@ index 240ac20..c6e1633 100644
 +        *driver_overrun_ns = (*driver_overrun_ns).max(ended_ns.saturating_sub(deadline_ns));
          // As `store_made`: a handle whose finish failed is kept, and its draws make what it left
          // at their encode, so it is no warm pipeline.
--        let outcome = match (compiled.is_made(), compiled.is_made() && compiled.finish(0)) {
--            (false, _) => Replayed::Unmade,
--            (true, false) => Replayed::Unfinished,
--            (true, true) => Replayed::Made,
+-        let outcome = if compiled.is_refused() {
+-            Replayed::Unmade
+-        } else if compiled.finish(0) {
+-            Replayed::Made
+-        } else {
+-            Replayed::Unfinished
 -        };
 +        let outcome = finish_replayed_pipeline(
-+            compiled.is_made(),
++            !compiled.is_refused(),
 +            deadline_ns,
 +            precompile::monotonic_ns,
 +            || compiled.finish_disposition(0),
@@ -657,15 +652,15 @@ index 240ac20..c6e1633 100644
 +            (*driver_overrun_ns).max(precompile::monotonic_ns().saturating_sub(deadline_ns));
          Ok(outcome)
      }
- 
+
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index 69bd67b..ef2a6fc 100644
+index bddf2ef6e2a7f8efdfaaabe5379fbc068a642a2b..1acf218fdf2a63c8c1a9f619c32b0367d83109bd 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
-@@ -679,12 +679,6 @@ impl CompilePool {
+@@ -865,12 +865,6 @@ impl CompilePool {
          self.threads.max(1)
      }
- 
+
 -    /// Whether any compile is queued or running.
 -    pub(crate) fn busy(&self) -> bool {
 -        let state = self.shared.state.lock();
@@ -675,8 +670,8 @@ index 69bd67b..ef2a6fc 100644
      /// Hands `job`, the compile of `of`, to the threads, or gives it back where the pool has
      /// none.
      pub(crate) fn submit(&self, of: CompileOf, job: CompileJob) -> Result<(), CompileJob> {
-@@ -850,6 +844,31 @@ impl CompilePool {
-             self.shared.waiting.wait(&mut state);
+@@ -1051,6 +1045,28 @@ impl CompilePool {
+             self.shared.idle.wait(&mut state);
          }
      }
 +    /// Waits for the pool to idle, returning false if `timeout` expires first.
@@ -684,10 +679,7 @@ index 69bd67b..ef2a6fc 100644
 +        let started = std::time::Instant::now();
 +        let mut state = self.shared.state.lock();
 +        loop {
-+            if state.waiting() == 0
-+                && state.running.values().copied().sum::<usize>() == 0
-+                && state.prepasses_running == 0
-+            {
++            if state.idle() {
 +                return true;
 +            }
 +            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
@@ -696,7 +688,7 @@ index 69bd67b..ef2a6fc 100644
 +            if remaining.is_zero()
 +                || self
 +                    .shared
-+                    .waiting
++                    .idle
 +                    .wait_for(&mut state, remaining)
 +                    .timed_out()
 +            {
@@ -704,11 +696,11 @@ index 69bd67b..ef2a6fc 100644
 +            }
 +        }
 +    }
- 
+
      /// Ends the threads once nothing waits; later compiles run where they are handed over.
      fn close(&self) {
-@@ -1183,13 +1202,33 @@ impl Pending {
- 
+@@ -1440,13 +1456,33 @@ impl Pending {
+
      /// Waits, on a command buffer's lane, until none of the pipelines `named` is pending and not
      /// cancelled, or the device's reset begins ([`Self::resetting`]).
 -    pub(crate) fn wait_on_lane(&self, named: &[u64]) {
@@ -741,9 +733,9 @@ index 69bd67b..ef2a6fc 100644
 +        (start_ns != 0 && end_ns > start_ns).then_some((start_ns, end_ns.saturating_sub(start_ns)))
      }
  }
- 
+
 diff --git a/crates/reims-vgpu/src/graphics/decode/library.rs b/crates/reims-vgpu/src/graphics/decode/library.rs
-index 8337c3d..a23bf7b 100644
+index 7709a50a30feed781e3a137b48708711f678f24b..86af33228a775d6df3f11e2c8cc42da358c735a8 100644
 --- a/crates/reims-vgpu/src/graphics/decode/library.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/library.rs
 @@ -42,6 +42,7 @@ use reims_vgpu_graphics::wire::{
@@ -754,7 +746,7 @@ index 8337c3d..a23bf7b 100644
  use reims_vgpu_vulkan::core::platform::{Handle, Platform};
  use reims_vgpu_vulkan::core::raise::RaiseResult;
  use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
-@@ -534,8 +535,55 @@ pub(crate) fn make_library<P: Platform>(
+@@ -543,8 +544,55 @@ pub(crate) fn make_library<P: Platform>(
              device.new_library(bytes),
          ),
      };
@@ -782,7 +774,7 @@ index 8337c3d..a23bf7b 100644
 +        id: u64,
 +    ) -> JournalLibraryJob<P> {
 +        JournalLibraryJob {
-+            job: decoder.prepare_library_bytes(id, self.bytes, Some(self.key.0)),
++            job: decoder.prepare_library_bytes(id, 0, self.bytes, Some(self.key.0)),
 +            key: self.key,
 +        }
 +    }
@@ -811,10 +803,10 @@ index 8337c3d..a23bf7b 100644
          Ok(Some(library)) => (Some(library), None),
          Ok(None) => (None, Some("the platform answered nil".to_owned())),
          Err(e) => (
-@@ -968,6 +1016,22 @@ pub(crate) mod tests {
+@@ -1063,6 +1111,22 @@ pub(crate) mod tests {
          Sha256::digest(bytes).into()
      }
- 
+
 +    #[test]
 +    fn journal_library_validates_the_recorder_key_before_driver_make() {
 +        let bits = b"first";
@@ -835,10 +827,10 @@ index 8337c3d..a23bf7b 100644
      /// digest of the prefix and the bytes around the section.
      #[test]
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 68a9dc2..3cf567c 100644
+index cfdfa2ac772139e6ba34993f61dc143f837f41e9..2382199921862c023be6a4055ac44a1cc9ced420 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -267,13 +267,13 @@ pub(crate) use lane::{DEFAULT_LANE_MOST, LANE_THREADS};
+@@ -276,13 +276,13 @@ pub(crate) use lane::{DEFAULT_LANE_MOST, LANE_THREADS};
  use lane::{Lane, Turn};
  #[cfg(test)]
  pub(crate) use library::KEY_BESIDE_MIN as TEST_KEY_BESIDE_MIN;
@@ -853,7 +845,7 @@ index 68a9dc2..3cf567c 100644
  pub(crate) use library::{
      KeptLibrary, LibraryJob, LibraryStart, MadeLibrary, complete, make_library,
  };
-@@ -7858,13 +7858,23 @@ impl<P: Platform> CompiledPipeline<P> {
+@@ -8162,13 +8162,23 @@ impl<P: Platform> CompiledPipeline<P> {
      /// making what the finish left again at their encode and, where that make fails too, failing
      /// as an encode the platform refuses.
      pub(crate) fn finish(&self, seqno: u64) -> bool {
@@ -882,7 +874,7 @@ index 68a9dc2..3cf567c 100644
          };
          reims_vgpu_vulkan::answer::count_kind(FINISH_FAILED);
          log::warn!(
-@@ -7874,7 +7884,7 @@ impl<P: Platform> CompiledPipeline<P> {
+@@ -8178,7 +8188,7 @@ impl<P: Platform> CompiledPipeline<P> {
               encode",
              self.obj_id
          );
@@ -890,13 +882,13 @@ index 68a9dc2..3cf567c 100644
 +        None
      }
  }
- 
+
 diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
-index 6df4b8c..b4a0fac 100644
+index ac09456092eb816a620c1c2167d38b9f80830470..0c93db507ed170df72e30354185c405690fe5864 100644
 --- a/crates/reims-vgpu/src/graphics/precompile.rs
 +++ b/crates/reims-vgpu/src/graphics/precompile.rs
 @@ -2,10 +2,9 @@
- 
+
  //! Pipelines compiled ahead of their first use. With `REIMS_VGPU_PRECOMPILE` naming a directory,
  //! each render or compute create the guest makes is kept there as an entry (the create with its
 -//! ids zeroed and its libraries' content keys) and each library's bytes once, by key. A `force`
@@ -909,7 +901,7 @@ index 6df4b8c..b4a0fac 100644
  //!
  //! An entry is `MAGIC`, the form's length (u32), the form, the library count (u32), each library's
  //! offset (u32) and key, then the first time it was seen (u64, milliseconds since the host
-@@ -13,14 +12,16 @@
+@@ -17,14 +16,16 @@
  //!
  //! One writer thread owns the directory's contents: it writes what the host keeps, counts the
  //! bytes, and prunes ([`prune`]) at its start, whenever a write takes the directory past
@@ -918,7 +910,7 @@ index 6df4b8c..b4a0fac 100644
  //! recording consults under the same lock, so a library or create removed is sent again the next
  //! time it is seen; and every first sighting of a create in a run carries its bytes, so the writer
  //! makes again an entry removed while it was on its way.
- 
+
  use std::collections::{HashMap, HashSet};
  use std::fs;
 +use std::io::{self, Read};
@@ -927,17 +919,17 @@ index 6df4b8c..b4a0fac 100644
  use std::sync::mpsc::{Sender, channel};
  use std::sync::{Arc, Mutex, OnceLock};
  use std::time::{Duration, Instant, SystemTime};
-@@ -31,12 +32,20 @@ use sha2::{Digest, Sha256};
+@@ -35,12 +36,20 @@ use sha2::{Digest, Sha256};
  use super::decode::LibraryKey;
- 
+
  pub(crate) const ENV_VAR: &str = "REIMS_VGPU_PRECOMPILE";
 +pub(crate) const WARMUP_ID_ENV: &str = "REIMS_VGPU_WARMUP_ID";
 +pub(crate) const WARMUP_DEADLINE_ENV: &str = "REIMS_VGPU_WARMUP_DEADLINE_NS";
 +pub(crate) const PIPELINE_TRACE_ENV: &str = "REIMS_VGPU_PIPELINE_TRACE";
- 
+
  /// The context the replay's objects live in, which no guest process is given.
  pub(crate) const CONTEXT: u32 = (1 << (64 - RGFX_CONTEXT_OBJ_ID_SHIFT)) - 1;
- 
+
  const MAGIC: &[u8; 8] = b"RVGPC001";
  const CAP_BYTES: u64 = 128 << 20;
 +const HOT_LIST_MAX_BYTES: u64 = 4096 * 66;
@@ -948,18 +940,18 @@ index 6df4b8c..b4a0fac 100644
  const KEEP_BYTES: u64 = 96 << 20;
  const LIMITS: Limits = Limits {
      cap: CAP_BYTES,
-@@ -61,6 +70,7 @@ struct Limits {
+@@ -65,6 +74,7 @@ struct Limits {
      in_flight: u64,
  }
- 
+
 +#[derive(Clone)]
  pub(crate) struct Entry {
      pub(crate) hash: Hash,
      pub(crate) form: Vec<u8>,
-@@ -68,9 +78,17 @@ pub(crate) struct Entry {
+@@ -72,9 +82,17 @@ pub(crate) struct Entry {
      first_seen: u64,
  }
- 
+
 -pub(crate) enum Request {
 -    Force,
 -    Stop,
@@ -975,9 +967,9 @@ index 6df4b8c..b4a0fac 100644
 +    pub(crate) unavailable: Vec<(Hash, &'static str)>,
 +    pub(crate) partial: bool,
  }
- 
+
  enum Write {
-@@ -81,7 +99,61 @@ enum Write {
+@@ -85,7 +103,61 @@ enum Write {
          bytes: Vec<u8>,
          keys: Vec<LibraryKey>,
      },
@@ -1038,27 +1030,27 @@ index 6df4b8c..b4a0fac 100644
 +        self.budget.held.fetch_sub(self.bytes, Ordering::AcqRel);
 +    }
  }
- 
+
  struct Store {
-@@ -89,7 +161,8 @@ struct Store {
-     started: Instant,
-     quarantined: HashSet<Hash>,
+@@ -95,7 +167,8 @@ struct Store {
+     /// The marker of a host that ended is still there ([`recover`]): nothing is made over it.
+     marker_stays: bool,
      index: Arc<Mutex<Index>>,
 -    writes: Sender<Write>,
 +    writes: Sender<QueuedWrite>,
 +    queue_budget: Arc<QueueBudget>,
  }
- 
+
  /// What the recording consults to send each create and library once: the creates seen this run,
-@@ -124,10 +197,14 @@ static STORE: OnceLock<Option<Store>> = OnceLock::new();
- 
+@@ -244,10 +317,14 @@ static STORE: OnceLock<Option<Store>> = OnceLock::new();
+
  fn store() -> Option<&'static Store> {
      STORE
 -        .get_or_init(|| open(PathBuf::from(std::env::var_os(ENV_VAR)?)))
 +        .get_or_init(|| open(configured_dir(std::env::var_os(ENV_VAR))?))
          .as_ref()
  }
- 
+
 +fn configured_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
 +    value.filter(|path| !path.is_empty()).map(PathBuf::from)
 +}
@@ -1066,17 +1058,7 @@ index 6df4b8c..b4a0fac 100644
  /// Whether the host keeps entries.
  pub(crate) fn on() -> bool {
      store().is_some()
-@@ -152,13 +229,17 @@ fn open(dir: PathBuf) -> Option<Store> {
-         let list: String = quarantined.iter().map(|h| hex(h) + "\n").collect();
-         let _ = write_whole(&dir.join("quarantine"), list.as_bytes());
-         let _ = fs::remove_file(dir.join("current"));
--        log::warn!(target: "reims_vgpu::graphics", "precompile: entry {} ended the host, quarantined", hex(&hash));
-+        eprintln!(
-+            "reims-vgpu: precompile: entry {} ended the host, quarantined",
-+            hex(&hash)
-+        );
-     }
-     let index = Arc::new(Mutex::new(Index {
+@@ -261,7 +338,8 @@ fn open(dir: PathBuf) -> Option<Store> {
          seen: HashSet::new(),
          blobs: names(&dir.join("blobs")),
      }));
@@ -1086,14 +1068,14 @@ index 6df4b8c..b4a0fac 100644
      let (at, writer_index) = (dir.clone(), Arc::clone(&index));
      std::thread::Builder::new()
          .name("reims-vgpu.precompile-w".into())
-@@ -170,20 +251,118 @@ fn open(dir: PathBuf) -> Option<Store> {
-         quarantined,
+@@ -274,20 +352,118 @@ fn open(dir: PathBuf) -> Option<Store> {
+         marker_stays,
          index,
          writes,
 +        queue_budget,
      })
  }
- 
+
 +impl Store {
 +    fn queue_blob(&self, key: LibraryKey, bytes: &[u8]) -> Result<(), QueueError> {
 +        if lock(&self.index).blobs.contains(&key) {
@@ -1118,7 +1100,7 @@ index 6df4b8c..b4a0fac 100644
 +        libraries: &[(u32, LibraryKey)],
 +    ) -> Result<(), QueueError> {
 +        let hash = pipeline_form_hash(form, libraries);
-+        if self.quarantined.contains(&hash) || lock(&self.index).seen.contains(&hash) {
++        if self.quarantine.holds(&hash, libraries) || lock(&self.index).seen.contains(&hash) {
 +            return Ok(());
 +        }
 +        let (capacity, charge) =
@@ -1207,7 +1189,7 @@ index 6df4b8c..b4a0fac 100644
          match write {
              Write::Blob(key, bytes) => {
                  let path = dir.join("blobs").join(hex(&key));
-@@ -214,8 +393,8 @@ fn write_all(
+@@ -318,8 +494,8 @@ fn write_all(
                      }
                  }
              }
@@ -1217,16 +1199,16 @@ index 6df4b8c..b4a0fac 100644
          if total > limits.cap {
              total = prune_here(index);
          }
-@@ -225,48 +404,211 @@ fn write_all(
- /// Keeps the bytes of the library made under `key`, once.
- pub(crate) fn note_library(key: LibraryKey, bytes: &[u8]) {
-     let Some(store) = store() else { return };
+@@ -332,49 +508,211 @@ pub(crate) fn note_library(key: LibraryKey, bytes: &[u8]) {
+     if store.quarantine.libraries.contains(&key) {
+         return;
+     }
 -    if lock(&store.index).blobs.insert(key) {
 -        let _ = store.writes.send(Write::Blob(key, bytes.to_vec()));
 -    }
 +    let _ = store.queue_blob(key, bytes);
  }
- 
+
  /// Keeps a create's form and libraries ([`super::decode::precompile_form`]).
  pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
      let Some(store) = store() else { return };
@@ -1247,17 +1229,22 @@ index 6df4b8c..b4a0fac 100644
 +    let deadline_ns = std::env::var(WARMUP_DEADLINE_ENV).ok()?.parse().ok()?;
 +    if id.len() != 40 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
 +        return None;
-+    }
+     }
+-    let hash: Hash = Sha256::digest(&bytes).into();
+-    if store.quarantine.holds(&hash, libraries) {
+-        return;
 +    let store = store()?;
 +    if !pending_request(&store.dir, &id) {
 +        return None;
-+    }
+     }
+-    if !lock(&store.index).seen.insert(hash) {
+-        return;
 +    let unavailable = || HotSelection { partial: true, ..HotSelection::default() };
-+    let selection = if monotonic_ns() >= deadline_ns {
++    let selection = if store.marker_stays || monotonic_ns() >= deadline_ns {
 +        unavailable()
 +    } else {
 +        match read_small_file(&store.dir.join("hot.list"), HOT_LIST_MAX_BYTES) {
-+            Ok(list) => load_hot_entries(&store.dir, &store.quarantined, &list, deadline_ns, monotonic_ns)
++            Ok(list) => load_hot_entries(&store.dir, &store.quarantine.entries, &list, deadline_ns, monotonic_ns)
 +                .unwrap_or_else(|| {
 +                    eprintln!("reims-vgpu: precompile request {id}: invalid hot.list");
 +                    unavailable()
@@ -1301,10 +1288,7 @@ index 6df4b8c..b4a0fac 100644
 +    file.take(cap + 1).read_to_end(&mut bytes)?;
 +    if bytes.len() as u64 > cap {
 +        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized warmup file"));
-     }
--    let hash: Hash = Sha256::digest(&bytes).into();
--    if store.quarantined.contains(&hash) {
--        return;
++    }
 +    Ok(bytes)
 +}
 +
@@ -1359,9 +1343,7 @@ index 6df4b8c..b4a0fac 100644
 +            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 +    {
 +        return None;
-     }
--    if !lock(&store.index).seen.insert(hash) {
--        return;
++    }
 +    unhex(line)
 +}
 +
@@ -1375,17 +1357,9 @@ index 6df4b8c..b4a0fac 100644
 +fn emit_trace(enabled: bool, emit: impl FnOnce()) {
 +    if enabled {
 +        emit();
-     }
--    let ms = store.started.elapsed().as_millis() as u64;
--    bytes.extend_from_slice(&ms.to_le_bytes());
--    let keys = libraries.iter().map(|(_, key)| *key).collect();
--    let _ = store.writes.send(Write::Entry { hash, bytes, keys });
- }
- 
--/// Every entry kept, the first seen first.
--pub(crate) fn entries() -> Vec<Entry> {
--    let Some(store) = store() else {
--        return Vec::new();
++    }
++}
++
 +pub(crate) fn trace_pipeline(
 +    hash: &Hash,
 +    context: u32,
@@ -1417,9 +1391,18 @@ index 6df4b8c..b4a0fac 100644
 +            line.push('\n');
 +            let _ = write_whole(&store.dir.join(format!("progress.{id}")), line.as_bytes());
 +        }
-+    }
-+}
-+
+     }
+-    let ms = store.started.elapsed().as_millis() as u64;
+-    bytes.extend_from_slice(&ms.to_le_bytes());
+-    let keys = libraries.iter().map(|(_, key)| *key).collect();
+-    let _ = store.writes.send(Write::Entry { hash, bytes, keys });
+ }
+
+-/// Every entry kept, the first seen first; none where the marker of a host that ended is still
+-/// there, as nothing is made then ([`making`]) and there is no use in reading them.
+-pub(crate) fn entries() -> Vec<Entry> {
+-    let Some(store) = store().filter(|s| !s.marker_stays) else {
+-        return Vec::new();
 +pub(crate) fn journal_contains(hash: &Hash) -> Option<bool> {
 +    let store = store()?;
 +    journal_entry_present(&entry_path(&store.dir, hash))
@@ -1441,8 +1424,8 @@ index 6df4b8c..b4a0fac 100644
      };
 -    let mut out: Vec<Entry> = names(&store.dir.join("entries"))
 -        .into_iter()
--        .filter(|h| !store.quarantined.contains(h))
 -        .filter_map(|h| parse(h, &fs::read(entry_path(&store.dir, &h)).ok()?))
+-        .filter(|e| !store.quarantine.holds(&e.hash, &e.libraries))
 -        .collect();
 -    out.sort_by_key(|e| e.first_seen);
 -    out
@@ -1458,28 +1441,30 @@ index 6df4b8c..b4a0fac 100644
 +pub(crate) fn monotonic_ns() -> u64 {
 +    u64::MAX
  }
- 
+
  fn parse(hash: Hash, bytes: &[u8]) -> Option<Entry> {
-@@ -297,8 +639,13 @@ fn parse(hash: Hash, bytes: &[u8]) -> Option<Entry> {
+@@ -405,8 +743,15 @@ fn parse(hash: Hash, bytes: &[u8]) -> Option<Entry> {
      })
  }
- 
+
 -pub(crate) fn blob(key: &LibraryKey) -> Option<Vec<u8>> {
 -    fs::read(store()?.dir.join("blobs").join(hex(key))).ok()
 +pub(crate) fn blob(key: &LibraryKey) -> Option<super::decode::JournalLibrary> {
-+    checked_blob(&store()?.dir, key)
++    let store = store()?;
++    if store.quarantine.libraries.contains(key) { return None; }
++    checked_blob(&store.dir, key)
 +}
 +
 +fn checked_blob(dir: &Path, key: &LibraryKey) -> Option<super::decode::JournalLibrary> {
 +    let bytes = read_warmup_file(&dir.join("blobs").join(hex(key)), CAP_BYTES).ok()?;
 +    super::decode::JournalLibrary::checked(*key, bytes)
  }
- 
- /// Marks `hash` as being made, or nothing (`None`) as being made.
-@@ -311,37 +658,6 @@ pub(crate) fn making(hash: Option<&Hash>) {
-     };
+
+ /// Marks entry `hash` as being made, or for it library `library`. False where the marker could not
+@@ -422,37 +767,6 @@ pub(crate) fn made() {
+     }
  }
- 
+
 -pub(crate) fn remove(hash: &Hash) {
 -    if let Some(store) = store() {
 -        remove_entry(&store.dir, &store.index, hash);
@@ -1514,7 +1499,7 @@ index 6df4b8c..b4a0fac 100644
  /// Removes blobs no entry names that were not used for a week. Then, while the directory holds
  /// more than `limits.cap` ([`CAP_BYTES`]), down to `limits.keep` ([`KEEP_BYTES`]): the other
  /// blobs no entry names, the oldest first, but for the youngest of those younger than
-@@ -503,6 +819,140 @@ mod tests {
+@@ -614,6 +928,140 @@ mod tests {
          bytes[9] ^= 1;
          assert!(parse(hash, &bytes).is_none());
      }
@@ -1652,10 +1637,10 @@ index 6df4b8c..b4a0fac 100644
 +        emit_trace(false, || wrote = true);
 +        assert!(!wrote);
 +    }
- 
+
      /// A fresh directory with `entries` and `blobs`, removed by the caller.
      fn scratch(name: &str) -> PathBuf {
-@@ -550,14 +1000,31 @@ mod tests {
+@@ -661,14 +1109,31 @@ mod tests {
          limits: Limits,
      ) -> (
          Arc<Mutex<Index>>,
@@ -1687,9 +1672,9 @@ index 6df4b8c..b4a0fac 100644
 +            })
 +            .unwrap();
      }
- 
+
      #[test]
-@@ -568,15 +1035,25 @@ mod tests {
+@@ -679,15 +1144,25 @@ mod tests {
              keep: 12 << 10,
              in_flight: 1 << 10,
          };
@@ -1718,7 +1703,7 @@ index 6df4b8c..b4a0fac 100644
          }
          drop(writes);
          thread.join().unwrap();
-@@ -653,7 +1130,7 @@ mod tests {
+@@ -764,7 +1239,7 @@ mod tests {
              keep: 1 << 19,
              in_flight: 1 << 16,
          };
@@ -1727,7 +1712,7 @@ index 6df4b8c..b4a0fac 100644
          let (hash, bytes) = entry_bytes(&[2; 40], &[(24, key)]);
          let (lost, lost_bytes) = entry_bytes(&[4; 40], &[(24, [9; 32])]);
          {
-@@ -670,17 +1147,25 @@ mod tests {
+@@ -781,17 +1256,25 @@ mod tests {
              bytes: bytes.clone(),
              keys: keys.clone(),
          };
@@ -1758,10 +1743,10 @@ index 6df4b8c..b4a0fac 100644
          drop(writes);
          thread.join().unwrap();
          assert_eq!(fs::read(entry_path(&dir, &hash)).unwrap(), bytes);
-@@ -699,8 +1184,157 @@ mod tests {
+@@ -810,6 +1293,139 @@ mod tests {
          assert_eq!(unhex("xyz"), None);
      }
- 
+
 +    fn recording_store(
 +        dir: &Path,
 +        limit: usize,
@@ -1775,7 +1760,8 @@ index 6df4b8c..b4a0fac 100644
 +            Store {
 +                dir: dir.to_path_buf(),
 +                started: Instant::now(),
-+                quarantined: HashSet::new(),
++                quarantine: Quarantine::default(),
++                marker_stays: false,
 +                index,
 +                writes,
 +                queue_budget: Arc::new(QueueBudget::new(limit)),
@@ -1897,6 +1883,8 @@ index 6df4b8c..b4a0fac 100644
      #[test]
      fn the_replay_context_is_the_last_one() {
          assert_eq!(CONTEXT, 0x00ff_ffff);
+@@ -903,3 +1519,20 @@ mod tests {
+         let _ = fs::remove_dir_all(&dir);
      }
  }
 +
@@ -1917,13 +1905,13 @@ index 6df4b8c..b4a0fac 100644
 +    }
 +}
 diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
-index ebb87fd..f268f6d 100644
+index c41811ffefbb59ac8c189165c41118ef4bb21c38..6d0bdb9156bc9f2c220b3fde8922246d3623c194 100644
 --- a/crates/reims-vgpu/src/graphics/tests.rs
 +++ b/crates/reims-vgpu/src/graphics/tests.rs
-@@ -27,6 +27,206 @@ mod settle;
+@@ -33,6 +33,206 @@ mod settle;
  mod stage;
  mod trail;
- 
+
 +#[test]
 +fn precompile_wait_stops_while_the_pool_stays_busy_until_deadline() {
 +    let now = std::cell::Cell::new(10);
@@ -2127,6 +2115,3 @@ index ebb87fd..f268f6d 100644
  /// A graphics device on the testkit's platform, with no window, raising through `raised`.
  fn headless(raised: &Arc<AtomicU32>) -> GraphicsDevice<FakePlatform> {
      let raised = Arc::clone(raised);
--- 
-2.56.1
-

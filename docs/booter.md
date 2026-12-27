@@ -68,6 +68,8 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | Input | Default | What |
 | --- | --- | --- |
 | `--image DIR` | required | the image set (`docs/image-format.md`) |
+| `display-resolution=auto` in iKernel | profile | The S25 Ultra selects a 1179×2556 logical iOS canvas. Use `native` for its physical panel geometry. S24 Ultra keeps native geometry and Mi A3 keeps its single 720×1560 @2 setting. |
+| `--set native-cellular-apn=APN` | unset | Fallback for an eligible native modem session with no attach APN. The switch catalog and xnuhost enforce the same limit of 100 bytes total and 63 bytes per dot-separated ASCII label. Internal hyphens are allowed. |
 | `--kernel FILE` | `DIR/kernel.kc`, else `DIR/kernel.macho` | the kernel collection: `MH_FILESET`, or an `MH_EXECUTE` kernel |
 | `FILE.trustcache`, `.vroot`, `.gpuaddon`, `.ramdisk`, `.adt` | optional | DarwinBoot's sidecars beside the kernel, same formats and checks. `.gpuaddon` is the boot addon the kernel writes into the Data store: the Metal plug-in (`addons/`) and, since hosted 0090, the capture plug-in (`camera/`); `oneios-tool ios addon` makes it, `phone addon` stages it (the manifest need not list it). Without one, the runtime's `kernel/<build>/gpuaddon` or `kernel/gpuaddon` with its `.cdhashes` (in the 24B156-default release layout: `kernel/gpuaddon` for 24B156 and `kernel/24A446/gpuaddon` for 24A446; older releases used the reverse layout), when its plug-ins' `oneios-target` names the set's build (`addon.rs`; its CDHashes join the trust caches sidecar; issue #86) |
 | `DIR/identity.adt` | optional | the device's own decoded device tree: model, target-type, board name and `/product` are taken from it. Without it the root has model iPhone18,2 and target-type V54 (since fix-ios-compressor: iOS names its jetsam properties by it, section 2.2). No script writes one (2026-11-13: `scripts/image/build.sh` does not, and the PC's set `out/image-pc/24A446` has none), so `/product` is only `product-name`, `artwork-scale-factor` and `model`: none of the iPhone's own `/product` (`artwork-display-gamut P3`, `oled-display`, `graphics-featureset-class APPLE10`, `ui-background-quality 100`, ...), which MobileGestalt answers from. Since 2026-11-22 (fix-artwork-traits) the no-identity `/product` also has the artwork and GPU feature-set values CoreUI needs (`artwork-device-idiom` phone, `artwork-device-subtype` 2868, `artwork-display-gamut` sRGB, `artwork-dynamic-displaymode` 0, `graphics-featureset-class` APPLE10 and its fallbacks without APPLE2 and MTL2,2 when xnuhost's `astc=0`, with them at its default `astc=1` since 2026-11-25 (`Machine::astc`, `set_featuresets`; MobileGestalt then answers DeviceSupportsASTC); [userland.md](userland.md) "The artwork answers"). `--set identity=out/kernel-inputs/24B156/devicetree.bin` (the matching build's decoded tree as it is) gives them for one run (`kernel/patches/oneios-hosted/display/README.md`, "What iOS reads about the panel") |
@@ -2432,9 +2434,13 @@ diagonally. If the opened card has no usable
 connector, its one error line is `display: no connected KMS connector on
 <card> (driver <name>, N connector(s): <id> <type>-<n> <reason> (<modes> modes), ...)`, or `0 connectors: a GPU-only
 card`.
-The switch prints `Host profile: host-info: ...` during preflight, selects DRM takeover, runs a read-only
-`ikernel-gpuhost --check-metal` preflight probe BEFORE stopping Android (refusing GPUs below the Vulkan 1.3 /
-`metal2vulkan` floor such as Mali-G52/G57/G68 while One UI is still running), records `control/base/require-metal`,
+The switch prints `Host profile: host-info: ...` during preflight and selects DRM takeover.
+For automatic profiles it checks known unsupported models and codenames, then runs
+`ikernel-gpuhost --check-metal` for other devices while Android is still running. A known incompatibility
+or a failed probe with a specific hardware Metal requirement missing produces
+`PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED`. The switch checks the driver output before truncating it
+for OneOS. A timeout or a generic Reims initialization error also stops the switch, with its own diagnostic.
+On success, the switch records `control/base/require-metal`
 and passes `ONEIOS_REQUIRE_METAL=1` into xnuhost and the GPU host. If `xnuhost.conf` sets `host-device=none` while an
 automatic launch is requested, the switch refuses with an explicit message pointing to `host-device=none`.
 `ikernel_host::run::main` logs the `host:` line on every iKernel session, and `oneios-tool log summary` prints it
@@ -2802,6 +2808,16 @@ One UI. A hosted image is unnecessary for this engine. See [Gunyah setup](gunyah
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+The [native GNSS link](hardware.md#native-gnss-availability) retires pending
+fixes when its last reader disconnects or the HAL dies. The next reader
+starts a fresh session. The OGNS accuracy hint is independent of interval.
+The HAL receives the strongest setting among live readers.
+
+For a Galaxy S25 FE iOS session the host requests the [SpringBoard startup guard](native-runtime.md#s25-fe-springboard-startup).
+iKernel limits it to the initial SpringBoard on 24C69 and claims it only when the helper is present.
+Adding `oneios-s25-fe-boot-guard=0` to the guest boot arguments disables it. Existing BackBoard recovery,
+the return guard and the 55 °C battery limit are unchanged.
+
 With the rootless bootstrap enabled, xnuhost maintains the package app mounts for the current takeover.
 A guest root process can send a single bundle basename through `/dev/oneios-appmount`. xnuhost opens
 the bundle under the pinned package directory and mounts it read-only at the corresponding
@@ -2911,6 +2927,23 @@ image and session state. A matching existing V54 installation gets its bundled g
 update through the same path before takeover. The normal return path and hosted
 switches are unchanged.
 
+An installed iPhone18,2 root can start without a hosted image. This requires
+`engine=ikernel`, the default `/data/ikernel-root`, and **all four** hosted entries
+absent from the stage (`image/`, `image.conf`, `image.ids`, `image.sha256`). A
+partial set still goes through hosted verification. The switch checks ownership,
+the APFS signature on `disks/disk0s1` and both volume markers. It takes the iOS
+version from the installed build confirmed by `update-v54 --check` (27.2.1 for
+`24B156`, 27.3 for `24C69`). The loader check in `prepare-v54 --check` must also
+pass. Only a guest update or storage refresh may run before a fresh preflight.
+
+The session still passes `--image /data/image` to xnuhost. The mount step skips
+the absent directory. In iKernel mode xnuhost uses the parent path to find
+`/data/config/xnuhost.conf` and the installed root. Scratch stays under
+`/data/data/ikernel-scratch`. The switch creates no replacement image and
+does not erase the root, disks or scratch. Restore a complete image for hosted
+XNU or a new installation. Host fixtures covered both builds and config lookup.
+No phone boot was run for this change.
+
 The native iPhone runtime serves positional file I/O for the MediaToolbox disk cache.
 Each participating process starts one file worker on first use. It parks when there
 is no work. Overlapping Mach receive watches keep distinct registrations, so deleting
@@ -2942,7 +2975,7 @@ given; `display=shm` is refused).
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
-| `ikernel-log` | empty | ikernel's own `--log` mask |
+| `ikernel-log` | empty | ikernel's own `--log` mask; `mach` and `launch` enable Mach IPC and process-launch traces |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
 | `ikernel-os` | `auto` | `auto\|ios\|macos`: guest OS selection for `ikernel-root` (`auto` checks `SystemVersion.plist` for `macOS` or `Caches/idroid/identity` for `machine=Mac`; see [macos-ikernel.md](macos-ikernel.md), host-tested only) |
 | `ikernel-panel` | `auto` | optional guest desktop resolution override `WxH` (`320..=7680` x `240..=4320`, or `auto`); on macOS over portrait S24 Ultra `1440x3120`, `auto` rotates 270 degrees to `2560x1182@416` |
@@ -2954,6 +2987,10 @@ passes through to the helper for sender-timed HEVC. A word of `4294967295`
 still selects the backend default. Stage the guest, xnuhost and encoder
 from the same runtime. Host-tested only, phone not booted.
 
+Set `ikernel-log=mach,launch` in the session configuration to enable both traces on the next boot.
+`mach` records Mach messages and port ownership with a shared limit of 24,000 entries. `launch` records
+image entry and process spawn. Both are off by default and respect `--only` when supplied.
+
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
 S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu | --gpu-engine nativemetal] [--log M] /sbin/launchd`; no RAM size, CPU set
 or GPU level. The start line `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off
@@ -2963,7 +3000,14 @@ skips `ikernel-gpuhost`, and passes `--gpu-engine nativemetal` plus `--guest-env
 ikernel logs `ikernel: gpu engine nativemetal ready (...)`, moving its internal `surface_ram` memfd and
 `/dev/kgsl-3d0` / `/dev/udmabuf` descriptors above the `POSIX_SPAWN_CLOEXEC_DEFAULT` `0..1024` sweep (`>= 2000`)
 so child processes such as `backboardd` keep access to the shared IOSurface pool across `posix_spawn` (#567,
-#571, host-tested only). On unsupported GPUs or when the guest bundle is missing,
+#571, host-tested only).
+
+With NativeMetal active, iKernel reports `oneios-bl-sync=1` through `kern.bootargs` only to iOS
+`backboardd`. This keeps the shared plug-in's hosted brightness override out of
+[CoreBrightness display discovery](../drivers/brightness/README.md#native-ikernel-display-discovery).
+Updating `bin/ikernel` is sufficient. No guest image, plug-in or configuration change is needed.
+
+On unsupported GPUs or when the guest bundle is missing,
 xnuhost logs `ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims` and starts the
 default Reims path. Under Reims, Adreno (`KgslAdreno`) and Samsung Xclipse (`DrmAmdgpu` / `sgpu`) hosts use the
 full Vulkan floor with GPU-composited `backboardd` and standard `DRM_FORMAT_XRGB8888` `IDFB` conversion; only
@@ -3113,6 +3157,14 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   off/on. Older hosts leave the word zero. The worker performs the matching
   radio operations in order. If a power change fails it reconciles the
   visible switch unless a newer request supersedes it.
+  The [native scan protocol](port-handoff/wifi-autojoin.md#s26-ultra-on-24c69)
+  carries up to 2,048 bytes of complete information elements per network. Each
+  page still fits one 32 KiB control packet. The first successful BSD scan
+  copy per process logs its size without network names or addresses.
+  The control socket preserves the original SSID bytes through DHCP. In the
+  `uplink.state` fallback, letters, numbers, spaces, dots, hyphens and underscores
+  can appear directly in `wifi_ssid`. Other names use `wifi_ssid_hex` with two
+  hex digits per byte, up to 32 bytes. The uplink summary logs only the SSID length.
   A private eventfd interrupts the worker's DHCP receive wait on leave,
   power-off, replacement join, loss of the selected link or teardown.
   This covers discovery, renewal and rebinding. The next association
@@ -3169,13 +3221,13 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
 - At `ikernel: audio link on ADDR`, xnuhost reads the `IDAU` format and waits for a complete frame before
   starting AAudio output. Native 48 kHz stereo S16 requests PCM passthrough in `AU_START.reserved`.
   The audio thread can wait up to 20 ms for a whole packet on a busy helper socket. Mono is doubled.
-  Unsupported formats are drained. The separate `IDVL` volume still scales samples below unity.
-  The [iKernel takeover speaker handoff](hardware.md#ikernel-takeover-speaker-handoff) sends unscaled stereo
-  with its exact IDVL level in AU_NATIVE_LEVEL_PCM. The helper selects hardware steps or software, never both.
-  Deploy the switch script, display dex, xnuhost and audio helper together. Old helpers drop this packet.
-  The native speaker writer can start while the helper reads the Android volume index.
-  A new START preserves pending MMAP recovery. See [Boot 46 audio](port-handoff/boot46-pcm.md).
-  Update `bin/oneios-audio` together with xnuhost. See [audio validation](hardware.md#6-audio).
+  Unsupported formats are drained. The [takeover speaker handoff](hardware.md#ikernel-takeover-speaker-handoff)
+  sends unscaled stereo with the exact `IDVL` level in `AU_NATIVE_LEVEL_PCM`. The helper applies that gain
+  once. For ordinary `AU_PCM`, xnuhost has already scaled the samples.
+  A [broken speaker socket](hardware.md#recovering-a-disconnected-native-speaker) can be replaced while
+  the guest keeps the same `IDAU` connection. Each replacement gets START and the rejected packet.
+  A busy socket keeps its helper. Bridge shutdown retires the speaker so late PCM cannot restart it.
+  Deploy matching switch script, display dex, `bin/xnuhost` and `bin/oneios-audio` for the handoff.
 - The microphone (`mic_link.rs`, 2026-12-18): with the device readers, before ikernel starts, xnuhost makes
   `mic-pcm.fifo` and `mic-demand.fifo` (0600) beside `ikernel-root`; ikernel gives them to audiomxd as
   `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand`. The worker discards stale FIFO
@@ -3410,6 +3462,31 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.
 
+### Native iKernel VPN shutdown
+
+After the supervisor reaps the guest, it checks both IP families for orphan
+VPN rules. A rule must carry Linux's `FIB_RULE_OIF_DETACHED` flag and match
+the private protocol, priority, interface name and per-unit table. Live
+interfaces and rules with additional selectors stay untouched.
+
+### Native iKernel extended attributes
+
+The native filesystem stores guest extended attributes in Linux's `user.*` namespace.
+`listxattr` and `flistxattr` return the guest names without that prefix and omit
+iKernel's private ownership, mode and document metadata. The path form honors
+`XATTR_NOFOLLOW`. A zero-sized buffer requests the required length, and a short
+buffer returns `ERANGE`.
+
+Happ stores subscription attributes on its subscription directory. Returning an
+empty attribute list prevented the app from reading them after a successful
+download. The regression test `path::tests::extended_attribute_lists_expose_only_guest_names`
+checks path and descriptor queries, buffer errors and private attribute filtering.
+
+On the Galaxy S25 Ultra (SM-S938B), the test passed on Android and the rebuilt
+iKernel exposed `Subscription.Attributes` in the guest. Happ displayed the
+subscription and its refresh logged HTTP 200, 12 servers and `UPDATED subscription`.
+The VPN tunnel itself was not tested.
+
 ### Native iKernel modem bridge
 
 In Takeover, a guest power-on request starts QMUX1 discovery on the modem worker. The link comes
@@ -3462,6 +3539,9 @@ on a 3× lens starts at 5/3 digital zoom. A 3× request on a phone with
 wide and 5× starts on wide. Switching back resets the crop even if both
 requests use the same physical camera. The backend limits zoom to its
 supported range. Digital zoom cannot add a missing ultrawide field of view.
+Restarting the same lens replays its calibrated zoom before autofocus.
+Consecutive zoom commands share one pending ratio. Shutters, lens switches
+and other commands first flush that ratio.
 
 The helper groups telephotos into two roles by 35 mm equivalent focal
 length. The native link compares each telephoto's equivalent focal length
@@ -3608,10 +3688,10 @@ waits for an A/B boot: none of them was booted on a phone yet. xnuhost passes th
 | `qos-policy` | A thread's nice follows the QoS it sets on itself, the override its work item carries, and the background, realtime and fixed-priority policies set on it, inside the program's tier (`nice -8` at best). Without it only a QoS set on itself counts | #3177 |
 | `compass-motion` | iOS finds the two compass motion services its maps and Compass app take a heading from. iKernel adds them to the registry it loads, so no new image is needed. Without it only the raw magnetometer is there | #3721 |
 | `soft-pacga` | On a phone whose cores have no PACGA, or disagree on it (two children ask every core before the first program), the shared cache's 732 PACGA become branches to stubs that compute the code with a key of iKernel's. Nothing changes on other phones. Without it a missing PACGA is answered trap by trap, and disagreeing cores are left to the processor | #3441, #3768 |
-| `home-cores` | From a touch until the compositor begins its next frame, 80 ms at most, the main thread of SpringBoard runs on the faster of the cores it may use. It stays inside the cpuset and the frequency limits of the moment, and gets its own cores back after. Nothing changes on a phone whose clusters are equally fast | #3668 |
+| `home-cores` | From a touch until the compositor begins its next frame, 80 ms at most, the main thread of SpringBoard runs on the faster of the cores it may use. It stays inside the cpuset and the frequency limits of the moment, and gets its own cores back after. Nothing changes on a phone whose clusters are equally fast. A foreground iOS app can also use its permitted fast cores during cold launch for at most 1.5 s. Explicit per-program affinity takes priority | #3668, #5192 |
 | `tsd-reads` | The shared cache's reads of the thread pointer take it from iKernel's own thread record through a stub, not from x18, which some callers use as a scratch register. Which instructions are reads is in `idroid-tsd-ADDRESS` beside the cache, written by `oneios-fwprep` when it prepares the cache; a root installed before has no index, and there libSystem and the Objective-C runtime are searched instead | #3605 |
 | `export-remap` | Memory that `mach_vm_remap` gives a second address moves into a file that a memory entry can name later. Without it such memory stays in a memory file of the process, and an entry made of it separates the two addresses | #2977 |
-| `frame-hint` | Performance hint sessions for the GPU host's and iOS's frame threads (compositor render/swap threads, SpringBoard and app main threads) against three quarters of the refresh period, via Android's `performance_hint` service or directly through the vendor's `IPower/default` HAL when `system_server` is stopped. Sessions close on `SIGHUP` when return to One UI starts and on `SIGTERM`. Without it `xnuhost` passes `--no-frame-hint` to `ikernel-gpuhost` and iKernel sends no `FRAME_THREAD` | #3081, #3623 |
+| `frame-hint` | Performance hint sessions for the GPU host's and iOS's frame threads (compositor render/swap threads, SpringBoard and app main threads) against three quarters of the refresh period, via Android's `performance_hint` service or directly through the vendor's `IPower/default` HAL when `system_server` is stopped. Sessions close on `SIGHUP` when return to One UI starts and on `SIGTERM`. Without it `xnuhost` passes `--no-frame-hint` to `ikernel-gpuhost` and iKernel sends no `FRAME_THREAD`. A verified foreground app can request headroom before its first frame | #3081, #3623, #5192 |
 | `guest-oom-first` | ikernel, and so every iOS process, starts at `oom_score_adj` 800 (only ever raised); the GPU host and xnuhost keep the session's 500. When the host runs out of memory the kernel's OOM killer takes an iOS process (survived as a jetsam kill) before the GPU host, whose end ends the session (S23 Ultra, #527, #531, #551). Host-tested only | OneiOS |
 
 During continuous contact with a confirmed interactive GPU floor, the

@@ -7,6 +7,9 @@ use core::ffi::{c_char, c_int, c_ulonglong, c_void, CStr};
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::fs::File;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::FileExt;
 
 use crate::global::{cbuf, copy_cstr, Global};
 use crate::signals::ThreadHost;
@@ -16,6 +19,7 @@ use crate::{darwin, gpu, identity, macho, pacga, path, trap, vm};
 pub(crate) mod airplay;
 pub(crate) mod preflight;
 pub(crate) mod radio;
+pub(crate) mod readahead;
 pub(crate) mod tsd;
 
 #[repr(C)]
@@ -107,6 +111,22 @@ impl CacheMapping {
             init_prot: rd_u32(&m[28..]),
         }
     }
+
+    // The preflight and the actual mmap must accept the same file ranges.
+    // Mapping past EOF can succeed but fault later when dyld touches the page.
+    fn valid(&self, len: u64) -> bool {
+        self.size != 0
+            && vm::range_in_guest(self.addr, self.size)
+            && (self.addr | self.file_off).is_multiple_of(vm::host_page())
+            && self.file_off <= len
+            && self.size <= len - self.file_off
+    }
+}
+
+fn cache_mapping_table(header: &[u8; kCacheHeaderSize], len: u64) -> Option<(u64, u64)> {
+    let offset = u64::from(rd_u32(&header[0x10..]));
+    let count = u64::from(rd_u32(&header[0x14..]));
+    (offset >= 0x18 && count != 0 && count <= len.checked_sub(offset)? / 32).then_some((offset, count))
 }
 
 // Pre-parsed shared cache layout captured during the first full map_shared_cache() and
@@ -153,21 +173,23 @@ static g_cache_guest_path: Global<[u8; 320]> = Global::new([0; 320]);
 const kCacheFile: &CStr = c"dyld_shared_cache_arm64e";
 const kCacheHeaderSize: usize = 0x200;
 
-// The cache's main file as the guest names it: in g_cache_dir, wherever that is.
-fn cache_guest_path() -> &'static CStr {
-    // SAFETY: called during single-threaded exec/loader setup, matching C++'s static buffer.
-    unsafe {
-        let p = &mut *g_cache_guest_path.get();
-        let dir = &*g_cache_dir.get();
-        libc::snprintf(
-            p.as_mut_ptr().cast(),
-            p.len(),
-            c"%s/%s".as_ptr(),
-            dir.as_ptr().cast::<c_char>(),
-            kCacheFile.as_ptr(),
-        );
-        cbuf(p)
+// The guest resolver already checks main files and subcaches. The path dyld
+// sees and the optional restore list must never name a truncated prefix either.
+fn cache_path(out: &mut [u8], dir: &CStr, name: &CStr) -> bool {
+    let dir = dir.to_bytes();
+    let name = name.to_bytes_with_nul();
+    if dir.len() >= out.len() || name.len() > out.len() - dir.len() - 1 {
+        return false;
     }
+    out[..dir.len()].copy_from_slice(dir);
+    out[dir.len()] = b'/';
+    out[dir.len() + 1..][..name.len()].copy_from_slice(name);
+    true
+}
+
+fn cache_guest_path() -> &'static CStr {
+    // SAFETY: set together with g_cache_dir during single-threaded cache setup.
+    cbuf(unsafe { &*g_cache_guest_path.get() })
 }
 
 static g_wr_files: Global<[[u8; path::kMax]; kMaxWrFiles]> = Global::new([[0; path::kMax]; kMaxWrFiles]);
@@ -284,23 +306,29 @@ fn to_host_prot(p: u32) -> c_int {
     r
 }
 
-fn map_cache_file(host_path: &CStr, first: bool) {
+fn map_cache_file(host_path: &CStr, first: bool, readable: &mut Vec<vm::Range>) {
     // SAFETY: host_path is a valid NUL-terminated path.
     let fd = unsafe { libc::open(host_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
         fatal!("open %s: %s", host_path.as_ptr(), errstr());
     }
+    // SAFETY: open returned a fresh descriptor, now owned only by file.
+    let file = unsafe { File::from_raw_fd(fd) };
+    // SAFETY: fstat initializes the plain stat buffer on success.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_size < 0 {
+        fatal!("cannot stat cache %s", host_path.as_ptr());
+    }
+    let len = st.st_size as u64;
     let mut hdr = [0u8; kCacheHeaderSize];
-    // SAFETY: reads 0x200 bytes from open fd into hdr.
-    let n = unsafe { libc::pread(fd, hdr.as_mut_ptr().cast(), hdr.len(), 0) };
-    if n != hdr.len() as isize || &hdr[..7] != b"dyld_v1" {
-        // SAFETY: closes fd owned by this function.
-        unsafe { libc::close(fd) };
+    // FileExt::read_exact_at completes short reads and retries EINTR.
+    if len < hdr.len() as u64 || file.read_exact_at(&mut hdr, 0).is_err() || &hdr[..7] != b"dyld_v1" {
         return;
     }
     let mut wr_file_idx: isize = -1;
-    let moff = rd_u32(&hdr[0x10..]);
-    let mcount = rd_u32(&hdr[0x14..]);
+    let Some((moff, mcount)) = cache_mapping_table(&hdr, len) else {
+        fatal!("invalid cache mapping table in %s", host_path.as_ptr());
+    };
     let bytes = host_path.to_bytes_with_nul();
     let base_name = match bytes.iter().rposition(|&b| b == b'/') {
         Some(i) => bytes[i + 1..].as_ptr().cast::<c_char>(),
@@ -308,15 +336,12 @@ fn map_cache_file(host_path: &CStr, first: bool) {
     };
     for i in 0..mcount {
         let mut m = [0u8; 32];
-        // SAFETY: reads 32-byte mapping record from open fd.
-        let rn =
-            unsafe { libc::pread(fd, m.as_mut_ptr().cast(), m.len(), (moff as u64 + i as u64 * 32) as libc::off_t) };
-        if rn != m.len() as isize {
+        if file.read_exact_at(&mut m, moff + i * 32).is_err() {
             fatal!("short read %s", host_path.as_ptr());
         }
         let cm = CacheMapping::parse(&m);
-        if !vm::range_in_guest(cm.addr, cm.size) {
-            fatal!("cache mapping %#llx outside the guest", cm.addr as c_ulonglong);
+        if !cm.valid(len) {
+            fatal!("invalid cache mapping %#llx in %s", cm.addr as c_ulonglong, host_path.as_ptr());
         }
         // __TPRO_CONST and __DATA_CONST start read-only; dyld makes them writable with
         // mprotect when it must. TPRO hardware is not there: dyld is told so (no
@@ -336,6 +361,9 @@ fn map_cache_file(host_path: &CStr, first: bool) {
             fatal!("map %s @%#llx: %s", host_path.as_ptr(), cm.addr as c_ulonglong, errstr());
         }
         vm::mark(cm.addr, cm.size, true);
+        if cm.init_prot & 1 != 0 {
+            readable.push(vm::Range { lo: cm.addr, hi: cm.addr + cm.size });
+        }
         if (cm.init_prot & 6) == 4 {
             let nexec = g_nexec_maps.load(Ordering::Relaxed);
             if nexec < kMaxExecMaps {
@@ -416,15 +444,11 @@ fn map_cache_file(host_path: &CStr, first: bool) {
             cache.size = rd_u64(&hdr[0xE8..]); // sharedRegionSize
             cache.dynamic_offset = rd_u64(&hdr[0x1F0..]);
             cache.dynamic_size = rd_u64(&hdr[0x1F8..]);
-            let mut st: libc::stat = core::mem::zeroed();
-            libc::fstat(fd, &mut st);
             // As the guest's stat reports it: dyld compares the two.
             cache.dev = u64::from(trap::volume_dev(host_path) as u32);
             cache.ino = st.st_ino as u64;
         }
     }
-    // SAFETY: closes fd owned by this function.
-    unsafe { libc::close(fd) };
 }
 
 // The cache's dynamic region: on iOS launchd's dyld builds it and the kernel copies it
@@ -539,11 +563,11 @@ fn restore_metal_compositor(ro: &[vm::Range]) {
 fn restore_replaced_words(host_dir: &CStr) {
     let mut p = [0u8; path::kMax];
     let fname = if gpu::kept_from(c"backboardd") { c"idroid-restore-apps" } else { c"idroid-restore" };
-    // SAFETY: formats NUL-terminated path into p and opens the file.
-    let fd = unsafe {
-        libc::snprintf(p.as_mut_ptr().cast(), p.len(), c"%s/%s".as_ptr(), host_dir.as_ptr(), fname.as_ptr());
-        libc::open(p.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC)
-    };
+    if !cache_path(&mut p, host_dir, fname) {
+        return;
+    }
+    // SAFETY: cache_path produced a complete NUL-terminated path.
+    let fd = unsafe { libc::open(p.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
         logf!("ikernel: no %s: the window server stays on the CPU", p.as_ptr().cast::<c_char>());
         return;
@@ -625,6 +649,18 @@ const kMrsTpidrMask: u32 = 0xFFFFFFE0;
 const kMrsTpidrEl0: u32 = 0xD53BD040; // mrs xN, tpidr_el0
 const kMovFromXzr: u32 = 0xAA1F03E0; // mov xN, xzr
 
+// Darwin's TPIDR_EL0 has a 12-bit CPU index and the cluster above it. The
+// commpage currently describes one cluster. Give each thread a stable index
+// in that cluster without querying or changing the host scheduler on reads.
+fn cpu_register(ordinal: u32, ncpu: c_int) -> u64 {
+    u64::from(ordinal % ncpu.clamp(1, 1 << 12) as u32)
+}
+
+pub(crate) fn next_cpu_register() -> u64 {
+    static ORDINAL: AtomicU32 = AtomicU32::new(0);
+    cpu_register(ORDINAL.fetch_add(1, Ordering::Relaxed), crate::bsd_sysctl::ncpu())
+}
+
 fn encode_b(from: u64, to: u64, out: &mut u32) -> bool {
     let delta = to.wrapping_sub(from) as i64;
     if (delta & 3) != 0 {
@@ -650,7 +686,10 @@ fn is_safe_svc_next(next: u32) -> bool {
 // (±120 MiB) of every address in `[lo, hi)`, skipping the main stack and heap reservations.
 // When `claim` is true, atomically marks the range used via `vm::claim_if_free`.
 fn alloc_region_near(lo: u64, hi: u64, len: u64, min_addr: u64, max_addr: u64, claim: bool) -> u64 {
-    const kMaxSpan: u64 = 0x07800000; // 120 MiB (< 128 MiB B limit)
+    alloc_in_span(lo, hi, len, min_addr, max_addr, claim, 120 << 20)
+}
+
+fn alloc_in_span(lo: u64, hi: u64, len: u64, min_addr: u64, max_addr: u64, claim: bool, span: u64) -> u64 {
     let overlaps_reserved = |a: u64, end: u64| {
         (a < kMainStackTop && end > kMainStackGuard) || (a < vm::kHeapRangeHi && end > vm::kHeapRangeLo)
     };
@@ -666,7 +705,7 @@ fn alloc_region_near(lo: u64, hi: u64, len: u64, min_addr: u64, max_addr: u64, c
         }
     };
     let up_start = vm::round_up(hi).max(min_addr);
-    let up_end = lo.saturating_add(kMaxSpan).min(max_addr);
+    let up_end = lo.saturating_add(span).min(max_addr);
     let mut a = up_start;
     while a.checked_add(len).is_some_and(|e| e <= up_end) {
         if try_take(a) {
@@ -674,7 +713,7 @@ fn alloc_region_near(lo: u64, hi: u64, len: u64, min_addr: u64, max_addr: u64, c
         }
         a += vm::kPage;
     }
-    let dn_end = hi.saturating_sub(kMaxSpan).max(min_addr);
+    let dn_end = hi.saturating_sub(span).max(min_addr);
     let dn_start = vm::round_down(lo).min(max_addr);
     if dn_start >= len.saturating_add(dn_end) {
         let mut a = dn_start - len;
@@ -799,36 +838,38 @@ fn patch_pages_words(patches: &mut [(u64, u32)]) {
     }
 }
 
-// An image of the shared cache: its Mach-O header's address and its path.
-fn cache_images() -> Vec<(u64, &'static [u8])> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ImageInfo {
-        address: u64,
-        mod_time: u64,
-        inode: u64,
-        path_offset: u32,
-        pad: u32,
-    }
-
-    // SAFETY: g_cache.base is set by map_cache_file.
-    let base = unsafe { (*g_cache.get()).base };
-    if base == 0 {
+// Image names live in the cache. Bound the table and every string before either
+// instruction scanning or the inherited launch index consumes them.
+//
+// SAFETY: ranges describe readable cache mappings that must outlive the returned names.
+unsafe fn cache_images(base: u64, ranges: &[vm::Range]) -> Vec<(u64, &[u8])> {
+    let view = |addr, limit: usize| {
+        let r = ranges.iter().find(|r| r.lo <= addr && addr < r.hi)?;
+        let len = limit.min((r.hi - addr) as usize);
+        // SAFETY: the caller owns the readable mappings, and len stops at the mapping boundary.
+        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+    };
+    let Some(header) = view(base, 0x1c8).filter(|s| s.len() == 0x1c8) else { return Vec::new() };
+    let offset = rd_u32(&header[0x1c0..]);
+    let count = rd_u32(&header[0x1c4..]) as usize;
+    if offset == 0 || count == 0 || count > 20000 {
         return Vec::new();
     }
-    // SAFETY: base + 0x1c0 is inside the mapped dyld_cache_header.
-    let images: [u32; 2] = unsafe { ptr::read_unaligned((base + 0x1c0) as *const [u32; 2]) }; // imagesOffset, imagesCount
-    if images[1] > 20000 {
+    let bytes = count * 32; // sizeof(dyld_cache_image_info)
+    let Some(table) = view(base + u64::from(offset), bytes).filter(|s| s.len() == bytes) else {
         return Vec::new();
-    }
-    let table = base + u64::from(images[0]);
-    (0..u64::from(images[1]))
-        .map(|i| {
-            // SAFETY: reads image table entry and its path from the mapped shared cache.
-            unsafe {
-                let info = ptr::read_unaligned((table + i * size_of::<ImageInfo>() as u64) as *const ImageInfo);
-                (info.address, CStr::from_ptr((base + u64::from(info.path_offset)) as *const c_char).to_bytes())
+    };
+    table
+        .chunks_exact(32)
+        .filter_map(|info| {
+            let address = rd_u64(info);
+            let offset = rd_u32(&info[24..]);
+            if offset == 0 || view(address, 32)?.len() != 32 {
+                return None;
             }
+            let raw = view(base + u64::from(offset), path::kMax)?;
+            let name = CStr::from_bytes_until_nul(raw).ok()?.to_bytes();
+            (!name.is_empty()).then_some((address, name))
         })
         .collect()
 }
@@ -892,13 +933,12 @@ fn keep_with_cache(lo: u64, len: u64) {
     }
 }
 
-// Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
-// guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
-// userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
-fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) {
+// Redirect svc in libsystem_kernel and dyld. Collect TPIDR_EL0 reads on
+// the same scan, but leave the gaps after subcaches free for reserved pools.
+fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) -> Vec<Vec<(u64, u32)>> {
     let mut word_patches: Vec<(u64, u32)> = Vec::new();
     let mut total_svc: usize = 0;
-    let mut total_tpidr: usize = 0;
+    let mut cpu_reads = Vec::new();
 
     for &(address, name) in images {
         let do_svc = name == b"/usr/lib/system/libsystem_kernel.dylib" || name == b"/usr/lib/dyld";
@@ -911,12 +951,12 @@ fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) {
         }
 
         let mut svc_sites: Vec<u64> = Vec::new();
+        let mut reads = Vec::new();
         for (saddr, words) in code_sections(address) {
             for (i, &insn) in words.iter().enumerate() {
                 let site = saddr + i as u64 * 4;
                 if (insn & kMrsTpidrMask) == kMrsTpidrEl0 {
-                    word_patches.push((site, kMovFromXzr | (insn & 31)));
-                    total_tpidr += 1;
+                    reads.push((site, insn & 31));
                 } else if do_svc && insn == kSvcInsn && words.get(i + 1).is_some_and(|&next| is_safe_svc_next(next)) {
                     // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
                     // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
@@ -932,6 +972,11 @@ fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) {
             }
         }
 
+        if !reads.is_empty() {
+            reads.sort_unstable();
+            reads.dedup();
+            cpu_reads.push(reads);
+        }
         if !svc_sites.is_empty() {
             let tramp_len = vm::round_up(0x20 + svc_sites.len() as u64 * 24);
             let tramp = alloc_trampoline_near(svc_sites[0], *svc_sites.last().unwrap() + 4, tramp_len);
@@ -949,7 +994,8 @@ fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) {
     }
 
     patch_pages_words(&mut word_patches);
-    ilog!(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
+    ilog!(kLoad, "fast-svc: patched %zu svc sites in shared cache", total_svc);
+    cpu_reads
 }
 
 // The images that have PACGA (iOS 27.2.1's: 732 of them). Not corecrypto's, which checks its own code.
@@ -1532,6 +1578,14 @@ pub fn shared_cache_dir() -> &'static CStr {
 /// Maps every subcache found in the guest directory with the cache (resolved under the
 /// root). Fatal on failure.
 pub fn map_shared_cache(guest_dir: &CStr) {
+    // SAFETY: single-threaded cache setup, before any path is published.
+    let dir = unsafe { &mut *g_cache_dir.get() };
+    if guest_dir.to_bytes().len() >= dir.len()
+        || !cache_path(unsafe { &mut *g_cache_guest_path.get() }, guest_dir, kCacheFile)
+    {
+        fatal!("cache directory too long");
+    }
+    copy_cstr(dir, guest_dir.to_bytes());
     // SAFETY: single-threaded exec/startup cache reset.
     unsafe {
         *g_nknown.get() = 0;
@@ -1541,7 +1595,6 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         *g_nro_ranges.get() = 0;
         *g_cache_ready.get() = false;
         *g_cache_overflow.get() = false;
-        copy_cstr(&mut *g_cache_dir.get(), guest_dir.to_bytes());
     }
     g_nexec_maps.store(0, Ordering::Release);
     g_corecrypto_lo.store(0, Ordering::Relaxed);
@@ -1563,7 +1616,8 @@ pub fn map_shared_cache(guest_dir: &CStr) {
     if !dir.resolve_file(kCacheFile, &mut main_path) {
         fatal!("cannot resolve %s/%s", guest_dir.as_ptr(), kCacheFile.as_ptr());
     }
-    map_cache_file(cbuf(&main_path), true);
+    let mut readable = Vec::new();
+    map_cache_file(cbuf(&main_path), true, &mut readable);
     // SAFETY: single-threaded read after map_cache_file.
     if unsafe { (*g_cache.get()).base } == 0 {
         fatal!("no shared cache at %s", main_path.as_ptr().cast::<c_char>());
@@ -1583,7 +1637,7 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         if !dir.resolve_file(d_name, &mut p) {
             fatal!("cannot resolve %s/%s", guest_dir.as_ptr(), d_name.as_ptr());
         }
-        map_cache_file(cbuf(&p), false);
+        map_cache_file(cbuf(&p), false, &mut readable);
     }
     // SAFETY: closes DIR* owned by this function.
     unsafe { libc::closedir(d) };
@@ -1602,10 +1656,10 @@ pub fn map_shared_cache(guest_dir: &CStr) {
             restore_replaced_words(host);
         }
     }
-    let images = cache_images();
-    patch_shared_cache_fast_svc(&images);
+    // SAFETY: all readable mappings are live and stable during single-threaded cache setup.
+    let images = unsafe { cache_images((*g_cache.get()).base, &readable) };
+    let cpu_reads = patch_shared_cache_fast_svc(&images);
     patch_shared_cache_pacga(&images);
-    tsd::patch_shared_cache(&images);
     make_dynamic_region(guest_dir);
     {
         let mut soft_stamp = [0u8; path::kMax];
@@ -1621,6 +1675,8 @@ pub fn map_shared_cache(guest_dir: &CStr) {
     g_corecrypto_lo.store(corecrypto.lo, Ordering::Relaxed);
     g_corecrypto_hi.store(corecrypto.hi, Ordering::Relaxed);
     reserve_pacga_regions();
+    tsd::patch_cpu_reads(&cpu_reads);
+    tsd::patch_shared_cache(&images);
     // SAFETY: single-threaded cache finalization sorts and merges RO ranges.
     let (cache, nro, nwr_maps, nwr_files) = unsafe {
         let cache = *g_cache.get();
@@ -1671,6 +1727,7 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         }
         (cache, *g_nro_ranges.get(), *g_nwr_maps.get(), *g_nwr_files.get())
     };
+    readahead::index_cache(&images);
     ilog!(
         kLoad,
         "shared cache base %#llx size %#llx dyld %#llx entry %#llx (ro %d ranges, wr %d maps/%d files)",
@@ -1689,6 +1746,7 @@ pub fn map_shared_cache(guest_dir: &CStr) {
 /// remaps the writable subcache data segments; otherwise performs a full vm::reset +
 /// map_shared_cache.
 pub fn reset_and_map_shared_cache(guest_dir: &CStr) {
+    readahead::reset_for_exec();
     // One thread now: a lock another thread held at fork is no one's.
     g_pacga_lock.store(false, Ordering::Relaxed);
     // SAFETY: single-threaded exec path reads cache reuse metadata.
@@ -1791,6 +1849,13 @@ struct LinkerIndex {
 }
 
 impl LinkerIndex {
+    fn eligible(filetype: u32, resolved_host: &CStr) -> bool {
+        // iOS loads the system linker directly. On macOS, a symlink into a writable
+        // volume must still take the full scan even when requested as /usr/lib/dyld.
+        filetype == 7
+            && (!darwin::g_macos_ssv.load(Ordering::Relaxed) || darwin::is_macos_sealed_host_path(resolved_host))
+    }
+
     fn candidates<'a>(cache: &'a std::sync::OnceLock<Self>, key: LinkerSegment, text: &[u32]) -> Option<&'a [u32]> {
         const LIMIT: usize = 16384;
         if key.len > u32::MAX as u64 || key.len / 4 != text.len() as u64 {
@@ -1834,7 +1899,8 @@ pub fn rewrite_tpidrro(addr: u64, len: u64) {
         return;
     }
     // SAFETY: caller supplies a writable code range [addr, addr + len) aligned for 32-bit ARM64 instructions.
-    rewrite_reads(unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, (len / 4) as usize) });
+    let text = unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, (len / 4) as usize) };
+    readahead::scan(addr, len, || rewrite_reads(text));
 }
 
 fn rewrite_reads(text: &mut [u32]) {
@@ -1853,61 +1919,44 @@ fn rewrite_reads(text: &mut [u32]) {
 }
 
 // Read the same thin or universal Mach-O slice for preflight and exec, without mapping it.
-fn macho_header(fd: c_int, guest_path: &CStr, filetype: u32, file_size: u64) -> Option<(u64, u64, macho::Header)> {
-    let mut base: u64 = 0;
+fn macho_header(file: &File, guest_path: &CStr, filetype: u32, file_size: u64) -> Option<(u64, u64, macho::Header)> {
+    let mut base = 0;
     let mut limit = file_size;
-    let mut fat = [0u8; 8];
-    // SAFETY: reads up to 8 bytes from open fd.
-    if unsafe { libc::pread(fd, fat.as_mut_ptr().cast(), 8, 0) } == 8 {
-        let magic = be32(&fat);
-        if magic == 0xCAFEBABE || magic == 0xCAFEBABF {
-            let wide = magic == 0xCAFEBABF;
-            let n = be32(&fat[4..]);
-            let entsize: usize = if wide { 32 } else { 20 };
-            let mut arch = [0u8; 32];
-            let mut found = false;
-            // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
-            // usable arm64 slice as a fallback while looking for the native arm64e one.
-            for i in 0..n {
-                // SAFETY: reads fat_arch/fat_arch_64 entry into arch (entsize <= 32).
-                let rn = unsafe {
-                    libc::pread(fd, arch.as_mut_ptr().cast(), entsize, 8 + (i as i64 * entsize as i64) as libc::off_t)
-                };
-                if rn != entsize as isize {
+    let mut hdr = [0u8; macho::kHeaderSize as usize];
+    if file_size < hdr.len() as u64 {
+        return None;
+    }
+    file.read_exact_at(&mut hdr, 0).ok()?;
+    let magic = be32(&hdr);
+    if magic == 0xCAFEBABE || magic == 0xCAFEBABF {
+        let wide = magic == 0xCAFEBABF;
+        let stride = if wide { 32 } else { 20 };
+        let count = u64::from(be32(&hdr[4..])).min((file_size - 8) / stride);
+        let mut arch = [0u8; 32];
+        let mut found = false;
+        // Keep the first usable arm64 slice while looking for arm64e on Mac.
+        for i in 0..count {
+            file.read_exact_at(&mut arch[..stride as usize], 8 + i * stride).ok()?;
+            if be32(&arch) != macho::kCpuTypeArm64 {
+                continue;
+            }
+            let off = if wide { be64(&arch[8..]) } else { u64::from(be32(&arch[8..])) };
+            let size = if wide { be64(&arch[16..]) } else { u64::from(be32(&arch[12..])) };
+            let arm64e = (be32(&arch[4..]) & 0x00ffffff) == 2;
+            if (!found || arm64e) && size >= hdr.len() as u64 && off <= file_size && size <= file_size - off {
+                base = off;
+                limit = size;
+                found = true;
+                if arm64e || !identity::mac() {
                     break;
                 }
-                if be32(&arch[0..]) != 0x0100000C {
-                    continue;
-                }
-                let off = if wide { be64(&arch[8..]) } else { u64::from(be32(&arch[8..])) };
-                let size = if wide { be64(&arch[16..]) } else { u64::from(be32(&arch[12..])) };
-                let arm64e = (be32(&arch[4..]) & 0x00ffffff) == 2;
-                if (!found || arm64e) && off <= file_size && size <= file_size - off {
-                    base = off;
-                    limit = size;
-                    found = true;
-                    if arm64e || !identity::mac() {
-                        break;
-                    }
-                }
             }
-            if !found {
-                return None;
-            }
-            ilog!(
-                kLoad,
-                "fat %s: slice at %#llx+%#llx",
-                guest_path.as_ptr(),
-                base as c_ulonglong,
-                limit as c_ulonglong
-            );
         }
-    }
-    let mut hdr = [0u8; macho::kHeaderSize as usize];
-    if limit < u64::from(macho::kHeaderSize)
-        || unsafe { libc::pread(fd, hdr.as_mut_ptr().cast(), hdr.len(), base as libc::off_t) } != hdr.len() as isize
-    {
-        return None;
+        if !found {
+            return None;
+        }
+        ilog!(kLoad, "fat %s: slice at %#llx+%#llx", guest_path.as_ptr(), base as c_ulonglong, limit as c_ulonglong);
+        file.read_exact_at(&mut hdr, base).ok()?;
     }
     let header = macho::parse_header(&hdr);
     if header.magic != macho::kMagic64 || header.cputype != macho::kCpuTypeArm64 || header.filetype != filetype {
@@ -1960,18 +2009,17 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     if fd < 0 {
         return darwin::err(errno());
     }
+    // SAFETY: open returned a fresh descriptor. Keep it alive through all mappings.
+    let file = unsafe { File::from_raw_fd(fd) };
     // SAFETY: plain fstat on open fd.
     let st = unsafe {
         let mut st: libc::stat = core::mem::zeroed();
         if libc::fstat(fd, &mut st) != 0 {
-            let err = darwin::err(errno());
-            libc::close(fd);
-            return err;
+            return darwin::err(errno());
         }
         st
     };
-    let Some((base, limit, header)) = macho_header(fd, guest_path, filetype, st.st_size.max(0) as u64) else {
-        unsafe { libc::close(fd) };
+    let Some((base, limit, header)) = macho_header(&file, guest_path, filetype, st.st_size.max(0) as u64) else {
         return 8; // ENOEXEC
     };
     // The header states the command table's size; it has to be in the slice, and the
@@ -1979,17 +2027,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let ncmds = header.ncmds;
     let sizeofcmds = header.sizeofcmds;
     let mut cmds = vec![0u8; sizeofcmds as usize];
-    // SAFETY: reads sizeofcmds bytes into cmds.
-    let rn = unsafe {
-        libc::pread(
-            fd,
-            cmds.as_mut_ptr().cast(),
-            sizeofcmds as usize,
-            (base + u64::from(macho::kHeaderSize)) as libc::off_t,
-        )
-    };
-    if rn != sizeofcmds as isize {
-        unsafe { libc::close(fd) };
+    if file.read_exact_at(&mut cmds, base + u64::from(macho::kHeaderSize)).is_err() {
         return 8;
     }
     if let Some(cryptid) = find_fairplay_cryptid(&cmds, ncmds, sizeofcmds) {
@@ -1998,7 +2036,6 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             guest_path.as_ptr(),
             cryptid as libc::c_uint
         );
-        unsafe { libc::close(fd) };
         return 8; // ENOEXEC
     }
     let mut mh: u64 = 0;
@@ -2016,14 +2053,12 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             let mut cmd = 0u32;
             let size = macho::command_at(&cmds, sizeofcmds, off, &mut cmd);
             if size == 0 {
-                unsafe { libc::close(fd) };
                 return 8;
             }
             if cmd == 0x19 {
                 // LC_SEGMENT_64
                 if size < 72 {
                     // sizeof(segment_command_64)
-                    unsafe { libc::close(fd) };
                     return 8;
                 }
                 let c = &cmds[off as usize..];
@@ -2037,22 +2072,24 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         let aligned_total = vm::round_up(total);
         slide = vm::allocate(aligned_total + vm::kPage, 0x104000000, vm::kPage);
         if slide == 0 {
-            unsafe { libc::close(fd) };
             return 12;
         }
         dyld_tramp = slide + aligned_total;
     }
     let mut off: u32 = 0;
     let mut exec_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut prefetch_left = readahead::EXE_BUDGET;
     for _ in 0..ncmds {
         let mut cmd = 0u32;
         let size = macho::command_at(&cmds, sizeofcmds, off, &mut cmd);
         if size == 0 {
-            unsafe { libc::close(fd) };
             return 8;
         }
         let c = &cmds[off as usize..(off + size) as usize];
         image.read_metadata(cmd, c);
+        if filetype == 2 {
+            readahead::dependency(cmd, c);
+        }
         if filetype == 2 && cmd == 0x1d && size >= 16 {
             // LC_CODE_SIGNATURE: populate executable_cdhash for KernelArgs apple[].
             let dataoff = u64::from(rd_u32(&c[8..]));
@@ -2072,7 +2109,6 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             // LC_SEGMENT_64
             if size < 72 {
                 // sizeof(segment_command_64)
-                unsafe { libc::close(fd) };
                 return 8;
             }
             let mut name = [0u8; 17];
@@ -2084,13 +2120,11 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             let initprot = rd_u32(&c[60..]);
             if vmsize != 0 && vmaddr >= vm::kGuestLo {
                 if !vm::range_in_guest(vmaddr, vmsize) {
-                    unsafe { libc::close(fd) };
                     return 8;
                 }
                 let mut mapped: u64 = 0;
                 if filesize != 0 {
                     if fileoff > limit || filesize > limit - fileoff || filesize > vmsize {
-                        unsafe { libc::close(fd) };
                         return 8;
                     }
                     mapped = (filesize.wrapping_add(host_page - 1)) & !(host_page - 1);
@@ -2107,9 +2141,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         )
                     };
                     if r == libc::MAP_FAILED {
-                        let err = darwin::err(errno());
-                        unsafe { libc::close(fd) };
-                        return err;
+                        return darwin::err(errno());
                     }
                     if mapped > filesize {
                         // SAFETY: tail of the final host page mapped writable above.
@@ -2123,7 +2155,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         // SAFETY: mmap just returned a writable, page-aligned private
                         // mapping of this slice. Ignore any trailing partial instruction.
                         let text = unsafe { core::slice::from_raw_parts_mut(r.cast::<u32>(), (filesize / 4) as usize) };
-                        let candidates = if filetype == 7 && darwin::is_macos_sealed_host_path(cbuf(&host)) {
+                        let candidates = if LinkerIndex::eligible(filetype, cbuf(&host)) {
                             LinkerIndex::candidates(&DYLD, LinkerSegment::new(&st, base + fileoff, filesize), text)
                         } else {
                             None
@@ -2131,7 +2163,11 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         let mut sites = if let Some(index) = candidates {
                             rewrite_indexed(text, index, fast)
                         } else {
-                            rewrite_reads(text);
+                            if filetype == 2 {
+                                readahead::scan(vmaddr, mapped, || rewrite_reads(text));
+                            } else {
+                                rewrite_reads(text);
+                            }
                             Vec::new()
                         };
                         if fast {
@@ -2172,6 +2208,11 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                     }
                     // SAFETY: restores the segment's target protection.
                     unsafe { libc::mprotect(r, mapped as usize, prot) };
+                    if filetype == 2 && initprot & 5 == 1 && prefetch_left != 0 {
+                        let take = mapped.min(prefetch_left);
+                        readahead::willneed(vmaddr, take);
+                        prefetch_left -= take;
+                    }
                     if fileoff == 0 {
                         mh = vmaddr;
                         if prot == (libc::PROT_READ | libc::PROT_EXEC) {
@@ -2198,9 +2239,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         )
                     };
                     if r == libc::MAP_FAILED {
-                        let err = darwin::err(errno());
-                        unsafe { libc::close(fd) };
-                        return err;
+                        return darwin::err(errno());
                     }
                 }
                 vm::mark(vmaddr, vmsize, true);
@@ -2216,8 +2255,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         }
         off += size;
     }
-    // SAFETY: closes fd owned by this function.
-    unsafe { libc::close(fd) };
+    drop(file);
     if !exec_ranges.is_empty() {
         let min_bytes = pacga::STUB_BYTES.max(crate::lse_stub::MAX_STUB_BYTES);
         let _guard = PacgaLockGuard::lock();
@@ -2456,6 +2494,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_tables_and_mappings_must_fit_the_file() {
+        let mut hdr = [0; kCacheHeaderSize];
+        hdr[0x10..0x14].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+        hdr[0x14..0x18].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(cache_mapping_table(&hdr, 0x1_0000_0030), Some((0xffff_fff0, 2)));
+        assert_eq!(cache_mapping_table(&hdr, 0x1_0000_002f), None);
+        assert_eq!(cache_mapping_table(&hdr, 64), None);
+        hdr[0x14..0x18].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(cache_mapping_table(&hdr, 0x1_0000_0030), None);
+        let mut m = CacheMapping {
+            addr: vm::kSharedRegionBase,
+            size: vm::kPage,
+            file_off: vm::kPage,
+            max_prot: 5,
+            init_prot: 5,
+        };
+        assert!(m.valid(2 * vm::kPage));
+        assert!(!m.valid(2 * vm::kPage - 1));
+        m.file_off = u64::MAX - vm::kPage + 1;
+        assert!(!m.valid(u64::MAX));
+    }
+
+    #[test]
+    fn fat64_bounds_each_record_and_rejects_short_reads() {
+        // SAFETY: a private, initially empty file for this fixture.
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"fat64".as_ptr(), 1) as c_int };
+        assert!(fd >= 0);
+        // SAFETY: this is the sole owner of fd.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let mut fat = [0u8; 104];
+        fat[..4].copy_from_slice(&0xcafebabfu32.to_be_bytes());
+        fat[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        fat[8..12].copy_from_slice(&macho::kCpuTypeArm64.to_be_bytes());
+        fat[16..24].copy_from_slice(&(u64::MAX - 7).to_be_bytes());
+        fat[24..32].copy_from_slice(&32u64.to_be_bytes());
+        fat[40..44].copy_from_slice(&macho::kCpuTypeArm64.to_be_bytes());
+        fat[44..48].copy_from_slice(&2u32.to_be_bytes());
+        fat[48..56].copy_from_slice(&72u64.to_be_bytes());
+        fat[56..64].copy_from_slice(&32u64.to_be_bytes());
+        fat[72..76].copy_from_slice(&macho::kMagic64.to_le_bytes());
+        fat[76..80].copy_from_slice(&macho::kCpuTypeArm64.to_le_bytes());
+        fat[84..88].copy_from_slice(&2u32.to_le_bytes());
+        file.write_all_at(&fat, 0).unwrap();
+        let header = |len| macho_header(&file, c"/app", 2, len);
+        assert_eq!(header(104).map(|(base, limit, _)| (base, limit)), Some((72, 32)));
+        assert!(header(103).is_none());
+        file.set_len(103).unwrap();
+        assert!(header(104).is_none(), "short selected slice");
+        file.set_len(50).unwrap();
+        assert!(header(104).is_none(), "short second record");
+        file.set_len(8).unwrap();
+        assert!(header(104).is_none(), "short file header");
+    }
+
+    #[test]
     fn detects_fairplay_encrypted_macho_load_commands() {
         // LC_ENCRYPTION_INFO_64 with cryptid = 0 (an App Store decrypted/unencrypted binary): allowed.
         let mut unencrypted = Vec::new();
@@ -2565,6 +2658,16 @@ mod tests {
     }
 
     #[test]
+    fn cache_path_requires_the_separator_and_terminator() {
+        let mut buf = [0xff; 8];
+        assert!(!cache_path(&mut buf[..7], c"/dir", c"ab"));
+        assert!(!cache_path(&mut buf[..4], c"/dir", c"ab"));
+        assert_eq!(buf, [0xff; 8]);
+        assert!(cache_path(&mut buf, c"/dir", c"ab"));
+        assert_eq!(cbuf(&buf), c"/dir/ab");
+    }
+
+    #[test]
     fn cache_file_filter() {
         assert!(is_cache_file(b"dyld_shared_cache_arm64e"));
         assert!(is_cache_file(b"dyld_shared_cache_arm64e.01"));
@@ -2574,6 +2677,36 @@ mod tests {
         assert!(!is_cache_file(b"dyld_shared_cache_arm64e.map"));
         assert!(!is_cache_file(b"dyld_shared_cache_arm64e.json"));
         assert!(!is_cache_file(b"other_file"));
+    }
+
+    #[test]
+    fn thread_numbers_rotate_within_the_advertised_cluster() {
+        assert_eq!((0..7).map(|i| cpu_register(i, 3)).collect::<Vec<_>>(), [0, 1, 2, 0, 1, 2, 0]);
+        assert_eq!(cpu_register(u32::MAX, 0), 0);
+        assert_eq!(cpu_register(u32::MAX, 1), 0);
+        assert_eq!(cpu_register(u32::MAX, 8192), 0xfff);
+        assert!(next_cpu_register() < crate::bsd_sysctl::ncpu() as u64);
+    }
+
+    #[test]
+    fn prepared_threads_overwrite_retired_cpu_numbers() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ncpu = crate::bsd_sysctl::ncpu() as u64;
+        for _ in 0..3 {
+            std::thread::spawn(move || {
+                let th = crate::signals::thread_prepare();
+                assert_eq!(th, crate::signals::current_thread());
+                // SAFETY: this thread owns the block. Poison it before retirement
+                // so an uninitialized reuse is visible to the next worker.
+                unsafe {
+                    assert!((*th).cpu_register < ncpu);
+                    (*th).cpu_register = u64::MAX;
+                }
+                crate::signals::thread_retire();
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     #[test]
@@ -2591,6 +2724,29 @@ mod tests {
         assert!(is_safe_svc_next(0x54000043));
         assert!(is_safe_svc_next(0x54000042));
         assert!(!is_safe_svc_next(0xD503201F));
+    }
+
+    #[test]
+    fn linker_index_accepts_ios_and_only_the_resolved_sealed_tree_on_mac() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        path::set_root(c"/ikernel-test-root");
+        let system = c"/ikernel-test-root/usr/lib/dyld";
+        darwin::g_macos_ssv.store(false, Ordering::Relaxed);
+        assert!(LinkerIndex::eligible(7, system));
+        assert!(!LinkerIndex::eligible(2, system));
+        darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        assert!(LinkerIndex::eligible(7, system));
+        assert!(LinkerIndex::eligible(7, c"/ikernel-test-root/System/Library/dyld"));
+        for path in [
+            c"/ikernel-test-root/usr/local/dyld",
+            c"/ikernel-test-root/System/Volumes/Data/dyld",
+            c"/ikernel-test-root/System/Volumes/Hardware/dyld",
+            c"/ikernel-test-root2/usr/lib/dyld",
+        ] {
+            assert!(!LinkerIndex::eligible(7, path));
+        }
     }
 
     #[test]

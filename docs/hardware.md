@@ -22,7 +22,10 @@ on the phone. **Nothing in this file has run on the phone**: the host bridges pa
 for Android, and the kernel-side drivers compile and link-check against the kernel build.
 
 Mac guests can receive [trackpad and pointer reports](../runtime/ikernel/PORTING.md#mac-panel-motion)
-over the native panel socket. This does not change phone touchscreen pacing.
+over the native panel socket. The Mac registry advertises Trackpad pointer and scroll controls.
+IOHIDSystem keeps their 16.16 values in the shared input queue for the session. A settings
+change in one guest process is visible to HID readers in another. External mice keep
+their own properties. Host-tested only. Phone touchscreen pacing is unchanged.
 
 ## 0. State at a glance
 
@@ -267,6 +270,28 @@ then confirm `phone ikernel status` shows an address, gateway and DNS servers.
 
 ### Native Wi-Fi join results
 
+The S24 Ultra reports [#643](https://github.com/akshaynexus/OneiOS/issues/643)
+on 24B156 and [#645](https://github.com/akshaynexus/OneiOS/issues/645) on 24C69
+show 13 and 7 successful scans respectively with native runtime 0.1.123. Both
+delivered a 2,280-byte scan result. Neither recorded a join request or a rejected
+association. The captures lack the guest Wi-Fi daemon's reason for stopping there.
+
+A host test found a scan mismatch with two WPA2 networks whose 32-byte names
+differed by one non-UTF-8 byte. Converting the names to text made them identical
+and the bridge could no longer match the selected network. The native bridge now
+preserves the exact SSID bytes from the radio through AP selection and DHCP.
+The reports omit the network names, so the cause of those alerts remains open.
+Host tested only. With matching `xnuhost` and `ikernel` on the phone, check
+`first JOIN request`, `join done: associated` and `DHCP lease` after selecting
+a test network in Settings. Keep network names and keys out of reports.
+
+On the [S26 Ultra running 24C69](port-handoff/wifi-autojoin.md#s26-ultra-on-24c69),
+iOS requests a background scan batch before its first live scan. Native iKernel
+returns the end of an empty batch without consuming any live results. The live
+scan and current network records now hold up to 2,048 bytes of whole information
+elements, so the old 1,024-byte cutoff cannot split a security field. Both the
+BSD and IO80211 paths passed host tests. On-device association remains unverified.
+
 The Wi-Fi control socket and the Apple80211 event socket deliver messages independently.
 In a host replay a fresh `ASSOC_DONE` could leave Settings reading 0 (still running)
 from a 250 ms state cache. The native guest now reads the current `ASSOCIATE_RESULT`
@@ -391,7 +416,8 @@ the Android arm64 compile check cover this behavior. The change still needs a ph
 ### AirPlay on native iKernel
 
 An opted-in [CarPlay receiver](carplay.md#receiver-touch) now has a separate
-display-bound touchscreen. The ordinary phone retains its own digitizer and
+display-bound touchscreen for up to five contacts. Its independent controls
+service handles dials, buttons, hats and joystick directions. The ordinary phone retains its own digitizer and
 edge gestures throughout receiver connection and removal. Host tests cover
 the guest IOKit route. A physical receiver has not been tested.
 
@@ -1420,6 +1446,26 @@ keeps accepting data on live connections until reset succeeds. Both guest H4 pat
 preserve the request for repeated BLE advertisements across a rejected reset.
 Host-tested only; this does not add the AirPods setup card or prove reconnection.
 [Switch Bluetooth reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/ef11d78)
+
+The [native Skywalk rings](https://github.com/tiann/iDroid/commit/93ea84aa)
+publish completed packets when a later transmit slot fails. After repair
+the retry starts at the failed slot. Twenty host tests covered partial
+errors and delivery order. Bluetooth audio on a phone remains unverified.
+
+### Native Bluetooth startup without host flow control
+
+On [the S25 FE report](https://github.com/akshaynexus/OneiOS/issues/621), twelve controller sessions
+each completed 22 commands through LE Set Default Subrate (`0x207d`), then disconnected. iOS 27.3
+checks Host Buffer Size next. The recording lacks the command mask, so it cannot establish why
+Bluetooth disconnected or whether Bluetooth delayed SpringBoard.
+
+When the controller advertises neither Host Buffer Size nor Set Controller To Host Flow Control,
+iKernel acknowledges buffer sizing and disabling flow control locally. Enabling it returns Unsupported
+Feature (`0x11`). The guest can continue without relying on unimplemented packet credits. A controller
+advertising either command retains its original path. A successful reset clears the local response mode.
+
+Host-tested with simulated controllers, not booted. Stage the updated runtime and check for `0c33*`,
+`0c31*` on the local path, `bt: sk init ok`, working discovery and no repeated disconnects at command 22.
 
 ### Native Bluetooth startup and Settings on SM-S918U1
 
@@ -3145,6 +3191,30 @@ The sender now starts independently of the read-only index query and retains pen
 recovery work. See [Safari and AirPlay playback](port-handoff/boot45-playback.md)
 for the separate media cache and renderer waits.
 
+#### Recovering a disconnected native speaker
+
+On the Galaxy S26 Ultra SM-S948B ([#623](https://github.com/akshaynexus/OneiOS/issues/623),
+Android 17, iKernel 27.3 24C69, runtime 0.1.121), nonzero PCM reached AAudio and the live
+speaker index reached 15/15. After two pauses the MMAP read position stopped advancing for
+300 ms. At fallback, 75,776 frames appeared outstanding and the helper dropped 3,776 while
+rewinding into its 72,000-frame ring. The shared mixer opened, then the speaker socket broke.
+The guest kept sending audio. xnuhost rejected another 5,989,376 frames with `EPIPE`.
+The trace does not establish why the helper disconnected.
+
+On fallback the writer now requeues at most one MMAP buffer of accepted audio (6,144 frames
+on this phone) plus any unwritten suffix and the PCM still in the ring. A retryable mixer
+open failure inside the initial wait now preserves the request and queued playback.
+If the socket breaks, xnuhost starts a replacement on demand and retries just the rejected
+packet with its original gain. Audio already handed to the lost process cannot be recovered.
+Repeated failures back off from 0.5 to 30 seconds. Return to One UI retires the speaker
+before stopping other links. The [volume restore rules](#ikernel-takeover-speaker-handoff) still apply.
+
+Host-tested only, not booted. Stage `bin/xnuhost` and `bin/oneios-audio` together.
+On the SM-S948B with `s26-cellular=1`, play short sounds across a pause and listen to YouTube.
+Check that played frames advance after fallback. If the helper disconnects, look for
+`replacement speaker helper accepted` and no sustained growth in rejected frames.
+Check the iOS slider and mute, then verify One UI returns to its saved Media volume.
+
 #### Quiet gaps between native sounds
 
 The S24 Ultra session 63 reports exactly 5,846,656 frames received and played from
@@ -3609,6 +3679,8 @@ a PC boot with the null back end), the round trip through air.
   what it asks, the HAL taking at most 720 frames; no `Cannot set audio buffer frame size`.
 - Beside One UI: `bridgectl audio /data/local/tmp/oneios-audio 12` (the probe, the path) and `bridgectl audio-loop
   /data/local/tmp/oneios-audio 10` (the round trip); then the keyboard-click recording above, before and after.
+
+<a id="ikernel-takeover-speaker-handoff"></a>
 
 ### iKernel takeover host speaker volume (fix-native-audio-volume, 2026-12-21; host-tested, not phone-booted)
 
@@ -5058,6 +5130,11 @@ sub-lux readings with real colour keep their original XYZ. Host-tested only. Sta
 the updated `bin/ikernel` and compare True Tone in darkness and daylight with Night
 Shift off. Check `brightness/als: first ALS reading`, `HID ambient light sensor (XYZ)`
 and `display colour matrix`, then verify the white point and auto-brightness on the panel.
+
+Native iKernel with NativeMetal keeps CoreBrightness's choice of frame-synchronous brightness
+for the built-in display. The [hosted brightness override](../drivers/brightness/README.md#native-ikernel-display-discovery)
+sent `backboardd` through legacy display setup on the Galaxy S24 Ultra and S23 Ultra. The fix is
+host-tested only. Check the first visible frame and slider response on both phones.
 
 ### The phone
 
@@ -6682,6 +6759,8 @@ The separate 24A446 BBUpdater transport error remains unverified.
 
 The [native packet data fallback](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
 requires a matched SM-S938 / pa3q / SM8750 or SM-S948B / m3q / SM8850.
+The S25 Ultra profile enables native cellular by default for takeover. A saved
+`native-cellular=0` still wins. S26 Ultra retains its separate opt-in.
 Each session owns its network changes and preserves pre-existing Android routes,
 rules, addresses and link settings. The contributor reported Safari over cellular
 on an earlier S25 Ultra build; the revised cleanup and Android connectivity after
@@ -6719,6 +6798,15 @@ requests before the Android GNSS HAL is available. Device discovery still checks
 for `gnss.sock`. When opening `/dev/gnss` fails, the daemon returns
 `COREGPS_RESULT_UNAVAILABLE` and waits for another request. A later `START`
 can use the socket if it becomes available. No location data is synthesized.
+The [subscription lifecycle](port-handoff/idroid-gnss-fork.md) scopes cached
+fixes to an open descriptor and retires pending callbacks on the final
+disconnect or HAL death. Only active clients receive fixes.
+[Accuracy hints](https://github.com/tiann/iDroid/commit/d9030f39) combine
+the strongest active requirement and the shortest interval. A request
+of 100 m or coarser may permit low-power operation. Precise, emergency,
+unknown and unobservable demand retain the best setting. A phone check
+must verify `position mode interval=... low_power=...`, the first PVTM
+and `HAL closed`. Vendors may ignore the low-power hint.
 
 ### Identifying the mobile data slot
 
@@ -6779,6 +6867,10 @@ group zoom origins and retains the selected lens across asynchronous
 startup. The V54 profile uses the [HAL lens inventory](port-handoff/rear-hal.md)
 for optics, focus limits and still dimensions. On SM-S928B the wide and 5×
 sensors offer up to 4080×3060 and the other three offer up to 4000×3000.
+[Same-lens restarts](https://github.com/tiann/iDroid/commit/5dee2c6d)
+restore calibrated rear zoom before autofocus, including when changing frame rate.
+[Zoom ramps](https://github.com/tiann/iDroid/commit/b6cabbe1) send the latest
+pending value before each shutter or lens change.
 The HAL maps tap regions to the preview crop,
 clears stale AF triggers and seeds manual controls from live state. See
 [the camera bridge](../runtime/bridges/camera/README.md#native-ikernel-focus-exposure-and-flash).

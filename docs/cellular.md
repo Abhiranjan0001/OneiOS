@@ -142,7 +142,7 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   (PCI control), `kind=2 iface=4` or `5` (QMUX), `client #… opens qmux1` or `qmux2` and nonzero
   QMUX TX and RX. Network registration, the absence of the cellular warning, LTE bars and call
   audio each need separate device evidence.
-- The Rust iKernel modem bridge runs only in Takeover and is opt-in by default in the iKernel engine on every phone, the S24 Ultra included (S24 Ultra defaults are unchanged; the on-by-default path in "Experimental native radio" below is the XNU engine's hosted kernel only). `native-cellular=1` on an S24 Ultra in iKernel Takeover has not been phone-booted yet ([#489](https://github.com/akshaynexus/OneiOS/issues/489)); a default change there needs the A/B boot rule.
+- The Rust iKernel modem bridge runs only in Takeover. A matched S25 Ultra (SM-S938, pa3q, SM8750) enables it by default. The S24 Ultra still requires opt-in. Guest refresh and upgrades reconcile the three cellular jobs without replacing unrelated launchd overrides. `native-cellular=1` on an S24 Ultra in iKernel Takeover has not been phone-booted yet ([#489](https://github.com/akshaynexus/OneiOS/issues/489)); a default change there needs the A/B boot rule.
   Both `native-cellular` and `s26-cellular` are exposed in the Switches catalog (`Cellular` group, `line: false`) so
   users can opt in from the OneOS Switches UI (`native-cellular=1` on S24 Ultra / S25 Ultra / S26, or
   `s26-cellular=1` on Galaxy S26 Ultra SM-S948B) and then re-run `sync-v54` / `prepare-v54` so `CommCenter` and
@@ -325,11 +325,20 @@ Phone proof commands (when ready for a cellular session on SM-S928B):
 
 The ASoftware backport is separate from the existing IRadio and `wifi=cell` paths. It adds a guest IOKit baseband driver, a host QMUX-to-QRTR adapter for CommCenter, raw IP for the corresponding Android rmnet data interfaces, SMS handling and Android call-audio routing. The native backend has bounded input, discards callbacks from retired sessions, and explicitly clears the call route on return. It does not change Android rmnet link flags, offloads, or sysctls. If the vendor stack has not already brought up the assigned link, the native data connection is not available. Other devices and default network behavior are unchanged.
 
-This is a hardware-validation candidate, not a supported phone replacement. It applies to the XNU engine (the hosted kernel); the iKernel engine keeps native cellular opt-in (section 2 above). In the XNU engine, Takeover enables native cellular by default on a physically matched Galaxy S24 Ultra (SM-S928B / e3q / SM8650) or Galaxy S25 Ultra (SM-S938 / pa3q / SM8750) on Android 17, an exclusive takeover session, and an iPhone18,2 iOS 27.0.1 (24A446) or 27.2.1 (24B156) image with a freshly rebuilt matching baseband kernel. Older kernels, other devices, Hosted mode, and an explicit `wifi=cell` keep existing networking. Set `native-cellular=0` to disable the automatic path; `native-cellular=1` is a strict request that reports unmet prerequisites instead of falling back. Use a separate test Data store so the guest's temporary enabled Messages jobs and migration preference do not change a daily-use profile. Do not use it for emergency or otherwise critical calls. There is no support for in-guest eSIM management, SIM PIN changes, modem firmware operations, carrier profile edits, or diagnostics.
+This is a hardware-validation candidate, not a supported phone replacement. This section describes hosted XNU. See section 2 for iKernel device defaults. In the XNU engine, Takeover enables native cellular by default on a physically matched Galaxy S24 Ultra (SM-S928B / e3q / SM8650) or Galaxy S25 Ultra (SM-S938 / pa3q / SM8750) on Android 17, an exclusive takeover session, and an iPhone18,2 iOS 27.0.1 (24A446) or 27.2.1 (24B156) image with a freshly rebuilt matching baseband kernel. Older kernels, other devices, Hosted mode, and an explicit `wifi=cell` keep existing networking. Set `native-cellular=0` to disable the automatic path; `native-cellular=1` is a strict request that reports unmet prerequisites instead of falling back. Use a separate test Data store so the guest's temporary enabled Messages jobs and migration preference do not change a daily-use profile. Do not use it for emergency or otherwise critical calls. There is no support for in-guest eSIM management, SIM PIN changes, modem firmware operations, carrier profile edits, or diagnostics.
 
 The S24 Ultra candidate shares the Qualcomm bridge; its rmnet data link mapping, Samsung call-audio route and live SMS/calls are not validated. 24B156 is a test candidate using the same hosted kernel archive and bridge. The Messages migration helper reads the build from SystemVersion.plist rather than hard-coding 24A446. The guest baseband ABI was traced on 24A446; the 24B156 CoreTelephony status-bar symbol audit above does not verify its baseband selectors, CommCenter registration or Messages banners. Test 24B156 on a fresh test Data store and report those separately from 24A446.
 
 Validate with a known working ordinary SIM: compare registration and data after disabling Wi-Fi, send and receive a text (including the incoming banner), then use a consenting test handset for incoming and outgoing calls and check audio in both directions. Hang up, return to One UI, and repeat a data request and ordinary call there. Test a session restart and an early exit as separate cases. Record device and build, not SIM or phone identifiers. A green host test proves neither carrier compatibility nor voice/audio on a phone.
+
+The iKernel native-cellular guest preparation restores the Messages jobs and
+seeds a missing SMS notification migration marker using the installed iOS build;
+an existing marker and other preferences are preserved. On a Galaxy S26 Ultra
+with iOS 27.3 (24C69), the owner confirmed SMS send and receive on a full-service
+SIM and a notification while locked with the earlier PR build. The other SIM
+was data-only. Cellular-policy toggles and upgrade migration are host-tested
+only; this observation does not establish carrier compatibility or long-term
+reliability.
 
 Reference: [ASoftware v0.1.8](https://github.com/alpersamur3/asoft-ios-android/releases/tag/v0.1.8) reports calls, SMS and mobile data on one rooted S25 Ultra; its report describes sound only as partial. The source brought over is the [asoft-hosted snapshot](https://github.com/alpersamur3/asoft-hosted/tree/f3af69576aff59c8b54058586c95236e7c290244). The private binary from their release is not used.
 
@@ -726,6 +735,12 @@ off. `ONEIOS_S25_PDN=0` disables it without disabling the modem bridge.
 An environment override cannot opt another phone in. The host PDN path has
 no iOS-version whitelist; individual guest adaptations still require a verified
 code signature.
+
+The S25 Ultra device row requests native cellular for takeover by default. A saved
+`native-cellular=0` overrides the row. `native-cellular-apn` supplies an optional fallback
+when the modem has provided no attach APN. It accepts up to 100 ASCII bytes in dot-separated
+labels of 1–63 letters or digits with internal hyphens. Invalid labels fail configuration
+before a session starts. These profile and parser checks were tested on the host only.
 
 **Subscription and ownership**
 

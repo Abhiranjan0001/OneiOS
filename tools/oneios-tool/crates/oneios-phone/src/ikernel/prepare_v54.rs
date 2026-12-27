@@ -624,7 +624,7 @@ fn check_bundle(stage: &Path) -> Result<PathBuf> {
     Ok(bundle)
 }
 
-fn configure(root: &Path, config: &str) -> Result<()> {
+fn configure(root: &Path, config: &str, native_cellular: bool) -> Result<()> {
     let baseband = Command::new("/system/bin/getprop")
         .arg("gsm.version.baseband")
         .output()
@@ -637,8 +637,6 @@ fn configure(root: &Path, config: &str) -> Result<()> {
     let reg = registry::build_registry_with_identity(&dt, true, &profile);
     fs::write(dir.join("registry.bin"), registry::serialize_registry(&registry::node_value(&reg)))?;
     enrich_identity_file(&dir.join("identity"), &profile)?;
-    let native_cellular =
-        crate::ikernel::sync_native_cellular_for_host(config, crate::ikernel::current_s26_ultra_host_match())?;
     launchd::sync_ikernel_daemons(root, native_cellular).map_err(|e| anyhow::anyhow!("native daemons: {e}"))?;
     Ok(())
 }
@@ -817,7 +815,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
         "unexpected System build extracted from {} image",
         spec.build
     );
-    configure(&tmp, &config)?;
+    configure(&tmp, &config, payload.native_cellular)?;
     payload.install(stage, &tmp, &config)?;
     verify_root(&kernel, &tmp)?;
     disk_space(&lock.0, 2)?;
@@ -999,7 +997,7 @@ fn local_from_firmware_locked(
         "unexpected System build extracted from {} firmware",
         spec.build
     );
-    configure(&tmp, &config)?;
+    configure(&tmp, &config, payload.native_cellular)?;
     payload.install(stage, &tmp, &config)?;
     verify_root(kernel, &tmp)?;
     disk_space(&lock.0, 2)?;

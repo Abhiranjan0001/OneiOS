@@ -1,5 +1,34 @@
 # Releases
 
+## v0.1.124
+
+[OneiOS 0.1.124](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.124) · [Android app 0.5.264](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.124/OneiOS-0.5.264-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.124)
+
+The [main changelog](changelogs/v0.1.124.md) covers the OneMacOS setup files, GPU checks,
+Wi-Fi network names, return to Android and build progress. The [kit changelog](changelogs/sapd-kit-0.1.124.md)
+records the companion contents. Android revision `ed2ffbab` has version code 393.
+
+## v0.1.123
+
+[OneiOS 0.1.123](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.123) · [Android app 0.5.262](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.123/OneiOS-0.5.262-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.123)
+
+See the [main changelog](changelogs/v0.1.123.md) for non-S24 Ultra OneMacOS enablement with one-time disclaimer and iKernel GPU refusal dialog, App Store sign-in and purchase fixes, the `#630` UID 501 persona UUID crash fix, GPU patch replay fixes, and `akcode-progress` integration.
+The [SAPD kit changelog](changelogs/sapd-kit-0.1.123.md) covers App Store sign-in, purchase, and retry-limit fixes.
+
+## v0.1.122
+
+[OneiOS 0.1.122](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.122) · [Android app 0.5.261](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.122/OneiOS-0.5.261-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.122)
+
+See the [main changelog](changelogs/v0.1.122.md) for the OneMacOS platform tabs and separate setup page, Apple ID, audio, Wi-Fi, camera, location, macOS and native iKernel updates through `1a7bdada`.
+The [SAPD kit changelog](changelogs/sapd-kit-0.1.122.md) covers native App Store sign-in fixes.
+
+## v0.1.121
+
+[OneiOS 0.1.121](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.121) · [Android app 0.5.259](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.121/OneiOS-0.5.259-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.121)
+
+See the [main changelog](changelogs/v0.1.121.md) for OneOS migration, storage, Apple ID and device changes.
+The [SAPD kit changelog](changelogs/sapd-kit-0.1.121.md) covers sign-in fixes.
+
 ## v0.1.120
 
 Stop iOS and install **OneOS 0.5.243** (versionCode **372**, [OneOS #49](https://github.com/akshaynexus/OneOS/pull/49), [app pin `f3d30f2b`](https://github.com/akshaynexus/OneOS/commit/f3d30f2b)) together with **OneiOS runtime 0.1.120** and **SAPD kit 0.1.120** (freshly rebuilt `liboneios-appleid.dylib` across all three `kernel/{,24A446/,24C69/}gpuaddon` archives and `sapd-kit-0.1.120`). Keep your existing iKernel image and data.
@@ -711,6 +740,18 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
 
 [Full runtime changelog](https://github.com/akshaynexus/OneiOS/compare/v0.1.93...v0.1.94) · [Full OneOS changelog](https://github.com/akshaynexus/OneOS/compare/fa6445de...a22cd1d6)
 
+## Android compatibility in 0.1.124
+
+- **Snapdragon S22.** App revision `ed2ffbab` lets the runtime check Turnip on
+  [SCG13 and SM-S9010](s22.md#base-galaxy-s22-with-automatic-ikernel-detection) when Android advertises
+  Vulkan 1.1. The SCG13 session log confirms rendering through Turnip. Host tests cover both app decisions.
+
+- **GPU compatibility.** App revision `e688b1ff` and the automatic runtime profile recognize the reported
+  [Galaxy A07](https://github.com/akshaynexus/OneiOS/issues/620) and
+  [Galaxy A24](https://github.com/akshaynexus/OneiOS/issues/640) before setup.
+  The app shows **GPU not supported** and suppresses new and queued unsupported-device reports.
+  See [GPU checks](gpu.md) for the exact models. Host-tested only.
+
 ## Unreleased native runtime
 
 - **iDroid 60710777.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
@@ -894,18 +935,24 @@ guest seed. Local `--no-metal --build-only` and `--apk-only` runs log that the r
 A boot add-on does not prove a successful sign-in. Standalone SAPD, Apple's daemon and firmware or
 asset caches are not public runtime release contents. See [the guest build guide](sapd.md#the-build).
 
-The gate is one implementation, `oneios-tool ios check-release-addons DIR --source REPO`
+The runtime gate is `oneios-tool ios check-release-addons DIR --source REPO`
 (`tools/oneios-tool/crates/oneios-ios/src/addon.rs`), called by both `check-release-runtime.sh` in CI
 and `oneios-tool release` locally, so its result is the same on both paths. For each kernel
-(24A446, 24B156) it reads the build record and requires hosted `0118-fairplayiokit.patch`,
+(24A446, 24B156 and 24C69 when present) it reads the build record and requires hosted `0118-fairplayiokit.patch`,
 `0124-sapd-dyld-inject.patch`, `0136-auth-store-amfi-inject.patch`, `0137-csops-entitlements-teamid.patch`,
 `0138-fairplay-pager.patch`, and `0139-vm-apple-protect-decrypt-err.patch` at the exact SHA-256 of the patch in the checkout (a record built before
 a patch changed is stale), and it unpacks the boot addon to confirm it really carries
-`addons/liboneios-{appleid,activation,location,fairplay}.dylib` and that `gpuaddon.cdhashes` names
+`addons/liboneios-{appleid,activation,location,fairplay}.dylib` and `addons/oneios-anisetted`.
+The matching `gpuaddon.cdhashes` must name
 each one's CDHash recomputed from the addon's own bytes. A name in the list is not enough: a mismatched
 addon/list pair is refused. `cargo test -p oneios-ios addon::tests::release_` covers a complete archive,
 a missing dylib, a stale list and a stale patch record. Both supported build records are required,
-whether 24B156 or 24A446 occupies the root; the gate does not silently accept a missing secondary kernel.
+whether 24B156 or 24A446 occupies the root.
+
+When the local release includes the runtime add-ons and SAPD kit, `oneios-tool release VERSION --skip-tests`
+also compares the five files in every packaged build with the verified contents of the kit before drafting
+either release. A stale library with its own matching signature list still fails the comparison. This check
+also runs with `--build-only`. The release tests cover a stale signed Apple ID library and a missing daemon.
 
 To build a local release with fresh hosted kernels before the public kernel pins are updated, set
 both `ONEIOS_RELEASE_KERNEL_24A446` and `ONEIOS_RELEASE_KERNEL_24B156` to the source-built output
@@ -953,8 +1000,8 @@ oneios-runtime-<version>-arm64.tar.zst             the runtime package (this rep
 oneios-runtime-<version>-arm64.tar.zst.sha256      one sha256sum line: "<64 hex>  <file name>"
 oneios-tool-<version>-android-arm64                the package's bin/oneios-tool by itself, with the runtime (from
 oneios-tool-<version>-android-arm64.sha256         the release after v0.1.9; for a developer's adb push)
-OneOS-oneios-<versionName>-debug.apk               the OneOS app from the app/ submodule
-OneOS-oneios-<versionName>-debug.apk.sha256        one sha256sum line
+OneiOS-<versionName>-debug.apk                     the OneiOS Android manager from app/
+OneiOS-<versionName>-debug.apk.sha256              one sha256sum line
 ```
 
 A tag push releases both. A dispatch can release the runtime only or the APK only; a release without the runtime is
@@ -1250,7 +1297,7 @@ MIT with `fpdec` MPL-2.0 (from `UniXNU/AppleAuthStore@ceacc01`) and links `apple
 3.6.2 (Apache-2.0 OR GPL-2.0-or-later); the hakios inject sources are MIT for hakios's own work and APSL-2.0
 where they extend XNU; the compatibility shims under `tools/sapd/compat` are BSD-2-Clause-Patent with MIT AuthKit
 Anisette / FairPlay guards from `UniXNU/AppleAuthStore@ceacc01` and GPL-3.0-or-later iOS 27 sign-in/sign-out hooks
-in `OneiOSSignInCompat.mm` from `tiann/iauth@88c16e9`. `xnuhost` also links the shared BSD-2-Clause-Patent AWDL core,
+in `OneiOSSignInCompat.mm` and store machine hooks in `OneiOSStoreMachine.mm` from `tiann/iauth@88c16e9`. `xnuhost` also links the shared BSD-2-Clause-Patent AWDL core,
 whose attribution and license are in the runtime archive's `NOTICE`. `oneios-init` and `oneios-oslog` are
 OneiOS's `userland/helpers` (MIT).
 
@@ -1374,6 +1421,33 @@ oneios-tool build package 0.1.7-dev                  # -> out/release/oneios-run
 
 ## CI and releases
 
+The [OneMacOS setup failure on the S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/644)
+also affects other phones using v0.1.123. The published runtime lacks `lib/guest-mac/`.
+For runtime releases, including manual dry runs, the `macos-guest` job builds the signed guest
+with Xcode and uploads `ci-ikernel-guest-mac`. The Linux packaging job consumes it even on an iOS
+guest cache hit and runs `.github/scripts/check-mac-guest.sh` with `ONEIOS_REQUIRE_MAC_GUEST=1`.
+On Linux, `oneios-tool release` cross-compiles the guest with the SDK in `out/macos-sdk/`
+or `MACOS_SDK`. It checks for a full SDK or a complete prebuilt guest before building
+and checks the extracted archive before publishing. See [building](building.md) for local staging.
+
+The hosted guest seed is [v0.1.124](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.124)
+from [42e8b69e](https://github.com/akshaynexus/OneiOS/commit/42e8b69ee4cccad0feb8e667a7e49ee4e8e99a7b).
+The public runtime digest matches the local archive and its manifest records a clean build.
+Host-side staging from that archive reproduced the published kit's Apple ID, activation and
+location libraries and Anisette daemon on 24A446, 24B156 and 24C69. The local release cross-compiled
+the OneMacOS guest on Linux with macOS SDK 26.5. The setup file check reproduced the refusal
+in [#644](https://github.com/akshaynexus/OneiOS/issues/644) on v0.1.123 and passed on v0.1.124.
+This release was not phone-booted.
+
+The iKernel release inventory requires the signed `vpn-auth`, `boot-guard`, `status-bar` and `camera-zoom`
+libraries. The local release and CI guest builders include all four. A cached guest manifest
+must cover `usr/libexec/idroid-status-bar.dylib`, and the runtime archive check refuses a
+partial kit. Preparation compares the installed VPN, [split status bar](userland.md#split-status-bar)
+and startup helpers with their runtime copies on iOS 27.2.1 and 27.3 even on a restored
+root whose install stamp still matches. Camera zoom keeps its existing device
+and build restrictions. Host tests cover the archive and restored-root paths.
+The VPN consent flow still needs a phone test.
+
 The "build and release" workflow, `.github/workflows/release.yml`, builds the runtime and app. It calls
 `.github/workflows/metal-plugin.yml` for the native Reims guest. Manual runs of that workflow still build
 the hosted Metal plug-in for a selected target.
@@ -1382,6 +1456,7 @@ the hosted Metal plug-in for a selected target.
 plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
        ├── host-test-shards ubuntu-24.04 tool/iKernel tests, ELF and host scripts, runtime units/lint/ARM64 → host-tests
        ├── reims        ubuntu/xcode   tries xcode-27 (30s acquire timeout), else falls back to Linux iOS cross-compile
+       ├── macos-guest  xcode-27       OneMacOS graphics, audio, DNS and input for runtime releases
        ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
        ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
        ├── apk-script-tests ubuntu-24.04 all StageScriptTest and OneiosScriptTest cases across ten lanes
@@ -1508,7 +1583,8 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   The `runtime` verdict still requires both jobs. A workflow edit can change their cache keys, so a cold build is
   not a speed comparison if no compatible fallback is available.
   Dispatch with `publish=false` to verify a versioned build without creating a tag or release.
-  If `docs/changelogs/v<VERSION>.md` exists, its contents are used in the release notes.
+  For publication the `linux-tool` job also runs on APK-only releases. The release job verifies
+  that CLI's digest and commit before rendering the [same Markdown as local releases](building.md#public-release-notes).
 - The **Linux APK jobs** run when `app/`, APK CI scripts or the release workflow change, or for an APK release.
   Ubuntu uses the runner's Android SDK platform 37 and build-tools 37.0.0, installing missing components with
   `sdkmanager`. This avoids extracting a cache over directories owned by the runner image. Both jobs install
@@ -1533,7 +1609,9 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   `./gradlew test assembleFullDebug` in `app/app-android` with one worker per CPU, plain per-test start/end logs
   and a 35-minute process-group timeout (the step is capped at 40 minutes); the
   APK's versionName and versionCode from `aapt2 dump badging` (the versionCode must be `app/build.gradle.kts`'s);
-  `check-apk.sh` (above). Artifact `oneos-apk`: `OneOS-oneios-<versionName>-debug.apk` and its `.sha256`.
+  `check-apk.sh` (above). Artifact `oneos-apk`: `OneiOS-<versionName>-debug.apk` and its `.sha256`.
+  Both the local release command and CI require the exact full application ID `com.akshaynexus.oneios`
+  from `aapt2 dump badging`. This excludes the old manager and the probe. Install the first new APK manually.
   [OneOS `34c5c271`](https://github.com/akshaynexus/OneOS/commit/34c5c271dec8ccef18cbb06a3cdc0de9f7f53fa6)
   tests missing and mismatched native executables with both paths from the root script. Linux host validation
   for [PR #275](https://github.com/akshaynexus/OneiOS/pull/275) passed `:guest:assembleDebug`,
@@ -1559,10 +1637,11 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
 - **release**: needs runtime and apk (each a success, or skipped because the dispatch asked for the other only).
   Checks the commit is on `main` and that the tag, when it exists, is at the built commit (a tag is never moved);
   downloads the artifacts, checks their `.sha256` (the runtime's and the phone tool's; and that the APK is the file
-  the apk job checked), writes the
-  notes, creates the release (a pre-release when the version has a suffix; `--latest=false` without a runtime), or
-  adds this run's notes to an existing one. Assets are added, never replaced: an asset already on the release with
-  the same SHA-256 (GitHub's `digest`) is left, one with other bytes stops the job.
+  the apk job checked), and creates a draft. A version suffix marks a prerelease. APK-only releases
+  use `--latest=false`. Actions calls `oneios-tool release-notes VERSION --no-kit` with the APK version
+  and code when present. A rerun preserves the existing body. Adding an APK to a runtime-only tag
+  adds the missing updater line once, after the remote asset checks. An existing file with the same
+  SHA-256 is left in place. A digest mismatch stops publication.
 - Nothing of Apple's is downloaded. Actions are pinned by commit. A rerun needs Actions write, which the agents'
   token may not have; a push starts a new run.
 
@@ -2071,11 +2150,9 @@ git tag -a v0.1.0 -m "OneiOS runtime 0.1.0" && git push origin v0.1.0
 gh workflow run release.yml --ref main -f version=0.1.0 -f build=both      # "runtime only", "apk only"
 ```
 
-The workflow does the rest: the runtime from this commit, the APK from the head of the fork's branch `oneios`
-(not from the commit recorded for `app/`). Check the release page for the four files (two with "runtime only" or
-"apk only") and the commits in the notes, then tell the oneos agent the tag (`docs/agents.md`). To redo a broken
-release: delete the release and the tag, fix, tag again; never replace an asset under the same version once the
-fork may have downloaded it (the workflow refuses to: an asset with other bytes under the same name stops it).
+The workflow builds the runtime from the selected commit and the APK from the head of the fork's
+`oneios` branch. Check the job summary for source revisions. Check the release for the requested
+runtime, phone CLI or APK and their checksum files. Use a new version to replace a published asset.
 
 ### Releasing from a build machine
 
@@ -2095,11 +2172,16 @@ reuse the host CLI you invoked. The runtime package still builds the separate An
 - **kit**: builds and verifies the SAPD kit.
 - **tests**: `check-tracked-files.sh`, `check-invariants.sh`, `bash -n`, shellcheck when it is installed, and the host tests.
 
-When all enabled lanes pass, it checks every `.sha256` and writes the changelog since the last `v` tag. See the top
-of this file. It then creates the release as a
-draft with every asset and verifies the remote checksums before making it public at HEAD. The SAPD kit has
-a separate draft and tag. If publishing fails after draft creation, inspect the drafts before retrying. The tag's CI run sees the release
-already exists (plan job), so it builds and tests again and uploads nothing.
+When all enabled lanes pass, the tool checks every `.sha256` and renders the
+[public changelogs](building.md#public-release-notes). It uses `docs/changelogs/v<VERSION>.md` for the main
+release and `docs/changelogs/sapd-kit-<VERSION>.md` for the companion. With no matching file it groups a
+short selection of changes since the previous release. Technical evidence stays in the PR and build logs.
+The main notes link the full comparison and include the Android updater fields once when the APK ships.
+Use `oneios-tool release-notes VERSION --no-kit` to preview a runtime without a companion.
+
+The publisher verifies remote checksums on the drafts before making them public at HEAD. The SAPD kit has
+a separate draft and tag. If publishing fails after draft creation, inspect the drafts before retrying.
+The tag workflow skips a release already published by the local tool.
 
 ```sh
 git pull --ff-only --tags origin main
@@ -2109,6 +2191,12 @@ tools/oneios-tool/target/release/oneios-tool release VERSION --skip-tests --buil
 # To publish after the separate host tests pass, omit --build-only.
 # Add --gunyah-guest-kit if the optional Gunyah guest kernel seed is needed.
 ```
+
+Use `oneios-tool release VERSION --skip-tests --no-docker` for [native Gunyah module builds](gunyah.md#the-build-in-order)
+from [PR #561](https://github.com/akshaynexus/OneiOS/pull/561). It skips Docker checks and runs the pinned DDK
+directly, with a separate host cache key. A previously built host can also be supplied with
+`--gunyah-host-dir out/gunyah/host`, which bypasses the module build entirely. Both paths keep the host
+payload and package checks. The default compiler still uses Docker on a cache miss.
 
 The CLI exports `ANDROID_HOME` as the SDK it found, `~/Android/Sdk` included. Gradle reads the SDK from that
 variable or from `local.properties` only. A run under tmux started from ssh had neither, and v0.1.21's first run
@@ -2134,7 +2222,7 @@ Options:
   says "ok"); on the build laptop it took 7 minutes on 2026-11-24 with `out/metal` from an earlier build. A runtime
   that CI builds (`release.yml`) takes its hosted guest files and GPU sidecars from the maintainer-built,
   checksum-pinned source release. It preserves their build records and notices and records the seed tag and commit
-  in release notes. CI builds native Reims separately. After building hosted guest changes on the build machine, point
+  in the job summary. CI builds native Reims separately. After building hosted guest changes on the build machine, point
   `.github/release-guest-pin.txt` to that release's tag, runtime archive SHA-256, and manifest commit in that order.
   Until then, do not list source-only hosted guest changes as shipped in the Actions build.
 - The Galaxy A56's GPU plug-ins (since 2026-11-25; [a56-gpu.md](a56-gpu.md) 6) go beside the Adreno one: built from HEAD
@@ -2194,7 +2282,7 @@ in the selected logs. The Android model tests exercise these cases without submi
 
 ### The debug key
 
-Every OneOS APK in a release is signed with one debug key, `secrets/oneios-debug.keystore`. It was made on the Linux
+The OneiOS manager uses the previous Android release signing key, `secrets/oneios-debug.keystore`. It was made on the Linux
 build machine on 2026-11-22 and copied to the Mac's checkout (the build host now) on 2026-11-23, certificate checked
 with `keytool -list -v`. CI: until fork `2ef79b6` (2026-11-23) the fork's runs did not sign with it (0.5.51 and 0.5.52
 had keys of their own), the fork's `docs/oneios.md` "CI".

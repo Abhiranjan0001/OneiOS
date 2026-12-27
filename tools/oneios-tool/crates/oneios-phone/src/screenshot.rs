@@ -310,10 +310,26 @@ fn complete_png(bytes: &[u8]) -> bool {
     false
 }
 
-pub fn run(adb: &Adb, out: &Path) -> Result<()> {
-    if out.extension().and_then(|s| s.to_str()) != Some("png") || std::fs::symlink_metadata(out).is_ok() {
+/// Validate the local `.png` output path before opening an ADB connection.
+/// Final writes still enforce `create_new` no-clobber semantics.
+pub fn validate_out(out: &Path) -> Result<()> {
+    if out.file_name().is_none() || out.extension().and_then(|s| s.to_str()) != Some("png") {
         bail!("Choose a new .png output file.");
     }
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let meta =
+            std::fs::metadata(parent).with_context(|| format!("checking output directory {}", parent.display()))?;
+        ensure!(meta.is_dir(), "{}: not a directory", parent.display());
+    }
+    match std::fs::symlink_metadata(out) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("checking {}", out.display())),
+        Ok(_) => bail!("Choose a new .png output file."),
+    }
+}
+
+pub fn run(adb: &Adb, out: &Path) -> Result<()> {
+    validate_out(out)?;
     adb.need_root()?;
     let session = Session::current(adb)?;
     let before = snapshots(adb, session)?;
@@ -481,11 +497,18 @@ fn heic_container(mut rest: &[u8]) -> bool {
     brand && meta && data
 }
 
+/// Validate both possible local photo output paths before opening an ADB connection or sending a tap.
+/// Final writes still re-check `photo_path` and enforce `create_new` no-clobber semantics.
+pub fn validate_camera_photo_base(base: &Path) -> Result<()> {
+    photo_path(base, "HEIC")?;
+    photo_path(base, "JPG")?;
+    Ok(())
+}
+
 /// Send one shutter tap in the active native guest and save only its unambiguous new file.
 pub fn camera_photo(adb: &Adb, base: &Path, x: f64, y: f64) -> Result<()> {
     // Fail before the one authorized tap if either possible output path is unsafe.
-    photo_path(base, "HEIC")?;
-    photo_path(base, "JPG")?;
+    validate_camera_photo_base(base)?;
     adb.need_root()?;
     let session = Session::current(adb)?;
     ensure!(session.native, "Camera photos require an active native iKernel session.");
@@ -727,6 +750,47 @@ mod tests {
         png[42] ^= 1;
         png.push(1);
         assert!(!complete_png(&png));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_preflight_checks_extension_parent_and_existing_targets() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+
+        let dir = std::env::temp_dir().join(format!("oneios-shot-preflight-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let _cleanup = oneios_common::job::temp(&dir);
+        let root = dir.canonicalize().unwrap();
+
+        assert!(validate_out(&root.join("fresh.png")).is_ok());
+        assert!(validate_out(&root.join("wrong.jpg")).is_err());
+        assert!(validate_out(&root.join(".png")).is_err());
+        assert!(validate_out(&root.join("missing/fresh.png")).is_err());
+
+        let file = root.join("regular");
+        fs::write(&file, b"x").unwrap();
+        assert!(validate_out(&file.join("fresh.png")).is_err());
+
+        let occupied = root.join("occupied.png");
+        fs::write(&occupied, b"x").unwrap();
+        assert!(validate_out(&occupied).is_err());
+
+        let dangling = root.join("dangling.png");
+        symlink(root.join("absent.png"), &dangling).unwrap();
+        assert!(validate_out(&dangling).is_err());
+
+        assert!(validate_camera_photo_base(&root.join("fresh")).is_ok());
+        fs::write(root.join("taken-jpg.JPG"), b"x").unwrap();
+        assert!(validate_camera_photo_base(&root.join("taken-jpg")).is_err());
+        fs::write(root.join("taken-heic.HEIC"), b"x").unwrap();
+        assert!(validate_camera_photo_base(&root.join("taken-heic")).is_err());
+        assert!(validate_camera_photo_base(&root.join("missing/fresh")).is_err());
+        assert!(validate_camera_photo_base(&file.join("fresh")).is_err());
+
+        let link_dir = root.join("link-dir");
+        symlink(&root, &link_dir).unwrap();
+        assert!(validate_camera_photo_base(&link_dir.join("fresh")).is_err());
     }
 }
 

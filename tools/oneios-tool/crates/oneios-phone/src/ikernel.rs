@@ -433,6 +433,9 @@ pub enum Command {
         /// Replace the installed Ultra Island dylib in a stopped 24B156 root without changing settings or launchd
         #[arg(long, value_name = "PATH")]
         ultra_island: Option<PathBuf>,
+        /// Stage the signed guest VPN authentication helper.
+        #[arg(long, value_name = "FILE")]
+        vpn_auth: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -502,7 +505,7 @@ pub enum Command {
     },
     /// Sync all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to the phone's staged ikernel-root:
     /// rebuilds V54AP registry.bin (exclaves stripped, sRGB gamut, 256-byte linear display pipe, IOMFBNumLayers dict),
-    /// writes identity, merges hosted preferences and launchd jobs (restores duetexpertd on demand and CommCenter with native-cellular=1 or s26-cellular=1),
+    /// writes identity, merges hosted preferences and launchd jobs (including CommCenter by default on a matched S25 Ultra),
     /// patches V54/AVCaptureSession.plist and com.apple.camera.plist, optionally stages
     /// iDroidAudio.driver and ISP.mediacapture, and patches 24B156 preferredScale to @3x
     SyncV54 {
@@ -1019,11 +1022,11 @@ pub fn stop_lines() -> String {
     s += "if [ -d \"$CG\" ]; then\n";
     s += "  n=$(grep -c . \"$CG/cgroup.procs\" 2>/dev/null || true); [ -n \"$n\" ] || n=0\n";
     s += "  [ ! -e \"$CG/cgroup.kill\" ] || echo 1 > \"$CG/cgroup.kill\" 2>/dev/null || true\n";
-    s += "  t=0; while [ -s \"$CG/cgroup.procs\" ] && [ $t -lt 50 ]; do\n";
+    s += "  t=0; while grep -q . \"$CG/cgroup.procs\" 2>/dev/null && [ $t -lt 50 ]; do\n";
     s += "    for p in $(cat \"$CG/cgroup.procs\" 2>/dev/null); do kill -9 \"$p\" 2>/dev/null || true; done\n";
     s += "    sleep 0.1; t=$((t + 1))\n";
     s += "  done\n";
-    s += "  [ -s \"$CG/cgroup.procs\" ] && echo \"@@LEFT $(cat \"$CG/cgroup.procs\" | tr '\\n' ' ')\"\n";
+    s += "  grep -q . \"$CG/cgroup.procs\" 2>/dev/null && echo \"@@LEFT $(cat \"$CG/cgroup.procs\" | tr '\\n' ' ')\"\n";
     s += "  rmdir \"$CG\" 2>/dev/null || true\n";
     s += "fi\n";
     s += "echo \"@@ENDED $n\"\n";
@@ -1040,15 +1043,18 @@ fn cgroup_lines() -> String {
 
 /// The command that starts PROGRAM inside the cgroup at OOM score 0: `sh -c` puts itself in, then execs it.
 fn in_cgroup(command: &str) -> String {
+    // Expand the checked paths and quoted arguments in the calling shell. IK and G are
+    // local variables there. sh -c takes a label for $0, then the exact argv for exec.
     format!(
-        "sh -c 'echo $$ > {CGROUP}/cgroup.procs || exit 125; echo 0 > /proc/self/oom_score_adj 2>/dev/null; exec {command}'"
+        "sh -c 'echo $$ > {CGROUP}/cgroup.procs || exit 125; echo 0 > /proc/self/oom_score_adj 2>/dev/null; exec \"$@\"' oneios-cgroup {command}"
     )
 }
 
 /// The lines that refuse when the cgroup has processes (a boot or a run is going).
 fn busy_check() -> String {
+    // cgroupfs can report st_size 0 even with live processes in the group.
     format!(
-        "if [ -s {CGROUP}/cgroup.procs ]; then echo \"@@REFUSED ikernel is running ($(grep -c . {CGROUP}/cgroup.procs) processes): phone ikernel stop first\"; exit 3; fi\n"
+        "if grep -q . {CGROUP}/cgroup.procs 2>/dev/null; then echo \"@@REFUSED ikernel is running ($(grep -c . {CGROUP}/cgroup.procs) processes): phone ikernel stop first\"; exit 3; fi\n"
     )
 }
 
@@ -1166,7 +1172,7 @@ pub fn boot_script(opts: &RunOpts, gpu: bool, extra: &[String]) -> Result<String
         s += "[ -x \"$G/bin/gpu-host\" ] || { echo '@@REFUSED no gpu/bin/gpu-host: stage a build with the GPU host (build ikernel gpu)'; exit 3; }\n";
         s += "mkdir -p \"$G/tmp\"; rm -f \"$G/host.log\"\n";
         let host = in_cgroup(&format!(
-            "{BB} setsid env HOME=$G TMPDIR=$G/tmp $G/bin/gpu-host -v {GPU_SOCKET}",
+            "{BB} setsid env HOME=\"$G\" TMPDIR=\"$G/tmp\" \"$G/bin/gpu-host\" -v {GPU_SOCKET}",
             BB = crate::adb::BUSYBOX
         ));
         s += &format!("(cd \"$G\" && {host} > \"$G/host.log\" 2>&1 < /dev/null &)\n");
@@ -1687,6 +1693,7 @@ pub fn collect_update_items(
     registry: Option<&Path>,
     bundle: Option<&Path>,
     ultra_island: Option<&Path>,
+    vpn_auth: Option<&Path>,
 ) -> Result<Vec<UpdateItem>> {
     let mut items = Vec::new();
     let mut push_rt = |rel: &str, local: &Path| -> Result<()> {
@@ -1694,6 +1701,8 @@ pub fn collect_update_items(
         use oneios_package::pack;
         let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
             path == Path::new(pack::IKERNEL_ISLAND)
+                || path == Path::new(pack::IKERNEL_BOOT_GUARD)
+                || path == Path::new(pack::IKERNEL_VPN_AUTH)
                 || path == Path::new(pack::IKERNEL_CAMERA_ZOOM)
                 || pack::ikernel_guest_files()
                     .chain(pack::IKERNEL_APP_FILES)
@@ -1758,9 +1767,24 @@ pub fn collect_update_items(
             in_root: true,
         });
     }
+    if let Some(path) = vpn_auth {
+        let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+        validate_island_header(&bytes).context("--vpn-auth requires an arm64e Mach-O dylib")?;
+        let slices = oneios_tweaks::macho::describe(&bytes).map_err(|e| anyhow!("--vpn-auth signature: {e}"))?;
+        if !matches!(slices.as_slice(), [s] if s.identifier == "org.oneios.VPNAuth") {
+            bail!("--vpn-auth requires the signed OneiOS VPN authentication helper");
+        }
+        items.push(UpdateItem {
+            local: path.to_owned(),
+            rel: "usr/local/lib/liboneios-vpn-auth.dylib".into(),
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            mode: "0755",
+            in_root: true,
+        });
+    }
     if items.is_empty() {
         bail!(
-            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle or --ultra-island"
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island or --vpn-auth"
         );
     }
     Ok(items)
@@ -2561,28 +2585,23 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
     }
-    let update_items = if let Command::Update {
-        gpuhost,
-        ikernel,
-        xnuhost,
-        runtime_files,
-        registry,
-        bundle,
-        ultra_island,
-    } = &command
-    {
-        Some(collect_update_items(
-            gpuhost.as_deref(),
-            ikernel.as_deref(),
-            xnuhost.as_deref(),
-            runtime_files,
-            registry.as_deref(),
-            bundle.as_deref(),
-            ultra_island.as_deref(),
-        )?)
-    } else {
-        None
-    };
+    let update_items =
+        if let Command::Update { gpuhost, ikernel, xnuhost, runtime_files, registry, bundle, ultra_island, vpn_auth } =
+            &command
+        {
+            Some(collect_update_items(
+                gpuhost.as_deref(),
+                ikernel.as_deref(),
+                xnuhost.as_deref(),
+                runtime_files,
+                registry.as_deref(),
+                bundle.as_deref(),
+                ultra_island.as_deref(),
+                vpn_auth.as_deref(),
+            )?)
+        } else {
+            None
+        };
     let allow_treble = matches!(
         &command,
         Command::Stage { allow_treble: true, .. }
@@ -2820,31 +2839,71 @@ pub fn sync_v54_cleanup_script() -> &'static str {
      done\n"
 }
 
-/// Resolve native cellular for guest preparation with the same opt-in
-/// precedence as xnuhost. The S26 opt-in applies only to the matched host.
-pub(super) fn sync_native_cellular_for_host(conf: &str, s26_ultra_host: bool) -> Result<bool> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CellularHost {
+    S25Ultra,
+    S26Ultra,
+    Other,
+}
+
+/// Keep the physical checks in sync with xnuhost's session::native_cellular_host.
+/// A forced profile, vendor model fallback or SoC alone cannot select a radio default.
+fn cellular_host(model: &str, device: &str, soc_model: &str) -> CellularHost {
+    if model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
+        && device == "pa3q"
+        && soc_model.eq_ignore_ascii_case("SM8750")
+    {
+        CellularHost::S25Ultra
+    } else if model.eq_ignore_ascii_case("SM-S948B") && device == "m3q" && soc_model.eq_ignore_ascii_case("SM8850") {
+        CellularHost::S26Ultra
+    } else {
+        CellularHost::Other
+    }
+}
+
+fn sync_native_cellular_for_host(conf: &str, host: CellularHost) -> Result<bool> {
     let native = session_flag_opt(conf, "native-cellular")?;
     let s26 = session_flag_opt(conf, "s26-cellular")?.unwrap_or(false);
-    Ok(if s26_ultra_host { s26 && native != Some(false) } else { native == Some(true) })
-}
-
-pub(super) fn s26_ultra_host_match(model: &str, device: &str, soc_model: &str) -> bool {
-    model.eq_ignore_ascii_case("SM-S948B") && device == "m3q" && soc_model.eq_ignore_ascii_case("SM8850")
-}
-
-fn s26_ultra_adb_host_match(adb: &Adb) -> Result<bool> {
-    let props = adb.root_ok(
-        "getprop ro.product.model; getprop ro.product.device; getprop ro.soc.model",
-        "reading cellular host identity",
-    )?;
-    let mut lines = props.lines();
-    Ok(match (lines.next(), lines.next(), lines.next(), lines.next()) {
-        (Some(model), Some(device), Some(soc), None) => s26_ultra_host_match(model.trim(), device.trim(), soc.trim()),
-        _ => false,
+    Ok(match host {
+        CellularHost::S25Ultra => native.unwrap_or(true),
+        CellularHost::S26Ultra => s26 && native != Some(false),
+        CellularHost::Other => native.unwrap_or(false),
     })
 }
 
-pub(super) fn current_s26_ultra_host_match() -> bool {
+// Use the existing sync snapshot. Collect only the image's radio setting, in the
+// same order as configured_root, without importing image identity preferences.
+const CELLULAR_SNAPSHOT: &str = r#"
+printf '@@V54_CELLULAR\t%s\t%s\t%s\n' "$(getprop ro.product.model)" "$(getprop ro.product.device)" "$(getprop ro.soc.model)"
+I=/data/local/tmp/oneios/image
+for F in "$I/xnuhost.conf" "$I/overlay/userland/xnuhost.conf"; do
+    if [ -f "$F" ] && [ ! -L "$F" ]; then
+        sed -n 's/^[[:space:]]*native-cellular=/@@V54_IMAGE native-cellular=/p' "$F"
+        echo
+    fi
+done
+"#;
+
+fn sync_native_cellular_from_snapshot(snapshot: &str, conf: &str) -> Result<bool> {
+    let props = snapshot.lines().find_map(|line| line.strip_prefix("@@V54_CELLULAR\t")).unwrap_or_default();
+    let mut fields = props.split('\t');
+    let host = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(model), Some(device), Some(soc), None) => cellular_host(model.trim(), device.trim(), soc.trim()),
+        _ => CellularHost::Other,
+    };
+    if host == CellularHost::S25Ultra {
+        let mut settings = String::new();
+        for line in snapshot.lines().filter_map(|line| line.strip_prefix("@@V54_IMAGE ")) {
+            settings.push_str(line);
+            settings.push('\n');
+        }
+        settings.push_str(conf);
+        return sync_native_cellular_for_host(&settings, host);
+    }
+    sync_native_cellular_for_host(conf, host)
+}
+
+fn current_cellular_host() -> CellularHost {
     let property = |name: &str| {
         std::process::Command::new("/system/bin/getprop")
             .arg(name)
@@ -2855,8 +2914,8 @@ pub(super) fn current_s26_ultra_host_match() -> bool {
             .map(|value| value.trim().to_owned())
     };
     match (property("ro.product.model"), property("ro.product.device"), property("ro.soc.model")) {
-        (Some(model), Some(device), Some(soc_model)) => s26_ultra_host_match(&model, &device, &soc_model),
-        _ => false,
+        (Some(model), Some(device), Some(soc_model)) => cellular_host(&model, &device, &soc_model),
+        _ => CellularHost::Other,
     }
 }
 
@@ -3220,8 +3279,8 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
 /// 2. Pulls existing preferences, `disabled.plist`, and `System/Library/xpc/launchd.plist`, merges hosted
 ///    `prefs.toml` (including Always-On Display + `Preferences` watchdog exemptions + clearing `SBDontLockEver`) +
 ///    `launchd.rs` disables + `ensure_own_jobs()` (`dev.idroid.dns` & `dev.idroid.installd`), and stages them back
-///    atomically with SHA-256 verification. CommCenter and its mobile helper are enabled when the session
-///    configuration sets `native-cellular=1` or `s26-cellular=1` (explicit `native-cellular=0` wins). Re-run this command after changing that setting.
+///    atomically with SHA-256 verification. CommCenter defaults on for the matched S25 Ultra. The matched
+///    S26 Ultra requires `s26-cellular=1`. Elsewhere use `native-cellular=1`. Explicit `native-cellular=0` wins.
 /// 3. Rebuilds the V54 rear groups and front camera from the saved original for HAL video, MultiCam and microphone input
 ///    and 12 MP stills. Seeds JPEG only if Camera has no saved format.
 /// 4. Optionally stages `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/{iDroidAudio,Info.plist}` and
@@ -3481,6 +3540,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
          else echo '@@V54_CAMERA_ABSENT'\n\
          fi\n"
     );
+    pull_script += CELLULAR_SNAPSHOT;
     pull_script += &replaykit_snapshot();
     if devicetree.is_none() {
         pull_script += "cp \"$R/System/Library/Caches/idroid/DeviceTree\" \"$P/DeviceTree\"\n";
@@ -3514,7 +3574,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
     let conf_local = work.join("xnuhost.conf");
     adb.pull(&format!("{pull_dir}/xnuhost.conf"), &conf_local.display().to_string())?;
     let conf_text = fs::read_to_string(&conf_local).with_context(|| conf_local.display().to_string())?;
-    let native_cellular = sync_native_cellular_for_host(&conf_text, s26_ultra_adb_host_match(adb)?)?;
+    let native_cellular = sync_native_cellular_from_snapshot(&r.out, &conf_text)?;
     let bb_local = work.join("baseband_version");
     let host_baseband = adb
         .pull(&format!("{pull_dir}/baseband_version"), &bb_local.display().to_string())
@@ -3904,6 +3964,14 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relative_paths_reject_tildes() {
+        assert!(super::valid_rel_path("assets/icon@3x.png", "file").is_ok());
+        for path in ["~/file", "assets/icon~ipad.png", "assets/~user"] {
+            assert!(super::valid_rel_path(path, "file").is_err(), "{path}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn cold_gpu_cache_preserves_both_runs_and_refuses_double_parking() {
@@ -4253,6 +4321,27 @@ mod tests {
     }
 
     #[test]
+    fn vpn_auth_update_rejects_unsigned_or_invalid_helpers() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let dir = std::env::temp_dir().join(format!("oneios-test-vpn-auth-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let payload = dir.join("helper.dylib");
+        let parsed = Cli::try_parse_from(["ikernel", "update", "--vpn-auth", payload.to_str().unwrap()]).unwrap();
+        assert!(matches!(parsed.cmd, Command::Update { vpn_auth: Some(ref path), .. } if path == &payload));
+        fs::write(&payload, b"invalid").unwrap();
+        assert!(collect_update_items(None, None, None, &[], None, None, None, Some(&payload)).is_err());
+        let unsigned = [0xfeedfacfu32, 0x0100000c, 0x80000002, 6, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
+        fs::write(&payload, unsigned).unwrap();
+        assert!(collect_update_items(None, None, None, &[], None, None, None, Some(&payload)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn update_existing_island_is_scoped_and_checks_original() {
         use clap::Parser;
         #[derive(Parser)]
@@ -4263,10 +4352,11 @@ mod tests {
         assert!(matches!(Cli::try_parse_from(["ikernel", "island"]).unwrap().cmd, Command::Island));
         let dir = std::env::temp_dir().join(format!("oneios-test-island-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
         let payload = dir.join("new.dylib");
         let parsed = Cli::try_parse_from(["ikernel", "update", "--ultra-island", payload.to_str().unwrap()]).unwrap();
         assert!(matches!(parsed.cmd,Command::Update{ultra_island:Some(ref path),..} if path==&payload));
-        let collect = || collect_update_items(None, None, None, &[], None, None, Some(&payload));
+        let collect = || collect_update_items(None, None, None, &[], None, None, Some(&payload), None);
         fs::write(&payload, b"invalid").unwrap();
         assert!(collect().is_err());
         let header = [0xfeedfacfu32, 0x0100000c, 0x80000002, 6, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
@@ -4458,6 +4548,25 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_launch_preserves_local_paths_and_arguments() {
+        let launch = in_cgroup("\"$IK\" '%s\\n' \"$G/gpu host\" 'two words'");
+        // Exercise both shells using an ordinary stdout sink, without touching a cgroup.
+        let launch = launch
+            .replace(&format!("{CGROUP}/cgroup.procs"), "/dev/null")
+            .replace("/proc/self/oom_score_adj", "/dev/null");
+        let result = std::process::Command::new("sh")
+            .env_remove("IK")
+            .env_remove("G")
+            .args(["-c", &format!("IK=printf; G='a directory'; {launch}")])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(result.stdout, b"a directory/gpu host\ntwo words\n");
+        assert!(busy_check().contains("grep -q ."));
+        assert_eq!(stop_lines().matches("grep -q .").count(), 2);
+    }
+
+    #[test]
     fn run_script_quotes_and_cleans_up() {
         let opts = RunOpts { reference: true, log: Some("trap,missing".into()) };
         let s = run_script(&opts, &["/usr/local/bin/hello".into(), "a=1".into()], 30, "run-ref.log").unwrap();
@@ -4486,7 +4595,7 @@ mod tests {
         }
         let g = boot_script(&RunOpts { reference: true, log: None }, true, &[]).unwrap();
         assert!(g.contains("--gpu @oneios-ikernel-gpu --gpu-not cameracaptured"));
-        assert!(g.contains("gpu-host -v @oneios-ikernel-gpu"));
+        assert!(g.contains("\"$G/bin/gpu-host\" -v @oneios-ikernel-gpu"));
         assert!(boot_script(&RunOpts::default(), false, &["a;b".into()]).is_err());
     }
 
@@ -4636,7 +4745,7 @@ mod tests {
         let reg = dir.join("registry.bin");
         fs::write(&gh, b"fake-gpuhost").unwrap();
         fs::write(&reg, b"fake-reg").unwrap();
-        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None, None).unwrap();
+        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None, None, None).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].rel, "bin/ikernel-gpuhost");
         assert_eq!(items[0].mode, "0755");
@@ -4649,7 +4758,7 @@ mod tests {
         let root_only = update_script(&items[1..], &[]);
         assert!(root_only.find("pidof xnuhost ikernel").unwrap() < root_only.find("cp ").unwrap());
         assert!(!root_only.contains("runtime.sha256"));
-        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None, None).is_err());
+        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None, None, None).is_err());
         let bundle = collect_update_items(
             None,
             None,
@@ -4667,7 +4776,10 @@ mod tests {
                 ),
                 format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/OneiOS={}", gh.display()),
                 format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/AppIcon60x60-3x.png={}", reg.display()),
+                format!("lib/guest/ikernel/24B156/usr/local/lib/liboneios-boot-guard.dylib={}", gh.display()),
+                format!("lib/guest/ikernel/24B156/usr/local/lib/liboneios-vpn-auth.dylib={}", gh.display()),
             ],
+            None,
             None,
             None,
             None,
@@ -4682,6 +4794,8 @@ mod tests {
         assert_eq!(bundle[6].mode, "0644");
         assert_eq!(bundle[7].mode, "0755");
         assert_eq!(bundle[8].mode, "0644");
+        assert_eq!(bundle[9].mode, "0755");
+        assert_eq!(bundle[10].mode, "0755");
         assert!(dns_payload(&gh).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -4770,18 +4884,39 @@ mod tests {
     }
 
     #[test]
-    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s26() {
-        assert!(!sync_native_cellular_for_host("", true).unwrap());
-        assert!(!sync_native_cellular_for_host("", false).unwrap());
-        assert!(sync_native_cellular_for_host("s26-cellular=1", true).unwrap());
-        assert!(!sync_native_cellular_for_host("s26-cellular=1", false).unwrap());
-        assert!(!sync_native_cellular_for_host("s26-cellular=0", true).unwrap());
-        assert!(!sync_native_cellular_for_host("native-cellular=0", true).unwrap());
-        assert!(!sync_native_cellular_for_host("native-cellular=1", true).unwrap());
-        assert!(sync_native_cellular_for_host("native-cellular=1", false).unwrap());
-        assert!(s26_ultra_host_match("SM-S948B", "m3q", "SM8850"));
-        assert!(!s26_ultra_host_match("SM-S948U", "m3q", "SM8850"));
-        assert!(!s26_ultra_host_match("SM-S948B", "m3q", "SM8850\n"));
+    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s25_ultra() {
+        use CellularHost::*;
+        for model in ["SM-S938B", "SM-S938U1", "sm-s938n"] {
+            let host = cellular_host(model, "pa3q", "sm8750");
+            assert_eq!(host, S25Ultra);
+            assert!(sync_native_cellular_for_host("", host).unwrap());
+            assert!(sync_native_cellular_for_host("native-cellular=1\ns26-cellular=0", host).unwrap());
+            assert!(!sync_native_cellular_for_host("native-cellular=0\ns26-cellular=1", host).unwrap());
+        }
+        for (model, device, soc) in [
+            ("SM-S931B", "pa1q", "SM8750"),
+            ("SM-S936B", "pa3q", "SM8750"),
+            ("SM-S938U", "pa2q", "SM8750"),
+            ("SM-S938U", "PA3Q", "SM8750"),
+            ("SM-S938U", "pa3q", "SM8650"),
+            ("SM-S938U", "pa3q", ""),
+            ("", "pa3q", "SM8750"),
+            ("SM-S928B", "e3q", "SM8650"),
+            ("SM-S948U", "m3q", "SM8850"),
+            ("SM-S948B", "m3q", "SM8850\n"),
+        ] {
+            let host = cellular_host(model, device, soc);
+            assert_eq!(host, Other, "{model}/{device}/{soc}");
+            assert!(!sync_native_cellular_for_host("host-device=galaxy-s25-ultra\ns26-cellular=1", host).unwrap());
+            assert!(sync_native_cellular_for_host("native-cellular=1", host).unwrap());
+        }
+        let s26 = cellular_host("SM-S948B", "m3q", "SM8850");
+        assert_eq!(s26, S26Ultra);
+        assert!(!sync_native_cellular_for_host("", s26).unwrap());
+        assert!(sync_native_cellular_for_host("s26-cellular=1", s26).unwrap());
+        assert!(!sync_native_cellular_for_host("s26-cellular=0", s26).unwrap());
+        assert!(!sync_native_cellular_for_host("native-cellular=0", s26).unwrap());
+        assert!(!sync_native_cellular_for_host("native-cellular=1", s26).unwrap());
     }
 
     #[test]
@@ -4807,32 +4942,50 @@ mod tests {
     }
 
     #[test]
+    fn sync_v54_s25_cellular_respects_image_then_overlay_then_user_settings() {
+        let props = "@@V54_CELLULAR\tSM-S938U1\tpa3q\tSM8750\r\n";
+        assert!(sync_native_cellular_from_snapshot(props, "").unwrap());
+        let image = format!("{props}@@V54_IMAGE native-cellular=0\n");
+        assert!(!sync_native_cellular_from_snapshot(&image, "").unwrap());
+        assert!(sync_native_cellular_from_snapshot(&image, "native-cellular=1").unwrap());
+        let overlay = format!("{image}@@V54_IMAGE native-cellular=1\n");
+        assert!(sync_native_cellular_from_snapshot(&overlay, "").unwrap());
+        assert!(!sync_native_cellular_from_snapshot(&overlay, "native-cellular=0").unwrap());
+        for incomplete in ["", "@@V54_CELLULAR\tSM-S938B\tpa3q", "@@V54_CELLULAR\tSM-S938B\tpa3q\tSM8750\textra"] {
+            assert!(!sync_native_cellular_from_snapshot(incomplete, "").unwrap());
+        }
+    }
+
+    #[test]
     fn sync_v54_reads_native_cellular_from_session_config() {
-        assert!(!sync_native_cellular_for_host("", false).unwrap());
+        use CellularHost::*;
+        assert!(!sync_native_cellular_for_host("", Other).unwrap());
         assert!(!sync_native_cellular_for_host(
             "# native-cellular=1\n# s26-cellular=1\nother-native-cellular=1\n",
-            true
+            S26Ultra
         )
         .unwrap());
         for value in ["1", "yes", "true"] {
-            assert!(sync_native_cellular_for_host(&format!("  native-cellular={value}\r\n"), false).unwrap());
-            assert!(sync_native_cellular_for_host(&format!("  s26-cellular={value}\r\n"), true).unwrap());
+            assert!(sync_native_cellular_for_host(&format!("  native-cellular={value}\r\n"), Other).unwrap());
+            assert!(sync_native_cellular_for_host(&format!("  s26-cellular={value}\r\n"), S26Ultra).unwrap());
         }
         for value in ["0", "no", "false"] {
-            assert!(!sync_native_cellular_for_host(&format!("native-cellular=1\nnative-cellular={value}\n"), false)
+            for host in [S25Ultra, Other] {
+                assert!(!sync_native_cellular_for_host(&format!("native-cellular=1\nnative-cellular={value}\n"), host)
+                    .unwrap());
+            }
+            assert!(
+                !sync_native_cellular_for_host(&format!("s26-cellular=1\ns26-cellular={value}\n"), S26Ultra).unwrap()
+            );
+            assert!(!sync_native_cellular_for_host(&format!("s26-cellular=1\nnative-cellular={value}\n"), S26Ultra)
                 .unwrap());
-            assert!(!sync_native_cellular_for_host(&format!("s26-cellular=1\ns26-cellular={value}\n"), true).unwrap());
-            assert!(
-                !sync_native_cellular_for_host(&format!("s26-cellular=1\nnative-cellular={value}\n"), true).unwrap()
-            );
-            assert!(
-                !sync_native_cellular_for_host(&format!("native-cellular={value}\ns26-cellular=1\n"), true).unwrap()
-            );
+            assert!(!sync_native_cellular_for_host(&format!("native-cellular={value}\ns26-cellular=1\n"), S26Ultra)
+                .unwrap());
         }
-        assert!(sync_native_cellular_for_host("s26-cellular=1\nnative-cellular=1\n", true).unwrap());
-        assert!(sync_native_cellular_for_host("native-cellular= 1", false).is_err());
-        assert!(sync_native_cellular_for_host("native-cellular=auto\nnative-cellular=1", false).is_err());
-        assert!(sync_native_cellular_for_host("s26-cellular=maybe", true).is_err());
+        assert!(sync_native_cellular_for_host("s26-cellular=1\nnative-cellular=1\n", S26Ultra).unwrap());
+        assert!(sync_native_cellular_for_host("native-cellular= 1", Other).is_err());
+        assert!(sync_native_cellular_for_host("native-cellular=auto\nnative-cellular=1", Other).is_err());
+        assert!(sync_native_cellular_for_host("s26-cellular=maybe", S26Ultra).is_err());
     }
 
     #[test]

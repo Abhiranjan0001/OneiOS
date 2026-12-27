@@ -13,8 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::darwin as d;
 use crate::proc;
 use crate::sys::errno;
-use crate::trap::Sys;
-use crate::vm;
+use crate::trap::{copy_in, copy_out, Sys};
 
 // <fcntl.h>: on a 64-bit host the *64 commands are the plain ones (F_GETLK64 == F_GETLK).
 const F_GETLK64: c_int = libc::F_GETLK;
@@ -44,10 +43,6 @@ struct DTimespec {
     nsec: i64,
 }
 
-fn gp<T>(addr: u64) -> *mut T {
-    addr as usize as *mut T
-}
-
 /// This process has asked for a record lock: from then on its own look at a file could drop one (exec_target.rs).
 static g_record_lock: AtomicBool = AtomicBool::new(false);
 
@@ -62,12 +57,10 @@ pub fn note_record_lock() {
 /// F_OFD_* variants. arg is the guest address of Darwin's struct flock (struct
 /// flocktimeout for the timed ones).
 pub fn do_fcntl_lock(fd: c_int, cmd: c_int, arg: u64) -> Sys {
-    let dsz = size_of::<DFlock>() as u64;
-    if !vm::range_in_guest(arg, dsz) {
+    let mut df = DFlock::default();
+    if !copy_in((&raw mut df).cast(), arg, size_of::<DFlock>()) {
         return Sys::fail(d::EFAULT_);
     }
-    // SAFETY: the range is in the guest's address space (checked above); the guest's memory may be unaligned.
-    let mut df: DFlock = unsafe { gp::<DFlock>(arg).read_unaligned() };
     // SAFETY: flock64 is plain data.
     let mut lf: libc::flock64 = unsafe { core::mem::zeroed() };
     // An unknown type must never become an unlock. XNU also accepts F_UNLCK in a query, where only a
@@ -90,7 +83,7 @@ pub fn do_fcntl_lock(fd: c_int, cmd: c_int, arg: u64) -> Sys {
     lf.l_start = df.start;
     lf.l_len = df.len;
     lf.l_pid = 0;
-    if matches!(cmd, 8..=10) {
+    if matches!(cmd, 8 | 9) {
         note_record_lock(); // (the F_OFD_* ones belong to the descriptor: no other close drops them)
     }
     let mut lcmd = match cmd {
@@ -104,11 +97,14 @@ pub fn do_fcntl_lock(fd: c_int, cmd: c_int, arg: u64) -> Sys {
     if cmd == 10 || cmd == 93 {
         // struct flocktimeout: the flock, then a timespec. Linux has no timed lock wait: cap each sleep at
         // 5 ms and count the real time since the first conflict (iDroid #2561).
-        if !vm::range_in_guest(arg + dsz, size_of::<DTimespec>() as u64) {
+        let mut to = DTimespec::default();
+        // The successful copy of df bounds arg + sizeof(df) in the guest range.
+        if !copy_in((&raw mut to).cast(), arg + size_of::<DFlock>() as u64, size_of::<DTimespec>()) {
             return Sys::fail(d::EFAULT_);
         }
-        // SAFETY: checked above.
-        let to: DTimespec = unsafe { gp::<DTimespec>(arg + dsz).read_unaligned() };
+        if cmd == 10 {
+            note_record_lock();
+        }
         // Widen before scaling the guest's 64-bit seconds, and keep sub-millisecond timeouts.
         let timeout_ns = i128::from(to.sec) * 1_000_000_000 + i128::from(to.nsec);
         let mut start_ns: i128 = -1;
@@ -161,8 +157,53 @@ pub fn do_fcntl_lock(fd: c_int, cmd: c_int, arg: u64) -> Sys {
         // XNU reports the owner process's pid, and -1 for a lock it cannot name one for
         // (an OFD or flock lock). The host's pid is not the guest's.
         df.pid = if lf.l_pid > 0 { proc::guest_pid_of(lf.l_pid) } else { lf.l_pid };
-        // SAFETY: the range was checked at the top.
-        unsafe { gp::<DFlock>(arg).write_unaligned(df) };
+        if !copy_out(arg, (&raw const df).cast(), size_of::<DFlock>()) {
+            return Sys::fail(d::EFAULT_);
+        }
     }
     Sys::ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    #[test]
+    fn lock_queries_and_timeouts_use_accessible_guest_records() {
+        // SAFETY: successful memfd_create returns an owned, seekable file.
+        let raw = unsafe { libc::memfd_create(c"record-lock".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw >= 0);
+        let file = unsafe { std::fs::File::from_raw_fd(raw) };
+        let fd = file.as_raw_fd();
+        let page = vm::test_guest_page();
+        let query = DFlock { type_: 1, ..DFlock::default() };
+        let addr = page + 1;
+        assert!(copy_out(addr, (&raw const query).cast(), size_of::<DFlock>()));
+        assert_eq!(do_fcntl_lock(fd, 7, addr), Sys::ok(0));
+        let mut result = DFlock::default();
+        assert!(copy_in((&raw mut result).cast(), addr, size_of::<DFlock>()));
+        assert_eq!(result.type_, 2);
+        // SAFETY: change only this test's private guest page.
+        unsafe {
+            let host_page = libc::sysconf(libc::_SC_PAGESIZE) as u64;
+            if host_page < vm::kPage {
+                let boundary = page + host_page;
+                let timed = boundary - size_of::<DFlock>() as u64;
+                assert!(copy_out(timed, (&raw const query).cast(), size_of::<DFlock>()));
+                assert_eq!(libc::mprotect(boundary as *mut _, host_page as usize, libc::PROT_NONE), 0);
+                for command in [10, 93] {
+                    assert_eq!(do_fcntl_lock(fd, command, timed), Sys::fail(d::EFAULT_));
+                }
+            }
+            assert_eq!(libc::mprotect(page as *mut _, vm::kPage as usize, libc::PROT_READ), 0);
+            assert_eq!(do_fcntl_lock(fd, 7, addr), Sys::fail(d::EFAULT_));
+            assert_eq!(libc::mprotect(page as *mut _, vm::kPage as usize, libc::PROT_NONE), 0);
+            for command in [7, 8, 10, 92, 93] {
+                assert_eq!(do_fcntl_lock(fd, command, addr), Sys::fail(d::EFAULT_));
+            }
+            assert_eq!(libc::munmap(page as *mut _, vm::kPage as usize), 0);
+        }
+    }
 }

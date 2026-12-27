@@ -26,6 +26,7 @@ static g_dit: AtomicBool = AtomicBool::new(false);
 static g_sb: AtomicBool = AtomicBool::new(false);
 static g_frintts: AtomicBool = AtomicBool::new(false);
 static g_sha3: AtomicBool = AtomicBool::new(false);
+static g_sha512: AtomicBool = AtomicBool::new(false);
 static g_cntpct: AtomicBool = AtomicBool::new(false);
 static g_lse: AtomicBool = AtomicBool::new(false);
 static g_ilrcpc: AtomicBool = AtomicBool::new(false);
@@ -154,7 +155,9 @@ fn rewrite_page(pc: u64) -> bool {
                 continue;
             }
             let count = ((hi - lo) / 4) as usize;
-            core::ptr::copy_nonoverlapping(lo as *const u32, words.as_mut_ptr(), count);
+            if !crate::trap::copy_in(words.as_mut_ptr().cast(), lo, count * 4) {
+                continue;
+            }
             let mut changed = false;
             for w in &mut words[..count] {
                 let p = plain_forms::plain_form(*w, l);
@@ -184,10 +187,12 @@ fn rewritten_meanwhile(pc: u64) -> bool {
         return false;
     }
     let _g = RangesGuard::lock();
-    // SAFETY: guarded by `RANGES_LOCK`; `pc` is the mapped trapping instruction word.
+    let mut insn = 0u32;
+    // SAFETY: ranges are guarded by RANGES_LOCK. The mapping can disappear.
     unsafe {
         ((*G_RANGES.0.get()).contains(pc) || crate::loader::in_shared_exec(pc))
-            && plain_forms::is_plain((pc as *const u32).read_unaligned())
+            && crate::trap::copy_in((&raw mut insn).cast(), pc, 4)
+            && plain_forms::is_plain(insn)
     }
 }
 
@@ -1926,6 +1931,8 @@ pub fn init() {
     let rcpc2_ = rcpc2::init(hwcap);
     let sha3_ = hwcap & HWCAP_SHA3 == 0;
     g_sha3.store(sha3_, Ordering::Relaxed);
+    let sha512_ = hwcap & HWCAP_SHA512 == 0;
+    g_sha512.store(sha512_, Ordering::Relaxed);
     // SAFETY: getauxval has no precondition.
     let hw2 = unsafe { libc::getauxval(libc::AT_HWCAP2) } as u64;
     let (dit, sb, frint) = (hwcap & HWCAP_DIT == 0, hwcap & HWCAP_SB == 0, hw2 & HWCAP2_FRINT == 0);
@@ -1955,6 +1962,7 @@ pub fn init() {
         || rcpc_
         || rcpc2_
         || sha3_
+        || sha512_
         || dit
         || sb
         || frint
@@ -1965,13 +1973,14 @@ pub fn init() {
         || hwcap & simd != simd
     {
         logf!(
-            "ikernel: isa_compat: software ARM64 instructions:%s%s%s%s%s%s%s%s%s%s%s%s%s; plain_forms on demand",
+            "ikernel: isa_compat: software ARM64 instructions:%s%s%s%s%s%s%s%s%s%s%s%s%s%s; plain_forms on demand",
             if jscvt_ { c" JSCVT" } else { c"" }.as_ptr(),
             if address_pac_ { c" address PAuth" } else { c"" }.as_ptr(),
             if generic_pac_ { c" PACGA" } else { c"" }.as_ptr(),
             if rcpc_ { c" RCpc" } else { c"" }.as_ptr(),
             if rcpc2_ || ilrcpc_ { c" RCpc2" } else { c"" }.as_ptr(),
             if sha3_ { c" SHA3" } else { c"" }.as_ptr(),
+            if sha512_ { c" SHA512" } else { c"" }.as_ptr(),
             if dit { c" DIT" } else { c"" }.as_ptr(),
             if sb { c" SB" } else { c"" }.as_ptr(),
             if frint { c" FRINTTS" } else { c"" }.as_ptr(),
@@ -2031,6 +2040,12 @@ fn host_frequency() -> u64 {
 #[path = "../../xnuhost/src/arm64_emu_a13.rs"]
 mod registers;
 
+// SHA512H, SHA512H2, SHA512SU1 and SHA512SU0 share the 0xce prefix with SHA3,
+// but have their own HWCAP. RAX1 (0xce60_8c00) is a SHA3 instruction.
+fn sha512_instruction(insn: u32) -> bool {
+    matches!(insn & 0xffe0_fc00, 0xce60_8000 | 0xce60_8400 | 0xce60_8800) || insn & 0xffff_fc00 == 0xcec0_8000
+}
+
 /// Translate iDroid's Linux signal frame to the shared register-only emulator.
 /// Memory access and PC validation remain entirely in the native runtime.
 fn emulate_simd(m: &mut mcontext_t, insn: u32) -> bool {
@@ -2069,8 +2084,10 @@ fn emulate_simd(m: &mut mcontext_t, insn: u32) -> bool {
 pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     // SAFETY: the caller's.
     let m = unsafe { &mut (*uc).uc_mcontext };
-    // SAFETY: the faulting instruction is mapped (it was fetched).
-    let insn = unsafe { (m.pc as *const u32).read_unaligned() };
+    let mut insn = 0u32;
+    if !crate::trap::copy_in((&raw mut insn).cast(), m.pc, 4) {
+        return false;
+    }
     // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
     let op = insn & 0xffffffe0;
     if op == 0xd53be020 {
@@ -2124,6 +2141,11 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
         g_frintts.load(Ordering::Relaxed),
     ) {
         return true;
+    }
+    // Dispatch before both the no-fallback fast return and SHA3's prefix test.
+    // The shared register emulator already implements all four operations.
+    if sha512_instruction(insn) {
+        return g_sha512.load(Ordering::Relaxed) && emulate_simd(m, insn);
     }
     let (jscvt_, address_pac_, generic_pac_, rcpc_, sha3_, lse_, ilrcpc_, misc_v8_, fphp_) = flags();
     let simd = g_simd_fallback.load(Ordering::Relaxed);
@@ -2350,6 +2372,31 @@ mod tests {
         generic_pac(&mut m, 1, 1, 31);
         assert_eq!((m.regs, m.pc), (before, 0x100c));
     }
+    #[test]
+    fn sha512_dispatch_uses_the_shared_register_emulator_only_for_its_four_opcodes() {
+        // SAFETY: the context is plain register storage, with an aligned FPSIMD record.
+        let mut m: mcontext_t = unsafe { core::mem::zeroed() };
+        let fp = m.__reserved.as_mut_ptr().cast::<fpsimd_context>();
+        unsafe {
+            (*fp).head = _aarch64_ctx { magic: FPSIMD_MAGIC, size: size_of::<fpsimd_context>() as u32 };
+            (*fp).vregs[0] = 1u128 << 64;
+        }
+        for insn in [0xcec0_8020, 0xce62_8820, 0xce62_8020, 0xce62_8420] {
+            assert!(sha512_instruction(insn));
+            let pc = m.pc;
+            assert!(emulate_simd(&mut m, insn));
+            assert_eq!(m.pc, pc + 4);
+            // SAFETY: fp is still the complete record above.
+            if insn == 0xcec0_8020 {
+                assert_eq!(unsafe { (*fp).vregs[0] }, 0x1_8100_0000_0000_0000);
+            }
+        }
+        assert!(sha512_instruction(0xce7f_8bff), "register 31 is valid");
+        for other in [0xce62_8c20, 0xcec0_8420, 0xce40_0000, 0xcee0_8020] {
+            assert!(!sha512_instruction(other), "{other:#x}");
+        }
+    }
+
     #[test]
     fn sha3_emulates_eor3_bcax_rax1_and_xar() {
         // SAFETY: m is plain integer fields with 16-byte aligned __reserved holding fpsimd_context.

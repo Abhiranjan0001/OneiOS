@@ -68,6 +68,7 @@ pub const TABLE: &[HostDevice] = &[
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
+            "native-cellular=1",
             "display-ack=send",
             "gpu-level=deadline",
             "cpu-ui-hold-ms=250",

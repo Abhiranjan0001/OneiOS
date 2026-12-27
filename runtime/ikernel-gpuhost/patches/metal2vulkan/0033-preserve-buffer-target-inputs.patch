@@ -1,18 +1,20 @@
-From 4b52e10e17582ef7fdaf4c4734cb3b3e1b4e3241 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Akshay <akshaynexus@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 12:47:39 +0300
 Subject: [PATCH] Runtime: preserve input attachments for sampled 2D targets
  over buffers
 
----
+
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 9e2f6a86a533bbb07edad9315e9202fb4fa13155..4f6277500b99262d7561b80454feb7e37915b6ee 100644
+index 4bc4d98d5adcbcc5ae5f425f1718d420b8a84431..74126b1324c804f0e32a05d675b7d40a57774505 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2851,6 +2851,22 @@ impl Device {
-                         {
-                             checked = Err(OverCause::LinearFeatures);
-                         }
+@@ -3160,7 +3160,23 @@ impl Device {
+                     }
+                     Unplaced::Copy | Unplaced::Refuse => {
+                         let (ground, rows) = (Ground::of(core, buffer), (*offset, *bytes_per_row));
+-                        let checked = check_over(core, &d, &shape, &mut plan, &ground, rows)?;
++                        let mut checked = check_over(core, &d, &shape, &mut plan, &ground, rows)?;
 +                        // A sampled linear target can be legal alone but prevent the entire
 +                        // MRT pass from taking its own inputs. A fetch-only pipeline has
 +                        // no bare variant. Preserve the optimal image's input capability
@@ -32,7 +34,7 @@ index 9e2f6a86a533bbb07edad9315e9202fb4fa13155..4f6277500b99262d7561b80454feb7e3
                          if let (Err(cause), Unplaced::Refuse) = (checked, unplaced) {
                              return Err(Error::Refused(Refusal::TextureNotInPlace { cause }));
                          }
-@@ -12555,3 +12571,32 @@ mod explicit_in_block_tests {
+@@ -13508,3 +13524,32 @@ mod explicit_in_block_tests {
          ));
      }
  }

@@ -263,7 +263,7 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     install::install_v54_upgrade(&firmware, &root, &kernel, build, target.members.each_ref().map(|m| m.name.as_str()))
         .map_err(|e| anyhow::anyhow!("preparing {build}: {e}"))?;
     ensure!(source_build(stage, &root)? == build, "unexpected {build} system identity");
-    configure(&root, &config)?;
+    configure(&root, &config, payload.native_cellular)?;
     payload.install(stage, &root, &config)?;
     verify_root(&kernel, &root)?;
     stopped(stage)?;
@@ -276,6 +276,12 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     println!("iKernel: checking copied iOS data");
     data_check::verify_and_restore_links(&old, &root)
         .context("could not verify the iOS data copy. Original installation kept")?;
+    // The copied Data replaced the first-install launchd overrides.
+    payload.sync_cellular_overrides(&root)?;
+    if payload.native_cellular_enabled() {
+        let build = install::root_build(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
+        oneios_fwprep::data::seed_native_cellular_migration(&root, &build)?;
+    }
     payload.verify_migrated_companion(stage, &old, &root)?;
     guest::register_migrated_companion(&old, &root, &work)?;
     // Only the verified private copy is mutable. The new root's initial Data was replaced.
@@ -491,6 +497,41 @@ mod tests {
         symlink("var", old.join("private/xarts")).unwrap();
         assert!(data_bytes(&old).is_err());
         assert_eq!(fs::read(marker).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn migrated_cellular_marker_changes_only_verified_private_copy() {
+        let (stage, _guard) = fixture();
+        let old = stage.join("ikernel-root");
+        let work = stage.join(".prepare");
+        let root = work.join("root");
+        for dir in [&old, &root] {
+            for name in DATA {
+                fs::create_dir_all(dir.join(name)).unwrap();
+            }
+        }
+        fs::create_dir_all(root.join("System/Library/CoreServices")).unwrap();
+        let version = r#"<?xml version="1.0"?><plist version="1.0"><dict><key>ProductBuildVersion</key><string>24C69</string></dict></plist>"#;
+        fs::write(root.join("System/Library/CoreServices/SystemVersion.plist"), version).unwrap();
+        fs::write(old.join("private/var/.data-volume"), "").unwrap();
+        let old_marker = old.join(oneios_fwprep::data::NATIVE_CELLULAR_MIGRATION_PREFS);
+        fs::create_dir_all(old_marker.parent().unwrap()).unwrap();
+        let original =
+            b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Other</key><string>keep</string></dict></plist>";
+        fs::write(&old_marker, original).unwrap();
+
+        copy_data(&old, &root, &work).unwrap();
+        data_check::verify_and_restore_links(&old, &root).unwrap();
+        let build = install::root_build(&root).unwrap();
+        oneios_fwprep::data::seed_native_cellular_migration(&root, &build).unwrap();
+        let bytes = fs::read(root.join(oneios_fwprep::data::NATIVE_CELLULAR_MIGRATION_PREFS)).unwrap();
+        let values = oneios_fwprep::plistx::unmarshal(&bytes).unwrap();
+        assert_eq!(
+            values.as_dictionary().unwrap().get(oneios_fwprep::data::NATIVE_CELLULAR_MIGRATION_KEY),
+            Some(&oneios_fwprep::plistx::s("24C69"))
+        );
+        assert_eq!(values.as_dictionary().unwrap().get("Other"), Some(&oneios_fwprep::plistx::s("keep")));
+        assert_eq!(fs::read(old_marker).unwrap(), original);
     }
 
     #[test]

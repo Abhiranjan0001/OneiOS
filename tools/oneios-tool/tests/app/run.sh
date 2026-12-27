@@ -10,9 +10,10 @@
 # and the dirty state, the installed app's version and certificate); build (the gradle command, --no-test, a
 # failing build, the APK's facts); doctor (each prerequisite missing and present; a token is never printed);
 # install (a new install, the same certificate, another certificate refused without an uninstall, a session
-# open, --release through gh with its .sha256); stage-scripts (the three files, their sha256 before and after).
+# open, side-by-side managers, OneiOS tags and legacy --release through gh with their .sha256);
+# stage-scripts (the three files, their sha256 before and after).
 # `app version --no-phone` also runs on the real OneOS clone when there is one. Needs openssl, git; the stand-in
-# APKs are made by `oneios-tool debug mkapk` (tests/app/mkapk.py until 2026-11-21).
+# APKs are made by `oneios-tool debug mkapk`.
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../../.." && pwd)
@@ -34,7 +35,7 @@ cat > "$F/app-android/app/build.gradle.kts" <<'G'
 android {
     compileSdk { version = release(37) }
     defaultConfig {
-        applicationId = "com.fahadali.oneos"
+        applicationId = "com.akshaynexus.oneios"
         versionCode = 115
         versionName = "0.4.86"
     }
@@ -47,7 +48,7 @@ echo "# root script of the stand-in fork" > "$F/app-android/app/src/full/assets/
 for k in a b; do
   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/$k.key" -out "$W/$k.der" -outform DER -days 2 -subj "/CN=stand-in $k" 2>/dev/null
   "$TOOL" debug mkapk "$W/$k.apk" "$W/$k.der" "apk $k"
-  printf 'Packages:\n  Package [com.fahadali.oneos] (1a2b3c4):\n    versionCode=117 minSdk=31 targetSdk=37\n    versionName=0.4.88\n' > "$W/$k.apk.package.txt"
+  printf 'Packages:\n  Package [com.akshaynexus.oneios] (1a2b3c4):\n    versionCode=117 minSdk=31 targetSdk=37\n    versionName=0.4.88\n' > "$W/$k.apk.package.txt"
 done
 certa=$(openssl dgst -sha256 "$W/a.der" | sed 's/.*= //'); certb=$(openssl dgst -sha256 "$W/b.der" | sed 's/.*= //')
 cat > "$F/app-android/gradlew" <<G
@@ -144,7 +145,7 @@ export ONEOS_DIR=$F
 
 # ---- version
 out=$(app version --no-phone 2>&1)
-for want in "applicationId: com.fahadali.oneos \(the full flavour; probe: com.fahadali.oneos.probe\)" "versionName: 0.4.86 \(full: 0.4.86, probe: 0.4.86-probe\)" "versionCode: 115" "commit: [0-9a-f]{7,} \(branch oneios\), clean"; do
+for want in "applicationId: com.akshaynexus.oneios \(the full flavour; probe: com.akshaynexus.oneios.probe\)" "versionName: 0.4.86 \(full: 0.4.86, probe: 0.4.86-probe\)" "versionCode: 115" "commit: [0-9a-f]{7,} \(branch oneios\), clean"; do
   printf '%s\n' "$out" | grep -Eq "^$want$" && ok "version: $want" || bad "version: $want" "$(printf '%s' "$out" | tr '\n' '|')"
 done
 echo "oneos.series=fold8" > "$F/app-android/gradle.properties"
@@ -152,7 +153,7 @@ check "version: the series suffix and a dirty tree" 0 "full: 0.4.86-fold8" app v
 check "version: dirty" 0 "dirty \(1 changed files\)" app version --no-phone
 rm "$F/app-android/gradle.properties"
 P=$W/phone; export FAKE_PHONE=$P; make_phone "$P"
-mkdir -p "$P/data/app/~~fake==/com.fahadali.oneos-1=="; cp "$W/a.apk" "$P/data/app/~~fake==/com.fahadali.oneos-1==/base.apk"
+mkdir -p "$P/data/app/~~fake==/com.akshaynexus.oneios-1=="; cp "$W/a.apk" "$P/data/app/~~fake==/com.akshaynexus.oneios-1==/base.apk"
 check "version with a phone: the installed version" 0 "^installed: 0.4.86 \(versionCode 115\) on FAKE0001$" app version
 check "version with a phone: the installed certificate" 0 "^installed certificate sha256: $certa$" app version
 check "version with no phone attached" 0 "^installed: not asked \(no phone on adb" env FAKE_DEVICES= "$TOOL" app version
@@ -203,9 +204,18 @@ out=$(env JAVA_HOME="$W/jdk21" GH_PACKAGES_USER=someone GH_PACKAGES_TOKEN=github
 
 # ---- install
 rm -rf "$P/data/app" "$P/.fake/package.txt"
+# Legacy OneOS is signed by b. It must remain untouched by installing OneiOS signed by a.
+old=$P/data/app/~~fake==/com.fahadali.oneos-1==/base.apk
+mkdir -p "$(dirname "$old")" && cp "$W/b.apk" "$old"
+sed 's/com.akshaynexus.oneios/com.fahadali.oneos/' "$W/b.apk.package.txt" > "$P/.fake/legacy-package.txt"
+check "version: legacy fallback" 0 "^installed applicationId: com\.fahadali\.oneos$" app version
+check "version: legacy certificate" 0 "^installed certificate sha256: $certb$" app version
 cp "$W/a.apk.package.txt" "$P/.fake/next-package.txt"   # what the phone says after an install
-installed() { cmp -s "$1" "$P/data/app/~~fake==/com.fahadali.oneos-1==/base.apk"; }
-check "install: nothing installed yet" 0 "^installed now: 0.4.88 \(versionCode 117\)$" app install
+installed() { cmp -s "$1" "$P/data/app/~~fake==/com.akshaynexus.oneios-1==/base.apk"; }
+check "install: first OneiOS install alongside legacy" 0 "^installed now: 0.4.88 \(versionCode 117\)$" app install
+cmp -s "$W/b.apk" "$old" && ok "install: legacy package preserved" || bad "install: legacy package changed"
+check "version: both installed, OneiOS wins" 0 "^installed applicationId: com\.akshaynexus\.oneios$" app version
+check "version: both installed, OneiOS certificate" 0 "^installed certificate sha256: $certa$" app version
 installed "$W/a.apk" && ok "install: the built APK is on the phone" || bad "install: the APK on the phone"
 grep -q "^-s FAKE0001 install -r $F/app-android/app/build/outputs/apk/full/debug/app-full-debug.apk$" "$W/adb.log" && ok "install: adb install -r" || bad "install: the adb command" "$(grep install "$W/adb.log" | tail -n 1)"
 check "install: the same certificate goes over the installed app" 0 "^installed: 0.4.88 \(versionCode 117\), certificate sha256 $certa$" app install "$W/a.apk"
@@ -218,22 +228,50 @@ check "install: no root" 1 "no root on the phone" env FAKE_NO_ROOT=1 "$TOOL" app
 check "install: refused while a session is open" 1 "a session is open: return to One UI first" app install "$W/a.apk"
 check "stage-scripts: refused while a session is open" 1 "a session is open" app stage-scripts
 "$TOOL" phone return > /dev/null 2>&1; wait_for 10 no_session "$P" || end_session "$P"
-# --release: a stand-in gh that serves the prerelease's two files
-cat > "$W/bin/gh" <<G
+# --release: independent Android app versions and OneiOS tags, plus old OneOS prereleases
+cat > "$W/bin/gh" <<'G'
 #!/bin/sh
-echo "gh \$*" >> "$W/gh.log"
-[ "\$1 \$2 \$3" = "release download oneios-0.4.88" ] || { echo "release not found" >&2; exit 1; }
-while [ \$# -gt 1 ]; do shift; done
-cp "$W/a.apk" "\$1/OneOS-oneios-0.4.88-debug.apk"
-[ -e "$W/gh-bad-sum" ] && echo "0000  x" > "\$1/OneOS-oneios-0.4.88-debug.apk.sha256" || (cd "\$1" && sha256sum OneOS-oneios-0.4.88-debug.apk > OneOS-oneios-0.4.88-debug.apk.sha256)
+set -e
+W=$(dirname "$0")/..
+echo "gh $*" >> "$W/gh.log"
+case "$1 $2 $3" in
+  "release download v0.1.121") name=OneiOS-0.5.198-debug.apk; key=a; pattern='OneiOS-*-debug.apk' ;;
+  "release download oneios-0.4.88") name=OneOS-oneios-0.4.88-debug.apk; key=b; pattern=$name ;;
+  *) echo "release not found" >&2; exit 1 ;;
+esac
+[ "$4 $6 $7 $8 $9" = "--repo --pattern $pattern --pattern $pattern.sha256" ]
+shift 9
+[ "$1" = --dir ] && cd "$2"
+cp "$W/$key.apk" "$name"
+case "$FAKE_RELEASE" in
+  missing-sum) exit 0 ;;
+  bad-sum) echo '0000  x' > "$name.sha256" ;;
+  wrong-name) sha256sum "$name" | sed "s/$name/other.apk/" > "$name.sha256" ;;
+  multiple) cp "$name" OneiOS-0.5.199-debug.apk; sha256sum "$name" > "$name.sha256" ;;
+  missing-apk) sha256sum "$name" > "$name.sha256"; rm "$name" ;;
+  *) sha256sum "$name" > "$name.sha256" ;;
+esac
 G
 chmod +x "$W/bin/gh"; export GH=$W/bin/gh
-check "install --release" 0 "^sha256 as the release's .sha256: $(sha256sum < "$W/a.apk" | cut -d' ' -f1)$" app install --release 0.4.88 --dir "$W/dl"
+cp "$P/.fake/legacy-package.txt" "$P/.fake/next-package.txt"
+check "install --release: legacy signer" 0 "^installed: .*certificate sha256 $certb$" app install --release 0.4.88 --dir "$W/dl"
 grep -q "^gh release download oneios-0.4.88 --repo akshaynexus/OneOS --pattern OneOS-oneios-0.4.88-debug.apk " "$W/gh.log" && ok "install --release: gh release download oneios-<version>" || bad "install --release: the gh command" "$(tail -n 1 "$W/gh.log")"
+check "install --release: explicit legacy repo" 0 "oneios-0.4.88 --repo test/legacy" app install --release 0.4.88 --repo test/legacy --dir "$W/dl"
+sed 's/0.4.88/0.5.198/;s/versionCode=117/versionCode=327/' "$W/a.apk.package.txt" > "$P/.fake/next-package.txt"
+check "install --release: OneiOS tag" 0 "^installed now: 0\.5\.198 \(versionCode 327\)$" app install --release v0.1.121 --dir "$W/dl"
+grep -Fq 'gh release download v0.1.121 --repo akshaynexus/OneiOS --pattern OneiOS-*-debug.apk --pattern OneiOS-*-debug.apk.sha256 ' "$W/gh.log" && ok "install --release: OneiOS repository and asset patterns" || bad "install --release: OneiOS gh command"
+(cd "$W/dl" && sha256sum -c --status OneiOS-0.5.198-debug.apk.sha256) && ok "install --release: keeps the verified pair" || bad "install --release: saved files"
+check "install --release: explicit OneiOS repo" 0 "v0.1.121 --repo test/current" app install --release v0.1.121 --repo test/current --dir "$W/dl"
+installed "$W/a.apk" && cmp -s "$W/b.apk" "$old" && ok "install --release: both packages intact" || bad "install --release: packages"
+before=$(wc -l < "$W/adb.log")
 check "install --release of a version that is not there" 1 "gh release download oneios-9.9.9 ended with" app install --release 9.9.9 --dir "$W/dl"
-touch "$W/gh-bad-sum"
-check "install --release: a download that is not the release's sha256" 1 "the release's .sha256 says 0000" app install --release 0.4.88 --dir "$W/dl"
-rm "$W/gh-bad-sum"
+FAKE_RELEASE=bad-sum check "install --release: legacy bad checksum" 1 "the release's .sha256 says 0000" app install --release 0.4.88 --dir "$W/dl"
+FAKE_RELEASE=bad-sum check "install --release: bad checksum" 1 "the release's .sha256 says 0000" app install --release v0.1.121 --dir "$W/dl"
+FAKE_RELEASE=wrong-name check "install --release: wrong checksum filename" 1 "expected a single checksum for" app install --release v0.1.121 --dir "$W/dl"
+FAKE_RELEASE=missing-sum check "install --release: stale checksum ignored" 1 "cannot read OneiOS-0.5.198-debug.apk.sha256" app install --release v0.1.121 --dir "$W/dl"
+FAKE_RELEASE=missing-apk check "install --release: stale APK ignored" 1 "expected exactly one .*found 0" app install --release v0.1.121 --dir "$W/dl"
+FAKE_RELEASE=multiple check "install --release: multiple APKs" 1 "expected exactly one .*found 2" app install --release v0.1.121 --dir "$W/dl"
+[ "$before" = "$(wc -l < "$W/adb.log")" ] && ok "install --release: failures never reach adb" || bad "install --release: adb ran after a bad download"
 
 # ---- stage-scripts
 S=$P/data/local/tmp/oneios

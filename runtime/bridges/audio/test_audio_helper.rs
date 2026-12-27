@@ -1809,6 +1809,38 @@ fn native_idle_failed_resume_or_stalled_dsp_preserves_the_next_packet_once() {
 }
 
 #[test]
+fn native_stalled_mmap_retries_a_prompt_mixer_failure_without_another_start() {
+    let _env = env_lock();
+    let speaker = IdleSpeaker::start(Hal::MmapExclusive, true, true);
+    let first = [[101, -101]; 241];
+    speaker.play(&first);
+    speaker.drained(&first);
+    let old = speaker.fake.last_out();
+    assert!(old.mmap);
+    {
+        let mut k = speaker.fake.k();
+        k.dead_mmap = true;
+        k.out_open_fail.push_back(AAUDIO_ERROR_DISCONNECTED);
+    }
+    // The native IDAU link stays up through the stall. No new guest START or packet
+    // arrives to rescue a mixer that disconnected inside the initial open deadline.
+    let second = [[321, -777], [i16::MAX, i16::MIN]];
+    speaker.play(&second);
+    speaker.drained(&second);
+    assert!(old.closed.load(Ordering::Relaxed));
+    assert!(!speaker.fake.last_out().mmap);
+    assert_eq!(speaker.fake.k().out_open_failures, 1);
+    assert_eq!(speaker.fake.k().out_opens, 2);
+    let stats = speaker.run.stats();
+    assert_eq!((stats.r#in, stats.played, stats.dropped), (243, 243, 0));
+    let policy = speaker.fake.clone();
+    assert_eq!(policy.k().media_sets, 1, "the retry must not pin the speaker twice");
+    speaker.shutdown();
+    let k = policy.k();
+    assert_eq!((k.media_index, k.media_sets), (7, 2), "restore the pre-takeover index once");
+}
+
+#[test]
 fn native_idle_uncertain_pause_and_stuck_mixer_keep_the_first_resumed_sample() {
     let _env = env_lock();
     for stalled in [false, true] {

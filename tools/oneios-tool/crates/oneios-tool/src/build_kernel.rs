@@ -173,15 +173,24 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         .open(&lock_path)
         .map_err(|e| format!("{}: {e}", lock_path.display()))?;
     lock.try_lock().map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
+    let stage_names: Vec<&str> = if args.no_prelink {
+        vec!["Compile hosted XNU kernel"]
+    } else {
+        vec!["Prepare kernel inputs", "Compile hosted XNU kernel", "Prelink kernel collection"]
+    };
+    let stage = oneios_common::progress::stage_pipeline(format!("Build kernel ({build})"), &stage_names);
+
     let cache = if args.no_prelink {
         None
     } else {
+        stage.enter_stage(0);
         oneios_common::job::step("kernel inputs");
         let pin_path = root.join("kernel/unixnu/profiles/os").join(os).join("profile.toml");
         let pin = oneios_prelink::build::pinned(text(&pin_path)?).map_err(|e| format!("{e:#}"))?;
         Some(prepare_inputs(&root, build, os, text(&root.join("profiles").join(ipsw))?, &pin, jobs)?)
     };
 
+    stage.enter_stage(if args.no_prelink { 0 } else { 1 });
     let kernel = if let Some(kernel) = args.kernel {
         // Explicit CLI paths are relative to the caller's working directory.
         let kernel = kernel.canonicalize().map_err(|e| format!("{}: {e}", kernel.display()))?;
@@ -215,7 +224,11 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         .map_err(|e| format!("{e:#}"))?
     };
 
-    let Some(cache) = cache else { return Ok(()) };
+    let Some(cache) = cache else {
+        stage.finish();
+        return Ok(());
+    };
+    stage.enter_stage(2);
     let repo = text(&root)?;
     let inputs = oneios_imagebuild::Prelink::from_repo_for(text(&kernel)?, repo, Some(os), build);
     let xnuprelink = match std::env::var_os("XNUPRELINK") {
@@ -223,7 +236,7 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         None => inputs.xnuprelink,
     };
     let reference = args.reference.then(|| kernel.with_file_name("reference.macho"));
-    oneios_prelink::build::run(oneios_prelink::build::Args {
+    let prelink_result = oneios_prelink::build::run(oneios_prelink::build::Args {
         kernel: inputs.xnu,
         kernelcache: text(&cache)?.to_owned(),
         profile: inputs.profile,
@@ -241,7 +254,12 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         remove_work: false,
         native: false,
     })
-    .map_err(|e| format!("{e:#}"))
+    .map_err(|e| format!("{e:#}"));
+    match &prelink_result {
+        Ok(()) => stage.finish(),
+        Err(err) => stage.fail(err.clone()),
+    }
+    prelink_result
 }
 
 pub fn main(args: Args, root: &Path) -> i32 {

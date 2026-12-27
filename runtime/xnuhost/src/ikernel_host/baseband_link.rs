@@ -1037,6 +1037,7 @@ pub struct BasebandConfig {
     /// Run against `onebridges::baseband`'s in-process simulated QRTR endpoint (`baseband=sim`, host tests).
     pub simulated: bool,
     pdn_scratch: Option<String>,
+    pdn_apn: Option<String>,
     /// iOS root for the S26 CommCenter data-SIM preference reader.
     slot_preferences_root: Option<String>,
     /// Optional explicit IMEI override (never logged; passed to guest only when explicitly configured).
@@ -1051,6 +1052,7 @@ impl BasebandConfig {
             socket_path,
             simulated,
             pdn_scratch: None,
+            pdn_apn: None,
             slot_preferences_root: None,
             imei: None,
             baseband_version: None,
@@ -1325,6 +1327,7 @@ impl BasebandBackend for NativeBasebandBackend {
             // Slot zero means native mapping must prove one and only one SIM.
             let policy = onebridges::baseband::PdnConfig {
                 scratch: CString::new(scratch.as_str()).map_err(|_| "invalid PDN scratch path")?,
+                apn: self.cfg.pdn_apn.as_deref().map(CString::new).transpose().map_err(|_| "invalid PDN APN")?,
                 radio: st.radio_power_on,
                 enabled: st.data_enabled,
                 slot,
@@ -1653,7 +1656,7 @@ impl BasebandServer {
     /// Returns `None` cleanly if QRTR is unavailable.
     #[cfg(test)]
     pub fn start(socket_path: String, simulated: bool) -> Option<Self> {
-        Self::start_configured(socket_path, simulated, None, None)
+        Self::start_configured(socket_path, simulated, None, None, None)
     }
 
     pub(super) fn start_configured(
@@ -1661,11 +1664,13 @@ impl BasebandServer {
         simulated: bool,
         scratch: Option<String>,
         slot_preferences_root: Option<String>,
+        pdn_apn: Option<String>,
     ) -> Option<Self> {
         let mut cfg = BasebandConfig::new(socket_path, simulated);
         if !simulated {
             cfg.pdn_scratch = scratch;
             cfg.slot_preferences_root = slot_preferences_root;
+            cfg.pdn_apn = pdn_apn;
         }
         if !simulated {
             match probe_qrtr() {

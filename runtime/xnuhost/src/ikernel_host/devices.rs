@@ -18,7 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use onebridges::audio::{proto::AU_MAX_FRAMES, AudioBackend, AudioHelper, RejectSummary, RejectTally};
+use onebridges::audio::{proto::AU_MAX_FRAMES, NativeSpeaker, RejectSummary, RejectTally};
 use onebridges::battery::{self as bat, Sample};
 use onecamera::link::Camera;
 use xh_core::{loge, logi};
@@ -339,9 +339,8 @@ fn log_rejects(s: &RejectSummary, tail: &str) {
 /// watchdog demote the stream before a single sample arrived on Boot 36.
 pub fn audio_main(
     addr: SocketAddr,
-    helper_path: String,
     volume: Arc<Volume>,
-    helper: Arc<Mutex<Option<AudioHelper>>>,
+    speaker: Arc<Mutex<Option<NativeSpeaker>>>,
     control: Option<ControlReporter>,
 ) {
     let mut s = match TcpStream::connect(addr) {
@@ -365,10 +364,9 @@ pub fn audio_main(
     logi!("ikernel: audio link: {} Hz, {} channels, {} bits", f.rate, f.channels, f.bits);
     let playable = f.bits == 16 && (1..=2).contains(&f.channels);
     if playable {
-        let mut hp = helper.lock().unwrap_or_else(|e| e.into_inner());
-        if hp.is_none() {
-            *hp = AudioHelper::spawn(&helper_path);
-        }
+        let mut slot = speaker.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(output) = slot.as_mut() else { return };
+        output.prepare();
     } else {
         loge!(
             "ikernel: audio link: {} bits x {} channels is not played (16-bit mono or stereo only)",
@@ -377,7 +375,6 @@ pub fn audio_main(
         );
     }
     let passthrough = f.rate == 48_000 && f.channels == 2 && f.bits == 16;
-    let mut started = false;
     // #551: a helper stuck in AAudio's open filled its socket and every period after was rejected: one line at the
     // first, then one summary per 10 s and one when packets are taken again, never one per packet.
     let mut rejects = RejectTally::new(10.0);
@@ -386,20 +383,11 @@ pub fn audio_main(
         && std::env::var("ONEIOS_AUDIO_HOST_VOLUME").as_deref() == Ok("ios")
         && std::env::var_os("ONEIOS_IKERNEL_SPEAKER").is_some();
     pump_pcm(s, f, playable, &volume, handoff, |out, gain| {
-        let hp = helper.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(a) = hp.as_ref() else { return };
-        let result = if started {
-            Ok(())
-        } else if passthrough {
-            a.start_native_stereo()
-        } else {
-            a.start(true, f.rate, 2)
+        let result = {
+            let mut slot = speaker.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(output) = slot.as_mut() else { return };
+            output.write(f.rate, passthrough, out, gain)
         };
-        let result = result.and_then(|()| {
-            started = true;
-            a.write_native_with_gain(out, gain)
-        });
-        drop(hp);
         let frames = (out.len() / 2) as u64;
         match result {
             Ok(()) => {
@@ -425,9 +413,9 @@ pub fn audio_main(
         log_rejects(&s, "");
     }
     let failed_frames = rejects.total_frames();
-    if started {
-        if let Some(a) = helper.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let _ = a.stop(true);
+    if playable {
+        if let Some(output) = speaker.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            output.stop();
         }
     }
     if let Some(c) = &control {

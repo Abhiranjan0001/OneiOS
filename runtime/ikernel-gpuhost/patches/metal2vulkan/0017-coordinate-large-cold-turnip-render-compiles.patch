@@ -10,12 +10,11 @@ the same memory. Admit one cold large shader build per device. Keep the
 cache-hit path open and acquire the cache only within each driver call.
 Use the existing storage floor and kernel weight bound for the decision.
 
----
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 1a464c4b9d0a6ee504ec3b1e9d01a9f2682a87d4..40c136e8f9f8224e456c984150c083a91610c7fb 100644
+index 7c4c0b5071ccc98017953dea09b9a016d298c8fb..815ece8e7d0fa7ca52432ef545a5f3ac2df8dd38 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -253,6 +253,7 @@ type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
+@@ -254,6 +254,7 @@ type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
  pub(crate) struct Core {
      pub(crate) instance: Instance,
      pub(crate) physical: vk::PhysicalDevice,
@@ -23,7 +22,7 @@ index 1a464c4b9d0a6ee504ec3b1e9d01a9f2682a87d4..40c136e8f9f8224e456c984150c083a9
      pub(crate) device: ash::Device,
      /// The family of the device's queue, which ownership transfers name as the device's own.
      pub(crate) family: u32,
-@@ -715,6 +716,9 @@ const HALTED_LATE: u8 = 3;
+@@ -804,6 +805,9 @@ const HALTED_LATE: u8 = 3;
  #[non_exhaustive]
  #[derive(Clone, Default)]
  pub struct DeviceOptions {
@@ -33,7 +32,7 @@ index 1a464c4b9d0a6ee504ec3b1e9d01a9f2682a87d4..40c136e8f9f8224e456c984150c083a9
      /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
      /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
      /// mapping of its own.
-@@ -1368,6 +1372,9 @@ impl Device {
+@@ -1526,6 +1530,9 @@ impl Device {
          let core = Arc::new(Core {
              instance,
              physical: raw,
@@ -44,31 +43,10 @@ index 1a464c4b9d0a6ee504ec3b1e9d01a9f2682a87d4..40c136e8f9f8224e456c984150c083a9
              family,
              extensions,
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index dbf6353452ca845d925463053ab4521979587b83..6356ebbdec781f16c122bd1339fabbeeb65e8ee5 100644
+index 05688ee853e915c9b3efc06e26782336d79f237d..25610e32752243d89f8251eb7e888c6a6d5a2965 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -103,7 +103,7 @@
- use crate::cache::{self, Lowerings};
- use crate::counters::{Counters, FirstUse, Gauge, LibraryPart, Metric, TranslatorCall};
- use crate::depth_stencil::EVERY_FRAGMENT;
--use crate::device::{lock, Core};
-+use crate::device::{Core, lock};
- use crate::encoder::BUFFER_SLOTS;
- use crate::error::{
-     DrawInputCause, Error, Gap, Refusal, RenderPipelineKind, StageGap, WorkGroupLimit,
-@@ -112,27 +112,27 @@ use crate::hazard::Access;
- use crate::kernel_map::{Aliases, Chroma, KernelKey, Memo};
- use crate::pass::Pass;
- use crate::pipeline::{
--    access, created_through_cache, loaded, lower, made_through_cache, number_samplers,
--    of_the_device, reads_input_attachments, reads_second_planes, slot_usage, texture_access,
--    translating, FieldValue, Numbered,
-+    FieldValue, Numbered, access, created_through_cache, loaded, lower, made_through_cache,
-+    number_samplers, of_the_device, reads_input_attachments, reads_second_planes, slot_usage,
-+    texture_access, translating,
- };
- use crate::reaper::{Free, Job};
- use crate::ring::CHUNK;
+@@ -123,18 +123,18 @@ use crate::ring::CHUNK;
  use crate::sampler::constexpr_notes;
  use crate::times::host_time;
  use ash::vk;
@@ -79,20 +57,18 @@ index dbf6353452ca845d925463053ab4521979587b83..6356ebbdec781f16c122bd1339fabbee
      BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
  };
  use metal2vulkan::pipeline::{
--    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState,
--    MeshPipelineDescriptor, NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline,
--    RenderPipelineDescriptor, RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass,
--    SlotInterface, SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
-+    Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState, MeshPipelineDescriptor,
-+    NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
-+    RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
-+    StageEntries, StageSource, VertexStride, specialize,
+-    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, LinkedFunctions,
++    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState, LinkedFunctions,
+     MeshPipelineDescriptor, NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline,
+-    RenderPipelineDescriptor, RenderStageInputs, RuntimeFact, SamplerRef, SlotClass, SlotInterface,
++    RenderPipelineDescriptor, RenderPipelineKeys, RenderStageInputs, RuntimeFact, SamplerRef, SlotClass, SlotInterface,
+     SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
  };
 -use metal2vulkan::Budget;
  use std::ffi::CString;
  use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
  use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-@@ -579,6 +579,7 @@ pub(crate) struct RenderCompiled {
+@@ -781,6 +781,7 @@ pub(crate) struct RenderCompiled {
      /// The translator's notes of where the pipeline's answers may differ from Metal's, and its
      /// functions' constexpr samplers' (`constexpr_notes`).
      notes: Vec<PrecisionNote>,
@@ -100,7 +76,7 @@ index dbf6353452ca845d925463053ab4521979587b83..6356ebbdec781f16c122bd1339fabbee
      /// The translator's content digest of the pipeline (`RenderPipeline::content_digest`).
      digest: Hash256,
      /// Metal's `allocatedSize` of the content: the bytes of its stages' translated SPIR-V,
-@@ -2968,6 +2969,7 @@ impl RenderCompiled {
+@@ -3379,6 +3380,7 @@ impl RenderCompiled {
                  || content.class == PrimitiveTopologyClass::Point,
              interpolates_at_sample: pipeline.graphics.interpolates_at_sample,
              reads_position_depth: content.reads_position_depth,
@@ -108,7 +84,7 @@ index dbf6353452ca845d925463053ab4521979587b83..6356ebbdec781f16c122bd1339fabbee
              notes,
              digest: pipeline.content_digest(),
              allocated_size: (pipeline.stages.iter())
-@@ -3868,25 +3870,33 @@ impl RenderCompiled {
+@@ -4292,25 +4294,33 @@ impl RenderCompiled {
          if kept {
              eprintln!("metal2vulkan: pipeline: {}", described());
          }
@@ -161,7 +137,7 @@ index dbf6353452ca845d925463053ab4521979587b83..6356ebbdec781f16c122bd1339fabbee
          if made.is_err() {
              eprintln!("metal2vulkan: pipeline not made: {}", described());
          }
-@@ -3894,6 +3904,133 @@ impl RenderCompiled {
+@@ -4318,6 +4328,133 @@ impl RenderCompiled {
      }
  }
 

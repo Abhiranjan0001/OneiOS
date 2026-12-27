@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,6 +56,7 @@ const WATCH_CODE_PATCHES: &[CodePatch] = &[
 // 2. CoreUI metric-centred symbol glyphs: use the native-size rasterizer for small glyphs too
 //    (mov w26, #0) so IconServices does not cache transparent downsampled glyphs on the guest Metal path.
 pub(crate) const MAC_NATIVE_GLYPH_ADDR: u64 = 0x18f2_f57ec;
+const MAC_VIBRANT_TEXT_ADDR: u64 = 0x1_8deb_6e6c;
 pub(crate) const MAC_CODE_PATCHES: &[CodePatch] = &[
     CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], sum: "", words: &[0x5280_0008] },
     CodePatch {
@@ -63,6 +64,14 @@ pub(crate) const MAC_CODE_PATCHES: &[CodePatch] = &[
         expect: &[],
         sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0",
         words: &[0x5280_001a],
+    },
+    // QuartzCore restores the layer's opacity from the graphics state after
+    // copying the backdrop. Otherwise unfocused sidebar labels stay bright.
+    CodePatch {
+        addr: MAC_VIBRANT_TEXT_ADDR,
+        expect: &[],
+        sum: "8827bb009e0a8b6285424166efa0775023ce98505b067fdfddf8131cb9ad65ca",
+        words: &[0xf941_6e68, 0xfd40_1101],
     },
 ];
 
@@ -80,6 +89,63 @@ pub(crate) const IPHONE18_2_24B156_CODE_PATCHES: &[CodePatch] = &[
     CodePatch { addr: 0x1_8439_d744, expect: &[0x5280_0049], sum: "", words: &[0x5280_0069] },
     // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
     CodePatch { addr: 0x1_8439_d758, expect: &[0x5280_0028, 0x9a88_9508], sum: "", words: &[0x5280_0068, INSN_NOP] },
+];
+
+// The D27 24B156 SpringBoard and PosterBoard layouts differ from the V54 and iPad builds.
+const D27_CACHE_UUID: &str = "2031cc2ca338374fac86d04d7e4b2b5c";
+const D27_CACHE_PATCH_VERSION: &str = "d27-2\n";
+const FULL_SCREEN_PC: u64 = 0x2_26a1_9290;
+const CLASSIC_MODE: u64 = 0x2_26a1_92e8;
+const POSTER_URL: u64 = 0x2_22ce_8d74;
+const POSTER_CLASS: u64 = 0x2_6812_7068;
+const D27_CODE_PATCHES: &[CodePatch] = &[
+    // Fall through to the screen's own size only for a launch storyboard,
+    // a panel SpringBoard does not recognize and an app supporting safe areas.
+    CodePatch {
+        addr: FULL_SCREEN_PC,
+        expect: &[],
+        sum: "7dd1a1ecdefa542f95b57739ec0c4ff80484e6ac6420cb9f3661f1f22c81fe0f",
+        words: &[
+            0xf940_5800,                                             // application info
+            branch(FULL_SCREEN_PC + 4, 0x2_2811_92d0) | 0x8000_0000, // uses SplashBoard
+            cbz64(FULL_SCREEN_PC + 8, 0, CLASSIC_MODE) & 0x7fff_ffff,
+            0xaa13_03e0,
+            branch(FULL_SCREEN_PC + 16, 0x2_280c_7630) | 0x8000_0000, // type of this screen
+            cbz64(FULL_SCREEN_PC + 20, 0, CLASSIC_MODE) | 0x0100_0000,
+            0xaa13_03e0,
+            0x5280_0802,                                              // all-screen iPhone type 0x40
+            branch(FULL_SCREEN_PC + 32, 0x2_280c_7640) | 0x8000_0000, // supports application type
+            cbz64(FULL_SCREEN_PC + 36, 0, CLASSIC_MODE) & 0x7fff_ffff,
+        ],
+    },
+    // PosterBoard's temporary directory may have no contents URL. Initialize
+    // both cleanup slots and keep identity.version across the URL getter, so
+    // a nil result can take the existing directory creation error path (-3328).
+    CodePatch {
+        addr: 0x2_22ce_8d14,
+        expect: &[],
+        sum: "ba7ef13376bccb3cffc875ad6f3ca93a1961eb9d58191c47644edea30b60e4fd",
+        words: &[0xa904_03ff],
+    },
+    CodePatch {
+        addr: 0x2_22ce_8d5c,
+        expect: &[],
+        sum: "6cb1199c087fd67b398df7d1a01dc09e044374d3fac276f288a05f135982fc0e",
+        words: &[0xa903_03ff, branch(0x2_22ce_8d60, 0x2_2801_7650) | 0x8000_0000, 0xaa00_03f4],
+    },
+    CodePatch {
+        addr: POSTER_URL,
+        expect: &[],
+        sum: "4016c19e20f56c5571faea667b17d63589fd470b059861d2f56b9a815c1b288f",
+        words: &[
+            cbz64(POSTER_URL, 0, 0x2_22ce_903c),
+            0xaa00_03f3, // retained URL for cleanup
+            0xaa00_03e2, // contentsURL
+            0xaa14_03e3, // version
+            adrp_add(POSTER_URL + 16, 8, POSTER_CLASS).0,
+            0xf940_0100 | (((POSTER_CLASS as u32 & 4095) / 8) << 10),
+        ],
+    },
 ];
 
 const WATCH_CACHE_UUID: &str = "5d2c3c24243038ad87c8de1e45cab89c";
@@ -530,8 +596,70 @@ struct Replaced {
     words: HashMap<u64, u32>,
 }
 
+const MAC_BLUETOOTH_AUDIO: &str =
+    "/System/Library/PrivateFrameworks/BluetoothAudio.framework/Versions/A/BluetoothAudio";
+const HFP_DIAGNOSTIC: &[u8] = b"Error getting controller info to determine HFP support\0";
+const HFP_SECOND: &[u32] = &[0x5280_0001 | ((1_000_000_000 & 0xffff) << 5), 0x72a0_0001 | ((1_000_000_000 >> 16) << 5)];
+// Round down to 65536 ns so the longer interval fits the same two instructions.
+const HFP_MINUTE: &[u32] = &[
+    0xd2a0_0001 | (((60_000_000_000u64 >> 16) as u32 & 0xffff) << 5),
+    0xf2c0_0001 | (((60_000_000_000u64 >> 32) as u32) << 5),
+];
+
+const fn adrp_add(pc: u64, register: u32, address: u64) -> (u32, u32) {
+    let delta = (address >> 12).wrapping_sub(pc >> 12) as u32;
+    (
+        0x9000_0000 | ((delta & 3) << 29) | (((delta >> 2) & 0x7ffff) << 5) | register,
+        0x9100_0000 | (((address as u32) & 4095) << 10) | (register << 5) | register,
+    )
+}
+
+// Change only BluetoothAudio's controller lookup failure path. Match the
+// diagnostic, its logger, the call and the retry edge in the same executable
+// mapping. A missing or ambiguous match leaves the framework untouched.
+fn mac_hfp_delay(text: &[u8], base: u64, bluetoothd_disabled: bool) -> Option<CodePatch> {
+    base.checked_add(text.len() as u64)?;
+    let mut diagnostics = text.windows(HFP_DIAGNOSTIC.len()).enumerate().filter(|(_, s)| *s == HFP_DIAGNOSTIC);
+    let (at, _) = diagnostics.next()?;
+    if diagnostics.next().is_some() {
+        return None;
+    }
+    let (expect, words) = if bluetoothd_disabled { (HFP_SECOND, HFP_MINUTE) } else { (HFP_MINUTE, HFP_SECOND) };
+    let mut result = None;
+    for i in (0..=at.checked_sub(16)?).step_by(4) {
+        if u32_le(text, i) != 0xd280_0000 || u32_le(text, i + 12) >> 26 != 0x25 {
+            continue;
+        }
+        let delay = [u32_le(text, i + 4), u32_le(text, i + 8)];
+        if delay != expect && delay != words {
+            continue;
+        }
+        for j in (i + 16..=at.min(i + 1024) - 8).step_by(4) {
+            let call = u32_le(text, j);
+            if call >> 26 != 0x25 || u32_le(text, j + 4) != branch((j + 4) as u64, i as u64) {
+                continue;
+            }
+            let Some(logger) = j.checked_add_signed(((call << 6) as i32 >> 4) as isize) else { continue };
+            if logger + 28 > at {
+                continue;
+            }
+            let (page, add) = adrp_add(base + logger as u64 + 20, 3, base + at as u64);
+            if u32_le(text, logger + 20) == page && u32_le(text, logger + 24) == add {
+                if result.is_some() {
+                    return None;
+                }
+                result = Some(CodePatch { addr: base + i as u64 + 4, expect, words, sum: "" });
+            }
+        }
+    }
+    result
+}
+
 struct PatchContext {
     patches: &'static [CodePatch],
+    // Keep these separate from the installer's model/build-checked compositor list.
+    d27_patches: &'static [CodePatch],
+    mac_bluetooth_audio: Option<u64>,
     replaced: Mutex<Replaced>,
 }
 
@@ -540,34 +668,66 @@ impl PatchContext {
         // An unrecognized cache still gets normal slide and host instruction
         // preparation. It must never inherit another cache's fixed addresses.
         let mut patches: &[CodePatch] = &[];
+        let mut d27_patches: &[CodePatch] = &[];
+        let mut mac_bluetooth_audio = None;
         let mut uuid = String::new();
-        if let Ok(f) = fs::File::open(dir.join("dyld_shared_cache_arm64e")) {
+        if let Ok(f) =
+            OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(dir.join("dyld_shared_cache_arm64e"))
+        {
             let mut header = [0u8; 0x68];
             if f.read_exact_at(&mut header, 0).is_ok() && header.starts_with(b"dyld_v1") {
                 let id = hex(&header[0x58..]);
+                if id == D27_CACHE_UUID {
+                    d27_patches = D27_CODE_PATCHES;
+                }
                 if let Some(p) = patches_by_cache(&id) {
                     patches = p;
+                    if id == MAC_CACHE_UUID {
+                        // SAFETY: read-only mapping of the stopped guest's cache, dropped before any writes.
+                        if let Ok(main) = unsafe { Mmap::map(&f) } {
+                            if let Ok([addr]) = cache_image_addresses::<1>(&main, |_, name| name == MAC_BLUETOOTH_AUDIO)
+                            {
+                                mac_bluetooth_audio = addr.filter(|&address| address != 0);
+                            }
+                        }
+                    }
                     if restore_for_gpu_by_cache(&id) {
                         uuid = id;
                     }
                 }
             }
         }
-        Self { patches, replaced: Mutex::new(Replaced { uuid, words: HashMap::new() }) }
+        Self {
+            patches,
+            d27_patches,
+            mac_bluetooth_audio,
+            replaced: Mutex::new(Replaced { uuid, words: HashMap::new() }),
+        }
     }
 
     fn apply_code_patches(&self, b: &mut [u8]) -> Result<usize> {
         let maps = plain_mappings(b)?;
         let mut todo: Vec<(&CodePatch, usize)> = Vec::new();
         let mut done = 0usize;
-        for p in self.patches {
+        let hfp = self.mac_bluetooth_audio.and_then(|addr| {
+            let mut mapping = maps.iter().filter(|m| addr >= m.addr && addr - m.addr < m.size);
+            let map = mapping.next()?;
+            if map.initp & 4 == 0 || mapping.next().is_some() {
+                return None;
+            }
+            let start = (map.foff + (addr - map.addr)) as usize;
+            let end = ((map.foff + map.size) as usize).min(start.saturating_add(65536));
+            mac_hfp_delay(&b[start..end], addr, crate::macos::MAC_DISABLED_DAEMONS.contains(&"com.apple.bluetoothd"))
+        });
+        let mut poster_sites = 0;
+        for p in self.patches.iter().chain(self.d27_patches).chain(hfp.iter()) {
             for m in &maps {
-                if p.addr < m.addr || p.addr >= m.addr + m.size {
+                let Some(delta) = p.addr.checked_sub(m.addr).filter(|offset| *offset < m.size) else {
                     continue;
-                }
-                let off = (m.foff + p.addr - m.addr) as usize;
+                };
+                let off = (m.foff + delta) as usize;
                 let need = p.words.len().max(p.expect.len()) * 4;
-                if b.len() - off < need {
+                if m.size - delta < need as u64 {
                     return Err(errorf!("patch at {:#x} is out of range", p.addr));
                 }
                 let same = p.words.iter().enumerate().all(|(i, &w)| u32_le(b, off + i * 4) == w);
@@ -586,9 +746,15 @@ impl PatchContext {
                     }
                     todo.push((p, off));
                 }
+                if matches!(p.addr, 0x2_22ce_8d14 | 0x2_22ce_8d5c | POSTER_URL) {
+                    poster_sites += 1;
+                }
                 done += 1;
                 break;
             }
+        }
+        if !matches!(poster_sites, 0 | 3) {
+            return Err(errorf!("incomplete PosterBoard staging method"));
         }
         let mut replaced = self.replaced.lock().unwrap();
         for (p, off) in todo {
@@ -901,33 +1067,30 @@ fn write_tsd_index(dir: &Path, uuid: &[u8], addr: u64, mut sites: Vec<u64>) -> R
 // map_file gives fn the file, mapped shared and writable: what fn changes is the file's.
 // Sealed read-only cache files are made temporarily owner-writable and restored once unmapped.
 fn map_file(path: &Path, f: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
-    struct RestoreMode<'a> {
-        path: &'a Path,
-        mode: Option<u32>,
+    struct RestoreMode {
+        file: fs::File,
+        permissions: fs::Permissions,
     }
-    impl Drop for RestoreMode<'_> {
+    impl Drop for RestoreMode {
         fn drop(&mut self) {
-            if let Some(mode) = self.mode {
-                let _ = chmod(self.path, mode);
-            }
+            let _ = self.file.set_permissions(self.permissions.clone());
         }
     }
 
-    let mut restore = RestoreMode { path, mode: None };
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
+    let mut restore = None;
+    let open = |writable| OpenOptions::new().read(true).write(writable).custom_flags(libc::O_NOFOLLOW).open(path);
+    let file = match open(true) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            if let Ok(st) = stat(path) {
-                let perm = st.permissions().mode() & 0o777;
-                if perm & 0o200 == 0 && chmod(path, perm | 0o200).is_ok() {
-                    restore.mode = Some(perm);
-                    OpenOptions::new().read(true).write(true).open(path).map_err(path_err("open", path))?
-                } else {
-                    return Err(path_err("open", path)(err));
-                }
-            } else {
+            let file = open(false).map_err(path_err("open", path))?;
+            let info = file.metadata().map_err(path_err("stat", path))?;
+            let perm = info.permissions().mode() & 0o777;
+            if !info.is_file() || perm & 0o200 != 0 {
                 return Err(path_err("open", path)(err));
             }
+            file.set_permissions(fs::Permissions::from_mode(perm | 0o200)).map_err(path_err("chmod", path))?;
+            restore = Some(RestoreMode { file, permissions: info.permissions() });
+            open(true).map_err(path_err("open", path))?
         }
         Err(err) => return Err(path_err("open", path)(err)),
     };
@@ -1149,7 +1312,10 @@ fn native_dual_sim_cache_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(dirs)
 }
-fn native_dual_sim_image_addresses(main: &[u8]) -> Result<[Option<u64>; 2]> {
+fn cache_image_addresses<const N: usize>(
+    main: &[u8],
+    matches: impl Fn(usize, &str) -> bool,
+) -> Result<[Option<u64>; N]> {
     if main.len() < 0x20 {
         return Err(errorf!("short dyld cache header"));
     }
@@ -1163,8 +1329,8 @@ fn native_dual_sim_image_addresses(main: &[u8]) -> Result<[Option<u64>; 2]> {
         .and_then(|size| offset.checked_add(size))
         .filter(|end| *end <= main.len())
         .ok_or_else(|| errorf!("dyld cache image table is out of range"))?;
-    let mut found = [None; 2];
-    let mut ambiguous = [false; 2];
+    let mut found = [None; N];
+    let mut ambiguous = [false; N];
     for entry in (offset..end).step_by(32) {
         let address = u64_le(main, entry);
         let path_offset = u32_le(main, entry + 24) as usize;
@@ -1178,9 +1344,8 @@ fn native_dual_sim_image_addresses(main: &[u8]) -> Result<[Option<u64>; 2]> {
             .ok_or_else(|| errorf!("unterminated dyld cache image path"))?;
         let name =
             std::str::from_utf8(&main[path_offset..path_end]).map_err(|_| errorf!("invalid dyld cache image path"))?;
-        for patch in [NativeDualSimPatch::CoreTelephony, NativeDualSimPatch::SystemStatus] {
-            let index = patch.index();
-            if patch.image_name_matches(name) {
+        for index in 0..N {
+            if matches(index, name) {
                 if found[index].replace(address).is_some() {
                     ambiguous[index] = true;
                 }
@@ -1285,7 +1450,7 @@ fn native_dual_sim_sites(root: &Path) -> Result<[Option<NativeDualSimSite>; 2]> 
             return Err(errorf!("{} is not a dyld shared cache", main.display()));
         }
         let uuid = hex(&main_map[0x58..0x68]);
-        let image_addrs = native_dual_sim_image_addresses(&main_map)?;
+        let image_addrs = cache_image_addresses::<2>(&main_map, |index, name| patches[index].image_name_matches(name))?;
         if image_addrs.iter().all(Option::is_none) {
             continue;
         }
@@ -1657,6 +1822,7 @@ pub fn v54_native_cellular_dual_sim_patch_is_current(root: &Path, enabled: bool)
 
 fn patch_cache_with(dir: &Path, ctx: PatchContext) -> Result<()> {
     let all = glob_cache_files(dir)?;
+    let mut applied = 0;
     for p in all {
         let base = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if !is_cache_file_name(&base) {
@@ -1666,12 +1832,40 @@ fn patch_cache_with(dir: &Path, ctx: PatchContext) -> Result<()> {
             if !b.starts_with(b"dyld_v1") {
                 return Ok(());
             }
-            ctx.apply_code_patches(b)?;
+            applied += ctx.apply_code_patches(b)?;
             Ok(())
         })
         .map_err(|err| err.wrap(base))?;
     }
+    if !ctx.d27_patches.is_empty() && applied != ctx.patches.len() + ctx.d27_patches.len() {
+        return Err(errorf!("incomplete D27 shared cache patch set"));
+    }
     ctx.save_restore_files(dir)
+}
+
+/// Refresh the stopped D27 guest only when its exact cache is installed.
+pub(crate) fn refresh_d27_cache_patches(root: &Path) -> Result<()> {
+    let state = root.join("System/Library/Caches/idroid");
+    let stamp = state.join("cache-patches.version");
+    for rel in ["private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld", crate::install::IOS_CACHE_DIR] {
+        let Some(dir) = crate::identity::real_dir(root, rel) else { continue };
+        if !dir.join("dyld_shared_cache_arm64e").symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let ctx = PatchContext::select_code_patches(&dir);
+        if ctx.d27_patches.is_empty() {
+            return Ok(());
+        }
+        crate::install::mkdir_in_root(root, &state)?;
+        if stamp.symlink_metadata().is_ok_and(|m| m.is_file())
+            && read_file(&stamp)? == D27_CACHE_PATCH_VERSION.as_bytes()
+        {
+            return Ok(());
+        }
+        patch_cache_with(&dir, ctx)?;
+        return write_file_atomic(stamp, D27_CACHE_PATCH_VERSION.as_bytes());
+    }
+    Ok(())
 }
 
 const WATCH_CACHE_PATCH_VERSION: &str = "2\n"; // 1: the empty face gallery; 2: appsRestoreFile
@@ -1699,56 +1893,117 @@ pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
 
 // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
 // mac-3: display/cursor prefs; mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
-pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-5\n";
+// mac-6: opacity of vibrant text in inactive windows.
+// mac-7: reduce BluetoothAudio controller retries while bluetoothd is pruned.
+pub(crate) const MAC_CACHE_PATCH_VERSION: &str = "mac-7\n";
 
-/// Drops only the generated IconServices `store.index` files under `private/var/folders/??/*/C/com.apple.iconservices/`
-/// after upgrading CoreUI's native-size glyph fix. Leaves symlinks and unrelated icon caches untouched.
-pub fn clear_mac_icon_indexes(root: &Path) -> Result<()> {
+const MAC_ICON_RETRY: &str = "System/Library/Caches/idroid/mac-icon-index-retry.json";
+
+fn icon_index_identity(relative: &str, info: &fs::Metadata) -> serde_json::Value {
+    serde_json::json!({
+        "path": relative, "dev": info.dev(), "ino": info.ino(), "size": info.len(),
+        "mtime": info.mtime().saturating_mul(1_000_000_000).saturating_add(info.mtime_nsec()),
+    })
+}
+
+/// Discover only regular IconServices indexes in the guest. Paths from retry
+/// state are never used for filesystem access, even if the state is corrupt.
+fn mac_icon_indexes(root: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>> {
+    let mut indexes = Vec::new();
     let Some(folders) = crate::identity::real_dir(root, "private/var/folders") else {
-        return Ok(());
+        return Ok(indexes);
     };
-    let mut first_err: Option<Error> = None;
-    let Ok(buckets) = fs::read_dir(&folders) else {
-        return Ok(());
-    };
-    for bucket in buckets.flatten() {
-        let bname = bucket.file_name();
-        let Some(bstr) = bname.to_str() else { continue };
-        if bstr.chars().count() != 2 {
+    for bucket in fs::read_dir(&folders).map_err(path_err("open", &folders))? {
+        let bucket = bucket.map_err(path_err("readdir", &folders))?;
+        if !bucket.file_name().to_str().is_some_and(|s| s.chars().count() == 2)
+            || !bucket.file_type().is_ok_and(|ty| ty.is_dir())
+        {
             continue;
         }
-        let bpath = bucket.path();
-        if !bpath.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            continue;
-        }
-        let Ok(subs) = fs::read_dir(&bpath) else { continue };
-        for sub in subs.flatten() {
-            let spath = sub.path();
-            if !spath.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
-            let cdir = spath.join("C");
-            if !cdir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
-            let icondir = cdir.join("com.apple.iconservices");
-            if !icondir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
-            let index = icondir.join("store.index");
-            if index.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                if let Err(err) = remove(&index) {
-                    if !err.is_not_exist() && first_err.is_none() {
-                        first_err = Some(err);
-                    }
+        let path = bucket.path();
+        for sub in fs::read_dir(&path).map_err(path_err("open", &path))? {
+            let sub = sub.map_err(path_err("readdir", &path))?;
+            let Some(dir) = crate::identity::real_dir(&sub.path(), "C/com.apple.iconservices") else { continue };
+            let index = dir.join("store.index");
+            let Some(rel) = index.strip_prefix(root).ok().and_then(Path::to_str) else { continue };
+            match index.symlink_metadata() {
+                Ok(info) if info.is_file() => {
+                    let identity = icon_index_identity(rel, &info);
+                    indexes.push((index, identity));
                 }
+                Ok(_) => (),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(err) => return Err(path_err("lstat", &index)(err)),
             }
         }
     }
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
+    Ok(indexes)
+}
+
+fn write_icon_retries(state: &Path, pending: &[serde_json::Value]) -> Result<()> {
+    if pending.is_empty() {
+        return match fs::remove_file(state) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(path_err("unlink", state)(err)),
+        };
     }
+    mkdir_all(state.parent().unwrap(), 0o755)?;
+    let bytes = serde_json::to_vec(pending).map_err(|e| errorf!("icon index retry state: {e}"))?;
+    write_file_atomic(state, &bytes)
+}
+
+/// After the glyph upgrade, retry only an index that still has the same
+/// path, device, inode, size and modification time as the failed removal.
+fn refresh_mac_icon_indexes(root: &Path, discover: bool) -> Result<()> {
+    let state = root.join(MAC_ICON_RETRY);
+    let saved = match state.symlink_metadata() {
+        Ok(info) if info.is_file() => read_file(&state).and_then(|raw| {
+            serde_json::from_slice::<Vec<serde_json::Value>>(&raw).map_err(|e| errorf!("icon index retry state: {e}"))
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !discover => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(path_err("lstat", &state)(err)),
+        Ok(_) => Err(errorf!("{}: not an icon retry file", state.display())),
+    };
+    let mut failure = None;
+    let saved = match saved {
+        Ok(items) => items,
+        Err(err) if !discover => return Err(err),
+        Err(err) => {
+            failure = Some(err);
+            Vec::new()
+        }
+    };
+    let mut indexes = mac_icon_indexes(root)?;
+    indexes.retain(|(_, id)| match saved.iter().find(|old| old["path"] == id["path"]) {
+        Some(old) => old == id,
+        None => discover,
+    });
+    // Snapshot before unlink. If persisting the state fails, still invalidate
+    // stale indexes this time and let the cache stamp advance.
+    if discover {
+        let pending: Vec<_> = indexes.iter().map(|(_, id)| id.clone()).collect();
+        if let Err(err) = write_icon_retries(&state, &pending) {
+            failure.get_or_insert(err);
+        }
+    }
+    let mut pending = Vec::new();
+    for (path, id) in indexes {
+        if let Err(err) = fs::remove_file(&path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                failure.get_or_insert_with(|| path_err("unlink", &path)(err));
+                pending.push(id);
+            }
+        }
+    }
+    write_icon_retries(&state, &pending)?;
+    failure.map_or(Ok(()), Err)
+}
+
+/// Drop only generated IconServices indexes after the native-size glyph fix.
+pub fn clear_mac_icon_indexes(root: &Path) -> Result<()> {
+    refresh_mac_icon_indexes(root, true)
 }
 
 pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
@@ -1769,19 +2024,26 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
     let stamp = root.join("System/Library/Caches/idroid/cache-patches.version");
     let previous = read_file(&stamp).unwrap_or_default();
     if previous == MAC_CACHE_PATCH_VERSION.as_bytes() {
+        if let Err(err) = refresh_mac_icon_indexes(root, false) {
+            eprintln!("fwprep: cannot retry macOS icon indexes: {err}");
+        }
         return Ok(());
     }
     let ctx = PatchContext::select_code_patches(&dir);
     let has_glyph_fix = ctx.patches.iter().any(|p| p.addr == MAC_NATIVE_GLYPH_ADDR);
     patch_cache_with(&dir, ctx)?;
-    // mac-4 already has the data repairs. The icon-only upgrade need not
+    // mac-4 already has the data repairs. Later code-only upgrades need not
     // rewrite preferences or rebuild the launchd directories a second time.
-    if previous != b"mac-4\n" {
+    if !matches!(previous.as_slice(), b"mac-4\n" | b"mac-5\n" | b"mac-6\n") {
         crate::macos::repair_macos_data(root)?;
     }
     if matches!(previous.as_slice(), b"" | b"mac-1\n" | b"mac-2\n" | b"mac-3\n" | b"mac-4\n") && has_glyph_fix {
         if let Err(err) = clear_mac_icon_indexes(root) {
             eprintln!("fwprep: cannot refresh macOS icon indexes: {err}");
+        }
+    } else if matches!(previous.as_slice(), b"mac-5\n" | b"mac-6\n") {
+        if let Err(err) = refresh_mac_icon_indexes(root, false) {
+            eprintln!("fwprep: cannot retry macOS icon indexes: {err}");
         }
     }
     if let Some(parent) = stamp.parent() {
@@ -1793,11 +2055,21 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
 /// clone_cache puts the firmware's cache files from src into dir, as clones where the file
 /// system has them (APFS), for prepare_cache to prepare.
 pub fn clone_cache(src: &Path, dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(errorf!("missing cache destination directory"));
+    }
     let all = glob_cache_files(src)?;
     if all.is_empty() {
         return Err(errorf!("no dyld_shared_cache_arm64e* in {}", src.display()));
     }
     mkdir_all(dir, 0o755)?;
+    // Different spelling, symlinks and bind mounts can all name the source.
+    // Compare the directories before unlinking even the first destination.
+    let from = stat(src)?;
+    let dest = stat(dir)?;
+    if (from.dev(), from.ino()) == (dest.dev(), dest.ino()) {
+        return Err(errorf!("cache -from requires a separate destination directory"));
+    }
     for p in all {
         let Some(base) = p.file_name() else {
             continue;
@@ -1807,7 +2079,11 @@ pub fn clone_cache(src: &Path, dir: &Path) -> Result<()> {
             continue;
         }
         let to = dir.join(base);
-        let _ = remove(&to);
+        if let Err(err) = fs::remove_file(&to) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(path_err("remove", &to)(err));
+            }
+        }
         if cfg!(target_os = "macos")
             && Command::new("cp").arg("-c").arg(&p).arg(&to).status().is_ok_and(|s| s.success())
         {
@@ -1859,6 +2135,42 @@ mod tests {
     use super::*;
     use crate::util::testutil::TempDir;
     use crate::util::write_file;
+
+    #[test]
+    fn writable_cache_mapping_refuses_a_symlink() {
+        let tmp = TempDir::new();
+        let original = tmp.join("original");
+        let link = tmp.join("cache");
+        fs::write(&original, [0; 512]).unwrap();
+        chmod(&original, 0o444).unwrap();
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        assert!(map_file(&link, |_| panic!("mapped the link target")).is_err());
+        assert_eq!(stat(&original).unwrap().permissions().mode() & 0o777, 0o444);
+    }
+
+    #[test]
+    fn clone_cache_never_unlinks_the_source_through_an_alias() {
+        let tmp = TempDir::new();
+        let source = tmp.join("cache[1]");
+        let alias = tmp.join("alias");
+        let dest = tmp.join("copy");
+        fs::create_dir(&source).unwrap();
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        let name = "dyld_shared_cache_arm64e";
+        fs::write(source.join(name), b"original").unwrap();
+        for path in [&source, &alias, &source.join("."), Path::new("")] {
+            assert!(clone_cache(&source, path).is_err());
+            assert_eq!(fs::read(source.join(name)).unwrap(), b"original");
+        }
+        fs::create_dir_all(dest.join(name)).unwrap();
+        assert!(clone_cache(&source, &dest).is_err());
+        fs::remove_dir(dest.join(name)).unwrap();
+        fs::hard_link(source.join(name), dest.join(name)).unwrap();
+        clone_cache(&source, &dest).unwrap();
+        assert_eq!(fs::read(dest.join(name)).unwrap(), b"original");
+        fs::write(dest.join(name), b"patched").unwrap();
+        assert_eq!(fs::read(source.join(name)).unwrap(), b"original");
+    }
 
     #[test]
     fn slide_v5_stays_inside_its_mapping_and_slide_table() {
@@ -2324,6 +2636,8 @@ mod tests {
             },
         ];
         let ctx_with = |uuid: &str| PatchContext {
+            d27_patches: &[],
+            mac_bluetooth_audio: None,
             patches: TEST_PATCHES,
             replaced: Mutex::new(Replaced { uuid: uuid.to_string(), words: HashMap::new() }),
         };
@@ -2455,6 +2769,8 @@ mod tests {
 
     fn ctx_of(uuid: &str, words: &[(u64, u32)]) -> PatchContext {
         PatchContext {
+            d27_patches: &[],
+            mac_bluetooth_audio: None,
             patches: &[],
             replaced: Mutex::new(Replaced { uuid: uuid.to_string(), words: words.iter().copied().collect() }),
         }
@@ -2536,6 +2852,124 @@ mod tests {
     }
 
     #[test]
+    fn d27_cache_refresh_needs_exact_uuid_and_all_complete_patches() {
+        for prefix in ["", "private/preboot/Cryptexes/OS"] {
+            let root = TempDir::new();
+            let dir = root.join(prefix).join(crate::install::IOS_CACHE_DIR);
+            fs::create_dir_all(&dir).unwrap();
+            let stamp = root.join("System/Library/Caches/idroid/cache-patches.version");
+            let path = dir.join("dyld_shared_cache_arm64e.01");
+            let mut sub = vec![0u8; (D27_CODE_PATCHES.len() + 1) * 0x1000];
+            sub[..15].copy_from_slice(b"dyld_v1  arm64e");
+            put_u32_le(&mut sub, 0x10, 0x200);
+            put_u32_le(&mut sub, 0x14, D27_CODE_PATCHES.len() as u32);
+            for (i, patch) in D27_CODE_PATCHES.iter().enumerate() {
+                let table = 0x200 + i * 32;
+                let data = (i + 1) * 0x1000;
+                put_u64_le(&mut sub, table, patch.addr);
+                put_u64_le(&mut sub, table + 8, (patch.words.len() * 4) as u64);
+                put_u64_le(&mut sub, table + 16, data as u64);
+                for (j, word) in patch.words.iter().enumerate() {
+                    put_u32_le(&mut sub, data + j * 4, *word);
+                }
+            }
+            fs::write(&path, &sub).unwrap();
+            for uuid in [IPHONE18_2_24B156_CACHE_UUID, "a9b5c49dec3a39079f126fb734da05a1", WATCH_CACHE_UUID] {
+                write_main_cache(&dir, uuid);
+                refresh_d27_cache_patches(root.path()).unwrap();
+                assert!(!stamp.exists());
+                assert!(PatchContext::select_code_patches(&dir).d27_patches.is_empty());
+            }
+            write_main_cache(&dir, D27_CACHE_UUID);
+            let mut invalid = sub.clone();
+            put_u32_le(&mut invalid, 0x14, D27_CODE_PATCHES.len() as u32 - 1);
+            fs::write(&path, invalid).unwrap();
+            assert!(refresh_d27_cache_patches(root.path()).is_err());
+            assert!(!stamp.exists());
+            for i in 1..=D27_CODE_PATCHES.len() {
+                let mut bad = sub.clone();
+                bad[i * 0x1000] ^= 1;
+                fs::write(&path, &bad).unwrap();
+                assert!(refresh_d27_cache_patches(root.path()).is_err());
+                assert_eq!(fs::read(&path).unwrap(), bad);
+                assert!(!stamp.exists());
+            }
+            fs::write(&path, &sub).unwrap();
+            refresh_d27_cache_patches(root.path()).unwrap();
+            assert_eq!(fs::read(&stamp).unwrap(), D27_CACHE_PATCH_VERSION.as_bytes());
+            assert_eq!(fs::read(&path).unwrap(), sub);
+        }
+    }
+
+    #[test]
+    fn d27_poster_staging_uses_the_existing_failure_path() {
+        let patch = D27_CODE_PATCHES.iter().find(|p| p.addr == POSTER_URL).unwrap();
+        let code = patch.words;
+        assert_eq!(code[0] & 0xff00_001f, 0xb400_0000); // cbz x0
+        assert_eq!(POSTER_URL + u64::from((code[0] >> 5) & 0x7ffff) * 4, 0x2_22ce_903c);
+        assert_eq!(&code[1..4], &[0xaa00_03f3, 0xaa00_03e2, 0xaa14_03e3]);
+        let pages = ((code[4] >> 29) & 3) | (((code[4] >> 5) & 0x7ffff) << 2);
+        let offset = u64::from((code[5] >> 10) & 4095) * 8;
+        assert_eq!(((POSTER_URL + 16) & !4095) + (u64::from(pages) << 12) + offset, POSTER_CLASS);
+        let dir = TempDir::new();
+        write_main_cache(dir.path(), D27_CACHE_UUID);
+        let ctx = PatchContext::select_code_patches(dir.path());
+        let mut partial = patch_cache_file(0x48);
+        put_u64_le(&mut partial, 0x40, POSTER_URL);
+        for (i, &word) in code.iter().enumerate() {
+            put_u32_le(&mut partial, 0x1000 + 4 * i, word);
+        }
+        assert!(ctx.apply_code_patches(&mut partial).is_err());
+    }
+
+    #[test]
+    fn d27_full_screen_only_for_modern_apps_on_unknown_screens() {
+        let instructions = D27_CODE_PATCHES.iter().find(|p| p.addr == FULL_SCREEN_PC).unwrap().words;
+        assert_eq!(FULL_SCREEN_PC + 4 * instructions.len() as u64, 0x2_26a1_92b8);
+        let fills = |storyboard: bool, screen: u64, app_types: u64| {
+            let mut receiver = 1;
+            let mut arg = 0;
+            for (i, &word) in instructions.iter().enumerate() {
+                let pc = FULL_SCREEN_PC + 4 * i as u64;
+                match word {
+                    0xf940_5800 => {
+                        assert_eq!(receiver, 1);
+                        receiver = 2;
+                    }
+                    0xaa13_03e0 => receiver = 1,
+                    0x5280_0802 => arg = 0x40,
+                    w if w >> 26 == 0x25 => {
+                        let target = pc.wrapping_add_signed(((w << 6) as i32 >> 4) as i64);
+                        receiver = match (target, receiver) {
+                            (0x2_2811_92d0, 2) => u64::from(storyboard),
+                            (0x2_280c_7630, 1) => screen,
+                            (0x2_280c_7640, 1) => u64::from(app_types & arg != 0),
+                            _ => panic!("unexpected SpringBoard call"),
+                        };
+                        arg = 0;
+                    }
+                    w if w & 0x7e00_001f == 0x3400_0000 => {
+                        let value = if w >> 31 == 0 { receiver & 0xffff_ffff } else { receiver };
+                        if (value != 0) == (w & 0x0100_0000 != 0) {
+                            assert_eq!(pc + u64::from((w >> 5) & 0x7ffff) * 4, CLASSIC_MODE);
+                            return false;
+                        }
+                    }
+                    _ => panic!("unexpected SpringBoard instruction"),
+                }
+            }
+            true
+        };
+        assert!(fills(true, 0, 0x5d));
+        assert!(fills(true, 0, 0x7ffd | 1 << 32));
+        assert!(!fills(true, 0, 0x1d));
+        assert!(!fills(false, 0, 0x7ffd));
+        assert!(!fills(true, 0, 1 << 32 | 2));
+        assert!(!fills(true, 0x20, 0x7ffd));
+        assert!(!fills(true, 1 << 32, 0x7ffd));
+    }
+
+    #[test]
     fn unrecognized_cache_preserves_metal_at_old_quartzcore_addresses() {
         let dir = TempDir::new();
         // Both addresses are mapped and all three words even match the old
@@ -2613,6 +3047,117 @@ mod tests {
     }
 
     #[test]
+    fn icon_retries_only_clear_the_original_index() {
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let state = root.join(MAC_ICON_RETRY);
+        let index = root.join("private/var/folders/ab/user/C/com.apple.iconservices/store.index");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(&index, b"stale").unwrap();
+        let other = root.join("unrelated");
+        fs::write(&other, b"keep").unwrap();
+        let saved = mac_icon_indexes(root).unwrap().pop().unwrap().1;
+        write_icon_retries(&state, &[saved, icon_index_identity("unrelated", &other.metadata().unwrap())]).unwrap();
+        fs::rename(&index, index.with_extension("old")).unwrap();
+        fs::write(&index, b"fresh").unwrap();
+        refresh_mac_icon_indexes(root, false).unwrap();
+        assert_eq!(fs::read(&index).unwrap(), b"fresh");
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        assert!(!state.exists());
+        let saved = mac_icon_indexes(root).unwrap().pop().unwrap().1;
+        write_icon_retries(&state, &[saved]).unwrap();
+        refresh_mac_icon_indexes(root, false).unwrap();
+        assert!(!index.exists());
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn mac_hfp_retry_matches_only_controller_errors_in_the_expected_framework() {
+        const BASE: u64 = 0x10f40;
+        let mut text = [0u8; 512];
+        put_u32_le(&mut text, 0, 0xd280_0000);
+        put_u32_le(&mut text, 4, HFP_SECOND[0]);
+        put_u32_le(&mut text, 8, HFP_SECOND[1]);
+        put_u32_le(&mut text, 12, 0x9400_0000);
+        put_u32_le(&mut text, 64, branch(64, 128) | 0x8000_0000);
+        put_u32_le(&mut text, 68, branch(68, 0));
+        let (page, add) = adrp_add(BASE + 148, 3, BASE + 256);
+        put_u32_le(&mut text, 148, page);
+        put_u32_le(&mut text, 152, add);
+        text[256..256 + HFP_DIAGNOSTIC.len()].copy_from_slice(HFP_DIAGNOSTIC);
+        let patch = mac_hfp_delay(&text, BASE, true).unwrap();
+        assert_eq!(patch.addr, BASE + 4);
+        let ns = |index: usize| u64::from((patch.words[index] >> 5) & 0xffff);
+        assert_eq!((ns(0) << 16) | (ns(1) << 32), 60_000_000_000u64 & !65535);
+        for offset in [0, 4, 8, 68, 148, 152, 256] {
+            text[offset] ^= 1;
+            assert!(mac_hfp_delay(&text, BASE, true).is_none());
+            text[offset] ^= 1;
+        }
+        let mut ambiguous = text;
+        ambiguous[384..384 + HFP_DIAGNOSTIC.len()].copy_from_slice(HFP_DIAGNOSTIC);
+        assert!(mac_hfp_delay(&ambiguous, BASE, true).is_none());
+        let mut ambiguous = text;
+        put_u32_le(&mut ambiguous, 80, branch(80, 128) | 0x8000_0000);
+        put_u32_le(&mut ambiguous, 84, branch(84, 0));
+        assert!(mac_hfp_delay(&ambiguous, BASE, true).is_none());
+
+        let dir = TempDir::new();
+        let path = dir.join("dyld_shared_cache_arm64e");
+        let mut cache = vec![0u8; 4096];
+        cache[..15].copy_from_slice(b"dyld_v1  arm64e");
+        cache[0x58..0x68].copy_from_slice(&decode_hex(MAC_CACHE_UUID));
+        put_u32_le(&mut cache, 0x10, 0x200);
+        put_u32_le(&mut cache, 0x14, 1);
+        put_u64_le(&mut cache, 0x200, BASE);
+        put_u64_le(&mut cache, 0x208, text.len() as u64);
+        put_u64_le(&mut cache, 0x210, 4096);
+        put_u32_le(&mut cache, 0x21c, 5);
+        put_u32_le(&mut cache, 0x1c0, 0x300);
+        put_u32_le(&mut cache, 0x1c4, 1);
+        put_u64_le(&mut cache, 0x300, BASE);
+        put_u32_le(&mut cache, 0x318, 0x400);
+        cache[0x400..0x400 + MAC_BLUETOOTH_AUDIO.len()].copy_from_slice(MAC_BLUETOOTH_AUDIO.as_bytes());
+        cache.extend_from_slice(&text);
+        for offset in [0x58, 0x400, 0x21c] {
+            let mut decoy = cache.clone();
+            decoy[offset] ^= 4;
+            fs::write(&path, &decoy).unwrap();
+            patch_cache(dir.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), decoy);
+        }
+        fs::write(&path, &cache).unwrap();
+        put_u32_le(&mut cache, 4100, patch.words[0]);
+        put_u32_le(&mut cache, 4104, patch.words[1]);
+        for _ in 0..2 {
+            patch_cache(dir.path()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), cache);
+        }
+        let reverse = mac_hfp_delay(&cache[4096..], BASE, false).unwrap();
+        assert_eq!(reverse.expect, HFP_MINUTE);
+        assert_eq!(reverse.words, HFP_SECOND);
+    }
+
+    #[test]
+    fn mac_sidebar_patch_requires_known_cache_and_complete_mapping() {
+        let dir = TempDir::new();
+        write_main_cache(dir.path(), MAC_CACHE_UUID);
+        let ctx = PatchContext::select_code_patches(dir.path());
+        let mut bytes = patch_cache_file(0x48);
+        put_u64_le(&mut bytes, 0x40, MAC_VIBRANT_TEXT_ADDR - 0x40);
+        let original = bytes.clone();
+        assert!(ctx.apply_code_patches(&mut bytes).is_err());
+        assert_eq!(bytes, original);
+        put_u32_le(&mut bytes, 0x1040, 0xf941_6e68);
+        put_u32_le(&mut bytes, 0x1044, 0xfd40_1101);
+        assert_eq!(ctx.apply_code_patches(&mut bytes).unwrap(), 1);
+        put_u64_le(&mut bytes, 0x48, 0x44);
+        assert!(ctx.apply_code_patches(&mut bytes).is_err());
+        write_main_cache(dir.path(), IPHONE18_2_24B156_CACHE_UUID);
+        assert_eq!(PatchContext::select_code_patches(dir.path()).apply_code_patches(&mut bytes).unwrap(), 0);
+    }
+
+    #[test]
     fn test_mac5_coreui_glyph_patch_and_clear_icon_indexes() {
         let _umask_lock = crate::util::testutil::lock_umask();
         let tmp = TempDir::new();
@@ -2670,6 +3215,7 @@ mod tests {
         let stamp_path = root.join("System/Library/Caches/idroid/cache-patches.version");
         mkdir_all(stamp_path.parent().unwrap(), 0o755).unwrap();
         write_file(&stamp_path, b"mac-4\n", 0o644).unwrap();
+        fs::create_dir(root.join(MAC_ICON_RETRY)).unwrap(); // cannot atomically write retry state
 
         refresh_mac_cache_patches(root).unwrap();
 
@@ -2680,10 +3226,17 @@ mod tests {
         assert_eq!(u32_le(&after, 0x100c), 0x5280_0008);
         assert_eq!(u32_le(&after, glyph_off), 0x5280_001a);
 
-        // Recreating store.index and re-running refresh is a no-op once stamped mac-5.
+        // Newer code-only upgrades must preserve a rebuilt index from mac-5.
         write_file(&store_index, b"rebuilt", 0o644).unwrap();
+        write_file(&stamp_path, b"mac-5\n", 0o644).unwrap();
         refresh_mac_cache_patches(root).unwrap();
+        assert_eq!(read_file(&stamp_path).unwrap(), MAC_CACHE_PATCH_VERSION.as_bytes());
         assert_eq!(read_file(&store_index).unwrap(), b"rebuilt");
+        fs::remove_dir(root.join(MAC_ICON_RETRY)).unwrap();
+        let pending = mac_icon_indexes(root).unwrap().pop().unwrap().1;
+        write_icon_retries(&root.join(MAC_ICON_RETRY), &[pending]).unwrap();
+        refresh_mac_cache_patches(root).unwrap();
+        assert!(!store_index.exists());
     }
 
     fn write_method_image(bytes: &mut [u8], vmaddr: u64, image_name: &str, signature: &[u32], code_offset: usize) {

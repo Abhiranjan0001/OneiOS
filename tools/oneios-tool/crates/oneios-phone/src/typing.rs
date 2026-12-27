@@ -18,6 +18,24 @@ const PANEL_PORT: u16 = 27042;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) fn run(serial: Option<&str>, check: bool, enter: bool, local: bool) -> Result<()> {
+    run_with_input(serial, check, enter, local, None)
+}
+
+pub(super) fn send_text(serial: Option<&str>, text: &str) -> Result<()> {
+    ensure!(
+        (1..=MAX_TEXT).contains(&text.len()) && text.bytes().all(|b| (0x20..=0x7e).contains(&b)),
+        "text must be 1 to 128 printable US ASCII characters"
+    );
+    run_with_input(serial, false, false, false, Some(Zeroizing::new(text.as_bytes().to_vec())))
+}
+
+fn run_with_input(
+    serial: Option<&str>,
+    check: bool,
+    enter: bool,
+    local: bool,
+    supplied: Option<Zeroizing<Vec<u8>>>,
+) -> Result<()> {
     if local {
         return receive(check, enter);
     }
@@ -55,7 +73,11 @@ pub(super) fn run(serial: Option<&str>, check: bool, enter: bool, local: bool) -
         println!("Native {guest} keyboard link ready. Field focus and keyboard layout are not visible to this tool.");
         return Ok(());
     }
-    let text = prompt::read()?;
+    let quiet = supplied.is_some();
+    let text = match supplied {
+        Some(text) => text,
+        None => prompt::read()?,
+    };
     // -T is essential: a pseudo-terminal can echo and translate bytes. The remote
     // process reads a bounded frame, never a shell script. Discard all child output.
     let mut receiver = cmd.clone();
@@ -78,7 +100,9 @@ pub(super) fn run(serial: Option<&str>, check: bool, enter: bool, local: bool) -
     drop(text);
     let status = child.wait()?;
     ensure!(sent.is_ok() && status.success(), "typing interrupted. Check the field before retrying");
-    println!("Sent key events. Check the field on the phone before submitting.");
+    if !quiet {
+        println!("Sent key events. Check the field on the phone before submitting.");
+    }
     Ok(())
 }
 

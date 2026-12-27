@@ -346,6 +346,32 @@ fn kernel_dirs(stage: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(dirs)
 }
 
+/// The kit build verifies its staged files against its archive. Compare those bytes with
+/// each unpacked runtime add-on too. A stale guest cache can have a perfectly valid CDHash.
+pub fn check_release_kit(stage: &Path, kit: &Path) -> Result<()> {
+    use std::fs;
+    let mut expected = Vec::new();
+    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON]) {
+        let path = if name == ANISETTE_DAEMON { kit.join(name) } else { kit.join("lib").join(name) };
+        let data = fs::read(&path).with_context(|| path.display().to_string())?;
+        if data.is_empty() {
+            bail!("{}: empty SAPD kit member", path.display());
+        }
+        expected.push((format!("addons/{name}"), data));
+    }
+    for (build, dir) in kernel_dirs(stage)? {
+        let path = dir.join("gpuaddon");
+        let blob = fs::read(&path).with_context(|| path.display().to_string())?;
+        let files = read_selected(&blob, |name, _| Ok(expected.iter().any(|(path, _)| path == name)))?;
+        for (name, data) in &expected {
+            if !files.iter().any(|(path, _, bytes)| path == name && bytes == data) {
+                bail!("{build}: {name} missing or differs from the verified SAPD kit");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Read-only release validation; this neither installs add-ons nor changes guest policy.
 pub fn check_release(stage: &Path, source: &Path) -> Result<()> {
     use sha2::{Digest, Sha256};
@@ -637,6 +663,14 @@ mod tests {
             fs::write(dir.join("gpuaddon.cdhashes"), &ledger).unwrap();
         }
         assert!(check_release(&stage, &source).is_ok());
+        let kit = root.join("kit");
+        fs::create_dir_all(kit.join("lib")).unwrap();
+        for (path, _, data) in &files {
+            let name = path.strip_prefix("addons/").unwrap();
+            let dir = if name == ANISETTE_DAEMON { kit.clone() } else { kit.join("lib") };
+            fs::write(dir.join(name), data).unwrap();
+        }
+        assert!(check_release_kit(&stage, &kit).is_ok());
         // A genuine archive and an intact list from another build are not interchangeable.
         let mut other = files.clone();
         let signature_id = b"org.oneios.test.oneios-init";
@@ -645,7 +679,14 @@ mod tests {
         assert_ne!(cdhashes(&other), ledger);
         fs::write(secondary.join("gpuaddon"), pack(&other).unwrap()).unwrap();
         assert!(check_release(&stage, &source).is_err());
+        // Its own matching ledger passes the standalone check, but the new kit still disagrees.
+        fs::write(secondary.join("gpuaddon.cdhashes"), cdhashes(&other)).unwrap();
+        assert!(check_release(&stage, &source).is_ok());
+        let mismatch = check_release_kit(&stage, &kit).unwrap_err().to_string();
+        assert!(mismatch.contains("24B156: addons/liboneios-appleid.dylib"), "{mismatch}");
+        fs::write(secondary.join("gpuaddon.cdhashes"), &ledger).unwrap();
         fs::write(secondary.join("gpuaddon"), pack(&files[..files.len() - 1]).unwrap()).unwrap();
+        assert!(check_release_kit(&stage, &kit).is_err());
         assert!(check_release(&stage, &source).is_err());
         fs::write(secondary.join("gpuaddon"), b"mock").unwrap();
         assert!(check_release(&stage, &source).is_err());

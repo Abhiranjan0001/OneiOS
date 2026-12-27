@@ -344,16 +344,14 @@ jobs:
         if: inputs.tab_s9_services
         run: |
           set -euo pipefail
-          tool="$PWD/tools/oneios-tool/target/release/oneios-tool"
-          export IOS_DIR="$PWD/scripts/ios"
-          "$tool" build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
+          tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app
           (
             cd out/ikernel/guest
             audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
             app=Applications/OneiOS.app
             shasum -a 256 "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
               "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
-              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
+              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib usr/local/lib/liboneios-vpn-auth.dylib usr/local/lib/liboneios-boot-guard.dylib usr/libexec/idroid-status-bar.dylib usr/local/lib/liboneios-camera-zoom.dylib > guest.sha256
           )
           cd out/ikernel/guest
           bundle=TabS9Services.bundle
@@ -413,6 +411,10 @@ jobs:
             out/ikernel/guest/usr/libexec/idroid-dns
             out/ikernel/guest/usr/libexec/ikernel-gpsd
             out/ikernel/guest/usr/local/lib/liboneios-ultra-island.dylib
+            out/ikernel/guest/usr/local/lib/liboneios-vpn-auth.dylib
+            out/ikernel/guest/usr/local/lib/liboneios-boot-guard.dylib
+            out/ikernel/guest/usr/libexec/idroid-status-bar.dylib
+            out/ikernel/guest/usr/local/lib/liboneios-camera-zoom.dylib
 
   build:
     if: ${{ !inputs.reims_only }}

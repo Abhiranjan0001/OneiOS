@@ -10,12 +10,12 @@ driver work when private RSS and available memory meet the existing
 pressure test. Keep all workers and the first finish; the first draw
 already makes any missing variant, with the same retry and error paths.
 Do not change the A840-specific allocator purge or other drivers.
----
+
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index 397f382616f3ededa2a4d2439f26a04a7534177b..bcbfd13493990486492f805c7b05b926bc180f20 100644
+index d46ff36cd2235f5c629f02cdadae55eff6fd8495..2b6a9ff9fc31aa4950167c9fdc0e52008494fd34 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
-@@ -94,7 +94,7 @@ pub fn lower_this_thread() {
+@@ -100,7 +100,7 @@ pub fn lower_this_thread() {
      }
  }
  #[cfg(target_os = "android")]
@@ -25,13 +25,13 @@ index 397f382616f3ededa2a4d2439f26a04a7534177b..bcbfd13493990486492f805c7b05b926
  /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
  /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
 diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
-index 0780c0de318875e4b87b9ad2446c807c52a34d75..aa93e8177362dee3ce60aaddd07c6439e05efb8a 100644
+index fc3f63dd4be811af05329621bce10cef2b9c4bf0..b3d4491ab9912f970cff0af92f0097576603705f 100644
 --- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
-@@ -152,8 +152,8 @@ use crate::core::platform::os::{Clock, Deadline, MonoTime};
+@@ -159,8 +159,8 @@ use crate::core::platform::os::{Clock, Deadline, MonoTime};
  use crate::core::sync::{Condvar, Mutex, MutexGuard};
  use crate::os::OsClock;
- 
+
 -/// Headroom for Android heap reclaim, accounting for both MemAvailable and
 -/// the current process's cgroup. Read only by the background trim thread.
 +/// Headroom for Android heap reclaim and speculative render finishes,
@@ -53,27 +53,28 @@ index 66a242445855ec7232f062c9fa87f32ab6e0eadc..51631e2de3be68e22cb87e022fe3d5f9
  pub(crate) use hints::own_slice;
  pub use hints::{WAKE_SLICE_NS, ask_wake_slice, keep_kernel_slice};
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
-index 723269e72782509c9f8a512a67267940bcdcd3c9..4c9152fc1cccd8e48788125d5bc78689507d90a9 100644
+index 11d3d18a7db68e6ebf24016c7d0c9c8732f64db5..af62af82bb573a005c8c688e695e2cf11426d431 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
-@@ -56,9 +56,13 @@
- 
- use std::sync::Once;
+@@ -66,10 +66,14 @@
+ //! (`heap-trim-us`) and the resident KiB they handed back (`heap-trim-returned-kib`).
+
  #[cfg(target_os = "android")]
 -use std::sync::atomic::{AtomicBool, Ordering};
 +use std::sync::atomic::AtomicBool;
 +#[cfg(any(target_os = "android", test))]
 +use std::sync::atomic::{AtomicUsize, Ordering};
  use std::time::Duration;
- 
+
+ use crate::core::platform::os::Clock as _;
 +#[cfg(any(target_os = "android", test))]
 +use crate::core::platform::os::MonoTime;
- use crate::core::platform::os::{Clock as _, Threads as _};
  use crate::core::sync::{Condvar, Mutex};
- 
-@@ -98,8 +102,88 @@ static STARTED: Once = Once::new();
+
+ use super::clock::LinuxClock;
+@@ -111,8 +115,88 @@ static STARTED: Mutex<bool> = Mutex::new(false);
  static PURGE_ENABLED: AtomicBool = AtomicBool::new(false);
- 
+
  #[cfg(target_os = "android")]
 -pub(crate) fn set_purge_enabled(enabled: bool) {
 -    PURGE_ENABLED.store(enabled, Ordering::Relaxed);
@@ -160,12 +161,12 @@ index 723269e72782509c9f8a512a67267940bcdcd3c9..4c9152fc1cccd8e48788125d5bc78689
 +            Ok(())
 +        })
  }
- 
+
  /// Ignore shared guest RAM, file mappings and startup-sized heaps. Retain
-@@ -320,6 +404,50 @@ mod tests {
+@@ -356,6 +440,50 @@ mod tests {
          assert!(heavy(Duration::from_secs(5)));
      }
- 
+
 +    #[test]
 +    fn turnip_defers_only_overlapping_finishes_until_headroom_recovers() {
 +        let gate = RenderFinishes::new();
@@ -214,10 +215,10 @@ index 723269e72782509c9f8a512a67267940bcdcd3c9..4c9152fc1cccd8e48788125d5bc78689
      fn android_purge_requires_the_selected_device_and_high_anonymous_rss() {
          // 1 GiB anonymous, 2 GiB shared. Both Android page sizes give the same answer.
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 4910f6023e1f4d00eea21a1c155a4066eb79a4c1..f90d73b66e8159e23d1c0dc638bd5f19559da147 100644
+index 96889983f0a9cf04a4386e224b19d2d8e3fea980..6d793ee651b0b5d20099f6d2b8823c0374adfd63 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2657,7 +2657,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+@@ -2950,7 +2950,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
      // helper's device takes too, leaves it out.
      options.host_memory_limit = host_memory_limit;
      #[cfg(target_os = "android")]
@@ -226,7 +227,7 @@ index 4910f6023e1f4d00eea21a1c155a4066eb79a4c1..f90d73b66e8159e23d1c0dc638bd5f19
          // Use the physical device that will actually render. No model name
          // heuristic, and no changes to CPU count, shader features or clocks.
          let mut driver = vk::PhysicalDeviceDriverProperties::default();
-@@ -2665,12 +2665,15 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+@@ -2958,12 +2958,15 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
          // SAFETY: the chosen device belongs to this live Vulkan 1.3 instance.
          unsafe { raw.get_physical_device_properties2(physical.raw(), &mut props) };
          let id = props.properties.device_id;
@@ -245,10 +246,10 @@ index 4910f6023e1f4d00eea21a1c155a4066eb79a4c1..f90d73b66e8159e23d1c0dc638bd5f19
              eprintln!("reims-vgpu: Turnip A840 active, Android heap reclaim under memory pressure");
          }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-index 7bba3f88006b04fefd5fd316fa7e1d87ff6d7afc..ec4363007cd6326f12688195fa41407c09b6e910 100644
+index caab381f7f80fd11476d9771b85cb6b9a99ed71c..f429531dc24b0cfcd40f17c45fc528776c6b11d0 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-@@ -637,7 +637,13 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+@@ -874,7 +874,13 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
      /// the make (rt's `Metrics::first_use_unfinished_waits`), failing as a draw rt refuses where
      /// that make fails too.
      fn finish(&self) -> Result<(), String> {
@@ -262,4 +263,4 @@ index 7bba3f88006b04fefd5fd316fa7e1d87ff6d7afc..ec4363007cd6326f12688195fa41407c
 +        finish()
      }
  }
- 
+

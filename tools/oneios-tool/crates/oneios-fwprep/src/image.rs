@@ -3,7 +3,7 @@
 //! APFS image reader over random-access `ReadAt` (plain, GPT-wrapped, AEA-encrypted, or ZIP section),
 //! plus parallel tree extraction (`ls`, `extract`, `decrypt` from iDroid's `image.go`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -15,8 +15,8 @@ use std::time::Duration;
 use crate::aea::{read_metadata, Reader as AeaReader, DEFAULT_DIAL};
 use crate::readat::ReadAt;
 use crate::util::{
-    chmod, copy_file, errno_text, errorf, mkdir_all, num_cpu, path_err, quote, read_file, remove, symlink, write_file,
-    Error, Result, UmaskGuard,
+    chmod, copy_file, errno_text, errorf, mkdir_all, num_cpu, path_err, quote, read_file, symlink, write_file, Error,
+    Result, UmaskGuard,
 };
 
 // APFS constants (Apple File System Reference).
@@ -844,21 +844,39 @@ fn decmpfs_in_resource_fork(kind: u32) -> bool {
     matches!(kind, 4 | 8 | 10 | 12 | 14)
 }
 
-fn decmpfs_chunk_place(kind: u32, fork: &[u8], k: usize) -> Option<(usize, usize)> {
-    if kind == 4 {
-        let base = u32_be(fork, 0)? + 4;
-        let count = u32_le(fork, base).ok()? as usize;
-        if k >= count {
+// Validate every range before streaming the first chunk. The classic resource
+// fork's map and any padding are outside the declared zlib data section.
+fn decmpfs_chunks(kind: u32, fork: &[u8], count: usize) -> Option<Vec<&[u8]>> {
+    let (data, table_len) = if kind == 4 {
+        let at = u32_be(fork, 0)?;
+        let len = u32_be(fork, 8)?;
+        if at < 16 {
             return None;
         }
-        let off = u32_le(fork, base + 4 + 8 * k).ok()? as usize;
-        let len = u32_le(fork, base + 8 + 8 * k).ok()? as usize;
-        Some((base + off, len))
+        let data = fork.get(at..at.checked_add(len)?)?.get(4..)?;
+        if u32_le(data, 0).ok()? as usize != count {
+            return None;
+        }
+        (data, 4usize.checked_add(count.checked_mul(8)?)?)
     } else {
-        let start = u32_le(fork, 4 * k).ok()? as usize;
-        let end = u32_le(fork, 4 * k + 4).ok()? as usize;
-        Some((start, end.checked_sub(start)?))
+        (fork, count.checked_add(1)?.checked_mul(4)?)
+    };
+    let table = data.get(..table_len)?;
+    let mut chunks = Vec::with_capacity(count);
+    for i in 0..count {
+        let (start, len) = if kind == 4 {
+            (u32_le(table, 4 + 8 * i).ok()? as usize, u32_le(table, 8 + 8 * i).ok()? as usize)
+        } else {
+            let start = u32_le(table, 4 * i).ok()? as usize;
+            let end = u32_le(table, 4 * i + 4).ok()? as usize;
+            (start, end.checked_sub(start)?)
+        };
+        if start < table_len || !(1..=2 * DECMPFS_CHUNK).contains(&len) {
+            return None;
+        }
+        chunks.push(data.get(start..start.checked_add(len)?)?);
     }
+    Some(chunks)
 }
 
 fn inflate_zlib_exact(zlib: &mut Option<flate2::Decompress>, src: &[u8], want: usize, out: &mut Vec<u8>) -> Result<()> {
@@ -925,6 +943,9 @@ fn decmpfs_piece(
 
 fn decmpfs_stream(attr: &[u8], fork: Option<&[u8]>, out: &mut impl Write, counter: &AtomicI64) -> Result<()> {
     let (kind, size) = decmpfs_header(attr).ok_or_else(|| errorf!("decmpfs: missing fpmc header"))?;
+    if size > 1 << 40 || (!decmpfs_in_resource_fork(kind) && size > 64 << 20) {
+        return Err(errorf!("decmpfs: excessive plain size {size}"));
+    }
     let size = usize::try_from(size).map_err(|_| errorf!("decmpfs: plain size overflow"))?;
     if size == 0 {
         return Ok(());
@@ -939,12 +960,10 @@ fn decmpfs_stream(attr: &[u8], fork: Option<&[u8]>, out: &mut impl Write, counte
         return Ok(());
     }
     let fork = fork.ok_or_else(|| errorf!("decmpfs: kind {kind} missing resource fork"))?;
-    let chunks = size.div_ceil(DECMPFS_CHUNK);
-    for k in 0..chunks {
+    let chunks = decmpfs_chunks(kind, fork, size.div_ceil(DECMPFS_CHUNK))
+        .ok_or_else(|| errorf!("decmpfs: invalid resource fork chunk table"))?;
+    for (k, src) in chunks.into_iter().enumerate() {
         let want = (size - k * DECMPFS_CHUNK).min(DECMPFS_CHUNK);
-        let (start, len) =
-            decmpfs_chunk_place(kind, fork, k).ok_or_else(|| errorf!("decmpfs: missing chunk {k} of {chunks}"))?;
-        let src = fork.get(start..start + len).ok_or_else(|| errorf!("decmpfs: chunk {k} out of range"))?;
         scratch.clear();
         decmpfs_piece(kind, src, want, &mut scratch, &mut zlib, &mut dec)?;
         out.write_all(&scratch).map_err(|e| Error::msg(errno_text(&e)))?;
@@ -1276,6 +1295,9 @@ pub fn extract(
     let mut walker = make_reader();
     let top = walker.lookup(from)?;
     mkdir_all(dest, 0o755)?;
+    if !dest.symlink_metadata().map_err(path_err("lstat", dest))?.is_dir() {
+        return Err(errorf!("{}: not a directory", dest.display()));
+    }
 
     // fwprep extracts one volume at a time. Give new entries their final mode on
     // creation even under Android's 0077 umask, saving a chmod per entry. Defer
@@ -1378,7 +1400,12 @@ fn mkdir_entry(r: &mut dyn VolumeReader, id: u64, path: &Path, dirs: Option<&mut
     let mode = unix_mode(f.mode) | 0o700;
     let existed = match DirBuilder::new().mode(mode).create(path) {
         Ok(()) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !path.symlink_metadata().map_err(path_err("lstat", path))?.is_dir() {
+                return Err(errorf!("{}: not a directory", path.display()));
+            }
+            true
+        }
         Err(e) => return Err(path_err("mkdir", path)(e)),
     };
     if existed || mode & EXTRACT_MASK != 0 {
@@ -1390,10 +1417,33 @@ fn mkdir_entry(r: &mut dyn VolumeReader, id: u64, path: &Path, dirs: Option<&mut
     Ok(())
 }
 
+struct DirectoryWalk<'a> {
+    stop: &'a AtomicBool,
+    visited: HashSet<u64>,
+}
+
 impl Extractor<'_> {
     fn dir(&mut self, r: &mut dyn VolumeReader, id: u64, dest: &Path, rel: &str, stop: &AtomicBool) -> Result<()> {
+        self.walk_dir(r, id, dest, rel, &mut DirectoryWalk { stop, visited: HashSet::new() }, 0)
+    }
+
+    fn walk_dir(
+        &mut self,
+        r: &mut dyn VolumeReader,
+        id: u64,
+        dest: &Path,
+        rel: &str,
+        walk: &mut DirectoryWalk<'_>,
+        depth: usize,
+    ) -> Result<()> {
+        let stop = walk.stop;
         if stop.load(Ordering::Acquire) {
             return Ok(());
+        }
+        // APFS permits hard links to files only. Rewalking a directory on
+        // another branch can expand a tiny graph into an exponential tree.
+        if depth > 256 || !walk.visited.insert(id) {
+            return Err(errorf!("{rel}: APFS directory cycle, repeated directory or excessive depth"));
         }
         let mut entries = r.read_dir_id(id).map_err(|e| errorf!("{rel}: {e}"))?;
         if let Some(filter) = &self.opts.filter {
@@ -1406,19 +1456,24 @@ impl Extractor<'_> {
             }
             mkdir_entry(r, id, dest, Some(&mut self.dirs)).map_err(|e| errorf!("{rel}: {e}"))?;
         }
-        for ent in entries {
-            let child_rel = if rel.is_empty() { ent.name.clone() } else { format!("{rel}/{}", ent.name) };
-            if ent.name.contains('/') || ent.name.contains('\0') || ent.name == "." || ent.name == ".." {
+        let mut names = HashSet::with_capacity(entries.len());
+        for ent in &entries {
+            if ent.name.is_empty() || ent.name.contains(['/', '\0']) || ent.name == "." || ent.name == ".." {
                 return Err(errorf!("unsafe name {} in {rel}", quote(&ent.name)));
             }
+            // Never schedule two operations for the same pathname.
+            if !names.insert(ent.name.as_str()) {
+                continue;
+            }
+            let child_rel = if rel.is_empty() { ent.name.clone() } else { format!("{rel}/{}", ent.name) };
             let path = dest.join(&ent.name);
             match ent.kind {
                 DT_DIR => {
-                    self.dir(r, ent.id, &path, &child_rel, stop)?;
+                    self.walk_dir(r, ent.id, &path, &child_rel, walk, depth + 1)?;
                 }
                 DT_LNK => {
                     let target = r.readlink(ent.id).map_err(|e| errorf!("{child_rel}: {e}"))?;
-                    let _ = remove(&path);
+                    unlink_for_link(&path)?;
                     symlink(&target, &path)?;
                 }
                 DT_REG => {
@@ -1480,17 +1535,23 @@ fn unpack_job(
     Ok(())
 }
 
+// A worker can still be populating an empty directory. Never let a link
+// take its place, even if two APFS names collide on a case-insensitive host.
+fn unlink_for_link(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(path_err("unlink", path)(e)),
+    }
+}
+
 /// Android may deny hard links to an app. A copy needs the complete file too.
 fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
     match fs::hard_link(from, to) {
         Ok(()) => Ok(()),
         Err(err) => {
             // A denied link may not have checked whether the destination exists.
-            if let Err(rem_err) = remove(to) {
-                if !rem_err.is_not_exist() {
-                    return Err(rem_err);
-                }
-            }
+            unlink_for_link(to)?;
             if err.kind() == std::io::ErrorKind::AlreadyExists && fs::hard_link(from, to).is_ok() {
                 return Ok(());
             }
@@ -1512,7 +1573,17 @@ fn extract_file(
     let (mut out, existing) = match OpenOptions::new().write(true).create_new(true).mode(mode).open(path) {
         Ok(file) => (file, false),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let file = OpenOptions::new().write(true).truncate(true).open(path).map_err(path_err("open", path))?;
+            use std::os::unix::fs::MetadataExt;
+            let file = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(path_err("open", path))?;
+            let info = file.metadata().map_err(path_err("stat", path))?;
+            if !info.is_file() || info.nlink() != 1 {
+                return Err(errorf!("{}: expected a regular, unshared file", path.display()));
+            }
+            file.set_len(0).map_err(path_err("truncate", path))?;
             (file, true)
         }
         Err(err) => return Err(path_err("open", path)(err)),
@@ -2117,6 +2188,66 @@ mod tests {
     }
 
     #[test]
+    fn apfs_links_do_not_replace_empty_directories() {
+        let root = TempDir::new();
+        let src = root.join("source");
+        let dest = root.join("worker");
+        fs::write(&src, b"data").unwrap();
+        fs::create_dir(&dest).unwrap();
+        assert!(unlink_for_link(&dest).is_err());
+        assert!(link_or_copy(&src, &dest).is_err());
+        assert!(dest.is_dir());
+    }
+
+    #[test]
+    fn apfs_walk_checks_names_cycles_and_existing_links() {
+        let root = TempDir::new();
+        let outside = TempDir::new();
+        let entry = |id, name: &str, kind| DirEntry { id, name: name.into(), kind };
+        let mut v = TestVolume::default();
+        v.files.insert(2, TestFile { mode: 0o755, size: 0, data: Vec::new() });
+        let walk = |volume: &mut TestVolume| {
+            let queue = JobQueue::new(8);
+            let mut ext = Extractor {
+                opts: &ExtractOptions::default(),
+                jobs: &queue,
+                first: HashMap::new(),
+                dirs: Vec::new(),
+                files: AtomicI64::new(0),
+                bytes: AtomicI64::new(0),
+            };
+            ext.dir(volume, 1, root.path(), "", &AtomicBool::new(false))?;
+            queue.close();
+            assert!(queue.pop().is_none(), "unexpected queued entry");
+            Ok::<(), Error>(())
+        };
+        v.dirs.insert(1, vec![entry(2, "a", DT_DIR), entry(2, "b", DT_DIR)]);
+        assert!(walk(&mut v).unwrap_err().to_string().contains("repeated directory"));
+        v.dirs.insert(1, vec![entry(2, "sub", DT_DIR)]);
+        v.dirs.insert(2, vec![entry(1, "cycle", DT_DIR)]);
+        assert!(walk(&mut v).unwrap_err().to_string().contains("cycle"));
+        for name in ["", ".", "..", "a/b", "a\0b"] {
+            v.dirs.insert(1, vec![entry(3, name, DT_REG)]);
+            assert!(walk(&mut v).unwrap_err().to_string().contains("unsafe name"));
+        }
+        v.dirs.insert(1, vec![entry(3, "dup", DT_LNK), entry(2, "dup", DT_DIR)]);
+        walk(&mut v).unwrap();
+        assert!(root.join("dup").is_symlink());
+        symlink(outside.path(), root.join("redirect")).unwrap();
+        v.dirs.insert(1, vec![entry(2, "redirect", DT_DIR)]);
+        assert!(walk(&mut v).unwrap_err().to_string().contains("not a directory"));
+        let target = outside.join("target");
+        fs::write(&target, b"original").unwrap();
+        symlink(&target, root.join("link")).unwrap();
+        fs::hard_link(&target, root.join("alias")).unwrap();
+        for name in ["link", "alias"] {
+            assert!(extract_file(&mut v, &mut [0; 32], 2, &root.join(name), &AtomicI64::new(0), &AtomicI64::new(0))
+                .is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+        }
+    }
+
+    #[test]
     fn test_extract_workers() {
         use std::os::unix::fs::MetadataExt;
 
@@ -2241,6 +2372,30 @@ mod tests {
     }
 
     #[test]
+    fn decmpfs_rejects_short_tables_invalid_offsets_and_excess_output() {
+        let mut fork = vec![0; 10];
+        fork[..4].copy_from_slice(&8u32.to_le_bytes());
+        fork[4..8].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(decmpfs_chunks(8, &fork, 1).unwrap(), [&fork[8..]]);
+        for short in 0..fork.len() {
+            assert!(decmpfs_chunks(8, &fork[..short], 1).is_none());
+        }
+        for start in [7u32, 10, 11, u32::MAX] {
+            fork[..4].copy_from_slice(&start.to_le_bytes());
+            assert!(decmpfs_chunks(8, &fork, 1).is_none());
+        }
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"payload").unwrap();
+        let bytes = encoder.finish().unwrap();
+        assert!(inflate_zlib_exact(&mut None, &bytes, 6, &mut Vec::new()).is_err());
+        let mut attr = b"fpmc".to_vec();
+        attr.extend_from_slice(&3u32.to_le_bytes());
+        attr.extend_from_slice(&u64::MAX.to_le_bytes());
+        attr.extend_from_slice(&bytes);
+        assert!(decmpfs_stream(&attr, None, &mut Vec::new(), &AtomicI64::new(0)).is_err());
+    }
+
+    #[test]
     fn test_decmpfs_resource_fork_zlib_and_checksum() {
         // Build a resource-fork kind=4 decmpfs stream with:
         // chunk 0: zlib-compressed 64 KiB
@@ -2279,6 +2434,8 @@ mod tests {
             cursor += blk.len();
         }
 
+        let data_len = (fork.len() - data_offset) as u32;
+        fork[8..12].copy_from_slice(&data_len.to_be_bytes());
         let total_plain = chunk0_plain.len() + chunk1_plain.len() + chunk2_plain.len();
         let mut attr = b"fpmc".to_vec();
         attr.extend_from_slice(&4u32.to_le_bytes());
@@ -2294,6 +2451,20 @@ mod tests {
         decmpfs_stream(&attr, Some(&fork), &mut out, &counter).unwrap();
         assert_eq!(out, want);
         assert_eq!(counter.load(Ordering::Relaxed), total_plain as i64);
+
+        for (offset, value) in [
+            (0, u32::MAX.to_be_bytes()),
+            (8, (data_len - 1).to_be_bytes()),
+            (base, 2u32.to_le_bytes()),
+            (base + 4, 0u32.to_le_bytes()),
+            (base + 8, 0u32.to_le_bytes()),
+        ] {
+            let mut bad = fork.clone();
+            bad[offset..offset + 4].copy_from_slice(&value);
+            let mut out = Vec::new();
+            assert!(decmpfs_stream(&attr, Some(&bad), &mut out, &AtomicI64::new(0)).is_err());
+            assert!(out.is_empty());
+        }
 
         // Corrupt the Adler-32 trailer of chunk 0 and verify decompression fails.
         let mut bad_fork = fork.clone();

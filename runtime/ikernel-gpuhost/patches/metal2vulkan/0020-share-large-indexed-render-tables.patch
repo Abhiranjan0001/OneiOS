@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Tue, 15 Dec 2026 21:10:00 +0530
-Subject: [PATCH] Share indexed render constants above the private storage floor
+Subject: [PATCH] Share indexed render constants above the private storage
+ floor
 
 The typed constant path can emit a large Private array even when
 an addressable blob is available. Count indexed read-only render
@@ -11,8 +12,8 @@ private storage. Preserve static accesses and thread-local state.
 Exercise both paths, combined tables, payload identity, cache reads,
 SPIR-V validation, the 16 KiB and 1 MiB boundaries and compute.
 
----
 diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/memory/plan.rs
+index 395aaaec2af1380f28b028eaba82f95d5f15b62a..ba956602257ef817e5499bf7c4b12b9762a4ab36 100644
 --- a/crates/metal2vulkan/src/memory/plan.rs
 +++ b/crates/metal2vulkan/src/memory/plan.rs
 @@ -29,10 +29,10 @@
@@ -21,16 +22,16 @@ diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/me
  //!   lowered representation, an open one a buffer pointer as its 8-byte guest address.
 -//! - **Constant globals**: a closed, type-consistent constant is a `Private` variable with its
 -//!   initializer, unless its type would take the function's typed objects past
--//!   `alloca::MAX_UNSHARED`; any other one is placed in the **constant blob**, the byte image the
--//!   artifact carries (`WriteSource::ConstantBlob`).
-+//! - **Constant globals**: closed, type-consistent constants can use `Private` variables.
+-//!   `alloca::MAX_UNSHARED`; any other one is placed in the **constant blob**, a `Private` array of
+-//!   the module (`memory::blob`).
++//! - **Constant globals**: closed, type-consistent constants can use Private variables.
 +//!   Large indexed read-only render tables share a constant blob in device memory. The
-+//!   remaining constants that cannot be typed or exceed `alloca::MAX_UNSHARED` use the
++//!   remaining constants that cannot be typed or exceed the private storage floor use the
 +//!   blob as well. Small blobs stay in the module.
  //!
  //! Every refusal of a represented construct belongs to the family that lowers it.
 
-@@ -1149,6 +1149,43 @@
+@@ -1130,6 +1130,43 @@ impl Planner<'_> {
          Ok((out, Some(ConstantBlob { bytes })))
      }
 
@@ -74,7 +75,7 @@ diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/me
      /// Decide the form of each program-scope constant into `out`, and place each blob-form one
      /// at its offset in `placed`, `len` the blob's length so far.
      ///
-@@ -1169,6 +1206,7 @@
+@@ -1150,6 +1187,7 @@ impl Planner<'_> {
          // Each placed constant's end in the blob and the nodes writing it visits; the working
          // list's bytes are released once it is charged.
          let mut costs: Vec<(usize, u64)> = Vec::new();
@@ -82,7 +83,7 @@ diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/me
          let mut working = 0usize;
          let placing = (|| -> Result<(), Error> {
              for (&root, u) in &self.prov.uses {
-@@ -1196,10 +1234,13 @@
+@@ -1177,10 +1215,13 @@ impl Planner<'_> {
                  // writes are its thread's own, which its `Private` variable holds.
                  let shared = !global.thread_local && u.write;
                  let closed = !u.merged && !u.escapes && !u.stored && !u.cross_compare && !shared;
@@ -102,6 +103,7 @@ diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/me
                  } else if global.thread_local {
 diff --git a/crates/metal2vulkan/tests/air_input/flocon_sized_constants.ll b/crates/metal2vulkan/tests/air_input/flocon_sized_constants.ll
 new file mode 100644
+index 0000000000000000000000000000000000000000..86b64f3c51a84baa8b478ba67fcd34f9557edae9
 --- /dev/null
 +++ b/crates/metal2vulkan/tests/air_input/flocon_sized_constants.ll
 @@ -0,0 +1,43 @@
@@ -150,6 +152,7 @@ new file mode 100644
 +!9 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
 diff --git a/crates/metal2vulkan/tests/render_constants.rs b/crates/metal2vulkan/tests/render_constants.rs
 new file mode 100644
+index 0000000000000000000000000000000000000000..ab383fb4669c7c40ddbceafae5bd539e57d737d7
 --- /dev/null
 +++ b/crates/metal2vulkan/tests/render_constants.rs
 @@ -0,0 +1,270 @@
@@ -423,6 +426,3 @@ new file mode 100644
 +"#
 +    )
 +}
-
---
-2.51.0

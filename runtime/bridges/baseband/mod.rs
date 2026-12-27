@@ -16,6 +16,7 @@ use crate::proto::*;
 /// Slot 0 means automatic selection when exactly one SIM is available.
 pub struct PdnConfig {
     pub scratch: std::ffi::CString,
+    pub apn: Option<std::ffi::CString>,
     pub radio: bool,
     pub enabled: bool,
     pub slot: u8,

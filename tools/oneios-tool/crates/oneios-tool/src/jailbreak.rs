@@ -1857,6 +1857,7 @@ mod tests {
         let progress = job::Progress::new("test extraction", "entries", 0);
         let report = extract_compressed_tar(&source, "cat", &[], &dest, false, Some(&progress)).unwrap();
         assert_eq!(report.files, 1);
+        assert!(!tmp_sibling(&source).exists());
         assert_eq!(progress.done(), 1);
         assert_eq!(fs::read(dest.join("file")).unwrap(), b"data");
     }

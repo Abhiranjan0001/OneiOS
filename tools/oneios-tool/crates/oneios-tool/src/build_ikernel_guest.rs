@@ -10,6 +10,8 @@
 //! - `clipboard`: foreground UIKit helper (`arm64`, iOS 15.0) -> `guest/usr/local/share/idroid/clip/Payload/Clip.app/`
 //! - `dns`: UDP/configd bridge (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-dns`.
 //!   Explicit `--fwprep-ref` keeps the upstream Mach listener required by Go fwprep.
+//! - `status-bar` builds the 2x notch helper at `guest/usr/libexec/idroid-status-bar.dylib`
+//! - `boot-guard`: SpringBoard startup guard (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
 //! - `installer`: app installer daemon (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-installd`
 //! - `tests`: `tests/guest/*.{c,m}`, `aiocheck`, `backportcheck`, `ipccheck` and `clockcheck` -> `guest/usr/local/bin/<name>`,
@@ -29,13 +31,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 11] = [
+const DEFAULT_PARTS: [GuestPart; 14] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::VpnAuth,
+    GuestPart::BootGuard,
+    GuestPart::StatusBar,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Installer,
@@ -43,13 +48,16 @@ const DEFAULT_PARTS: [GuestPart; 11] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 15] = [
+const ALL_PARTS: [GuestPart; 18] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::VpnAuth,
+    GuestPart::BootGuard,
+    GuestPart::StatusBar,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Oneinstaller,
@@ -65,7 +73,8 @@ fn is_mac_guest_part(part: GuestPart) -> bool {
     matches!(part, GuestPart::AudioMac | GuestPart::DnsMac | GuestPart::MacInput)
 }
 
-const SHADER_TESTS: [&str; 6] = ["metaltri", "metalsurf", "metalblur", "metalfetch", "metalroute", "metalxr"];
+const SHADER_TESTS: [&str; 8] =
+    ["metaltri", "metalsurf", "metalblur", "metalfetch", "metalroute", "metalxr", "metalphoto", "metalmoon"];
 
 const INSTALLER_HEADERS: [&str; 7] = [
     "guest/installer/adhoc_sign.h",
@@ -94,7 +103,7 @@ pub(crate) struct GuestUnit {
 }
 
 /// Resolve the guest sub-steps to build in canonical order, deduplicated.
-/// Omitting `--guest-parts` selects the 11 iOS parts so Linux builds never require a macOS SDK;
+/// Omitting `--guest-parts` selects the default iOS parts so Linux builds never require a macOS SDK;
 /// macOS parts (`audio-mac`, `dns-mac`, `mac-input`) run when explicitly requested.
 pub(crate) fn resolve_parts(requested: &[GuestPart]) -> Vec<GuestPart> {
     if requested.is_empty() {
@@ -139,6 +148,8 @@ pub(crate) fn test_extra_flags(name: &str, metallib: Option<&Path>) -> Option<Ve
         "metalrecord" => Some(frameworks(["Metal", "IOSurface", "CoreVideo"])),
         "motionattitude" => Some(frameworks(["UIKit", "CoreMotion", "CoreLocation"])),
         "postersnapshot" => Some(frameworks(["UIKit", "QuartzCore", "CoreGraphics"])),
+        "network" => Some(frameworks(["Network"])),
+        "avcpreset" => Some(frameworks(["AVFoundation", "CoreMedia"])),
         "tone" => Some(frameworks(["AVFAudio"])),
         "surfacetiles" => Some(frameworks(["IOSurface"])),
         "atxwrite" => Some(frameworks(["CoreGraphics", "ImageIO", "IOSurface"])),
@@ -160,9 +171,9 @@ fn frameworks(names: impl IntoIterator<Item = &'static str>) -> Vec<String> {
 fn runtime_shader_test(src: &Path, cache: &Path, name: &str) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let size = if name == "metalblur" { "lib_size" } else { "size" };
-    let bytes = if name == "metalroute" { "bytes" } else { "lib" };
+    let bytes = if matches!(name, "metalroute" | "metalphoto" | "metalmoon") { "bytes" } else { "lib" };
     let data = format!("dispatch_data_create({bytes}, {size}, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT)");
-    let (input, argument) = if matches!(name, "metaltri" | "metalroute" | "metalxr") {
+    let (input, argument) = if matches!(name, "metaltri" | "metalroute" | "metalxr" | "metalphoto" | "metalmoon") {
         (replace_once(&raw, &format!("dispatch_data_t data = {data};"), "", name)?, "data")
     } else {
         (raw, data.as_str())
@@ -216,6 +227,18 @@ fn replace_once(src: &str, needle: &str, replacement: &str, label: &str) -> Resu
 ///    multi-lens stream creation (Wide, Front, Ultrawide, Telephoto), and full camera control (`SetProperty` ->
 ///    extended `[opcode >= 0x10, len, payload]` packets over `camera.sock` for AF/AE/Bias/ISO/Duration/Zoom/Flash/Torch).
 pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
+    // Only the OneiOS wire loop is replaced. Keep upstream pixel conversion,
+    // scratch ownership and output negotiation on either side of it.
+    fn section<'a>(source: &'a str, begin: &str, end: &str) -> Result<&'a str> {
+        if source.matches(begin).count() != 1 || source.matches(end).count() != 1 {
+            return Err(format!("camera provider: missing or ambiguous {begin:?}..{end:?}"));
+        }
+        let start = source.find(begin).unwrap();
+        let stop = source.find(end).unwrap();
+        source.get(start..stop).ok_or_else(|| format!("camera provider: reversed {begin:?}..{end:?}"))
+    }
+    let bgra = source.contains("#include \"nv12.h\"");
+    let metering = source.contains("static void start_controls(");
     // #722 added a third stream device. The OneiOS host selects all rear
     // lenses on its existing back stream with ONEIOS_OP_SELECT_ROLE. Keep
     // the two-device --src layout as well as the current port-aware one.
@@ -920,24 +943,41 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         "stream_copy preview/still configurations",
     )?;
+    if bgra {
+        out = replace_once(
+            &out,
+            "#include \"nv12.h\"",
+            "#include \"nv12.h\"\n#define ONEIOS_CAMERA_BGRA 1",
+            "camera NV12 conversion",
+        )?;
+        out = replace_once(&out, "      [video release];\n", "", "BGRA split output ownership")?;
+    }
     out = replace_once(
         &out,
-        concat!(
-            "    NSDictionary *output = @{\n",
-            "      @\"NativeWidth\" : @(state->width),\n",
-            "      @\"NativeHeight\" : @(state->height),\n",
-            "      @\"SupportedPixelFormats\" : @[ @0x34323076, @0x34323066 ]\n",
-            "    };\n",
-            "    if (fmt) {\n",
-            "      *out = CFRetain((CFTypeRef) @[ @{\n",
-            "        @\"SupportedOutputs\" :\n",
-            "            @{@\"PrimaryScaler\" : output, @\"StillImage\" : output},"
-        ),
+        if bgra {
+            section(&out, "    NSDictionary *output = @{\n", "\n        @\"SensorWidth\" : @(state->width),")?
+        } else {
+            concat!(
+                "    NSDictionary *output = @{\n",
+                "      @\"NativeWidth\" : @(state->width),\n",
+                "      @\"NativeHeight\" : @(state->height),\n",
+                "      @\"SupportedPixelFormats\" : @[ @0x34323076, @0x34323066 ]\n",
+                "    };\n",
+                "    if (fmt) {\n",
+                "      *out = CFRetain((CFTypeRef) @[ @{\n",
+                "        @\"SupportedOutputs\" :\n",
+                "            @{@\"PrimaryScaler\" : output, @\"StillImage\" : output},"
+            )
+        },
         concat!(
             "    NSDictionary *prevOut = @{\n",
             "      @\"NativeWidth\" : @(prevW),\n",
             "      @\"NativeHeight\" : @(prevH),\n",
+            "#ifdef ONEIOS_CAMERA_BGRA\n",
+            "      @\"SupportedPixelFormats\" : @[ @0x34323076, @0x34323066, @(kCVPixelFormatType_32BGRA) ]\n",
+            "#else\n",
             "      @\"SupportedPixelFormats\" : @[ @0x34323076, @0x34323066 ]\n",
+            "#endif\n",
             "    };\n",
             "    NSDictionary *stillOut = @{\n",
             "      @\"NativeWidth\" : @(state->width),\n",
@@ -1107,6 +1147,82 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         "set() controls and TorchLevel",
     )?;
+    if metering {
+        // The OneiOS AF/AE regions are separate, full-resolution rectangles.
+        // Compact iDroid metering bytes collide with our camera control tags.
+        out = replace_once(&out, "  send_metering(state, k, (id)v);\n", "", "camera metering wire")?;
+        out = replace_once(
+            &out,
+            section(&out, "static void start_controls(", "static int set(CFTypeRef o,")?,
+            "",
+            "camera metering replay",
+        )?;
+    }
+    if source.contains("static void send_target_fps_locked(") {
+        // The OneiOS host accepts one target rate per negotiated mode, and
+        // selects the matching Camera2 range. Never send iDroid's tag 6.
+        out = replace_once(
+            &out,
+            section(&out, "// Under the stream lock. A point carries", "static int set(CFTypeRef o,")?,
+            r#"static void send_target_fps_locked(struct StreamState *state) {
+  if (!state->control || !state->requestedMaxFps) return;
+  int cap = state->videoFPS > 0 ? state->videoFPS : (state->maxFrameRate >= 60 ? 60 : 30);
+  int fps = MIN(state->requestedMaxFps, cap);
+  if (fps <= 0 || fps == state->wireFPS) return;
+  oneios_send_u32_ctrl(state->control - 1, ONEIOS_OP_SET_FPS, (uint32_t)fps);
+  state->wireFPS = fps;
+}
+
+"#,
+            "camera frame rate control",
+        )?;
+        out = replace_once(
+            &out,
+            "    int cap = state->maxFrameRate >= 60 ? 60 : 30;",
+            "    int cap = state->videoFPS > 0 ? state->videoFPS : (state->maxFrameRate >= 60 ? 60 : 30);",
+            "camera frame rate ceiling",
+        )?;
+        out = replace_once(
+            &out,
+            "if (!isnan(d) && !isinf(d) && d > 0.0) val = (int)lround(d);",
+            "if (isfinite(d) && d > 0.0) val = (int)lround(fmin(d, cap));",
+            "camera bounded frame rate",
+        )?;
+    }
+    if source.contains("static uint8_t flash_command_for_value(") {
+        // Tags 3 and 4 select other OneiOS features. Set the HAL flash
+        // control first, then issue the ordinary one-byte still request.
+        out = replace_once(
+            &out,
+            section(
+                &out,
+                "      if (!flashVal) flashVal = state->properties",
+                "      ssize_t n;\n      do {\n        n = send(state->control - 1, &shutter,",
+            )?,
+            r#"      uint8_t mode = state->hasFlashMode ? state->flashMode : 0;
+      if (flashVal) {
+        uint8_t command = flash_command_for_value(flashVal);
+        mode = command == CAMERA_CMD_STILL_FLASH_ON ? 1 : command == CAMERA_CMD_STILL_FLASH_AUTO ? 3 : 0;
+      }
+      oneios_send_u8_ctrl(state->control - 1, ONEIOS_OP_FLASH_MODE, state->front ? 0 : mode);
+      const uint8_t shutter = 1;
+"#,
+            "OneiOS photo flash",
+        )?;
+        // Tag 2 is already the compact OneiOS AF/AE record. Asking for a
+        // second layout here would desynchronize the frame stream.
+        out = replace_once(
+            &out,
+            section(
+                &out,
+                "  if (active) {\n    const uint8_t enableMeta",
+                "  if (active && read_all(fd, sizes, sizeof(sizes))",
+            )?,
+            "",
+            "camera feedback request",
+        )?;
+        out = replace_once(&out, "    pthread_mutex_lock(&state->lock);\n    struct SceneMeta sceneMeta = state->sceneMeta;\n    pthread_mutex_unlock(&state->lock);\n", "", "camera feedback snapshot")?;
+    }
     let start_guard = "static int start_stream(CFTypeRef stream) {\n  struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n  pthread_mutex_lock(&state->lock);\n";
     out = replace_once(
         &out,
@@ -1194,9 +1310,15 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     } else {
         "state->portType ?: (front ? @\"PortTypeFront\" : @\"PortTypeBack\")"
     };
-    out = replace_once(
-        &out,
-        &concat!(
+    let original_pump = if bgra {
+        section(
+            &out,
+            "    int64_t first = 0;\n    CMTime base = kCMTimeInvalid;",
+            "\n  }\n  [outputs release];\n  free(scratch.bytes);",
+        )?
+        .to_owned()
+    } else {
+        concat!(
             "    int64_t first = 0;\n",
             "    CMTime base = kCMTimeInvalid;\n",
             "    // The viewfinder and recorder both retain buffers from this continuous output.\n",
@@ -1277,7 +1399,12 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        }\n",
             "      }\n",
             "    }"
-        ).replace("$PORT", port_expr),
+        )
+        .replace("$PORT", port_expr)
+    };
+    out = replace_once(
+        &out,
+        &original_pump,
         &concat!(
             "    static dispatch_queue_t stillQueue = NULL;\n",
             "    static dispatch_once_t stillQueueOnce;\n",
@@ -1513,6 +1640,32 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         ).replace("$PORT", meta_port),
         "pump monotonic PTS, still queue, and MetadataDictionary",
     )?;
+    if bgra {
+        let crop = source.contains("uint16_t *cropW, uint16_t *cropH");
+        let fill = r#"          } else {
+            OSType format = CVPixelBufferGetPixelFormatType(pixel);
+            bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                        format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+            uint16_t cropW = frameWidth, cropH = frameHeight;
+            bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight$CROP)
+                               : !still && format == kCVPixelFormatType_32BGRA &&
+                                 fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch$CROP);
+            if (!filled) { CVPixelBufferRelease(pixel); continue; }
+          }
+          if (CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA)
+  "#
+        .replace("$CROP", if crop { ", &cropW, &cropH" } else { "" });
+        out = replace_once(
+            &out,
+            section(
+                &out,
+                "          } else if ((CVPixelBufferGetPixelFormatType(pixel) !=",
+                "          CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,",
+            )?,
+            &fill,
+            "camera video pool formats",
+        )?;
+    }
     out = replace_once(
         &out,
         concat!(
@@ -1544,7 +1697,11 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
     )?;
     out = replace_once(
         &out,
-        "  state->control = control + 1;\n  state->pumping = true;",
+        if metering {
+            "  start_controls(state, control);\n  state->pumping = true;"
+        } else {
+            "  state->control = control + 1;\n  state->pumping = true;"
+        },
         concat!(
             "  // Commit the latest requested mode after open() and both session checks.\n",
             "  int wire[3] = {0};\n",
@@ -2949,7 +3106,12 @@ static int mic_source_index(const void* id, uint32_t size) {
 fn patch_audio_mic(source: &str) -> Result<String> {
     let mut out = source.to_owned();
     let edits: &[(&str, &str, &str)] = &[
-        ("mic volume id", "kObjMic, kObjInput, kObjSource\n};", "kObjMic, kObjInput, kObjSource, kObjMicVolume\n};"),
+        // iDroid #4884 appended the TV jack. Keep its numeric ID, including in --src builds.
+        if source.contains("kObjSource, kObjJack\n};") {
+            ("mic volume id", "kObjMic, kObjInput, kObjSource, kObjJack\n};", "kObjMic, kObjInput, kObjSource, kObjJack, kObjMicVolume\n};")
+        } else {
+            ("mic volume id", "kObjMic, kObjInput, kObjSource\n};", "kObjMic, kObjInput, kObjSource, kObjMicVolume\n};")
+        },
         ("mic headers", "#include <stdatomic.h>\n", "#include <math.h>\n#include <stdatomic.h>\n"),
         (
             "mic volume scope",
@@ -3097,7 +3259,15 @@ fn patch_audio_mic(source: &str) -> Result<String> {
 fn patch_dns_bridge(src: &str) -> Result<String> {
     let (headers, body) = src.split_once("#include <xpc/xpc.h>").ok_or("missing DNS XPC header")?;
     let (listener, udp) = body.split_once("enum { kDnsHeader").ok_or("missing DNS UDP implementation")?;
-    if !listener.contains("\"com.apple.dnssd.service\"") || !udp.contains("\"net.idroid.resolve4\"") {
+    // Since iDroid #4594, the loopback resolver is shared by the XPC and UDP listeners.
+    // Preserve only the transport-independent helpers and keep mDNSResponder on XPC.
+    let resolver = match listener.find("enum { kTypeA =") {
+        Some(start) => listener[start..].split_once("static void answer(").ok_or("missing end of DNS helpers")?.0,
+        None => "",
+    };
+    if !listener.contains("\"com.apple.dnssd.service\"")
+        || !(if resolver.is_empty() { udp } else { resolver }).contains("\"net.idroid.resolve4\"")
+    {
         return Err("unexpected iDroid DNS transports".into());
     }
     let (udp, publisher) = udp.split_once("// Sets en0's service (lease)").ok_or("missing DNS service publisher")?;
@@ -3117,6 +3287,7 @@ fn patch_dns_bridge(src: &str) -> Result<String> {
     let mut out = format!(
         r#"{headers}#include <strings.h>
 
+{resolver}
 static int serve_queries(void);
 static void publish_service(void);
 {recheck}
@@ -3140,28 +3311,44 @@ int main(void) {{
 enum {{ kDnsHeader{udp}"#
     );
     out = replace_once(&out, "dev.idroid.dns.udp", oneios_phone::ikernel::DNS_UDP_MARKER, "UDP-only bridge marker")?;
-    // reply() has validated label boundaries and appended the root dot. Refuse
-    // accidental unicast .local questions, preserving the question and transaction ID.
+    // reply() validates label boundaries and appends the root dot.
+    let guard = if resolver.is_empty() {
+        "if (!rcode && type == 1 && qclass == 1 && name_len) {"
+    } else {
+        "if (!rcode && qclass == kClassIN && name_len) {"
+    };
     out = replace_once(
         &out,
-        "if (!rcode && type == 1 && qclass == 1 && name_len) {",
-        r#"if (!rcode && name_len >= 6 && (name_len == 6 || name[name_len - 7] == '.') &&
-      !strncasecmp(name + name_len - 6, "local.", 6)) {
+        guard,
+        &format!(
+            r#"if (!rcode && name_len >= 6 && (name_len == 6 || name[name_len - 7] == '.') &&
+      !strncasecmp(name + name_len - 6, "local.", 6)) {{
     out[3] |= 5;  // REFUSED
-  } else if (!rcode && type == 1 && qclass == 1 && name_len) {"#,
+  }} else {guard}"#
+        ),
         "local DNS boundary",
     )?;
-    // A successful empty address list is NODATA. A failed sysctl (including
-    // upstream exhaustion) must not turn into a negative answer for that name.
-    out = replace_once(
-        &out,
-        r#"if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;"#,
-        r#"if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) {
+    // A lookup error is SERVFAIL. Zero addresses on success is NODATA.
+    if resolver.is_empty() {
+        out = replace_once(
+            &out,
+            r#"if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;"#,
+            r#"if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) {
       out[3] |= 2;  // SERVFAIL
       size = 0;
     }"#,
-        "DNS lookup failure",
-    )?;
+            "DNS lookup failure",
+        )?;
+    } else {
+        out = replace_once(
+            &out,
+            "bytes > capacity)\n    return 0;",
+            "bytes > capacity)\n    return (size_t)-1;",
+            "DNS resolver failure",
+        )?;
+        out = replace_once(&out, "size_t found = resolve_ipv4(name, name_len, local, addresses);",
+            "size_t found = resolve_ipv4(name, name_len, local, addresses);\n      if (found == (size_t)-1) { out[3] |= 2; found = 0; }", "DNS lookup failure")?;
+    }
     // Keep cellular fallback and the pinned PF_ROUTE lookup. The bridge below
     // binds Wi-Fi to configd's configured en0 service whenever available.
     out = replace_once(
@@ -3242,6 +3429,16 @@ fn prepare_camera_provider(cache: &Path, src: &Path) -> Result<PathBuf> {
     }
     if fs::read_to_string(&dst).ok().as_deref() != Some(patched.as_str()) {
         fs::write(&dst, &patched).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    if raw.contains("#include \"nv12.h\"") {
+        let header = src.with_file_name("nv12.h");
+        let text = fs::read_to_string(&header).map_err(|e| format!("{}: {e}", header.display()))?;
+        // vImage must be able to partition a large preview among workers.
+        let tiled = replace_once(&text, "kvImageDoNotTile", "kvImageNoFlags", "camera BGRA tiling")?;
+        let copy = dst.with_file_name("nv12.h");
+        if fs::read_to_string(&copy).ok().as_deref() != Some(&tiled) {
+            fs::write(&copy, tiled).map_err(|e| format!("{}: {e}", copy.display()))?;
+        }
     }
     // Since iDroid #2746 the provider includes the CMBaseObject layout from base.h.
     let header = src.with_file_name("base.h");
@@ -3332,7 +3529,7 @@ pub(crate) fn plan_units(
                     label: "ISP.mediacapture".into(),
                     sources: vec![provider, preview],
                     extra_inputs: std::iter::once(upstream_provider.clone())
-                        .chain(Some(upstream_provider.with_file_name("base.h")).filter(|h| h.is_file()))
+                        .chain(["base.h", "nv12.h"].map(|h| upstream_provider.with_file_name(h)).into_iter().filter(|h| h.is_file()))
                         .collect(),
                     entitlements: None,
                     plist_copy: None,
@@ -3484,6 +3681,90 @@ pub(crate) fn plan_units(
                     target: target27.clone(),
                     flags: ["-O2", "-Wall", "-Wextra"].into_iter().map(str::to_owned).collect(),
                     sign_id: "org.oneios.netbench".into(),
+                });
+            }
+            GuestPart::VpnAuth => {
+                let source = repo_root.join("userland/vpn-auth/OneiOSVPNAuth.m");
+                units.push(GuestUnit {
+                    cache_key: "vpn-auth".into(),
+                    label: "VPN authentication status".into(),
+                    sources: vec![require_file(&source)?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest/usr/local/lib/liboneios-vpn-auth.dylib"),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: [
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-fobjc-arc",
+                        "-dynamiclib",
+                        "-install_name",
+                        "/usr/local/lib/liboneios-vpn-auth.dylib",
+                        "-framework",
+                        "Foundation",
+                        "-framework",
+                        "LocalAuthentication",
+                        "-framework",
+                        "IOKit",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.VPNAuth".into(),
+                });
+            }
+            GuestPart::StatusBar => {
+                let path = oneios_package::pack::IKERNEL_STATUS_BAR;
+                units.push(GuestUnit {
+                    cache_key: "status-bar".into(),
+                    label: "Split status bar".into(),
+                    sources: vec![require_file(&idroid_src.join("guest/panel/StatusBar.m"))?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: Path::new("guest").join(path),
+                    expected_arch: "arm64e",
+                    min_ios: "16.0".into(),
+                    target: "arm64e-apple-ios16.0".into(),
+                    flags: [
+                        "-Os",
+                        "-Wall",
+                        "-dynamiclib",
+                        "-install_name",
+                        &format!("/{path}"),
+                        "-framework",
+                        "Foundation",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.StatusBar".into(),
+                });
+            }
+            GuestPart::BootGuard => {
+                let source = repo_root.join("userland/boot-guard/oneios_boot_guard.c");
+                let path = oneios_package::pack::IKERNEL_BOOT_GUARD;
+                units.push(GuestUnit {
+                    cache_key: "boot-guard".into(),
+                    label: "SpringBoard startup guard".into(),
+                    sources: vec![require_file(&source)?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: Path::new("guest").join(path),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: ["-O2", "-Wall", "-Wextra", "-Werror", "-dynamiclib", "-install_name", &format!("/{path}")]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    sign_id: "org.oneios.BootGuard".into(),
                 });
             }
             GuestPart::UltraIsland => {
@@ -4370,6 +4651,7 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
                 p,
                 GuestPart::Gpsd
                     | GuestPart::UltraIsland
+                    | GuestPart::BootGuard
                     | GuestPart::CameraZoom
                     | GuestPart::OneiosApp
                     | GuestPart::Netbench
@@ -4383,8 +4665,10 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         if !jb.is_file() {
             return Err("the oneinstaller guest part needs the jailbreak bootstrap: run `oneios-tool build ikernel jailbreak` first".to_owned());
         }
-        let src = ctx.root.join("userland/OneInstaller/TrollStoreLite");
-        if !src.join("Makefile").is_file() {
+        let project = ctx.root.join("userland/OneInstaller");
+        let src = project.join("TrollStoreLite");
+        let helper_src = project.join("RootHelper");
+        if !src.join("Makefile").is_file() || !helper_src.join("Makefile").is_file() {
             return Err("userland/OneInstaller is not checked out: git submodule update --init userland/OneInstaller"
                 .to_owned());
         }
@@ -4395,6 +4679,20 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
                 Path::new(&home).join(".theos")
             }
         };
+        job::step("build OneInstaller root helper (Theos)");
+        let status = Command::new("make")
+            .current_dir(&helper_src)
+            .env("THEOS", &theos)
+            .args(["DEBUG=0", "TROLLSTORE_LITE=1"])
+            .status()
+            .map_err(|e| format!("run make in {}: {e}", helper_src.display()))?;
+        if !status.success() {
+            return Err("Theos build of OneInstaller root helper failed".to_owned());
+        }
+        let helper = helper_src.join(".theos/obj/trollstorehelper_lite");
+        if !helper.is_file() {
+            return Err(format!("missing OneInstaller root helper at {}", helper.display()));
+        }
         job::step("build OneInstaller (Theos)");
         let status = Command::new("make")
             .current_dir(&src)
@@ -4413,13 +4711,19 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         let dest = ctx.out.join("guest/Applications/OneInstaller.app");
         let _ = fs::remove_dir_all(&dest);
         fs::create_dir_all(dest.parent().expect("Applications dir")).map_err(|e| e.to_string())?;
-        Command::new("/bin/cp")
+        let status = Command::new("/bin/cp")
             .arg("-R")
             .arg(&app)
             .arg(&dest)
             .status()
             .map_err(|e| format!("cp {}: {e}", app.display()))?;
+        if !status.success() {
+            return Err(format!("failed to copy {}", app.display()));
+        }
+        fs::copy(&helper, dest.join("trollstorehelper"))
+            .map_err(|e| format!("stage OneInstaller root helper {}: {e}", helper.display()))?;
         outputs.push(dest.join("TrollStoreLite"));
+        outputs.push(dest.join("trollstorehelper"));
     }
 
     if !ios_parts.is_empty() {
@@ -4618,6 +4922,30 @@ static void choose(struct Lease *lease, struct ifaddrs *list) {
 // Sets en0's service (lease)
 static void publish_service(void) { still_published(store); }
 "#;
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_bridge_retains_upstream_udp_loopback_without_xpc() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/ikernel-oneios/guest/dns/idroid-dns.c");
+        if !path.is_file() {
+            return;
+        }
+        let source = fs::read_to_string(path).unwrap();
+        let patched = patch_dns_bridge(&source).unwrap();
+        if source.contains("static bool localhost_name(") {
+            for token in [
+                "static bool localhost_name(",
+                "htonl(INADDR_LOOPBACK)",
+                "type == kTypeAAAA && local",
+                "found == (size_t)-1",
+            ] {
+                assert!(patched.contains(token), "{token}");
+            }
+        }
+        assert!(!patched.contains("xpc_connection_t"));
+        assert!(patched.contains("REFUSED"));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -4980,6 +5308,8 @@ int main(void) {
             ("guest/installer/idroid-installd.m", "int main(void) { return 0; }\n"),
             ("userland/ultra-island/ultra_island_geometry.c", ""),
             ("userland/ultra-island/UltraIslandTweak.m", ""),
+            ("userland/vpn-auth/OneiOSVPNAuth.m", ""),
+            ("userland/boot-guard/oneios_boot_guard.c", ""),
             ("userland/ultra-island/ultra_island_geometry.h", ""),
             ("userland/ultra-island/ultra_island_targets.h", ""),
             ("userland/camera-zoom/CameraZoom.m", ""),
@@ -5006,6 +5336,7 @@ int main(void) {
             ("guest/installer/network_check.h", "// guest network check\n"),
             ("guest/panel/Motion.m", "#import \"Motion.h\"\n"),
             ("guest/panel/Motion.h", "// motion\n"),
+            ("guest/panel/StatusBar.m", "// split status bar\n"),
             (
                 "guest/installer/entitlements.plist",
                 r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -5044,6 +5375,12 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
     fn ultra_island_is_default_and_selectable() {
         assert!(resolve_parts(&[]).contains(&GuestPart::UltraIsland));
         assert_eq!(resolve_parts(&[GuestPart::UltraIsland]), [GuestPart::UltraIsland]);
+    }
+
+    #[test]
+    fn boot_guard_is_in_the_runtime_and_selectable_on_its_own() {
+        assert!(crate::build_ikernel::runtime_guest_parts().contains(&GuestPart::BootGuard));
+        assert_eq!(resolve_parts(&[GuestPart::BootGuard]), [GuestPart::BootGuard]);
     }
 
     #[test]
@@ -5126,6 +5463,8 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             test_extra_flags("postersnapshot", None).unwrap(),
             ["-framework", "UIKit", "-framework", "QuartzCore", "-framework", "CoreGraphics"]
         );
+        assert_eq!(test_extra_flags("network", None).unwrap(), frameworks(["Network"]));
+        assert_eq!(test_extra_flags("avcpreset", None).unwrap(), frameworks(["AVFoundation", "CoreMedia"]));
         assert_eq!(test_extra_flags("tone", None).unwrap(), ["-framework", "AVFAudio"]);
         assert_eq!(test_extra_flags("surfacetiles", None).unwrap(), ["-framework", "IOSurface"]);
         assert_eq!(
@@ -5133,7 +5472,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
             ["-framework", "CoreGraphics", "-framework", "ImageIO", "-framework", "IOSurface"]
         );
         assert_eq!(test_extra_flags("metalrecord", None).unwrap(), frameworks(["Metal", "IOSurface", "CoreVideo"]));
-        for test in ["metaltri", "metalroute", "metalxr"] {
+        for test in SHADER_TESTS {
             assert!(test_extra_flags(test, None).is_none());
         }
         let with_lib = test_extra_flags("metaltri", Some(Path::new("/cache/metaltri.metallib"))).unwrap();
@@ -5166,6 +5505,31 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(bench.dest_rel, Path::new("bench/netbench-ios"));
         assert_eq!(bench.sign_id, "org.oneios.netbench");
         assert_eq!(bench.sources, [dir.join("runtime/ikernel/tests/netbench.c")]);
+        let bar = by_key("status-bar");
+        assert!(crate::build_ikernel::runtime_guest_parts().contains(&GuestPart::StatusBar));
+        assert_eq!(bar.sources, [dir.join("guest/panel/StatusBar.m")]);
+        assert_eq!(bar.sign_id, "org.oneios.StatusBar");
+        assert_eq!(bar.dest_rel, Path::new("guest/usr/libexec/idroid-status-bar.dylib"));
+        assert_eq!(bar.target, "arm64e-apple-ios16.0");
+        let guard = by_key("boot-guard");
+        assert_eq!(guard.sources, [dir.join("userland/boot-guard/oneios_boot_guard.c")]);
+        assert_eq!(guard.expected_arch, "arm64e");
+        assert_eq!(guard.target, "arm64e-apple-ios27.0");
+        assert_eq!(guard.sign_id, "org.oneios.BootGuard");
+        assert_eq!(guard.dest_rel, Path::new("guest/usr/local/lib/liboneios-boot-guard.dylib"));
+        assert!(guard.entitlements.is_none());
+        assert_eq!(
+            guard.flags,
+            [
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-dynamiclib",
+                "-install_name",
+                "/usr/local/lib/liboneios-boot-guard.dylib"
+            ]
+        );
         let island = by_key("ultra-island");
         assert_eq!(island.expected_arch, "arm64e");
         assert_eq!(island.sign_id, "org.oneios.UltraIsland");
@@ -5580,6 +5944,8 @@ int main(void) {
 
     #[test]
     fn digital_mic_has_an_input_volume_range_and_unity_gain_by_default() {
+        let with_jack = MIC_FIXTURE.replacen("kObjSource\n};", "kObjSource, kObjJack\n};", 1);
+        assert!(patch_audio_mic(&with_jack).unwrap().contains("kObjSource, kObjJack, kObjMicVolume\n};"));
         let patched = patch_audio_mic(MIC_FIXTURE).unwrap();
         for part in [
             "children[] = {kObjMic, kObjSource, kObjMicVolume}",
@@ -5887,6 +6253,25 @@ int main(void) {
         let patched = patch_camera_provider(&raw).expect("patch_camera_provider must succeed");
         assert!(!patched.contains("\"encoder.h\""));
         assert!(!patched.contains("registerVideoEncoder("));
+        if raw.contains("#include \"nv12.h\"") {
+            assert!(patched.contains("!still && format == kCVPixelFormatType_32BGRA"));
+            assert!(patched.contains("fill_bgra(pixel, buf + 8"));
+            assert_eq!(patched.matches("free(scratch.bytes)").count(), 1);
+            assert!(patched.contains("#define ONEIOS_CAMERA_BGRA 1"));
+            assert!(!patched.contains("[video release];"));
+        }
+        if raw.contains("static uint8_t flash_command_for_value(") {
+            assert!(patched.contains("const uint8_t shutter = 1;"));
+            assert!(patched.contains("command == CAMERA_CMD_STILL_FLASH_AUTO ? 3"));
+            assert!(patched.contains("stop_stream_internal(stream, true)"));
+            assert!(!patched.contains("send(fd, &enableMeta"));
+        }
+        assert!(!patched.contains("send_metering(state,"));
+        assert!(!patched.contains("start_controls(state, control)"));
+        if raw.contains("static void send_target_fps_locked(") {
+            assert!(patched.contains("fps == state->wireFPS"));
+            assert!(!patched.contains("uint8_t cmd[3] = {CAMERA_CMD_TARGET_FPS"));
+        }
         assert!(patched.contains("state->videoFormatNames.count > 0 && state->videoFPS > 0"));
         assert!(patched.contains("ONEIOS_OP_SET_FPS, (uint32_t)state->videoFPS"));
         assert!(!patched.contains("/dev/idroid-camera-ultrawide-stream"));

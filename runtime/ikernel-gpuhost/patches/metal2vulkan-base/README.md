@@ -1,10 +1,24 @@
 # Metal2Vulkan patch mapping
 
-The native GPU build uses [Metal2Vulkan e57bd01c](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2)
-with the 92 patches in [iDroid 40914818 manifest order](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/patches/metal2vulkan/series).
+The native GPU build uses [Metal2Vulkan 2d78d33a](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a)
+with the 92 patches in [iDroid 1a7bdada manifest order](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/patches/metal2vulkan/series).
 Every manifest entry applies in full. The builder then applies the individual
 [runtime overlays](../metal2vulkan) and [rendering overlays](../../../../userland/metal/ikernel-patches/metal2vulkan)
 in filename order within each directory. This directory records the migration only.
+
+## iDroid 1a7bdada update (December 26)
+
+The [upstream rebase](https://github.com/tiann/iDroid/commit/4c043594) moves several local changes into the base.
+
+| Overlay | Resolution |
+| --- | --- |
+| Runtime 0000-1 and 0029 | Select Qualcomm attachment and Mali ordering workarounds through the corresponding driver table entries. |
+| Runtime 0002 | Retired. The old identity swizzle functions and their callers are gone. |
+| Runtime 0004 | Retired. Pass ordering and empty barriers are handled in `Building::order_to` and `Unordered::barriers`. |
+| Runtime 0018 | Adapt render constant tables to the new linker. Bump shader semantics 2532 to 2533 and artifact format 648 to 649. |
+| Runtime 0041 | Retired. Per-colour writes now reach `in_place.reads_any(self.unflagged)` upstream. Keep 0042's ordering tests. |
+| Rendering 0007 | Retired. Upstream tests two-plane alpha via input, spare fetch elements and feedback fallback. |
+| Rendering 0009 | Keep the XR exchange regression. Removal of `InPlaceSwizzle::SwapRb` leaves a single exchange in `color_texel`. |
 
 ## iDroid 2ec513e1 update (December 21)
 

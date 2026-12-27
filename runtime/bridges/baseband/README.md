@@ -37,6 +37,10 @@ only the selected SIM, or a single verified SIM when no slot is selected.
 Discovery has no PDN pointer. Guest interfaces borrow the session until their
 readers exit. The packet reader never changes link flags.
 
+The worker copies the optional `native-cellular-apn` at session creation. It is used
+only if the attach APN is unavailable. The host configuration parser checks the
+same 100-byte total and 63-byte label limits as the C session constructor.
+
 `vendor/baseband/pdn_net.c` records link state before changing it and deletes
 only addresses, routes and rules created by that transaction. An exclusive
 add returning `EEXIST` grants no ownership. Partial setup failures and normal

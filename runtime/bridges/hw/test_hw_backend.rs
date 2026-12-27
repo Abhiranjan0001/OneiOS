@@ -114,6 +114,7 @@ fn host_device() {
                     | "cpu-pin-core-ctl"
                     | "wifi-cell-if-no-wifi"
                     | "cell-iradio"
+                    | "native-cellular"
                     | "ipsw-profile"
                     | "touch-rim-mm"
             );
@@ -165,6 +166,14 @@ fn host_device() {
     // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 + oneios-fault-around=8;
     // since 2026-12-08 the cooler @3x frame (1179x2556 @3x subtype 2556 corner-radius 19 at 60 Hz, gpu-level=deadline) and the earlier step.
     let s25u = host_find("galaxy-s25-ultra").unwrap();
+    for profile in t {
+        assert_eq!(
+            profile.config.contains(&"native-cellular=1"),
+            profile.name == "galaxy-s25-ultra",
+            "{}",
+            profile.name
+        );
+    }
     assert!(
         s25u.config.contains(&"panel-fallback=1440x3120@120")
             && [

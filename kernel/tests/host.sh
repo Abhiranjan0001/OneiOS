@@ -675,6 +675,9 @@ EOF
   "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_compat_logic.c -o "$t/test_compat_logic" ||
     fail "compat logic: build"
   "$t/test_compat_logic" || fail "compat logic: tests"
+  "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_signin_retry.c -o "$t/test_signin_retry" ||
+    fail "sign-in retry limits: build"
+  "$t/test_signin_retry" || fail "sign-in retry limits: tests"
   # Vendored injected-compat policy helpers (launchd disabled.plist XML/bplist parser, FairPlay IOKit
   # tri-state classifier, process role classifiers, loopback main-thread/backoff policy).
   "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_compat_policy.c -o "$t/test_compat_policy" ||

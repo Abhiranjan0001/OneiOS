@@ -1,4 +1,4 @@
-From 05075e573f869dab1e528f5f21f45d7d8905ad71 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Sun, 13 Dec 2026 23:25:10 +0530
 Subject: [PATCH] OneiOS: protect active pass attachments from mid-pass and
@@ -15,15 +15,15 @@ metal2vulkan a8ff25327:
 3. Clear image_stale = false in Overs::mark_texture_written() and never set image_stale
    in Overs::after(..., unbound = true) on textures with buffer_stale == true, fixing
    inter-pass overwrites of finished frames in the same command buffer.
----
+
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 87d643a7726199dc4d2abfd1df0e9ffe8a0a83db..8cf0242a079374c564c19c1661e549146760857c 100644
+index ab9b7ce09c6477b46c909ba24b3cc0872f813694..4dbde7c02727ca943192e1eff8313c635356d65b 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -3048,6 +3048,22 @@ impl Building {
+@@ -3728,6 +3728,22 @@ impl Building {
          self.last().overs.before(reached, unbound)
      }
- 
+
 +    /// As [`overs_owed`](Self::overs_owed), skipping images in `skip_images` (active render-pass
 +    /// attachments) before mutating `Overs` tracking state.
 +    pub(crate) fn overs_owed_skipping<'a>(
@@ -44,10 +44,10 @@ index 87d643a7726199dc4d2abfd1df0e9ffe8a0a83db..8cf0242a079374c564c19c1661e54914
      /// its image ahead of its buffer ([`Overs::ahead`]): while none has, a command's reads of
      /// buffers owe no copy.
 diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
-index cddaa305e778fef4d0646d752ae70f2f1bee5df5..6986f72f0663b948bdf2a66a9d2a673f26ce1a33 100644
+index e814b6698fe6ca74347f11c642e630fcc485e18d..dafa55740d263d2caf11428e6bf27ecc648f11e6 100644
 --- a/crates/metal2vulkan-runtime/src/over.rs
 +++ b/crates/metal2vulkan-runtime/src/over.rs
-@@ -272,6 +272,19 @@ impl Overs {
+@@ -298,6 +298,19 @@ impl Overs {
          &mut self,
          reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
          unbound: bool,
@@ -65,9 +65,9 @@ index cddaa305e778fef4d0646d752ae70f2f1bee5df5..6986f72f0663b948bdf2a66a9d2a673f
 +        unbound: bool,
 +        skip_images: &[vk::Image],
      ) -> Copies {
+         self.changes += 1;
          let mut copies = Copies::default();
-         for (reached, _) in reached {
-@@ -285,7 +298,7 @@ impl Overs {
+@@ -312,7 +325,7 @@ impl Overs {
                      ]
                      .map(|(plane, whole, rows)| {
                          let plane = plane?;
@@ -76,7 +76,7 @@ index cddaa305e778fef4d0646d752ae70f2f1bee5df5..6986f72f0663b948bdf2a66a9d2a673f
                              true => None,
                              false => plane.in_place_span(),
                          }
-@@ -296,13 +309,16 @@ impl Overs {
+@@ -323,13 +336,16 @@ impl Overs {
              for span in spans.into_iter().flatten() {
                  if self.ahead > 0 {
                      self.backs(&mut copies.back, |used| {
@@ -95,7 +95,7 @@ index cddaa305e778fef4d0646d752ae70f2f1bee5df5..6986f72f0663b948bdf2a66a9d2a673f
          }
          copies
      }
-@@ -322,10 +338,18 @@ impl Overs {
+@@ -349,10 +365,18 @@ impl Overs {
          whole: bool,
          rows: bool,
          copies: &mut Copies,
@@ -114,7 +114,7 @@ index cddaa305e778fef4d0646d752ae70f2f1bee5df5..6986f72f0663b948bdf2a66a9d2a673f
          let id = texture.id();
          let found = self.used.iter().rposition(|used| used.texture == id);
          if self.ahead > 0 {
-@@ -339,7 +363,9 @@ impl Overs {
+@@ -366,7 +390,9 @@ impl Overs {
              // The other image goes back to the memory, which the copy in reads: this texture's
              // image is stale since that write (`after`), or takes its first copy in after it.
              self.backs(&mut copies.back, |used| {
@@ -125,7 +125,7 @@ index cddaa305e778fef4d0646d752ae70f2f1bee5df5..6986f72f0663b948bdf2a66a9d2a673f
              });
          }
          if let Some(at) = found {
-@@ -413,19 +439,7 @@ impl Overs {
+@@ -444,19 +470,7 @@ impl Overs {
                  Reached::Texture(texture) | Reached::Whole(texture) | Reached::Rows(texture) => {
                      let id = texture.id();
                      if texture.copied_shared() {
@@ -146,7 +146,7 @@ index cddaa305e778fef4d0646d752ae70f2f1bee5df5..6986f72f0663b948bdf2a66a9d2a673f
                          continue;
                      }
                      // A texture of an image of its own writes no buffer.
-@@ -448,7 +462,29 @@ impl Overs {
+@@ -479,7 +493,29 @@ impl Overs {
          if unbound {
              self.unbound = true;
              for used in &mut self.used {
@@ -177,7 +177,7 @@ index cddaa305e778fef4d0646d752ae70f2f1bee5df5..6986f72f0663b948bdf2a66a9d2a673f
              }
          }
      }
-@@ -1133,3 +1169,134 @@ impl ManagedOvers {
+@@ -1258,3 +1294,134 @@ impl ManagedOvers {
          Some(copy)
      }
  }
@@ -313,10 +313,10 @@ index cddaa305e778fef4d0646d752ae70f2f1bee5df5..6986f72f0663b948bdf2a66a9d2a673f
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 3e68e91c6b87772e219aaa075203bb0a426383cf..ebf4e8e1d4a4cfa61da0ebf4c00dc4b153dd9ef1 100644
+index 1ea8b30c545d11f46cb90134d8780a8adb251afa..5af1098eeb77010fdb7cde4e52d984a16bfaf02a 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1578,14 +1578,7 @@ fn begin(
+@@ -2046,14 +2046,7 @@ fn begin(
              .chain(resolves().map(|r| Reached::Texture(TextureObject::object(&r.texture))))
              .map(|reached| (reached, Access::ReadWrite))
      };
@@ -332,15 +332,15 @@ index 3e68e91c6b87772e219aaa075203bb0a426383cf..ebf4e8e1d4a4cfa61da0ebf4c00dc4b1
      // Each attachment's texture, and its view, which the texture evicts only once no command
      // buffer keeps it. A stencil target that `targets` skips shares the depth target's view.
      for t in pass.targets() {
-@@ -1732,7 +1725,6 @@ fn begin(
+@@ -2177,7 +2170,6 @@ fn begin(
      if host_reads {
          building.wrote_host();
      }
 -    building.overs_after(overs_after(), false);
      building.count(Metric::Passes);
-     let earlier = [memory_barrier(reach)];
-     // What the pass renders into is its attachments' alone in it, so these reach no more of it
-@@ -6591,6 +6583,37 @@ impl RenderCommandEncoder {
+     if let Some(trace) = building.pass_trace() {
+         let descriptor = match *source {
+@@ -8113,6 +8105,37 @@ impl RenderCommandEncoder {
          let copies = match overs {
              false => over::Copies::default(),
              true => {
@@ -378,7 +378,7 @@ index 3e68e91c6b87772e219aaa075203bb0a426383cf..ebf4e8e1d4a4cfa61da0ebf4c00dc4b1
                  // The buffers it reads owe copies back only where it reaches memory outside its
                  // resources or such an image is ahead of its buffer.
                  let unbound = draws.reads_unbound || draws.writes_unbound || commands;
-@@ -6598,7 +6621,14 @@ impl RenderCommandEncoder {
+@@ -8120,7 +8143,14 @@ impl RenderCommandEncoder {
                  let vertex = (vertex_reads.clone())
                      .filter(|_| buffers)
                      .map(|buffer| (Reached::Buffer(buffer.span()), Access::Read));
@@ -394,7 +394,7 @@ index 3e68e91c6b87772e219aaa075203bb0a426383cf..ebf4e8e1d4a4cfa61da0ebf4c00dc4b1
                  // Its textures at the slots whose copies in count in
                  // `Metrics::over_copies_draw_rows`, worked out only while a texture over a buffer
                  // in an image of its own is bound; any other draw's reach is as it was.
-@@ -6609,9 +6639,9 @@ impl RenderCommandEncoder {
+@@ -8131,9 +8161,9 @@ impl RenderCommandEncoder {
                          let reached = reached.map(|(reached, access)| {
                              (rows_reached(reached, draws, tables, &rows), access)
                          });
@@ -406,7 +406,7 @@ index 3e68e91c6b87772e219aaa075203bb0a426383cf..ebf4e8e1d4a4cfa61da0ebf4c00dc4b1
                  }
              }
          };
-@@ -7406,6 +7436,15 @@ impl RenderCommandEncoder {
+@@ -9081,6 +9111,15 @@ impl RenderCommandEncoder {
              trace.end(device, self.command);
          }
          self.copy_results(&mut building);

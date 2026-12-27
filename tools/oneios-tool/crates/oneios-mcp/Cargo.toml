@@ -1,0 +1,11 @@
+[package]
+name = "oneios-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Model Context Protocol support for `oneios-tool mcp`.
+[dependencies]
+serde_json.workspace = true
+libc.workspace = true
+oneios-phone.workspace = true

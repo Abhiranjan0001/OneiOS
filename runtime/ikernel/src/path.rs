@@ -14,6 +14,7 @@ use crate::global::{cbuf, cstrlen, find, Global};
 use crate::sys::{errno, set_errno};
 
 pub const kMax: usize = 4096;
+pub(crate) const AT_SYMLINK_NOFOLLOW_ANY: u32 = 0x800;
 
 // Bounded lock-free-on-contention cache of immutable system-prefix directory and symlink
 // resolutions (/System outside writable Volumes/Caches, /usr outside /usr/local, /bin, /sbin).
@@ -24,7 +25,6 @@ const kSysCacheMaxLen: usize = 256;
 
 #[repr(align(64))]
 struct SysCacheSlot {
-    busy: AtomicBool,
     valid: bool,
     kind: u8, // 1 = dir, 2 = symlink
     klen: u16,
@@ -37,7 +37,6 @@ struct SysCacheSlot {
 impl SysCacheSlot {
     const fn new() -> Self {
         Self {
-            busy: AtomicBool::new(false),
             valid: false,
             kind: 0,
             klen: 0,
@@ -47,6 +46,22 @@ impl SysCacheSlot {
             target: [0; kSysCacheMaxLen],
         }
     }
+}
+
+static CACHE_BUSY: [AtomicBool; kSysCacheSlots] = [const { AtomicBool::new(false) }; kSysCacheSlots];
+static LOCAL_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHARED_EPOCH: core::sync::atomic::AtomicPtr<core::sync::atomic::AtomicU64> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// One epoch for all processes in the boot. A lookup racing a mutation
+/// can only insert an entry tagged with the earlier generation.
+pub fn init_cache_epoch() {
+    SHARED_EPOCH.store(crate::shm::make(1), Ordering::Release);
+}
+
+fn cache_epoch() -> &'static core::sync::atomic::AtomicU64 {
+    // SAFETY: initialized once in the shared arena before any fork.
+    unsafe { SHARED_EPOCH.load(Ordering::Acquire).as_ref() }.unwrap_or(&LOCAL_EPOCH)
 }
 
 static g_sys_cache: Global<[SysCacheSlot; kSysCacheSlots]> =
@@ -90,10 +105,11 @@ fn is_cacheable_system_prefix(guest: &[u8]) -> bool {
 fn sys_cache_lookup(key: &[u8], h: u64, target_out: &mut [u8; kMax]) -> Option<(u8, usize)> {
     // SAFETY: per-slot `busy` try-lock serializes all reads and writes of the slot's fields.
     unsafe {
-        let slot = &mut (*g_sys_cache.get())[(h as usize) & (kSysCacheSlots - 1)];
-        if slot.busy.swap(true, Ordering::Acquire) {
+        let index = (h as usize) & (kSysCacheSlots - 1);
+        if CACHE_BUSY[index].swap(true, Ordering::Acquire) {
             return None;
         }
+        let slot = &mut (*g_sys_cache.get())[index];
         let mut res = None;
         if slot.valid && slot.hash == h && slot.klen as usize == key.len() && &slot.key[..key.len()] == key {
             if slot.kind == 1 {
@@ -105,7 +121,7 @@ fn sys_cache_lookup(key: &[u8], h: u64, target_out: &mut [u8; kMax]) -> Option<(
                 res = Some((2, tlen));
             }
         }
-        slot.busy.store(false, Ordering::Release);
+        CACHE_BUSY[index].store(false, Ordering::Release);
         res
     }
 }
@@ -116,10 +132,11 @@ fn sys_cache_insert(key: &[u8], h: u64, kind: u8, target: &[u8]) {
     }
     // SAFETY: per-slot `busy` try-lock serializes all reads and writes of the slot's fields.
     unsafe {
-        let slot = &mut (*g_sys_cache.get())[(h as usize) & (kSysCacheSlots - 1)];
-        if slot.busy.swap(true, Ordering::Acquire) {
+        let index = (h as usize) & (kSysCacheSlots - 1);
+        if CACHE_BUSY[index].swap(true, Ordering::Acquire) {
             return;
         }
+        let slot = &mut (*g_sys_cache.get())[index];
         slot.valid = false;
         slot.hash = h;
         slot.klen = key.len() as u16;
@@ -134,31 +151,21 @@ fn sys_cache_insert(key: &[u8], h: u64, kind: u8, target: &[u8]) {
             slot.tlen = 0;
         }
         slot.valid = true;
-        slot.busy.store(false, Ordering::Release);
+        CACHE_BUSY[index].store(false, Ordering::Release);
     }
 }
 
 /// Invalidates all entries in the immutable system-prefix path cache.
 pub fn invalidate_sys_cache() {
-    // SAFETY: each slot is acquired via its busy try-lock (spinning briefly on rare concurrent
-    // invalidation) before clearing valid.
-    unsafe {
-        for slot in (*g_sys_cache.get()).iter_mut() {
-            while slot.busy.swap(true, Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
-            slot.valid = false;
-            slot.busy.store(false, Ordering::Release);
-        }
-    }
+    cache_epoch().fetch_add(1, Ordering::AcqRel);
 }
 
 /// Clears any busy flags and entries in a single-threaded forked child.
 pub fn reset_sys_cache_after_fork() {
     // SAFETY: single-threaded in forked child.
     unsafe {
-        for slot in (*g_sys_cache.get()).iter_mut() {
-            slot.busy.store(false, Ordering::Relaxed);
+        for (index, slot) in (*g_sys_cache.get()).iter_mut().enumerate() {
+            CACHE_BUSY[index].store(false, Ordering::Relaxed);
             slot.valid = false;
         }
     }
@@ -371,7 +378,7 @@ fn change_dir(guest: &CStr, target: Directory) -> c_int {
     let mut host = [0u8; kMax];
     let mut resolved = [0u8; kMax];
     let mut direct = None;
-    let e = resolve_impl(guest, true, &mut host, Some(&mut resolved), None, Some(&mut direct));
+    let e = resolve_impl(guest, true, &mut host, Some(&mut resolved), None, false, Some(&mut direct));
     if e != 0 {
         return e;
     }
@@ -465,7 +472,20 @@ pub fn resolve(
     guest_out: Option<&mut [u8; kMax]>,
     base: Option<&CStr>,
 ) -> c_int {
-    resolve_impl(guest, follow_last, host_out, guest_out, base, None)
+    resolve_impl(guest, follow_last, host_out, guest_out, base, false, None)
+}
+
+/// AT_SYMLINK_NOFOLLOW_ANY rejects links the walker would need to traverse.
+/// A caller addressing the final entry itself can still name a symlink.
+pub(crate) fn resolve_at(
+    guest: &CStr,
+    follow_last: bool,
+    host_out: &mut [u8; kMax],
+    guest_out: Option<&mut [u8; kMax]>,
+    base: Option<&CStr>,
+    no_links: bool,
+) -> c_int {
+    resolve_impl(guest, follow_last, host_out, guest_out, base, no_links, None)
 }
 
 /// Like `resolve`, and also returns the final component's `lstat` metadata in `st_out` when the
@@ -479,7 +499,7 @@ pub fn resolve_stat(
     st_out: &mut Option<libc::stat>,
 ) -> c_int {
     *st_out = None;
-    resolve_impl(guest, follow_last, host_out, guest_out, base, Some(st_out))
+    resolve_impl(guest, follow_last, host_out, guest_out, base, false, Some(st_out))
 }
 
 fn resolve_impl(
@@ -488,6 +508,7 @@ fn resolve_impl(
     host_out: &mut [u8; kMax],
     guest_out: Option<&mut [u8; kMax]>,
     base: Option<&CStr>,
+    no_links: bool,
     mut stat: Option<&mut Option<libc::stat>>,
 ) -> c_int {
     // pending: the rest of the path still to walk; out: the resolved guest prefix.
@@ -550,8 +571,9 @@ fn resolve_impl(
     // Darwin's /.nofollow/ prefix (XNU vfs_lookup.c) forbids traversing symlinks.
     // A rename can still address a final symlink itself, as follow_last is false.
     const PREFIX: &[u8] = b"/.nofollow/";
-    let nofollow = g.starts_with(PREFIX);
-    let mut pos = if nofollow { PREFIX.len() } else { 0 };
+    let prefix = g.starts_with(PREFIX);
+    let nofollow = no_links || prefix;
+    let mut pos = if prefix { PREFIX.len() } else { 0 };
     loop {
         while pending[pos] == b'/' {
             pos += 1;
@@ -605,7 +627,7 @@ fn resolve_impl(
         let mut ch = 0u64;
         let mut cached_link_len: Option<usize> = None;
         if cacheable {
-            ch = fnv1a(&out[..olen]);
+            ch = fnv1a(&out[..olen]) ^ cache_epoch().load(Ordering::Acquire);
             if let Some((ckind, clen)) = sys_cache_lookup(&out[..olen], ch, &mut link) {
                 if ckind == 1 && (!last || stat.is_none()) {
                     continue;
@@ -753,8 +775,12 @@ fn resolve_impl(
     0
 }
 
+fn webkit_cache_dir(name: &[u8]) -> Option<usize> {
+    find(name, b"/NetworkCache/").or_else(|| find(name, b"/WebKitCache/"))
+}
+
 fn network_cache_link(src: &[u8], dst: &[u8]) -> bool {
-    let Some(cache) = find(src, b"/NetworkCache/") else { return false };
+    let Some(cache) = webkit_cache_dir(src) else { return false };
     let Some(blobs) = find(&src[cache..], b"/Blobs/").map(|b| cache + b) else { return false };
     // strncmp(src, dst, blobs - src): dst has src's first `blobs` bytes.
     if dst.len() < blobs || src[..blobs] != dst[..blobs] {
@@ -762,6 +788,61 @@ fn network_cache_link(src: &[u8], dst: &[u8]) -> bool {
     }
     let record = &dst[blobs..];
     record.starts_with(b"/Records/") && record.ends_with(b"-blob")
+}
+
+// Only a hash directly under Blobs or a record in this exact cache
+// contributes to the backing file's link count.
+fn same_cache_blob_alias(name: &[u8], body: &[u8]) -> bool {
+    let Some(backing) = find(body, b"/Blobs/.idroid/") else { return false };
+    let Some(tail) = name.strip_prefix(&body[..backing]) else { return false };
+    if let Some(hash) = tail.strip_prefix(b"/Blobs/") {
+        return !hash.is_empty() && !hash.contains(&b'/');
+    }
+    tail.starts_with(b"/Records/") && tail.ends_with(b"-blob")
+}
+
+/// A synthetic WebKit alias represents a regular file even for linkat without
+/// AT_SYMLINK_FOLLOW. Only accept the two direct targets publish_blob creates.
+pub(crate) fn blob_alias(name: &CStr, body: &mut [u8; kMax]) -> bool {
+    let Some(guest) = name.to_bytes().strip_prefix(root_bytes()) else { return false };
+    if !guest.starts_with(b"/") || webkit_cache_dir(guest).is_none() {
+        return false;
+    }
+    let mut target = [0u8; kMax];
+    // SAFETY: name is terminated and readlink gets the full destination size.
+    let n = unsafe { libc::readlink(name.as_ptr(), target.as_mut_ptr().cast(), target.len()) };
+    if n <= 0 || n as usize >= target.len() {
+        return false;
+    }
+    let target = &target[..n as usize];
+    let backing = if target.starts_with(b".idroid/") {
+        let Some(slash) = guest.iter().rposition(|&b| b == b'/') else { return false };
+        if !guest[..slash].ends_with(b"/Blobs") {
+            return false;
+        }
+        c(&[&guest[..=slash], target].concat())
+    } else if target.starts_with(b"/") {
+        c(target)
+    } else {
+        return false;
+    };
+    let bytes = backing.to_bytes();
+    if !same_cache_blob_alias(guest, bytes) {
+        return false;
+    }
+    const BACKING: &[u8] = b"/Blobs/.idroid/";
+    let Some(start) = find(bytes, BACKING) else { return false };
+    let inode = &bytes[start + BACKING.len()..];
+    if inode.is_empty()
+        || !inode.iter().all(u8::is_ascii_digit)
+        || resolve_at(&backing, false, body, None, None, true) != 0
+        || lstat_mode(body) != Some(libc::S_IFREG)
+    {
+        return false;
+    }
+    let mut count = 0u32;
+    // SAFETY: the walk produced a terminated host path and count is four bytes.
+    unsafe { libc::lgetxattr(body.as_ptr().cast(), darwin::kBlobLinks.as_ptr(), (&raw mut count).cast(), 4) == 4 }
 }
 
 fn c(s: &[u8]) -> CString {
@@ -839,13 +920,284 @@ fn publish_blob(fd: c_int, src: &CStr, dst: &CStr) -> c_int {
     }
 }
 
-/// Resolved host paths. After link fails, return the Linux errno or zero for
-/// a shared NetworkCache body.
+fn staged_name(src: &[u8], dst: &[u8]) -> bool {
+    if matches!(dst, b"" | b"." | b"..") {
+        return false;
+    }
+    // Some clients use <target>.<uuid> with no .tmp suffix.
+    if let Some(uuid) = src.strip_prefix(dst).and_then(|tail| tail.strip_prefix(b".")) {
+        if uuid.len() == 36
+            && uuid.iter().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => *b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+        {
+            return true;
+        }
+    }
+    if dst.ends_with(b".tmp") {
+        return false;
+    }
+    let Some(stem) = src.strip_suffix(b".tmp") else { return false };
+    let matches = |name: &[u8]| {
+        name == dst
+            || name
+                .strip_prefix(dst)
+                .and_then(|tail| tail.strip_prefix(b"."))
+                .is_some_and(|suffix| !suffix.is_empty() && !suffix.starts_with(b".") && !suffix.ends_with(b"."))
+    };
+    matches(stem) || (!dst.starts_with(b".") && stem.strip_prefix(b".").is_some_and(matches))
+}
+
+// Metadata helpers report Darwin errors. The link fallback, like link(2),
+// returns a Linux errno to its caller.
+fn metadata_result(error: c_int) -> Result<(), c_int> {
+    if error == 0 {
+        return Ok(());
+    }
+    Err(match error {
+        darwin::EDEADLK_ => libc::EDEADLK,
+        1..=34 => error,
+        darwin::EAGAIN_ => libc::EAGAIN,
+        darwin::ENOTSUP_ | darwin::EOPNOTSUPP_ => libc::EOPNOTSUPP,
+        darwin::ELOOP_ => libc::ELOOP,
+        darwin::ENAMETOOLONG_ => libc::ENAMETOOLONG,
+        69 => libc::EDQUOT,
+        70 => libc::ESTALE,
+        darwin::EOVERFLOW_ => libc::EOVERFLOW,
+        darwin::ENOATTR_ => libc::ENODATA,
+        _ => libc::EIO,
+    })
+}
+
+fn copy_guest_xattrs(input: c_int, output: c_int) -> Result<(), c_int> {
+    // Linux bounds both the attribute list and individual values at 64 KiB.
+    // Read each in one call so a change in size cannot truncate a value.
+    let mut names = vec![0u8; 65536];
+    // SAFETY: both descriptors are live and the list and value capacities
+    // match their allocations. Each key is terminated within the list.
+    unsafe {
+        let n = libc::flistxattr(input, names.as_mut_ptr().cast(), names.len());
+        if n < 0 {
+            return if errno() == libc::EOPNOTSUPP { Ok(()) } else { Err(errno()) };
+        }
+        let mut value = Vec::<u8>::new();
+        for key in names[..n as usize].split_inclusive(|&b| b == 0) {
+            if !key.starts_with(b"user.") || key.starts_with(b"user.idroid.") {
+                continue;
+            }
+            let key = CStr::from_bytes_with_nul(key).map_err(|_| libc::EIO)?;
+            value.resize(65536, 0);
+            let n = libc::fgetxattr(input, key.as_ptr(), value.as_mut_ptr().cast(), value.len());
+            if n < 0 {
+                if errno() == libc::ENODATA {
+                    continue;
+                }
+                return Err(errno());
+            }
+            if libc::fsetxattr(output, key.as_ptr(), value.as_ptr().cast(), n as usize, 0) != 0 {
+                return Err(errno());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_staged_file(
+    src: &CStr,
+    dst: &CStr,
+    input: &mut std::fs::File,
+    mut output: std::fs::File,
+    mut st: libc::stat,
+) -> Result<(), c_int> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    let (from, to) = (input.as_raw_fd(), output.as_raw_fd());
+    darwin::apply_guest_mode(&mut st, Some(src), from, false, true, true);
+    // A restrictive umask must not prevent writing the guest attributes.
+    if unsafe { libc::fchmod(to, 0o600) } != 0 {
+        return Err(errno());
+    }
+    let error = crate::bsd_fs::copy_stream(input, &mut output);
+    if error != 0 {
+        return Err(error);
+    }
+    copy_guest_xattrs(from, to)?;
+    let birth = crate::bsd_fs::creation_time(src, from, false, &st);
+    let mut flags = 0;
+    let error = darwin::read_guest_flags(Some(src), from, false, &mut flags, None);
+    if !matches!(error, darwin::ENOTSUP_ | darwin::EOPNOTSUPP_) {
+        metadata_result(error)?;
+    }
+    if darwin::g_macos_ssv.load(Ordering::Relaxed) {
+        flags &= !darwin::UF_TRACKED_;
+    }
+    if flags != 0 {
+        metadata_result(darwin::set_guest_flags(Some(dst), to, flags, false))?;
+    }
+    metadata_result(darwin::set_owner(Some(dst), to, st.st_uid, st.st_gid, false, true))?;
+    let mode = st.st_mode as u32 & 0o7777;
+    metadata_result(darwin::set_guest_mode(Some(dst), to, mode, false))?;
+    let times = [
+        libc::timespec { tv_sec: st.st_atime, tv_nsec: st.st_atime_nsec },
+        libc::timespec { tv_sec: st.st_mtime, tv_nsec: st.st_mtime_nsec },
+    ];
+    // SAFETY: all records are initialized, and the output is closed once.
+    unsafe {
+        if libc::fsetxattr(to, crate::bsd_fs::CRTIME_ATTR.as_ptr(), birth.as_ptr().cast(), 16, 0) != 0
+            && errno() != libc::EOPNOTSUPP
+        {
+            return Err(errno());
+        }
+        // set_guest_mode tolerates unsupported xattrs. A failed write on a
+        // filesystem that supports them would silently lose read-only bits.
+        if mode & 0o600 != 0o600
+            && darwin::recorded_mode(Some(dst), to) != Some(mode as u16)
+            && errno() != libc::EOPNOTSUPP
+        {
+            return Err(libc::EIO);
+        }
+        if libc::futimens(to, times.as_ptr()) != 0 || libc::close(output.into_raw_fd()) != 0 {
+            return Err(errno());
+        }
+    }
+    Ok(())
+}
+
+// Some hosts reject hard links even when both sibling files are writable.
+// Publish a complete, independent copy only for known staged names. Keep
+// the directory open so cleanup and the no-replace rename use the same parent.
+fn publish_staged(src: &CStr, dst: &CStr, denied: c_int, allow_symlink: bool) -> Result<(), c_int> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let slash = dst.to_bytes().iter().rposition(|&b| b == b'/').ok_or(denied)?;
+    let parent = c(&dst.to_bytes()[..slash]);
+    let source = c(&src.to_bytes()[slash + 1..]);
+    let target = c(&dst.to_bytes()[slash + 1..]);
+    // SAFETY: all names are terminated, stat buffers are local, and only
+    // successful opens transfer ownership to a File or OwnedFd.
+    unsafe {
+        let dir = libc::open(parent.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        if dir < 0 {
+            return Err(errno());
+        }
+        let parent = OwnedFd::from_raw_fd(dir);
+        let dir = parent.as_raw_fd();
+        let mut st: libc::stat = core::mem::zeroed();
+        if libc::fstatat(dir, source.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) != 0 {
+            return Err(errno());
+        }
+        let symlink = st.st_mode & libc::S_IFMT == libc::S_IFLNK && allow_symlink;
+        let valid = |st: &libc::stat| -> Result<(), c_int> {
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFREG if st.st_nlink == 1 => Ok(()),
+                libc::S_IFREG => Err(denied),
+                libc::S_IFDIR => Err(libc::EPERM),
+                _ => Err(if allow_symlink { libc::EPERM } else { denied }),
+            }
+        };
+        if !symlink {
+            valid(&st)?;
+        }
+        let mut existing: libc::stat = core::mem::zeroed();
+        if libc::fstatat(dir, target.as_ptr(), &mut existing, libc::AT_SYMLINK_NOFOLLOW) == 0 {
+            return Err(libc::EEXIST);
+        }
+        if errno() != libc::ENOENT {
+            return Err(errno());
+        }
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = c(format!(".idroid-link-{}-{seq}", libc::getpid()).as_bytes());
+        if tmp == target {
+            return Err(denied);
+        }
+        let result = if symlink {
+            // BOMCopier stages framework links as links. Preserve the stored
+            // target verbatim, including relative and dangling targets.
+            let mut text = [0u8; kMax];
+            let n = libc::readlinkat(dir, source.as_ptr(), text.as_mut_ptr().cast(), text.len());
+            if n < 0 {
+                return Err(errno());
+            }
+            if n as usize == text.len() {
+                return Err(libc::ENAMETOOLONG);
+            }
+            if libc::symlinkat(text.as_ptr().cast(), dir, tmp.as_ptr()) != 0 {
+                return Err(errno());
+            }
+            let times = [
+                libc::timespec { tv_sec: st.st_atime, tv_nsec: st.st_atime_nsec },
+                libc::timespec { tv_sec: st.st_mtime, tv_nsec: st.st_mtime_nsec },
+            ];
+            libc::utimensat(dir, tmp.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW);
+            Ok(())
+        } else {
+            let fd = libc::openat(
+                dir,
+                source.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+            );
+            if fd < 0 {
+                return Err(if errno() == libc::ELOOP { denied } else { errno() });
+            }
+            let mut input = std::fs::File::from_raw_fd(fd);
+            if libc::fstat(fd, &mut st) != 0 {
+                return Err(errno());
+            }
+            valid(&st)?;
+            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+            let out = libc::openat(dir, tmp.as_ptr(), flags, 0o600 as libc::c_uint);
+            if out < 0 {
+                return Err(errno());
+            }
+            copy_staged_file(src, dst, &mut input, std::fs::File::from_raw_fd(out), st)
+        };
+        let result = result.and_then(|()| {
+            if libc::syscall(
+                libc::SYS_renameat2,
+                dir,
+                tmp.as_ptr(),
+                dir,
+                target.as_ptr(),
+                1u32, /* RENAME_NOREPLACE */
+            ) == 0
+            {
+                Ok(())
+            } else {
+                Err(errno())
+            }
+        });
+        if result.is_err() {
+            libc::unlinkat(dir, tmp.as_ptr(), 0);
+        }
+        result
+    }
+}
+
+/// Resolved host paths. Return the Linux errno or zero for a shared
+/// NetworkCache body or an atomic staged file publication.
 pub fn link_fallback(src: &CStr, dst: &CStr, error: c_int) -> c_int {
     if error != libc::EACCES && error != libc::EPERM {
         return error;
     }
-    if !src.to_bytes().starts_with(root_bytes()) || !network_cache_link(src.to_bytes(), dst.to_bytes()) {
+    let Some(src_guest) = src.to_bytes().strip_prefix(root_bytes()) else { return error };
+    let Some(dst_guest) = dst.to_bytes().strip_prefix(root_bytes()) else { return error };
+    if root_len() == 0 || !src_guest.starts_with(b"/") || !dst_guest.starts_with(b"/") {
+        return error;
+    }
+    if !network_cache_link(src_guest, dst_guest) {
+        let Some(slash) = src_guest.iter().rposition(|&b| b == b'/') else { return error };
+        let Some(target) = dst_guest.strip_prefix(&src_guest[..=slash]) else { return error };
+        if target.contains(&b'/') || webkit_cache_dir(src_guest).is_some() || webkit_cache_dir(dst_guest).is_some() {
+            return error;
+        }
+        let source = &src_guest[slash + 1..];
+        if staged_name(source, target) {
+            return publish_staged(src, dst, error, false).err().unwrap_or(0);
+        }
+        if darwin::g_macos_ssv.load(Ordering::Relaxed) && source.starts_with(b".BC.") {
+            return publish_staged(src, dst, error, true).err().unwrap_or(0);
+        }
         return error;
     }
     // SAFETY: plain system calls on NUL-terminated paths.
@@ -869,9 +1221,10 @@ pub fn unlink_file(name: &CStr) -> c_int {
     let nb = name.to_bytes();
     let rl = root_len();
     // SAFETY (each block below): plain system calls on NUL-terminated paths.
-    if find(nb, b"/NetworkCache/").is_none()
-        || !nb.starts_with(root_bytes())
-        || (find(nb, b"/Blobs/").is_none() && !nb.ends_with(b"-blob"))
+    if !nb.starts_with(root_bytes())
+        || nb.get(rl) != Some(&b'/')
+        || webkit_cache_dir(&nb[rl..]).is_none()
+        || (find(&nb[rl..], b"/Blobs/").is_none() && !nb.ends_with(b"-blob"))
     {
         return unsafe { libc::unlink(name.as_ptr()) };
     }
@@ -881,10 +1234,8 @@ pub fn unlink_file(name: &CStr) -> c_int {
         return unsafe { libc::unlink(name.as_ptr()) };
     }
     let bb = cbuf(&body).to_bytes();
-    let backing = find(bb, b"/Blobs/.idroid/");
-    match backing {
-        Some(b) if nb.len() >= b && bb[..b] == nb[..b] => {}
-        _ => return unsafe { libc::unlink(name.as_ptr()) },
+    if !same_cache_blob_alias(nb, bb) {
+        return unsafe { libc::unlink(name.as_ptr()) };
     }
     unsafe {
         let fd =
@@ -940,6 +1291,22 @@ mod tests {
         page
     }
 
+    fn guest_name(name: &CStr) -> u64 {
+        let page = crate::vm::test_guest_page();
+        assert!(crate::trap::copy_out(page, name.as_ptr().cast(), name.to_bytes_with_nul().len()));
+        page
+    }
+
+    fn guest_result<T: Copy>(addr: u64, value: &mut T) {
+        assert!(crate::trap::copy_in((&raw mut *value).cast(), addr, std::mem::size_of::<T>()));
+    }
+
+    fn guest_stat_at(addr: u64) -> darwin::stat64_ {
+        let mut st = darwin::stat64_::default();
+        assert!(crate::bsd_sysctl::copy_in(std::ptr::from_mut(&mut st).cast(), addr, std::mem::size_of_val(&st)));
+        st
+    }
+
     /// One root for every test of this module (the root is process-wide, set once as at start-up).
     fn test_root() -> &'static std::path::Path {
         static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -968,6 +1335,53 @@ mod tests {
         let e = resolve(&CString::new(guest).unwrap(), follow, &mut h, Some(&mut g), None);
         let rel = cbuf(&h).to_str().unwrap().strip_prefix(root.to_str().unwrap()).unwrap_or("?").to_string();
         (e, rel, cbuf(&g).to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn shared_epoch_disables_old_prefixes_after_a_forked_writer() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        init_cache_epoch();
+        let key = b"/usr/lib/cache-test";
+        let hash = || fnv1a(key) ^ cache_epoch().load(Ordering::Acquire);
+        let mut buf = [0; kMax];
+        sys_cache_insert(key, hash(), 1, &[]);
+        assert_eq!(sys_cache_lookup(key, hash(), &mut buf), Some((1, 0)));
+        // SAFETY: isolated test process. The child touches only the shared atomic.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                invalidate_sys_cache();
+                libc::_exit(0);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+        assert_eq!(sys_cache_lookup(key, hash(), &mut buf), None);
+    }
+
+    #[test]
+    fn successful_link_invalidates_cached_system_symlink() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let dir = test_root().join("usr/lib");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("target"), b"data").unwrap();
+        symlink("target", dir.join("alias")).unwrap();
+        assert_eq!(host("/usr/lib/alias", true).1, "/usr/lib/target");
+        // A concurrent host removal leaves the old resolution cached until
+        // the guest successfully creates a new entry at that name.
+        std::fs::remove_file(dir.join("alias")).unwrap();
+        let args = [guest_name(c"/usr/lib/target"), guest_name(c"/usr/lib/alias")];
+        assert_eq!(syscall(crate::gen::B_link, &args), Sys::ok(0));
+        assert_eq!(host("/usr/lib/alias", true).1, "/usr/lib/alias");
     }
 
     #[test]
@@ -1045,6 +1459,106 @@ mod tests {
     }
 
     #[test]
+    fn nofollow_any_rejects_traversal_and_preserves_link_entries() {
+        use crate::gen::{B_fchmodat, B_fchownat, B_link, B_linkat, B_unlinkat};
+        use std::os::unix::fs::MetadataExt;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        let dir = root.join("private/var/mobile/nofollow-any");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("target"), b"x").unwrap();
+        symlink("target", dir.join("link")).unwrap();
+        symlink(".", dir.join("sub")).unwrap();
+        let file = std::fs::File::open(&dir).unwrap();
+        let fd = file.as_raw_fd() as u64;
+        let any = AT_SYMLINK_NOFOLLOW_ANY as u64;
+        let link = guest_name(c"link");
+        let target = guest_name(c"target");
+        let subtarget = guest_name(c"sub/target");
+        let dst = guest_name(c"dst");
+        let unchanged = std::fs::metadata(dir.join("target")).unwrap().mode();
+        for flags in [any, darwin::AT_SYMLINK_NOFOLLOW_ as u64] {
+            assert_eq!(syscall(B_fchmodat, &[fd, link, 0o700, flags]), Sys::ok(0));
+            assert_eq!(std::fs::metadata(dir.join("target")).unwrap().mode(), unchanged);
+        }
+        assert_eq!(syscall(B_fchmodat, &[fd, subtarget, 0o700, any]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_fchownat, &[fd, subtarget, u64::MAX, u64::MAX, any]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_unlinkat, &[fd, subtarget, any]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_linkat, &[fd, subtarget, fd, dst, any]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_linkat, &[fd, target, fd, guest_name(c"sub/dst"), any]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_linkat, &[fd, link, fd, dst, any | 0x40]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_linkat, &[fd, link, fd, dst, any]), Sys::ok(0));
+        assert!(dir.join("dst").is_symlink());
+        assert_eq!(syscall(B_unlinkat, &[fd, dst, any]), Sys::ok(0));
+        assert_eq!(syscall(B_linkat, &[fd, link, fd, dst, 0x40]), Sys::ok(0));
+        let ino = std::fs::metadata(dir.join("target")).unwrap().ino();
+        assert_eq!(std::fs::symlink_metadata(dir.join("dst")).unwrap().ino(), ino);
+        let absolute_link = guest_name(c"/private/var/mobile/nofollow-any/link");
+        let absolute_copy = guest_name(c"/private/var/mobile/nofollow-any/copy");
+        assert_eq!(syscall(B_link, &[absolute_link, absolute_copy]), Sys::ok(0));
+        assert_eq!(std::fs::symlink_metadata(dir.join("copy")).unwrap().ino(), ino);
+
+        let mut hp = [0; kMax];
+        let mut lookup = |fd, name| crate::bsd_fs::metadata_at(fd, name, AT_SYMLINK_NOFOLLOW_ANY, &mut hp);
+        assert_eq!(lookup(fd as c_int, link), Ok(false));
+        assert_eq!(lookup(-1, absolute_link), Ok(false));
+        assert_eq!(lookup(-1, link), Err(darwin::EBADF_));
+        assert_eq!(lookup(-1, 1), Err(darwin::EFAULT_));
+        assert_eq!(lookup(fd as c_int, guest_name(c"sub///")), Err(darwin::ELOOP_));
+        assert_eq!(lookup(fd as c_int, guest_name(c"target/")), Err(darwin::ENOTDIR_));
+        assert_eq!(lookup(fd as c_int, guest_name(c"missing/")), Err(darwin::ENOENT_));
+        assert_eq!(lookup(fd as c_int, guest_name(c"./")), Ok(true));
+        assert_eq!(host("/System/os-usr/lib", true).0, 0);
+        assert_eq!(lookup(-1, guest_name(c"/System/os-usr/lib")), Err(darwin::ELOOP_));
+    }
+
+    #[test]
+    fn linkat_recognizes_only_direct_webkit_aliases() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = test_root();
+        let dir = root.join("private/var/mobile/WebKitCache/v");
+        std::fs::create_dir_all(dir.join("Blobs")).unwrap();
+        std::fs::create_dir_all(dir.join("Records")).unwrap();
+        let name = |part: &str| c(dir.join(part).as_os_str().as_bytes());
+        let hash = name("Blobs/hash");
+        let record = name("Records/item-blob");
+        std::fs::write(dir.join("Blobs/hash"), b"body").unwrap();
+        assert_eq!(link_fallback(&hash, &record, libc::EPERM), 0);
+        let mut body = [0; kMax];
+        assert!(blob_alias(&hash, &mut body));
+        let first = cbuf(&body).to_owned();
+        assert!(blob_alias(&record, &mut body));
+        assert_eq!(cbuf(&body), first.as_c_str());
+        symlink("hash", dir.join("Blobs/indirect")).unwrap();
+        assert!(!blob_alias(&name("Blobs/indirect"), &mut body));
+        assert_eq!(unlink_file(&hash), 0);
+        assert!(blob_alias(&record, &mut body));
+        assert_eq!(unlink_file(&record), 0);
+        assert!(lstat_mode(&body).is_none());
+    }
+
+    #[test]
+    fn utimes_resolves_the_path_before_copying_timevals() {
+        use crate::gen::{B_futimes, B_utimes};
+        use std::os::unix::fs::MetadataExt;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let file = test_root().join("private/var/mobile/utimes");
+        std::fs::write(&file, b"x").unwrap();
+        let path = guest_name(c"/private/var/mobile/utimes");
+        let missing = guest_name(c"/private/var/mobile/utimes-missing");
+        assert_eq!(syscall(B_utimes, &[missing, 1]), Sys::fail(darwin::ENOENT_));
+        assert_eq!(syscall(B_utimes, &[path, 1]), Sys::fail(darwin::EFAULT_));
+        assert_eq!(syscall(B_futimes, &[u64::MAX, 1]), Sys::fail(darwin::EFAULT_));
+        assert_eq!(syscall(B_utimes, &[path, in_guest(&[111i64, 123, 222, 456])]), Sys::ok(0));
+        let meta = file.metadata().unwrap();
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (222, 456000));
+    }
+
+    #[test]
     fn metadata_trailing_slash_requires_a_directory_even_for_lstat() {
         use crate::gen::{B_fstatat64, B_getattrlist, B_getattrlistat, B_lstat64, B_lstat64_extended, B_stat64};
         let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1053,14 +1567,13 @@ mod tests {
         let root = test_root();
         let base = std::fs::File::open(root.join("System")).unwrap();
         let fd = base.as_raw_fd() as u64;
-        let mut stat = darwin::stat64_::default();
-        let out = std::ptr::addr_of_mut!(stat) as u64;
+        let out = crate::vm::test_guest_page();
         let nofollow = darwin::AT_SYMLINK_NOFOLLOW_ as u64;
-        assert_eq!(syscall(B_lstat64, &[c"/var".as_ptr() as u64, out]), Sys::ok(0));
-        assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFLNK);
+        assert_eq!(syscall(B_lstat64, &[guest_name(c"/var"), out]), Sys::ok(0));
+        assert_eq!(guest_stat_at(out).mode as u32 & libc::S_IFMT, libc::S_IFLNK);
         for call in [B_lstat64, B_lstat64_extended, B_stat64] {
-            assert_eq!(syscall(call, &[c"/var/".as_ptr() as u64, out, 0, 0]), Sys::ok(0));
-            assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFDIR);
+            assert_eq!(syscall(call, &[guest_name(c"/var/"), out, 0, 0]), Sys::ok(0));
+            assert_eq!(guest_stat_at(out).mode as u32 & libc::S_IFMT, libc::S_IFDIR);
             for (name, err) in [
                 (c"/private/var/file/", darwin::ENOTDIR_),
                 (c"/var/mobile/up//", darwin::ENOTDIR_),
@@ -1068,21 +1581,27 @@ mod tests {
                 (c"/loop1/", darwin::ELOOP_),
                 (c"/.nofollow/var/", darwin::ELOOP_),
             ] {
-                assert_eq!(syscall(call, &[name.as_ptr() as u64, out, 0, 0]), Sys::fail(err));
+                assert_eq!(syscall(call, &[guest_name(name), out, 0, 0]), Sys::fail(err));
             }
         }
         // Absolute link targets remain inside the guest even from a relative dirfd lookup.
-        let link = c"os-usr///".as_ptr() as u64;
+        let link = guest_name(c"os-usr///");
         assert_eq!(syscall(B_fstatat64, &[fd, link, out, nofollow]), Sys::ok(0));
-        assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFDIR);
+        assert_eq!(guest_stat_at(out).mode as u32 & libc::S_IFMT, libc::S_IFDIR);
         let attrs = [5u32, 8, 0, 0, 0, 0]; // ATTR_CMN_OBJTYPE
         let mut info = [0u32; 2];
         let a = in_guest(&attrs);
-        let b = info.as_mut_ptr() as u64;
-        assert_eq!(syscall(B_getattrlist, &[c"/var".as_ptr() as u64, a, b, 8, 1]), Sys::ok(0));
+        let b = in_guest(&info);
+        assert_eq!(syscall(B_getattrlist, &[guest_name(c"/var"), a, b, 8, 1]), Sys::ok(0));
+        guest_result(b, &mut info);
         assert_eq!(info, [8, 5]); // VLNK
         assert_eq!(syscall(B_getattrlistat, &[fd, link, a, b, 8, 1]), Sys::ok(0));
+        guest_result(b, &mut info);
         assert_eq!(info, [8, 2]); // VDIR
+        assert_eq!(syscall(B_getattrlistat, &[fd, link, a, b, 8, 0x800]), Sys::fail(darwin::ELOOP_));
+        assert_eq!(syscall(B_getattrlist, &[guest_name(c"/var"), a, b, 8, 0x800]), Sys::ok(0));
+        guest_result(b, &mut info);
+        assert_eq!(info, [8, 5]);
     }
 
     /// iDroid #3351: the ATTR_CMNEXT_* attributes, which share the fork bitmap.
@@ -1099,7 +1618,9 @@ mod tests {
         let get = |name: &CStr, common: u32, fork: u32, options: u64| {
             let mut out = [0u32; 64];
             let list = in_guest(&[5u32, common, 0, 0, 0, fork]);
-            let r = syscall(B_getattrlist, &[name.as_ptr() as u64, list, out.as_mut_ptr() as u64, 256, options]);
+            let addr = in_guest(&out);
+            let r = syscall(B_getattrlist, &[guest_name(name), list, addr, 256, options]);
+            guest_result(addr, &mut out);
             (r, out)
         };
         for (common, fork, options) in [(2, 0x10, 0), (2, 1, 0x20), (2, 2, 0x20), (2, 0x100, 0x20)] {
@@ -1185,8 +1706,9 @@ mod tests {
         // The 24B156 fstatfs_ext fast path reads f_flags at byte offset 44.
         let attrs = [5u32, 0x80000004, 0x8078d001, 0, 0, 0];
         let mut info = [0u32; 535];
-        let args = [dir.as_raw_fd() as u64, in_guest(&attrs), info.as_mut_ptr() as u64, 2140, 0x200];
+        let args = [dir.as_raw_fd() as u64, in_guest(&attrs), in_guest(&info), 2140, 0x200];
         assert_eq!(syscall(B_fgetattrlist, &args), Sys::ok(0));
+        guest_result(args[2], &mut info);
         assert_eq!(info[11] & 0x1001, 0x1000, "local writable mount");
         let base = 36 + info[9] as usize;
         let bytes = unsafe { std::slice::from_raw_parts(info.as_ptr().cast::<u8>(), 2140) };
@@ -1195,8 +1717,9 @@ mod tests {
         let attrs = [5u32, 2, 0x80020000, 0, 0, 0];
         let caps = |path: &CStr| {
             let mut caps = [0u32; 10];
-            let args = [path.as_ptr() as u64, in_guest(&attrs), caps.as_mut_ptr() as u64, 40, 0x21];
+            let args = [guest_name(path), in_guest(&attrs), in_guest(&caps), 40, 0x21];
             assert_eq!(syscall(B_getattrlist, &args), Sys::ok(0));
+            guest_result(args[2], &mut caps);
             assert_eq!(caps[0], 40);
             caps
         };
@@ -1214,7 +1737,7 @@ mod tests {
         crate::shm::init();
         crate::proc::init_first(1);
         let root = test_root();
-        let name = c"/private/var/mobile/revision-writes".as_ptr() as u64;
+        let name = guest_name(c"/private/var/mobile/revision-writes");
         let flags = darwin::O_CREAT_ | darwin::O_RDWR_ | darwin::O_EXCL_;
         let opened = syscall(B_open, &[name, flags as u64, 0o600]);
         assert_eq!(opened.err, 0);
@@ -1222,14 +1745,15 @@ mod tests {
         let attrs = [5u32, 0x00180000, 0, 0, 0, 0];
         let revision = |call, arg, options| {
             let mut rec = [0u32; 3];
-            let args = [arg, in_guest(&attrs), rec.as_mut_ptr() as u64, 12, options];
+            let args = [arg, in_guest(&attrs), in_guest(&rec), 12, options];
             assert_eq!(syscall(call, &args), Sys::ok(0));
+            guest_result(args[2], &mut rec);
             assert_eq!(rec[0], 12);
             (rec[1], rec[2])
         };
         assert_eq!(revision(B_getattrlist, name, 0), (0, 0));
         assert_eq!(revision(B_getattrlist, name, 0x20), (1, 0));
-        let source = b"abcdefgh".as_ptr() as u64;
+        let source = in_guest(b"abcdefgh");
         assert_eq!(syscall(B_write, &[fd, source, 8]), Sys::ok(8));
         let duplicate = syscall(B_dup, &[fd]);
         assert_eq!(duplicate.err, 0);
@@ -1269,14 +1793,16 @@ mod tests {
         let sensitive = u64::from(!ok || flags & 0x40000000 == 0);
         let attrs = in_guest(&[5u32, 2, 0x80020000, 0, 0, 0]);
         for name in [c"/private/var", c"/private/var/file"] {
-            let path = name.as_ptr() as u64;
+            let path = guest_name(name);
             let fd = syscall(B_open, &[path, 0, 0]);
             assert_eq!(fd.err, 0);
             assert_eq!(syscall(B_pathconf, &[path, 11]), Sys::ok(sensitive));
             assert_eq!(syscall(B_fpathconf, &[fd.v0, 11]), Sys::ok(sensitive));
             for (call, target) in [(B_getattrlist, path), (B_fgetattrlist, fd.v0)] {
                 let mut caps = [0u32; 10];
-                assert_eq!(syscall(call, &[target, attrs, caps.as_mut_ptr() as u64, 40, 0x21]), Sys::ok(0));
+                let addr = in_guest(&caps);
+                assert_eq!(syscall(call, &[target, attrs, addr, 40, 0x21]), Sys::ok(0));
+                guest_result(addr, &mut caps);
                 assert_eq!(caps[2] & 0x300, 0x200 | ((sensitive as u32) << 8));
             }
             assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
@@ -1300,10 +1826,10 @@ mod tests {
         let held = std::fs::File::open(dir).unwrap();
         let fd = held.as_raw_fd() as u64;
         let set = |name: &CStr| {
-            let args = in_guest(&[fd, name.as_ptr() as u64]);
-            assert_eq!(syscall(B___mac_syscall, &[c"Sandbox".as_ptr() as u64, 0x105, args]), Sys::ok(0));
+            let args = in_guest(&[fd, guest_name(name)]);
+            assert_eq!(syscall(B___mac_syscall, &[guest_name(c"Sandbox"), 0x105, args]), Sys::ok(0));
         };
-        let open = || syscall(B_open, &[c"/Users/darwin/vault".as_ptr() as u64, darwin::O_DIRECTORY_ as u64, 0]);
+        let open = || syscall(B_open, &[guest_name(c"/Users/darwin/vault"), darwin::O_DIRECTORY_ as u64, 0]);
         set(c"shortcuts_sandbox_profile");
         assert!(!crate::bsd::macos::profile_vault_denied(held.as_raw_fd()));
         let opened = open();
@@ -1320,9 +1846,9 @@ mod tests {
             assert_eq!(syscall(B_getattrlistbulk, &[fd, 0, 0, 0, 0]), Sys::fail(darwin::EPERM_));
         }
         set(c"com.apple.QuickLook.thumbnailcache");
-        let mut out = [0u8; 128];
+        let out = crate::vm::test_guest_page();
         let attrs = in_guest(&[5u32, 0x80000001, 0, 0, 0, 0]);
-        assert_eq!(syscall(B_getattrlistbulk, &[fd, attrs, out.as_mut_ptr() as u64, out.len() as u64, 0]), Sys::ok(1));
+        assert_eq!(syscall(B_getattrlistbulk, &[fd, attrs, out, 128, 0]), Sys::ok(1));
         set(c"shortcuts_sandbox_profile_copy");
         assert!(!crate::bsd::macos::profile_vault_denied(held.as_raw_fd()));
     }
@@ -1417,8 +1943,13 @@ mod tests {
         assert_eq!(host("b", true).1, "/System/Library/Guests/b");
         let mut rec = [0u8; 256];
         let attrs = in_guest(&[5u32, 0x84000001, 0, 0, 0, 0]);
-        let args = [fd, attrs, rec.as_mut_ptr() as u64, rec.len() as u64, 0];
+        let args = [fd, attrs, in_guest(&rec), rec.len() as u64, 0];
+        let bad = crate::vm::test_guest_page();
+        // SAFETY: this mapping belongs to the test.
+        unsafe { assert_eq!(libc::mprotect(bad as *mut _, crate::vm::kPage as usize, libc::PROT_NONE), 0) };
+        assert_eq!(syscall(B_getattrlistbulk, &[fd, attrs, bad, 256, 0]), Sys::fail(darwin::EFAULT_));
         assert_eq!(syscall(B_getattrlistbulk, &args), Sys::ok(2));
+        assert!(crate::trap::copy_in(rec.as_mut_ptr().cast(), args[2], rec.len()));
         let second = u32::from_ne_bytes(rec[..4].try_into().unwrap()) as usize;
         for offset in [0, second] {
             assert_eq!(&rec[offset + 32..offset + 40], &dir.metadata().unwrap().ino().to_ne_bytes());
@@ -1451,13 +1982,14 @@ mod tests {
             if sealed {
                 source = host;
             }
-            let name = path.as_ptr() as u64;
+            let name = guest_name(path);
             let expected = if sealed { 0 } else { 777777 };
             let fd = syscall(B_open, &[name, 0, 0]);
             assert_eq!(fd.err, 0);
             for (call, obj) in [(B_stat64, name), (B_fstat64, fd.v0)] {
-                let mut st = darwin::stat64_::default();
-                assert_eq!(syscall(call, &[obj, &raw mut st as u64]), Sys::ok(0));
+                let out = crate::vm::test_guest_page();
+                assert_eq!(syscall(call, &[obj, out]), Sys::ok(0));
+                let st = guest_stat_at(out);
                 assert_eq!((st.mtime.sec, st.mtime.nsec), (1_700_000_000, expected));
                 if sealed {
                     assert_eq!((st.atime.nsec, st.ctime.nsec, st.birthtime.nsec), (0, 0, 0));
@@ -1465,7 +1997,9 @@ mod tests {
             }
             let list = in_guest(&[5u32, 0x400, 0, 0, 0, 0]);
             let mut bytes = [0u8; 32];
-            assert_eq!(syscall(B_getattrlist, &[name, list, bytes.as_mut_ptr() as u64, 32, 0]), Sys::ok(0));
+            let addr = in_guest(&bytes);
+            assert_eq!(syscall(B_getattrlist, &[name, list, addr, 32, 0]), Sys::ok(0));
+            guest_result(addr, &mut bytes);
             assert_eq!(i64::from_ne_bytes(bytes[12..20].try_into().unwrap()), expected);
             let info = crate::vm::test_guest_page();
             for flavor in [1, 2] {
@@ -1477,10 +2011,7 @@ mod tests {
         }
         let cwd = darwin::AT_FDCWD_ as u64;
         assert_eq!(
-            syscall(
-                B_clonefileat,
-                &[cwd, c"/System/whole".as_ptr() as u64, cwd, c"/private/var/copy".as_ptr() as u64, 0]
-            ),
+            syscall(B_clonefileat, &[cwd, guest_name(c"/System/whole"), cwd, guest_name(c"/private/var/copy"), 0]),
             Sys::ok(0)
         );
         let copy = root.join("private/var/copy");
@@ -1503,14 +2034,15 @@ mod tests {
         std::fs::create_dir_all(&apps).unwrap();
         let hp = CString::new(apps.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(darwin::set_guest_mode(Some(&hp), -1, 0o775, true), 0);
-        let dir = c"/Applications".as_ptr() as u64;
-        let file = c"/Applications/staged".as_ptr() as u64;
+        let dir = guest_name(c"/Applications");
+        let file = guest_name(c"/Applications/staged");
         let existing = apps.join("staged");
         std::fs::write(&existing, b"staged").unwrap();
         let item = CString::new(existing.as_os_str().as_encoded_bytes()).unwrap();
         let stat = |call, what| {
-            let mut st = darwin::stat64_::default();
-            assert_eq!(syscall(call, &[what, &raw mut st as u64]), Sys::ok(0));
+            let out = crate::vm::test_guest_page();
+            assert_eq!(syscall(call, &[what, out]), Sys::ok(0));
+            let st = guest_stat_at(out);
             (st.uid, st.gid)
         };
         assert_eq!(stat(B_stat64, dir), (0, 80));
@@ -1538,10 +2070,10 @@ mod tests {
             input[4..8].copy_from_slice(&flags.to_ne_bytes());
             input.extend_from_slice(path.to_bytes_with_nul());
             let mut result = -1i32;
-            assert_eq!(
-                syscall(B_access_extended, &[input.as_ptr() as u64, input.len() as u64, &raw mut result as u64, 501]),
-                Sys::ok(0)
-            );
+            let page = in_guest(&result);
+            assert!(crate::trap::copy_out(page + 16, input.as_ptr().cast(), input.len()));
+            assert_eq!(syscall(B_access_extended, &[page + 16, input.len() as u64, page, 501]), Sys::ok(0));
+            guest_result(page, &mut result);
             result
         };
         for bit in [15, 17, 19] {
@@ -1572,6 +2104,45 @@ mod tests {
     }
 
     #[test]
+    fn extended_attribute_lists_expose_only_guest_names() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let file = test_root().join("private/var/list-attributes");
+        std::fs::write(&file, b"x").unwrap();
+        let path = guest_name(c"/private/var/list-attributes");
+        let value = b"value";
+        assert_eq!(
+            syscall(B_setxattr, &[path, guest_name(c"Subscription.Attributes"), in_guest(value), 5, 0, 0]),
+            Sys::ok(0)
+        );
+        let host = CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path, name and value are valid for the duration of the call.
+        assert_eq!(
+            unsafe { libc::setxattr(host.as_ptr(), c"user.idroid.mode".as_ptr(), value.as_ptr().cast(), 5, 0) },
+            0
+        );
+        let expected = b"Subscription.Attributes\0";
+        let size = expected.len() as u64;
+        assert_eq!(syscall(B_listxattr, &[path, 0, 0, 0]), Sys::ok(size));
+        let page = crate::vm::test_guest_page();
+        assert_eq!(syscall(B_listxattr, &[path, page, size - 1, 0]), Sys::fail(darwin::ERANGE_));
+        assert_eq!(syscall(B_listxattr, &[path, 1, size, 0]), Sys::fail(darwin::EFAULT_));
+        assert_eq!(syscall(B_listxattr, &[path, page, size, 0]), Sys::ok(size));
+        // SAFETY: the test guest page contains the bytes just copied out.
+        assert_eq!(unsafe { std::slice::from_raw_parts(page as *const u8, size as usize) }, expected);
+        let fd = syscall(B_open, &[path, 0, 0]);
+        assert_eq!(fd.err, 0);
+        assert_eq!(syscall(B_flistxattr, &[fd.v0, page, size, 0]), Sys::ok(size));
+        assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
+        assert_eq!(syscall(B_flistxattr, &[999_999, 0, 0, 0]), Sys::fail(darwin::EBADF_));
+        assert_eq!(syscall(B_listxattr, &[guest_name(c"/missing-attributes"), 0, 0, 0]).err, 2);
+    }
+
+    #[test]
     fn unsupported_compression_keeps_the_data_fork() {
         use crate::gen::*;
         if !crate::kevent::tests::isolated_kevent_test() {
@@ -1581,12 +2152,12 @@ mod tests {
         crate::proc::init_first(1);
         let file = test_root().join("private/var/bom");
         std::fs::write(&file, b"original BOM").unwrap();
-        let path = c"/private/var/bom".as_ptr() as u64;
-        let name = c"com.apple.decmpfs".as_ptr() as u64;
+        let path = guest_name(c"/private/var/bom");
+        let name = guest_name(c"com.apple.decmpfs");
         let fd = syscall(B_open, &[path, 2, 0]);
         assert_eq!(fd.err, 0);
         for (call, target) in [(B_setxattr, path), (B_fsetxattr, fd.v0)] {
-            assert_eq!(syscall(call, &[target, name, b"fpmc".as_ptr() as u64, 4, 0, 2]), Sys::fail(darwin::ENOTSUP_));
+            assert_eq!(syscall(call, &[target, name, in_guest(b"fpmc"), 4, 0, 2]), Sys::fail(darwin::ENOTSUP_));
         }
         assert_eq!(syscall(B_getxattr, &[path, name, 0, 0, 0, 0]), Sys::fail(darwin::ENOATTR_));
         assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
@@ -1608,25 +2179,26 @@ mod tests {
         std::fs::write(directory.join("target"), b"original").unwrap();
         symlink("target", directory.join("link")).unwrap();
         symlink("missing", directory.join("dangling")).unwrap();
-        let link = c"/private/var/folders/ShipIt/link".as_ptr() as u64;
-        let missing = c"/private/var/folders/ShipIt/dangling".as_ptr() as u64;
-        let target = c"/private/var/folders/ShipIt/target".as_ptr() as u64;
-        let attr = c"com.apple.quarantine".as_ptr() as u64;
-        let value = b"test";
-        let set = |p, options| syscall(B_setxattr, &[p, attr, value.as_ptr() as u64, 4, 0, options]);
+        let link = guest_name(c"/private/var/folders/ShipIt/link");
+        let missing = guest_name(c"/private/var/folders/ShipIt/dangling");
+        let target = guest_name(c"/private/var/folders/ShipIt/target");
+        let attr = guest_name(c"com.apple.quarantine");
+        let value = in_guest(b"test");
+        let set = |p, options| syscall(B_setxattr, &[p, attr, value, 4, 0, options]);
         assert_eq!(set(target, 4), Sys::fail(darwin::ENOATTR_));
         assert_eq!(set(target, 6), Sys::fail(darwin::EINVAL_));
         assert_eq!(set(target, 2), Sys::ok(0));
         assert_eq!(set(target, 2), Sys::fail(darwin::EEXIST_));
         assert_eq!(set(target, 4), Sys::ok(0));
-        let _ = syscall(B_setxattr, &[link, attr, value.as_ptr() as u64, 2, 0, 1]);
+        let _ = syscall(B_setxattr, &[link, attr, value, 2, 0, 1]);
         assert_eq!(syscall(B_getxattr, &[target, attr, 0, 0, 0, 0]), Sys::ok(4));
         let opened = syscall(B_open, &[link, darwin::O_SYMLINK_ as u64, 0]);
         assert_eq!(opened.err, 0);
-        let mut named = darwin::stat64_::default();
-        let mut by_fd = darwin::stat64_::default();
-        assert_eq!(syscall(B_lstat64, &[link, &raw mut named as u64]), Sys::ok(0));
-        assert_eq!(syscall(B_fstat64, &[opened.v0, &raw mut by_fd as u64]), Sys::ok(0));
+        let out = crate::vm::test_guest_page();
+        assert_eq!(syscall(B_lstat64, &[link, out]), Sys::ok(0));
+        let named = guest_stat_at(out);
+        assert_eq!(syscall(B_fstat64, &[opened.v0, out]), Sys::ok(0));
+        let by_fd = guest_stat_at(out);
         assert_eq!((named.uid, named.gid), (501, 20));
         assert_eq!((by_fd.uid, by_fd.gid, by_fd.dev, by_fd.ino), (501, 20, named.dev, named.ino));
         for name in [link, missing] {
@@ -1650,7 +2222,7 @@ mod tests {
         crate::proc::init_first(1);
         let _root = test_root();
         let open = |s: &CStr| {
-            let r = syscall(B_open, &[s.as_ptr() as u64, (darwin::O_NOCTTY_ | 2) as u64, 0]);
+            let r = syscall(B_open, &[guest_name(s), (darwin::O_NOCTTY_ | 2) as u64, 0]);
             assert_eq!(r.err, 0);
             r.v0
         };
@@ -1663,13 +2235,17 @@ mod tests {
             assert_eq!(syscall(B_ioctl, &[master, 0x20007454, 0]), Sys::ok(0));
             assert_eq!(syscall(B_ioctl, &[master, 0x20007452, 0]), Sys::ok(0));
             let mut name = [0u8; 128];
-            assert_eq!(syscall(B_ioctl, &[master, 0x40807453, name.as_mut_ptr() as u64]), Sys::ok(0));
+            let name_addr = in_guest(&name);
+            assert_eq!(syscall(B_ioctl, &[master, 0x40807453, name_addr]), Sys::ok(0));
+            guest_result(name_addr, &mut name);
             let slave = open(cbuf(&name));
             (*crate::proc::cred()).ruid = 502;
-            let mut st: darwin::stat64_ = core::mem::zeroed();
-            assert_eq!(syscall(B_fstat64, &[slave, &raw mut st as u64]), Sys::ok(0));
+            let out = crate::vm::test_guest_page();
+            assert_eq!(syscall(B_fstat64, &[slave, out]), Sys::ok(0));
+            let st = guest_stat_at(out);
             assert_eq!((st.uid, st.gid), (501, 4));
-            assert_eq!(syscall(B_stat64, &[name.as_ptr() as u64, &raw mut st as u64]), Sys::ok(0));
+            assert_eq!(syscall(B_stat64, &[name_addr, out]), Sys::ok(0));
+            let st = guest_stat_at(out);
             assert_eq!((st.uid, st.gid), (501, 4));
             assert_eq!(crate::proc::pty_owner(u32::MAX), 502);
             assert_eq!(syscall(B_close, &[slave]), Sys::ok(0));
@@ -1696,7 +2272,7 @@ mod tests {
         std::fs::write(dir.join("file"), b"x").unwrap();
         symlink("nowhere", dir.join("dangling")).unwrap();
         let cwd = AT_FDCWD_ as u64;
-        let name = |n: &'static CStr| n.as_ptr() as u64;
+        let name = guest_name;
         let file = name(c"/private/var/mobile/flags/file");
         let folder = name(c"/private/var/mobile/flags");
         let link = name(c"/private/var/mobile/flags/dangling");
@@ -1771,10 +2347,15 @@ mod tests {
         let slashed = name(c"/private/var/mobile/flags/file/");
         assert_eq!(syscall(B_faccessat, &[cwd, slashed, 0, 0x20]), Sys::fail(ENOTDIR_));
         assert_eq!(syscall(B_access, &[name(c"/private/var/mobile/flags/"), 0]), Sys::ok(0));
-        let mut st = [0u8; 256];
-        let st = st.as_mut_ptr() as u64;
+        let st = crate::vm::test_guest_page();
         assert_eq!(syscall(B_fstatat64, &[cwd, file, st, 0x80]), Sys::fail(EINVAL_));
-        assert_eq!(syscall(B_fstatat64, &[cwd, link, st, 0x620]), Sys::ok(0));
+        // REALDEV | SYMLINK_NOFOLLOW looks up the link. Adding AT_FDONLY
+        // ignores that same name and requires an actual file descriptor.
+        assert_eq!(syscall(B_fstatat64, &[cwd, link, st, 0x220]), Sys::ok(0));
+        assert_eq!(guest_stat_at(st).mode as u32 & libc::S_IFMT, libc::S_IFLNK);
+        assert_eq!(syscall(B_fstatat64, &[cwd, link, st, 0x620]), Sys::fail(EBADF_));
+        assert_eq!(syscall(B_fstatat64, &[fd, link, st, 0x620]), Sys::ok(0));
+        assert_eq!(guest_stat_at(st).mode as u32 & libc::S_IFMT, libc::S_IFREG);
         assert_eq!(syscall(B_fchmodat, &[cwd, file, 0o644, 0x200]), Sys::fail(EINVAL_));
         assert_eq!(syscall(B_fchownat, &[cwd, file, u64::MAX, u64::MAX, 0x40]), Sys::fail(EINVAL_));
 
@@ -1819,16 +2400,17 @@ mod tests {
         let existing = root.join("private/var/mobile/revision-doc");
         std::fs::write(&existing, b"old").unwrap();
         std::fs::write(root.join("private/var/mobile/revision-temp"), b"new").unwrap();
-        let file = c"/private/var/mobile/revision-doc".as_ptr() as u64;
-        let temp = c"/private/var/mobile/revision-temp".as_ptr() as u64;
-        let saved = c"/private/var/mobile/revision-saved".as_ptr() as u64;
-        let copy = c"/private/var/mobile/revision-copy".as_ptr() as u64;
+        let file = guest_name(c"/private/var/mobile/revision-doc");
+        let temp = guest_name(c"/private/var/mobile/revision-temp");
+        let saved = guest_name(c"/private/var/mobile/revision-saved");
+        let copy = guest_name(c"/private/var/mobile/revision-copy");
         let cwd = darwin::AT_FDCWD_ as u64;
         let id = |name: u64| {
             let attrs = [5u32, 0x00100000, 0, 0, 0, 0];
             let mut rec = [0u32; 2];
-            let args = [name, in_guest(&attrs), rec.as_mut_ptr() as u64, 8, 0x20];
+            let args = [name, in_guest(&attrs), in_guest(&rec), 8, 0x20];
             assert_eq!(syscall(B_getattrlist, &args), Sys::ok(0));
+            guest_result(args[2], &mut rec);
             assert_eq!(rec[0], 8);
             rec[1]
         };
@@ -1895,7 +2477,7 @@ mod tests {
         assert_eq!(result, Sys::ok(0));
         let dir = std::fs::File::open(base).unwrap();
         let mut rec = [0u32; 12];
-        let out = rec.as_mut_ptr() as u64;
+        let out = in_guest(&rec);
         // iDroid #3351: refused whole, before an entry is read. NAME and RETURNED_ATTRS are required, a volume group
         // and the fork bits are not taken, and ATTR_CMNEXT_* only with FSOPT_ATTR_CMN_EXTENDED.
         for (attrs, options) in [
@@ -1912,6 +2494,7 @@ mod tests {
         let attrs = [5u32, 0x80180001, 0, 0, 0, 0];
         let args = [dir.as_raw_fd() as u64, in_guest(&attrs), out, 48, 0x20];
         assert_eq!(syscall(B_getattrlistbulk, &args), Sys::ok(1));
+        assert!(crate::trap::copy_in(rec.as_mut_ptr().cast(), out, 48));
         assert_eq!(&rec[..6], &[48, 0x80180001, 0, 0, 0, 0]);
         assert_eq!(rec[8], 1);
         assert_ne!(rec[9], 0);
@@ -1933,7 +2516,7 @@ mod tests {
         let ret =
             unsafe { libc::fsetxattr(fd, private.as_ptr(), value.as_ptr().cast(), value.len(), libc::XATTR_CREATE) };
         assert_eq!(ret, 0);
-        let args = [fd as u64, c"idroid.oneios.document.v1".as_ptr() as u64, b"no".as_ptr() as u64, 2, 0, 0];
+        let args = [fd as u64, guest_name(c"idroid.oneios.document.v1"), in_guest(b"no"), 2, 0, 0];
         assert_eq!(syscall(B_fsetxattr, &args), Sys::fail(darwin::EACCES_));
         assert_eq!(syscall(B_fchflags, &[fd as u64, 0x40]), Sys::fail(darwin::EIO_));
         assert_eq!(darwin::get_guest_flags(None, fd, true) & 0x40, 0);
@@ -1954,7 +2537,7 @@ mod tests {
         drop(dir);
         assert_eq!(std::thread::spawn(|| host("indexState", true).1).join().unwrap(), "/indexState");
         let flags = darwin::O_CREAT_ | darwin::O_RDWR_ | darwin::O_EXCL_;
-        let args = [c"indexState".as_ptr() as u64, flags as u64, 3, 0, 0o600];
+        let args = [guest_name(c"indexState"), flags as u64, 3, 0, 0o600];
         let opened = syscall(B_open_dprotected_np, &args);
         assert_eq!(opened.err, 0);
         // SAFETY: successful open returns a new, owned descriptor.
@@ -2087,7 +2670,7 @@ mod tests {
                 ((page + 36) as *mut u32).write(count);
             }
         };
-        let name = |n: &'static CStr| n.as_ptr() as u64;
+        let name = guest_name;
         let made = name(c"/private/var/mobile/extended/made");
         for (magic, count, err) in [(1, 0, EINVAL_), (kFilesecMagic, 129, EINVAL_)] {
             filesec(magic, count);
@@ -2114,6 +2697,180 @@ mod tests {
         let copy = name(c"/private/var/mobile/extended/copy");
         assert_eq!(syscall(B_clonefileat, &[cwd, made, cwd, copy, 0]), Sys::ok(0));
         assert_eq!((mode("copy"), mode("copy/tool")), (0o755, 0o755));
+    }
+
+    #[test]
+    fn staged_link_copies_data_and_guest_metadata_without_replacing_the_target() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let dir = test_root().join("private/var/stage");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join(".report.json.abc.tmp");
+        let dst = dir.join("report.json");
+        let src_c = c(src.as_os_str().as_encoded_bytes());
+        let dst_c = c(dst.as_os_str().as_encoded_bytes());
+        let bytes = vec![0x5a; 135_001];
+        std::fs::write(&src, &bytes).unwrap();
+        assert_eq!(darwin::set_guest_mode(Some(&src_c), -1, 0o440, false), 0);
+        assert_eq!(darwin::set_owner(Some(&src_c), -1, 502, 21, false, false), 0);
+        assert_eq!(darwin::set_guest_flags(Some(&src_c), -1, 0x20, false), 0);
+        let birth = [1_690_000_000i64, 123];
+        let stamp = libc::timespec { tv_sec: 1_700_000_000, tv_nsec: 456 };
+        unsafe {
+            for (name, value) in [
+                (c"user.com.apple.quarantine", b"0081;staged".as_slice()),
+                (c"user.com.example.empty", b""),
+                (c"user.idroid.private", b"private"),
+            ] {
+                assert_eq!(libc::setxattr(src_c.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0), 0);
+            }
+            assert_eq!(
+                libc::setxattr(src_c.as_ptr(), crate::bsd_fs::CRTIME_ATTR.as_ptr(), birth.as_ptr().cast(), 16, 0),
+                0
+            );
+            assert_eq!(libc::utimensat(libc::AT_FDCWD, src_c.as_ptr(), [stamp; 2].as_ptr(), 0), 0);
+            // The isolated child owns the process umask.
+            libc::umask(0o222);
+        }
+        assert_eq!(link_fallback(&src_c, &dst_c, libc::EACCES), 0);
+        assert_eq!(link_fallback(&src_c, &dst_c, libc::EPERM), libc::EEXIST);
+        std::fs::remove_file(src).unwrap();
+        unsafe {
+            let mut st: libc::stat = core::mem::zeroed();
+            assert_eq!(libc::lstat(dst_c.as_ptr(), &mut st), 0);
+            darwin::apply_guest_mode(&mut st, Some(&dst_c), -1, false, true, true);
+            assert_eq!((st.st_uid, st.st_gid, st.st_mode & 0o7777), (502, 21, 0o440));
+            assert_eq!((st.st_mtime, st.st_mtime_nsec), (stamp.tv_sec, stamp.tv_nsec));
+            assert_eq!(darwin::get_guest_flags(Some(&dst_c), -1, false), 0x20);
+            let mut value = [0u8; 11];
+            let read = |key: &CStr, value: &mut [u8]| {
+                libc::getxattr(dst_c.as_ptr(), key.as_ptr(), value.as_mut_ptr().cast(), value.len())
+            };
+            assert_eq!(read(c"user.com.apple.quarantine", &mut value), 11);
+            assert_eq!(value, *b"0081;staged");
+            assert_eq!(read(c"user.com.example.empty", &mut value), 0);
+            assert_eq!(read(c"user.idroid.private", &mut value), -1);
+        }
+        let list = in_guest(&[5u32, 0x200, 0, 0, 0, 0]);
+        let out = crate::vm::test_guest_page();
+        let name = guest_name(c"/private/var/stage/report.json");
+        assert_eq!(syscall(crate::gen::B_getattrlist, &[name, list, out, 20, 0]), Sys::ok(0));
+        let mut time = [0i64; 2];
+        guest_result(out + 4, &mut time);
+        assert_eq!(time, birth);
+        assert_eq!(std::fs::read(dst).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bomcopier_publishes_framework_links_and_files_only_on_macos() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let dir = test_root().join("private/var/bom");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let name = |s: &str| c(dir.join(s).as_os_str().as_encoded_bytes());
+        let link = |src: &str, dst: &str| link_fallback(&name(src), &name(dst), libc::EACCES);
+        symlink("Versions/Current/Example", dir.join(".BC.D_12")).unwrap();
+        std::fs::write(dir.join(".BC.T_13"), b"payload").unwrap();
+        assert_eq!(link(".BC.D_12", "Example"), libc::EACCES);
+        assert_eq!(link(".BC.T_13", "data"), libc::EACCES);
+        darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        assert_eq!(link(".BC.D_12", "sub/Example"), libc::EACCES);
+        assert_eq!(link(".BC.D_12", "Example"), 0);
+        assert_eq!(link(".BC.D_12", "Example"), libc::EEXIST);
+        std::fs::remove_file(dir.join(".BC.D_12")).unwrap();
+        assert_eq!(std::fs::read_link(dir.join("Example")).unwrap(), std::path::Path::new("Versions/Current/Example"));
+        assert_eq!(link(".BC.T_13", "data"), 0);
+        std::fs::remove_file(dir.join(".BC.T_13")).unwrap();
+        assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn staged_link_cleans_up_after_a_metadata_error() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let dir = test_root().join("usr/lib/stage");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.tmp"), b"source").unwrap();
+        darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        let name = |s: &str| c(dir.join(s).as_os_str().as_encoded_bytes());
+        // The sealed destination rejects the metadata update after data has been copied.
+        assert_eq!(link_fallback(&name("app.tmp"), &name("app"), libc::EACCES), libc::EROFS);
+        assert_eq!(std::fs::read(dir.join("app.tmp")).unwrap(), b"source");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn staged_link_accepts_only_exact_uuid_suffixes() {
+        let dir = test_root().join("private/var/stage-uuid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = |s: &str| c(dir.join(s).as_os_str().as_encoded_bytes());
+        let staged = "output.log.b56C39d1-9c1e-49E0-A1a5-123456789aBC";
+        std::fs::write(dir.join(staged), b"complete").unwrap();
+        assert_eq!(link_fallback(&name(staged), &name("output.log"), libc::EPERM), 0);
+        std::fs::remove_file(dir.join(staged)).unwrap();
+        assert_eq!(std::fs::read(dir.join("output.log")).unwrap(), b"complete");
+        for src in [
+            "other.b56C39d1-9c1e-49E0-A1a5-123456789aBC",
+            ".output.log.b56C39d1-9c1e-49E0-A1a5-123456789aBC",
+            "output.log.b56C39d1-9c1e-49E0-A1a5-123456789aBG",
+            "output.log.b56C39d1_9c1e-49E0-A1a5-123456789aBC",
+            "output.log.b56C39d1-9c1e-49E0-A1a5-123456789aB",
+            "output.log.b56C39d1-9c1e-49E0-A1a5-123456789aBC0",
+        ] {
+            assert_eq!(link_fallback(&name(src), &name("output.log"), libc::EACCES), libc::EACCES, "{src}");
+        }
+    }
+
+    #[test]
+    fn staged_link_requires_an_exact_single_link_regular_sibling() {
+        let dir = test_root().join("private/var/stage-rules");
+        std::fs::create_dir_all(dir.join("NetworkCache")).unwrap();
+        let name = |s: &str| c(dir.join(s).as_os_str().as_encoded_bytes());
+        for yes in ["a.tmp", ".a.tmp", "a.01.tmp", ".a.abc.01.tmp"] {
+            assert!(staged_name(yes.as_bytes(), b"a"));
+        }
+        for no in ["ordinary", "aa.tmp", "a..tmp", "a..abc.tmp", "a.abc..tmp", ".aa.tmp"] {
+            assert!(!staged_name(no.as_bytes(), b"a"));
+        }
+        assert!(!staged_name(b"a.tmp.tmp", b"a.tmp"));
+        assert!(!staged_name(b"..a.tmp", b".a"));
+        let denied = libc::EACCES;
+        std::fs::write(dir.join("a.tmp"), b"x").unwrap();
+        assert_eq!(link_fallback(&name("a.tmp"), &name("a"), libc::EXDEV), libc::EXDEV);
+        assert_eq!(link_fallback(&name("a.tmp"), &name("other"), denied), denied);
+        assert_eq!(link_fallback(&name("a.tmp"), &name("NetworkCache/a"), denied), denied);
+        assert_eq!(link_fallback(&name("NetworkCache/a.tmp"), &name("NetworkCache/a"), denied), denied);
+        std::fs::hard_link(dir.join("a.tmp"), dir.join("other-name")).unwrap();
+        assert_eq!(link_fallback(&name("a.tmp"), &name("a"), denied), denied);
+        symlink("a.tmp", dir.join("b.tmp")).unwrap();
+        assert_eq!(link_fallback(&name("b.tmp"), &name("b"), denied), denied);
+        std::fs::create_dir(dir.join("c.tmp")).unwrap();
+        assert_eq!(link_fallback(&name("c.tmp"), &name("c"), denied), libc::EPERM);
+        assert_eq!(unsafe { libc::mkfifo(name("d.tmp").as_ptr(), 0o600) }, 0);
+        assert_eq!(link_fallback(&name("d.tmp"), &name("d"), denied), denied);
+        assert!(!dir.join("a").exists());
+    }
+
+    #[test]
+    fn webkit_blob_alias_requires_the_same_cache_directory() {
+        let body = b"/NetworkCache/v/Blobs/.idroid/17";
+        assert!(same_cache_blob_alias(b"/NetworkCache/v/Blobs/hash", body));
+        assert!(same_cache_blob_alias(b"/NetworkCache/v/Records/x/y-blob", body));
+        for other in [
+            b"/NetworkCache/v2/Records/x-blob".as_slice(),
+            b"/NetworkCache/v/Blobs/.idroid/17",
+            b"/NetworkCache/v/Other/x-blob",
+            b"/NetworkCache/v/Records/x",
+        ] {
+            assert!(!same_cache_blob_alias(other, body));
+        }
+        assert!(network_cache_link(b"/WebKitCache/v/Blobs/hash", b"/WebKitCache/v/Records/x-blob"));
     }
 
     #[test]

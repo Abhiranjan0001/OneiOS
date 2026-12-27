@@ -9,6 +9,12 @@ GSI). It is built on [Rune](https://github.com/anomalyco/rune), Anomaly's GPU UI
 `tools/oneios-gui/` is a standalone Cargo package (its own `[workspace]`, lockfile and `target/`), separate from
 `tools/oneios-tool/Cargo.toml`, so the CLI's dependencies and its no-`preserve_order` rule are untouched.
 
+The **Samsung / OneOS** page recognizes the full OneiOS Android manager (`com.akshaynexus.oneios`)
+and legacy OneOS (`com.fahadali.oneos`). Device scans ignore probe and guest packages.
+[Install OneiOS manually alongside OneOS](../../docs/building.md#install-the-oneios-android-manager)
+and grant it root access. When both are installed, the CLI uses OneiOS for status and switching.
+Package detection was host-tested only.
+
 ## The window
 
 OpenCode Desktop's shell: a 44 pt title bar and a 240 pt sidebar on the deep backdrop, and the page in one raised
@@ -40,7 +46,7 @@ frame with 10 pt corners, inset 8 pt from the window's edges.
      sidecar A64 patch table is required.
   4. **Build:** one-click `oneios-tool build all --profile 24C69 --with-ikernel` (fetch, kernel, guest components,
      iKernel, runtime package, and image), plus standalone `oneios-tool build ikernel`, `build gsi image`, `build
-     runtime`, kernel/prelink, image and OneOS APK actions, plus the fast host tests
+     runtime`, kernel/prelink, image and OneiOS APK actions, plus the fast host tests
      (`runtime/host-tests.sh` without `QEMU=1`, `kernel/tests/host.sh`, `cargo test` for oneios-tool); each row shows
      its last status and the running build's phase, completed work, measured speed, ETA or elapsed time. The same
      live progress appears in the console drawer.

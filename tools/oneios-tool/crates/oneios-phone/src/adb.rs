@@ -148,9 +148,25 @@ impl Adb {
     pub fn push(&self, local: &str, remote: &str) -> Result<()> {
         let mut c = self.adb();
         c.arg("push").arg(local).arg(remote);
-        let r = self.ran(c, None)?;
-        if !r.ok() {
-            bail!("adb push {local} failed: {}", last_lines(&format!("{}{}", r.out, r.err), 3));
+        let active = oneios_common::progress::active_stage();
+        let owned_task =
+            active.is_none().then(|| oneios_common::progress::TaskProgress::new(format!("adb push {local}")));
+        let out = oneios_common::progress::run_command_capture_with_progress(&mut c, |line| {
+            if let Some(stage) = &active {
+                let _ = stage.feed_line(line);
+            } else if let Some(task) = &owned_task {
+                let _ = task.feed_line(line);
+            }
+        })
+        .with_context(|| format!("cannot start {}", self.program))?;
+        if !out.status.success() {
+            if let Some(task) = owned_task {
+                task.fail(format!("adb push {local} failed"));
+            }
+            bail!("adb push {local} failed: {}", last_lines(&format!("{}{}", out.stdout, out.stderr), 3));
+        }
+        if let Some(task) = owned_task {
+            task.finish();
         }
         Ok(())
     }
@@ -159,9 +175,25 @@ impl Adb {
     pub fn pull(&self, remote: &str, local: &str) -> Result<()> {
         let mut c = self.adb();
         c.arg("pull").arg(remote).arg(local);
-        let r = self.ran(c, None)?;
-        if !r.ok() {
-            bail!("adb pull {remote} failed: {}", last_lines(&format!("{}{}", r.out, r.err), 3));
+        let active = oneios_common::progress::active_stage();
+        let owned_task =
+            active.is_none().then(|| oneios_common::progress::TaskProgress::new(format!("adb pull {remote}")));
+        let out = oneios_common::progress::run_command_capture_with_progress(&mut c, |line| {
+            if let Some(stage) = &active {
+                let _ = stage.feed_line(line);
+            } else if let Some(task) = &owned_task {
+                let _ = task.feed_line(line);
+            }
+        })
+        .with_context(|| format!("cannot start {}", self.program))?;
+        if !out.status.success() {
+            if let Some(task) = owned_task {
+                task.fail(format!("adb pull {remote} failed"));
+            }
+            bail!("adb pull {remote} failed: {}", last_lines(&format!("{}{}", out.stdout, out.stderr), 3));
+        }
+        if let Some(task) = owned_task {
+            task.finish();
         }
         Ok(())
     }
@@ -240,11 +272,11 @@ pub fn last_lines(text: &str, n: usize) -> String {
 /// A word that goes into a script for root's shell: only what cannot be read as shell syntax.
 pub fn plain(word: &str, what: &str) -> Result<()> {
     let ok = !word.is_empty()
-        && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/,".contains(&b))
+        && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/,@".contains(&b))
         && !word.starts_with('-')
         && !word.split('/').any(|part| part == ".." || part.is_empty());
     if !ok {
-        bail!("{what} \"{word}\" has characters this tool does not put into a root shell (letters, digits and ._+-/ only)");
+        bail!("{what} \"{word}\" has characters this tool does not put into a root shell (letters, digits and ._+-/,@ only)");
     }
     Ok(())
 }
@@ -252,6 +284,14 @@ pub fn plain(word: &str, what: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_rejects_tildes_in_root_shell_arguments() {
+        assert!(plain("assets/icon@3x.png", "file").is_ok());
+        for path in ["~/file", "assets/icon~ipad.png", "assets/~user"] {
+            assert!(plain(path, "file").is_err(), "{path}");
+        }
+    }
 
     /// What the phone runs for the session check, byte for byte: the stand-in phone maps /proc on a host without
     /// one (macOS); the tool must not send anything else to make the stand-in pass.

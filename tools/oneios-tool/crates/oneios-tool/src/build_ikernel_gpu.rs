@@ -36,7 +36,7 @@ const LINUX_CFG: &str = r#"target_os = "linux""#;
 const LINUX_AND_ANDROID_CFG: &str = r#"any(target_os = "linux", target_os = "android")"#;
 const REIMS_PREPARE_CRATES: [&str; 5] =
     ["reims-vgpu", "reims-vgpu-c", "reims-vgpu-graphics", "reims-vgpu-video", "reims-vgpu-vulkan"];
-const BUNDLE_CORE_CPP: [&str; 27] = [
+const BUNDLE_CORE_CPP: [&str; 28] = [
     "RgfxObjectModel",
     "RgfxCaps",
     "RgfxRingWriter",
@@ -64,6 +64,7 @@ const BUNDLE_CORE_CPP: [&str; 27] = [
     "RgfxVideoDriver",
     "RgfxVideoH264",
     "RgfxVideoH265",
+    "RgfxMpsCaller",
 ];
 const ADRENOTOOLS_HOOKS: [&str; 4] = ["main_hook", "hook_impl", "file_redirect_hook", "gsl_alloc_hook"];
 const DEFAULT_PARTS: [GpuPart; 6] =
@@ -499,6 +500,8 @@ fn android_gpu_cargo_env(cmd: &mut Command, tools: &Path) {
         .env("AR_aarch64_linux_android", &ar)
         .env("RANLIB_aarch64_linux_android", &ranlib)
         .env("RANLIB", &ranlib)
+        .env("NM", tools.join("llvm-nm"))
+        .env("JEMALLOC_SYS_WITH_LG_PAGE", "14")
         // jemalloc's Autoconf configure only uses the host ranlib. Seed its cache variable because
         // NDK's llvm-ranlib is not named <target>-ranlib and Apple's ranlib rejects Android ELF.
         .env("ac_cv_prog_RANLIB", &ranlib)
@@ -534,8 +537,7 @@ fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
         "--crate-type",
         "cdylib",
         "--no-default-features",
-        "--features",
-        "vulkan",
+        "--locked",
         "--jobs",
         &ctx.jobs.to_string(),
         "--",
@@ -562,8 +564,7 @@ fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
         "-p",
         "reims-vgpu-vulkan",
         "--no-default-features",
-        "--features",
-        "reims-vgpu-c/vulkan",
+        "--locked",
         "--bin",
         "reims-vgpu-compile",
         "--jobs",
@@ -1424,7 +1425,9 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     let out_bundle = ctx.out.join("guest-mac/System/Library/Extensions/reims-graphics.bundle");
     let out_bin = out_bundle.join("Contents/MacOS/reims-graphics");
     let out_plist = out_bundle.join("Contents/Info.plist");
-    let wire_marker = out_bundle.join("Contents/Resources").join(format!("wire-version-{wire_ver}"));
+    let marker_name = format!("wire-version-{wire_ver}");
+    let wire_marker = out_bundle.join("Contents/Resources").join(&marker_name);
+    let code_resources = out_bundle.join("Contents/_CodeSignature/CodeResources");
 
     if cfg!(target_os = "macos") {
         let _ = resolve_macos_sdk(&ctx.root)?;
@@ -1470,7 +1473,7 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
             |_| {},
         )?;
         let _ = fs::remove_dir_all(&build_dir);
-        return Ok(vec![out_bin, out_plist, wire_marker]);
+        return Ok(vec![out_bin, out_plist, wire_marker, code_resources]);
     }
 
     // Linux cross-compile path: compile arm64e + arm64 thin slices against MacOSX.sdk, sign each slice ad hoc,
@@ -1483,6 +1486,8 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     let plist_raw = fs::read_to_string(bundle_src.join("Info.plist"))
         .map_err(|e| format!("read {}: {e}", bundle_src.join("Info.plist").display()))?;
     let bundle_id = parse_bundle_id(&plist_raw, "org.reims.graphics");
+    let seal = oneios_ios::sign::BundleSeal::new(plist_raw.as_bytes(), &[(&marker_name, b"")])
+        .map_err(|e| format!("create macOS Reims resource envelope: {e:#}"))?;
     let units = mac_bundle_units(&bundle_src)?;
     let src_inc = bundle_src.join("src");
     let sdk_compat_hdr = src_inc.join("RgfxSdkCompat.h");
@@ -1595,7 +1600,8 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
         )?;
 
         let slice_str = slice_bin.to_str().ok_or_else(|| format!("{}: non-UTF-8 path", slice_bin.display()))?;
-        let signed = oneios_ios::sign::sign(slice_str, &bundle_id, None, &tc.allocate)
+        let signed = seal
+            .sign_slice(slice_str, &bundle_id, &tc.allocate)
             .map_err(|e| format!("sign reims-graphics macOS ({arch}): {e:#}"))?;
         println!("build ikernel: macOS gpu bundle {arch} signed: {}", signed.line());
         slice_bins.push(slice_bin);
@@ -1609,11 +1615,14 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     let mut lipo = Command::new(&tc.lipo);
     lipo.arg("-create").args(&slice_bins).arg("-output").arg(&out_bin);
     logged(&mut lipo, &ctx.cache.join("logs/gpu-bundle-mac-lipo.log"), "lipo (reims-graphics macOS)", |_| {})?;
-    copy_into_place(&bundle_src.join("Info.plist"), &out_plist, 0o644)?;
+    fs::write(&out_plist, plist_raw.as_bytes()).map_err(|e| format!("{}: {e}", out_plist.display()))?;
     fs::write(&wire_marker, b"").map_err(|e| format!("{}: {e}", wire_marker.display()))?;
+    fs::create_dir_all(code_resources.parent().expect("Contents/_CodeSignature"))
+        .map_err(|e| format!("{}: {e}", code_resources.display()))?;
+    fs::write(&code_resources, seal.code_resources()).map_err(|e| format!("{}: {e}", code_resources.display()))?;
     let _ = fs::remove_dir_all(&build_dir);
 
-    Ok(vec![out_bin, out_plist, wire_marker])
+    Ok(vec![out_bin, out_plist, wire_marker, code_resources])
 }
 
 /// Build UniXNU/NativeMetal (`NativeAdrenoMetal.bundle` + `NativeAdrenoMetal.build.json`) for
@@ -1973,10 +1982,6 @@ int main() {}
                 "0006-keep-general-layout-until-a-feedback-read.patch",
                 "let looped = feedback && !in_place && color.looped()",
             ),
-            (
-                "0007-check-xr10-alpha-with-feedback-and-input-attachments.patch",
-                "fn every_device_fetches_a_surface_s_two_plane_alpha_through_inputs_or_feedback",
-            ),
             ("0008-reset-recorded-submissions-on-device-reuse.patch", "fresh.submitted.remove(&handle)"),
             (
                 "0009-exchange-bgra10-xr-in-place-reads-once.patch",
@@ -2079,6 +2084,9 @@ int main() {}
 
         let units = bundle_units(&repo_root, &idroid_src, &bundle_src, &obj_dir).unwrap();
         assert_eq!(units.len(), BUNDLE_CORE_CPP.len() + 2 + 1 + 1);
+        let mps = bundle_src.join("src/RgfxMpsCaller.cpp");
+        assert!(units.iter().any(|u| u.source == mps));
+        assert!(mac_bundle_units(&bundle_src).unwrap().iter().any(|u| u.source == mps));
         assert!(units[..BUNDLE_CORE_CPP.len()].iter().all(|u| u.kind == BundleUnitKind::Cpp));
 
         let clock_unit = units.iter().find(|u| u.source == clock_src).expect("clock_icon_ticks.m included");

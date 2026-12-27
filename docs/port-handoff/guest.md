@@ -1,5 +1,9 @@
 # Guest helpers
 
+At [the 1a7bdada pin](idroid-1a7bdada.md), `guest/panel/StatusBar.m` builds as the signed
+arm64e `status-bar` guest part. Its [SpringBoard selection](../userland.md#split-status-bar),
+signature identifier, restored-root refresh and release inventory are checked on the host.
+
 Source inventory for iDroid commit `2340844`. Paths below are relative to that checkout. Counts are physical lines (`wc -l`). Each build script invokes Clang through `xcrun` with the iPhoneOS SDK and ad hoc signs its output.
 
 ## Audio

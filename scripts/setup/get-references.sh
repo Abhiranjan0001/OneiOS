@@ -9,7 +9,7 @@
 # REF_DIR=... puts the clones in another folder. Each fetch is a shallow fetch of the pinned commit; if the
 # server refuses it, a shallow fetch of the branch. Source only: no firmware, no Apple files, no release assets.
 # iDroid is a tracked submodule outside these tables. See docs/references.md for the checkout commands.
-# The gitlink and oneios-tool IDROID_COMMIT select b39c8ec7 for the reference, guest and native GPU lock.
+# The gitlink and oneios-tool IDROID_COMMIT select 1a7bdada for the reference, guest and native GPU lock.
 set -eu
 REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/../.." && pwd))
 DEST=${REF_DIR:-$REPO/external}
@@ -31,7 +31,7 @@ DEST=${REF_DIR:-$REPO/external}
 # metal2vulkan, mesa-droidvm  the Metal plug-in's translator and Turnip's source, at the pins of the kernel base's
 #                   scripts/data/gpu-metal-vulkan-inputs.json and adreno-compiler-inputs.json. userland/metal/build.sh
 #                   patches copies of them (patches/metal2vulkan, patches/mesa of Droid-VM-UniXNU); these stay as fetched.
-#                   Native iKernel uses Reims e343e4c1 and Metal2Vulkan e57bd01c with iDroid b39c8ec7 manifests.
+#                   Native iKernel uses Reims 3b899cbd and Metal2Vulkan 2d78d33a with iDroid 1a7bdada manifests.
 #                   metal2vulkan stays at 624bab3 (2026-11-23): upstream development replaced the runtime the bridge and its
 #                   51 patches are written for (5d725aeec); docs/gpu.md section 7, "metal2vulkan's upstream".
 #                   metal2vulkan-rt (userland/metal/rt): its pin, development d8735b75, is fetched into this same clone by
@@ -109,6 +109,8 @@ apple-auth           https://github.com/apple-auth/apple-auth.git         98c862
 #                   give a live preview on iOS 27; docs/ports-2026-11-25-hw.md section 3).
 # mapple_gpu_mali   open-mapple, a Mali GPU driver for XNU: GPL-3.0, read only (ideas; no code into MIT or APSL files).
 EXTRA='
+AppleAuthStore       https://github.com/UniXNU/AppleAuthStore.git          6721554e9f47249c95f2895f1f7b8e636168aee5 main
+iauth                https://github.com/tiann/iauth.git                   dc9228b5911317964c0e497ba459767aba7d352a main
 UniXNU-shennong      https://github.com/YX2748198202-lab/UniXNU-shennong.git 363cc770793ca998a70801b70798e17aadb64261 main
 UniXNU-houji         https://github.com/lonzzi/UniXNU-houji.git           99beb109d66d24d3a1780901cb8958ec3fb24b06 main
 hakios-sm8650        https://github.com/Fearless109/hakios-sm8650.git     ea803679f5a8a0a72c454b5e0bf32cfb3d983107 main

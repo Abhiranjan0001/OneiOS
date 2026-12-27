@@ -43,24 +43,23 @@ pub fn new_port_name() -> u32 {
     ipc::port_allocate(1)
 }
 
-fn put<T: Copy>(addr: u64, v: T) {
-    // SAFETY: a guest address the trap's caller handed in, as the C++ memcpy writes it.
-    unsafe { core::ptr::write_unaligned(addr as *mut T, v) }
+const KERN_MEMORY_ERROR: u64 = 10;
+fn put<T: Copy>(addr: u64, v: T) -> bool {
+    crate::trap::copy_out(addr, (&raw const v).cast(), core::mem::size_of::<T>())
 }
-fn get<T: Copy>(addr: u64) -> T {
-    // SAFETY: a guest address the trap's caller handed in, as the C++ memcpy reads it.
-    unsafe { core::ptr::read_unaligned(addr as *const T) }
-}
-
 fn host_prot(p: u64) -> c_int {
     (p & 7) as c_int
 }
 
 fn vm_allocate(addr_ptr: u64, size: u64, flags: u64, mask: u64, prot: c_int) -> u64 {
-    let mut addr: u64 = get(addr_ptr);
+    let mut addr = 0u64;
+    if !crate::trap::copy_in((&raw mut addr).cast(), addr_ptr, 8) {
+        return KERN_MEMORY_ERROR;
+    }
     let kr = vm::map_anon(&mut addr, size, mask, flags as u32, prot);
-    if kr == 0 {
-        put::<u64>(addr_ptr, addr);
+    if kr == 0 && !put(addr_ptr, addr) {
+        vm::deallocate(addr, size);
+        return KERN_MEMORY_ERROR;
     }
     kr as u64
 }
@@ -69,63 +68,99 @@ fn iokit_user_client_trap(a: &[u64]) -> u64 {
     crate::iokit::user_client_trap(a)
 }
 
+/// The IPC decoder can retain descriptor pointers through a synchronous MIG
+/// call. Give it stable inline storage, then receive into the original guest
+/// address. Most requests fit on the stack, larger ones allocate off the lock.
+fn message(c: &mut Ctx, mut m: ipc::MsgArgs, receive: u64, legacy: bool) -> u64 {
+    if m.options & 1 != 0 {
+        if m.send_size < 24 || m.send_size & 3 != 0 {
+            return ipc::MACH_SEND_MSG_TOO_SMALL as u64;
+        }
+        if m.send_size > ipc::kMaxSendSize {
+            return ipc::MACH_SEND_TOO_LARGE as u64;
+        }
+        let len = m.send_size as usize;
+        if !vm::range_in_guest(m.buf, len as u64) {
+            return ipc::MACH_SEND_INVALID_DATA as u64;
+        }
+        let mut small = [0u8; 512];
+        let mut big = Vec::<u8>::new();
+        let data = if len <= small.len() {
+            small.as_mut_ptr()
+        } else {
+            if big.try_reserve_exact(len).is_err() {
+                return 0x10000005;
+            } // MACH_SEND_NO_BUFFER
+            big.as_mut_ptr()
+        };
+        if !crate::trap::copy_in(data.cast(), m.buf, len) {
+            return ipc::MACH_SEND_INVALID_DATA as u64;
+        }
+        if legacy {
+            // SAFETY: copy_in filled at least the entire header, without any alignment promise.
+            let h = unsafe { data.cast::<[u32; 6]>().read_unaligned() };
+            m.bits = h[0];
+            m.remote = h[2];
+            m.local = h[3];
+            m.voucher = h[4];
+            m.id = h[5];
+        }
+        let send = ipc::MsgArgs { buf: data as u64, options: m.options & !2, ..m };
+        let kr = ipc::mach_msg(c, &send);
+        if kr != 0 {
+            return kr;
+        }
+    }
+    if m.options & 2 == 0 {
+        return 0;
+    }
+    m.options &= !1;
+    if receive != 0 {
+        m.buf = receive
+    }
+    ipc::mach_msg(c, &m)
+}
+
 fn mach_msg2(c: &mut Ctx, a: &[u64]) -> u64 {
-    let options = a[1];
-    let mut m = ipc::MsgArgs::default();
-    let mut aux_rcv: u64 = 0;
-    if options & 0x100000000 != 0 {
-        // MACH64_MSG_VECTOR: a[0] -> mach_msg_vector_t[] {data, rcv_addr, send_size, rcv_size};
-        // [0] is the message, [1] auxiliary data (none is ever produced here).
-        let nsend = (a[2] >> 32) as u32;
-        let nrcv = a[6] as u32;
-        let n = if nsend > nrcv { nsend } else { nrcv };
-        let v0: [u64; 3] = get(a[0]);
+    let mut m = ipc::MsgArgs {
+        options: a[1],
+        bits: a[2] as u32,
+        send_size: (a[2] >> 32) as u32,
+        remote: a[3] as u32,
+        local: (a[3] >> 32) as u32,
+        voucher: a[4] as u32,
+        id: (a[4] >> 32) as u32,
+        rcv_name: (a[5] >> 32) as u32,
+        rcv_size: a[6] as u32,
+        timeout_ms: a[7],
+        buf: a[0],
+        aux: 0,
+    };
+    let mut receive = 0;
+    if m.options & 0x100000000 != 0 {
+        let n = m.send_size.max(m.rcv_size);
+        let bad = if m.options & 1 == 0 {
+            0x10004013
+        } else if n == 0 {
+            ipc::MACH_SEND_MSG_TOO_SMALL
+        } else {
+            ipc::MACH_SEND_INVALID_DATA
+        };
+        let mut vectors = [[0u64; 3]; 2];
+        let size = if n > 1 { 48 } else { 24 };
+        if !crate::trap::copy_in(vectors.as_mut_ptr().cast(), a[0], size) {
+            return bad as u64;
+        }
+        let [v0, v1] = vectors;
         m.buf = v0[0];
+        receive = v0[1];
         m.send_size = v0[2] as u32;
         m.rcv_size = (v0[2] >> 32) as u32;
-        if n > 1 {
-            let v1: [u64; 3] = get(a[0] + 24);
-            aux_rcv = if v1[1] != 0 { v1[1] } else { v1[0] };
-            if ((v1[2] >> 32) as u32) < 8 {
-                aux_rcv = 0;
-            }
+        if n > 1 && v1[2] >> 32 >= 8 {
+            m.aux = if v1[1] != 0 { v1[1] } else { v1[0] }
         }
-        if v0[1] != 0 {
-            // A separate receive address: send from data, receive there.
-            m.options = options & !2u64;
-            m.bits = a[2] as u32;
-            m.remote = a[3] as u32;
-            m.local = (a[3] >> 32) as u32;
-            m.voucher = a[4] as u32;
-            m.id = (a[4] >> 32) as u32;
-            m.timeout_ms = a[7];
-            if options & 1 != 0 {
-                let r = ipc::mach_msg(c, &m);
-                if r != 0 {
-                    return r;
-                }
-            }
-            m.options = options & !1u64;
-            m.buf = v0[1];
-            m.rcv_name = (a[5] >> 32) as u32;
-            m.aux = aux_rcv;
-            return if options & 2 != 0 { ipc::mach_msg(c, &m) } else { 0 };
-        }
-    } else {
-        m.buf = a[0];
-        m.send_size = (a[2] >> 32) as u32;
-        m.rcv_size = a[6] as u32;
     }
-    m.options = options;
-    m.bits = a[2] as u32;
-    m.remote = a[3] as u32;
-    m.local = (a[3] >> 32) as u32;
-    m.voucher = a[4] as u32;
-    m.id = (a[4] >> 32) as u32;
-    m.rcv_name = (a[5] >> 32) as u32;
-    m.timeout_ms = a[7];
-    m.aux = aux_rcv;
-    ipc::mach_msg(c, &m)
+    message(c, m, receive, false)
 }
 
 static next_activity_id: AtomicU64 = AtomicU64::new(1);
@@ -164,7 +199,12 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
         }
         M__kernelrpc_mach_port_allocate_trap => {
             match ipc::try_port_allocate(a[1] as u32) {
-                Ok(n) => put::<u32>(a[2], n),
+                Ok(n) => {
+                    if !put(a[2], n) {
+                        ipc::port_mod_refs(n, a[1] as u32, -1);
+                        return KERN_MEMORY_ERROR;
+                    }
+                }
                 Err(kr) => return kr as u64,
             }
             KERN_SUCCESS
@@ -172,7 +212,12 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
         M__kernelrpc_mach_port_construct_trap => {
             // (task, options*, context, name*)
             match ipc::port_construct(a[1], a[2]) {
-                Ok(n) => put::<u32>(a[3], n),
+                Ok(n) => {
+                    if !put(a[3], n) {
+                        ipc::port_destruct(n, -1, 0);
+                        return KERN_MEMORY_ERROR;
+                    }
+                }
                 Err(kr) => return kr as u64,
             }
             KERN_SUCCESS
@@ -212,16 +257,19 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
                 a[5] as u32,
                 &mut prev,
             ) as u64;
-            if a[6] != 0 {
-                put::<u32>(a[6], prev);
+            if kr == 0 && a[6] != 0 && !put(a[6], prev) {
+                if prev != 0 {
+                    ipc::port_deallocate(prev);
+                }
+                return KERN_MEMORY_ERROR;
             }
             kr
         }
         M__kernelrpc_mach_port_type_trap => {
             let mut t: u32 = 0;
             let kr = ipc::port_type(a[1] as u32, &mut t) as u64;
-            if kr == 0 {
-                put::<u32>(a[2], t);
+            if kr == 0 && !put(a[2], t) {
+                return KERN_MEMORY_ERROR;
             }
             kr
         }
@@ -239,8 +287,8 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
         M_mk_timer_cancel_trap => {
             let mut t: u64 = 0;
             let kr = ipc::mk_timer_cancel(a[0] as u32, &mut t) as u64;
-            if a[1] != 0 {
-                put::<u64>(a[1], t);
+            if kr == 0 && a[1] != 0 && !put(a[1], t) {
+                return KERN_FAILURE;
             }
             kr
         }
@@ -258,8 +306,8 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
             vm::protect(a[1], a[2], host_prot(a[4])) as u64
         }
         M__kernelrpc_mach_vm_purgable_control_trap => {
-            if a[3] != 0 {
-                put::<i32>(a[3], 0);
+            if a[3] != 0 && !put(a[3], 0i32) {
+                return KERN_MEMORY_ERROR;
             }
             KERN_SUCCESS
         }
@@ -268,22 +316,16 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
         M_mach_msg_trap | M_mach_msg_overwrite_trap => {
             // mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
             // A receive-only call never reads its destination as a header.
-            let header = if a[1] & 1 != 0 { get::<[u32; 6]>(a[0]) } else { [0; 6] };
             let m = ipc::MsgArgs {
                 options: a[1] as u32 as u64,
-                bits: header[0],
                 send_size: a[2] as u32,
-                remote: header[2],
-                local: header[3],
-                voucher: header[4],
-                id: header[5],
                 buf: a[0],
                 rcv_size: a[3] as u32,
                 rcv_name: a[4] as u32,
                 timeout_ms: a[5] as u32 as u64,
-                aux: 0,
+                ..Default::default()
             };
-            ipc::mach_msg(c, &m)
+            message(c, m, 0, true)
         }
 
         M_mach_timebase_info_trap => {
@@ -352,13 +394,15 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
             }
         }
         M_mach_generate_activity_id => {
-            put::<u64>(a[2], next_activity_id.fetch_add(if a[1] != 0 { a[1] } else { 1 }, Ordering::SeqCst));
+            if !put(a[2], next_activity_id.fetch_add(a[1].max(1), Ordering::SeqCst)) {
+                return 14;
+            }
             KERN_SUCCESS
         }
         M_host_create_mach_voucher_trap => host_create_mach_voucher(a),
         M_task_dyld_process_info_notify_get_trap => {
-            if a[1] != 0 {
-                put::<u32>(a[1], 0);
+            if a[1] != 0 && !put(a[1], 0u32) {
+                return KERN_MEMORY_ERROR;
             }
             KERN_SUCCESS
         }
@@ -377,7 +421,7 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
     // this kernel keeps one, the bank attribute's persona: how a thread acts as another
     // persona (libdispatch asks the adopted voucher for it). A voucher without a bank
     // attribute is the null voucher, which every client takes for "nothing to carry".
-    // Vouchers do not travel in messages here (msgh_voucher_port is not carried).
+    // Mach messages deliver msgh_voucher_port when the receiver asks for MACH_RCV_VOUCHER.
     // Recipes: {u32 key, command, previous_voucher, content_size; content}.
     const kKeyAll: u32 = !0u32;
     const kKeyBank: u32 = 3;
@@ -392,9 +436,14 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
     if a[2] > 5120 {
         return KERN_INVALID_ARGUMENT;
     }
-    let mut off: u64 = 0;
+    let mut recipes = [0u8; 5120];
+    if a[2] != 0 && !crate::trap::copy_in(recipes.as_mut_ptr().cast(), a[1], a[2] as usize) {
+        return KERN_MEMORY_ERROR;
+    }
+    let mut off = 0u64;
     while off + 16 <= a[2] {
-        let r: [u32; 4] = get(a[1] + off);
+        let recipe = &recipes[off as usize..];
+        let r: [u32; 4] = core::array::from_fn(|i| u32::from_ne_bytes(recipe[4 * i..4 * i + 4].try_into().unwrap()));
         if r[3] as u64 > a[2] - off - 16 {
             return KERN_INVALID_ARGUMENT;
         }
@@ -417,7 +466,7 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
         } else if bank && r[1] == kModifyPersona && r[3] >= 4 {
             // struct persona_modify_info { persona_id; unique_pid }. (XNU asks for the
             // persona-management entitlement; entitlements are not enforced here.)
-            persona = get::<u32>(a[1] + off + 16);
+            persona = u32::from_ne_bytes(recipe[16..20].try_into().unwrap());
             have = true;
         } else if (bank || r[0] == kKeyAll) && r[1] == kRemove {
             have = false;
@@ -432,13 +481,48 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
         }
         off += 16 + r[3] as u64;
     }
-    put::<u32>(a[3], if have { ipc::kobject_port(Kobj::kVoucher, persona as u64) } else { 0 });
+    let voucher = if have { ipc::kobject_port(Kobj::kVoucher, persona as u64) } else { 0 };
+    if !put(a[3], voucher) {
+        if voucher != 0 {
+            ipc::port_deallocate(voucher);
+        }
+        return KERN_MEMORY_ERROR;
+    }
     KERN_SUCCESS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mach_traps_contain_missing_and_oversized_guest_inputs() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let mut c = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        let page = vm::test_guest_page();
+        let port = ipc::port_allocate(1);
+        assert!(put(page, [20u32, 24, port, 0, 0, 0]));
+        let mut send = |addr, len| mach(&mut c, M_mach_msg_trap, &[addr, 1, len, 0, 0, 0, 0]);
+        assert_eq!(send(page, 24), 0);
+        assert_eq!(send(page, 23), ipc::MACH_SEND_MSG_TOO_SMALL as u64);
+        assert_eq!(send(0, ipc::kMaxSendSize as u64 + 4), ipc::MACH_SEND_TOO_LARGE as u64);
+        assert_eq!(send(0, 24), ipc::MACH_SEND_INVALID_DATA as u64);
+        assert_eq!(send(u64::MAX, 512), ipc::MACH_SEND_INVALID_DATA as u64);
+        // SAFETY: the page belongs to the test, no guest pointer can be dereferenced here.
+        unsafe { libc::mprotect(page as *mut _, vm::kPage as usize, libc::PROT_NONE) };
+        assert_eq!(send(page, 24), ipc::MACH_SEND_INVALID_DATA as u64);
+        assert_eq!(mach_msg2(&mut c, &[page, 0x100000001, 1 << 32, 0, 0, 0, 0, 0]), ipc::MACH_SEND_INVALID_DATA as u64);
+        assert_eq!(mach_msg2(&mut c, &[page, 0x100000002, 0, 0, 0, 0, 1, 0]), 0x10004013);
+        assert_eq!(mach(&mut c, M__kernelrpc_mach_vm_allocate_trap, &[0, page, 1, 0]), KERN_MEMORY_ERROR);
+        assert_eq!(mach(&mut c, M__kernelrpc_mach_port_allocate_trap, &[0, 1, page]), KERN_MEMORY_ERROR);
+        assert_eq!(mach(&mut c, M__kernelrpc_mach_port_type_trap, &[0, port as u64, page]), KERN_MEMORY_ERROR);
+        assert_eq!(mach(&mut c, M_host_create_mach_voucher_trap, &[0, page, 16, 0]), KERN_MEMORY_ERROR);
+        assert_eq!(mach(&mut c, M_mach_generate_activity_id, &[0, 0, page]), 14);
+        assert_eq!(mach(&mut c, M_mach_timebase_info_trap, &[page]), 0);
+    }
 
     #[test]
     fn msg2_vector_only_writes_aux_after_a_successful_receive() {
@@ -448,21 +532,25 @@ mod tests {
         crate::proc::init_first(1);
         let mut c = Ctx { uc: std::ptr::null_mut(), th: std::ptr::null_mut() };
         let port = ipc::port_allocate(1);
-        let mut recv = [0u8; 64];
-        let send = [0u8; 24];
-        let mut aux = [0xa5u8; 16];
-        let vec = [send.as_ptr() as u64, recv.as_mut_ptr() as u64, 64 << 32 | 24, 0, aux.as_mut_ptr() as u64, 16 << 32];
-        let mut args =
-            [vec.as_ptr() as u64, 0x100000000 | 2 | 0x100, 2 << 32 | 20, port as u64, 0, (port as u64) << 32, 2, 0];
+        let page = vm::test_guest_page();
+        let vec = [page + 64, page + 128, 64 << 32 | 24, 0, page + 256, 16 << 32];
+        assert!(put(page, vec));
+        assert!(put(page + 256, [0xa5u8; 16]));
+        let aux = || {
+            let mut out = [0u8; 16];
+            assert!(crate::trap::copy_in(out.as_mut_ptr().cast(), page + 256, 16));
+            out
+        };
+        let mut args = [page, 0x100000000 | 2 | 0x100, 2 << 32 | 20, port as u64, 0, (port as u64) << 32, 2, 0];
         assert_eq!(mach_msg2(&mut c, &args), ipc::MACH_RCV_TIMED_OUT as u64);
-        assert_eq!(aux, [0xa5; 16]);
+        assert_eq!(aux(), [0xa5; 16]);
         args[1] = 0x100000000 | 1;
         assert_eq!(mach_msg2(&mut c, &args), 0);
-        assert_eq!(aux, [0xa5; 16]);
+        assert_eq!(aux(), [0xa5; 16]);
         args[1] = 0x100000000 | 2 | 0x100;
         assert_eq!(mach_msg2(&mut c, &args), 0);
-        assert_eq!(&aux[..8], &[0; 8]);
-        assert_eq!(&aux[8..], &[0xa5; 8]);
+        assert_eq!(&aux()[..8], &[0; 8]);
+        assert_eq!(&aux()[8..], &[0xa5; 8]);
         assert_eq!(ipc::kernel_send(port, 20, &[0; 24], 0), 0);
         assert_eq!(mach(&mut c, M_mach_msg_trap, &[1, 2, 0, 64, port as u64, 0, 0]), ipc::MACH_RCV_INVALID_DATA as u64);
     }

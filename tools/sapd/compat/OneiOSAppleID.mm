@@ -12,7 +12,7 @@
 //   - store role (appstored/itunesstored/AppStore/amsaccountsd/accountsd, from ios-redfin):
 //     SSV FairPlay SAP signing to OneiOS's loopback sapd (http://127.0.0.1:8099/sign, env
 //     ONEIOS_SAPD_URL), one consistent store User-Agent (env ONEIOS_STORE_UA), storefront
-//     suffix normalization (,32 -> ,29) on ACAccount and *.itunes.apple.com response headers,
+//     suffix normalization (,13 and ,32 -> ,29) on ACAccount and *.itunes.apple.com response headers,
 //     and the APSR reverse-push disable; the STDRDL/STDQ purchase-download path lands behind
 //     ONEIOS_STORE_DOWNLOAD=0 disables the STDQ/STDRDL store download path (default on).
 // Apple-side contracts identified by oosexgang/hakios-xnu-kernel.
@@ -24,7 +24,13 @@
 #import "OneiOSAppleID.h"
 #import "AbsintheBag.h"
 #if !ONEIOS_APPLEID_TEST
+#import "OneiOSGsaIdentity.h"
+#import "OneiOSICloudSignIn.h"
+#import "OneiOSSignInAnswer.h"
 #import "OneiOSSignInCompat.h"
+#import "OneiOSStoreGuid.h"
+#import "OneiOSStoreMachine.h"
+#import "OneiOSStoreSignIn.h"
 #endif
 
 #import <Security/Security.h>
@@ -81,27 +87,29 @@ static IMP oneios_original_ssv_sign_data_completion;
 static IMP oneios_original_ams_data_task_signpost;
 static IMP oneios_original_ams_data_task_completion;
 static IMP oneios_original_ams_data_task;
+static IMP oneios_original_ams_create_data_task;
 static IMP oneios_original_ac_set_storefront;
 static IMP oneios_original_ac_set_storefront_media_type;
 static IMP oneios_original_http_value_for_header_field;
 static IMP oneios_original_http_all_header_fields;
 static IMP oneios_original_reverse_push_sampling_percentage;
-static IMP oneios_original_set_reverse_push_type;
 static IMP oneios_original_reverse_push_type;
 static IMP oneios_original_store_protocol_decode;
+static IMP oneios_original_store_protocol_decode_async;
 static BOOL oneios_ssv_signature_with_data_hooked;
 static BOOL oneios_ssv_sign_data_completion_hooked;
 static BOOL oneios_ams_data_task_signpost_hooked;
 static BOOL oneios_ams_data_task_completion_hooked;
 static BOOL oneios_ams_data_task_hooked;
+static BOOL oneios_ams_create_data_task_hooked;
 static BOOL oneios_ac_set_storefront_hooked;
 static BOOL oneios_ac_set_storefront_media_type_hooked;
 static BOOL oneios_http_value_for_header_field_hooked;
 static BOOL oneios_http_all_header_fields_hooked;
 static BOOL oneios_reverse_push_sampling_percentage_hooked;
-static BOOL oneios_set_reverse_push_type_hooked;
 static BOOL oneios_reverse_push_type_hooked;
 static BOOL oneios_store_protocol_decode_hooked;
+static BOOL oneios_store_protocol_decode_async_hooked;
 /* Hooks refused for an unexpected ABI, by label: checked and logged once, not again at every image load. */
 static NSMutableSet<NSString *> *oneios_refused_hooks;
 static os_unfair_lock oneios_store_compat_cache_lock = OS_UNFAIR_LOCK_INIT;
@@ -347,7 +355,7 @@ static BOOL oneios_replace_method(Class target, const char *selectorName, const 
         return NO;
     }
     if (originalOut)
-        *originalOut = method_getImplementation(method);
+        __atomic_store_n(originalOut, method_getImplementation(method), __ATOMIC_RELEASE);
     class_replaceMethod(target, selector, replacement, method_getTypeEncoding(method));
     *hookedFlag = YES;
     return YES;
@@ -464,8 +472,10 @@ BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error)
  * wait uses pthread_cond_timedwait (never a dispatch semaphore on the main thread).
  */
 static NSString *const oneios_store_error_domain = @"org.oneios.compat.appleid.store";
+/* Apple Configurator, as in ipatool. The sign-in and everything that uses its session name the same client: with a
+ * sign-in as Configurator and a purchase as the Mac App Store, Apple answered MissingPasswordToken. */
 static NSString *const oneios_store_default_user_agent =
-    @"iTunes/12.6.5 (Macintosh; OS X 10.13.6) AppleWebKit/605.1.15";
+    @"Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) AppleWebKit/0625.2.5.11.6";
 
 static NSURL *oneios_sapd_url(void)
 {
@@ -702,9 +712,12 @@ static NSString *oneios_store_normalized_storefront(NSString *storefront)
 {
     if (![storefront isKindOfClass:NSString.class])
         return storefront;
-    if (!oneios_store_storefront_needs_normalization_c(storefront.UTF8String))
+    const char *text = storefront.UTF8String;
+    const char *platform = oneios_store_mac_platform_c(text);
+    if (!platform)
         return storefront;
-    NSString *fixed = [storefront stringByReplacingOccurrencesOfString:@",32" withString:@",29"];
+    /* Everything up to the platform is ASCII, so its byte offset is its character offset. */
+    NSString *fixed = [storefront stringByReplacingCharactersInRange:NSMakeRange(platform - text, 3) withString:@",29"];
     os_log(OS_LOG_DEFAULT, "OneiOSAppleID: normalized storefront %{public}@ -> %{public}@", storefront, fixed);
     return fixed;
 }
@@ -727,6 +740,46 @@ static NSDictionary<NSString *, NSString *> *oneios_store_normalized_headers(NSD
         }
     }
     return fixed ? [fixed copy] : headers;
+}
+
+/* What a store request carries: a plist, or JSON at confirmBuy when iOS's bag says so. AppleMediaServices may have
+ * compressed it already (Content-Encoding: gzip). */
+static NSDictionary *oneios_store_request_body(NSURLRequest *request)
+{
+    static const SEL decompress = NSSelectorFromString(@"ams_decompressedData");
+    NSData *data = request.HTTPBody;
+    if (oneios_data_is_gzip_c(data.bytes, data.length)) {
+        if (![data respondsToSelector:decompress])
+            return nil;
+        id plain = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(data, decompress);
+        data = [plain isKindOfClass:NSData.class] ? static_cast<NSData *>(plain) : nil;
+    }
+    if (data.length == 0)
+        return nil;
+    id parsed = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil]
+                    ?: [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [parsed isKindOfClass:NSDictionary.class] ? static_cast<NSDictionary *>(parsed) : nil;
+}
+
+/* The server that has the account's apps: the one the request goes to already, or the one its cookies name. */
+static NSString *oneios_store_buy_host(NSURLRequest *request)
+{
+    NSString *host = request.URL.host;
+    if ([host hasSuffix:@"-buy.itunes.apple.com"])
+        return host;
+    const int pod = oneios_store_pod_c([request valueForHTTPHeaderField:@"Cookie"].UTF8String);
+    return pod ? [NSString stringWithFormat:@"p%d-buy.itunes.apple.com", pod] : @"buy.itunes.apple.com";
+}
+
+/* The store GUID AppleMediaServices names in this process (OneiOSStoreGuid.mm). */
+static NSString *oneios_store_device_guid(void)
+{
+    static const SEL selector = NSSelectorFromString(@"deviceGUID");
+    Class device = objc_getClass("AMSDevice");
+    if (![device respondsToSelector:selector])
+        return nil;
+    id guid = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(device, selector);
+    return [guid isKindOfClass:NSString.class] ? static_cast<NSString *>(guid) : nil;
 }
 
 static NSDictionary *oneios_store_context_for_request(NSURLRequest *request, NSDictionary *body, NSString *userAgent)
@@ -1175,6 +1228,7 @@ static NSDictionary *oneios_store_fetch_volume_download(NSDictionary *context, N
             if (![key isKindOfClass:NSString.class])
                 continue;
             if (oneios_store_name_equals_case_insensitive_c(key.UTF8String, "Content-Length") ||
+                oneios_store_name_equals_case_insensitive_c(key.UTF8String, "Content-Encoding") ||
                 oneios_store_name_equals_case_insensitive_c(key.UTF8String, "X-Apple-ActionSignature") ||
                 oneios_store_name_equals_case_insensitive_c(key.UTF8String, "Host")) {
                 continue;
@@ -1190,7 +1244,9 @@ static NSDictionary *oneios_store_fetch_volume_download(NSDictionary *context, N
     [request setValue:userAgent forHTTPHeaderField:@"User-Agent"];
 
     NSHTTPURLResponse *response = nil;
-    NSData *data = oneios_store_http_sync(request, 16.0, &response, NULL);
+    NSError *failure = nil;
+    NSData *data = oneios_store_http_sync(request, 16.0, &response, &failure);
+    oneios_signin_note_answer(@"store download", response, data, failure);
     if (!response || response.statusCode != 200 || data.length == 0)
         return nil;
 
@@ -1456,6 +1512,27 @@ static void oneios_ssv_sign_data_completion(id self, SEL selector, id data,
     });
 }
 
+/* What a purchase or a download carries is written down: only whether each part is there, never its value. */
+static void oneios_store_note_sent(NSString *what, NSURLRequest *request, NSString *guid)
+{
+    oneios_signin_note([NSString
+        stringWithFormat:@"%@: sent to %@ (token %d, account %d, cookies %d, store machine %d, GUID %d)", what,
+                         request.URL.path, [request valueForHTTPHeaderField:@"X-Token"].length > 0,
+                         [request valueForHTTPHeaderField:@"X-Dsid"].length > 0,
+                         [request valueForHTTPHeaderField:@"Cookie"].length > 0,
+                         [request valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0, guid.length > 0]);
+}
+
+/* An app's purchase goes to the address Configurator uses (ipatool). */
+static void oneios_store_prepare_purchase(NSMutableURLRequest *request, NSDictionary *body)
+{
+    NSString *address = request.URL.absoluteString;
+    if (body && !body[@"offerName"] && [address containsString:@"/MZBuy.woa/wa/buyProduct"])
+        request.URL = [NSURL URLWithString:[address stringByReplacingOccurrencesOfString:@"/MZBuy.woa/"
+                                                                              withString:@"/MZFinance.woa/"]];
+    oneios_store_note_sent(@"store purchase", request, [body[@"guid"] description]);
+}
+
 /* --- One consistent store User-Agent, with the opt-in STDRDL download rewrite --- */
 static id oneios_maybe_rewrite_store_request(id request)
 {
@@ -1470,23 +1547,22 @@ static id oneios_maybe_rewrite_store_request(id request)
     BOOL wantsUserAgent = isBuy ||
                           [host isEqualToString:@"pd.itunes.apple.com"] ||
                           [host isEqualToString:@"entitlements.itunes.apple.com"] ||
+                          [host isEqualToString:@"ts.itunes.apple.com"] ||
                           ([host isEqualToString:@"auth.itunes.apple.com"] && [path hasPrefix:@"/auth/v1/native"]);
-    if (!wantsUserAgent)
+    BOOL isConfirmBuy = [host isEqualToString:@"buylite.itunes.apple.com"] &&
+                        oneios_store_is_confirm_buy_c(path.UTF8String);
+    if ((!wantsUserAgent && !isConfirmBuy) || oneios_store_is_account_wizard_c(path.UTF8String))
         return request;
     NSString *userAgent = oneios_store_user_agent();
 
-    NSDictionary *body = nil;
-    if (originalRequest.HTTPBody.length > 0) {
-        id parsed = [NSPropertyListSerialization propertyListWithData:originalRequest.HTTPBody
-                                                              options:0
-                                                               format:NULL
-                                                                error:nil];
-        if ([parsed isKindOfClass:NSDictionary.class])
-            body = static_cast<NSDictionary *>(parsed);
-    }
+    NSDictionary *body = oneios_store_request_body(originalRequest);
     NSString *adamId = body ? [body[@"salableAdamId"] description] : nil;
-    NSString *guid = body ? [body[@"guid"] description] : nil;
+    NSString *guid = body ? [body[@"guid"] description] ?: oneios_store_device_guid() : nil;
     NSString *pricingParameters = body ? [body[@"pricingParameters"] description] : nil;
+    if (isConfirmBuy && !body)
+        oneios_signin_note([NSString stringWithFormat:@"store purchase: confirmBuy not understood (%@, %lu bytes)",
+                                                      [originalRequest valueForHTTPHeaderField:@"Content-Type"],
+                                                      static_cast<unsigned long>(originalRequest.HTTPBody.length)]);
 
     /* Opt-in (ONEIOS_STORE_DOWNLOAD=1): STDRDL buyProduct -> volumeStoreDownloadProduct without
      * the unprovisioned fairplayd.H2 kbsync, appExtVrsId forwarded as externalVersionId. */
@@ -1496,10 +1572,10 @@ static id oneios_maybe_rewrite_store_request(id request)
         NSString *externalVersionId = oneios_store_clean_external_version(body[@"appExtVrsId"]);
         NSString *query = originalRequest.URL.query.length
                               ? [NSString stringWithFormat:@"?%@", originalRequest.URL.query]
-                              : @"";
+                              : [NSString stringWithFormat:@"?guid=%@", guid];
         NSString *urlString = [NSString
             stringWithFormat:@"https://%@/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct%@",
-                             host ?: @"p11-buy.itunes.apple.com", query];
+                             oneios_store_buy_host(originalRequest), query];
         NSMutableDictionary *newBody = [NSMutableDictionary
             dictionaryWithDictionary:@{ @"salableAdamId" : adamId, @"guid" : guid, @"creditDisplay" : @"" }];
         if (externalVersionId.length > 0)
@@ -1515,24 +1591,38 @@ static id oneios_maybe_rewrite_store_request(id request)
             rewritten.URL = [NSURL URLWithString:urlString];
             rewritten.HTTPBody = newBodyData;
             [rewritten setValue:nil forHTTPHeaderField:@"X-Apple-ActionSignature"];
+            [rewritten setValue:nil forHTTPHeaderField:@"Content-Encoding"];
+            [rewritten setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
             [rewritten setValue:[NSString stringWithFormat:@"%lu", static_cast<unsigned long>(newBodyData.length)]
                   forHTTPHeaderField:@"Content-Length"];
             [rewritten setValue:userAgent forHTTPHeaderField:@"User-Agent"];
-            objc_setAssociatedObject(rewritten, &oneios_store_context_key,
-                                     oneios_store_context_for_request(rewritten, body, userAgent),
+            NSMutableDictionary *context = [oneios_store_context_for_request(rewritten, body, userAgent) mutableCopy];
+            context[@"guid"] = guid;
+            objc_setAssociatedObject(rewritten, &oneios_store_context_key, [context copy],
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             os_log(OS_LOG_DEFAULT,
                    "OneiOSAppleID: rewrote STDRDL buyProduct -> volumeStoreDownloadProduct adamId=%{public}@ "
                    "extVrsId=%{public}@",
                    adamId, externalVersionId ?: @"(auto)");
+            oneios_store_note_sent(@"store download", rewritten, guid);
             return rewritten;
         }
     }
+    if (isConfirmBuy)
+        return request;
 
     NSMutableURLRequest *rewritten = [request isKindOfClass:NSMutableURLRequest.class]
                                        ? static_cast<NSMutableURLRequest *>(request)
                                        : [originalRequest mutableCopy];
     [rewritten setValue:userAgent forHTTPHeaderField:@"User-Agent"];
+    if (oneios_store_is_auth_native_c(originalRequest.HTTPMethod.UTF8String, host.UTF8String, path.UTF8String)) {
+        [rewritten setValue:nil forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+        oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent as Configurator (store machine %d, store GUID %d)",
+                                                      [rewritten valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0,
+                                                      oneios_store_guid_known()]);
+    }
+    if ([path containsString:@"buyProduct"])
+        oneios_store_prepare_purchase(rewritten, body);
     if (oneios_store_download_enabled() && body &&
         ([path containsString:@"buyProduct"] || [path containsString:@"volumeStoreDownloadProduct"])) {
         objc_setAssociatedObject(rewritten, &oneios_store_context_key,
@@ -1584,7 +1674,28 @@ static id oneios_ams_data_task(id self, SEL selector, id request)
     return task;
 }
 
-/* --- Storefront suffix normalization (,32 -> ,29) --- */
+/* iOS 27.3 (24C69) makes every AMS task here: the three methods above end in this one, and the request promises, which
+ * the store sign-in uses, call only this one. A request that was already rewritten above stays as it is. */
+static void oneios_ams_create_data_task(id self, SEL selector, id request, unsigned long long signpostID, id activity,
+                                        id creationHandler, id completionHandler)
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, unsigned long long, id, id, id)>(
+        oneios_original_ams_create_data_task);
+    if (oneios_store_signin_refuse(request, completionHandler))
+        return;
+    id rewritten = oneios_maybe_rewrite_store_request(request);
+    /* The task only exists later, in this handler. It gets what the purchase was for, which the answer needs. */
+    void (^created)(id, void *) = creationHandler;
+    void (^attach)(id, void *) = ^(id task, void *rest) {
+        oneios_store_attach_context(task, rewritten);
+        if (created)
+            created(task, rest);
+    };
+    original(self, selector, rewritten, signpostID, activity, attach,
+             oneios_store_signin_completion(self, rewritten, completionHandler));
+}
+
+/* --- Storefront suffix normalization (,13, ,32 and ,34 -> ,29) --- */
 static void oneios_ac_set_storefront(id self, SEL selector, id storefront)
 {
     auto original = reinterpret_cast<void (*)(id, SEL, id)>(oneios_original_ac_set_storefront);
@@ -1639,18 +1750,13 @@ static double oneios_reverse_push_sampling_percentage(id self, SEL selector, id 
     return 0.0;
 }
 
-static void oneios_set_reverse_push_type(id self, SEL selector, long long type)
-{
-    (void)type;
-    auto original = reinterpret_cast<void (*)(id, SEL, long long)>(oneios_original_set_reverse_push_type);
-    original(self, selector, 0);
-}
-
+/* 1 is "disabled by caller" to -[AMSURLSession shouldEnableReversePushForTask:]'s switch (iOS 27.3, 24C69). 0 only means
+ * that the caller did not say, and the sampling then turned it on. */
 static long long oneios_reverse_push_type(id self, SEL selector)
 {
     (void)self;
     (void)selector;
-    return 0;
+    return 1;
 }
 
 /* --- Store download path (AMSURLProtocolHandler), gated behind ONEIOS_STORE_DOWNLOAD=1 --- */
@@ -1666,13 +1772,10 @@ static int oneios_store_status_is_zero(NSDictionary *dictionary)
     return 0;
 }
 
-static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id taskObject,
-                                       NSError *__autoreleasing *error)
+/* What iOS gets for a purchase or a download the store answered with `decoded`: that, or the download it leads to. */
+static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
 {
-    auto original = reinterpret_cast<id (*)(id, SEL, id, id, NSError *__autoreleasing *)>(
-        oneios_original_store_protocol_decode);
-    id decoded = original(self, selector, mutableData, taskObject, error);
-    if (!decoded || (error && *error != nil) || !oneios_store_download_enabled())
+    if (!oneios_store_download_enabled())
         return decoded;
 
     NSURLSessionTask *task =
@@ -1682,7 +1785,7 @@ static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id
     NSHTTPURLResponse *response = [task.response isKindOfClass:NSHTTPURLResponse.class]
                                       ? static_cast<NSHTTPURLResponse *>(task.response)
                                       : nil;
-    if (!response || response.statusCode != 200 || ![decoded isKindOfClass:NSDictionary.class])
+    if (!response)
         return decoded;
 
     NSString *host = response.URL.host;
@@ -1691,28 +1794,17 @@ static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id
     BOOL isVolumeDownload = [path containsString:@"volumeStoreDownloadProduct"];
     if ((!isBuyProduct && !isVolumeDownload) || !oneios_store_host_is_itunes_c(host.UTF8String))
         return decoded;
+    oneios_signin_note_answer(isBuyProduct ? @"store purchase" : @"store download", response, mutableData, nil);
+    if (response.statusCode != 200 || ![decoded isKindOfClass:NSDictionary.class])
+        return decoded;
     NSDictionary *dictionary = static_cast<NSDictionary *>(decoded);
 
     NSURLRequest *currentRequest = task.currentRequest ?: task.originalRequest;
-    os_log(OS_LOG_DEFAULT,
-           "OneiOSAppleID: decode path=%{public}@ status=%{public}@ failureType=%{public}@ songs=%lu", path ?: @"?",
-           dictionary[@"status"] ?: @"nil", dictionary[@"failureType"] ?: @"nil",
-           static_cast<unsigned long>([dictionary[@"songList"] isKindOfClass:NSArray.class]
-                                          ? static_cast<NSArray *>(dictionary[@"songList"]).count
-                                          : 0));
 
     NSDictionary *context = objc_getAssociatedObject(task, &oneios_store_context_key);
     if (!context && currentRequest) {
-        NSDictionary *body = nil;
-        if (currentRequest.HTTPBody.length > 0) {
-            id parsed = [NSPropertyListSerialization propertyListWithData:currentRequest.HTTPBody
-                                                                  options:0
-                                                                   format:NULL
-                                                                    error:nil];
-            if ([parsed isKindOfClass:NSDictionary.class])
-                body = static_cast<NSDictionary *>(parsed);
-        }
-        context = oneios_store_context_for_request(currentRequest, body, oneios_store_user_agent());
+        context = oneios_store_context_for_request(currentRequest, oneios_store_request_body(currentRequest),
+                                                   oneios_store_user_agent());
     }
     if (!context)
         return decoded;
@@ -1825,6 +1917,30 @@ static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id
     return decoded;
 }
 
+static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id taskObject,
+                                       NSError *__autoreleasing *error)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL, id, id, NSError *__autoreleasing *)>(
+        oneios_original_store_protocol_decode);
+    id decoded = original(self, selector, mutableData, taskObject, error);
+    return !decoded || (error && *error != nil) ? decoded : oneios_store_finish_answer(decoded, mutableData, taskObject);
+}
+
+/* iOS 27.3 (24C69) reads every answer here; the method above is for handlers that replace it. */
+static void oneios_store_protocol_decode_async(id self, SEL selector, id mutableData, id taskObject,
+                                               void (^completion)(id decoded, NSError *error))
+{
+    auto original =
+        reinterpret_cast<void (*)(id, SEL, id, id, id)>(oneios_original_store_protocol_decode_async);
+    if (!completion) {
+        original(self, selector, mutableData, taskObject, nil);
+        return;
+    }
+    original(self, selector, mutableData, taskObject, ^(id decoded, NSError *error) {
+        completion(!decoded || error ? decoded : oneios_store_finish_answer(decoded, mutableData, taskObject), error);
+    });
+}
+
 // One hook of an activator, tried whatever the others did. A selector whose ABI this build does not have must
 // not keep the remaining hooks of the same activator from being installed: iOS 27.2.1 (24B156) changed three of
 // them, and the old chain (the next hook only when the previous one succeeded) left the rest unhooked after the
@@ -1874,6 +1990,7 @@ BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **err
     static const char *const kDataTaskArgs[] = {"@", ":", "@"};
     static const char *const kDataTaskCompletionArgs[] = {"@", ":", "@", "@"};
     static const char *const kDataTaskSignpostArgs[] = {"@", ":", "@", "INT", "@"};
+    static const char *const kCreateTaskArgs[] = {"@", ":", "@", "INT", "@", "@", "@"};
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
     NSError *first = nil;
@@ -1891,6 +2008,12 @@ BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **err
                     sizeof(kDataTaskArgs) / sizeof(kDataTaskArgs[0]), reinterpret_cast<IMP>(oneios_ams_data_task),
                     &oneios_original_ams_data_task, &oneios_ams_data_task_hooked,
                     @"-[AMSURLSession dataTaskWithRequest:]");
+    oneios_try_hook(&ok, &first, amsURLSession,
+                    "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:"
+                    "requestCompletionHandler:",
+                    "v", kCreateTaskArgs, sizeof(kCreateTaskArgs) / sizeof(kCreateTaskArgs[0]),
+                    reinterpret_cast<IMP>(oneios_ams_create_data_task), &oneios_original_ams_create_data_task,
+                    &oneios_ams_create_data_task_hooked, @"-[AMSURLSession createDataTaskWithRequest:signpostID:...]");
     os_unfair_lock_unlock(&oneios_appleid_lock);
     if (!ok && error)
         *error = first;
@@ -1950,35 +2073,24 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
      * argument: (Class self, SEL _cmd, id task). The 2-argument getter table made it "Unexpected ABI" on
      * iOS 27.2.1 (24B156), where the method really carries three arguments. */
     static const char *const kTaskArgs[] = {"@", ":", "@"};
-    static const char *const kSetterTypeArgs[] = {"@", ":", "INT"};
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
     NSError *first = nil;
-    if (purchaseProtocolHandler && !oneios_reverse_push_sampling_percentage_hooked) {
-        Class meta = object_getClass(purchaseProtocolHandler);
-        Method samplingMethod = class_getInstanceMethod(meta, sel_registerName("reversePushSamplingPercentageForTask:"));
-        char *retType = samplingMethod ? method_copyReturnType(samplingMethod) : NULL;
-        BOOL returnsObject = retType && retType[0] == '@';
-        free(retType);
-        if (returnsObject) {
-            // iPadOS 27.0.1 (24A446) returns an object ("@24@0:8@16") rather than double; keep native and rely on
-            // setReversePushType:/reversePushType below.
-            oneios_reverse_push_sampling_percentage_hooked = YES;
-        } else {
-            oneios_try_hook(&ok, &first, meta, "reversePushSamplingPercentageForTask:", "d", kTaskArgs,
-                            sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
-                            reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
-                            &oneios_original_reverse_push_sampling_percentage,
-                            &oneios_reverse_push_sampling_percentage_hooked,
-                            @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]");
-        }
+    /* iOS 27.3 (24C69) returns a promise here instead of a number; the type below is enough there. */
+    Method sampling = purchaseProtocolHandler
+                          ? class_getClassMethod(purchaseProtocolHandler, NSSelectorFromString(@"reversePushSamplingPercentageForTask:"))
+                          : NULL;
+    const char *samplingTypes = sampling ? method_getTypeEncoding(sampling) : NULL;
+    if (samplingTypes && samplingTypes[0] == 'd') {
+        oneios_try_hook(&ok, &first, object_getClass(purchaseProtocolHandler),
+                        "reversePushSamplingPercentageForTask:", "d", kTaskArgs,
+                        sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
+                        reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
+                        &oneios_original_reverse_push_sampling_percentage,
+                        &oneios_reverse_push_sampling_percentage_hooked,
+                        @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]");
     }
     if (urlRequestProperties) {
-        oneios_try_hook(&ok, &first, urlRequestProperties, "setReversePushType:", "v", kSetterTypeArgs,
-                        sizeof(kSetterTypeArgs) / sizeof(kSetterTypeArgs[0]),
-                        reinterpret_cast<IMP>(oneios_set_reverse_push_type),
-                        &oneios_original_set_reverse_push_type, &oneios_set_reverse_push_type_hooked,
-                        @"-[AMSURLRequestProperties setReversePushType:]");
         oneios_try_hook(&ok, &first, urlRequestProperties, "reversePushType", "q", kGetterArgs,
                         sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
                         reinterpret_cast<IMP>(oneios_reverse_push_type), &oneios_original_reverse_push_type,
@@ -1998,13 +2110,22 @@ BOOL oneios_appleid_activate_store_download(Class amsURLProtocolHandler, NSError
     if (!amsURLProtocolHandler)
         return YES;
     static const char *const kDecodeArgs[] = {"@", ":", "@", "@", "^@"};
+    static const char *const kDecodeAsyncArgs[] = {"@", ":", "@", "@", "@"};
     os_unfair_lock_lock(&oneios_appleid_lock);
-    BOOL ok = oneios_replace_method(amsURLProtocolHandler, "decodeMutableData:task:error:", "@", kDecodeArgs,
-                                    sizeof(kDecodeArgs) / sizeof(kDecodeArgs[0]),
-                                    reinterpret_cast<IMP>(oneios_store_protocol_decode),
-                                    &oneios_original_store_protocol_decode, &oneios_store_protocol_decode_hooked,
-                                    @"-[AMSURLProtocolHandler decodeMutableData:task:error:]", error);
+    BOOL ok = YES;
+    NSError *first = nil;
+    oneios_try_hook(&ok, &first, amsURLProtocolHandler, "decodeMutableData:task:error:", "@", kDecodeArgs,
+                    sizeof(kDecodeArgs) / sizeof(kDecodeArgs[0]), reinterpret_cast<IMP>(oneios_store_protocol_decode),
+                    &oneios_original_store_protocol_decode, &oneios_store_protocol_decode_hooked,
+                    @"-[AMSURLProtocolHandler decodeMutableData:task:error:]");
+    oneios_try_hook(&ok, &first, amsURLProtocolHandler, "decodeMutableData:task:completionHandler:", "v",
+                    kDecodeAsyncArgs, sizeof(kDecodeAsyncArgs) / sizeof(kDecodeAsyncArgs[0]),
+                    reinterpret_cast<IMP>(oneios_store_protocol_decode_async),
+                    &oneios_original_store_protocol_decode_async, &oneios_store_protocol_decode_async_hooked,
+                    @"-[AMSURLProtocolHandler decodeMutableData:task:completionHandler:]");
     os_unfair_lock_unlock(&oneios_appleid_lock);
+    if (!ok && error)
+        *error = first;
     return ok;
 }
 
@@ -2034,27 +2155,29 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_ams_data_task_signpost = NULL;
     oneios_original_ams_data_task_completion = NULL;
     oneios_original_ams_data_task = NULL;
+    oneios_original_ams_create_data_task = NULL;
     oneios_original_ac_set_storefront = NULL;
     oneios_original_ac_set_storefront_media_type = NULL;
     oneios_original_http_value_for_header_field = NULL;
     oneios_original_http_all_header_fields = NULL;
     oneios_original_reverse_push_sampling_percentage = NULL;
-    oneios_original_set_reverse_push_type = NULL;
     oneios_original_reverse_push_type = NULL;
     oneios_original_store_protocol_decode = NULL;
+    oneios_original_store_protocol_decode_async = NULL;
     oneios_ssv_signature_with_data_hooked = NO;
     oneios_ssv_sign_data_completion_hooked = NO;
     oneios_ams_data_task_signpost_hooked = NO;
     oneios_ams_data_task_completion_hooked = NO;
     oneios_ams_data_task_hooked = NO;
+    oneios_ams_create_data_task_hooked = NO;
     oneios_ac_set_storefront_hooked = NO;
     oneios_ac_set_storefront_media_type_hooked = NO;
     oneios_http_value_for_header_field_hooked = NO;
     oneios_http_all_header_fields_hooked = NO;
     oneios_reverse_push_sampling_percentage_hooked = NO;
-    oneios_set_reverse_push_type_hooked = NO;
     oneios_reverse_push_type_hooked = NO;
     oneios_store_protocol_decode_hooked = NO;
+    oneios_store_protocol_decode_async_hooked = NO;
     os_unfair_lock_lock(&oneios_store_compat_cache_lock);
     oneios_store_compat_cache = nil;
     os_unfair_lock_unlock(&oneios_store_compat_cache_lock);
@@ -2139,7 +2262,7 @@ __attribute__((used)) static const struct {
  * ============================================================================ */
 
 static pthread_mutex_t oneios_ani_cb_mu = PTHREAD_MUTEX_INITIALIZER;
-static oneios_backoff_state_t oneios_ani_cb = {0u, 0LL};
+static oneios_provider_backoffs_t oneios_ani_cb;
 static __thread int oneios_in_anisette_fetch = 0;
 
 static BOOL oneios_is_main_thread(void)
@@ -2225,27 +2348,24 @@ static void oneios_configure_loopback_socket(int fd, int connect_ms, int io_ms)
  * Never touches NSURLSession / dispatch_semaphore_wait (so no trap=-36 / 0x8BADF00D main-thread
  * stalls), and uses blocking sockets + TCP_CONNECTIONTIMEOUT + SO_SNDTIMEO/SO_RCVTIMEO with ZERO
  * poll()/select() syscalls, because strict iOS Autobox profiles (akd denies SYS_poll=230) would
- * otherwise kill the request. The whole exchange is bounded by `total_ms` (250 ms on the main
+ * otherwise kill the request. Both attempts share one monotonic deadline (250 ms on the main
  * thread, see rw_sync_http_loopback_timeout_ms).
  */
 static NSData *oneios_loopback_http_request(uint16_t port, const char *path, NSString *method,
                                             NSDictionary<NSString *, NSString *> *hdrs, NSData *reqBody, int connect_ms,
-                                            int total_ms, size_t max_body, long *status_out, int *connect_err_out)
+                                            int64_t deadline_ms, size_t max_body, long *status_out, int *connect_err_out)
 {
     if (status_out)
         *status_out = 0;
     if (connect_err_out)
         *connect_err_out = 0;
-    if (port == 0u || path == NULL || path[0] != '/' || total_ms <= 0 || max_body == 0u)
+    int64_t remaining_ms = deadline_ms - oneios_monotonic_ms();
+    if (port == 0u || path == NULL || path[0] != '/' || remaining_ms <= 0 || max_body == 0u)
         return nil;
-    int64_t deadline_ms = oneios_monotonic_ms() + (int64_t)total_ms;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        if (connect_err_out)
-            *connect_err_out = errno;
+    if (fd < 0)
         return nil;
-    }
-    oneios_configure_loopback_socket(fd, connect_ms > 0 ? connect_ms : 100, total_ms);
+    oneios_configure_loopback_socket(fd, connect_ms > 0 ? connect_ms : 100, (int)remaining_ms);
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_len = sizeof(sa);
@@ -2407,7 +2527,7 @@ static NSData *oneios_loopback_http_request(uint16_t port, const char *path, NSS
  * ONEIOS_ANISETTE_ALLOW_REMOTE=1 is set, and then only off the main thread, via a bounded
  * NSURLSession sync (never on the main thread, to avoid the watchdog).
  */
-static NSDictionary *oneios_provider_get_json(NSString *urlStr)
+static NSDictionary *oneios_provider_get_json(NSString *urlStr, oneios_provider_endpoint_t endpoint)
 {
     if (urlStr == nil)
         return nil;
@@ -2415,7 +2535,7 @@ static NSDictionary *oneios_provider_get_json(NSString *urlStr)
         return nil;
     int64_t now_ms = oneios_monotonic_ms();
     pthread_mutex_lock(&oneios_ani_cb_mu);
-    BOOL cbOpen = oneios_backoff_is_open(&oneios_ani_cb, now_ms) ? YES : NO;
+    BOOL cbOpen = oneios_backoff_is_open(&oneios_ani_cb, endpoint, now_ms) ? YES : NO;
     pthread_mutex_unlock(&oneios_ani_cb_mu);
     if (cbOpen)
         return nil;
@@ -2434,17 +2554,19 @@ static NSDictionary *oneios_provider_get_json(NSString *urlStr)
         char path[512] = "";
         uint16_t port = 0u;
         if (oneios_anisette_parse_http_endpoint(urlc, host, sizeof(host), &port, path, sizeof(path))) {
-            int64_t total_ms = rw_sync_http_loopback_timeout_ms(12, is_main);
+            int64_t deadline_ms = oneios_monotonic_ms() + rw_sync_http_loopback_timeout_ms(12, is_main);
             int conn_ms = is_main ? 80 : 1000;
-            for (int attempt = 0;; attempt++) {
-                status = 0;
-                respData = oneios_loopback_http_request(port, path, @"GET",
-                                                        @{@"User-Agent": @"OneiOSAnisette/1.0",
-                                                          @"Accept": @"application/json"},
-                                                        nil, conn_ms, (int)total_ms, 65536u, &status, NULL);
-                if (is_main || !oneios_anisette_should_retry_connect(true, status, attempt))
-                    break;
-                usleep(100000);
+            auto request = [&](int *connect_error) {
+                return oneios_loopback_http_request(port, path, @"GET",
+                                                    @{@"User-Agent": @"OneiOSAnisette/1.0",
+                                                      @"Accept": @"application/json"},
+                                                    nil, conn_ms, deadline_ms, 65536u, &status, connect_error);
+            };
+            int connect_error = 0;
+            respData = request(&connect_error);
+            if (oneios_anisette_should_retry_connect(is_main, connect_error, deadline_ms - oneios_monotonic_ms())) {
+                usleep(ONEIOS_CONNECT_RETRY_MS * 1000);
+                respData = request(NULL);
             }
         }
     } else {
@@ -2483,19 +2605,42 @@ static NSDictionary *oneios_provider_get_json(NSString *urlStr)
     }
     oneios_in_anisette_fetch--;
 
-    if (status == 0 || status == 503) {
-        pthread_mutex_lock(&oneios_ani_cb_mu);
-        (void)oneios_backoff_record_failure(&oneios_ani_cb, oneios_monotonic_ms(), 2000LL, 16000LL);
-        pthread_mutex_unlock(&oneios_ani_cb_mu);
-        return nil;
-    }
     pthread_mutex_lock(&oneios_ani_cb_mu);
-    oneios_backoff_record_success(&oneios_ani_cb);
+    oneios_backoff_record_result(&oneios_ani_cb, endpoint, status, oneios_monotonic_ms());
     pthread_mutex_unlock(&oneios_ani_cb_mu);
     if (status != 200 || respData == nil)
         return nil;
     id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
     return [parsed isKindOfClass:[NSDictionary class]] ? (NSDictionary *)parsed : nil;
+}
+
+/* UniXNU/AppleAuthStore #10 (6721554, MIT). Keep the two device fields together.
+ * Never cache a one-time header or export a private provider key. Reuse the normal
+ * provider lookup so the AuthKit delegate does no I/O on its completion queue. */
+static os_unfair_lock oneios_web_identity_lock = OS_UNFAIR_LOCK_INIT;
+static NSDictionary<NSString *, NSString *> *oneios_web_identity;
+static int64_t oneios_web_identity_until;
+
+static BOOL oneios_web_field(NSString *value)
+{
+    return [value isKindOfClass:[NSString class]] &&
+           oneios_icloud_field_c(value.UTF8String, [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+}
+
+static void oneios_remember_web_identity(NSDictionary *provider)
+{
+    NSString *client = provider[@"X-Redwood-GSA-Client-Info"];
+    NSString *device = provider[@"X-Redwood-GSA-Device-Id"];
+    NSDictionary *fields = nil;
+    if (oneios_web_field(client) && oneios_web_field(device)) {
+        fields = @{@"X-MMe-Client-Info": client, @"X-Mme-Device-Id": device,
+                   @"X-Apple-I-Provisioning-Device-Id": device};
+    }
+    int64_t until = oneios_monotonic_ms() + 30000;
+    os_unfair_lock_lock(&oneios_web_identity_lock);
+    oneios_web_identity = fields;
+    oneios_web_identity_until = until;
+    os_unfair_lock_unlock(&oneios_web_identity_lock);
 }
 
 /* Type-1 GrandSlam Anisette headers from the provider (X-Apple-I-MD*, ...). */
@@ -2504,13 +2649,14 @@ static NSDictionary *oneios_fetch_anisette_headers(void)
     NSString *base = oneios_anisette_base_url();
     if (base == nil)
         return nil;
-    NSDictionary *dict = oneios_provider_get_json([base stringByAppendingString:@"/"]);
-    if (dict == nil)
-        return nil;
+    NSDictionary *dict = oneios_provider_get_json([base stringByAppendingString:@"/"], ONEIOS_PROVIDER_ACCOUNT);
     id otp = dict[@"X-Apple-I-MD"];
     id mid = dict[@"X-Apple-I-MD-M"];
-    if (![otp isKindOfClass:[NSString class]] || [(NSString *)otp length] == 0 ||
-        ![mid isKindOfClass:[NSString class]] || [(NSString *)mid length] == 0)
+    BOOL valid = [otp isKindOfClass:[NSString class]] && [(NSString *)otp length] > 0 &&
+                 [mid isKindOfClass:[NSString class]] && [(NSString *)mid length] > 0;
+    if (oneios_active_signin_compat)
+        oneios_remember_web_identity(valid ? dict : nil);
+    if (!valid)
         return nil;
     NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:12];
     static NSString *const kCopyKeys[] = {@"X-Apple-I-MD",      @"X-Apple-I-MD-M",     @"X-Apple-I-MD-RINFO",
@@ -2535,7 +2681,7 @@ static NSDictionary *oneios_fetch_store_amd_headers(void)
     NSString *amd = oneios_amd_url();
     if (amd == nil)
         return oneios_fetch_anisette_headers();
-    NSDictionary *dict = oneios_provider_get_json(amd);
+    NSDictionary *dict = oneios_provider_get_json(amd, ONEIOS_PROVIDER_STORE);
     if (dict == nil)
         return nil;
     id otp = dict[@"X-Apple-AMD"];
@@ -2546,8 +2692,15 @@ static NSDictionary *oneios_fetch_store_amd_headers(void)
     return @{@"X-Apple-AMD": otp, @"X-Apple-AMD-M": mid};
 }
 
-typedef id (*oneios_msg_id_t)(id, SEL);
-typedef id (*oneios_msg_id1_t)(id, SEL, id);
+/*
+ * ARC-safe objc_msgSend wrappers for dynamically looked-up AuthKit classes (+alloc / -init /
+ * -initWithDictionary:). Plain `id (*)(id, SEL)` casts lie to ARC: alloc/init return a +1 retained
+ * object and init consumes its receiver, so omitting NS_RETURNS_RETAINED / ns_consumed leaks or
+ * over-releases under -fobjc-arc.
+ */
+typedef NS_RETURNS_RETAINED id (*oneios_msg_alloc_t)(id, SEL);
+typedef NS_RETURNS_RETAINED id (*oneios_msg_init_t)(__attribute__((ns_consumed)) id, SEL);
+typedef NS_RETURNS_RETAINED id (*oneios_msg_init1_t)(__attribute__((ns_consumed)) id, SEL, id);
 
 static id oneios_build_ak_anisette_data(NSDictionary *hdrs)
 {
@@ -2556,8 +2709,8 @@ static id oneios_build_ak_anisette_data(NSDictionary *hdrs)
     Class cls = objc_getClass("AKAnisetteData");
     if (cls == Nil)
         return nil;
-    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
-    id data = allocObj != nil ? ((oneios_msg_id_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+    id allocObj = ((oneios_msg_alloc_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id data = allocObj != nil ? ((oneios_msg_init_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
     if (data == nil)
         return nil;
     NSString *mid = hdrs[@"X-Apple-I-MD-M"];
@@ -2587,9 +2740,9 @@ static id oneios_build_ak_attestation_data(NSDictionary *hdrs)
     }
     if (attDict[@"X-Apple-I-MD"] == nil || attDict[@"X-Apple-I-MD-M"] == nil)
         return nil;
-    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id allocObj = ((oneios_msg_alloc_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
     return allocObj != nil
-               ? ((oneios_msg_id1_t)objc_msgSend)(allocObj, sel_registerName("initWithDictionary:"), attDict)
+               ? ((oneios_msg_init1_t)objc_msgSend)(allocObj, sel_registerName("initWithDictionary:"), attDict)
                : nil;
 }
 
@@ -2601,8 +2754,8 @@ static id oneios_build_ak_baa_attestation_data(NSDictionary *hdrs)
     Class cls = objc_getClass("AKBAAAttestationData");
     if (cls == Nil)
         return nil;
-    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
-    id baa = allocObj != nil ? ((oneios_msg_id_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+    id allocObj = ((oneios_msg_alloc_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id baa = allocObj != nil ? ((oneios_msg_init_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
     if (baa == nil)
         return nil;
     SEL updSel = sel_registerName("updateFromAnisetteData:");
@@ -2623,6 +2776,50 @@ static id oneios_build_ak_baa_attestation_data(NSDictionary *hdrs)
     return baa;
 }
 
+/* AKAppleIDServerResourceLoadDelegate signs first. Never treat failure as
+ * success, change the callback queue, or add device fields to a different host. */
+using OneiOSWebSignCompletion = void (^)(BOOL, NSError *);
+static IMP oneios_orig_web_sign;
+static BOOL oneios_web_sign_hooked;
+
+static BOOL oneios_web_target(NSMutableURLRequest *request)
+{
+    if (![request isKindOfClass:[NSMutableURLRequest class]] || !request.URL)
+        return NO;
+    NSURLComponents *url = [NSURLComponents componentsWithURL:request.URL resolvingAgainstBaseURL:YES];
+    NSString *host = url.percentEncodedHost.lowercaseString;
+    return [host isEqualToString:request.URL.host.lowercaseString] &&
+           oneios_icloud_signing_target_c(url.scheme.lowercaseString.UTF8String, host.UTF8String,
+                                           url.port ? url.port.longLongValue : 443,
+                                           url.user != nil || url.password != nil || url.fragment != nil);
+}
+
+static void oneios_web_sign(id self, SEL cmd, NSMutableURLRequest *request, OneiOSWebSignCompletion completion)
+{
+    using Sign = void (*)(id, SEL, NSMutableURLRequest *, OneiOSWebSignCompletion);
+    auto original = reinterpret_cast<Sign>(__atomic_load_n(&oneios_orig_web_sign, __ATOMIC_ACQUIRE));
+    if (!original) {
+        if (completion)
+            completion(NO, oneios_appleid_error(@"Missing AuthKit request signer"));
+        return;
+    }
+    if (!completion || !oneios_web_target(request)) {
+        original(self, cmd, request, completion);
+        return;
+    }
+    original(self, cmd, request, ^(BOOL ok, NSError *error) {
+        if (ok && !error && oneios_web_target(request)) {
+            int64_t now = oneios_monotonic_ms();
+            os_unfair_lock_lock(&oneios_web_identity_lock);
+            NSDictionary *fields = now < oneios_web_identity_until ? oneios_web_identity : nil;
+            os_unfair_lock_unlock(&oneios_web_identity_lock);
+            for (NSString *name in fields)
+                [request setValue:fields[name] forHTTPHeaderField:name];
+        }
+        completion(ok, error);
+    });
+}
+
 /* --- AuthKit provider hooks. All completion-based; the relay runs off the main thread. --- */
 
 static IMP oneios_orig_svc_att_req;
@@ -2633,7 +2830,6 @@ static IMP oneios_orig_nat_fetch;
 static IMP oneios_orig_nat_att_req;
 static IMP oneios_orig_apc_data_comp;
 static IMP oneios_orig_apc_req_comp;
-static IMP oneios_orig_ams_headers_type;
 static BOOL oneios_svc_att_req_hooked;
 static BOOL oneios_svc_iatt_req_hooked;
 static BOOL oneios_svc_att_dev_hooked;
@@ -2642,7 +2838,6 @@ static BOOL oneios_nat_fetch_hooked;
 static BOOL oneios_nat_att_req_hooked;
 static BOOL oneios_apc_data_comp_hooked;
 static BOOL oneios_apc_req_comp_hooked;
-static BOOL oneios_ams_headers_type_hooked;
 
 /* AKAnisetteProvisioningService attestationDataForRequestData:completion: -> AKBAAAttestationData */
 static void oneios_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
@@ -2845,22 +3040,6 @@ static void oneios_apc_req_comp(id self, SEL _cmd, id req, void (^completion)(id
         original(self, _cmd, req, completion);
 }
 
-/*
- * +[AMSAnisette _headersForRequest:account:type:] (store): type==2 gets the X-Apple-AMD* pair from
- * ONEIOS_AMD_URL; other types fall through so buyProduct still receives per-DSID Store V1 headers.
- */
-static id oneios_ams_headers_type(id self, SEL _cmd, id request, id account, NSInteger type)
-{
-    auto original =
-        reinterpret_cast<id (*)(id, SEL, id, id, NSInteger)>(oneios_orig_ams_headers_type);
-    if (type == 2 && oneios_amd_url() != nil && !oneios_is_main_thread()) {
-        NSDictionary *amd = oneios_fetch_store_amd_headers();
-        if (amd[@"X-Apple-AMD"] != nil && amd[@"X-Apple-AMD-M"] != nil)
-            return amd;
-    }
-    return original != NULL ? original(self, _cmd, request, account, type) : nil;
-}
-
 static BOOL oneios_appleid_activate_anisette(NSError **error)
 {
     os_unfair_lock_lock(&oneios_appleid_lock);
@@ -2871,7 +3050,15 @@ static BOOL oneios_appleid_activate_anisette(NSError **error)
     static const char *const kFetchBool[] = {"@", ":", "BOOL", "@"}; /* BOOL + completion block */
     static const char *const kFetchCtx[] = {"@", ":", "@", "BOOL", "@"};
     static const char *const kAttDev[] = {"@", ":", "@", "@", "@"}; /* device + request + completion block */
-    static const char *const kAmsType[] = {"@", ":", "@", "@", "INT"};
+
+    Class delegate = oneios_active_signin_compat ? objc_getClass("AKAppleIDServerResourceLoadDelegate") : Nil;
+    if (delegate) {
+        static const char *const kSignArgs[] = {"@", ":", "@", "@?"};
+        oneios_try_hook(&ok, &first, delegate, "signRequest:withCompletionHandler:", "v", kSignArgs,
+                        sizeof(kSignArgs) / sizeof(kSignArgs[0]), reinterpret_cast<IMP>(oneios_web_sign),
+                        &oneios_orig_web_sign, &oneios_web_sign_hooked,
+                        @"-[AKAppleIDServerResourceLoadDelegate signRequest:withCompletionHandler:]");
+    }
 
     Class svc = objc_getClass("AKAnisetteProvisioningService");
     if (svc) {
@@ -2917,15 +3104,6 @@ static BOOL oneios_appleid_activate_anisette(NSError **error)
                         &oneios_orig_apc_req_comp, &oneios_apc_req_comp_hooked,
                         @"-[AKAnisetteProvisioningController anisetteDataForURLRequest:completion:]");
     }
-
-    Class ams = objc_getClass("AMSAnisette");
-    if (ams) {
-        Class meta = object_getClass(ams);
-        oneios_try_hook(&ok, &first, meta, "_headersForRequest:account:type:", "@", kAmsType,
-                        sizeof(kAmsType) / sizeof(kAmsType[0]), reinterpret_cast<IMP>(oneios_ams_headers_type),
-                        &oneios_orig_ams_headers_type, &oneios_ams_headers_type_hooked,
-                        @"+[AMSAnisette _headersForRequest:account:type:]");
-    }
     os_unfair_lock_unlock(&oneios_appleid_lock);
     if (!ok && error)
         *error = first;
@@ -2956,9 +3134,69 @@ BOOL oneios_signin_anisette_available(void)
     return oneios_anisette_base_url() != nil;
 }
 
+NSDictionary *oneios_signin_provider_response(void)
+{
+    NSString *base = oneios_anisette_base_url();
+    return base ? oneios_provider_get_json([base stringByAppendingString:@"/"], ONEIOS_PROVIDER_ACCOUNT) : nil;
+}
+
 NSDictionary *oneios_signin_anisette_headers(void)
 {
     return oneios_fetch_anisette_headers();
+}
+
+NSDictionary<NSString *, NSString *> *oneios_signin_store_amd_headers(void)
+{
+    return oneios_amd_url() ? oneios_fetch_store_amd_headers() : nil;
+}
+
+NSDictionary *oneios_signin_provider_request(NSString *method, NSString *path, NSData *body, long *status)
+{
+    *status = 0;
+    char host[64] = "", root[512] = "";
+    uint16_t port = 0;
+    const char *base = oneios_anisette_base_url().UTF8String;
+    if (!base || !oneios_anisette_is_loopback_url(base) ||
+        !oneios_anisette_parse_http_endpoint(base, host, sizeof(host), &port, root, sizeof(root)))
+        return nil;
+    const BOOL isMain = oneios_is_main_thread();
+    NSData *json = oneios_loopback_http_request(port, path.UTF8String, method, @{@"Accept": @"application/json"}, body,
+                                                isMain ? 80 : 1000,
+                                                (int)rw_sync_http_loopback_timeout_ms(12, isMain), 65536u, status, NULL);
+    id answer = json.length ? [NSJSONSerialization JSONObjectWithData:json options:0 error:nil] : nil;
+    return [answer isKindOfClass:[NSDictionary class]] ? answer : nil;
+}
+
+NSData *oneios_signin_nac_signature(NSData *body)
+{
+    if (oneios_is_main_thread())
+        return nil;
+    long status = 0;
+    NSData *signature = oneios_loopback_http_request((uint16_t)oneios_sapd_url().port.unsignedShortValue, "/nac/sign",
+                                                     @"POST", @{@"Content-Type": @"application/octet-stream"}, body,
+                                                     250, 20000, 16384u, &status, NULL);
+    return status == 200 ? signature : nil;
+}
+
+NSDictionary<NSString *, NSString *> *oneios_signin_machine(void)
+{
+    long status = 0;
+    NSData *json = oneios_loopback_http_request((uint16_t)oneios_sapd_url().port.unsignedShortValue, "/identity",
+                                                @"GET", nil, nil, 100, 250, 1024u, &status, NULL);
+    if (status != 200 || json.length == 0)
+        return nil;
+    id machine = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+    return [machine isKindOfClass:[NSDictionary class]] ? machine : nil;
+}
+
+void oneios_signin_note(NSString *line)
+{
+    os_log(OS_LOG_DEFAULT, "OneiOSSignIn: %{public}@", line);
+    NSData *body = [line dataUsingEncoding:NSUTF8StringEncoding];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        (void)oneios_loopback_http_request((uint16_t)oneios_sapd_url().port.unsignedShortValue, "/note", @"POST",
+                                           @{@"Content-Type": @"text/plain"}, body, 250, 2000, 256u, NULL, NULL);
+    });
 }
 
 id oneios_signin_build_baa(NSDictionary *hdrs)
@@ -3109,8 +3347,16 @@ extern "C" xpc_connection_t oneios_orig_xpc_create_mach(const char *name, dispat
                                                         uint64_t flags) XPC_RETURNS_RETAINED
     __asm__("_xpc_connection_create_mach_service");
 
-static xpc_connection_t oneios_xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq,
-                                                                  uint64_t flags)
+/*
+ * Must carry XPC_RETURNS_RETAINED (ns_returns_retained) under -fobjc-arc + OS_OBJECT_USE_OBJC=1:
+ * xpc_connection_create_mach_service returns a +1 owned object to every caller in iOS. Without
+ * XPC_RETURNS_RETAINED here, Clang tail-calls objc_autoreleaseReturnValue, scheduling an extra
+ * release on pool drain and crashing AppStore, akd, and Preferences with SIGSEGV or libdispatch
+ * "API MISUSE: Over-release of an object" (#550, #608).
+ */
+static XPC_RETURNS_RETAINED xpc_connection_t oneios_xpc_connection_create_mach_service(const char *name,
+                                                                                       dispatch_queue_t targetq,
+                                                                                       uint64_t flags)
 {
     if (name != NULL && strncmp(name, "com.apple.fairplayd", 19) == 0 &&
         (flags & XPC_CONNECTION_MACH_SERVICE_LISTENER) == 0 && oneios_fp_guard_is_armed()) {
@@ -3136,6 +3382,17 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_appleid_activate_anisette(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
+            error = nil;
+            if (!oneios_gsa_identity_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(gsa-identity): %{public}@", error);
+            error = nil;
+            if (!oneios_icloud_signin_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(icloud-signin): %{public}@", error);
+        }
+        if (oneios_active_anisette || (oneios_active_roles & kOneiOSAppleIDRoleStore)) {
+            error = nil;
+            if (!oneios_store_machine_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-machine): %{public}@", error);
         }
         if (oneios_active_signin_compat) {
             error = nil;
@@ -3169,7 +3426,13 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_appleid_activate_store_user_agent(objc_getClass("AMSURLSession"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
-            /* 3. Storefront normalization (,32 -> ,29): kills the storefront ping-pong
+            error = nil;
+            if (!oneios_store_guid_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-guid): %{public}@", error);
+            error = nil;
+            if (!oneios_store_signin_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-signin): %{public}@", error);
+            /* 3. Storefront normalization (,13, ,32 and ,34 -> ,29): kills the storefront ping-pong
              *    bag-invalidation loop after MZAuth. */
             error = nil;
             if (!oneios_appleid_activate_storefront(objc_getClass("ACAccount"), objc_getClass("NSHTTPURLResponse"),

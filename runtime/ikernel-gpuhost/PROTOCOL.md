@@ -14,6 +14,18 @@ framebuffer and flips it with `IN_FENCE_FD`. Nothing reads, writes or copies a p
 
 ### Automatic profile startup
 
+Before stopping Android, the [switch](../scripts/oneios_switch.sh) checks automatic
+profiles against the reported Mali models and codenames. For other automatic
+profiles it runs `ikernel-gpuhost --check-metal` without scanout or a socket.
+Success requires exit 0 and `gpu-host: hardware Metal ready`.
+
+The switch starts its refusal with `PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED`
+for a known device or a failed probe that names a missing Vulkan requirement.
+It selects the reason before applying OneOS's 400-character limit. Mali refusals
+refer to [OneiOS #549](https://github.com/akshaynexus/OneiOS/issues/549).
+Timeouts, missing libraries, and generic device creation failures still stop the
+switch and keep their own diagnostics. These paths are host-tested only.
+
 With `ONEIOS_REQUIRE_METAL=1`, xnuhost waits for
 `gpu-host: hardware Metal ready on @oneios-ikernel-gpu` before it starts iKernel.
 The GPU host sends that line immediately before the ordinary listening line and
@@ -31,7 +43,7 @@ Sessions without the requirement keep the ordinary listening handshake.
 
 ### Reims and guest connections
 
-[Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
+[Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a)
 has an optional `scanout_written` callback for framebuffer dirty tracking. OneiOS leaves it unset.
 The KMS link still uses the presented surfaces and fences described below.
 
@@ -39,7 +51,7 @@ Reims batches 48-byte `RGFX_CMD_BUFFER_CREATE` records with other lifecycle comm
 The host checks each record's type, size and context before posting any part of the batch.
 A rejected batch blocks the next synchronous pipeline creation while the guest flushes
 pending work. The [wire test](tests/wire.rs) compares each lifecycle command's accepted
-batch size with the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1/guest/kext/src/RgfxSubmitGate.hpp),
+batch size with the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/3b899cbdf39314775630789ea9969b660c89e82a/guest/kext/src/RgfxSubmitGate.hpp),
 including the zero size for commands that must be sent separately.
 
 A guest GPU socket has its own lifetime. The [disconnect watcher](https://github.com/tiann/iDroid/pull/1829)

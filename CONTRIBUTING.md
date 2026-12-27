@@ -25,6 +25,11 @@ Use a matching OneOS build and runtime. Keep `host-device=auto`. The app require
 experimental and untested takeover acknowledgements. Hold both volume keys for three
 seconds to return to Android. A failed return can restart the phone.
 
+If the check stops with **GPU not supported** or `ONEIOS_GPU_UNSUPPORTED`, keep the logs locally.
+For Mali, follow [#549](https://github.com/akshaynexus/OneiOS/issues/549) for existing reports and
+contribute there if you have new driver or port results. A missing runtime file, a timeout or a
+failure to return to Android is a separate problem. Include the exact error when reporting it.
+
 After a session, open **Report a device test** on the iOS page or in **Reports and issue progress**.
 Check only the results you observed in that session. For accelerated graphics, look for
 `gpu-host: hardware Metal ready on @oneios-ikernel-gpu` and `ikernel: scanout: first flip committed`

@@ -133,17 +133,20 @@ mod tests {
                 (File::from_raw_fd(master), File::from_raw_fd(slave))
             };
             let original = flags(&slave);
+            // Keep the slave open until the master has read the final terminal output.
+            let _slave_guard = slave.try_clone().unwrap();
             let worker = std::thread::spawn(move || (prompt(&slave), flags(&slave)));
             let mut shown = [0u8; PROMPT.len()];
             master.read_exact(&mut shown).unwrap();
             assert_eq!(shown, PROMPT);
             master.write_all(&[b'a', b'b', end]).unwrap();
-            let (result, restored) = worker.join().unwrap();
-            assert_eq!(result.is_ok(), end == b'\r');
-            assert_eq!(restored, original);
+            // Drain output before joining: restoring with TCSAFLUSH can wait for it.
             let mut tail = [0u8; END.len()];
             master.read_exact(&mut tail).unwrap();
             assert_eq!(tail, END);
+            let (result, restored) = worker.join().unwrap();
+            assert_eq!(result.is_ok(), end == b'\r');
+            assert_eq!(restored, original);
         }
     }
 

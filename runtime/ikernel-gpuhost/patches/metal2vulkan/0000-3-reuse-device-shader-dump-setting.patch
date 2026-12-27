@@ -7,43 +7,42 @@ Share the device's optional M2V_DUMP_SPIRV setting with both shader
 creation and render pipeline diagnostics. Keep the existing single
 diagnostic read in device.rs. It still selects no rendering path.
 
----
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index b8232ac0cc7890e73728a7c30d706e436a59a097..1a464c4b9d0a6ee504ec3b1e9d01a9f2682a87d4 100644
+index 65bd7a9fcc88bd16f7828ae2dfbcaf922c8ed3b5..7c4c0b5071ccc98017953dea09b9a016d298c8fb 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -285,6 +285,8 @@ pub(crate) struct Core {
-     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
-     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
-     pub(crate) adreno_two_subpasses: bool,
+@@ -292,6 +292,8 @@ pub(crate) struct Core {
+     /// bind, the image of a texture since released; bound again before the draw, it sampled its
+     /// texture.
+     pub(crate) rebinds_arrays: bool,
 +    /// Optional SPIR-V output directory, sampled with device diagnostics.
 +    pub(crate) dump_spirv: Option<std::ffi::OsString>,
-     /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
-     /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
-     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), whose commands read an update-after-bind set as it
-@@ -1301,7 +1303,8 @@ impl Device {
-         let rebinds_arrays = qualcomm;
-         let adreno_drain_compute_bda = qualcomm;
-         let driver_id = vulkan12.driver_id.as_raw();
+     /// Whether the queue must drain after compute buffer writes so subsequent BDA vertex reads
+     /// observe them (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
+     pub(crate) adreno_drain_compute_bda: bool,
+@@ -1501,7 +1503,8 @@ impl Device {
+             .contains(&DriverBug::InputAttachmentReads);
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let separate_input_stores = separate_input_stores || options.separate_input_stores;
 -        if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
 +        let dump_spirv = std::env::var_os("M2V_DUMP_SPIRV");
 +        if dump_spirv.is_some() {
              eprintln!(
                  "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} driver_bugs={} ({:?})",
                  driver_id,
-@@ -1376,6 +1379,7 @@ impl Device {
+@@ -1534,6 +1537,7 @@ impl Device {
              lazily_allocated,
              unified_memory,
-             adreno_two_subpasses,
-+            dump_spirv,
              rebinds_arrays,
++            dump_spirv,
              adreno_drain_compute_bda,
              counters,
+             ticks,
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index e043912bf9f37b3016d5c236a9f1f334dabe3a1d..dbf6353452ca845d925463053ab4521979587b83 100644
+index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..05688ee853e915c9b3efc06e26782336d79f237d 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -3864,7 +3864,7 @@ impl RenderCompiled {
+@@ -4288,7 +4288,7 @@ impl RenderCompiled {
                  pass.is_some(),
              )
          };
@@ -52,7 +51,7 @@ index e043912bf9f37b3016d5c236a9f1f334dabe3a1d..dbf6353452ca845d925463053ab45219
          if kept {
              eprintln!("metal2vulkan: pipeline: {}", described());
          }
-@@ -3950,11 +3950,11 @@ fn stage_module(
+@@ -4374,11 +4374,11 @@ fn stage_module(
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;
      // The module's words, by its handle, where a directory is named to keep them in.
@@ -67,7 +66,7 @@ index e043912bf9f37b3016d5c236a9f1f334dabe3a1d..dbf6353452ca845d925463053ab45219
      Ok(Module {
          module,
 diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
-index c59ed75a7738a662a8b6dda67c6d8a6dd3675823..c91fd87ff6d44f23332cd8e760a51fe27cb5d989 100644
+index 19f3de36c7e98a5a9926e50357e86a3e6e440621..571e8e8dbcd58a2e1fe7283a982820df37667854 100644
 --- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
 @@ -101,7 +101,7 @@ const ALLOWED: &[(&str, &str)] = &[

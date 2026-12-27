@@ -437,6 +437,9 @@ unsafe fn read_panel(client: *mut PanelClient, desktop: bool) -> *mut c_void {
                 libc::pthread_cond_broadcast(g_cond.get());
                 libc::pthread_mutex_unlock(g_lock.get());
                 continue;
+            } else if pkt[0] == b'I' && pkt[1..4].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+                // A newer panel may send additional 20-byte records.
+                continue;
             } else {
                 break;
             }
@@ -908,7 +911,7 @@ extern "C" fn torch_cmd_watch(arg: *mut c_void) -> *mut c_void {
         let wake = arg as isize as c_int;
         let gen = torch::cmd_generation();
         let mut seen = g_torch_watch_start_gen.load(Ordering::Relaxed);
-        if torch::desired(None, None, None, None) {
+        if !g_torch_stop.load(Ordering::Acquire) && torch::desired(None, None, None, None) {
             let one = 1u64;
             if libc::write(wake, ptr::from_ref(&one).cast(), size_of::<u64>()) < 0 && errno() == libc::EBADF {
                 return ptr::null_mut();
@@ -931,7 +934,16 @@ extern "C" fn torch_cmd_watch(arg: *mut c_void) -> *mut c_void {
     ptr::null_mut()
 }
 
-extern "C" fn torch_main(_: *mut c_void) -> *mut c_void {
+fn stop_torch_watcher(watcher: libc::pthread_t) {
+    g_torch_stop.store(true, Ordering::Release);
+    torch::wake_cmd_watchers();
+    // No descriptor may be closed while this writer can still use its number.
+    unsafe {
+        libc::pthread_join(watcher, ptr::null_mut());
+    }
+}
+
+extern "C" fn torch_main(watcher: *mut c_void) -> *mut c_void {
     unsafe {
         let mut s = TorchSession {
             ls: (*g_torch_fds.get()).listener,
@@ -971,8 +983,7 @@ extern "C" fn torch_main(_: *mut c_void) -> *mut c_void {
             }
         }
         s.shutdown();
-        g_torch_stop.store(true, Ordering::Release);
-        torch::wake_cmd_watchers();
+        stop_torch_watcher(watcher as libc::pthread_t);
         let _hold = Hold::new(&g_torch_fds_lock);
         libc::close(s.ls);
         libc::close(s.wake);
@@ -1666,13 +1677,11 @@ pub fn serve_torch(path: &CStr) -> bool {
         return false;
     }
     let wt = unsafe { wt.assume_init() };
-    let err = unsafe { start_detached(torch_main, ptr::null_mut()) };
+    let err = unsafe { start_detached(torch_main, wt as *mut c_void) };
     if err != 0 {
         logf!("ikernel: torch link: cannot start listener: errno %d", err);
-        g_torch_stop.store(true, Ordering::Release);
-        torch::wake_cmd_watchers();
+        stop_torch_watcher(wt);
         unsafe {
-            libc::pthread_join(wt, ptr::null_mut());
             libc::close(wake);
             libc::close(fd);
             (*g_torch_fds.get()).listener = -1;
@@ -1682,7 +1691,6 @@ pub fn serve_torch(path: &CStr) -> bool {
         return false;
     }
     torch::set_bridge_enabled();
-    unsafe { libc::pthread_detach(wt) };
     true
 }
 
@@ -2157,15 +2165,18 @@ mod tests {
         let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         EVENTS.lock().unwrap().clear();
         let (mut panel, reader) = UnixStream::pair().unwrap();
-        let packets: [[u32; 5]; 4] = [
+        let packets: [[u32; 5]; 7] = [
             // Timestamp
             [kTimeMagic, 1234, 0, 0, 0],
             // 1-axis IDCR (legacy callers leave w[1] = 0)
             [kWheelMagic, (-2.5f32).to_bits(), 0, 0, 0],
             // 2-axis IDCR (vertical dy + horizontal dx)
             [kWheelMagic, 1.25f32.to_bits(), (-3.5f32).to_bits(), 0, 0],
+            [u32::from_ne_bytes(*b"IXZ0"), 9, 8, 7, 6],
             // USB HID keyboard key press (page 0x07, usage 0x04 = 'a', down = 1)
             [kKeyMagic, 0x07, 0x04, 1, 0],
+            [u32::from_ne_bytes(*b"IXz0"), 9, 8, 7, 6],
+            [kKeyMagic, 0x07, 0x04, 0, 0],
         ];
         for words in packets {
             for word in words {
@@ -2501,6 +2512,30 @@ mod tests {
         assert_eq!(out, vec![255, 128, 0, 255]);
     }
 
+    #[test]
+    fn torch_session_shutdown_joins_the_last_writer() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        extern "C" fn writer(p: *mut c_void) -> *mut c_void {
+            let generation = unsafe { &*torch::cmd_generation() };
+            if !g_torch_stop.load(Ordering::Acquire) {
+                shm::wait(generation, 0, -1, None);
+            }
+            unsafe {
+                (*(p as *const AtomicBool)).store(true, Ordering::Release);
+            }
+            ptr::null_mut()
+        }
+        shm::init();
+        torch::init();
+        let done = AtomicBool::new(false);
+        g_torch_stop.store(false, Ordering::Release);
+        let mut t = MaybeUninit::uninit();
+        assert_eq!(create_host_thread(t.as_mut_ptr(), ptr::null(), writer, ptr::from_ref(&done).cast_mut().cast()), 0);
+        stop_torch_watcher(unsafe { t.assume_init() });
+        assert!(done.load(Ordering::Acquire));
+    }
     #[test]
     fn torch_session_partial_and_invalid_status() {
         let mut pair = [0 as c_int; 2];

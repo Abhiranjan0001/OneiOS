@@ -1,5 +1,16 @@
 # Galaxy S25 FE port assessment
 
+**2026-12-26 · [#621](https://github.com/akshaynexus/OneiOS/issues/621), SM-S731B, Android 17, iOS 27.3.**
+The 0.1.120 report selected the correct profile and reached the logo. BackBoard opened the panel and started
+swaps. KMS committed the first flip, 95 GPU presentations succeeded and the input bridge forwarded touch.
+No later presentation progress was reported before the user returned at 154 seconds. There was no recorded
+guest panic, jetsam kill or GPU presentation failure. A lock screen was never confirmed. The log contains
+no SpringBoard main-thread stack and does not establish which startup work held up the UI.
+
+The [startup guard](../native-runtime.md#s25-fe-springboard-startup) covers a blocked SpringBoard main queue
+after that point. Host-tested only, not booted on this model. Check for a usable Lock Screen and the first
+touch response after the logo before changing the device status.
+
 **2026-12-25 · Aligned `galaxy-s25-fe` with `galaxy-s24-exynos` iKernel defaults (`SM-S731*` + `r13s` + `s5e9945`, iOS 27.3 `24C69` / 27.2.1 `24B156`, treble display/haptics, pitch scanout, proactive zram reclaim; host-tested only, awaiting first phone boot).**
 Previous milestone: 2026-12-21 · Experimental hosted-2D host profile added.
 Initial assessment: 2026-12-15 ([OneiOS main at 0d770207](https://github.com/akshaynexus/OneiOS/commit/0d7702078db000a93301b1d206256d936cbe0dc7)).

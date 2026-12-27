@@ -20,6 +20,13 @@ was tested: `docs/hardware.md` sections 3 and 4a.
 
 ## Native iKernel
 
+Both Apple80211 access paths end the empty background batch with Darwin `EIO`.
+Foreground scans keep a separate cursor per reader until the end of that list.
+The native control protocol and guest share `runtime/abi/src/wifi.rs`. Each
+record carries a prefix of whole information elements that fits the iOS 27
+buffer. A short buffer cannot advertise more bytes than the caller received.
+See the [iOS 27.3 scan and join checks](../../docs/port-handoff/wifi-autojoin.md#s26-ultra-on-24c69).
+
 Native `en0` uses Linux sockets. In `runtime/ikernel/src/bsd_net.rs`, scoped IPv6 multicast and
 link-local socket addresses use the same interface mapping as `IPV6_PKTINFO` and group membership.
 An unmapped outgoing scope returns `EADDRNOTAVAIL`. An unknown incoming scope is reported as zero.

@@ -1,20 +1,15 @@
-From df42e85f2d8fffa2230fc9ab4c986977e8d34cfe Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dot <dot@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 11:26:21 +0700
 Subject: [PATCH] Android: load and replay warmup entries in priority order
 
 Parse the bounded hot list before touching entry files, then validate and replay one key at a time. A lower-priority read can no longer deny already ready work to an earlier key; stop reading once the shared deadline expires or admission stops.
----
- crates/reims-vgpu/src/graphics.rs            | 154 +++++++++------
- crates/reims-vgpu/src/graphics/precompile.rs | 185 +++++++++++--------
- crates/reims-vgpu/src/graphics/tests.rs      |  91 ++++++---
- 3 files changed, 272 insertions(+), 158 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index c6e1633..a97867d 100644
+index 356917c0227563d67a8536df01b297c3b0123f19..f34d98875a8617093a03700835cbf6034a943faa 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -274,34 +274,68 @@ fn finish_replayed_pipeline(
+@@ -284,34 +284,68 @@ fn finish_replayed_pipeline(
  }
 
  struct ReplayAttempt {
@@ -100,7 +95,7 @@ index c6e1633..a97867d 100644
  }
 
  /// Wait for guest graphics work to drain, remaining cancellable while it does.
-@@ -5866,39 +5900,44 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6446,39 +6480,44 @@ impl<P: ApiPlatform> GraphicsControl<P> {
      /// Replays only the request's ordered journal keys, once, until its monotonic deadline.
      fn precompile(weak: &Weak<Self>, warmup: precompile::Warmup) {
          const BATCH: usize = 32;
@@ -163,7 +158,7 @@ index c6e1633..a97867d 100644
                  let mut driver_overrun_ns = 0;
                  let mut expired_before_admit = false;
                  let outcome = entry::run(|_| {
-@@ -5925,21 +5964,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6504,21 +6543,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  let outcome = match outcome {
                      Some(outcome) => outcome,
                      None => {
@@ -191,7 +186,7 @@ index c6e1633..a97867d 100644
                      }
                      Ok(Replayed::Made) => {
                          made += 1;
-@@ -5958,18 +5993,18 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6537,18 +6572,18 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                          "deferred_driver"
                      }
                  };
@@ -212,7 +207,7 @@ index c6e1633..a97867d 100644
          if overrun_ns > 0 {
              eprintln!(
                  "reims-vgpu: precompile request {}: in-flight work overran deadline by {overrun_ns} ns",
-@@ -5979,9 +6014,6 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6558,9 +6593,6 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          if let Some(me) = weak.upgrade() {
              me.precompile_let_go();
          }
@@ -222,7 +217,7 @@ index c6e1633..a97867d 100644
          precompile::request_progress(
              &warmup.id,
              if partial { "partial" } else { "done" },
-@@ -5990,14 +6022,22 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6569,14 +6601,22 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              skipped,
          );
          let reported = outcomes.len();
@@ -253,10 +248,10 @@ index c6e1633..a97867d 100644
          let result = if partial {
              "partial"
 diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
-index b4a0fac..c7ac55e 100644
+index 0c93db507ed170df72e30354185c405690fe5864..006fe4c538143fa70fe233ae9fc8f6a234725ab8 100644
 --- a/crates/reims-vgpu/src/graphics/precompile.rs
 +++ b/crates/reims-vgpu/src/graphics/precompile.rs
-@@ -81,14 +81,15 @@ pub(crate) struct Entry {
+@@ -85,14 +85,19 @@ pub(crate) struct Entry {
  pub(crate) struct Warmup {
      pub(crate) id: String,
      pub(crate) deadline_ns: u64,
@@ -273,23 +268,27 @@ index b4a0fac..c7ac55e 100644
 -    pub(crate) partial: bool,
 +impl Warmup {
 +    pub(crate) fn load_entry(&self, key: &Hash) -> Result<Entry, &'static str> {
-+        load_hot_entry(&self.store.dir, &self.store.quarantined, key)
++        let entry = load_hot_entry(&self.store.dir, &self.store.quarantine.entries, key)?;
++        if self.store.quarantine.holds(key, &entry.libraries) {
++            return Err("quarantined_entry");
++        }
++        Ok(entry)
 +    }
  }
 
  enum Write {
-@@ -424,23 +425,32 @@ pub(crate) fn warmup() -> Option<Warmup> {
+@@ -528,23 +533,32 @@ pub(crate) fn warmup() -> Option<Warmup> {
      if !pending_request(&store.dir, &id) {
          return None;
      }
 -    let unavailable = || HotSelection { partial: true, ..HotSelection::default() };
--    let selection = if monotonic_ns() >= deadline_ns {
+-    let selection = if store.marker_stays || monotonic_ns() >= deadline_ns {
 -        unavailable()
-+    let keys = if monotonic_ns() >= deadline_ns {
++    let keys = if store.marker_stays || monotonic_ns() >= deadline_ns {
 +        None
      } else {
          match read_small_file(&store.dir.join("hot.list"), HOT_LIST_MAX_BYTES) {
--            Ok(list) => load_hot_entries(&store.dir, &store.quarantined, &list, deadline_ns, monotonic_ns)
+-            Ok(list) => load_hot_entries(&store.dir, &store.quarantine.entries, &list, deadline_ns, monotonic_ns)
 -                .unwrap_or_else(|| {
 +            Ok(list) => {
 +                let keys = parse_hot_list(&list);
@@ -321,7 +320,7 @@ index b4a0fac..c7ac55e 100644
  }
 
  fn pending_request(directory: &Path, id: &str) -> bool {
-@@ -477,13 +487,7 @@ fn read_warmup_file(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+@@ -581,13 +595,7 @@ fn read_warmup_file(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
      Ok(bytes)
  }
 
@@ -336,7 +335,7 @@ index b4a0fac..c7ac55e 100644
      // Validate the whole bounded list before loading anything. Corruption is not a partial list.
      let mut keys = Vec::new();
      let mut seen = HashSet::new();
-@@ -496,29 +500,22 @@ fn load_hot_entries(
+@@ -600,29 +608,22 @@ fn load_hot_entries(
              keys.push(key);
          }
      }
@@ -381,7 +380,7 @@ index b4a0fac..c7ac55e 100644
  }
 
  fn parse_hot_key(line: &str) -> Option<Hash> {
-@@ -820,18 +817,18 @@ mod tests {
+@@ -929,18 +930,18 @@ mod tests {
          assert!(parse(hash, &bytes).is_none());
      }
      #[test]
@@ -412,7 +411,7 @@ index b4a0fac..c7ac55e 100644
      }
 
      #[test]
-@@ -865,11 +862,19 @@ mod tests {
+@@ -974,11 +975,19 @@ mod tests {
          let (quarantined, bytes) = entry_bytes(&[2], &[]);
          fs::write(entry_path(&dir, &bad), b"bad").unwrap();
          fs::write(entry_path(&dir, &quarantined), bytes).unwrap();
@@ -437,7 +436,7 @@ index b4a0fac..c7ac55e 100644
          let _ = fs::remove_dir_all(dir);
      }
 
-@@ -911,26 +916,56 @@ mod tests {
+@@ -1020,26 +1029,56 @@ mod tests {
      fn missing_hot_list_file_selects_no_entries() {
          let dir = scratch("missing-hot-list");
          assert_eq!(read_small_file(&dir.join("hot.list"), HOT_LIST_MAX_BYTES).unwrap_err().kind(), io::ErrorKind::NotFound);
@@ -508,10 +507,10 @@ index b4a0fac..c7ac55e 100644
          let _ = fs::remove_dir_all(dir);
      }
 diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
-index f268f6d..d86dbc1 100644
+index 6d0bdb9156bc9f2c220b3fde8922246d3623c194..8ac52d6b791dfb1698a9f1815c581d9c174900f9 100644
 --- a/crates/reims-vgpu/src/graphics/tests.rs
 +++ b/crates/reims-vgpu/src/graphics/tests.rs
-@@ -60,75 +60,80 @@ fn precompile_wait_continues_when_the_pool_becomes_idle_before_deadline() {
+@@ -66,75 +66,80 @@ fn precompile_wait_continues_when_the_pool_becomes_idle_before_deadline() {
 
  #[test]
  fn a_late_final_driver_call_is_partial_and_reports_overrun() {
@@ -615,7 +614,7 @@ index f268f6d..d86dbc1 100644
                      continue_pass: true,
                      driver_overrun_ns: 0,
                  }
-@@ -138,9 +143,43 @@ fn a_late_library_driver_call_does_not_start_its_pipeline() {
+@@ -144,9 +149,43 @@ fn a_late_library_driver_call_does_not_start_its_pipeline() {
      assert!(library_started);
      assert!(!pipeline_started);
      assert!(!next_entry_started);

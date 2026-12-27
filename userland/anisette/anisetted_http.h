@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "auth_native.h"
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -397,12 +398,6 @@ fuxi_ani_skip_dns_name(const uint8_t *pkt, size_t pkt_len, size_t off, size_t *n
 #define RW_AUTH_NATIVE_MODE_MAX_BYTES 64
 #define RW_AUTH_NATIVE_ITUNES_UA_STR  "iTunes/12.13 (Macintosh; OS X 14.5)"
 
-typedef enum {
-	RW_AUTH_NATIVE_OFF       = 0,
-	RW_AUTH_NATIVE_FAST      = 1,
-	RW_AUTH_NATIVE_ITUNES_UA = 2,
-} rw_auth_native_mode_t;
-
 static inline bool
 rw_anisette_sanitize_url(const char *raw, char *out, size_t cap)
 {
@@ -640,26 +635,6 @@ rw_anisette_check_kbsync_json_body(const char *body, size_t body_len,
 	return has_kb && nbytes >= 64ULL;
 }
 
-static inline int
-rw_ascii_tolower(int c)
-{
-	return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
-}
-
-static inline bool
-rw_ascii_streq_ci(const char *a, const char *b)
-{
-	if (a == NULL || b == NULL) return false;
-	while (*a != '\0' && *b != '\0') {
-		if (rw_ascii_tolower((unsigned char)*a) != rw_ascii_tolower((unsigned char)*b)) {
-			return false;
-		}
-		a++;
-		b++;
-	}
-	return *a == '\0' && *b == '\0';
-}
-
 /* Parse auth_native_mode.txt content into explicit mode; unrecognized/malformed text fails closed to OFF. */
 static inline rw_auth_native_mode_t
 rw_auth_native_parse_mode(const char *raw, size_t len)
@@ -680,23 +655,6 @@ rw_auth_native_parse_mode(const char *raw, size_t len)
 	if (rw_ascii_streq_ci(tok, "fast")) return RW_AUTH_NATIVE_FAST;
 	if (rw_ascii_streq_ci(tok, "itunes-ua")) return RW_AUTH_NATIVE_ITUNES_UA;
 	return RW_AUTH_NATIVE_OFF;
-}
-
-static inline rw_auth_native_mode_t
-rw_auth_native_should_rewrite(
-    bool is_accountsd,
-    bool anisette_enabled,
-    rw_auth_native_mode_t mode,
-    const char *http_method,
-    const char *host,
-    const char *path)
-{
-	if (!is_accountsd || !anisette_enabled) return RW_AUTH_NATIVE_OFF;
-	if (mode != RW_AUTH_NATIVE_FAST && mode != RW_AUTH_NATIVE_ITUNES_UA) return RW_AUTH_NATIVE_OFF;
-	if (!rw_ascii_streq_ci(http_method, "POST")) return RW_AUTH_NATIVE_OFF;
-	if (!rw_ascii_streq_ci(host, "auth.itunes.apple.com")) return RW_AUTH_NATIVE_OFF;
-	if (path == NULL || strcmp(path, "/auth/v1/native") != 0) return RW_AUTH_NATIVE_OFF;
-	return mode;
 }
 
 #ifndef _WIN32

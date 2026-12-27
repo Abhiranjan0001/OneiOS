@@ -44,7 +44,13 @@ unsafe extern "C" {
     fn oneios_qmux_push(p: *mut c_void, data: *const u8, len: usize);
     fn oneios_qmux_refresh_slot_map(p: *mut c_void);
     fn oneios_qmux_free(p: *mut c_void);
-    fn br_pdn_create(scratch: *const libc::c_char, radio: bool, enabled: bool, slot: u32) -> *mut c_void;
+    fn br_pdn_create_with_apn(
+        scratch: *const libc::c_char,
+        fallback_apn: *const libc::c_char,
+        radio: bool,
+        enabled: bool,
+        slot: u32,
+    ) -> *mut c_void;
     fn br_pdn_configure(p: *mut c_void, radio: bool, enabled: bool, slot: u32);
     fn br_pdn_destroy(p: *mut c_void);
     fn oneios_data_new(out: DataFn, ctx: *mut c_void) -> *mut c_void;
@@ -180,8 +186,18 @@ unsafe extern "C" fn nas_available(ctx: *mut c_void, available: bool) {
 struct Pdn(NonNull<c_void>);
 impl Pdn {
     fn open(config: &PdnConfig) -> Option<Rc<Self>> {
-        // SAFETY: create copies the C string and returns a new, uniquely owned session.
-        let raw = unsafe { br_pdn_create(config.scratch.as_ptr(), config.radio, config.enabled, config.slot.into()) };
+        let fallback_apn = config.apn.as_ref().map_or(std::ptr::null(), |apn| apn.as_ptr());
+        // SAFETY: scratch and the optional APN are live CStrings for this call. The constructor
+        // copies both strings (NULL means no fallback) and returns a new, uniquely owned session.
+        let raw = unsafe {
+            br_pdn_create_with_apn(
+                config.scratch.as_ptr(),
+                fallback_apn,
+                config.radio,
+                config.enabled,
+                config.slot.into(),
+            )
+        };
         NonNull::new(raw).map(|p| Rc::new(Self(p)))
     }
     fn configure(&self, config: &PdnConfig) {

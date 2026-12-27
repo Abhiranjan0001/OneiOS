@@ -88,9 +88,12 @@ See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-
 
 **Trying an unlisted phone (unreleased)**
 
-OneOS can offer an untested automatic profile on an ARM64 phone with a known model and codename.
+OneiOS can offer an untested automatic profile on an ARM64 phone with a known model and codename.
 It requires a matching runtime, root, DRM takeover and **iKernel with hardware Metal**.
 If the GPU cannot initialize, startup stops. Check the warnings and the return key combination before switching.
+If OneiOS says **GPU not supported** or the runtime reports `ONEIOS_GPU_UNSUPPORTED`, the current
+GPU and driver cannot run this profile. For Mali, follow [#549](https://github.com/akshaynexus/OneiOS/issues/549)
+instead of filing another startup report. See the [GPU requirements](docs/gpu.md#automatic-profile-graphics).
 After returning to Android, use **Report a device test** on the iOS page to request a permanent profile.
 See [how to verify the session and share a report](CONTRIBUTING.md#report-a-device-test).
 
@@ -151,12 +154,19 @@ Check the **model number and chipset**, not just the phone name. A device profil
 
 ### Using a release (on device)
 
-1. Download the **OneOS APK** and **OneiOS runtime package** from [Latest Release](https://github.com/akshaynexus/OneiOS/releases/latest).
-2. Install the OneOS APK on your rooted Galaxy phone (KernelSU / Magisk) and open the **iOS** page.
-3. Let OneOS fetch the pinned Apple IPSW pieces directly from Apple's CDN and prelink the released `ONEIOS_CRYPTO=original` kernel locally on device — **no Apple binaries are distributed in this repository or its releases**.
+1. Download the **OneiOS APK** and **OneiOS runtime package** from [Latest Release](https://github.com/akshaynexus/OneiOS/releases/latest).
+2. Install the OneiOS APK (`com.akshaynexus.oneios`) on your rooted phone. Grant it root access and open **iOS**.
+3. Let OneiOS fetch the pinned Apple IPSW pieces directly from Apple's CDN and prelink the released `ONEIOS_CRYPTO=original` kernel locally on device — **no Apple binaries are distributed in this repository or its releases**.
 4. Tap **Switch to iOS**. Hold **Volume Up + Volume Down** at any time to return to One UI.
 
-Every runtime and kernel knob is configurable in `/data/local/tmp/oneios/config/xnuhost.conf` or the OneOS **Switches** screen — see [docs/switches.md](docs/switches.md).
+**Moving from OneOS** — Return to One UI and leave OneOS installed for the first launch.
+[Copy or move settings](https://github.com/akshaynexus/OneOS/blob/oneios/docs/ios-migration.md)
+in the same Android user. iOS and macOS stay in place. Android asks before uninstalling OneOS.
+OneiOS opens with iOS and macOS on supported phones. Android ROM tools are optional under
+**Settings → Platforms**. Use [iOS storage](https://github.com/akshaynexus/OneOS/blob/oneios/docs/ios-storage.md)
+to review old installations or remove an inactive Hosted XNU image after verifying iKernel.
+
+Every runtime and kernel knob is configurable in `/data/local/tmp/oneios/config/xnuhost.conf` or the OneiOS **Switches** screen — see [docs/switches.md](docs/switches.md).
 
 ### Building from source
 
@@ -181,7 +191,7 @@ Long jobs run in tmux via `scripts/bg.sh NAME COMMAND...` (check status with `sc
 If you prefer a desktop companion over the CLI, [`tools/oneios-gui`](tools/oneios-gui/README.md) (**OneiOS Studio**) is a standalone GPU-rendered Rust app built on [Rune](https://github.com/anomalyco/rune) with OpenCode Desktop's design (adapted from [`anomalyco/opencode-rune`](https://github.com/anomalyco/opencode-rune), MIT) for both **Samsung / OneOS** and **Android One / Project Treble** phones:
 
 - **Auto-detects connected phones** over ADB & Fastboot and shows the mode in one colour everywhere (`Treble Boot (iOS)`, `Samsung / OneOS`, `Treble / Android One`, `Fastboot`), with one sentence on what to do next and that action as the main button.
-- **One-click workflows** for installing/updating the OneOS app, staging runtimes/kernels, editing `xnuhost.conf`, running Treble standalone or slot `_b` GSI setup, and kicking off source builds or fast host tests.
+- **One-click workflows** for installing/updating the OneiOS app, staging runtimes/kernels, editing `xnuhost.conf`, running Treble standalone or slot `_b` GSI setup, and kicking off source builds or fast host tests.
 - **Live & saved log workbench:** discovers on-phone logs in both `/data/local/tmp/oneios/logs/` and `session/`, streams `xnuhost.log` / `treble-init.log` / `dmesg` in real time, pulls root-owned logs for `oneios-tool log` / `ioslog` analysis, and provides 1-click copy / Markdown bug reports.
 
 ```sh

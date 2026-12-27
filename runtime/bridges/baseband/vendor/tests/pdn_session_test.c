@@ -13,6 +13,7 @@ static pthread_cond_t event = PTHREAD_COND_INITIALIZER;
 static unsigned starts, stops, applies, restores, closes, binds;
 static int subscription;
 static bool pause_start, fail_bind, fail_stop, fail_apply, fail_query, fail_proxy_open;
+static const char *start_apn_override;
 static unsigned queries;
 static qmi_transport transport;
 static qmi_client *const client_token = (qmi_client *)&transport;
@@ -60,7 +61,7 @@ static int fake_attach_apn(qmi_client *c, char *out, size_t size, uint16_t *err)
 
 static int fake_start(qmi_client *c, int profile, const char *apn, int family, qmi_wds_started *out, uint16_t *err) {
     assert(c == client_token && !profile && !family && err);
-    assert(!strcmp(apn, subscription ? "internet" : "broadband"));
+    assert(!strcmp(apn, start_apn_override ? start_apn_override : (subscription ? "internet" : "broadband")));
     pthread_mutex_lock(&lock);
     out->handle = ++starts;
     pthread_cond_broadcast(&event);
@@ -370,6 +371,21 @@ static void test_selection(void) {
     assert(starts == 4 && stops == starts);
 }
 
+static void test_configured_apn_fallback(void) {
+    assert(!br_pdn_create_with_apn("/mock", "bad..apn", true, true, 1));
+    unsigned apply_base = applies, query_base = queries, start_base = starts;
+    fail_query = true;
+    start_apn_override = "internet.mts.ru";
+    br_pdn *p = br_pdn_create_with_apn("/mock", start_apn_override, true, true, 1);
+    assert(p);
+    br_pdn_update_slot_map(p, 0, 1, true);
+    wait_for(&applies, apply_base + 1);
+    assert(queries == query_base + 1 && starts == start_base + 1);
+    br_pdn_destroy(p);
+    start_apn_override = NULL;
+    fail_query = false;
+}
+
 static br_pdn *connecting(void) {
     br_pdn *p = br_pdn_create("/mock", true, false, 1);
     assert(p);
@@ -603,5 +619,6 @@ int main(void) {
     test_radio_recovery_via_cached_proxy();
     test_radio_recovery_without_proxy();
     test_radio_recovery();
+    test_configured_apn_fallback();
     puts("PDN session tests passed");
 }

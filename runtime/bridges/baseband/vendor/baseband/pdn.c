@@ -27,6 +27,7 @@ struct br_pdn {
     pthread_t worker;
     struct br_pdn_net guest_net;
     char *scratch;
+    char fallback_apn[APN_SIZE];
     unsigned slot;
     struct attach by_slot[2];
     bool radio, enabled, guest, stopping, busy, release_failed, slot_map_verified;
@@ -148,11 +149,15 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
             int query_rc = qmi_wds_get_lte_attach_apn(c, apn, sizeof apn, &query_error);
             if (query_rc) {
                 fprintf(stderr, "pdn: GetLTEAttachParameters rc=%d qmi=0x%04x\n", query_rc, query_error);
-                err = query_error;
-                goto release;
+                if (!p->fallback_apn[0]) {
+                    err = query_error;
+                    goto release;
+                }
+                selected_apn = p->fallback_apn;
+            } else {
+                if (!remember_queried_apn(p, epoch, a->sub, apn)) goto release;
+                selected_apn = apn;
             }
-            if (!remember_queried_apn(p, epoch, a->sub, apn)) goto release;
-            selected_apn = apn;
         }
         step = "StartNetwork";
         if (cancelled(p, epoch, 0) || qmi_wds_start_network(c, 0, selected_apn, 0, &handle, &err)) goto release;
@@ -226,14 +231,16 @@ static void *pdn_thread(void *opaque) {
     return NULL;
 }
 
-br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned slot) {
+br_pdn *br_pdn_create_with_apn(const char *scratch, const char *fallback_apn, bool radio, bool enabled, unsigned slot) {
     if (!scratch || !*scratch || slot > 2) return NULL;
+    if (fallback_apn && !apn_bytes_valid((const uint8_t *)fallback_apn, strlen(fallback_apn))) return NULL;
     br_pdn *p = calloc(1, sizeof *p);
     if (!p) return NULL;
     p->radio = radio;
     p->enabled = enabled;
     p->slot = slot;
     p->active_sub = -1;
+    if (fallback_apn) memcpy(p->fallback_apn, fallback_apn, strlen(fallback_apn) + 1);
     p->scratch = strdup(scratch);
     if (!p->scratch || pthread_mutex_init(&p->mu, NULL)) goto fail;
     pthread_condattr_t attr;
@@ -250,6 +257,10 @@ fail:
     free(p->scratch);
     free(p);
     return NULL;
+}
+
+br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned slot) {
+    return br_pdn_create_with_apn(scratch, NULL, radio, enabled, slot);
 }
 
 void br_pdn_update_slot_map(br_pdn *p, unsigned primary_slot, unsigned secondary_slot, bool sole) {

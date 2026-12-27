@@ -113,9 +113,11 @@ mod tests {
     use crate::{isa_compat, sys::*, vm};
 
     fn run(uc: &mut ucontext_t, insn: u32) -> bool {
-        let pc = (&raw const insn) as u64;
+        let pc = uc.uc_mcontext.regs[0] + 128;
+        // SAFETY: the fixture owns a guest page at x0, with the test data in its first 48 bytes.
+        unsafe { (pc as *mut u32).write(insn) };
         uc.uc_mcontext.pc = pc;
-        // SAFETY: The local word remains readable while the signal frame is decoded.
+        // SAFETY: the guest page stays mapped while the signal frame is decoded.
         let handled = unsafe { isa_compat::emulate(uc) };
         assert_eq!(uc.uc_mcontext.pc, pc + if handled { 4 } else { 0 });
         handled

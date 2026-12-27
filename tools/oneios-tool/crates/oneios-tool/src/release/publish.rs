@@ -1,7 +1,7 @@
 //! Release manifest validation, notes, and publication. No publishing starts before
 //! every enabled lane succeeds and every local asset is checked.
 
-use super::{Args, Lane, REPO};
+use super::{notes, Args, Lane, REPO};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -40,37 +40,6 @@ fn checked_pair(dir: &Path, name: &str, assets: &mut Assets) -> Result<(), Strin
     assets.insert(name.to_owned(), digest);
     assets.insert(sum_name, sum_digest);
     Ok(())
-}
-
-fn previous_tag(lane: &mut Lane) -> Result<Option<String>, String> {
-    let tag = lane.ctx.tag.clone();
-    let mut local = lane.exec("git", &["tag", "--list", "v[0-9]*", "--sort=-v:refname"]);
-    let local = lane.capture(&mut local)?;
-    let mut remote = lane.exec("git", &["ls-remote", "--tags", "--refs", "origin", "v[0-9]*"]);
-    let remote = lane.capture(&mut remote)?;
-    let remote: BTreeSet<_> =
-        remote.lines().filter_map(|l| l.split_once('\t').and_then(|(_, r)| r.strip_prefix("refs/tags/"))).collect();
-    Ok(local.lines().find(|&t| t != tag && remote.contains(t)).map(str::to_owned))
-}
-
-fn linked_changelog(previous: &str, tag: &str, sha: &str, commits: &str) -> Result<String, String> {
-    let mut notes = format!(
-        "## Changelog since {previous}\n\nFull diff: [{previous}...{tag}](https://github.com/{REPO}/compare/{previous}...{sha}).\n"
-    );
-    for line in commits.lines() {
-        let fields: Vec<_> = line.split('\x1f').collect();
-        let [subject, full, short] = fields.as_slice() else {
-            return Err("git log returned an invalid changelog record".into());
-        };
-        let pr = subject
-            .strip_suffix(')')
-            .and_then(|s| s.rsplit_once("(#"))
-            .map(|(_, pr)| pr)
-            .filter(|pr| !pr.is_empty() && pr.bytes().all(|b| b.is_ascii_digit()));
-        let pr_link = pr.map(|n| format!(" ([#{n}](https://github.com/{REPO}/pull/{n}))")).unwrap_or_default();
-        notes.push_str(&format!("- {subject} ([{short}](https://github.com/{REPO}/commit/{full})){pr_link}\n"));
-    }
-    Ok(notes)
 }
 
 fn write_notes(path: &Path, notes: &str) -> Result<(), String> {
@@ -161,68 +130,57 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
         let [file, name, code] = lines.as_slice() else {
             return Err("apk.txt: expected filename, versionName and versionCode".into());
         };
-        if *file != format!("OneOS-oneios-{name}-debug.apk") || code.parse::<u32>().map_or(true, |n| n <= 143) {
+        let code = code.parse::<u32>().map_err(|_| "apk.txt: invalid versionCode")?;
+        if *file != format!("OneiOS-{name}-debug.apk") || code <= 143 {
             return Err("apk.txt: invalid APK metadata".into());
         }
         checked_pair(&files, file, &mut assets)?;
-        Some((name.to_string(), code.to_string()))
+        Some((name.to_string(), code))
     };
 
     let kit_tag = format!("sapd-kit-{version}");
     let mut kit = Assets::new();
     if !args.no_kit {
         checked_pair(&files, &format!("{kit_tag}.tar.zst"), &mut kit)?;
+        if !args.apk_only && !args.no_metal {
+            lane.phase("Comparing runtime compatibility libraries and Anisette with the verified SAPD kit");
+            oneios_ios::addon::check_release_kit(&out.join("runtime-unpacked"), &out.join("kit/stage"))
+                .map_err(|e| format!("runtime and SAPD kit consistency: {e:#}"))?;
+        }
     }
 
     lane.phase("Writing release notes");
-    let changelog = if let Some(prev) = previous_tag(lane)? {
-        let mut log = lane.exec("git", &["log", "--no-merges", "--format=%s%x1f%H%x1f%h", &format!("{prev}..{sha}")]);
-        linked_changelog(&prev, &tag, &sha, &lane.capture(&mut log)?)?
+    let source = notes::Release { root: &lane.ctx.root, version: &version, sha: &sha };
+    let remote = if args.build_only {
+        None
     } else {
-        String::new()
+        let mut cmd = lane.exec("git", &["ls-remote", "--tags", "--refs", "origin", "v[0-9]*"]);
+        Some(lane.capture(&mut cmd)?)
     };
-    let mut notes = changelog.clone();
-    if args.apk_only {
-        notes.push_str("- **No runtime** in this release (built as \"apk only\"): it is not marked latest.\n");
+    let prev = source.previous(remote.as_deref())?;
+    let metal = fs::read_to_string(out.join("metal.txt")).unwrap_or_default();
+    let backend = metal.lines().nth(3).unwrap_or_default();
+    let notice = if args.apk_only {
+        Some("This update includes the Android app only.")
     } else if args.no_metal {
-        notes.push_str("- **No Metal plug-in** in this runtime (built with `--no-metal`).\n");
-    } else if args.metal_legacy
-        || fs::read_to_string(out.join("metal.txt"))
-            .is_ok_and(|s| s.lines().nth(3).is_some_and(|kind| kind.starts_with("624bab3")))
-    {
-        notes.push_str("- **Legacy Metal runtime `624bab3`** in this runtime, not `UniXNU/NativeMetal`.\n");
-    } else if args.metal_rt
-        || fs::read_to_string(out.join("metal.txt"))
-            .is_ok_and(|s| s.lines().nth(3).is_some_and(|kind| kind.starts_with("rt")))
-    {
-        notes.push_str("- **Fallback Metal runtime `metal2vulkan-rt`** in this runtime.\n");
-    } else if fs::read_to_string(out.join("metal.txt"))
-        .is_ok_and(|s| s.lines().nth(3).is_some_and(|kind| kind == "nativemetal"))
-    {
-        notes.push_str(
-            "- **Hosted XNU (`xnuhost`) Metal runtime:** `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, direct `AIR -> NIR -> IR3` + Adreno PM4; `metal2vulkan-rt` disabled for `xnuhost`). Host-tested and `arm64e-apple-ios27.0` cross-built/verified across `24B156`, `24A446`, and `24C69`; not yet phone-booted (pass `--metal-rt` to build the fallback).\n",
-        );
-    }
-    if args.runtime_only {
-        notes.push_str("- **No APK** in this release (built as \"runtime only\").\n");
-    }
-    if args.no_kit {
-        notes.push_str(&format!("- **No SAPD kit** for this version (built with `--no-kit`): the phone cannot fetch the SAPD kit of {version}.\n"));
-    }
-    if let Some((name, code)) = &apk {
-        notes.push_str(&format!("\nOneOS APK: versionName **{name}**, versionCode **{code}**.\n"));
-    }
+        Some("This runtime does not include a Metal plug-in.")
+    } else if args.metal_legacy || backend.starts_with("624bab3") {
+        Some("Hosted XNU uses the legacy Metal plug-in 624bab3.")
+    } else if args.metal_rt || backend.starts_with("rt") {
+        Some("Hosted XNU uses the metal2vulkan-rt fallback.")
+    } else {
+        None
+    };
+    let edition = notes::Edition::Main {
+        apk: apk.as_ref().map(|(name, code)| (name.as_str(), *code)),
+        include_kit: !kit.is_empty(),
+        notice,
+    };
     let notes_path = out.join("notes.md");
-    write_notes(&notes_path, &notes)?;
-
+    write_notes(&notes_path, &source.render(prev.as_deref(), edition)?)?;
     let kit_notes_path = out.join("kit-notes.md");
     if !kit.is_empty() {
-        let summary = format!(
-            "{changelog}\nOneiOS SAPD companion kit. No Apple files are included; this is separate from the runtime package.\n\n\
-             **Host-tested only**: built and checked on the build host; not booted on a phone.\n\n\
-             See the [main release notes](https://github.com/{REPO}/releases/tag/{tag}) for the categorized changelog.\n"
-        );
-        write_notes(&kit_notes_path, &summary)?;
+        write_notes(&kit_notes_path, &source.render(prev.as_deref(), notes::Edition::Kit)?)?;
     }
 
     if args.build_only {
@@ -247,7 +205,7 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
         format!("OneiOS runtime {version}")
     };
     if let Some((name, _)) = apk {
-        title.push_str(&format!(", OneOS {name}"));
+        title.push_str(&format!(", OneiOS {name}"));
     }
     lane.phase("Uploading and checking release drafts");
     draft(lane, &tag, &title, &notes_path, &assets, &flags)?;
@@ -266,21 +224,6 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn changelog_only_links_a_numeric_pr_suffix() {
-        let notes = linked_changelog(
-            "v0.1.96",
-            "v0.1.97",
-            "new",
-            "Change (#407)\x1fabc\x1fab\nAnother (#not-a-pr)\x1fdef\x1fde",
-        )
-        .unwrap();
-        assert!(notes.contains("/compare/v0.1.96...new"));
-        assert!(notes.contains("/commit/abc"));
-        assert!(notes.contains("/pull/407"));
-        assert!(!notes.contains("/pull/not-a-pr"));
-    }
 
     #[test]
     fn local_checks_require_the_paired_digest_and_filename() -> Result<(), std::io::Error> {

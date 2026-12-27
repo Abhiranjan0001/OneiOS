@@ -37,6 +37,10 @@ pub mod sparse;
 pub mod speed;
 pub mod standby;
 mod typing;
+/// Send a bounded line through the native keyboard link without exposing it in process arguments.
+pub fn send_text(serial: Option<&str>, text: &str) -> anyhow::Result<()> {
+    typing::send_text(serial, text)
+}
 pub mod wifi;
 
 pub use checks::{checks_main, ChecksCli};
@@ -247,7 +251,7 @@ pub enum Command {
         /// New local path without an extension. The command appends .HEIC or .JPG.
         output_base: std::path::PathBuf,
         /// Shutter coordinates in screen percentages, X across and Y down.
-        #[arg(long, required = true, num_args = 2, value_names = ["X", "Y"], action = clap::ArgAction::Set)]
+        #[arg(long, required = true, num_args = 2, value_names = ["X", "Y"], action = clap::ArgAction::Set, value_parser = session::parse_percent)]
         tap: Vec<f64>,
     },
     /// Only during a session: the panel's level (/sys/class/backlight/panel0-backlight/brightness)
@@ -601,25 +605,35 @@ pub enum InjectCommand {
     /// Press and release the guest's power key once (takeover only).
     Power,
     /// One tap at X Y (percent of the screen)
-    Tap { x: f64, y: f64 },
+    Tap {
+        #[arg(value_parser = session::parse_percent)]
+        x: f64,
+        #[arg(value_parser = session::parse_percent)]
+        y: f64,
+    },
     /// A swipe from X1 Y1 to X2 Y2 (percent) in STEPS moves over MS milliseconds (defaults 12 and 200: a quick
     /// flick, as a page swipe needs; a slow drag that the page takes back is --ms 1500)
     Swipe {
+        #[arg(value_parser = session::parse_percent)]
         x1: f64,
+        #[arg(value_parser = session::parse_percent)]
         y1: f64,
+        #[arg(value_parser = session::parse_percent)]
         x2: f64,
+        #[arg(value_parser = session::parse_percent)]
         y2: f64,
-        #[arg(long, default_value_t = 12)]
+        #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u32).range(1..))]
         steps: u32,
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..))]
         ms: u32,
     },
-    /// Run a sequence of taps, swipes, power presses, and sleeps in one on-device script (from --file and/or inline args)
+    /// Check all taps, swipes, pinches, drags, waits and repeats before running one on-device script.
+    /// A one-point drag holds for HOLD_MS and lifts in place, e.g. "drag 600 0 50,25" (percent).
     Seq {
         /// Optional path to a `.seq` workload script (e.g. bench/extreme-home.seq)
         #[arg(long, value_name = "FILE")]
         file: Option<String>,
-        /// Optional inline sequence steps (e.g. "tap 50 50" "sleep 300")
+        /// Optional inline sequence steps (e.g. "tap 50 50" "wait 300")
         steps: Vec<String>,
     },
 }
@@ -918,7 +932,9 @@ pub fn main(cli: Cli) -> i32 {
             };
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
-        Command::Screenshot { out } => Adb::connect(serial).and_then(|adb| screenshot::run(&adb, &out)),
+        Command::Screenshot { out } => screenshot::validate_out(&out)
+            .and_then(|()| Adb::connect(serial))
+            .and_then(|adb| screenshot::run(&adb, &out)),
         Command::CameraModes { backend } => Adb::connect(serial).and_then(|adb| {
             let script = camera_modes_script(&backend)?;
             let report = adb.root_ok(&script, "reading the staged camera modes")?;
@@ -929,9 +945,9 @@ pub fn main(cli: Cli) -> i32 {
             print!("{report}");
             Ok(())
         }),
-        Command::CameraPhoto { output_base, tap } => {
-            Adb::connect(serial).and_then(|adb| screenshot::camera_photo(&adb, &output_base, tap[0], tap[1]))
-        }
+        Command::CameraPhoto { output_base, tap } => screenshot::validate_camera_photo_base(&output_base)
+            .and_then(|()| Adb::connect(serial))
+            .and_then(|adb| screenshot::camera_photo(&adb, &output_base, tap[0], tap[1])),
         Command::Backlight { command: BacklightCommand::Status } => {
             Adb::connect(serial).and_then(|adb| session::backlight_status(&adb))
         }
@@ -1037,16 +1053,16 @@ pub enum AppCommand {
     },
     /// The build's prerequisites: JDK 21, an Android SDK with platform 37, the GitHub Packages login
     Doctor,
-    /// adb install -r of the built APK, of APK, or of the CI prerelease oneios-VERSION; refuses another certificate
+    /// Install the manager with adb install -r. OneiOS installs alongside legacy OneOS
     Install {
         /// An APK file (default: the checkout's build output)
         apk: Option<String>,
-        /// The CI prerelease oneios-VERSION, downloaded with gh
-        #[arg(long)]
+        /// OneiOS release tag (v0.1.121) or legacy OneOS app version (0.4.86). Requires gh and a matching .sha256
+        #[arg(long, value_name = "TAG_OR_VERSION")]
         release: Option<String>,
-        /// The GitHub repository of --release
-        #[arg(long, default_value = "akshaynexus/OneOS")]
-        repo: String,
+        /// Override akshaynexus/OneiOS for v-tags or akshaynexus/OneOS for legacy versions
+        #[arg(long)]
+        repo: Option<String>,
         /// Where --release puts the download
         #[arg(long, default_value = "out/app")]
         dir: String,
@@ -1087,7 +1103,14 @@ pub fn app_main(cli: AppCli) -> i32 {
             // the checkout is needed only for its build output
             let f = if apk.is_none() && release.is_none() { fork().map(Some) } else { Ok(None) };
             f.and_then(|f| {
-                app::install(f.as_ref(), serial, apk.as_deref(), release.as_deref(), &repo, std::path::Path::new(&dir))
+                app::install(
+                    f.as_ref(),
+                    serial,
+                    apk.as_deref(),
+                    release.as_deref(),
+                    repo.as_deref(),
+                    std::path::Path::new(&dir),
+                )
             })
         }
         AppCommand::StageScripts => fork().and_then(|f| app::stage_scripts(&f, serial)),
@@ -1114,6 +1137,30 @@ mod cli_tests {
     struct TestPhoneCli {
         #[command(flatten)]
         cli: Cli,
+    }
+
+    #[test]
+    fn touch_arguments_are_checked_by_clap_before_adb_discovery() {
+        let parse =
+            |args: &str| TestPhoneCli::try_parse_from(["phone", "inject"].into_iter().chain(args.split_whitespace()));
+        for bad in [
+            "tap 0 NaN",
+            "tap inf 10",
+            "tap 101 10",
+            "tap 0",
+            "swipe 10 20 30 100.1",
+            "swipe NaN 20 30 40",
+            "swipe 10 20 30 40 --ms 0",
+            "swipe 10 20 30 40 --steps 0",
+            "swipe 10 20 30 40 --ms 1.2.3",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(parse("tap 100 0").is_ok());
+        assert!(matches!(
+            parse("swipe 0 99.5 100 0").unwrap().cli.command,
+            Command::Inject { command: InjectCommand::Swipe { steps: 12, ms: 200, .. } }
+        ));
     }
 
     #[test]
@@ -1220,6 +1267,8 @@ mod cli_tests {
             if output_base == std::path::Path::new("out/shot") && tap == [50.0, 82.5]));
         assert!(parse(&[]).is_err());
         assert!(parse(&["--tap", "45"]).is_err());
+        assert!(parse(&["--tap", "NaN", "82"]).is_err());
+        assert!(parse(&["--tap", "50", "110"]).is_err());
         assert!(parse(&["--tap", "50", "82", "--tap", "50", "82"]).is_err());
     }
 

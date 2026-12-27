@@ -135,6 +135,7 @@ fn rule_of(v: &Value, place: Place) -> Result<Rule, String> {
         "int" => RuleKind::Int,
         "size" => RuleKind::Size,
         "text" if items.is_some() => RuleKind::List,
+        "text" if v.get("name").and_then(Value::as_str) == Some("native-cellular-apn") => RuleKind::Apn,
         "text" => RuleKind::Text,
         other => return Err(format!("kind {other}")),
     };
@@ -170,6 +171,8 @@ fn rule_json(kind: Kind) -> Vec<(&'static str, Value)> {
         Kind::Size { min, max } => ("size", None, Some((i128::from(min), i128::from(max))), None, None),
         Kind::List { items, unique, trim } => ("text", None, None, Some((items, unique, trim)), None),
         Kind::Text { max_len } => ("text", None, None, None, Some(max_len)),
+        // Keep the text wire format readable by older tools and the Android editor.
+        Kind::Apn => ("text", None, None, None, Some(oneios_switches::APN_LIMIT + 1)),
     };
     vec![
         ("kind", Value::str(name)),

@@ -7,8 +7,8 @@
 //! CMS blob. The file is signed in place (cctools' codesign_allocate makes the room; a signature that is there is
 //! replaced). Thin 64-bit files only.
 //!
-//! Not made: the bundle seal (_CodeSignature/CodeResources, the Info.plist slot). The kernel checks neither for a
-//! library that dyld maps; only the CDHash has to be trusted.
+//! Standalone files have no bundle seal. For our cross-built macOS graphics bundle, each slice also signs
+//! the exact Info.plist and CodeResources installed alongside the universal executable.
 
 use crate::macho::MachO;
 use anyhow::{anyhow, bail, Context, Result};
@@ -20,7 +20,9 @@ const PAGE_SHIFT: u8 = 12;
 const PAGE: usize = 1 << PAGE_SHIFT;
 const CS_ADHOC: u32 = 0x2;
 const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
+const SLOT_INFO: u32 = 1;
 const SLOT_REQUIREMENTS: u32 = 2;
+const SLOT_RESOURCES: u32 = 3;
 const SLOT_ENTITLEMENTS: u32 = 5;
 const SLOT_DER: u32 = 7;
 
@@ -102,8 +104,53 @@ fn kind(v: &plist::Value) -> &'static str {
     }
 }
 
+/// External metadata shared by every slice of a macOS bundle with a flat Resources directory.
+pub struct BundleSeal<'a> {
+    info: &'a [u8],
+    resources: Vec<u8>,
+}
+
+impl<'a> BundleSeal<'a> {
+    pub fn new(info: &'a [u8], files: &[(&str, &[u8])]) -> Result<Self> {
+        let mut files2 = plist::Dictionary::new();
+        for &(name, data) in files {
+            if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {
+                bail!("invalid bundle resource name: {name}");
+            }
+            let mut entry = plist::Dictionary::new();
+            entry.insert("hash2".into(), plist::Value::Data(Sha256::digest(data).to_vec()));
+            files2.insert(format!("Resources/{name}"), entry.into());
+        }
+        let mut rules2 = plist::Dictionary::new();
+        rules2.insert("^Resources/".into(), true.into());
+        let mut envelope = plist::Dictionary::new();
+        envelope.insert("files2".into(), files2.into());
+        envelope.insert("rules2".into(), rules2.into());
+        let mut resources = Vec::new();
+        plist::Value::Dictionary(envelope).to_writer_xml(&mut resources)?;
+        Ok(Self { info, resources })
+    }
+
+    pub fn code_resources(&self) -> &[u8] {
+        &self.resources
+    }
+
+    pub fn sign_slice(&self, path: &str, identifier: &str, allocate: &Path) -> Result<Signed> {
+        sign_inner(path, identifier, None, allocate, Some(self))
+    }
+}
+
 /// The signature for `data` (whose LC_CODE_SIGNATURE says where it goes) and its CDHash.
 pub fn signature(data: &[u8], identifier: &str, entitlements: Option<&[u8]>) -> Result<(Vec<u8>, String)> {
+    signature_inner(data, identifier, entitlements, None)
+}
+
+fn signature_inner(
+    data: &[u8],
+    identifier: &str,
+    entitlements: Option<&[u8]>,
+    seal: Option<&BundleSeal<'_>>,
+) -> Result<(Vec<u8>, String)> {
     let m = MachO::parse(data)?;
     let (limit, _) = m.signature().ok_or_else(|| anyhow!("no LC_CODE_SIGNATURE"))?;
     let limit = limit as usize;
@@ -118,14 +165,21 @@ pub fn signature(data: &[u8], identifier: &str, entitlements: Option<&[u8]>) -> 
         special.push((SLOT_DER, blob(0xFADE_7172, &der(0x70, &body))));
     }
     special.sort_by_key(|(n, _)| *n);
-    let n_special = special.iter().map(|(n, _)| *n).max().unwrap_or(0);
+    // The external files have CodeDirectory hashes but are not embedded SuperBlob entries.
+    let n_special =
+        special.iter().map(|(n, _)| *n).max().unwrap_or(0).max(if seal.is_some() { SLOT_RESOURCES } else { 0 });
     let n_code = limit.div_ceil(PAGE);
     let header = 88usize;
     let hash_offset = header + ident.len() + 32 * n_special as usize;
     let mut slots = Vec::new();
     for n in (1..=n_special).rev() {
-        match special.iter().find(|(k, _)| *k == n) {
-            Some((_, b)) => slots.extend_from_slice(&Sha256::digest(b)),
+        let payload = match (n, seal) {
+            (SLOT_INFO, Some(seal)) => Some(seal.info),
+            (SLOT_RESOURCES, Some(seal)) => Some(seal.code_resources()),
+            _ => special.iter().find(|(k, _)| *k == n).map(|(_, b)| b.as_slice()),
+        };
+        match payload {
+            Some(b) => slots.extend_from_slice(&Sha256::digest(b)),
             None => slots.extend_from_slice(&[0u8; 32]),
         }
     }
@@ -233,6 +287,16 @@ pub fn allocator(repo: &Path) -> Result<PathBuf> {
 
 /// Sign `path` in place.
 pub fn sign(path: &str, identifier: &str, entitlements: Option<&[u8]>, allocate: &Path) -> Result<Signed> {
+    sign_inner(path, identifier, entitlements, allocate, None)
+}
+
+fn sign_inner(
+    path: &str,
+    identifier: &str,
+    entitlements: Option<&[u8]>,
+    allocate: &Path,
+    seal: Option<&BundleSeal<'_>>,
+) -> Result<Signed> {
     use std::os::unix::fs::PermissionsExt;
     let data = std::fs::read(path)?;
     let m = MachO::parse(&data)?;
@@ -288,7 +352,7 @@ pub fn sign(path: &str, identifier: &str, entitlements: Option<&[u8]>, allocate:
             out[8..12].copy_from_slice(&0x8000_0002u32.to_le_bytes());
         }
         let (offset, size) = sig_loc.ok_or_else(|| anyhow!("codesign_allocate made no LC_CODE_SIGNATURE"))?;
-        let (sig, cd) = signature(&out, identifier, entitlements)?;
+        let (sig, cd) = signature_inner(&out, identifier, entitlements, seal)?;
         cdhash = cd;
         let (offset, size) = (offset as usize, size as usize);
         if sig.len() > size || offset + size != out.len() {
@@ -346,6 +410,41 @@ pub fn run(identifier: Option<&str>, entitlements: Option<&str>, json: bool, fil
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_guest_slice_seals_bundle_files_without_embedding_them() {
+        let seal = BundleSeal::new(b"test Info.plist", &[("wire-version-3", b"")]).unwrap();
+        let resources = plist::Value::from_reader(std::io::Cursor::new(seal.code_resources())).unwrap();
+        let entry = &resources.as_dictionary().unwrap()["files2"].as_dictionary().unwrap()["Resources/wire-version-3"];
+        assert_eq!(entry.as_dictionary().unwrap()["hash2"].as_data().unwrap(), &Sha256::digest(b"")[..]);
+        // Minimal thin bundle with a __TEXT segment and an LC_CODE_SIGNATURE.
+        let mut data = [0u8; 128];
+        for (offset, value) in [
+            (0, 0xfeed_facfu32),
+            (4, 0x0100_000c),
+            (12, 8),
+            (16, 2),
+            (20, 88),
+            (32, 0x19),
+            (36, 72),
+            (80, 128),
+            (104, 0x1d),
+            (108, 16),
+            (112, 128),
+        ] {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        data[40..46].copy_from_slice(b"__TEXT");
+        let (sig, _) = signature_inner(&data, "org.reims.graphics", None, Some(&seal)).unwrap();
+        let dir = crate::macho::signature_blob(&sig, 0xfade_0c02).unwrap();
+        let offset = u32::from_be_bytes(dir[16..20].try_into().unwrap()) as usize;
+        assert_eq!(&dir[24..28], &3u32.to_be_bytes());
+        assert_eq!(&dir[offset - 32..offset], &Sha256::digest(seal.info)[..]);
+        assert_eq!(&dir[offset - 96..offset - 64], &Sha256::digest(seal.code_resources())[..]);
+        assert_eq!(&sig[8..12], &3u32.to_be_bytes());
+        let (bare, _) = signature(&data, "org.reims.graphics", None).unwrap();
+        assert_eq!(&crate::macho::signature_blob(&bare, 0xfade_0c02).unwrap()[24..28], &2u32.to_be_bytes());
+    }
 
     #[test]
     fn integers_as_python_writes_them() {

@@ -9,6 +9,10 @@ realtime threads for the threads iOS marks realtime.
 
 ## How to resume
 
+The [current audit](idroid-1a7bdada.md) covers all upstream changes since the
+[previous ledger](idroid-40914818.md), including the gap before the old gitlink.
+See [GPU patch replay](gpu-patches.md) for the exact post-application trees.
+
 1. `git fetch origin && git checkout native-runtime/ikernel-rust` (worktree `out/wt-native-runtime`). Every agent reads `AGENT-BRIEF.md` first.
 2. Read the table below, then the handoff note of the part you take over (`docs/port-handoff/<part>.md`): what is done,
    what is in progress, the next step, and the exact test commands.
@@ -45,7 +49,7 @@ realtime threads for the threads iOS marks realtime.
 | G7 image/traps/signals | `loader.rs`, `darwin.rs`, `trap.rs`, `signals.rs`, `codesign.rs` | `g7.md` | Done (`3bf37771`) |
 
 G1-G7 paths are under `runtime/ikernel/src/`. Not ported to Rust on purpose: reims-vgpu, metal2vulkan, Mesa (pinned
-source plus iDroid's 56 GPU patches, built by oneios-tool); iDroid's Android app (replaced by the xnuhost bridge);
+source plus iDroid's pinned GPU series, built by oneios-tool); iDroid's Android app (replaced by the xnuhost bridge);
 iDroid's iOS-side helpers in `guest/` (run inside iOS, built as they are).
 
 ## Proof

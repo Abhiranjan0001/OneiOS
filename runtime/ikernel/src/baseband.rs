@@ -819,8 +819,14 @@ const LAUNCHD_DISABLED_PLIST_REL: &str = "private/var/db/com.apple.xpc.launchd/d
 const RADIO_MANAGER_MARKER: &str = "private/var/oneios/wireless-radio-manager-no-baseband";
 // Keep in step with fwprep's CELLULAR_DISABLED_LABELS. The launchd job
 // definition still controls activation (CallKit listeners are on demand).
-const COMMCENTER_LABELS: [&str; 3] =
-    ["com.apple.CommCenter", "com.apple.CommCenterMobileHelper", "com.apple.telephonyutilities.callservicesd"];
+const COMMCENTER_LABELS: [&str; 6] = [
+    "com.apple.CommCenter",
+    "com.apple.CommCenterMobileHelper",
+    "com.apple.telephonyutilities.callservicesd",
+    "com.apple.imagent",
+    "com.apple.StatusKitAgent",
+    "com.apple.cmfsyncagent",
+];
 
 fn file_stamp(path: &std::path::Path) -> (u64, u64) {
     let Ok(md) = std::fs::metadata(path) else {
@@ -4050,6 +4056,9 @@ mod tests {
             "\t<key>com.apple.CommCenter</key>\n\t<true/>\n",
             "\t<key>com.apple.CommCenterMobileHelper</key>\n\t<true/>\n",
             "\t<key>com.apple.telephonyutilities.callservicesd</key>\n\t<true/>\n",
+            "\t<key>com.apple.imagent</key>\n\t<true/>\n",
+            "\t<key>com.apple.StatusKitAgent</key>\n\t<true/>\n",
+            "\t<key>com.apple.cmfsyncagent</key>\n\t<true/>\n",
             "\t<key>com.apple.nfcd</key>\n\t<true/>\n",
             "</dict>\n</plist>\n",
         );
@@ -4067,6 +4076,9 @@ mod tests {
         assert!(updated.contains("<key>com.apple.CommCenter</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.CommCenterMobileHelper</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.telephonyutilities.callservicesd</key>\n\t<false/>"));
+        assert!(updated.contains("<key>com.apple.imagent</key>\n\t<false/>"));
+        assert!(updated.contains("<key>com.apple.StatusKitAgent</key>\n\t<false/>"));
+        assert!(updated.contains("<key>com.apple.cmfsyncagent</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.nfcd</key>\n\t<true/>"));
         // Idempotent second call.
         assert!(!sync_cellular_jobs(&root, true, true));

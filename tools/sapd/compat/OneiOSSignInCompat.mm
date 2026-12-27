@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Vendored from tiann/iauth@88c16e9be61b92914ad474b30f35a6ed5fa58670 (GPL-3.0-or-later); adapted for OneiOS.
+// Reset and renewal limits adapted from tiann/iauth@dc9228b5911317964c0e497ba459767aba7d352a.
 //
 // iOS-27 clean sign-in / sign-out compatibility hooks, ported from iauth's src/auth_compat.mm
 // (the AuthKit/BAA, CDP, IDSSignInController, AppleAccount sign-out and MobileActivation parts).
@@ -20,12 +21,17 @@
 #if defined(__APPLE__) && defined(__OBJC__)
 
 #import "OneiOSSignInCompat.h"
+#include "OneiOSSignInRetry.h"
 
+#import <Accounts/ACAccountStore.h>
 #import <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <errno.h>
 #import <objc/message.h>
 #import <os/log.h>
 #import <pthread.h>
-#import <time.h>
+#include <stdlib.h>
+#include <time.h>
 
 #define SIGNIN_LOG(fmt, ...) os_log(OS_LOG_DEFAULT, "OneiOSSignInCompat: " fmt, ##__VA_ARGS__)
 
@@ -34,13 +40,15 @@ namespace {
 // Standard self/_cmd prefix tables for the ABI check.
 const char *const kArgs0[] = {"@", ":"};
 const char *const kArgs1Obj[] = {"@", ":", "@"};
-const char *const kArgs2Obj[] = {"@", ":", "@", "@"};                   // obj, completion
 const char *const kArgs3Obj[] = {"@", ":", "@", "@", "@"};              // obj, obj, completion
 const char *const kArgsCtxForceComp[] = {"@", ":", "@", "BOOL", "@"};   // ctx, forceFetch, completion
 const char *const kArgsCanRemove[] = {"@", ":", "@", "@", "^@"};        // account, store, NSError**
 const char *const kArgsSignInCred[] = {"@", ":", "@", "@", "INT", "BOOL", "@"};
 const char *const kArgsSignInUser[] = {"@", ":", "@", "INT", "BOOL", "@"};
 const char *const kArgsExcludeBaa[] = {"@", ":", "@", "@", "@"};        // procName, hostName, completion
+const char *const kArgsErase[] = {"@", ":", "@?"};
+const char *const kArgsSync[] = {"@", ":", "@", "@?"};
+const char *const kArgsRenew[] = {"@", ":", "@", "@", "@?"};
 
 int64_t parse_u64_obj(id obj) {
   if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj unsignedLongLongValue];
@@ -101,6 +109,124 @@ NSString *acct_type_ident(id account) {
   if (!at || ![at respondsToSelector:sel_registerName("identifier")]) return nil;
   id ident = ((id (*)(id, SEL))objc_msgSend)(at, sel_registerName("identifier"));
   return [ident isKindOfClass:[NSString class]] ? (NSString *)ident : nil;
+}
+
+// --- Bound AuthKit's reset loop and explicitly silent account renewals ------------------------
+
+pthread_mutex_t g_retry_mu = PTHREAD_MUTEX_INITIALIZER;
+NSMapTable<id, NSMutableData *> *g_reset_runs;
+oneios_renew_table g_renewals;
+
+uint64_t retry_now_ms() { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / NSEC_PER_MSEC; }
+
+NSError *retry_later() { return [NSError errorWithDomain:NSPOSIXErrorDomain code:EAGAIN userInfo:nil]; }
+
+typedef void (^ResetCompletion)(BOOL, NSError *);
+
+// The native service has no account argument. Scope its run to that instance, shared
+// by erase and sync. Hooking the forwarding layers too would charge one request twice.
+ResetCompletion guard_reset(id service, ResetCompletion completion) {
+  if (!completion) return nil;
+  pthread_mutex_lock(&g_retry_mu);
+  if (!g_reset_runs) {
+    g_reset_runs = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory |
+                                                       NSPointerFunctionsObjectPointerPersonality
+                                         valueOptions:NSPointerFunctionsStrongMemory];
+  }
+  NSMutableData *state = [g_reset_runs objectForKey:service];
+  if (!state) {
+    state = [NSMutableData dataWithLength:sizeof(oneios_reset_run)];
+    [g_reset_runs setObject:state forKey:service];
+  }
+  int seconds = oneios_reset_begin(static_cast<oneios_reset_run *>(state.mutableBytes), retry_now_ms());
+  pthread_mutex_unlock(&g_retry_mu);
+
+  if (!seconds) return completion;
+  dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+  if (seconds < 0) {
+    dispatch_async(queue, ^{ completion(NO, retry_later()); });
+    return nil;
+  }
+  // Keep the real operation on the caller's queue. Only pace the successful
+  // response that causes AuthKit to resubmit. Never schedule an erase for later.
+  return ^(BOOL ok, NSError *error) {
+    if (oneios_reset_defer(seconds, ok, error != nil)) {
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC), queue, ^{
+        completion(ok, error);
+      });
+    } else {
+      completion(ok, error);
+    }
+  };
+}
+
+IMP g_orig_nat_erase = nullptr;
+BOOL g_h_nat_erase = NO;
+void hook_nat_erase(id self, SEL cmd, ResetCompletion completion) {
+  auto orig = reinterpret_cast<decltype(&hook_nat_erase)>(__atomic_load_n(&g_orig_nat_erase, __ATOMIC_ACQUIRE));
+  ResetCompletion guarded = guard_reset(self, completion);
+  if (!completion || guarded) orig(self, cmd, guarded);
+}
+
+IMP g_orig_nat_sync = nullptr;
+BOOL g_h_nat_sync = NO;
+void hook_nat_sync(id self, SEL cmd, id simData, ResetCompletion completion) {
+  auto orig = reinterpret_cast<decltype(&hook_nat_sync)>(__atomic_load_n(&g_orig_nat_sync, __ATOMIC_ACQUIRE));
+  ResetCompletion guarded = guard_reset(self, completion);
+  if (!completion || guarded) orig(self, cmd, simData, guarded);
+}
+
+// Use the loaded Accounts framework's own option keys. Missing keys, ambiguous
+// options, prompts and forced renewals always go straight to the original method.
+NSString *renew_key(const char *symbol) {
+  auto key = static_cast<NSString *const __unsafe_unretained *>(dlsym(RTLD_DEFAULT, symbol));
+  return key ? *key : nil;
+}
+
+int renew_option(id value) {
+  if (!value || [@NO isEqual:value]) return 0;
+  return [@YES isEqual:value] ? 1 : -1;
+}
+
+bool silent_renewal(id options) {
+  if (![options isKindOfClass:[NSDictionary class]]) return false;
+  static NSString *avoidUI, *prompt, *force;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    avoidUI = renew_key("kACRenewCredentialsShouldAvoidUIKey");
+    prompt = renew_key("kACRenewCredentialsShouldPromptBeforeRenewKey");
+    force = renew_key("kACRenewCredentialsShouldForceKey");
+  });
+  if (!avoidUI || !prompt || !force) return false;
+  NSDictionary *opts = options;
+  return oneios_renew_is_silent(renew_option(opts[avoidUI]), renew_option(opts[prompt]), renew_option(opts[force]));
+}
+
+IMP g_orig_acd_renew = nullptr;
+BOOL g_h_acd_renew = NO;
+// ACDAccountStore's private callback boxes the result. ACAccountStore's public one does not.
+void hook_acd_renew(id self, SEL cmd, id account, id options, void (^completion)(NSNumber *, NSError *)) {
+  auto orig = reinterpret_cast<decltype(&hook_acd_renew)>(__atomic_load_n(&g_orig_acd_renew, __ATOMIC_ACQUIRE));
+  SEL identifier = sel_registerName("identifier");
+  if (completion && silent_renewal(options) &&
+      [acct_type_ident(account) isEqualToString:@"com.apple.account.AppleAccount"] &&
+      [account respondsToSelector:identifier]) {
+    id key = ((id (*)(id, SEL))objc_msgSend)(account, identifier);
+    if ([key isKindOfClass:[NSString class]] && [(NSString *)key length] <= ONEIOS_RENEW_ID_BYTES) {
+      NSData *bytes = [(NSString *)key dataUsingEncoding:NSUTF8StringEncoding];
+      pthread_mutex_lock(&g_retry_mu);
+      bool allowed = oneios_renew_admit(&g_renewals, static_cast<const char *>(bytes.bytes), bytes.length,
+                                        retry_now_ms());
+      pthread_mutex_unlock(&g_retry_mu);
+      if (!allowed) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+          completion(@(ACAccountCredentialRenewResultFailed), retry_later());
+        });
+        return;
+      }
+    }
+  }
+  orig(self, cmd, account, options, completion);
 }
 
 // --- BAA attestation exemption ---------------------------------------------------------------
@@ -206,195 +332,6 @@ void hook_svc_refresh_baa(id, SEL, void (^completion)(NSError *)) { reply_ok_err
 IMP g_orig_apc_refresh_baa = nullptr;
 BOOL g_h_apc_refresh_baa = NO;
 void hook_apc_refresh_baa(id, SEL, void (^completion)(NSError *)) { reply_ok_err_async(completion); }
-
-// --- GSA HTTP 433/434 Anisette reset/sync loop breaker (tiann/iauth dc9228b) -----------------
-
-int64_t monotonic_ms() {
-  struct timespec ts = {};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
-}
-
-// GSA can answer a request with "provision again" (HTTP 433) or "sync" (434). AuthKit then erases or
-// syncs, and sends the same request once more for as long as it is told that succeeded. Back off with
-// 0, 1, 2, 4, 8, 16 s waits and fail on the 7th order so the sign-in sheet ends instead of spinning.
-constexpr int64_t kResetRunGapMs = 60000;
-constexpr uint32_t kResetRunMax = 6;
-
-pthread_mutex_t g_reset_mu = PTHREAD_MUTEX_INITIALIZER;
-int64_t g_last_reset_ms = 0;
-uint32_t g_reset_run = 0;
-
-void answer_anisette_reset(const char *reason, void (^completion)(BOOL, NSError *)) {
-  if (!completion) return;
-  void (^cb)(BOOL, NSError *) = [completion copy];
-  int64_t now = monotonic_ms();
-  pthread_mutex_lock(&g_reset_mu);
-  if (g_last_reset_ms == 0 || now - g_last_reset_ms > kResetRunGapMs) g_reset_run = 0;
-  g_last_reset_ms = now;
-  uint32_t run = ++g_reset_run;
-  bool give_up = run > kResetRunMax;
-  if (give_up) g_reset_run = 0;
-  pthread_mutex_unlock(&g_reset_mu);
-
-  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-  if (give_up) {
-    SIGNIN_LOG("%s: GSA refused the identity %u times in a row, giving up", reason, run);
-    dispatch_async(q, ^{
-      cb(NO, [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil]);
-    });
-    return;
-  }
-  if (run == 1) {
-    dispatch_async(q, ^{
-      BOOL ok = oneios_signin_anisette_available() && oneios_signin_anisette_headers() != nil;
-      cb(ok, ok ? nil : [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil]);
-    });
-    return;
-  }
-  int64_t wait_s = 1LL << (run - 2);
-  SIGNIN_LOG("%s: order %u in a row, keeping the identity, retry in %lld s", reason, run,
-             static_cast<long long>(wait_s));
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait_s * static_cast<int64_t>(NSEC_PER_SEC)), q, ^{
-    BOOL ok = oneios_signin_anisette_available() && oneios_signin_anisette_headers() != nil;
-    cb(ok, ok ? nil : [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil]);
-  });
-}
-
-IMP g_orig_nat_sync = nullptr;
-BOOL g_h_nat_sync = NO;
-void hook_nat_sync(id, SEL, id, void (^completion)(BOOL, NSError *)) {
-  answer_anisette_reset("nat_sync", completion);
-}
-
-IMP g_orig_nat_erase = nullptr;
-BOOL g_h_nat_erase = NO;
-void hook_nat_erase(id, SEL, void (^completion)(BOOL, NSError *)) {
-  answer_anisette_reset("nat_erase", completion);
-}
-
-IMP g_orig_svc_sync_ctx = nullptr;
-BOOL g_h_svc_sync_ctx = NO;
-void hook_svc_sync_ctx(id, SEL, id, id, void (^completion)(BOOL, NSError *)) {
-  answer_anisette_reset("svc_sync_ctx", completion);
-}
-
-IMP g_orig_svc_sync_dev = nullptr;
-BOOL g_h_svc_sync_dev = NO;
-void hook_svc_sync_dev(id, SEL, id, id, void (^completion)(BOOL, NSError *)) {
-  answer_anisette_reset("svc_sync_dev", completion);
-}
-
-IMP g_orig_svc_erase_dev = nullptr;
-BOOL g_h_svc_erase_dev = NO;
-void hook_svc_erase_dev(id, SEL, id, void (^completion)(BOOL, NSError *)) {
-  answer_anisette_reset("svc_erase_dev", completion);
-}
-
-IMP g_orig_apc_sync_comp = nullptr;
-BOOL g_h_apc_sync_comp = NO;
-void hook_apc_sync_comp(id, SEL, id, void (^completion)(BOOL, NSError *)) {
-  answer_anisette_reset("apc_sync_comp", completion);
-}
-
-IMP g_orig_apc_erase_comp = nullptr;
-BOOL g_h_apc_erase_comp = NO;
-void hook_apc_erase_comp(id, SEL, void (^completion)(BOOL, NSError *)) {
-  answer_anisette_reset("apc_erase_comp", completion);
-}
-
-// --- Per-account ACDAccountStore renewal throttle (tiann/iauth dc9228b) ----------------------
-
-pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
-NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *g_aa_renewed = nil;
-constexpr int64_t kRenewFreshMs = 60000;
-constexpr long long kRenewFreshAnswers = 5;
-
-NSString *acct_ident(id account) {
-  if (!account || ![account respondsToSelector:sel_registerName("identifier")]) return nil;
-  id v = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("identifier"));
-  return ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) ? [(NSString *)v copy] : nil;
-}
-
-NSString *acct_parent_type_ident(id account) {
-  if (!account || ![account respondsToSelector:sel_registerName("parentAccount")]) return nil;
-  id parent = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("parentAccount"));
-  return acct_type_ident(parent);
-}
-
-typedef void (*acd_renew_fn)(id, SEL, id, id, id);
-IMP g_orig_acd_renew = nullptr;
-BOOL g_h_acd_renew = NO;
-void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
-  auto orig = reinterpret_cast<acd_renew_fn>(g_orig_acd_renew);
-  NSString *acctType = acct_type_ident(account);
-  NSString *parentType = acct_parent_type_ident(account);
-  bool isAA = [acctType isEqualToString:@"com.apple.account.AppleAccount"] ||
-              [parentType isEqualToString:@"com.apple.account.AppleAccount"] ||
-              [acctType isEqualToString:@"com.apple.account.CloudKit"] ||
-              [acctType isEqualToString:@"com.apple.account.DeviceLocator"] ||
-              [acctType isEqualToString:@"com.apple.account.FindMyFriends"];
-  if (!isAA) {
-    if (orig) orig(self, _cmd, account, options, comp);
-    return;
-  }
-  NSString *acctIdent = acct_ident(account);
-  id client = [self respondsToSelector:sel_registerName("client")]
-                  ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("client"))
-                  : nil;
-  NSString *bid = (client && [client respondsToSelector:sel_registerName("bundleID")])
-                      ? ((id (*)(id, SEL))objc_msgSend)(client, sel_registerName("bundleID"))
-                      : nil;
-  NSString *cname = (client && [client respondsToSelector:sel_registerName("name")])
-                        ? ((id (*)(id, SEL))objc_msgSend)(client, sel_registerName("name"))
-                        : nil;
-  NSString *clientTag = ([bid isKindOfClass:[NSString class]] && bid.length > 0)
-                            ? [bid copy]
-                            : (([cname isKindOfClass:[NSString class]] && cname.length > 0) ? [cname copy] : @"unknown");
-  const char *cstr = clientTag.UTF8String ?: "unknown";
-  bool is_findmy_daemon = (strstr(cstr, "findmy") != nullptr || strstr(cstr, "searchpartyd") != nullptr);
-  bool is_interactive = (strstr(cstr, "Preferences") != nullptr || strstr(cstr, "Setup") != nullptr ||
-                         strstr(cstr, "PurpleBuddy") != nullptr);
-  if (is_findmy_daemon) {
-    if (comp) {
-      void (^cb)(NSNumber *, NSError *) = [comp copy];
-      cb(@(1), nil);  // ACAccountCredentialRenewResultRejected
-    }
-    return;
-  }
-  if (!is_interactive) {
-    pthread_mutex_lock(&g_aa_renew_mu);
-    NSArray<NSNumber *> *last = acctIdent ? g_aa_renewed[acctIdent] : nil;
-    bool recent = last != nil && monotonic_ms() - last[0].longLongValue < kRenewFreshMs;
-    long long answers = recent ? last[1].longLongValue + 1 : 0;
-    if (recent && acctIdent) g_aa_renewed[acctIdent] = @[ last[0], @(answers) ];
-    pthread_mutex_unlock(&g_aa_renew_mu);
-    if (recent) {
-      if (comp) {
-        void (^cb)(NSNumber *, NSError *) = [comp copy];
-        cb(@(answers <= kRenewFreshAnswers ? 0 : 1), nil);
-      }
-      return;
-    }
-    if ([options isKindOfClass:[NSDictionary class]] && ((NSDictionary *)options)[@"ShouldForce"]) {
-      NSMutableDictionary *m = [(NSDictionary *)options mutableCopy];
-      [m removeObjectForKey:@"ShouldForce"];
-      options = m;
-    }
-  }
-  void (^origCb)(NSNumber *, NSError *) = comp ? [comp copy] : nil;
-  void (^wrap)(NSNumber *, NSError *) = ^(NSNumber *resObj, NSError *err) {
-    long rv = [resObj respondsToSelector:@selector(longValue)] ? [resObj longValue] : -1L;
-    if (rv == 0L && acctIdent) {
-      pthread_mutex_lock(&g_aa_renew_mu);
-      if (!g_aa_renewed) g_aa_renewed = [NSMutableDictionary dictionaryWithCapacity:4];
-      g_aa_renewed[acctIdent] = @[ @(monotonic_ms()), @0 ];
-      pthread_mutex_unlock(&g_aa_renew_mu);
-    }
-    if (origCb) origCb(resObj, err);
-  };
-  if (orig) orig(self, _cmd, account, options, wrap);
-}
 
 // --- cdpd repair-loop prevention -------------------------------------------------------------
 
@@ -607,6 +544,22 @@ BOOL oneios_appleid_activate_signin_compat(NSError **error) {
         &g_orig_nat_vm_baa_exempt, &g_h_nat_vm_baa_exempt,
         @"-[AKNativeAnisetteService _isProcessExemptedFromVMBAA]", &firstError);
 
+    const char *process = getprogname();
+    if (oneios_signin_retry_limit_enabled(getenv("ONEIOS_APPLEID_SIGNIN_RETRY_LIMIT"))) {
+      if (process && (!strcmp(process, "akd") || !strcmp(process, "adid"))) {
+        reg(nat, "eraseAnisetteWithCompletion:", "v", kArgsErase, 3, reinterpret_cast<IMP>(hook_nat_erase),
+            &g_orig_nat_erase, &g_h_nat_erase, @"-[AKNativeAnisetteService eraseAnisetteWithCompletion:]", &firstError);
+        reg(nat, "syncAnisetteWithSIMData:completion:", "v", kArgsSync, 4, reinterpret_cast<IMP>(hook_nat_sync),
+            &g_orig_nat_sync, &g_h_nat_sync, @"-[AKNativeAnisetteService syncAnisetteWithSIMData:completion:]",
+            &firstError);
+      }
+      if (process && !strcmp(process, "accountsd")) {
+        reg(objc_getClass("ACDAccountStore"), "renewCredentialsForAccount:options:completion:", "v", kArgsRenew, 5,
+            reinterpret_cast<IMP>(hook_acd_renew), &g_orig_acd_renew, &g_h_acd_renew,
+            @"-[ACDAccountStore renewCredentialsForAccount:options:completion:]", &firstError);
+      }
+    }
+
     Class baa = objc_getClass("AKBAAAttestationData");
     reg(baa, "updateFromAnisetteData:", "v", kArgs1Obj, 3, reinterpret_cast<IMP>(hook_baa_update),
         &g_orig_baa_update, &g_h_baa_update, @"-[AKBAAAttestationData updateFromAnisetteData:]", &firstError);
@@ -623,34 +576,6 @@ BOOL oneios_appleid_activate_signin_compat(NSError **error) {
     reg(apc, "refreshBAADeviceTokenWithCompletion:", "v", kArgs1Obj, 3,
         reinterpret_cast<IMP>(hook_apc_refresh_baa), &g_orig_apc_refresh_baa, &g_h_apc_refresh_baa,
         @"-[AKAnisetteProvisioningController refreshBAADeviceTokenWithCompletion:]", &firstError);
-
-    // GSA HTTP 433/434 Anisette reset/sync loop breaker.
-    reg(nat, "syncAnisetteWithSIMData:completion:", "v", kArgs2Obj, 4, reinterpret_cast<IMP>(hook_nat_sync),
-        &g_orig_nat_sync, &g_h_nat_sync, @"-[AKNativeAnisetteService syncAnisetteWithSIMData:completion:]",
-        &firstError);
-    reg(nat, "eraseAnisetteWithCompletion:", "v", kArgs1Obj, 3, reinterpret_cast<IMP>(hook_nat_erase),
-        &g_orig_nat_erase, &g_h_nat_erase, @"-[AKNativeAnisetteService eraseAnisetteWithCompletion:]", &firstError);
-    reg(svc, "syncAnisetteForContext:withSIMData:completion:", "v", kArgs3Obj, 5,
-        reinterpret_cast<IMP>(hook_svc_sync_ctx), &g_orig_svc_sync_ctx, &g_h_svc_sync_ctx,
-        @"-[AKAnisetteProvisioningService syncAnisetteForContext:withSIMData:completion:]", &firstError);
-    reg(svc, "syncAnisetteWithSIMData:device:completion:", "v", kArgs3Obj, 5,
-        reinterpret_cast<IMP>(hook_svc_sync_dev), &g_orig_svc_sync_dev, &g_h_svc_sync_dev,
-        @"-[AKAnisetteProvisioningService syncAnisetteWithSIMData:device:completion:]", &firstError);
-    reg(svc, "eraseAnisetteForDevice:completion:", "v", kArgs2Obj, 4, reinterpret_cast<IMP>(hook_svc_erase_dev),
-        &g_orig_svc_erase_dev, &g_h_svc_erase_dev,
-        @"-[AKAnisetteProvisioningService eraseAnisetteForDevice:completion:]", &firstError);
-    reg(apc, "syncWithSIMData:completion:", "v", kArgs2Obj, 4, reinterpret_cast<IMP>(hook_apc_sync_comp),
-        &g_orig_apc_sync_comp, &g_h_apc_sync_comp, @"-[AKAnisetteProvisioningController syncWithSIMData:completion:]",
-        &firstError);
-    reg(apc, "eraseWithCompletion:", "v", kArgs1Obj, 3, reinterpret_cast<IMP>(hook_apc_erase_comp),
-        &g_orig_apc_erase_comp, &g_h_apc_erase_comp, @"-[AKAnisetteProvisioningController eraseWithCompletion:]",
-        &firstError);
-
-    // Per-account renewal throttle (accountsd).
-    Class acdStore = objc_getClass("ACDAccountStore");
-    reg(acdStore, "renewCredentialsForAccount:options:completion:", "v", kArgs3Obj, 5,
-        reinterpret_cast<IMP>(hook_acd_renew), &g_orig_acd_renew, &g_h_acd_renew,
-        @"-[ACDAccountStore renewCredentialsForAccount:options:completion:]", &firstError);
 
     // cdpd repair-loop prevention.
     Class cdpd = objc_getClass("CDPDClientHandler");
@@ -726,23 +651,19 @@ BOOL oneios_appleid_activate_signin_compat(NSError **error) {
 }
 
 void oneios_signin_compat_reset_for_test(void) {
+  pthread_mutex_lock(&g_retry_mu);
+  g_reset_runs = nil;
+  g_renewals = {};
+  pthread_mutex_unlock(&g_retry_mu);
   BOOL *flags[] = {&g_h_ak_device_strong_id, &g_h_ak_should_exclude_baa, &g_h_nat_vm_baa_exempt, &g_h_baa_update,
-                   &g_h_baa_encode, &g_h_baa_headers, &g_h_svc_refresh_baa, &g_h_apc_refresh_baa, &g_h_nat_sync,
-                   &g_h_nat_erase, &g_h_svc_sync_ctx, &g_h_svc_sync_dev, &g_h_svc_erase_dev, &g_h_apc_sync_comp,
-                   &g_h_apc_erase_comp, &g_h_acd_renew,
+                   &g_h_nat_erase, &g_h_nat_sync, &g_h_acd_renew,
+                   &g_h_baa_encode, &g_h_baa_headers, &g_h_svc_refresh_baa, &g_h_apc_refresh_baa,
                    &g_h_cdpd_handle_state, &g_h_cdpd_repair_cdp, &g_h_cdpd_repair_pdp, &g_h_cdpd_should_repair,
                    &g_h_cdpd_should_auth_repair, &g_h_cdpd_should_silent, &g_h_cdpd_allow_enroll, &g_h_ids_timeout,
                    &g_h_ids_cred, &g_h_ids_user, &g_h_acd_can_remove, &g_h_aa_better_signout,
                    &g_h_aaui_signout_redesign, &g_h_aaui_so_dataclass, &g_h_mad_should_hactivate,
                    &g_h_mad_get_state};
   for (BOOL *f : flags) *f = NO;
-  pthread_mutex_lock(&g_reset_mu);
-  g_last_reset_ms = 0;
-  g_reset_run = 0;
-  pthread_mutex_unlock(&g_reset_mu);
-  pthread_mutex_lock(&g_aa_renew_mu);
-  g_aa_renewed = nil;
-  pthread_mutex_unlock(&g_aa_renew_mu);
 }
 
 #endif /* __APPLE__ && __OBJC__ */

@@ -1,4 +1,4 @@
-From d63f9e81d510ab18f4ea2b42fa99f98b5b7ebb23 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Mon, 21 Dec 2026 12:10:10 +0300
 Subject: [PATCH] Specialize integer imageblock writes from compute texture
@@ -8,12 +8,12 @@ Compile unsigned storage choices only for missing kernel texture types.
 Validate each binding and select signed or mixed variants through the
 existing compute cache. Keep other failures and storage checks intact.
 Exercise slot 3 rebinds, readback, refusals and cache reuse.
----
+
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index c9769c94e648a7dc389da1479161fa40171801a0..7b1275ab54c4abacbe7a7263cf30d1e1d0ac026c 100644
+index 56d4c3726d44fe400c32f5f1085eb6274adda316..36db7edbe6d51d4ab2839ae3a7596b7d5332af3d 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
-@@ -1465,10 +1465,45 @@ impl ComputeCommandEncoder {
+@@ -1659,10 +1659,44 @@ impl ComputeCommandEncoder {
              // the textures it reaches through handles, which the runtime does not make, the one
              // without rows runs, and its slots keep the copies.
              let mut rows = self.rows_slots(interface);
@@ -55,17 +55,16 @@ index c9769c94e648a7dc389da1479161fa40171801a0..7b1275ab54c4abacbe7a7263cf30d1e1
 -                slots: [first.as_ref().map_or(Vec::new(), |_| aliases), Vec::new()],
 +                slots: [aliases, Vec::new()],
              };
--            let needed = |rows: u128| first.is_some() || words != 0 || chroma.any() || rows != 0;
-+            let needed =
-+                |rows: u128| first.is_some() || words != 0 || chroma.any() || signed || rows != 0;
+-            let other = chroma.any() || extended != state.extended();
++            let other = signed || chroma.any() || extended != state.extended();
+             let needed = |rows: u128| first.is_some() || words != 0 || other || rows != 0;
              let mut found = match needed(rows) {
                  true => state.variant(aliases.clone(), words, chroma, rows != 0),
-                 false => None,
 diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
-index 49f397e46e292ccef656a6c33ce4a7ec620b900a..a839cb84d282c90227c0b73a82e21646a2b08192 100644
+index 414911ab4226004c9182512feae2676e0d334264..24829a1299489994fb082c9e20b3990a8dcbc8b5 100644
 --- a/crates/metal2vulkan-runtime/src/kernel_map.rs
 +++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
-@@ -31,7 +31,7 @@ pub(crate) const KERNEL_ENTRIES: usize = 2048;
+@@ -37,7 +37,7 @@ pub(crate) const KERNEL_ENTRIES: usize = 2048;
  /// functions keyed as a kernel is; neither key decodes a function), and a compute descriptor's
  /// `requiredThreadsPerThreadgroup`, which the state answers as its `maxTotalThreadsPerThreadgroup`
  /// and the translator's key leaves out (`None` for a render pipeline); for a compute state's
@@ -75,19 +74,19 @@ index 49f397e46e292ccef656a6c33ce4a7ec620b900a..a839cb84d282c90227c0b73a82e21646
  /// argument's alignment, bit `i` slot `i`, and the constant-space slots it reads through storage buffers where no uniform range holds
  /// what is bound there, bit `32 + i` of `words` slot `i` (`PipelineInner::variant`); for a render
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index bb00e2b190a497b541b1c18923b701aa66aac8cf..d0d70be3f6824c1b57d21fae90bab663c89204a7 100644
+index eed06dca611baf46e8f11fafc7707c4359046038..48ddf0939f36903d7afbc0bf03c7861158c0182e 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -77,7 +77,7 @@ use ash::vk;
+@@ -75,7 +75,7 @@ use ash::vk;
  use metal2vulkan::cache::Hash256;
  use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
  use metal2vulkan::error::{
--    Cause, Error as TranslationError, Feature, PartialThreadgroupsCause, Unsupported,
-+    Cause, Error as TranslationError, Feature, PartialThreadgroupsCause, RuntimeInput, Unsupported,
+-    Cause, Error as TranslationError, Feature, PartialThreadgroupsCause, Retry, Unsupported,
++    Cause, Error as TranslationError, Feature, PartialThreadgroupsCause, Retry, RuntimeInput, Unsupported,
  };
  use metal2vulkan::library::{CompiledFunction, FunctionCompileKey};
  use metal2vulkan::metal::{BindingAccess, BindingType, TextureType, TextureUsage};
-@@ -824,6 +824,8 @@ pub(crate) struct Interface {
+@@ -895,6 +895,8 @@ pub(crate) struct Interface {
      /// `read_write` slot it reads), which takes no swizzle: a swizzled texture bound there is
      /// `Gap::SwizzledReadWrite`.
      pub(crate) storage_reads: Vec<u32>,
@@ -96,22 +95,22 @@ index bb00e2b190a497b541b1c18923b701aa66aac8cf..d0d70be3f6824c1b57d21fae90bab663
      /// Whether the kernel is of OpenCL mode (`RuntimeFact::OpenClMode`), which reads each 1D image
      /// as the 2D texture Apple's OpenCL binds for it: a 1D or 1D array texture bound at any of its
      /// texture slots, which Apple's OpenCL never binds, is `Gap::OpenClLineTexture`.
-@@ -1288,11 +1290,9 @@ impl crate::Device {
+@@ -1411,11 +1413,9 @@ impl crate::Device {
          let compiled = match core.kernels.find(&key) {
              Some(compiled) => compiled,
              None => {
 -                let compiled = Arc::new(Compiled::of(
 -                    core,
 -                    descriptor,
--                    (&Aliases::default(), 0, Chroma::default(), false),
+-                    (&Aliases::default(), 0, key.chroma, false),
 -                )?);
 +                let compiled = Arc::new(with_slice_types(|aliases| {
-+                    Compiled::of(core, descriptor, (aliases, 0, Chroma::default(), false))
++                    Compiled::of(core, descriptor, (aliases, 0, key.chroma, false))
 +                })?);
                  core.kernels.keep(key.clone(), compiled, &core.counters)
              }
          };
-@@ -1311,6 +1311,49 @@ impl crate::Device {
+@@ -1435,6 +1435,49 @@ impl crate::Device {
      }
  }
 
@@ -159,9 +158,9 @@ index bb00e2b190a497b541b1c18923b701aa66aac8cf..d0d70be3f6824c1b57d21fae90bab663
 +}
 +
  /// The texture slots of `stage` that `mask` names, bit `i` slot `i`: those a content lowers for
- /// a 4:2:2 texture (`LoweringInputs::chroma_pairs`) or one held in two planes
- /// (`LoweringInputs::two_plane_slots`).
-@@ -1488,6 +1531,16 @@ impl Compiled {
+ /// a 4:2:2 texture (`LoweringInputs::chroma_pairs`), one held in two planes
+ /// (`LoweringInputs::two_plane_slots`) or one of `BGR10_XR_sRGB` (`LoweringInputs::xr_srgb_slots`).
+@@ -1609,6 +1652,16 @@ impl Compiled {
                      translator.compile_compute_pipeline(descriptor, &budget)
                  })
                  .map_err(Error::translation)?;
@@ -178,18 +177,18 @@ index bb00e2b190a497b541b1c18923b701aa66aac8cf..d0d70be3f6824c1b57d21fae90bab663
                  // Only a non-observer's partial variant runs its grid in tiles. It has no
                  // emulated variant: the kernel keeps the variant it was compiled under. The
                  // translator links a compiled kernel only for its own profile
-@@ -1996,6 +2049,7 @@ pub(crate) fn interface(
+@@ -2117,6 +2170,7 @@ pub(crate) fn interface(
      let mut imageblock = None;
      let mut own = OwnMemory::Static(pipeline.metal_info.static_threadgroup_memory_length);
-     let mut open_cl_mode = false;
+     let (mut open_cl_mode, mut copies_commands) = (false, false);
 +    let mut slice_slots = 0u128;
      for dependency in &pipeline.dependencies {
          match dependency.fact {
              RuntimeFact::LocalSizeConstraint { multiple } => multiples.push(multiple),
-@@ -2046,6 +2100,14 @@ pub(crate) fn interface(
-             // the device reads; OpenCL mode decides which textures a dispatch takes.
-             RuntimeFact::CallStackDepth { .. } => {}
-             RuntimeFact::OpenClMode => open_cl_mode = true,
+@@ -2170,6 +2224,14 @@ pub(crate) fn interface(
+             // A copy of a render command, which leaves out the pipeline state of a command that
+             // sets its own: refused at the dispatch while such a command lives.
+             RuntimeFact::CommandCopies => copies_commands = true,
 +            RuntimeFact::StorageTextureNumericType {
 +                slot:
 +                    SlotRef {
@@ -201,21 +200,21 @@ index bb00e2b190a497b541b1c18923b701aa66aac8cf..d0d70be3f6824c1b57d21fae90bab663
              // `RuntimeFact` is non-exhaustive: a fact this match does not name is one the encoder
              // does not supply, and the refusal names it.
              fact => {
-@@ -2337,6 +2399,7 @@ pub(crate) fn interface(
-         textures,
+@@ -2464,6 +2526,7 @@ pub(crate) fn interface(
          usages,
          storage_reads,
+         extended_slots,
 +        slice_slots,
          open_cl_mode,
          formatless,
          rows,
 diff --git a/crates/metal2vulkan-runtime/src/tests/compute.rs b/crates/metal2vulkan-runtime/src/tests/compute.rs
-index a9ae2e79e6eb46e9e8f96ab1a64a1dcb3c5b8f19..39023f06af5ff0331bbeeebcca4610291499c349 100644
+index 9e89f01b2be680166dd3185212e6e5c9552704bb..6258913695fb50d8cb34d7b682a957f86e34696c 100644
 --- a/crates/metal2vulkan-runtime/src/tests/compute.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/compute.rs
-@@ -54,6 +54,7 @@ pub(crate) mod on_device {
-             textures: Vec::new(),
+@@ -61,6 +61,7 @@ pub(crate) mod on_device {
              usages: Vec::new(),
+             extended_slots: 0,
              storage_reads: Vec::new(),
 +            slice_slots: 0,
              open_cl_mode: false,
@@ -384,12 +383,12 @@ index 9daeaed54d9b7412397c1695f61fd8b4f316fd8d..03e7c8e69e7e772d8181da3fe2abebdc
      /// cell at its position, then writes its right-hand neighbour's cell (wrapping at the
      /// imageblock's width) and the extent it reads.
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 60a8b910f77b8f7ea2fdc6df6c09543d9da7f0d2..149a36849323c5b89dd2b9e0d9bf143ee01c2eed 100644
+index d900e010174700dcdc74ac45371a7692467619a1..89d6b310fa215fc9f8d57ada5e82968f39ddfb75 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -626,6 +626,7 @@ labels! {
-     IdleQuietReserveBound = "idle_quiet_reserve_bound",
+@@ -777,6 +777,7 @@ labels! {
      IdleQuietSeenLate = "idle_quiet_seen_late",
+     IdleStocked = "idle_stocked",
      ImageReadsOutOfRange = "image_reads_out_of_range",
 +    ImageblockIntegerSlice = "imageblock_integer_slice",
      ImageblockNeverSized = "imageblock_never_sized",

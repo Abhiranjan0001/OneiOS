@@ -1,4 +1,4 @@
-//! OneOS APK assembly and release host-test lanes.
+//! OneiOS APK assembly and release host-test lanes.
 
 use super::{Args, Lane};
 use sha2::{Digest, Sha256};
@@ -56,6 +56,9 @@ fn property<'a>(badging: &'a str, field: &str) -> Option<&'a str> {
 
 fn apk_version(badging: &str) -> Result<(&str, u32), String> {
     let first = badging.lines().next().unwrap_or_default();
+    if property(first, "name") != Some(oneios_phone::phone::APP_ID) {
+        return Err(format!("expected Android application {}", oneios_phone::phone::APP_ID));
+    }
     let name = property(first, "versionName")
         .filter(|name| {
             !name.is_empty()
@@ -96,7 +99,7 @@ fn contains_bytes(mut reader: impl Read, needle: &[u8]) -> io::Result<bool> {
 }
 
 pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
-    lane.phase("Check Android SDK, OneOS commit and signing key");
+    lane.phase("Check Android SDK, OneiOS app commit and signing key");
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     let sdk = lane.ctx.sdk.as_deref().ok_or("no Android SDK with build-tools 37.0.0 (set ANDROID_HOME)")?;
     let sdk = sdk.canonicalize().map_err(|error| file_error(sdk, error))?;
@@ -122,7 +125,7 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
     lane.run(&mut upstream)
         .map_err(|_| format!("app/ at {app_head} is not on the fork's origin/{branch}: push it first"))?;
 
-    lane.line(false, &format!("OneOS app commit: {app_head}"))?;
+    lane.line(false, &format!("OneiOS app commit: {app_head}"))?;
 
     let mut keytool =
         lane.exec("keytool", &["-list", "-v", "-storepass", "android", "-alias", "androiddebugkey", "-keystore"]);
@@ -217,7 +220,7 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
     let certs = lane.capture(cert.args(["verify", "--print-certs"]).arg(&src))?;
     verify_signers(&certs, &digest)?;
 
-    let filename = format!("OneOS-oneios-{name}-debug.apk");
+    let filename = format!("OneiOS-{name}-debug.apk");
     let path = lane.ctx.files.join(&filename);
     fs::copy(&src, &path).map_err(|error| file_error(&path, error))?;
     let mut hash = Sha256::new();
@@ -230,7 +233,7 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
     lane.run(&mut checks)?;
     let receipt = lane.ctx.out.join("apk.txt");
     fs::write(&receipt, format!("{filename}\n{name}\n{code}\n")).map_err(|error| file_error(&receipt, error))?;
-    lane.phase(&format!("OneOS {name} ({code}) verified"));
+    lane.phase(&format!("OneiOS {name} ({code}) verified"));
     Ok(())
 }
 
@@ -283,11 +286,14 @@ mod tests {
     #[test]
     fn apk_version_requires_an_upgrade_and_a_safe_name() {
         assert_eq!(
-            apk_version("package: name='oneios' versionCode='327' versionName='0.5.198'\n"),
+            apk_version("package: name='com.akshaynexus.oneios' versionCode='327' versionName='0.5.198'\n"),
             Ok(("0.5.198", 327))
         );
-        assert!(apk_version("package: versionCode='143' versionName='0.5.14'").is_err());
-        assert!(apk_version("package: versionCode='327' versionName='../bad'").is_err());
+        for other in ["com.fahadali.oneos", "com.akshaynexus.oneios.probe", "unrelated"] {
+            assert!(apk_version(&format!("package: name='{other}' versionCode='327' versionName='0.5.198'")).is_err());
+        }
+        assert!(apk_version("package: name='com.akshaynexus.oneios' versionCode='143' versionName='0.5.14'").is_err());
+        assert!(apk_version("package: name='com.akshaynexus.oneios' versionCode='327' versionName='../bad'").is_err());
     }
 
     #[test]

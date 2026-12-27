@@ -58,7 +58,7 @@ plog > "$W/all.txt" 2>/dev/null && cmp -s "$W/all.txt" "$L" && ok "log: the whol
 [ "$(plog --tail 3 2>/dev/null)" = "$(tail -n 3 "$L")" ] && ok "log --tail 3" || bad "log --tail"
 check "log --file switch" 0 "=== OneOS app switch .* versionCode 115 ===" plog --file switch
 check "log --file return" 0 "One UI restored in place" plog --file return
-check "log --file of no known name" 1 "one of xnuhost, treble-init, switch, return, outcome, display, bootui, watchdog, usb or logs/xnuhost-<epoch>.log" plog --file ../../etc/passwd
+check "log --file of no known name" 1 "one of xnuhost, ioslog, treble-init, switch, return, outcome, display, bootui, cpu-cap, watchdog, usb or logs/xnuhost-<epoch>.log" plog --file ../../etc/passwd
 check "log --file bootui reports a missing renderer log" 1 "reading .*/bootui/renderer.log failed" plog --file bootui
 m=$(plog --markers 2>/dev/null)
 [ "$(printf '%s\n' "$m" | grep -c 'backboardd\[')" = 1 ] && [ "$(printf '%s\n' "$m" | wc -l)" = 11 ] && printf '%s\n' "$m" | tail -n 1 | grep -q "xnuhost I exit 0" \
@@ -228,6 +228,16 @@ done
 check "cycle --only with a word that is no step" 1 "boot is not a step \(build, tests, stage, switch, watch, hold, return, collect\)" cycle --only boot
 check "cycle --dry-run --only watch,return" 0 "^cycle c1: watch, return \(dry run" cycle --dry-run --only watch,return --name c1
 
+# Exercise the stage summary without starting a session or changing the image.
+sed 's/com.akshaynexus.oneios/com.fahadali.oneos/; s/versionCode=115/versionCode=109/' "$P/.fake/package.txt" > "$P/.fake/legacy-package.txt"
+mv "$P/.fake/package.txt" "$P/.fake/package.off"
+check "cycle stage: legacy manager only" 0 "summary.md in" cycle --only stage,collect --name legacy
+grep -Fq 'app installed: 0.4.86 (versionCode 109) com.fahadali.oneos' "$D/legacy/summary.md" && ok "cycle: legacy version" || bad "cycle: legacy version"
+mv "$P/.fake/package.off" "$P/.fake/package.txt"
+check "cycle stage: both managers" 0 "summary.md in" cycle --only stage,collect --name both
+grep -Fq 'app installed: 0.4.86 (versionCode 115) com.akshaynexus.oneios' "$D/both/summary.md" && ok "cycle: manager preference" || bad "cycle: manager preference"
+rm "$P/.fake/legacy-package.txt"
+
 # ---- the app's checkout is the one `oneios-tool app` finds: app/ of the OneiOS checkout (the submodule) when
 # none is named by hand. $R is its own git checkout, so nothing of this box is beside it.
 cycle_app() { (cd "$R" && env -u ONEOS_DIR "$TOOL" cycle "$@"); }   # without the ONEOS_DIR the suite runs with
@@ -239,7 +249,7 @@ mkdir "$R/app"
 check "cycle, app/ empty: said with the command" 0 "^would: app: no source to compare \(no OneOS checkout .*: $R/app is empty: the app submodule is not initialised \(in $R: $sub\)" cycle_app --dry-run --only build --name a3
 check "cycle --force app, app/ empty: refused with the command" 1 "--force app: no OneOS checkout .*: $R/app is empty: the app submodule is not initialised \(in $R: $sub\)" cycle_app --dry-run --only build --force app --name a4
 mkdir -p "$R/app/app-android/app/src/full/assets/root"; echo "# stand-in" > "$R/app/app-android/app/src/full/assets/root/oneios_root.sh"
-printf 'android {\n    defaultConfig {\n        applicationId = "com.fahadali.oneos"\n        versionCode = 199\n        versionName = "0.4.99"\n    }\n}\n' > "$R/app/app-android/app/build.gradle.kts"
+printf 'android {\n    defaultConfig {\n        applicationId = "com.akshaynexus.oneios"\n        versionCode = 199\n        versionName = "0.4.99"\n    }\n}\n' > "$R/app/app-android/app/build.gradle.kts"
 printf '#!/bin/sh\necho "$PWD: gradlew $*" >> "%s"\necho "FAILURE: Build failed with an exception."; exit 1\n' "$W/gradle.log" > "$R/app/app-android/gradlew"; chmod +x "$R/app/app-android/gradlew"
 check "cycle, app/ present: its version, and where it is" 0 "^would: app: the source is 0.4.99 \(versionCode 199\) in $R/app \(app/ of the OneiOS checkout\); " cycle_app --dry-run --only build --name a5
 check "cycle --force app, app/ present: app build && app install of app/" 0 "^would: app: oneios-tool app build && app install \(0.4.99 199\) of $R/app \(app/ of the OneiOS checkout\)$" cycle_app --dry-run --only build --force app --name a6

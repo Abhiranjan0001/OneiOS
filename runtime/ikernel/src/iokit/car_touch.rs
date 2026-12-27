@@ -1,65 +1,115 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Adapted from tiann/iDroid b9405663, kernel/carplay_touch.h and kernel/iokit.cpp.
+// Adapted from tiann/iDroid b9405663 and c1d26048, kernel/carplay_touch.h and kernel/iokit.cpp.
 
-//! AirPlay's external digitizer has a producer in airplayd and a separate
-//! IOHIDEventService queue owned by backboardd. Only fixed-size records
-//! cross the process boundary. The phone has independent contacts and IDs.
+//! AirPlay's external digitizer and physical controls have producers in
+//! airplayd and separate IOHIDEventService queues owned by backboardd. Only
+//! fixed-size snapshots cross the process boundary. The phone keeps
+//! independent contacts, controls and sender IDs.
 
 use super::*;
+mod controls;
+mod hid;
 #[cfg(test)]
 mod tests;
-use crate::carplay::{is_valid_uuid, DigitizerReport, DigitizerScreen};
+use crate::carplay::{is_valid_uuid, DigitizerScreen};
+use hid::Frame;
 
 const CAPACITY: usize = 64;
 pub(super) const EXCLUSIVE: i32 = 0xe00002c5u32 as i32;
+pub(super) type ControlReader = controls::Reader;
 
 #[derive(Clone, Copy)]
-pub(super) struct Display {
+pub(in crate::iokit) struct Display {
     source: u32,
     uuid: [u8; 37],
     name: [u8; 128],
     vendor: u32,
     product: u32,
     approval: u8, // 0 absent, 1 explicit no, 2 explicit yes
+    controls: bool,
 }
 
 impl Display {
-    const EMPTY: Self = Self { source: 0, uuid: [0; 37], name: [0; 128], vendor: 0, product: 0, approval: 0 };
+    const EMPTY: Self =
+        Self { source: 0, uuid: [0; 37], name: [0; 128], vendor: 0, product: 0, approval: 0, controls: false };
 
-    fn parse(exe: &[u8], props: &Value) -> Option<Self> {
+    fn parse_common(exe: &[u8], props: &Value, require_uuid: bool) -> Option<(Self, bool)> {
         let string = |key: &[u8]| props.get(key).filter(|v| v.t == T::kString).map(|v| v.s.as_slice());
         let flag = |key: &[u8]| props.get(key).filter(|v| v.t == T::kBool).map(|v| v.b);
         let number = |key: &[u8]| props.get(key).filter(|v| v.t == T::kNumber).map_or(0, |v| v.num as u32);
-        let uuid = std::str::from_utf8(string(b"displayUUID")?).ok()?;
-        if exe != b"/usr/libexec/airplayd"
-            || string(b"Transport")? != b"AirPlay"
-            || !flag(b"isCarPlayDevice")?
-            || !is_valid_uuid(uuid)
-            || uuid == "00000000-0000-0000-0000-000000000000"
-        {
+        if exe != b"/usr/libexec/airplayd" || string(b"Transport")? != b"AirPlay" || !flag(b"isCarPlayDevice")? {
             return None;
         }
         let mut out = Display::EMPTY;
-        crate::global::copy_cstr(&mut out.uuid, uuid.as_bytes());
+        let mut has_uuid = false;
+        if let Some(raw_uuid) = string(b"displayUUID") {
+            let uuid = std::str::from_utf8(raw_uuid).ok()?;
+            if !is_valid_uuid(uuid) || uuid == "00000000-0000-0000-0000-000000000000" {
+                return None;
+            }
+            crate::global::copy_cstr(&mut out.uuid, uuid.as_bytes());
+            has_uuid = true;
+        } else if require_uuid {
+            return None;
+        }
         crate::global::copy_cstr(&mut out.name, string(b"Product").unwrap_or_default());
         out.vendor = number(b"VendorID");
         out.product = number(b"ProductID");
         out.approval = flag(b"isApprovedCarPlayDevice").map_or(0, |v| 1 + u8::from(v));
-        Some(out)
+        Some((out, has_uuid))
+    }
+
+    fn parse(exe: &[u8], props: &Value) -> Option<Self> {
+        Self::parse_common(exe, props, true).map(|(d, _)| d)
+    }
+
+    fn parse_controls(exe: &[u8], props: &Value) -> Option<(Self, bool)> {
+        Self::parse_common(exe, props, false).map(|(mut d, has_uuid)| {
+            d.controls = true;
+            (d, has_uuid)
+        })
+    }
+
+    fn uuid_allowed(&self) -> bool {
+        !crate::carplay::current_config()
+            .display_uuid
+            .as_ref()
+            .is_some_and(|uuid| !uuid.as_bytes().eq_ignore_ascii_case(cbuf(&self.uuid).to_bytes()))
     }
 
     pub(super) fn properties(&self, props: &mut Value) {
         set_prop(props, b"Built-In", vflag(false));
         set_prop(props, b"Transport", vstr(b"AirPlay"));
         set_prop(props, b"Manufacturer", vstr(b""));
-        set_prop(props, b"Product", vstr(cbuf(&self.name).to_bytes()));
+        let name = cbuf(&self.name).to_bytes();
+        let product = if self.controls && name.is_empty() { b"CarPlay Controls".as_slice() } else { name };
+        set_prop(props, b"Product", vstr(product));
         set_prop(props, b"VendorID", make_num(self.vendor as u64, 32));
         set_prop(props, b"ProductID", make_num(self.product as u64, 32));
-        set_prop(props, b"displayUUID", vstr(cbuf(&self.uuid).to_bytes()));
+        let uuid = cbuf(&self.uuid).to_bytes();
+        if !uuid.is_empty() || !self.controls {
+            set_prop(props, b"displayUUID", vstr(uuid));
+        }
         set_prop(props, b"isCarPlayDevice", vflag(true));
         props.dict.retain(|(k, _)| k != b"isApprovedCarPlayDevice");
         if self.approval != 0 {
             set_prop(props, b"isApprovedCarPlayDevice", vflag(self.approval == 2));
+        }
+        if self.controls {
+            set_prop(props, b"PrimaryUsagePage", make_num(u64::from(kUsagePageConsumer), 32));
+            set_prop(props, b"PrimaryUsage", make_num(u64::from(kUsageConsumerControl), 32));
+            let pair = |page: u64, usage: u64| {
+                let mut d = Value { t: T::kDict, ..Default::default() };
+                set_prop(&mut d, b"DeviceUsagePage", make_num(page, 32));
+                set_prop(&mut d, b"DeviceUsage", make_num(usage, 32));
+                d
+            };
+            let pairs = Value {
+                t: T::kArray,
+                arr: vec![pair(0x0c, 0x01), pair(0x01, 0x08), pair(0x01, 0x80), pair(0x0b, 0x01), pair(0x01, 0x06)],
+                ..Default::default()
+            };
+            set_prop(props, b"DeviceUsagePairs", pairs);
         }
     }
 }
@@ -87,53 +137,86 @@ fn layout(desc: &[u8]) -> Option<DigitizerScreen> {
 }
 
 #[derive(Default)]
+enum ProducerKind {
+    #[default]
+    None,
+    Legacy(DigitizerScreen),
+    Hid(Box<hid::Layout>),
+}
+
+#[derive(Default)]
 pub(super) struct Producer {
     pub(super) source: u32,
-    screen: DigitizerScreen,
+    kind: ProducerKind,
+}
+
+impl Producer {
+    fn is_controls(&self) -> bool {
+        matches!(&self.kind, ProducerKind::Hid(l) if l.buttons())
+    }
 }
 
 pub(super) struct Shared {
     serial: u32,
+    touch_owner: c_int,
     requested: Display,
     published: Display,
     head: usize,
     count: usize,
-    frames: [DigitizerReport; CAPACITY],
+    frames: [Frame; CAPACITY],
+    controls: controls::Bus,
+    prefer_controls: bool,
 }
 
 pub(super) enum Action {
     Display(Display),
-    Touch(DigitizerReport),
+    Touch(Frame),
+    ControlDisplay(Display),
+    Buttons(hid::Controls),
 }
 
 impl Shared {
-    fn attach(&mut self, mut display: Display) -> u32 {
+    fn next_serial(&mut self) -> u32 {
         self.serial = if self.serial == i32::MAX as u32 { 1 } else { self.serial + 1 };
-        display.source = self.serial;
+        self.serial
+    }
+
+    fn attach(&mut self, mut display: Display) -> u32 {
+        display.source = self.next_serial();
+        display.controls = false;
+        self.touch_owner = getpid();
         self.requested = display;
         self.head = 0;
         self.count = 0;
-        self.serial
+        display.source
     }
 
     fn detach(&mut self, source: u32) -> bool {
         if source == 0 || source != self.requested.source {
             return false;
         }
+        self.touch_owner = 0;
         self.requested = Display::EMPTY;
         self.head = 0;
         self.count = 0;
         true
     }
 
-    fn push(&mut self, source: u32, frame: DigitizerReport) -> bool {
+    fn push(&mut self, source: u32, mut frame: Frame) -> bool {
         if source == 0 || source != self.requested.source {
             return false;
         }
-        self.count = (self.count + 1).min(CAPACITY);
-        // An absolute report is a complete snapshot. At overflow the newest
-        // snapshot replaces the tail, keeping the initial edges and final lift.
-        self.frames[(self.head + self.count - 1) % CAPACITY] = frame;
+        // Every frame is a complete absolute snapshot of all five slots. At
+        // overflow the newest snapshot replaces the tail, retaining any
+        // restart edge and never dropping final lifts.
+        if self.count == CAPACITY {
+            let tail = &mut self.frames[(self.head + self.count - 1) % CAPACITY];
+            frame.restart_mask |= tail.restart_mask;
+            *tail = frame;
+        } else {
+            self.frames[(self.head + self.count) % CAPACITY] = frame;
+            self.count += 1;
+        }
         true
     }
 
@@ -150,9 +233,19 @@ impl Shared {
         self.count -= 1;
         Some(Action::Touch(frame))
     }
+
+    pub(super) fn next_input(&mut self, touch: &mut u32, controls: &mut u32) -> Option<Action> {
+        self.prefer_controls = !self.prefer_controls;
+        if self.prefer_controls {
+            self.controls.next(controls).or_else(|| self.next(touch))
+        } else {
+            self.next(touch).or_else(|| self.controls.next(controls))
+        }
+    }
 }
 
 static OWN_SOURCE: AtomicU32 = AtomicU32::new(0);
+static OWN_CONTROLS: AtomicBool = AtomicBool::new(false);
 
 fn shared<T>(f: impl FnOnce(&mut Shared, &AtomicU32) -> T) -> Option<T> {
     // SAFETY: init_input creates this arena before the first fork. The
@@ -181,11 +274,31 @@ fn detach(source: u32) {
 
 pub(super) fn on_exit() {
     detach(OWN_SOURCE.load(Ordering::Relaxed));
+    if OWN_CONTROLS.swap(false, Ordering::Relaxed) {
+        let pid = getpid();
+        shared(|q, changed| {
+            if q.controls.exit(pid) {
+                shm::wake_all(changed);
+            }
+        });
+    }
 }
 
 pub(super) fn close(cn: &mut ConnectionState) {
     cn.home_button = false;
-    detach(std::mem::take(&mut cn.car).source);
+    let old = std::mem::take(&mut cn.car);
+    if old.source == 0 {
+        return;
+    }
+    if old.is_controls() {
+        shared(|q, changed| {
+            if q.controls.detach(old.source) {
+                shm::wake_all(changed);
+            }
+        });
+    } else {
+        detach(old.source);
+    }
 }
 
 fn exe() -> &'static [u8] {
@@ -194,25 +307,72 @@ fn exe() -> &'static [u8] {
 }
 
 pub(super) fn reader() -> bool {
-    reg().g_car_touch >= 0 && exe().rsplit(|&c| c == b'/').next() == Some(b"backboardd")
+    (reg().g_car_touch >= 0 || reg().g_car_controls >= 0) && exe().rsplit(|&c| c == b'/').next() == Some(b"backboardd")
 }
 
 pub(super) fn create(cn: &mut ConnectionState, props: &Value, desc: &[u8]) -> i32 {
-    if reg().g_car_touch < 0 {
+    if let Some(screen) = layout(desc) {
+        if reg().g_car_touch < 0 {
+            return kIOReturnUnsupported;
+        }
+        let Some(display) = Display::parse(exe(), props) else { return kIOReturnUnsupported };
+        if !display.uuid_allowed() {
+            return kIOReturnUnsupported;
+        }
+        return shared(|q, changed| {
+            let source = q.attach(display);
+            cn.car = Producer { source, kind: ProducerKind::Legacy(screen) };
+            OWN_SOURCE.store(source, Ordering::Relaxed);
+            shm::wake_all(changed);
+            0
+        })
+        .unwrap_or(kIOReturnNoDevice);
+    }
+
+    let Some(parsed) = hid::Layout::parse(desc) else { return kIOReturnUnsupported };
+    if !parsed.buttons() {
+        if reg().g_car_touch < 0 {
+            return kIOReturnUnsupported;
+        }
+        let Some(display) = Display::parse(exe(), props) else { return kIOReturnUnsupported };
+        if !display.uuid_allowed() {
+            return kIOReturnUnsupported;
+        }
+        return shared(|q, changed| {
+            let source = q.attach(display);
+            cn.car = Producer { source, kind: ProducerKind::Hid(Box::new(parsed)) };
+            OWN_SOURCE.store(source, Ordering::Relaxed);
+            shm::wake_all(changed);
+            0
+        })
+        .unwrap_or(kIOReturnNoDevice);
+    }
+
+    if reg().g_car_controls < 0 {
         return kIOReturnUnsupported;
     }
-    let Some(display) = Display::parse(exe(), props) else { return kIOReturnUnsupported };
-    if crate::carplay::current_config()
-        .display_uuid
-        .as_ref()
-        .is_some_and(|uuid| !uuid.as_bytes().eq_ignore_ascii_case(cbuf(&display.uuid).to_bytes()))
-    {
+    let Some((mut display, has_uuid)) = Display::parse_controls(exe(), props) else { return kIOReturnUnsupported };
+    if has_uuid && !display.uuid_allowed() {
         return kIOReturnUnsupported;
     }
-    let Some(screen) = layout(desc) else { return kIOReturnUnsupported };
     shared(|q, changed| {
-        cn.car = Producer { source: q.attach(display), screen };
-        OWN_SOURCE.store(cn.car.source, Ordering::Relaxed);
+        let pid = getpid();
+        if !has_uuid {
+            let Some(inherited) = q.controls.inherited(pid, q.requested, q.touch_owner) else {
+                return kIOReturnUnsupported;
+            };
+            display.uuid = inherited.uuid;
+            if !display.uuid_allowed() {
+                return kIOReturnUnsupported;
+            }
+        }
+        let source = q.next_serial();
+        let touch_source = if q.touch_owner == pid { q.requested.source } else { 0 };
+        if !q.controls.attach(pid, source, display, touch_source) {
+            return kIOReturnNoSpace;
+        }
+        cn.car = Producer { source, kind: ProducerKind::Hid(Box::new(parsed)) };
+        OWN_CONTROLS.store(true, Ordering::Relaxed);
         shm::wake_all(changed);
         0
     })
@@ -220,23 +380,71 @@ pub(super) fn create(cn: &mut ConnectionState, props: &Value, desc: &[u8]) -> i3
 }
 
 pub(super) fn registered(p: &Producer) -> bool {
-    p.source != 0 && shared(|q, _| q.requested.source == p.source).unwrap_or(false)
+    if p.source == 0 {
+        return false;
+    }
+    if p.is_controls() {
+        shared(|q, _| q.controls.registered(p.source)).unwrap_or(false)
+    } else {
+        shared(|q, _| q.requested.source == p.source).unwrap_or(false)
+    }
 }
 
-pub(super) fn report(p: &Producer, scalars: &[u64], input: &[u8]) -> i32 {
-    if scalars.len() != 1 || input.len() != 12 || input[0] != 0 || input[6] != 1 {
+pub(super) fn report(p: &mut Producer, scalars: &[u64], input: &[u8]) -> i32 {
+    if scalars.len() != 1 {
         return kIOReturnBadArgument;
     }
-    let Some(contacts) = p.screen.decode(input) else { return kIOReturnBadArgument };
-    let frame = DigitizerReport { timestamp: now_ns(), contacts, screen: p.screen, ..Default::default() };
-    shared(|q, changed| {
-        if !q.push(p.source, frame) {
-            return kIOReturnNoDevice;
+    let source = p.source;
+    match &mut p.kind {
+        ProducerKind::None => kIOReturnNoDevice,
+        ProducerKind::Legacy(screen) => {
+            let Some(mut frame) = Frame::legacy(*screen, input) else { return kIOReturnBadArgument };
+            frame.timestamp = now_ns();
+            shared(|q, changed| {
+                if !q.push(source, frame) {
+                    return kIOReturnNoDevice;
+                }
+                shm::wake_all(changed);
+                0
+            })
+            .unwrap_or(kIOReturnNoDevice)
         }
-        shm::wake_all(changed);
-        0
-    })
-    .unwrap_or(kIOReturnNoDevice)
+        ProducerKind::Hid(parsed) => match parsed.decode(input) {
+            None => kIOReturnBadArgument,
+            Some(hid::Decoded::Touch(None)) => {
+                if shared(|q, _| q.requested.source == source).unwrap_or(false) {
+                    0
+                } else {
+                    kIOReturnNoDevice
+                }
+            }
+            Some(hid::Decoded::Touch(Some(mut frame))) => {
+                frame.timestamp = now_ns();
+                shared(|q, changed| {
+                    if !q.push(source, frame) {
+                        return kIOReturnNoDevice;
+                    }
+                    shm::wake_all(changed);
+                    0
+                })
+                .unwrap_or(kIOReturnNoDevice)
+            }
+            Some(hid::Decoded::Buttons(mut frame)) => {
+                frame.timestamp = now_ns();
+                shared(|q, changed| {
+                    if !q.controls.registered(source) {
+                        return kIOReturnNoDevice;
+                    }
+                    if !q.controls.update(source, frame) {
+                        return kIOReturnNoResources;
+                    }
+                    shm::wake_all(changed);
+                    0
+                })
+                .unwrap_or(kIOReturnNoDevice)
+            }
+        },
+    }
 }
 
 pub(super) fn add_slot() {
@@ -244,32 +452,69 @@ pub(super) fn add_slot() {
         return;
     }
     let touch = hid_node_of(kUsagePageDigitizer, kUsageTouchScreen);
-    let Some(mut clone) = g_nodes().get(touch as usize).cloned() else { return };
-    let Some(next) = g_nodes().iter().map(|n| n.id).max().and_then(|id| id.checked_add(1)) else { return };
-    if clone.parent < 0 || clone.parent as usize >= g_nodes().len() {
-        return;
+    if let Some(mut clone) = g_nodes().get(touch as usize).cloned() {
+        if let Some(next) = g_nodes().iter().map(|n| n.id).max().and_then(|id| id.checked_add(1)) {
+            if clone.parent >= 0 && (clone.parent as usize) < g_nodes().len() {
+                clone.id = next;
+                clone.name = b"CarPlayTouchScreen".to_vec();
+                clone.planes = 1;
+                clone.children.clear();
+                clone.car_touch = true;
+                clone.car_controls = false;
+                let at = g_nodes().len() as c_int;
+                building_registry().g_car_touch = at;
+                building_nodes()[clone.parent as usize].children.push(at);
+                building_nodes().push(clone);
+            }
+        }
     }
-    clone.id = next;
-    clone.name = b"CarPlayTouchScreen".to_vec();
-    clone.planes = 1;
-    clone.children.clear();
-    clone.car_touch = true;
-    let at = g_nodes().len() as c_int;
-    building_registry().g_car_touch = at;
-    building_nodes()[clone.parent as usize].children.push(at);
-    building_nodes().push(clone);
+    let consumer = hid_node_of(kUsagePageConsumer, kUsageConsumerControl);
+    if let Some(mut clone) = g_nodes().get(consumer as usize).cloned() {
+        if let Some(next) = g_nodes().iter().map(|n| n.id).max().and_then(|id| id.checked_add(1)) {
+            if clone.parent >= 0 && (clone.parent as usize) < g_nodes().len() {
+                clone.id = next;
+                clone.name = b"CarPlayControls".to_vec();
+                clone.planes = 1;
+                clone.children.clear();
+                clone.car_touch = false;
+                clone.car_controls = true;
+                let at = g_nodes().len() as c_int;
+                building_registry().g_car_controls = at;
+                building_nodes()[clone.parent as usize].children.push(at);
+                building_nodes().push(clone);
+            }
+        }
+    }
 }
 
-pub(super) fn published() -> Display {
-    shared(|q, _| q.published).unwrap_or(Display::EMPTY)
+pub(super) fn external(node: c_int) -> bool {
+    node >= 0 && (node == reg().g_car_touch || node == reg().g_car_controls)
+}
+
+pub(super) fn published(node: c_int) -> Display {
+    if node >= 0 && node == reg().g_car_controls {
+        let mut d = shared(|q, _| q.controls.published).unwrap_or(Display::EMPTY);
+        d.controls = true;
+        d
+    } else if node >= 0 && node == reg().g_car_touch {
+        shared(|q, _| q.published).unwrap_or(Display::EMPTY)
+    } else {
+        Display::EMPTY
+    }
 }
 
 pub(super) fn present(n: &Node) -> bool {
-    !n.car_touch || published().source != 0
+    if n.car_touch {
+        published(reg().g_car_touch).source != 0
+    } else if n.car_controls {
+        published(reg().g_car_controls).source != 0
+    } else {
+        true
+    }
 }
 
 pub(super) fn object_data(node: c_int) -> u64 {
-    let generation = if node >= 0 && node == reg().g_car_touch { published().source } else { 0 };
+    let generation = if external(node) { published(node).source } else { 0 };
     (u64::from(generation) << 32) | u64::from(node as u32)
 }
 
@@ -278,8 +523,9 @@ pub(super) fn registry_id(data: u64) -> u64 {
 }
 
 pub(super) fn current(data: u64) -> bool {
+    let node = data as u32 as c_int;
     let generation = (data >> 32) as u32;
-    generation != 0 && published().source == generation
+    generation != 0 && external(node) && published(node).source == generation
 }
 
 // Local to backboardd. Serialize initial matching, iterator drains and both
@@ -295,6 +541,7 @@ struct Matching {
 }
 
 struct Interest {
+    node: c_int,
     key: u64,
     refs: [u64; 8],
 }
@@ -313,6 +560,7 @@ fn watchers() -> std::sync::MutexGuard<'static, Watchers> {
 
 pub(super) fn reset_after_fork() {
     OWN_SOURCE.store(0, Ordering::Relaxed);
+    OWN_CONTROLS.store(false, Ordering::Relaxed);
     // SAFETY: a child may inherit a locked mutex. Do not inspect its contents.
     unsafe { WATCHERS.get().write(Mutex::new(Watchers::new())) };
 }
@@ -335,8 +583,7 @@ impl Watchers {
         Self { matches: Vec::new(), interests: Vec::new() }
     }
 
-    fn change(&mut self, attached: bool) {
-        let node = reg().g_car_touch;
+    fn change(&mut self, node: c_int, attached: bool) {
         let data = object_data(node);
         self.matches.retain_mut(|watch| {
             if !ipc::io_interest_alive(watch.key) {
@@ -354,9 +601,15 @@ impl Watchers {
             !std::mem::take(&mut watch.armed) || notify(watch.key, watch.kind, &watch.refs)
         });
         if !attached {
+            let mut keep = Vec::with_capacity(self.interests.len());
             for i in self.interests.drain(..) {
-                notify(i.key, 160, &i.refs);
+                if i.node == node {
+                    notify(i.key, 160, &i.refs);
+                } else {
+                    keep.push(i);
+                }
             }
+            self.interests = keep;
         }
     }
 }
@@ -368,10 +621,13 @@ pub(super) fn matching(kind: &[u8], filter: &Value, rq: &Request, rd: &mut Reade
         b"IOServiceTerminate" => 102,
         _ => return false,
     };
-    if rq.nports != 1
-        || !reader()
-        || filter.get(b"IOProviderClass").is_some_and(|p| !conforms(&g_nodes()[reg().g_car_touch as usize], &p.s))
-    {
+    let conforms_any = |cls: &[u8]| {
+        [reg().g_car_touch, reg().g_car_controls]
+            .into_iter()
+            .filter(|&n| n >= 0)
+            .any(|n| conforms(&g_nodes()[n as usize], cls))
+    };
+    if rq.nports != 1 || !reader() || filter.get(b"IOProviderClass").is_some_and(|p| !conforms_any(&p.s)) {
         return false;
     }
     let mut refs = [0; 8];
@@ -414,29 +670,30 @@ pub(super) fn interest(rq: &Request, refs: [u64; 8], out: &mut ReplySpec) {
         out.ret = kIOReturnNoDevice;
         return;
     }
+    let node = rq.kobj_data as u32 as c_int;
     w.interests.retain(|i| ipc::io_interest_alive(i.key));
     let key = ipc::io_interest_create(rq.ports[0], rq.kobj_data);
     if key == 0 {
         out.ret = kIOReturnBadArgument;
         return;
     }
-    w.interests.push(Interest { key, refs });
+    w.interests.push(Interest { node, key, refs });
     out.reply_notifier = key;
     out.ports.push(0);
 }
 
 pub(super) struct ReaderState {
-    pub(super) fingers: [FingerState; 2],
+    pub(super) fingers: [FingerState; hid::SLOTS],
     pub(super) source: u32,
     pub(super) owner: Option<usize>,
     ready: bool,
-    pending: VecDeque<DigitizerReport>,
+    pending: VecDeque<Frame>,
 }
 
 impl ReaderState {
     pub(super) const fn new() -> Self {
         Self {
-            fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; 2],
+            fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; hid::SLOTS],
             source: 0,
             owner: None,
             ready: false,
@@ -452,14 +709,16 @@ pub(super) fn close_reader(st: &mut HidState, index: usize) {
         st.hid[d].notify_port = 0;
         st.car.owner = None;
         st.car.ready = false;
+    } else if st.controls.owner == Some(index) {
+        let d = hid_service_idx(st, reg().g_car_controls);
+        st.controls.close(&mut st.hid[d]);
     }
 }
 
-fn fits(d: &HidService) -> bool {
-    // Reserve room for a pair of changed fingers, two eventual cancellations
-    // and one tail wrap. The producer must be able to release held fingers
-    // even if the client stops advancing the queue.
-    let entry = 4 + 3 * (size_of::<HidEventHeader>() + size_of::<HidDigitizerEventData>());
+fn room(d: &HidService, need: usize) -> bool {
+    if d.queue.is_null() {
+        return false;
+    }
     // SAFETY: ready implies a mapped IODataQueue. The HID lock covers its
     // lifetime and the guest updates head concurrently with enqueue.
     let (head, tail) = unsafe {
@@ -472,28 +731,46 @@ fn fits(d: &HidService) -> bool {
         return false;
     }
     let free = if head > tail { head - tail } else { head + kHidQueueSize - tail };
-    free > (5 * entry) as u32
+    free > need as u32
 }
 
-fn deliver(st: &mut HidState, d: usize, frame: DigitizerReport) {
-    let room = fits(&st.hid[d]);
+fn deliver(st: &mut HidState, d: usize, frame: Frame) {
+    // First pass: emit all outgoing lifts and same-slot restart lifts before
+    // any moves or replacement downs so alternating replacements never overlap
+    // as a transient multi-finger gesture.
     for (i, contact) in frame.contacts.iter().enumerate() {
         let old = st.car.fingers[i];
-        if !contact.down {
-            if old.down {
-                touch_from_host(st, d, i as u32, 2, old.x, old.y, frame.timestamp);
+        if old.down && (!contact.down || (frame.restart_mask & (1 << i)) != 0 || old.source != frame.ids[i] as c_int) {
+            touch_from_host(st, d, i as u32, 2, old.x, old.y, frame.timestamp);
+        }
+    }
+    // Second pass: emit moves for continuing contacts and downs for new or
+    // restarted contacts when the queue has space for them, their eventual
+    // lifts/cancellations, and one tail wrap.
+    let active = frame.contacts.iter().filter(|c| c.down).count();
+    let entry = 4 + (active + 1) * (size_of::<HidEventHeader>() + size_of::<HidDigitizerEventData>());
+    if room(&st.hid[d], (2 * active + 1) * entry) {
+        for (i, contact) in frame.contacts.iter().enumerate() {
+            if !contact.down {
+                continue;
             }
-        } else if room {
+            let old = st.car.fingers[i];
             let (x, y) = frame.screen.normalize(*contact);
             if !old.down || (x, y) != (old.x, old.y) {
                 touch_from_host(st, d, i as u32, u32::from(old.down), x, y, frame.timestamp);
+                st.car.fingers[i].source = frame.ids[i] as c_int;
             }
         }
     }
 }
 
 pub(super) fn open_reader(st: &mut HidState, d: usize) {
-    if st.hid[d].node != reg().g_car_touch {
+    let node = st.hid[d].node;
+    if node == reg().g_car_controls {
+        st.controls.open(&mut st.hid[d]);
+        return;
+    }
+    if node != reg().g_car_touch {
         return;
     }
     if st.hid[d].queue.is_null() || st.hid[d].notify_port == 0 {
@@ -506,10 +783,11 @@ pub(super) fn open_reader(st: &mut HidState, d: usize) {
     st.car.ready = true;
     // A new queue on the same display begins with its current contacts.
     let held = st.car.fingers;
-    st.car.fingers = [FingerState::default(); 2];
+    st.car.fingers = [FingerState::default(); hid::SLOTS];
     for (i, f) in held.iter().enumerate() {
         if f.down {
             touch_from_host(st, d, i as u32, 0, f.x, f.y, 0);
+            st.car.fingers[i].source = f.source;
         }
     }
     while let Some(frame) = st.car.pending.pop_front() {
@@ -518,12 +796,12 @@ pub(super) fn open_reader(st: &mut HidState, d: usize) {
 }
 
 pub(super) fn dispatch(st: &mut HidState, action: Action) {
-    let d = hid_service_idx(st, reg().g_car_touch);
     match action {
         Action::Display(display) => {
+            let d = hid_service_idx(st, reg().g_car_touch);
             let mut w = watchers();
             if st.car.source != 0 {
-                for i in 0..2 {
+                for i in 0..hid::SLOTS {
                     let f = st.car.fingers[i];
                     if f.down {
                         touch_from_host(st, d, i as u32, 3, f.x, f.y, 0);
@@ -533,25 +811,36 @@ pub(super) fn dispatch(st: &mut HidState, action: Action) {
                 // retains that mapping until close, never for the new sender.
                 st.hid[d].queue = core::ptr::null_mut();
                 st.hid[d].notify_port = 0;
-                w.change(false);
+                w.change(reg().g_car_touch, false);
             }
             st.car = ReaderState::new();
             st.car.source = display.source;
             shared(|q, _| q.published = display);
             if display.source != 0 {
-                w.change(true);
+                w.change(reg().g_car_touch, true);
             }
         }
-        Action::Touch(frame) => {
+        Action::Touch(mut frame) => {
+            let d = hid_service_idx(st, reg().g_car_touch);
             if st.car.ready {
                 deliver(st, d, frame);
             } else {
                 // Reports can arrive before discovery, map or registration.
                 if st.car.pending.len() == CAPACITY {
-                    st.car.pending.pop_back();
+                    if let Some(tail) = st.car.pending.pop_back() {
+                        frame.restart_mask |= tail.restart_mask;
+                    }
                 }
                 st.car.pending.push_back(frame);
             }
+        }
+        Action::ControlDisplay(display) => {
+            let d = hid_service_idx(st, reg().g_car_controls);
+            st.controls.replace(&mut st.hid[d], display);
+        }
+        Action::Buttons(frame) => {
+            let d = hid_service_idx(st, reg().g_car_controls);
+            st.controls.dispatch(&mut st.hid[d], frame);
         }
     }
 }

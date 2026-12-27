@@ -26,6 +26,7 @@
 //! are answered locally with `Command Complete (status 0)` so they never reach Qualcomm WCN785x; Broadcom
 //! `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass) clears `Filter_Duplicates` on
 //! `0x200c`/`0x2042`; `0x0c6d` clears `Simultaneous_LE_Host`; `0x1002` / `0x0c6d` / `0x2007` events are normalized.
+//! Controllers without host buffer and flow-control commands can complete setup with flow control off.
 //! The guest can read back its erroneous-data reporting setting even on a controller that rejects the write.
 
 use core::ffi::{c_char, c_int, c_void, CStr};
@@ -349,6 +350,22 @@ pub struct UserQuantum {
     pub _pad: [u8; 4],
 }
 
+impl UserQuantum {
+    // Both Skywalk transports use one buffer per packet. Older clients
+    // supply only the quantum or slot length, so keep both fallbacks.
+    fn tx_payload(&self, slot_len: u16, num_pkts: u32, buf_size: u32) -> Option<(u32, usize, usize)> {
+        let (idx, off, len) = (self.qum_buf.bidx, self.qum_buf.doff, self.qum_buf.dlen);
+        let qlen = self.qum_len;
+        let len = match (len, qlen) {
+            (0, 0) => u32::from(slot_len),
+            (0, n) | (n, 0) => n,
+            (n, q) if n == q => n,
+            _ => return None,
+        };
+        (idx < num_pkts && len != 0 && off.checked_add(len)? <= buf_size).then_some((idx, off as usize, len as usize))
+    }
+}
+
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub struct UserPacket {
@@ -568,19 +585,23 @@ const LEGACY_OK_VSC: &[u16] = &[
     0xfd47,
 ];
 
+// Read Local Supported Commands, octet 10: Set Controller To Host Flow Control and Host Buffer Size.
+const HOST_FLOW_COMMANDS: u8 = 0x20 | 0x40;
+
 /// Per-connection HCI shim mirroring `drivers/bluetooth/oneios_bt_h4.c`.
 #[derive(Debug)]
 pub struct HciShim {
     /// Answer every OGF `0x3f` VSC with a 7-byte `Command Complete (status 0)` (BTVC/VM mode for iOS 27).
     pub vsc_empty: bool,
     reporting: ErrorReporting,
+    local_host_flow: bool,
     /// Set by Broadcom VSC `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass); cleared after a successful HCI Reset.
     pub dup_bypass: bool,
 }
 
 impl Default for HciShim {
     fn default() -> Self {
-        Self { vsc_empty: true, reporting: ErrorReporting::default(), dup_bypass: false }
+        Self { vsc_empty: true, reporting: ErrorReporting::default(), local_host_flow: false, dup_bypass: false }
     }
 }
 
@@ -621,6 +642,17 @@ impl HciShim {
             15usize
         } else if op == 0x204a {
             8usize
+        } else if self.local_host_flow && matches!(op, 0x0c33 | 0x0c31) {
+            // Host buffer sizes have no effect with controller-to-host flow control off.
+            // 24C69's flow-control callback accepts Unsupported Feature (OI status 717).
+            // Never promise ACL/SCO credits the controller cannot enforce.
+            status = match (op, &cmd[4..]) {
+                (0x0c33, params) if params.len() == 7 => 0,
+                (0x0c31, [0]) => 0,
+                (0x0c31, [1..=3]) => 0x11,
+                _ => 0x12, // Invalid HCI Command Parameters
+            };
+            7
         } else if op == 0x0c5a && self.reporting.read_local {
             if cmd[3] != 0 {
                 status = 0x12; // Invalid HCI Command Parameters
@@ -686,11 +718,19 @@ impl HciShim {
         if reset_complete(ev) {
             self.dup_bypass = false;
             self.reporting = ErrorReporting::default();
+            self.local_host_flow = false;
             return false; // state changed; packet unchanged
         }
         let op = u16::from_le_bytes([ev[4], ev[5]]);
-        // 0x1002 Read_Local_Supported_Commands (7 + 64 bytes): expose Erroneous Data Reporting bits (handled locally).
+        // 0x1002 Read_Local_Supported_Commands (7 + 64 bytes).
         if op == 0x1002 && ev.len() == 7 + 64 && ev[6] == 0 {
+            // After LE Set Default Subrate, 24C69 aborts before sending Host Buffer Size
+            // if the mask lacks it. Expose the local pair only when both commands are
+            // absent. Leave real commands and Host Number Of Completed Packets untouched.
+            self.local_host_flow = ev[7 + 10] & HOST_FLOW_COMMANDS == 0;
+            if self.local_host_flow {
+                ev[7 + 10] |= HOST_FLOW_COMMANDS;
+            }
             self.reporting.read_local |= ev[7 + 18] & 0x04 == 0;
             self.reporting.write_local |= ev[7 + 18] & 0x08 == 0;
             ev[7 + 18] |= 0x0c;
@@ -1554,11 +1594,13 @@ impl SkChannel {
             let nslots = self.tx_slots;
             let head = ptr::read_volatile(&ring.ring_head);
             let mut khead = ring.ring_khead;
+            let start = khead;
             if head >= nslots || khead >= nslots {
                 return d::EFAULT_;
             }
 
             let mut any_tx_queued = false;
+            let mut error = 0;
             let rx_pending;
             {
                 let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1571,36 +1613,28 @@ impl SkChannel {
                     if (sd.sd_flags & SD_IDX_VALID) != 0 {
                         let midx = sd.sd_md_idx;
                         if midx >= self.num_pkts {
-                            return d::EFAULT_;
+                            error = d::EFAULT_;
+                            break;
                         }
                         let pkt = &*self.packet_ptr(midx);
-                        let bidx = pkt.pkt_qum.qum_buf.bidx;
-                        let doff = pkt.pkt_qum.qum_buf.doff as usize;
-                        let bdlen = pkt.pkt_qum.qum_buf.dlen as usize;
-                        let qlen = pkt.pkt_qum.qum_len as usize;
-                        let dlen = if bdlen != 0 {
-                            bdlen
-                        } else if qlen != 0 {
-                            qlen
-                        } else {
-                            sd.sd_len as usize
+                        let Some((bidx, doff, dlen)) = pkt.pkt_qum.tx_payload(sd.sd_len, self.num_pkts, self.buf_size)
+                        else {
+                            error = d::EINVAL_;
+                            break;
                         };
-                        if bidx < self.num_pkts && dlen > 0 && doff.saturating_add(dlen) <= self.buf_size as usize {
-                            let bytes = core::slice::from_raw_parts(self.buf_ptr(bidx).add(doff), dlen);
-                            let frames = st.tx_framer.feed(bytes);
-                            for mut frame in frames {
-                                if let Some(local_ev) = st.shim.local_answer(&frame) {
-                                    st.record_tx_locked(&frame, true);
-                                    st.push_rx(local_ev);
-                                } else {
-                                    st.shim.fix_command(&mut frame);
-                                    st.record_tx_locked(&frame, false);
-                                    if st.tx_queue.len() >= SK_TX_QUEUE_MAX {
-                                        st.tx_queue.pop_front();
-                                    }
-                                    st.tx_queue.push_back(frame);
-                                    any_tx_queued = true;
+                        let bytes = core::slice::from_raw_parts(self.buf_ptr(bidx).add(doff), dlen);
+                        for mut frame in st.tx_framer.feed(bytes) {
+                            if let Some(local_ev) = st.shim.local_answer(&frame) {
+                                st.record_tx_locked(&frame, true);
+                                st.push_rx(local_ev);
+                            } else {
+                                st.shim.fix_command(&mut frame);
+                                st.record_tx_locked(&frame, false);
+                                if st.tx_queue.len() >= SK_TX_QUEUE_MAX {
+                                    st.tx_queue.pop_front();
                                 }
+                                st.tx_queue.push_back(frame);
+                                any_tx_queued = true;
                             }
                         }
                         if self.upp {
@@ -1619,6 +1653,12 @@ impl SkChannel {
                 rx_pending = !st.rx_queue.is_empty();
             }
 
+            // The H4 framer, controller queue and local replies already consumed
+            // the valid prefix. Publish it and wake both paths before returning
+            // the first error. A retry starts at the unconsumed slot.
+            if error != 0 && khead == start {
+                return error;
+            }
             ring.ring_khead = khead;
             ptr::write_volatile(&mut ring.ring_tail, (khead + nslots - 1) % nslots);
             ring.ring_sync_time = monotonic_ns();
@@ -1635,7 +1675,7 @@ impl SkChannel {
                 st.init_logged = true;
                 st.log_summary(c"init ok");
             }
-            0
+            error
         }
     }
 
@@ -3085,6 +3125,26 @@ mod tests {
     }
 
     #[test]
+    fn skywalk_tx_validates_one_buffer_and_preserves_legacy_lengths() {
+        // SAFETY: the wire layout has only integer fields.
+        let mut q: UserQuantum = unsafe { zeroed() };
+        q.qum_buf.doff = 12;
+        assert_eq!(q.tx_payload(4, 1, 16), Some((0, 12, 4)));
+        assert_eq!(q.tx_payload(0, 1, 16), None);
+        q.qum_len = 4;
+        assert_eq!(q.tx_payload(0, 1, 16), Some((0, 12, 4)));
+        q.qum_buf.dlen = 3;
+        assert_eq!(q.tx_payload(0, 1, 16), None);
+        q.qum_len = 0;
+        assert_eq!(q.tx_payload(0, 1, 16), Some((0, 12, 3)));
+        q.qum_buf.doff = u32::MAX;
+        assert_eq!(q.tx_payload(0, 1, 16), None);
+        q.qum_buf.doff = 0;
+        q.qum_buf.bidx = 1;
+        assert_eq!(q.tx_payload(0, 1, 16), None);
+    }
+
+    #[test]
     fn skywalk_abi_offsets_match_xnu_and_ios27() {
         assert_eq!(kBtEnv, c"BT_HCI_TRANSPORT=H4:POSIX");
         assert_eq!(size_of::<ChInit>(), 72);
@@ -3195,6 +3255,50 @@ mod tests {
         let mut cc_err = [H4_EVENT, 0x0e, 0x04, 0x01, 0x6d, 0x0c, 0x12];
         assert!(shim.fix_event(&mut cc_err));
         assert_eq!(cc_err[6], 0x00);
+    }
+
+    #[test]
+    fn missing_host_flow_commands_reach_the_optional_flow_control_callback() {
+        let mut shim = HciShim::default();
+        let mut mask = [0; 7 + 64];
+        mask[..7].copy_from_slice(&[H4_EVENT, 0x0e, 68, 1, 2, 0x10, 0]);
+        mask[7 + 10] = 0x1f;
+        mask[7 + 18] = 0x0c;
+        let mut expected = mask;
+        expected[7 + 10] |= 0x60;
+        assert!(shim.fix_event(&mut mask));
+        assert_eq!(mask, expected);
+
+        let buffers = [H4_COMMAND, 0x33, 0x0c, 7, 0xfd, 3, 0, 8, 0, 0, 0];
+        assert_eq!(shim.local_answer(&buffers).unwrap(), [H4_EVENT, 0x0e, 4, 1, 0x33, 0x0c, 0]);
+        for (mode, status) in [(0, 0), (1, 0x11), (2, 0x11), (3, 0x11), (4, 0x12)] {
+            let command = [H4_COMMAND, 0x31, 0x0c, 1, mode];
+            assert_eq!(shim.local_answer(&command).unwrap(), [H4_EVENT, 0x0e, 4, 1, 0x31, 0x0c, status]);
+        }
+        for op in [0x31, 0x33] {
+            assert_eq!(shim.local_answer(&[H4_COMMAND, op, 0x0c, 0]).unwrap()[6], 0x12);
+        }
+        assert!(shim.local_answer(&[H4_COMMAND, 0x35, 0x0c, 5, 1, 1, 0, 1, 0]).is_none());
+        assert!(!shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 3, 0x0c, 0x0c]));
+        assert!(shim.local_answer(&buffers).is_some());
+        assert!(!shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 3, 0x0c, 0]));
+        assert!(shim.local_answer(&buffers).is_none());
+    }
+
+    #[test]
+    fn real_host_flow_commands_and_failed_mask_reads_are_untouched() {
+        for (bits, status) in [(0x20, 0), (0x40, 0), (0x60, 0), (0xff, 0), (0, 0x03)] {
+            let mut shim = HciShim::default();
+            let mut mask = [0; 7 + 64];
+            mask[..7].copy_from_slice(&[H4_EVENT, 0x0e, 68, 1, 2, 0x10, status]);
+            mask[7 + 10] = bits;
+            mask[7 + 18] = 0x0c;
+            let original = mask;
+            shim.fix_event(&mut mask);
+            assert_eq!(mask, original);
+            assert!(shim.local_answer(&[H4_COMMAND, 0x33, 0x0c, 7, 0xfd, 3, 0, 8, 0, 0, 0]).is_none());
+            assert!(shim.local_answer(&[H4_COMMAND, 0x31, 0x0c, 1, 1]).is_none());
+        }
     }
 
     #[test]
@@ -3490,6 +3594,22 @@ mod tests {
         }
 
         let tx_flags = if upp { CHANNEL_SYNCF_ALLOC | CHANNEL_SYNCF_FREE } else { 0 };
+        // Fault after the locally answered command. Its reply and cursor must
+        // already be visible without a second sync or any host HCI activity.
+        let reset_idx = tx_sds[1].sd_md_idx;
+        tx_sds[1].sd_md_idx = OBJ_IDX_NONE;
+        assert_eq!(channel_sync(&[chan_fd as u64, CHANNEL_SYNC_TX as u64, 0]), Sys::fail(d::EFAULT_));
+        assert_eq!((tx_ring.ring_khead, tx_ring.ring_tail), (1, 0));
+        assert_eq!(rx_ring.ring_tail, 1);
+        assert!(poll_readable(chan_fd, 0));
+        tx_sds[1].sd_md_idx = reset_idx;
+        let reset = verify_pkt(tx_md_base, reset_idx);
+        // SAFETY: this verified descriptor remains guest-owned until a successful sync.
+        unsafe { (*reset).pkt_qum.qum_buf.doff = tx_ring.ring_def_buf_size };
+        assert_eq!(channel_sync(&[chan_fd as u64, CHANNEL_SYNC_TX as u64, 0]), Sys::fail(d::EINVAL_));
+        assert_eq!((tx_ring.ring_khead, tx_ring.ring_tail, rx_ring.ring_tail), (1, 0, 1));
+        // SAFETY: the failed sync left the descriptor in place.
+        unsafe { (*reset).pkt_qum.qum_buf.doff = 0 };
         assert_eq!(channel_sync(&[chan_fd as u64, CHANNEL_SYNC_TX as u64, tx_flags as u64]), Sys::ok(0));
         assert_eq!(tx_ring.ring_head, tx_ring.ring_khead);
 
@@ -3913,6 +4033,8 @@ mod tests {
             (&[H4_COMMAND, 0xe2, 0xfc, 8, 0x1e, 0, 0, 0, 1, 0, 0, 0], 0xfce2),
             (&[H4_COMMAND, 0x6d, 0x0c, 0x02, 0x01, 0x01], 0x0c6d),
             (&[H4_COMMAND, 0x4a, 0x20, 0], 0x204a),
+            (&[H4_COMMAND, 0x33, 0x0c, 7, 0xfd, 3, 0, 8, 0, 0, 0], 0x0c33),
+            (&[H4_COMMAND, 0x31, 0x0c, 1, 1], 0x0c31),
             (&[H4_COMMAND, 0x5b, 0x0c, 1, 1], 0x0c5b),
             (&[H4_COMMAND, 0x5a, 0x0c, 0], 0x0c5a),
             (&[H4_COMMAND, 0x42, 0x20, 6, 1, 1, 0, 0, 0, 0], 0x2042),
@@ -3932,11 +4054,13 @@ mod tests {
             assert_eq!(ev_pkt[0], H4_EVENT);
             assert_eq!(ev_pkt[1], 0x0e);
             assert_eq!(u16::from_le_bytes([ev_pkt[4], ev_pkt[5]]), expected_op);
-            assert_eq!(ev_pkt[6], 0x00, "status for {expected_op:#06x} must be 0x00");
+            let expected_status = if expected_op == 0x0c31 { 0x11 } else { 0 };
+            assert_eq!(ev_pkt[6], expected_status, "status for {expected_op:#06x}");
             if expected_op == 0x1001 {
                 assert_eq!(&ev_pkt[7..], &[12, 0, 0, 12, 0x1d, 0, 1, 0]);
             }
             if expected_op == 0x1002 {
+                assert_eq!(ev_pkt[7 + 10], 0x60, "allow host buffer setup without promising packet credits");
                 assert_eq!(ev_pkt[7 + 18] & 0x0c, 0x0c, "0x1002 Erroneous Data Reporting bits must be set");
             }
             if expected_op == 0x0c5a {

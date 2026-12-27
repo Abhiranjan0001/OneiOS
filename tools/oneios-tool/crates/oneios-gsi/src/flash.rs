@@ -273,18 +273,21 @@ pub fn plan_flash(vars: &FastbootVars, opts: &FlashOptions) -> Result<FlashPlan>
 /// Execute a validated `FlashPlan` against the given Fastboot serial.
 pub fn execute_flash_plan(serial: &str, plan: &FlashPlan) -> Result<()> {
     let bin = fastboot_bin();
+    let stage_names: Vec<String> = plan.steps.iter().map(|s| s.description.clone()).collect();
+    let stage = oneios_common::progress::stage_pipeline("Flash Project Treble GSI", &stage_names);
     for (idx, step) in plan.steps.iter().enumerate() {
+        stage.enter_stage(idx);
         eprintln!("[{}/{}] {}", idx + 1, plan.steps.len(), step.description);
-        let status = Command::new(&bin)
-            .arg("-s")
-            .arg(serial)
-            .args(&step.args)
-            .status()
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-s").arg(serial).args(&step.args);
+        let status = oneios_common::progress::run_command_with_stage(&mut cmd, stage.stage(), true)
             .with_context(|| format!("failed to run {bin} {}", step.args.join(" ")))?;
         if !status.success() {
+            stage.fail(format!("fastboot step failed ({})", step.description));
             bail!("fastboot step failed ({}): exit {:?}", step.description, status.code());
         }
     }
+    stage.finish();
     Ok(())
 }
 

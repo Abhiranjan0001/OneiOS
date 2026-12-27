@@ -1,4 +1,4 @@
-From 0b82485caf192c050183fc05bf22908fa59ae0db Mon Sep 17 00:00:00 2001
+From 68a150847aa53621a39641ab397729e317a1ddcb Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Sun, 13 Dec 2026 19:44:54 +0530
 Subject: [PATCH] OneiOS: add RenderCommandEncoder::texture_barrier (rt 0020)
@@ -8,11 +8,17 @@ barrier_plan helper so Metal's textureBarrier / MTLBarrierScopeRenderTargets
 orders render-target reads without splitting the pass on prior buffer writes,
 while preserving shadow barrier and in-place ordering behavior.
 ---
+ .../src/render_encoder.rs                     | 40 ++++++++++++++++--
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |  1 +
+ .../src/tests/texture_barrier.rs              | 41 +++++++++++++++++++
+ 3 files changed, 79 insertions(+), 3 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 88bb1dd61d1e77f4b239ececbf35f015c5388fc7..f2be9428050a47cebff02e88ef31877526df5837 100644
+index 1975e7f6332db6405a4b947ff27988ddef541825..32e08e6fbcd3862367440d2d2f81cf7e9ac963b9 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3346,16 +3346,26 @@ impl RenderCommandEncoder {
+@@ -4211,17 +4211,27 @@ impl RenderCommandEncoder {
      /// query pool or the ring takes no page for a split query; [`Error::Translation`] or
      /// [`Error::Vulkan`] where the visibility results' sum kernel cannot be made.
      pub fn memory_barrier(&mut self) -> Result<(), Error> {
@@ -32,6 +38,7 @@ index 88bb1dd61d1e77f4b239ececbf35f015c5388fc7..f2be9428050a47cebff02e88ef318775
                  shadowed.barrier();
              }
              self.pixel_owed = true;
+             self.read_alone |= std::mem::take(&mut self.sampled_alone);
          }
 -        if self.wrote {
 +        if plan.split {
@@ -42,7 +49,7 @@ index 88bb1dd61d1e77f4b239ececbf35f015c5388fc7..f2be9428050a47cebff02e88ef318775
          Ok(())
      }
  
-@@ -8115,6 +8125,30 @@ fn attachment_read(cause: AttachmentReadCause) -> Error {
+@@ -9900,6 +9910,30 @@ fn attachment_read(cause: AttachmentReadCause) -> Error {
      })
  }
  
@@ -71,13 +78,13 @@ index 88bb1dd61d1e77f4b239ececbf35f015c5388fc7..f2be9428050a47cebff02e88ef318775
 +}
 +
  /// A store action an encoder sets for an attachment its pass left unknown, `target` where the
- /// pass has that attachment: the pass stores it whatever the action, and resolves it where it
- /// names a resolve texture, so only an action the rendering could not have begun with is
+ /// pass has that attachment. Late actions keep the texels. The resolve is fixed by whether
+ /// the pass names a resolve texture.
 diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
-index dc0f241fe8b65eb388078adc47c671d1d5d60c08..5d9ea526296e3f4007d676e64e8be5a23cecd932 100644
+index f0dda1308830912d1d13637e4db69935af0d97a3..467dae210d7c688b43ab331427a57c904e4ec4f1 100644
 --- a/crates/metal2vulkan-runtime/src/tests/mod.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
-@@ -248,6 +248,7 @@ mod swizzle;
+@@ -281,6 +281,7 @@ mod swizzle;
  mod take_split;
  mod texture;
  mod texture_accesses;

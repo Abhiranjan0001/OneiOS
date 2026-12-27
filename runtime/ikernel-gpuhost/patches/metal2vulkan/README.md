@@ -57,8 +57,8 @@ capture and check for successful output and no pipeline or dispatch refusals for
 Mali subpass ordering check into the driver table. It preserves all driver
 versions and the rasterization-order capability gate. The driver table tests
 cover the selection. The source check `tests::one_path` now passes without
-an exception. Host-tested only. On iDroid b39c8ec7 the patch keeps the same change
-beside the new `avoid_multisample_tile_read` binding.
+an exception. Host-tested only. On iDroid 1a7bdada, 0000-1 uses the
+`InputAttachmentReads` driver row for the Qualcomm workarounds.
 
 ## Maps rendering, XR10 alpha, and buffer-backed framebuffer fetch
 
@@ -68,9 +68,8 @@ Maps routes and multisample tile reads on PowerVR DXT build 6967606 (0030 and
 0031), including the scaled attribute test previously in 0036.
 Entry 90 pairs with Reims entry 56 for XR10 alpha across IOSurface
 views and feedback reads (0032 and Reims 0026). The translator already passed
-the old 0034 cache epoch. Local 0018 now uses semantics 2510 and artifact
-format 642 for its render constant tables. iDroid b39c8ec7 takes semantics 2509
-for its BGR10_XR_sRGB linear-light patch. See the [patch mapping](../metal2vulkan-base/README.md).
+the old 0034 cache epoch. Local 0018 uses semantics 2533 and artifact
+format 649 for its render constant tables. See the [patch mapping](../metal2vulkan-base/README.md).
 
 [0033](0033-preserve-buffer-target-inputs.patch) and
 [0035](0035-keep-fetch-on-linear-retry.patch) keep input-attachment capability
@@ -105,8 +104,8 @@ feedback. They retain the pixel comparisons.
 
 Userland [0006](../../../../userland/metal/ikernel-patches/metal2vulkan/0006-keep-general-layout-until-a-feedback-read.patch)
 keeps `GENERAL` through clears for aliasable and unified images, deferring any layout
-change until the read. [0007](../../../../userland/metal/ikernel-patches/metal2vulkan/0007-check-xr10-alpha-with-feedback-and-input-attachments.patch)
-checks both XR10 planes for the selected feedback or input attachment path.
+change until the read. The pinned translator now checks both XR10 planes on the
+feedback and input attachment paths, taking over userland 0007.
 [0008](../../../../userland/metal/ikernel-patches/metal2vulkan/0008-reset-recorded-submissions-on-device-reuse.patch)
 keeps the recorder from counting another device's submissions on Vulkan handle reuse.
 
@@ -133,13 +132,13 @@ the refused draw. See [GPU validation on the phone](../../../../docs/gpu.md#iker
 ## Ordered input barriers on the Galaxy S23 Ultra
 
 For [#469](https://github.com/akshaynexus/OneiOS/issues/469),
-[0041](0041-track-ordered-input-writes-by-colour.patch) tracks which colours an
+the pinned translator tracks which colours an
 ordinary draw can write using the pipeline's Vulkan write masks. When the
 subpass orders input reads, a draw to the foreground can leave repeated
 reads of an unchanged backdrop alone. Writes to the foreground stay pending
 until a barrier covers them. The first read after a load or restart still
 pays its barrier. Unordered reads, cross-pixel sampling and shadow copies keep
-their previous ordering. The December 21 rebase keeps this change in 0041.
+their previous ordering. Upstream covers 0041 through `unflagged` and `reads_any`.
 Userland 0003 applies after it without depending on the old boolean mask.
 
 Run the test on a Vulkan implementation with rasterization-order colour

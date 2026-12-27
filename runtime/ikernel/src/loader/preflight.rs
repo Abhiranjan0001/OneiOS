@@ -5,14 +5,15 @@
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
-use super::{kCacheFile, kCacheHeaderSize, macho_header, rd_u32, shared_cache_dir, CacheDir, CacheMapping};
+use super::{
+    cache_mapping_table, kCacheFile, kCacheHeaderSize, macho_header, rd_u32, shared_cache_dir, CacheDir, CacheMapping,
+};
 use crate::global::cbuf;
-use crate::{macho, path, vm};
+use crate::{macho, path};
 
 fn host_path(name: &CStr) -> &Path {
     Path::new(OsStr::from_bytes(name.to_bytes()))
@@ -43,24 +44,13 @@ fn check_cache_file(dir: &CacheDir, name: &CStr) -> io::Result<(File, [u8; kCach
     if &header[..16] != b"dyld_v1  arm64e\0" {
         return Err(io::Error::other("invalid arm64e dyld cache header"));
     }
-    let offset = u64::from(rd_u32(&header[0x10..]));
-    let count = u64::from(rd_u32(&header[0x14..]));
-    if offset < 0x18 || count == 0 || offset + 32 * count > len {
-        return Err(io::Error::other("invalid dyld cache mapping table"));
-    }
-    // mmap requires both the guest address and the file offset to be page aligned.
-    // SAFETY: sysconf has no pointer arguments.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let (offset, count) =
+        cache_mapping_table(&header, len).ok_or_else(|| io::Error::other("invalid dyld cache mapping table"))?;
     let mut record = [0; 32];
     for i in 0..count {
         file.read_exact_at(&mut record, offset + i * 32)?;
         let m = CacheMapping::parse(&record);
-        if m.size == 0
-            || !vm::range_in_guest(m.addr, m.size)
-            || !(m.addr | m.file_off).is_multiple_of(page)
-            || m.file_off > len
-            || m.size > len - m.file_off
-        {
+        if !m.valid(len) {
             return Err(io::Error::other(format!("invalid or truncated dyld cache mapping {i}")));
         }
     }
@@ -115,7 +105,7 @@ pub fn check_root(root: &CStr) -> Result<(), String> {
             return Err(format!("cannot resolve {}", guest.to_string_lossy()));
         }
         let (file, len) = open_regular(cbuf(&host)).map_err(|e| format!("{}: {e}", guest.to_string_lossy()))?;
-        if macho_header(file.as_raw_fd(), guest, filetype, len)
+        if macho_header(&file, guest, filetype, len)
             .is_none_or(|(_, _, h)| h.ncmds == 0 || h.ncmds > h.sizeofcmds / macho::kCommandHeaderSize)
         {
             return Err(format!("{}: invalid arm64 Mach-O", guest.to_string_lossy()));

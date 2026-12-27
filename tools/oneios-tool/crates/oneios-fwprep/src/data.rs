@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pub(crate) mod container_db;
+
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -209,6 +211,7 @@ pub fn prepare_data_with_island_fill(root: &Path, ikernel: &str, lockscreen: boo
     apply_hosted_ios_prefs_inner(&v, island_fill != "keep")?;
     if !watch {
         seed_screen_recording(root);
+        seed_single_home_press(root);
         // Seed only new AirPlay domains here. sync-v54 handles the guarded merge
         // of existing guest files, including their ownership metadata.
         let airplay = root.join(AIRPLAY_PREFS);
@@ -245,7 +248,7 @@ pub fn replaykit_codec_default(existing: Option<&[u8]>) -> Result<Option<Vec<u8>
     preference_default(existing, "recordingHEVC", dict([("Enabled", b(false))]))
 }
 
-pub(crate) fn preference_default(existing: Option<&[u8]>, key: &str, value: Value) -> Result<Option<Vec<u8>>> {
+pub fn preference_default(existing: Option<&[u8]>, key: &str, value: Value) -> Result<Option<Vec<u8>>> {
     let mut values = match existing {
         Some(raw) => {
             unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("{key} preferences require a dictionary"))?
@@ -264,6 +267,30 @@ pub(crate) fn preference_default(existing: Option<&[u8]>, key: &str, value: Valu
     }
 }
 
+pub const NATIVE_CELLULAR_MIGRATION_PREFS: &str =
+    "private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist";
+pub const NATIVE_CELLULAR_MIGRATION_KEY: &str = "kIMDPersistenceLastBuild";
+
+/// Seed the native-cellular migration marker without replacing guest data.
+pub fn seed_native_cellular_migration(root: &Path, build: &str) -> Result<()> {
+    let mut dir = root.to_path_buf();
+    for name in Path::new(NATIVE_CELLULAR_MIGRATION_PREFS).parent().unwrap().components() {
+        dir.push(name);
+        match fs::symlink_metadata(&dir) {
+            Ok(info) if info.is_dir() => (),
+            Ok(_) => return Err(errorf!("expected a directory at {}", dir.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&dir).map_err(path_err("mkdir", &dir))?;
+                chmod(&dir, 0o755)?;
+            }
+            Err(err) => return Err(path_err("lstat", &dir)(err)),
+        }
+    }
+    update_preference(root.join(NATIVE_CELLULAR_MIGRATION_PREFS), 0o600, |existing| {
+        preference_default(existing, NATIVE_CELLULAR_MIGRATION_KEY, s(build))
+    })
+}
+
 /// A malformed override must not hold up an install or a boot.
 pub fn seed_screen_recording(root: &Path) {
     if let Err(err) = seed_recording_codec(root) {
@@ -271,10 +298,34 @@ pub fn seed_screen_recording(root: &Path) {
     }
 }
 
+const SPRINGBOARD_USER_PREFS: &str = "private/var/mobile/Library/Preferences/com.apple.springboard.plist";
+const SINGLE_HOME_KEY: &str = "SBDisableHomeButtonDoublePress";
+
+// Use the user domain. sync-v54 retires a stale managed lockscreen override,
+// and the user may explicitly opt back into the double press delay.
+pub(crate) fn seed_single_home_press(root: &Path) {
+    if !matches!(crate::launchd::product_name(root).as_str(), "iPhone OS" | "iPadOS" | "iOS") {
+        return;
+    }
+    if let Err(err) =
+        seed_mobile_preference(root, SPRINGBOARD_USER_PREFS, |old| preference_default(old, SINGLE_HOME_KEY, b(true)))
+    {
+        eprintln!("fwprep: keeping current SpringBoard Home preference: {err}");
+    }
+}
+
 fn seed_recording_codec(root: &Path) -> Result<()> {
+    seed_mobile_preference(root, REPLAYKIT_PREFS, replaykit_codec_default)
+}
+
+fn seed_mobile_preference(
+    root: &Path,
+    relative: &str,
+    update: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>>,
+) -> Result<()> {
     // The guest is stopped. Reject links at every level including dangling ones.
     let mut dir = root.to_path_buf();
-    for name in Path::new(REPLAYKIT_PREFS).parent().unwrap().components() {
+    for name in Path::new(relative).parent().unwrap().components() {
         dir.push(name);
         match fs::symlink_metadata(&dir) {
             Ok(info) if info.is_dir() => (),
@@ -286,14 +337,15 @@ fn seed_recording_codec(root: &Path) -> Result<()> {
             Err(err) => return Err(path_err("lstat", &dir)(err)),
         }
     }
-    update_preference(root.join(REPLAYKIT_PREFS), 0o644, replaykit_codec_default)
+    update_preference(root.join(relative), 0o644, update)
 }
 
 /// The caller verifies each parent directory on a stopped guest. Keep unrelated
 /// settings, permissions and guest ownership when adding a missing preference.
+/// Pass None for a new plist that should respect the host umask.
 pub(crate) fn update_preference(
     path: std::path::PathBuf,
-    create_mode: u32,
+    create_mode: impl Into<Option<u32>>,
     update: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>>,
 ) -> Result<()> {
     let (old, mode, metadata) = match fs::symlink_metadata(&path) {
@@ -305,10 +357,11 @@ pub(crate) fn update_preference(
                 .map_err(path_err("open", &path))?;
             let mut raw = Vec::new();
             src.read_to_end(&mut raw).map_err(path_err("read", &path))?;
-            (Some(raw), info.permissions().mode() & 0o777, read_guest_meta_xattrs(src.as_raw_fd()))
+            let mode = src.metadata().map_err(path_err("stat", &path))?.permissions().mode() & 0o777;
+            (Some(raw), Some(mode), read_guest_meta_xattrs(src.as_raw_fd()))
         }
         Ok(_) => return Err(errorf!("{}: not a regular file", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, create_mode, Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, create_mode.into(), Vec::new()),
         Err(err) => return Err(path_err("lstat", &path)(err)),
     };
     if let Some(bytes) = update(old.as_deref())? {
@@ -404,8 +457,9 @@ pub fn sync_springboard_island_fill(root: &Path, fill: bool) -> Result<()> {
 /// Updates SpringBoard's managed preferences in place, preserving unrelated keys, plist format,
 /// host mode, and guest xattrs (`user.idroid.mode`, `user.idroid.owner`).
 ///
-/// When `set_lockscreen` is true (`fwprep data`), `SBDontLockEver` tracks `!lockscreen` and an
-/// empty resulting plist is removed. When `set_lockscreen` is false (`fwprep job`), missing,
+/// When `set_lockscreen` is true (`fwprep data`), retire the old plain clock override,
+/// set `SBDontLockEver` to track `!lockscreen` and remove an empty resulting plist.
+/// When `set_lockscreen` is false (`fwprep job`), missing,
 /// empty, or 1-key files left by an earlier build that overwrote this plist recover
 /// `SBDontLockEver` so existing app roots do not stay on the Lock Screen.
 /// Corrupt, symlinked, or non-dictionary files are left untouched and reported.
@@ -457,6 +511,10 @@ pub fn sync_springboard_managed_prefs(root: &Path, set_lockscreen: bool, lockscr
     let has_fill = doc.contains_key(ISLAND_FILL_KEY);
     let mut changed = false;
     if set_lockscreen {
+        if doc.get("SBDisallowGlassTime").and_then(Value::as_boolean) == Some(true) {
+            doc.remove("SBDisallowGlassTime");
+            changed = true;
+        }
         if lockscreen {
             if doc.remove("SBDontLockEver").is_some() {
                 changed = true;
@@ -989,15 +1047,49 @@ fn mark_migrated(root: &Path, v: &Path) -> Result<()> {
     )
 }
 
+fn disk_is_formatted(image: &Path) -> Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let file =
+        File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(image).map_err(path_err("open", image))?;
+    let mut magic = [0; 4];
+    match file.read_exact_at(&mut magic, 32) {
+        Ok(()) => Ok(&magic == b"NXSB"),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(path_err("read disk header", image)(e)),
+    }
+}
+
 fn make_disk(root: &Path, ikernel: &str) -> Result<()> {
     let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let disks = parent.join("disks");
     let image = disks.join("disk0s1");
-    if fs::metadata(&image).is_ok_and(|info| info.len() > 0) {
-        return Ok(());
-    }
     mkdir_all(&disks, 0o755)?;
-    File::create(&image).map_err(path_err("open", &image))?.set_len(128 << 30).map_err(path_err("truncate", &image))?;
+    if !disks.symlink_metadata().map_err(path_err("stat", &disks))?.is_dir() {
+        return Err(errorf!("{} is not a disk directory", disks.display()));
+    }
+    match image.symlink_metadata() {
+        Ok(info) if !info.is_file() => return Err(errorf!("{} is not a regular disk image", image.display())),
+        Ok(_) if disk_is_formatted(&image)? => return Ok(()),
+        Ok(_) => {
+            // A crash before newfs can leave a full-size sparse image. Retain
+            // the old file for recovery even if it has an unexpected header.
+            let mut backup = image.with_extension("unformatted");
+            let mut n = 1;
+            while backup.symlink_metadata().is_ok() {
+                n += 1;
+                backup = image.with_extension(format!("unformatted.{n}"));
+            }
+            rename(&image, backup)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(path_err("stat", &image)(e)),
+    }
+    let disk = File::create_new(&image).map_err(path_err("open", &image))?;
+    if let Err(e) = disk.set_len(128 << 30) {
+        let _ = fs::remove_file(&image);
+        return Err(path_err("truncate", &image)(e));
+    }
+    drop(disk);
 
     let scratch = parent.join("fwprep-scratch");
     let _ = remove_all(&scratch);
@@ -1011,14 +1103,8 @@ fn make_disk(root: &Path, ikernel: &str) -> Result<()> {
         .current_dir(parent);
     let (out, status) = combined_output(&mut cmd);
     let _ = remove_all(&scratch);
-    let mut magic = [0; 4];
-    if let Ok(mut disk) = File::open(&image) {
-        if disk.seek(SeekFrom::Start(32)).is_ok() {
-            let _ = disk.read_exact(&mut magic);
-        }
-    }
-    if &magic != b"NXSB" {
-        let _ = remove(&image);
+    if !disk_is_formatted(&image)? {
+        let _ = fs::remove_file(&image);
         return Err(errorf!("newfs_apfs did not format disk0s1 ({status}): {}", last_lines(&out, 10)));
     }
     Ok(())
@@ -1689,6 +1775,58 @@ mod tests {
     }
 
     #[test]
+    fn single_home_press_is_an_ios_default_not_an_override() {
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let version = root.join("System/Library/CoreServices/SystemVersion.plist");
+        fs::create_dir_all(version.parent().unwrap()).unwrap();
+        let path = root.join(SPRINGBOARD_USER_PREFS);
+        for product in ["Watch OS", "macOS", "Apple TVOS", "tvOS"] {
+            write_plist(&version, &dict([("ProductName", s(product))])).unwrap();
+            seed_single_home_press(root);
+            assert!(!path.exists());
+        }
+        write_plist(&version, &dict([("ProductName", s("iPhone OS"))])).unwrap();
+        seed_single_home_press(root);
+        assert_eq!(
+            unmarshal(&fs::read(&path).unwrap()).unwrap().as_dictionary().unwrap().get(SINGLE_HOME_KEY),
+            Some(&b(true))
+        );
+        assert!(!root.join(SPRINGBOARD_MANAGED_REL_PATH).exists());
+        for raw in [marshal_xml(&dict([(SINGLE_HOME_KEY, b(false)), ("Other", b(true))])).unwrap(), b"damaged".to_vec()]
+        {
+            fs::write(&path, &raw).unwrap();
+            seed_single_home_press(root);
+            assert_eq!(fs::read(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn test_sync_springboard_lockscreen_retires_only_plain_clock_override() {
+        let root = TempDir::new();
+        let path = root.join(SPRINGBOARD_MANAGED_REL_PATH);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for value in [b(true), b(false), s("true")] {
+            let initial = marshal_xml(&dict([("SBDisallowGlassTime", value.clone()), ("Custom", s("keep"))])).unwrap();
+            fs::write(&path, &initial).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            sync_springboard_managed_prefs(root.path(), true, true, false).unwrap();
+            let (doc, binary) = read_sb_plist(&path);
+            assert!(!binary);
+            assert_eq!(doc.get("Custom"), Some(&s("keep")));
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            if value == b(true) {
+                assert!(!doc.contains_key("SBDisallowGlassTime"));
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), initial);
+            }
+        }
+        write_plist(&path, &dict([("SBDisallowGlassTime", b(true))])).unwrap();
+        sync_springboard_managed_prefs(root.path(), true, true, false).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn test_sync_springboard_island_fill_binary() {
         let root = TempDir::new();
         let path = root.join(SPRINGBOARD_MANAGED_REL_PATH);
@@ -1863,12 +2001,42 @@ mod tests {
     }
 
     #[test]
+    fn make_disk_reuses_only_formatted_images_and_keeps_old_files() {
+        use std::os::unix::fs::MetadataExt;
+        let base = TempDir::new();
+        let root = base.join("root");
+        let image = base.join("disks/disk0s1");
+        fs::create_dir(base.join("disks")).unwrap();
+        let formatter = base.join("formatter");
+        fs::write(&formatter, b"#!/bin/sh\nprintf NXSB | dd of=disks/disk0s1 bs=1 seek=32 conv=notrunc\n").unwrap();
+        chmod(&formatter, 0o755).unwrap();
+        let other = base.join("other");
+        fs::write(&other, b"keep").unwrap();
+        symlink(&other, &image).unwrap();
+        assert!(make_disk(&root, formatter.to_str().unwrap()).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        fs::remove_file(&image).unwrap();
+        fs::write(&image, b"NXSB").unwrap(); // wrong offset
+        assert!(make_disk(&root, "/nonexistent-formatter").is_err());
+        assert!(!image.exists());
+        assert_eq!(fs::read(image.with_extension("unformatted")).unwrap(), b"NXSB");
+        File::create(&image).unwrap().set_len(128 << 30).unwrap();
+        make_disk(&root, formatter.to_str().unwrap()).unwrap();
+        assert!(disk_is_formatted(&image).unwrap());
+        let before = image.metadata().unwrap();
+        assert_eq!(before.len(), 128 << 30);
+        assert_eq!(image.with_extension("unformatted.2").metadata().unwrap().len(), 128 << 30);
+        make_disk(&root, "/nonexistent-formatter").unwrap();
+        assert_eq!(image.metadata().unwrap().ino(), before.ino());
+    }
+
+    #[test]
     fn test_data_cmd_springboard_preserves_xml_and_rejects_symlink() {
         let base = TempDir::new();
         let root = base.join("root");
         let disks = base.join("disks");
         fs::create_dir_all(&disks).unwrap();
-        fs::write(disks.join("disk0s1"), b"x").unwrap();
+        fs::write(disks.join("disk0s1"), [[0; 32].as_slice(), b"NXSB"].concat()).unwrap();
         let sys_dir = root.join("System/Library/CoreServices");
         fs::create_dir_all(&sys_dir).unwrap();
         write_plist(
@@ -1990,13 +2158,61 @@ mod tests {
     }
 
     #[test]
+    fn native_cellular_migration_preserves_format_and_explicit_values_and_rejects_bad_paths() {
+        let root = TempDir::new();
+        let path = root.join(NATIVE_CELLULAR_MIGRATION_PREFS);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let xml = marshal_xml(&dict([("Other", s("keep"))])).unwrap();
+        fs::write(&path, &xml).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        seed_native_cellular_migration(root.path(), "24C69").unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert!(!raw.starts_with(b"bplist"));
+        let values = unmarshal(&raw).unwrap();
+        let values = values.as_dictionary().unwrap();
+        assert_eq!(values.get("Other"), Some(&s("keep")));
+        assert_eq!(values.get(NATIVE_CELLULAR_MIGRATION_KEY), Some(&s("24C69")));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+
+        for input in [dict([]), dict([("Other", s("keep"))])] {
+            let binary = marshal_binary(&input).unwrap();
+            fs::write(&path, binary).unwrap();
+            seed_native_cellular_migration(root.path(), "24C69").unwrap();
+            let raw = fs::read(&path).unwrap();
+            assert!(raw.starts_with(b"bplist"));
+            let values = unmarshal(&raw).unwrap();
+            let values = values.as_dictionary().unwrap();
+            assert_eq!(values.get(NATIVE_CELLULAR_MIGRATION_KEY), Some(&s("24C69")));
+            assert_eq!(values.get("Other"), input.as_dictionary().unwrap().get("Other"));
+        }
+
+        let explicit = marshal_binary(&dict([(NATIVE_CELLULAR_MIGRATION_KEY, s("24B156"))])).unwrap();
+        fs::write(&path, &explicit).unwrap();
+        seed_native_cellular_migration(root.path(), "24C69").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), explicit);
+
+        let malformed = b"not a plist";
+        fs::write(&path, malformed).unwrap();
+        assert!(seed_native_cellular_migration(root.path(), "24C69").is_err());
+        assert_eq!(fs::read(&path).unwrap(), malformed);
+
+        let outside_root = TempDir::new();
+        let outside = outside_root.join("outside.plist");
+        fs::write(&outside, &explicit).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(seed_native_cellular_migration(root.path(), "24C69").is_err());
+        assert_eq!(fs::read(&outside).unwrap(), explicit);
+    }
+
+    #[test]
     fn test_prepare_data_malformed_managed_global_prefs() {
         let setup_root = || {
             let base = TempDir::new();
             let root = base.join("root");
             let disks = base.join("disks");
             fs::create_dir_all(&disks).unwrap();
-            fs::write(disks.join("disk0s1"), [1u8]).unwrap();
+            fs::write(disks.join("disk0s1"), [[0; 32].as_slice(), b"NXSB"].concat()).unwrap();
             let sys_ver = root.join("System/Library/CoreServices/SystemVersion.plist");
             fs::create_dir_all(sys_ver.parent().unwrap()).unwrap();
             write_plist(&sys_ver, &dict([("ProductBuildVersion", s("24B156"))])).unwrap();

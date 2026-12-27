@@ -572,6 +572,7 @@ static TABLE: [HostDevice; 25] = [
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
+            "native-cellular=1",
             "display-ack=send",
             "gpu-level=deadline",
             "cpu-ui-hold-ms=250",

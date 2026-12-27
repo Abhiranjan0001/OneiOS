@@ -80,6 +80,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "akcode-progress"
+version = "0.2.0"
+source = "git+https://github.com/akshaynexus/akcode-progress#0e674783c2d2c00e35fc7cb063b237ce7fd646ef"
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1337,6 +1342,7 @@ dependencies = [
 name = "oneios-common"
 version = "0.1.0"
 dependencies = [
+ "akcode-progress",
  "anyhow",
  "libc",
  "memmap2",
@@ -1384,6 +1390,7 @@ dependencies = [
  "lzma-rs",
  "lzvn-core",
  "memmap2",
+ "oneios-common",
  "oneios-image",
  "oneios-ios",
  "plist",
@@ -1565,6 +1572,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneios-mcp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "oneios-phone",
+ "serde_json",
+]
+
+[[package]]
 name = "oneios-package"
 version = "0.1.0"
 dependencies = [
@@ -1713,6 +1729,7 @@ dependencies = [
  "oneios-kernel",
  "oneios-ksym",
  "oneios-log",
+ "oneios-mcp",
  "oneios-package",
  "oneios-phone",
  "oneios-prelink",
@@ -1727,6 +1744,8 @@ dependencies = [
  "ruzstd",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
+ "ureq",
  "xnuloader",
 ]
 

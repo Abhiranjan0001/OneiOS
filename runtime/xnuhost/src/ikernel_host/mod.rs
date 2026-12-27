@@ -45,6 +45,7 @@ pub mod thermal_link;
 pub mod touch;
 pub mod unixlink;
 mod usb_mux;
+mod vpn_routes;
 pub mod wire;
 
 /// session.rs's entry for engine=ikernel: the whole session, its exit code.

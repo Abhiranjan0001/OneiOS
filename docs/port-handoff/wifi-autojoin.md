@@ -1,5 +1,39 @@
 # Native Wi-Fi auto-join
 
+## S26 Ultra on 24C69
+
+In [#623](https://github.com/akshaynexus/OneiOS/issues/623), the SM-S948B with
+Android 17 and native runtime 0.1.121 logged an unsupported Apple80211 request
+390 before the first scan. The radio completed 17 scans with 7–10 networks
+and no join request. The session contains no Wi-Fi daemon log showing which
+results iOS accepted.
+
+Request 390 drains background results. Like [iDroid](https://github.com/tiann/iDroid/commit/d0164e724a70c95b6572281a09f2d697e2cabe48),
+iKernel now ends this empty list with Darwin `EIO` (5). It leaves the
+foreground reader alone. BSD requests on `en0` also avoid rebuilding the
+host interface and route list for each scan record when the control is live.
+
+The host replay returned `EOPNOTSUPP` (102) before the fix. It now passes
+through an empty batch, a foreground result, another batch query, the live
+end marker and a simulated 27.3 association. Both BSD request sizes also pass.
+Run `cargo test --locked -- wifi::tests bsd_if::tests` in `runtime/ikernel`.
+
+The 24C69 IO80211 scan reader allocates a 2,280-byte result and offers
+2,048 bytes for information elements at offset 140. On the host, the old
+1,024-byte limits in both xnuhost and iKernel split a test network's RSN
+element starting at byte 1,018. The new encoder preserves the complete field.
+Short buffers and malformed tails stop at the last complete element. A buffer
+too small for the header no longer consumes a result. The phone report contains
+no raw scan records, so the affected network's element lengths are unknown.
+The native paging and event socket tests passed with
+`cargo test --locked -p xnuhost --lib -- ikernel_host::net_uplink::tests` in `runtime`.
+
+Phone not booted. Stage matching native `ikernel` and `xnuhost`. Check the
+network list and try a known network with cellular enabled. Look for the BSD
+`first SCAN_RESULT delivered` line, `first JOIN request`,
+`wifi control: join done: associated` and
+`wifi control: DHCP lease`. A successful scan alone does not demonstrate a join.
+
 ## Evidence before the fix
 
 The S24 Ultra's saved 2026-12-14 boot 35 return log shows an idle, iOS-controlled radio, eight

@@ -1,12 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Sun, 13 Dec 2026 09:34:29 +0530
-Subject: [PATCH 1/4] OneiOS: fire scheduled handlers strictly after
- vkQueueSubmit2 (rt 0031)
+Subject: [PATCH] OneiOS: fire scheduled handlers strictly after vkQueueSubmit2
+ (rt 0031)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
-
 
 Fire scheduled handlers and `wait_until_scheduled` strictly after `vkQueueSubmit2` succeeds
 
@@ -41,12 +40,11 @@ Fix:
    - Add `every_device_runs_scheduled_handlers_only_after_vk_queue_submit`.
 Rebased onto iDroid ab9709aa: a command buffer with no GPU work that joins an open group now defers its submitted handlers (iDroid's add_submitted_handler) with its scheduled ones.
 
----
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index d8f7f9a953d3a57c629d385bb040daf293e324d8..87d643a7726199dc4d2abfd1df0e9ffe8a0a83db 100644
+index b48f73eec5c33f9eeefa7bb3f545357783046c9c..ab9b7ce09c6477b46c909ba24b3cc0872f813694 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -1329,6 +1329,9 @@ impl CommandBuffer {
+@@ -1597,6 +1597,9 @@ impl CommandBuffer {
      pub fn wait_until_scheduled(&self) -> Result<(), Error> {
          not_in_scheduled_handler()?;
          let own = self.on_completion_thread();
@@ -57,13 +55,13 @@ index d8f7f9a953d3a57c629d385bb040daf293e324d8..87d643a7726199dc4d2abfd1df0e9ffe
          while !(state.scheduled_ran
              || matches!(
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index c020f8368a731d024fdca326c2b93154f526590c..f3a3e80fb00e1ecc85fc87a5b7281f626c051cf4 100644
+index beff058759ebbb829d3ad3285e028b93a807b502..eda12548fee1dfb298541b1b1f3b029caa61eff2 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
-@@ -2573,12 +2573,12 @@ impl WorkState {
+@@ -2723,12 +2723,12 @@ impl WorkState {
          }
      }
- 
+
 -    /// The first command buffer not yet scheduled of the FIFO at `index`, whose head waits for
 -    /// room, every wait of its met: scheduled now, as it would be in a group held, its scheduled
 -    /// handlers going to `joined`, and counted. One that presents a drawable (scheduled once
@@ -79,7 +77,7 @@ index c020f8368a731d024fdca326c2b93154f526590c..f3a3e80fb00e1ecc85fc87a5b7281f62
          let captured = &self.changes.captured;
          let fifo = &mut self.fifos[index];
          let Some(entry) = fifo.entries.iter_mut().find(|entry| entry.held.is_none()) else {
-@@ -2592,11 +2592,6 @@ impl WorkState {
+@@ -2742,11 +2742,6 @@ impl WorkState {
              fifo.send_through = fifo.send_through.max(entry.place);
              return;
          }
@@ -91,7 +89,7 @@ index c020f8368a731d024fdca326c2b93154f526590c..f3a3e80fb00e1ecc85fc87a5b7281f62
          self.holds += 1;
          entry.held = Some(self.holds);
          counters.held_for_room();
-@@ -2701,14 +2696,18 @@ impl WorkState {
+@@ -2851,14 +2846,18 @@ impl WorkState {
                  ..
              }) = fifo.entries.pop_front()
              {
@@ -118,7 +116,7 @@ index c020f8368a731d024fdca326c2b93154f526590c..f3a3e80fb00e1ecc85fc87a5b7281f62
                  }
                  fifo.behind_held(cb, pending, None, ended);
              }
-@@ -2879,20 +2878,12 @@ impl WorkState {
+@@ -3011,20 +3010,12 @@ impl WorkState {
          }
          let Some(Entry {
              cb,
@@ -140,7 +138,7 @@ index c020f8368a731d024fdca326c2b93154f526590c..f3a3e80fb00e1ecc85fc87a5b7281f62
          group.finished.push((cb, pending, None));
          group.parts_of.push(group.starts.len());
          group.partial = false;
-@@ -4204,19 +4195,20 @@ fn submit(
+@@ -4353,21 +4344,19 @@ fn submit(
      }
      match ok {
          Ok(()) => {
@@ -149,7 +147,10 @@ index c020f8368a731d024fdca326c2b93154f526590c..f3a3e80fb00e1ecc85fc87a5b7281f62
 -            // here, its own scheduled handlers' included, waits on a submitted signal. They run
 -            // before the completion thread learns of it below, so before its completed handlers.
 -            // One whose submission failed, or that was withdrawn from it, is not scheduled; its
--            // scheduled handlers run as it retires.
+-            // scheduled handlers run as it retires. Its kernel end is the host time before the
+-            // calls, not after them, as the GPU may have run it by their return: no command
+-            // buffer an Apple M3 Max ran ended on the GPU before its kernel end (probe
+-            // `command_buffer_time_order.m` in the conformance crate).
 +            // Every non-error command buffer in the batch is scheduled strictly after
 +            // `vkQueueSubmit2` succeeds: scheduled handlers (including CoreAnimation's
 +            // IOSurface display-hold / RESOURCE_FLUSH and drawable presents) then observe the
@@ -157,7 +158,6 @@ index c020f8368a731d024fdca326c2b93154f526590c..f3a3e80fb00e1ecc85fc87a5b7281f62
 +            // thread learns of the submission below (so always before completed handlers).
 +            // One whose submission failed or was withdrawn is not scheduled; its scheduled handlers run as it
 +            // retires.
-             let now = times::host_time();
              for (cb, pending, error) in &mut finished {
                  if error.is_none() && withdrawn.contains(&pending.seq) {
                      *error = Some(CommandBufferError::OutOfMemory);
@@ -166,13 +166,13 @@ index c020f8368a731d024fdca326c2b93154f526590c..f3a3e80fb00e1ecc85fc87a5b7281f62
 -                if error.is_none() && pending.gpu.presents() {
 +                if error.is_none() {
                      let scheduled = std::mem::take(&mut pending.handlers.scheduled);
-                     cb.scheduled(now, !scheduled.is_empty());
+                     cb.scheduled(called, !scheduled.is_empty());
                      if !scheduled.is_empty() {
 diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
-index afca499048bbe8f1abfecbb6b197a067dbb5ec54..a97349b7b55e7db4320a906d3faca2abb0371a95 100644
+index 1cbf290dc0544ea5e55f25046696dc1057eb1047..a5f5f576f66866f9791a1a502aeeb614e54c4b43 100644
 --- a/crates/metal2vulkan-runtime/src/tests/command.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/command.rs
-@@ -6282,4 +6282,39 @@ pub(crate) mod on_device {
+@@ -6901,4 +6901,39 @@ pub(crate) mod on_device {
              drop((written, arena, device));
          });
      }
@@ -213,13 +213,13 @@ index afca499048bbe8f1abfecbb6b197a067dbb5ec54..a97349b7b55e7db4320a906d3faca2ab
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 70a60e063159eb167459dcc39288234ca73f473a..7aa1363f36ae5e2a41c78249b7300d5e834c1c40 100644
+index 77fce54c633f3e6fa82041d7ec20fc75bf3d02cc..e0f692b5108cb048f734322eb04853905b9b98d4 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -204,6 +204,7 @@ labels! {
+@@ -245,6 +245,7 @@ labels! {
+     CoherenceWroteBlock = "coherence_wrote_block",
      CoherentTexels = "coherent_texels",
      CoherentTexelsBetweenThreadgroups = "coherent_texels_between_threadgroups",
-     AdjacentPrivatePassBarriers = "adjacent_private_pass_barriers",
 +    CommandScheduledAfterSubmit = "command_scheduled_after_submit",
      CommandAbandon = "command_abandon",
      CommandBurst = "command_burst",

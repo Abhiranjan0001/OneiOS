@@ -54,6 +54,44 @@ fn optional_camera_zoom_member_is_included_only_when_built() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn boot_guard_is_optional_but_requires_its_own_dylib_identity() {
+    use oneios_testkit::fixture::signed_macho;
+    let root = stage("boot-guard", &[]);
+    let guest = root.join(IKERNEL_GUEST);
+    for (name, kind, id) in IKERNEL_CODE {
+        let path = guest.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let markers = b"com.apple.gpsd.ikernel dev.idroid.dns.udp.oneios.v1";
+        std::fs::write(path, signed_macho(id, kind, true, markers).0).unwrap();
+    }
+    std::fs::write(
+        guest.join(IKERNEL_AUDIO_PLIST),
+        "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string>\
+         <key>CFBundleExecutable</key><string>iDroidAudio</string></dict></plist>",
+    )
+    .unwrap();
+    check(&root).unwrap();
+    let bar = guest.join(IKERNEL_STATUS_BAR);
+    std::fs::write(&bar, signed_macho("org.oneios.BootGuard", MH_DYLIB, true, b"wrong").0).unwrap();
+    assert!(matches!(check(&root),Err(Stop::Refused(text)) if text.contains("org.oneios.StatusBar")));
+    std::fs::write(&bar, signed_macho("org.oneios.StatusBar", MH_DYLIB, true, b"bar").0).unwrap();
+    check(&root).unwrap();
+    assert!(ikernel_guest_files_in(&guest).any(|file| file == (IKERNEL_STATUS_BAR, 0o755)));
+    let guard = guest.join(IKERNEL_BOOT_GUARD);
+    std::fs::create_dir_all(guard.parent().unwrap()).unwrap();
+    std::fs::write(&guard, signed_macho("org.oneios.BootGuard", MH_DYLIB, true, b"guard").0).unwrap();
+    check(&root).unwrap();
+    assert!(ikernel_guest_files_in(&guest).any(|file| file == (IKERNEL_BOOT_GUARD, 0o755)));
+    for (id, kind, reason) in
+        [("org.oneios.VPNAuth", MH_DYLIB, "org.oneios.BootGuard"), ("org.oneios.BootGuard", MH_EXECUTE, "filetype")]
+    {
+        std::fs::write(&guard, signed_macho(id, kind, true, b"guard").0).unwrap();
+        assert!(matches!(check(&root), Err(Stop::Refused(message)) if message.contains(reason)));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// The good record of a kernel, with `change` applied to its text.
 fn record(kernel: &[u8], change: impl Fn(String) -> String) -> Vec<u8> {
     use sha2::{Digest, Sha256};

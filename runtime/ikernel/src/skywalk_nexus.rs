@@ -537,47 +537,43 @@ impl UpipeChannel {
         }
         let nslots = self.tx_slots;
         let now = monotonic_ns();
+        let mut error = 0;
         // SAFETY: rings and slot descriptors lie inside self.mem_base..self.mem_base+self.mem_map_size.
         unsafe {
             for (ridx, rl) in self.tx_rings.iter().copied().enumerate() {
                 let ring = &mut *self.ring_ptr(rl.ring_off);
                 let head = ptr::read_volatile(&ring.ring_head);
                 let mut khead = ring.ring_khead;
+                let start = khead;
                 if head >= nslots || khead >= nslots {
-                    return d::EFAULT_;
+                    error = d::EFAULT_;
+                    break;
                 }
                 while khead != head {
                     let sd = &mut *self.sd_ptr(rl.sd_off, khead);
                     if (sd.sd_flags & SD_IDX_VALID) != 0 {
                         let midx = sd.sd_md_idx;
                         if midx >= self.num_pkts {
-                            return d::EFAULT_;
+                            error = d::EFAULT_;
+                            break;
                         }
                         let pkt = &*self.packet_ptr(midx);
-                        let bidx = pkt.pkt_qum.qum_buf.bidx;
-                        let doff = pkt.pkt_qum.qum_buf.doff as usize;
-                        let bdlen = pkt.pkt_qum.qum_buf.dlen as usize;
-                        let qlen = pkt.pkt_qum.qum_len as usize;
-                        let dlen = if bdlen != 0 {
-                            bdlen
-                        } else if qlen != 0 {
-                            qlen
-                        } else {
-                            sd.sd_len as usize
+                        let Some((bidx, doff, dlen)) = pkt.pkt_qum.tx_payload(sd.sd_len, self.num_pkts, self.buf_size)
+                        else {
+                            error = d::EINVAL_;
+                            break;
                         };
-                        if bidx < self.num_pkts && dlen > 0 && doff.saturating_add(dlen) <= self.buf_size as usize {
-                            let bytes = core::slice::from_raw_parts(self.buf_ptr(bidx).add(doff), dlen);
-                            out.push(UpipePacket {
-                                ring_idx: ridx,
-                                data: bytes.to_vec(),
-                                flow_id: pkt.pkt_qum.flow_id,
-                                svc_class: pkt.pkt_qum.qum_svc_class,
-                                headroom: pkt.pkt_headroom,
-                                l2_len: pkt.pkt_l2_len,
-                                link_flags: pkt.pkt_link_flags,
-                                pflags: pkt.pkt_pflags,
-                            });
-                        }
+                        let bytes = core::slice::from_raw_parts(self.buf_ptr(bidx).add(doff), dlen);
+                        out.push(UpipePacket {
+                            ring_idx: ridx,
+                            data: bytes.to_vec(),
+                            flow_id: pkt.pkt_qum.flow_id,
+                            svc_class: pkt.pkt_qum.qum_svc_class,
+                            headroom: pkt.pkt_headroom,
+                            l2_len: pkt.pkt_l2_len,
+                            link_flags: pkt.pkt_link_flags,
+                            pflags: pkt.pkt_pflags,
+                        });
                         if self.upp {
                             sd.sd_md_idx = OBJ_IDX_NONE;
                             sd.sd_flags &= !SD_IDX_VALID;
@@ -594,16 +590,21 @@ impl UpipeChannel {
                     }
                     khead = (khead + 1) % nslots;
                 }
-                ring.ring_khead = khead;
-                ptr::write_volatile(&mut ring.ring_tail, (khead + nslots - 1) % nslots);
-                ring.ring_sync_time = now;
+                if error == 0 || khead != start {
+                    ring.ring_khead = khead;
+                    ptr::write_volatile(&mut ring.ring_tail, (khead + nslots - 1) % nslots);
+                    ring.ring_sync_time = now;
+                }
+                if error != 0 {
+                    break;
+                }
             }
             if self.upp {
                 self.update_upp_stats();
             }
             core::sync::atomic::fence(Ordering::SeqCst);
         }
-        0
+        error
     }
 
     fn publish_rx(&mut self, explicit_sync: bool) -> c_int {
@@ -2093,7 +2094,9 @@ pub fn try_channel_sync(a: &[u64]) -> Option<Sys> {
             let nx_uuid = st.channels[idx].nx_uuid;
             let src_port = st.channels[idx].port;
             err = st.channels[idx].drain_tx(&mut tx_packets);
-            if err == 0 && !tx_packets.is_empty() {
+            // Already detached from the sender, even if a later slot was
+            // malformed. Deliver this prefix once and preserve the error.
+            if !tx_packets.is_empty() {
                 let peer_port = src_port ^ 1;
                 if let Some(peer) = st
                     .channels
@@ -2749,12 +2752,35 @@ mod tests {
         let sync_flags = if upp { CHANNEL_SYNCF_ALLOC | CHANNEL_SYNCF_FREE } else { 0 };
         let msg_c2s = b"AirPods-LEA-Control-Frame-ClientToServer";
         send_packet_slot(&cli_info, msg_c2s, upp);
-        assert_eq!(bt::channel_sync(&[cli_fd as u64, u64::from(CHANNEL_SYNC_TX), u64::from(sync_flags)]).err, 0);
+        send_packet_slot(&cli_info, b"next", upp);
+        // SAFETY: this fixture owns the first two TX slots and the mapped
+        // channel remains open through the retry.
+        let (tx, second, idx) = unsafe {
+            let base = cli_info.cinfo_mem_base as usize;
+            let ofs = &*((base + size_of::<UserChannelSchemaHdr>()) as *const RingOfs);
+            let tx = (base + ofs.ring_off as usize) as *const UserChannelRing;
+            let second = ((base + ofs.sd_off as usize) as *mut UserSlotDesc).add(1);
+            let idx = (*second).sd_md_idx;
+            (*second).sd_md_idx = OBJ_IDX_NONE;
+            (tx, second, idx)
+        };
+        let sync_tx = || bt::channel_sync(&[cli_fd as u64, u64::from(CHANNEL_SYNC_TX), u64::from(sync_flags)]);
+        assert_eq!(sync_tx(), Sys::fail(d::EFAULT_));
+        // SAFETY: the cursor is in the same live channel mapping.
+        assert_eq!(unsafe { ((*tx).ring_khead, (*tx).ring_tail) }, (1, 0));
+        assert_eq!(sync_tx(), Sys::fail(d::EFAULT_));
 
         // Server fd must be immediately POLLIN-ready!
         assert_ne!(poll_events(srv_fd, libc::POLLIN, 100) & libc::POLLIN, 0);
         assert_eq!(bt::channel_sync(&[srv_fd as u64, u64::from(CHANNEL_SYNC_RX), u64::from(sync_flags)]).err, 0);
         assert_eq!(recv_packet_slot(&srv_info, upp), msg_c2s);
+        assert!(bt::consumed_rx_notification(srv_fd));
+        assert_eq!(poll_events(srv_fd, libc::POLLIN, 0) & libc::POLLIN, 0);
+        // SAFETY: the failed second slot still belongs to the sender.
+        unsafe { (*second).sd_md_idx = idx };
+        assert_eq!(sync_tx(), Sys::ok(0));
+        assert_eq!(recv_packet_slot(&srv_info, upp), b"next");
+        assert!(bt::consumed_rx_notification(srv_fd));
         assert_eq!(bt::channel_sync(&[srv_fd as u64, u64::from(CHANNEL_SYNC_RX), u64::from(sync_flags)]).err, 0);
 
         // Server -> Client reply

@@ -1,5 +1,25 @@
 # iDroid GPU patch inventory
 
+## GPU compatibility at the December 26 iDroid update
+
+The [1a7bdada source lock](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/sources.lock)
+contains the [Reims and Metal2Vulkan rebase](https://github.com/tiann/iDroid/commit/4c043594).
+`oneios-tool build ikernel gpu --gpu-parts sources` applied each patch individually.
+Two clean replays on Linux produced the following Git trees, including Reims' Android preparation.
+
+| Source | iDroid + runtime + userland | After manifest | After local patches |
+| --- | --- | --- | --- |
+| [Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a) | 55 + 28 + 3 | `96fc0d42ab49ac13ede4462e140056cbfbc02d3b` | `03b3a67efdb57f771353b12060b0bf53378758cc` |
+| [Metal2Vulkan 2d78d33a](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a) | 92 + 34 + 8 | `496ed930ffbb046ab09e11b72f86a3b8c6606813` | `5e8aee7d9a5aba68dd7856e42114e368fc9061ae` |
+| [Mesa fe24cbae](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | 2 + 11 + 0 | `292df56e7017de2ffe70d610b6e437866d386b0f` | `b4dfe6e3684d71e3d604b9f07cc27a5652f7b5b6` |
+
+Unpatched libadrenotools at `8fae8ce254dfc1344527e05301e43f37dea2df80` produced
+`be9ea825da63c65c0ff1e412df1ee6cb155a17c6`. The separate PanVK checkout uses
+the OneiOS Mali profile. See [Metal overlay replacements](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md)
+and [Reims changes](../../runtime/ikernel-gpuhost/patches/reims-vgpu/README.md).
+The Android arm64 Reims check, 143 GPU host tests and the independent Reims wire
+header comparison passed on Linux. No phone boot.
+
 ## GPU compatibility at the December 21 iDroid update
 
 The [iDroid 40914818 lock](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/sources.lock)

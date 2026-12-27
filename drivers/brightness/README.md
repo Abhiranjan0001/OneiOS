@@ -333,6 +333,22 @@ What proves it on the phone: the backboardd lines above; `ONEIOS BACKLIGHT: requ
 {brightness-nits} -> level L` lines with L following the slider in a drag; iOS's `Lmid_product=125`,
 `Lmin_product=1`; the panel's level following the slider. Not booted yet.
 
+## Native iKernel display discovery
+
+The NativeMetal bundle includes the hosted `BacklightMode.inc` hooks. In both 24B156 and 24C69,
+`-[BLControl findDisplays]` consults `useSyncBrightnessTransactionForDisplay:` before calling
+`handleCAWindowServerDisplay:`. Forcing NO skips that handler. In
+[#597](https://github.com/akshaynexus/OneiOS/issues/597) and
+[#598](https://github.com/akshaynexus/OneiOS/issues/598), the subsequent `handleCADisplay:`
+path reached `DisplayCreateWithCapabilitiesAndID` without the required `context.display`.
+
+For iOS `backboardd` with NativeMetal, iKernel supplies `oneios-bl-sync=1` to the plug-in's
+`kern.bootargs` check. This leaves the original selector in place, as with Reims. Hosted XNU
+keeps its existing slider workaround. The iKernel `bsd_sysctl` host test exercises the bundle's
+sysctl query on both supported Adreno models. On a phone, check the iOS log for
+`OneiOS backlight: oneios-bl-sync=1: CoreBrightness keeps frame-synchronous brightness` and
+verify that the panel follows the slider. Not booted with the fix.
+
 ## Auto-brightness and iOS's sliders (2026-11-29, read in 24A446; no code change)
 
 Two lines of every boot with BLControl looked like the reason Control Center's and Settings' sliders would not follow

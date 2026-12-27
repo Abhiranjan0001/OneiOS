@@ -240,7 +240,7 @@ pub fn im4p_payload(b: &[u8]) -> Result<Vec<u8>> {
             usize::from(first)
         } else {
             let n = usize::from(first & 0x7f);
-            if n > 4 || start + n > b.len() {
+            if n == 0 || n > 4 || n > b.len() - start {
                 return Err(errorf!("bad IM4P length"));
             }
             let length = b[start..start + n].iter().fold(0, |length, &byte| (length << 8) | usize::from(byte));
@@ -254,6 +254,8 @@ pub fn im4p_payload(b: &[u8]) -> Result<Vec<u8>> {
     let Ok((0x30, mut pos, end)) = header(b, 0) else {
         return Err(errorf!("not an IM4P"));
     };
+    // A trailing object cannot supply a missing field length or payload.
+    let b = &b[..end];
     let mut fields = Vec::new();
     while pos < end {
         let (tag, start, field_end) = header(b, pos)?;
@@ -1500,7 +1502,7 @@ pub fn make_registry(devicetree: &Path, out: &Path, camera: bool) -> Result<()> 
 
 pub const REGISTRY_VERSION: &str = "9\n";
 pub const WATCH_REGISTRY_VERSION: &str = "3.3\n";
-pub const MAC_REGISTRY_VERSION: &str = "mac-4\n";
+pub const MAC_REGISTRY_VERSION: &str = "mac-8\n";
 // 4: upstream's 3 plus the Tab S9's CoreMotion AOP orientation entries (our 2), merged 2026-12-23.
 pub const PAD_REGISTRY_VERSION: &str = "4\n";
 
@@ -1547,13 +1549,14 @@ pub fn refresh_registry(root: &Path, tree: &Path) -> Result<bool> {
     // customised by sync-v54 or the camera installer, including its service IDs.
     let only_cache =
         matches!((stamp.as_slice(), version), (b"8\n", REGISTRY_VERSION) | (b"3.2\n", WATCH_REGISTRY_VERSION));
-    if valid && version == MAC_REGISTRY_VERSION && matches!(stamp.as_slice(), b"mac-2\n" | b"mac-3\n") {
+    if valid
+        && version == MAC_REGISTRY_VERSION
+        && matches!(stamp.as_slice(), b"mac-2\n" | b"mac-3\n" | b"mac-4\n" | b"mac-5\n" | b"mac-6\n" | b"mac-7\n")
+    {
         let mut tree = current?;
-        if crate::macos::repair_volume_uuids(&mut tree) {
-            write_registry_and_stamp(&dir, &tree, version)?;
-        } else {
-            write_file_atomic(dir.join(REGISTRY_STAMP), version.as_bytes())?;
-        }
+        crate::macos::migrate_mac_storage(&mut tree)?;
+        crate::macos::migrate_mac_trackpad(&mut tree);
+        write_registry_and_stamp(&dir, &tree, version)?;
     } else if valid && only_cache {
         write_file_atomic(dir.join(REGISTRY_STAMP), version.as_bytes())?;
     } else {
@@ -1645,6 +1648,19 @@ mod tests {
         b.extend_from_slice(&u32(12));
         b.extend_from_slice(b"device-tree\0");
         b
+    }
+
+    #[test]
+    fn im4p_fields_must_fit_the_declared_sequence() {
+        let mut encoded = b"\x30\x0f\x16\x04IM4P\x16\x00\x16\x00\x04\x81\x02DTtail".to_vec();
+        assert_eq!(im4p_payload(&encoded).unwrap(), b"DT");
+        for length in [11, 12, 13, 14] {
+            encoded[1] = length;
+            assert!(im4p_payload(&encoded).is_err(), "sequence length {length}");
+        }
+        encoded[1] = 15;
+        encoded[9] = 0x80;
+        assert!(im4p_payload(&encoded).is_err());
     }
 
     #[test]

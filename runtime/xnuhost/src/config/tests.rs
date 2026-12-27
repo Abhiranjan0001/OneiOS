@@ -1917,6 +1917,9 @@ fn host_device() {
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
+    assert_eq!(c.native_cellular, Some(true));
+    let disabled = rig.finish_sets(Some(&props), None, &["native-cellular=0"]).unwrap();
+    assert_eq!(disabled.native_cellular, Some(false));
     assert_eq!(c.panel_fallback, Some(PanelMode { width: 1440, height: 3120, hz: 120 }));
     assert_eq!((c.width, c.height, c.scale, c.hz), (1179, 2556, 3, 60));
     assert_eq!((c.artwork_subtype, c.corner_radius), (2556, 19));
@@ -1958,6 +1961,7 @@ fn host_device() {
     assert!(std::env::var_os("ONEIOS_THERMAL_SOC_TRIPS").is_none());
     assert!(std::env::var_os("ONEIOS_CPU_FAST_FIRST").is_none());
     let mut c = host_clear(c);
+    c.native_cellular = off.native_cellular;
     c.panel_fallback = None;
     (c.width, c.height, c.scale, c.hz) = (off.width, off.height, off.scale, off.hz);
     (c.artwork_subtype, c.corner_radius) = (off.artwork_subtype, off.corner_radius);
@@ -4442,6 +4446,24 @@ fn ikernel_engine_has_no_ram_block_and_no_caps() {
 }
 
 #[test]
+fn cellular_apn_uses_the_modem_label_limits_and_respects_overrides() {
+    let mut config = Config::new();
+    let image = Config::new();
+    let hw = HwSettings::default();
+    config.set("native-cellular", "0").unwrap();
+    config.set("native-cellular-apn", "ims-1.example").unwrap();
+    assert!(config.given_above(&image, &hw, "native-cellular", "1"));
+    assert!(config.given_above(&image, &hw, "native-cellular-apn", "other"));
+    for invalid in ["", "a..b", ".test", "a.", "-a", "a-.b", "a_b", &"a".repeat(64)] {
+        assert!(config.set("native-cellular-apn", invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(config.native_cellular_apn.as_deref(), Some("ims-1.example"));
+    let max = format!("{}.{}", "a".repeat(63), "b".repeat(36));
+    assert!(config.set("native-cellular-apn", &max).is_ok());
+    assert!(config.set("native-cellular-apn", &format!("{max}c")).is_err());
+}
+
+#[test]
 fn s26_cellular_is_explicit_and_master_off_wins() {
     let mut config = Config::new();
     assert!(!config.s26_cellular);
@@ -4462,6 +4484,42 @@ fn s26_cellular_is_explicit_and_master_off_wins() {
         assert_eq!(native_cellular_request(true, false, native), Some(false));
         assert_eq!(native_cellular_request(true, true, native), Some(native != Some(false)));
     }
+}
+
+#[test]
+fn ikernel_switch_keeps_stage_paths_after_hosted_image_removal() {
+    let stage = testdir("ikernel-without-image");
+    let image = stage.join("image");
+    let data = stage.join("data");
+    fs::create_dir_all(stage.join("config")).unwrap();
+    fs::create_dir_all(stage.join("ikernel-root")).unwrap();
+    fs::create_dir_all(data.join("ikernel-scratch")).unwrap();
+    write(stage.join("config/xnuhost.conf"), "ikernel-ppi=460\n");
+    // --inner still supplies the ABI 1 image path even when the directory is absent.
+    let c = run(&[
+        "--mode",
+        "ikernel",
+        "--session-abi",
+        "1",
+        "--runtime",
+        "/rt",
+        "--image",
+        image.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+        "--set",
+        "session-mode=takeover",
+        "--set",
+        "display=drm",
+        "--set",
+        "host-device=none",
+    ])
+    .unwrap();
+    assert_eq!(c.ikernel.root, stage.join("ikernel-root").to_str().unwrap());
+    assert_eq!(c.ikernel.scratch, data.join("ikernel-scratch").to_str().unwrap());
+    assert_eq!(c.ikernel.ppi, 460);
+    assert!(c.kernel.is_empty() && c.disks.is_empty() && !image.exists());
+    assert!(run(&["--image", image.to_str().unwrap(), "--set", "host-device=none"]).is_err());
 }
 
 #[test]

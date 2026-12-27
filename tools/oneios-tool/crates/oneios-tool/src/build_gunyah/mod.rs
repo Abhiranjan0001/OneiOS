@@ -4,13 +4,13 @@
 //! Ported from Cris's build scripts (crisazas/OneOS branch `ios`, 732c97e, Apache-2.0: ios/crosvm/build.sh,
 //! ios/scripts/build-{edk2-gunyah,uefi-loaders,efi-disk,host-mods,gh-hugepage,oneios}.sh, build-root-policies.py and
 //! patch-adt-trustcache.py). The pinned projects keep their own build systems (cargo, make, meson, edk2's `build`,
-//! UniXNU's package/build.sh, the Android DDK container). This module fetches them at their pins, applies OneiOS's
+//! UniXNU's package/build.sh, the Android DDK). This module fetches them at their pins, applies OneiOS's
 //! patches, runs them and checks what they make.
 //!
 //!   host       crosvm, edk2, host-mods and hugepage: the files `build package --with-gunyah` puts in lib/gunyah
 //!   crosvm     Droid-VM/crosvm (Gunyah, virtio-mmio, KMS display) for aarch64-linux-android, from source
 //!   edk2       the UEFI firmware crosvm boots (Droid-VM/edk2-gunyah)
-//!   host-mods  the three GKI 6.6 host modules (gunyah_host_mod) in the pinned Android DDK container
+//!   host-mods  GKI 6.1, 6.6 and 6.12 modules, using the pinned DDK container or native archives
 //!   hugepage   the gh-hugepage-reserve KernelSU module (the guest's memory pool)
 //!   loaders    UniXNU.efi (external/Droid-VM-UniXNU, the kernel's pin) and DarwinBoot.efi
 //!   policies   the owner key and the verified root of os.img, systemos.img and app.img
@@ -25,10 +25,12 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod adt;
 mod crosvm;
+mod ddk;
 mod deps;
 mod disk;
 pub(crate) mod firmware;
 pub(crate) mod ios_builds;
+mod kapi;
 mod modules;
 mod policies;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -50,7 +52,7 @@ use sha2::{Digest, Sha256};
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "usage: oneios-tool build gunyah [--build BUILD] [--images DIR] [--kernel-kc FILE] [--addon FILE]
-                                [--serial SERIAL] [--data-gb N] [--force] COMPONENT...
+                                [--serial SERIAL] [--data-gb N] [--force] [--no-docker] COMPONENT...
   COMPONENT: host (crosvm edk2 host-mods hugepage), crosvm, edk2, host-mods, hugepage, loaders, policies, adt, disk,
              stage, kernel-seed, guest-kit (loaders kernel-seed), all (host loaders policies adt disk)
   oneios-tool build gunyah prepare --runtime DIR [--images DIR] [--source IPSW] [--stage DIR]
@@ -58,6 +60,7 @@ const USAGE: &str = "usage: oneios-tool build gunyah [--build BUILD] [--images D
   --images     the image set (out/image-gunyah/BUILD): os.img, systemos.img, app.img, data.seed, manifest.json, trust/
   --kernel-kc  the prelinked native-VM kernel (out/kernel-native-vm/BUILD/kernel.kc)
   --addon      the GPU boot add-on of `build guest` (out/guest-BUILD/kernel.kc.gpuaddon), optional
+  --no-docker  build host-mods and hugepage from pinned DDK archives on Linux, without using Docker
   stage only: --serial, --data-gb (16), --force (push even when the phone's copy matches)
 Outputs: out/gunyah/{host,efi,verified-root}, out/gunyah/droidvm-disk.img. docs/gunyah.md section 9.";
 
@@ -191,6 +194,34 @@ pub(crate) const DDKS: [Ddk; 3] = [
 
 pub(crate) fn pin(name: &str) -> Pin {
     *PINS.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("no Gunyah pin {name}"))
+}
+
+/// Keep the module compiler selection explicit in preflight and every child process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ModuleBuilder {
+    Docker,
+    Native,
+}
+
+impl ModuleBuilder {
+    pub(crate) fn select(no_docker: bool) -> Self {
+        if no_docker {
+            Self::Native
+        } else {
+            Self::Docker
+        }
+    }
+
+    pub(crate) fn flag(self) -> Option<&'static str> {
+        (self == Self::Native).then_some("--no-docker")
+    }
+}
+
+fn worker_tool(name: &str) -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH")?)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|path| oneios_ios::is_executable(path))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -411,6 +442,8 @@ pub(crate) fn apply_patch(dir: &Path, file: &Path) -> Result<()> {
 }
 
 pub(crate) fn checked(command: &mut Command, what: &str) -> Result<()> {
+    // Callers (gen_kapi.awk, u_format_table.py, minijail, unzip -p) attach `.stdout(file)` to capture generated
+    // sources and binaries directly; do not replace their stdio with pipes.
     let status = command
         .status()
         .map_err(|e| format!("{what}: could not start {}: {e}", command.get_program().to_string_lossy()))?;
@@ -464,12 +497,12 @@ fn workers() -> usize {
     }
 }
 
-fn execute(ctx: &Ctx, component: Component) -> Result<()> {
+fn execute(ctx: &Ctx, component: Component, builder: ModuleBuilder) -> Result<()> {
     match component {
         Component::Crosvm => crosvm::build(ctx),
         Component::Edk2 => firmware::edk2(ctx),
-        Component::HostMods => modules::host_mods(ctx),
-        Component::Hugepage => modules::hugepage(ctx),
+        Component::HostMods => modules::host_mods(ctx, builder),
+        Component::Hugepage => modules::hugepage(ctx, builder),
         Component::Loaders => firmware::loaders(ctx),
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Component::KernelSeed => seed::build(ctx),
@@ -487,7 +520,7 @@ fn execute(ctx: &Ctx, component: Component) -> Result<()> {
 
 /// Only these groups are known to have disjoint source, build, and output
 /// directories. Each child also has its own build-progress state.
-fn build_independent(ctx: &Ctx, names: &[&str]) -> Result<()> {
+fn build_independent(ctx: &Ctx, names: &[&str], builder: ModuleBuilder) -> Result<()> {
     let tool = env::current_exe().map_err(|e| format!("locate oneios-tool: {e}"))?;
     use crate::build_progress::Mode;
     let progress = match crate::build_progress::mode() {
@@ -507,6 +540,7 @@ fn build_independent(ctx: &Ctx, names: &[&str]) -> Result<()> {
                         command
                             .current_dir(&ctx.root)
                             .args(["build", "--progress", progress, "gunyah", name, "--build", &ctx.build])
+                            .args(builder.flag())
                             .arg("--images")
                             .arg(&ctx.images)
                             .arg("--kernel-kc")
@@ -535,18 +569,19 @@ fn build_independent(ctx: &Ctx, names: &[&str]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn ensure_build_dependencies(host: bool, loaders: bool, seed: bool) -> Result<()> {
+pub(crate) fn ensure_build_dependencies(host: Option<ModuleBuilder>, loaders: bool, seed: bool) -> Result<()> {
     let components: Vec<_> = [
-        host.then_some(Component::Crosvm),
-        host.then_some(Component::Edk2),
-        host.then_some(Component::HostMods),
+        host.map(|_| Component::Crosvm),
+        host.map(|_| Component::Edk2),
+        host.map(|_| Component::HostMods),
+        host.map(|_| Component::Hugepage),
         loaders.then_some(Component::Loaders),
         seed.then_some(Component::KernelSeed),
     ]
     .into_iter()
     .flatten()
     .collect();
-    deps::ensure(&components)
+    deps::ensure(&components, host.unwrap_or(ModuleBuilder::Docker))
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
@@ -554,6 +589,7 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
     let (mut images, mut kernel_kc, mut addon) = (None, None, None);
     let (mut serial, mut data_gb, mut force) = (None, 16u32, false);
     let mut chosen: Vec<Component> = Vec::new();
+    let mut builder = ModuleBuilder::Docker;
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let mut value = |name: &str| -> std::result::Result<String, i32> {
@@ -583,6 +619,10 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
                 }
                 Err(code) => Err(code),
             },
+            "--no-docker" => {
+                builder = ModuleBuilder::Native;
+                Ok(())
+            }
             "--force" => {
                 force = true;
                 Ok(())
@@ -619,7 +659,7 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         eprintln!("build gunyah: --build {build}: not an iOS build");
         return 2;
     }
-    if let Err(error) = deps::ensure(&chosen) {
+    if let Err(error) = deps::ensure(&chosen, builder) {
         eprintln!("build gunyah: {error}");
         return 1;
     }
@@ -637,21 +677,31 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         force,
         jobs: workers(),
     };
-    if ctx.jobs > 1 && args.first().is_some_and(|arg| arg == "host") && chosen == components("host").unwrap() {
-        return match build_independent(&ctx, &["crosvm", "edk2", "host-mods", "hugepage"]) {
-            Ok(()) => 0,
+    let stage_names: Vec<String> = chosen.iter().map(|c| format!("Build gunyah {c:?}").to_lowercase()).collect();
+    let stage = oneios_common::progress::stage_pipeline("Build Gunyah stack", &stage_names);
+    if ctx.jobs > 1 && chosen == components("host").unwrap() {
+        stage.enter_stage(0);
+        return match build_independent(&ctx, &["crosvm", "edk2", "host-mods", "hugepage"], builder) {
+            Ok(()) => {
+                stage.finish();
+                0
+            }
             Err(error) => {
+                stage.fail(error.clone());
                 eprintln!("build gunyah: {error}");
                 1
             }
         };
     }
-    for component in chosen {
-        if let Err(error) = execute(&ctx, component) {
+    for (idx, component) in chosen.into_iter().enumerate() {
+        stage.enter_stage(idx);
+        if let Err(error) = execute(&ctx, component, builder) {
+            stage.fail(error.clone());
             eprintln!("build gunyah: {error}");
             return 1;
         }
     }
+    stage.finish();
     0
 }
 
@@ -706,6 +756,18 @@ mod tests {
         assert_ne!(first, patch_signature("c0ffee", std::slice::from_ref(&a)).unwrap());
         assert_ne!(first, patch_signature("decaf", &[]).unwrap());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn checked_preserves_stdout_file_redirect() {
+        let out_path = std::env::temp_dir().join(format!("gunyah-checked-stdout-{}.txt", std::process::id()));
+        let file = fs::File::create(&out_path).unwrap();
+        let _stage = oneios_common::progress::stage_pipeline("test", &["gen".to_owned()]);
+        checked(Command::new("sh").args(["-c", "printf 'generated-abi-header\n'"]).stdout(file), "redirect test")
+            .unwrap();
+        let got = fs::read_to_string(&out_path).unwrap();
+        let _ = fs::remove_file(&out_path);
+        assert_eq!(got, "generated-abi-header\n");
     }
 
     #[test]

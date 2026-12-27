@@ -40,7 +40,7 @@ impl Parameters {
         result
     }
 
-    fn data(&self) -> &[u8] {
+    pub(super) fn data(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
     }
 }
@@ -181,6 +181,7 @@ impl NecpInner {
                 }
             });
         }
+        super::netagent::release_client(id);
         self.take_client(i, sockets, None);
         Ok(())
     }
