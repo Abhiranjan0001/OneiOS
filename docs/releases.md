@@ -2291,3 +2291,11 @@ had keys of their own), the fork's `docs/oneios.md` "CI".
 ```sh
 for r in akshaynexus/OneiOS akshaynexus/OneOS; do base64 -w0 secrets/oneios-debug.keystore | gh secret set ONEIOS_DEBUG_KEYSTORE_B64 -R "$r"; done
 ```
+
+### Device test graphics evidence
+
+For [Galaxy S25 FE #624](https://github.com/akshaynexus/OneiOS/issues/624), the Android form
+shows direct Vulkan scanout evidence from the latest session and keeps the user's selection.
+Older tools omit this evidence. The reported SM-S731B log from runtime 0.1.121 recorded
+`first frame queued directly from Vulkan` and `first flip committed`. Host replay confirmed the
+new summary field. Refresh rate, memory policy and thermal safeguards are unchanged.

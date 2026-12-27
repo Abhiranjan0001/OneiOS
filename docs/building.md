@@ -3321,6 +3321,10 @@ of memory at the end` when xnuhost's last `memory: the host is short of memory` 
 2.2 "The host's pressure"). See [booter.md](booter.md) 2.9b and the `log` section in
 [the tool guide](../tools/oneios-tool/README.md) for the report format.
 
+The Android report form uses `vulkan_frame` from `oneios-tool log summary <LOG> --json` or
+`serve` command `log-summary`. True means the latest boot queued a direct Vulkan frame.
+False means the marker was absent. A GPU self-test or the hosted profile alone cannot establish rendering.
+
 For iKernel, `log summary` and the report ZIP's `summary.txt` count processes shed under memory
 pressure as jetsam kills. The GPU row includes `gpu-host:` output and the supervisor's exit message.
 The summary also shows the first GPU host allocation failure even if an earlier pipeline error

@@ -141,6 +141,7 @@ pub struct AppSummary {
     pub stage: Option<BootStage>,
     pub stages: BTreeSet<BootStage>,
     pub last_boot_stage: Option<BootStage>,
+    pub vulkan_frame: bool,
     pub panic: Option<String>,
     pub panics: usize,
     pub deaths: Vec<Death>,
@@ -193,6 +194,9 @@ impl AppSummary {
         };
         out.push(deaths_line);
         out.push(format!("Ended: {}", self.end.text));
+        if self.vulkan_frame {
+            out.push("Graphics: direct Vulkan frame queued".into());
+        }
         if self.restarts > 0 {
             out.push(format!("Guest restarts in place: {}", self.restarts));
         }
@@ -241,6 +245,7 @@ impl AppSummary {
                 "exit_code": self.end.exit_code,
                 "signal": self.end.signal,
             },
+            "vulkan_frame": self.vulkan_frame,
             "restarts": self.restarts,
             "lines": self.lines,
             "errors": self.errors,
@@ -503,6 +508,7 @@ struct Boot {
     guest_reboot: bool,
     gpu_host_end: Option<String>,
     gpu_host_oom: bool,
+    vulkan_frame: bool,
     fault: Option<&'static str>,
     fault_signal: Option<i32>,
     last_words: Option<i32>,
@@ -606,6 +612,8 @@ where
                 boot.stages.insert(BootStage::KernelEntered);
             } else if t.starts_with("guest ready: first frame") {
                 boot.stages.insert(BootStage::Ready);
+            } else if t.starts_with("gpu-host: the scanout: first frame queued directly from Vulkan (") {
+                boot.vulkan_frame = true;
             } else if t.starts_with("ikernel: end: ") {
                 boot.ikernel_exit = t.rsplit_once(", ").and_then(|(_, tail)| parse_exit(tail));
             } else if let Some(status) = t.strip_prefix("ikernel: launchd ended (").and_then(|s| s.strip_suffix(')')) {
@@ -702,6 +710,7 @@ where
         stage,
         stages: all,
         last_boot_stage,
+        vulkan_frame: boot.vulkan_frame,
         panic,
         panics,
         deaths,
@@ -947,6 +956,16 @@ mod tests {
         let stopped = summarize(["[6.000] xnuhost I ikernel: end: 120 process(es) killed, exit 0"], true);
         assert_eq!(stopped.end.kind, EndKind::HostStop);
         assert_eq!(stopped.end.exit_code, Some(0));
+    }
+
+    #[test]
+    fn vulkan_frame_requires_actual_scanout_in_the_latest_boot() {
+        let profile = "[1.000] xnuhost I host: galaxy-s25-fe; defaults: gpu=2d";
+        let probe = "[1.001] xnuhost I reims-vgpu: hardware Metal via Vulkan on Test GPU";
+        let frame = "[2.000] xnuhost I gpu-host: the scanout: first frame queued directly from Vulkan (1080x2340 stride 4352 modifier 0x0)";
+        assert!(!summarize([profile, probe], true).vulkan_frame);
+        assert_eq!(summarize([profile, frame], true).to_json()["vulkan_frame"], true);
+        assert!(!summarize([frame, "[3.000] xnuhost I xnuhost: session ABI 1"], true).vulkan_frame);
     }
 
     #[test]

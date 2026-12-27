@@ -1073,6 +1073,8 @@ oneios-tool checks classify <id> --missing TOOL [--kv]
 `app_summary.rs`) provide the structured session-log summary (`stage`, `stages`, `panic`, `deaths`, `end`,
 `summary_lines`) for the OneOS app, and `oneios-serve` (`plain.rs`) attaches `plain_title` and `plain_line` to
 `refused`/`failed` events.
+The `vulkan_frame` field records direct Vulkan scanout in the latest boot. A missing or false field
+leaves the renderer unknown, including on iKernel sessions with a hosted `gpu=2d` profile.
 
 **The committed copy at the repo root** (2026-12-03): `devices.json` is the same manifest, committed at the repo root
 so the OneOS app can fetch it from
