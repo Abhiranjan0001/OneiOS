@@ -1,5 +1,12 @@
 # Releases
 
+## v0.1.123
+
+[OneiOS 0.1.123](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.123) · [Android app 0.5.262](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.123/OneiOS-0.5.262-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.123)
+
+See the [main changelog](changelogs/v0.1.123.md) for non-S24 Ultra OneMacOS enablement with one-time disclaimer and iKernel GPU refusal dialog, App Store sign-in and purchase fixes, the `#630` UID 501 persona UUID crash fix, GPU patch replay fixes, and `akcode-progress` integration.
+The [SAPD kit changelog](changelogs/sapd-kit-0.1.123.md) covers App Store sign-in, purchase, and retry-limit fixes.
+
 ## v0.1.122
 
 [OneiOS 0.1.122](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.122) · [Android app 0.5.261](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.122/OneiOS-0.5.261-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.122)
