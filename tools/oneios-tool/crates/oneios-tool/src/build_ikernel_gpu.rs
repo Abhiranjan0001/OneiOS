@@ -1411,7 +1411,9 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     let out_bundle = ctx.out.join("guest-mac/System/Library/Extensions/reims-graphics.bundle");
     let out_bin = out_bundle.join("Contents/MacOS/reims-graphics");
     let out_plist = out_bundle.join("Contents/Info.plist");
-    let wire_marker = out_bundle.join("Contents/Resources").join(format!("wire-version-{wire_ver}"));
+    let marker_name = format!("wire-version-{wire_ver}");
+    let wire_marker = out_bundle.join("Contents/Resources").join(&marker_name);
+    let code_resources = out_bundle.join("Contents/_CodeSignature/CodeResources");
 
     if cfg!(target_os = "macos") {
         let _ = resolve_macos_sdk(&ctx.root)?;
@@ -1457,7 +1459,7 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
             |_| {},
         )?;
         let _ = fs::remove_dir_all(&build_dir);
-        return Ok(vec![out_bin, out_plist, wire_marker]);
+        return Ok(vec![out_bin, out_plist, wire_marker, code_resources]);
     }
 
     // Linux cross-compile path: compile arm64e + arm64 thin slices against MacOSX.sdk, sign each slice ad hoc,
@@ -1470,6 +1472,8 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     let plist_raw = fs::read_to_string(bundle_src.join("Info.plist"))
         .map_err(|e| format!("read {}: {e}", bundle_src.join("Info.plist").display()))?;
     let bundle_id = parse_bundle_id(&plist_raw, "org.reims.graphics");
+    let seal = oneios_ios::sign::BundleSeal::new(plist_raw.as_bytes(), &[(&marker_name, b"")])
+        .map_err(|e| format!("create macOS Reims resource envelope: {e:#}"))?;
     let units = mac_bundle_units(&bundle_src)?;
     let src_inc = bundle_src.join("src");
     let sdk_compat_hdr = src_inc.join("RgfxSdkCompat.h");
@@ -1582,7 +1586,8 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
         )?;
 
         let slice_str = slice_bin.to_str().ok_or_else(|| format!("{}: non-UTF-8 path", slice_bin.display()))?;
-        let signed = oneios_ios::sign::sign(slice_str, &bundle_id, None, &tc.allocate)
+        let signed = seal
+            .sign_slice(slice_str, &bundle_id, &tc.allocate)
             .map_err(|e| format!("sign reims-graphics macOS ({arch}): {e:#}"))?;
         println!("build ikernel: macOS gpu bundle {arch} signed: {}", signed.line());
         slice_bins.push(slice_bin);
@@ -1596,11 +1601,14 @@ fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
     let mut lipo = Command::new(&tc.lipo);
     lipo.arg("-create").args(&slice_bins).arg("-output").arg(&out_bin);
     logged(&mut lipo, &ctx.cache.join("logs/gpu-bundle-mac-lipo.log"), "lipo (reims-graphics macOS)", |_| {})?;
-    copy_into_place(&bundle_src.join("Info.plist"), &out_plist, 0o644)?;
+    fs::write(&out_plist, plist_raw.as_bytes()).map_err(|e| format!("{}: {e}", out_plist.display()))?;
     fs::write(&wire_marker, b"").map_err(|e| format!("{}: {e}", wire_marker.display()))?;
+    fs::create_dir_all(code_resources.parent().expect("Contents/_CodeSignature"))
+        .map_err(|e| format!("{}: {e}", code_resources.display()))?;
+    fs::write(&code_resources, seal.code_resources()).map_err(|e| format!("{}: {e}", code_resources.display()))?;
     let _ = fs::remove_dir_all(&build_dir);
 
-    Ok(vec![out_bin, out_plist, wire_marker])
+    Ok(vec![out_bin, out_plist, wire_marker, code_resources])
 }
 
 /// Build UniXNU/NativeMetal (`NativeAdrenoMetal.bundle` + `NativeAdrenoMetal.build.json`) for

@@ -100,6 +100,10 @@ When booting macOS, `xnuhost` spawns an event-driven `inotify` + `poll` HID forw
 
 ## 4. Preparing, Staging, and Switching
 
+On a Linux build host, the macOS Reims bundle carries a resource envelope for its wire-version
+marker. Both the arm64 and arm64e slices sign the same `Info.plist` and `_CodeSignature/CodeResources`
+before `lipo` joins them. Keep those files alongside the executable when staging the bundle.
+
 1. Prepare and stage a macOS root on the phone:
    ```sh
    oneios-tool phone ikernel prepare-macos
