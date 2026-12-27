@@ -618,21 +618,30 @@ https_apple_ipv4(NSString *method, NSURL *u, NSDictionary<NSString *, NSString *
     int fd = -1;
     SSLContextRef ssl = NULL;
     char ipbuf[64] = "";
-    int tls_attempts = 0;
+    unsigned attempts = 0;
+    const int64_t connect_deadline = fuxi_monotonic_ms() + 4000;
+    auto budget = [&]() {
+        return fuxi_ani_connect_budget_ms(attempts, connect_deadline - fuxi_monotonic_ms());
+    };
     auto try_connect_range = [&](size_t start_idx, size_t end_idx) {
+        // Snapshot the order before recording failures. Otherwise a failed IP
+        // moves to the second pass and gets dialled twice in the same request.
+        std::vector<bool> previously_bad;
+        for (size_t i = start_idx; i < end_idx; ++i) previously_bad.push_back(is_bad_ip(ips[i]));
         for (int pass = 0; pass < 2 && ssl == NULL && !g_stop; pass++) {
             for (size_t idx = start_idx; idx < end_idx; idx++) {
                 const auto &ip = ips[idx];
-                if (g_stop || tls_attempts >= 4) break;
-                bool bad = is_bad_ip(ip);
+                int timeout = budget();
+                if (g_stop || !timeout) return;
+                bool bad = previously_bad[idx - start_idx];
                 if ((pass == 0 && bad) || (pass == 1 && !bad)) continue;
                 inet_ntop(AF_INET, &ip, ipbuf, sizeof(ipbuf));
-                int cand_fd = connect_nonblock_ms(ip, 443, 1800);
+                ++attempts;
+                int cand_fd = connect_nonblock_ms(ip, 443, timeout);
                 if (cand_fd < 0) {
                     if (pass == 0) mark_bad_ip(ip);
                     continue;
                 }
-                tls_attempts++;
                 SSLContextRef cand_ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
                 if (!cand_ssl) {
                     close(cand_fd);
@@ -665,12 +674,13 @@ https_apple_ipv4(NSString *method, NSURL *u, NSDictionary<NSString *, NSString *
 
     // Only query public DNS fallbacks if system DNS yielded no usable IP or direct ISP connect
     // failed on a non-Fake-IP network (never bypass Fake-IP 198.18.0.0/15 proxy routers).
-    if (ssl == NULL && !g_stop &&
+    if (ssl == NULL && !g_stop && budget() &&
         fuxi_ani_dns_should_try_public_fallback(sys_good, has_fake_ip, sys_end > 0u)) {
         static const char *const kFallbackDns[] = { "223.5.5.5", "119.29.29.29", "1.1.1.1" };
         size_t fb_start = ips.size();
         for (size_t i = 0u; i < sizeof(kFallbackDns) / sizeof(kFallbackDns[0]); i++) {
             if (g_stop) return nil;
+            if (!budget()) break;
             udp_dns_a_all(kFallbackDns[i], host.UTF8String, ips);
             size_t fb_good = count_good(fb_start, NULL);
             if (fuxi_ani_dns_should_stop(fb_good, false, false)) {

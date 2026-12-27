@@ -192,6 +192,16 @@ int main(void) {
     assert(!fuxi_ani_is_fake_ip_v4(0xc6140000u)); // 198.20.0.0
     assert(!fuxi_ani_is_fake_ip_v4(0x11fd900au)); // 17.253.144.10
 
+    // Unreachable A records must not consume the client's entire 12 s.
+    int64_t remaining = 4000;
+    for (unsigned i = 0; i < 3; ++i) {
+        int ms = fuxi_ani_connect_budget_ms(i, remaining);
+        assert(ms == (i == 2 ? 400 : 1800));
+        remaining -= ms;
+    }
+    assert(!fuxi_ani_connect_budget_ms(3, remaining));
+    assert(!fuxi_ani_connect_budget_ms(0, -1));
+    assert(!fuxi_ani_connect_budget_ms(4, 4000));
     assert(!fuxi_ani_dns_should_stop(0u, true, false));
     assert(fuxi_ani_dns_should_stop(1u, true, true));
     assert(fuxi_ani_dns_should_stop(1u, true, false));

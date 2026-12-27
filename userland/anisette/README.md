@@ -11,6 +11,11 @@ It runs **on by default** (owner decision); the runtime off switch is the
 boot-arg `oneios-anisette=0` (which stops the binary being staged), and
 `oneios-fpdec=0` disables only the FairPlay endpoints.
 
+For each HTTPS request the provider tries each IPv4 address once, with at most
+four TCP attempts sharing a four-second connect budget before URLSession fallback.
+DNS, TLS and response processing can still take longer. The host tests cover
+the connect budget. The S25 sign-in result remains unverified.
+
 ## Files
 
 | File | License | Origin |

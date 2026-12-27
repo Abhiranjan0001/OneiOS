@@ -685,6 +685,10 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   (`/md`, `/store`, `/start`, `/finish`, `/erase`); iOS still sends the request between them. An erase is done at most
   every 15 s per type. Proof lines, in sapd's log: `store machine: type 1 start, provider 200, ok 1` and `store machine:
   type 1 finish, Apple's answer complete 1, provider 200`. Built, not phone-booted.
+- For [#639](https://github.com/akshaynexus/OneiOS/issues/639), failed TCP connections now count
+  toward the provider's four direct attempts per request. They share a four-second connect budget
+  and skip addresses already tried before URLSession fallback. Host-tested only. The S25 report
+  shows a Wi-Fi lease but lacks the provider response needed to confirm the cause of the timeout.
 - **Loopback-only by default.** A configured Anisette/AMD URL that is not `http://127.0.0.1:<port>` or
   `http://localhost:<port>` is refused (the shim logs it and does nothing) unless `ONEIOS_ANISETTE_ALLOW_REMOTE=1` is
   set; even then a remote request never runs on the main thread.

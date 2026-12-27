@@ -1049,6 +1049,15 @@ fuxi_ani_is_fake_ip_v4(uint32_t ipv4_host_order)
 	return (ipv4_host_order & 0xfffe0000u) == 0xc6120000u;
 }
 
+/* Reserve time for the system URL loader inside the background client's 12 s
+ * deadline. A failed TCP connect consumes the same budget as a TLS failure. */
+static inline int
+fuxi_ani_connect_budget_ms(unsigned attempts, int64_t remaining_ms)
+{
+    if (attempts >= 4u || remaining_ms <= 0) return 0;
+    return remaining_ms < 1800 ? (int)remaining_ms : 1800;
+}
+
 static inline __attribute__((unused)) bool
 fuxi_ani_dns_should_stop(size_t good_count, bool is_system_dns, bool has_fake_ip)
 {
