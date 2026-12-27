@@ -1430,11 +1430,14 @@ On Linux, `oneios-tool release` cross-compiles the guest with the SDK in `out/ma
 or `MACOS_SDK`. It checks for a full SDK or a complete prebuilt guest before building
 and checks the extracted archive before publishing. See [building](building.md) for local staging.
 
-The hosted guest seed is [v0.1.123](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.123)
-from [055a7f22](https://github.com/akshaynexus/OneiOS/commit/055a7f22556475d49e7712c33423be08d5b7e833).
+The hosted guest seed is [v0.1.124](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.124)
+from [42e8b69e](https://github.com/akshaynexus/OneiOS/commit/42e8b69ee4cccad0feb8e667a7e49ee4e8e99a7b).
 The public runtime digest matches the local archive and its manifest records a clean build.
 Host-side staging from that archive reproduced the published kit's Apple ID, activation and
-location libraries and Anisette daemon on 24A446, 24B156 and 24C69. This release was not phone-booted.
+location libraries and Anisette daemon on 24A446, 24B156 and 24C69. The local release cross-compiled
+the OneMacOS guest on Linux with macOS SDK 26.5. The setup file check reproduced the refusal
+in [#644](https://github.com/akshaynexus/OneiOS/issues/644) on v0.1.123 and passed on v0.1.124.
+This release was not phone-booted.
 
 The iKernel release inventory requires the signed `vpn-auth`, `boot-guard`, `status-bar` and `camera-zoom`
 libraries. The local release and CI guest builders include all four. A cached guest manifest
