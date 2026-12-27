@@ -1482,6 +1482,11 @@ errors and delivery order. Bluetooth audio on a phone remains unverified.
 
 ### Native Bluetooth H4 callback on 24C69
 
+The native Skywalk channel belongs to the control that opened it, even if
+Android reuses a file descriptor during a power cycle. A disconnect marks
+the channel inactive before waking readers. Host tests cover an old open
+finishing after replacement and a disconnect before registration.
+
 The S24 Ultra in [#646](https://github.com/akshaynexus/OneiOS/issues/646) recorded 17
 `bluetoothd` null calls with link register `0x100318218`. The same fault appears in
 [#645](https://github.com/akshaynexus/OneiOS/issues/645). The transport dispatcher

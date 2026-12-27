@@ -102,6 +102,10 @@ On 24C69, the [H4 callback guard](../../docs/hardware.md#native-bluetooth-h4-cal
 keeps the guest from calling a missing transport function after startup.
 It leaves the real HAL and Skywalk rings enabled.
 
+Each Bluetooth control reserves a channel by UUID. A late open from an older
+control cannot replace it. On disconnect the guest clears the active flag
+before waking the reader and keeps the mapping until the channel closes.
+
 The iKernel HCI and user-pipe transmit paths advance their Skywalk cursors
 through every successful packet on a partial error. A retry begins at the
 failed slot, preserving packet order across the existing Bluetooth link.

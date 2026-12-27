@@ -1029,7 +1029,7 @@ pub fn stat_device(host_path: &CStr, st: &mut libc::stat) -> bool {
 }
 
 /// Connects to `sock_path` (`AF_UNIX`, `SOCK_STREAM`, same-UID verified) and returns the connected host fd.
-fn connect_bt_sock(sock_path: &CStr) -> Result<c_int, c_int> {
+fn connect_bt_sock(sock_path: &CStr, flags: c_int) -> Result<c_int, c_int> {
     // SAFETY: standard Unix socket connect + SO_PEERCRED UID verification.
     unsafe {
         let mut addr: libc::sockaddr_un = zeroed();
@@ -1041,7 +1041,7 @@ fn connect_bt_sock(sock_path: &CStr) -> Result<c_int, c_int> {
         for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
             *dst = src as c_char;
         }
-        let host_fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        let host_fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | flags, 0);
         if host_fd < 0 {
             return Err(d::err(errno()));
         }
@@ -1373,14 +1373,22 @@ fn sk_proxy_loop(args: SkProxyArgs) {
         }
     }
 
-    // Mark defunct and close host_fd immediately so bt_link.rs sends HCI_Reset and releases Android's BT HAL.
+    // Publish a lost HAL session before waking the UART reader with EOF. The
+    // channel may still be opening or may already have been removed by close.
     {
+        let hold = Hold::new(&SK_LOCK);
+        // SAFETY: SK_LOCK keeps the mapping live. A reused fd is not this proxy's channel.
+        let channels = unsafe { &*SK_CHANNELS.get() };
+        if let Some(ch) = channels.iter().find(|ch| Arc::ptr_eq(&ch.shared, &args.shared)) {
+            ch.clear_active();
+        }
         let mut st = args.shared.lock().unwrap_or_else(|e| e.into_inner());
         st.defunct = true;
+        drop(hold);
+        st.close_wake_wr_locked();
         if !st.init_logged {
             st.log_summary(c"closed");
         }
-        st.close_wake_wr_locked();
     }
     // SAFETY: closes proxy-owned descriptors.
     unsafe {
@@ -1540,19 +1548,21 @@ impl SkChannel {
         }
     }
 
-    fn mark_defunct(&self) {
+    fn clear_active(&self) {
         // SAFETY: schema_ptr points to mapped shared memory; atomic clear of CSM_ACTIVE.
         unsafe {
             let flags_ptr = ptr::addr_of_mut!((*self.schema_ptr()).csm_flags) as *const AtomicU32;
             (*flags_ptr).fetch_and(!CSM_ACTIVE, Ordering::Release);
         }
-        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        st.defunct = true;
-        st.close_wake_wr_locked();
     }
 
     fn stop_proxy(&mut self) -> Option<libc::pthread_t> {
-        self.mark_defunct();
+        self.clear_active();
+        {
+            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.defunct = true;
+            st.close_wake_wr_locked();
+        }
         self.stopped.store(true, Ordering::Release);
         wake_eventfd(self.stop_fd);
         if self.tx_wake >= 0 {
@@ -1582,7 +1592,7 @@ impl SkChannel {
             let len = self.mem_map_size;
             self.mem_base = 0;
             self.mem_map_size = 0;
-            // SAFETY: proxy thread has already exited and never touches guest mmap anyway.
+            // SAFETY: this channel is no longer discoverable by its proxy.
             unsafe { unmap_skywalk_region(base, len) };
         }
     }
@@ -1903,6 +1913,7 @@ struct SkControl {
     spec: [u32; 3],
     termios: DarwinBtTermios,
     nexus_ready: bool,
+    opening: bool,
     uuid: [u8; 16],
     host_fd: c_int,
 }
@@ -1928,6 +1939,7 @@ impl SkControl {
                 ospeed: kLineSpeed,
             },
             nexus_ready: false,
+            opening: false,
             uuid: [0; 16],
             host_fd: -1,
         }
@@ -2030,7 +2042,9 @@ pub fn connect(fd: c_int, addr_ptr: u64, addr_len: u64) -> Option<Sys> {
         return Some(Sys::fail(d::ENOENT_));
     }
 
-    // Reserve the control slot before connecting to bt.sock.
+    // Reserve a generation before connecting. During power-off another control
+    // can replace this one, including with the same numeric descriptor.
+    let uuid = generate_channel_uuid();
     {
         let _hold = Hold::new(&SK_LOCK);
         // SAFETY: guarded by SK_LOCK.
@@ -2044,19 +2058,21 @@ pub fn connect(fd: c_int, addr_ptr: u64, addr_len: u64) -> Option<Sys> {
         ctl.spec = [2048, 16, 16];
         ctl.termios = DarwinBtTermios::default();
         ctl.nexus_ready = false;
-        ctl.uuid = [0; 16];
+        ctl.uuid = uuid;
         ctl.host_fd = -1;
         refresh_sk_active_count();
     }
 
-    let host_fd = match connect_bt_sock(cbuf(&sock)) {
+    // A stale peer can occupy the listener backlog. Never block the guest
+    // behind it or block the proxy's stop event once connected.
+    let host_fd = match connect_bt_sock(cbuf(&sock), libc::SOCK_NONBLOCK) {
         Ok(hfd) => move_fd_high(hfd),
         Err(e) => {
             let _hold = Hold::new(&SK_LOCK);
             // SAFETY: guarded by SK_LOCK.
             unsafe {
                 let ctl = &mut *SK_CTL.get();
-                if ctl.ctl_fd == fd {
+                if ctl.uuid == uuid {
                     *ctl = SkControl::empty();
                     refresh_sk_active_count();
                 }
@@ -2069,7 +2085,7 @@ pub fn connect(fd: c_int, addr_ptr: u64, addr_len: u64) -> Option<Sys> {
         let _hold = Hold::new(&SK_LOCK);
         // SAFETY: guarded by SK_LOCK.
         let ctl = unsafe { &mut *SK_CTL.get() };
-        if ctl.connected && ctl.ctl_fd == fd {
+        if ctl.uuid == uuid {
             ctl.host_fd = host_fd;
         } else {
             // Closed concurrently before connect completed: release HAL immediately.
@@ -2111,8 +2127,10 @@ fn sk_handle_set_opt(fd: c_int, opt: u32, data_ptr: u64, data_len: u64) -> Sys {
                 return Sys::fail(d::ENXIO_);
             }
             if !ctl.nexus_ready {
+                if ctl.host_fd < 0 {
+                    return Sys::fail(d::EAGAIN_);
+                }
                 ctl.spec = wanted;
-                ctl.uuid = generate_channel_uuid();
                 ctl.nexus_ready = true;
             }
             Sys::ok(0)
@@ -2246,42 +2264,39 @@ pub fn channel_open(a: &[u64]) -> Sys {
         return Sys::fail(d::ENOTSUP_);
     }
 
-    // Match the requested nexus UUID against our active `com.apple.uart.sk.bluetooth` control.
-    let (spec, mut host_fd) = {
-        let _hold = Hold::new(&SK_LOCK);
-        // SAFETY: guarded by SK_LOCK.
-        unsafe {
-            let ctl = &mut *SK_CTL.get();
-            if !ctl.connected || !ctl.nexus_ready || ctl.uuid != init.ci_nx_uuid {
-                return Sys::fail(d::ENOENT_);
-            }
-            if (*SK_CHANNELS.get()).iter().any(|c| c.uuid == init.ci_nx_uuid) {
-                return Sys::fail(d::EBUSY_);
-            }
-            let hfd = ctl.host_fd;
-            ctl.host_fd = -1;
-            (ctl.spec, hfd)
-        }
+    let (spec, host_fd) = match reserve_sk_channel(init.ci_nx_uuid) {
+        Ok(reservation) => reservation,
+        Err(e) => return Sys::fail(e),
     };
+    let channel = create_sk_channel(&init, spec, host_fd);
+    finish_sk_channel(init, init_ptr, channel)
+}
 
+// Reserve the one channel for this nexus while allocating rings and starting
+// the proxy outside SK_LOCK. Closing the control can invalidate the reservation.
+fn reserve_sk_channel(uuid: [u8; 16]) -> Result<([u32; 3], c_int), c_int> {
+    let _hold = Hold::new(&SK_LOCK);
+    // SAFETY: guarded by SK_LOCK.
+    unsafe {
+        let ctl = &mut *SK_CTL.get();
+        if !ctl.connected || !ctl.nexus_ready || ctl.uuid != uuid {
+            return Err(d::ENOENT_);
+        }
+        if ctl.opening || (*SK_CHANNELS.get()).iter().any(|c| c.uuid == uuid) {
+            return Err(d::EBUSY_);
+        }
+        ctl.opening = true;
+        Ok((ctl.spec, core::mem::replace(&mut ctl.host_fd, -1)))
+    }
+}
+
+fn create_sk_channel(init: &ChInit, spec: [u32; 3], mut host_fd: c_int) -> Result<SkChannel, c_int> {
     if host_fd < 0 {
         let mut sock = [0u8; path::kMax];
         if !socket_path(&mut sock) {
-            return Sys::fail(d::ENOENT_);
+            return Err(d::ENOENT_);
         }
-        match connect_bt_sock(cbuf(&sock)) {
-            Ok(hfd) => host_fd = move_fd_high(hfd),
-            Err(e) => return Sys::fail(e),
-        }
-    }
-
-    // Put host_fd into non-blocking mode for the proxy thread so stop_fd always wakes & exits promptly.
-    // SAFETY: host_fd is a valid open socket.
-    unsafe {
-        let fl = libc::fcntl(host_fd, libc::F_GETFL);
-        if fl >= 0 {
-            libc::fcntl(host_fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-        }
+        host_fd = move_fd_high(connect_bt_sock(cbuf(&sock), libc::SOCK_NONBLOCK)?);
     }
 
     let upp = (init.ci_ch_mode & CHMODE_USER_PACKET_POOL) != 0;
@@ -2329,7 +2344,7 @@ pub fn channel_open(a: &[u64]) -> Sys {
     {
         let e = d::err(errno());
         unsafe { libc::close(host_fd) };
-        return Sys::fail(e);
+        return Err(e);
     }
     let chan_fd = pair[0];
     let wake_wr = move_fd_high(pair[1]);
@@ -2348,7 +2363,7 @@ pub fn channel_open(a: &[u64]) -> Sys {
                 libc::close(stop_fd);
             }
         }
-        return Sys::fail(d::EMFILE_);
+        return Err(d::EMFILE_);
     }
 
     let tx_wake_proxy = move_fd_high(unsafe { libc::fcntl(tx_wake, libc::F_DUPFD_CLOEXEC, SK_INTERNAL_FD_MIN) });
@@ -2367,7 +2382,7 @@ pub fn channel_open(a: &[u64]) -> Sys {
                 libc::close(stop_fd_proxy);
             }
         }
-        return Sys::fail(d::EMFILE_);
+        return Err(d::EMFILE_);
     }
 
     let Some((mem_base, mem_map_size)) = (unsafe { map_skywalk_region(total_bytes) }) else {
@@ -2380,7 +2395,7 @@ pub fn channel_open(a: &[u64]) -> Sys {
             libc::close(tx_wake_proxy);
             libc::close(stop_fd_proxy);
         }
-        return Sys::fail(d::ENOMEM_);
+        return Err(d::ENOMEM_);
     };
 
     let ch_uuid = generate_channel_uuid();
@@ -2566,9 +2581,33 @@ pub fn channel_open(a: &[u64]) -> Sys {
         }
         ch.shutdown_and_unmap();
         unsafe { libc::close(chan_fd) };
-        return Sys::fail(d::EAGAIN_);
+        return Err(d::EAGAIN_);
     };
     ch.proxy_tid = Some(tid);
+    Ok(ch)
+}
+
+fn finish_sk_channel(mut init: ChInit, init_ptr: u64, channel: Result<SkChannel, c_int>) -> Sys {
+    let hold = Hold::new(&SK_LOCK);
+    // SAFETY: guarded by SK_LOCK. Never release a newer control's reservation.
+    let ctl = unsafe { &mut *SK_CTL.get() };
+    let current = ctl.opening && ctl.uuid == init.ci_nx_uuid;
+    if current {
+        ctl.opening = false;
+    }
+    let mut ch = match channel {
+        Ok(ch) => ch,
+        Err(e) => return Sys::fail(e),
+    };
+    let chan_fd = ch.chan_fd;
+    // The proxy may have queued events or seen EOF before registration.
+    if !current || ch.publish_rx(false) != 0 {
+        drop(hold);
+        ch.shutdown_and_unmap();
+        // SAFETY: the channel was never published to the guest.
+        unsafe { libc::close(chan_fd) };
+        return Sys::fail(d::ENXIO_);
+    }
 
     // Generate deterministic non-zero guard ID and write updated ChInit back to guest.
     init.ci_guard = u64::from_le_bytes(init.ci_nx_uuid[0..8].try_into().unwrap()) | 1;
@@ -2576,18 +2615,15 @@ pub fn channel_open(a: &[u64]) -> Sys {
     // SAFETY: valid_guest_range verified size_of::<ChInit>() writable bytes.
     unsafe { ptr::write_unaligned(init_ptr as usize as *mut ChInit, init) };
 
-    let uuid_str = format_uuid_cstr(&init.ci_nx_uuid);
-    {
-        let _hold = Hold::new(&SK_LOCK);
-        // The proxy can receive an event before this channel is registered.
-        ch.publish_rx(false);
-        // SAFETY: guarded by SK_LOCK.
-        unsafe {
-            (*SK_CHANNELS.get()).push(ch);
-            refresh_sk_active_count();
-        }
+    let (buf_size, tx_slots, rx_slots, upp) = (ch.buf_size, ch.tx_slots, ch.rx_slots, ch.upp);
+    // SAFETY: guarded by SK_LOCK, with this session still current.
+    unsafe {
+        (*SK_CHANNELS.get()).push(ch);
+        refresh_sk_active_count();
     }
+    drop(hold);
 
+    let uuid_str = format_uuid_cstr(&init.ci_nx_uuid);
     logf!(
         "ikernel: bt: bluetoothd opened com.apple.uart.sk.bluetooth channel (uuid=%s, fd=%d, buf=%u, tx=%u, rx=%u, upp=%u)",
         uuid_str.as_ptr(),
@@ -2793,7 +2829,7 @@ pub fn close_fd(fd: c_int) {
         unsafe { libc::close(close_host_fd) };
     }
     if let Some(tid) = join_tid {
-        // SAFETY: proxy thread wakes immediately on stop_fd and never takes SK_LOCK.
+        // SAFETY: the proxy wakes on stop_fd. SK_LOCK is released before joining it.
         unsafe { libc::pthread_join(tid, ptr::null_mut()) };
     }
     if let Some(mut ch) = removed_channel {
@@ -3069,7 +3105,7 @@ fn spawn_proxy(guest_side: c_int, host_side: c_int) -> bool {
 
 /// Connects to `sock_path` (`AF_UNIX`, `SOCK_STREAM`, same-UID verified) and returns the guest-facing socketpair fd.
 pub fn open_device_to(sock_path: &CStr, lflags: c_int) -> Result<c_int, c_int> {
-    let host_fd = connect_bt_sock(sock_path)?;
+    let host_fd = connect_bt_sock(sock_path, 0)?;
     // SAFETY: socketpair setup for serial H4 proxy.
     unsafe {
         let mut pair = [0 as c_int; 2];
@@ -3102,7 +3138,8 @@ mod tests {
     use super::*;
     use std::ffi::CString;
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 
     // Serialize Skywalk global-control tests since SK_CTL is process-global.
     static SK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -3683,6 +3720,143 @@ mod tests {
     #[test]
     fn skywalk_channel_upp_mode_roundtrip() {
         run_skywalk_roundtrip(true);
+    }
+
+    fn skywalk_listener(label: &str) -> (std::path::PathBuf, UnixListener) {
+        let path = std::env::temp_dir().join(format!("oneios-ik-bt-{label}-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        set_socket(&CString::new(path.as_os_str().as_encoded_bytes()).unwrap());
+        (path, listener)
+    }
+
+    fn connect_skywalk(listener: &UnixListener) -> (UnixDatagram, UnixStream, ChInit) {
+        let ctl = UnixDatagram::unbound().unwrap();
+        let fd = ctl.as_raw_fd();
+        let addr = SockaddrCtl {
+            sc_len: size_of::<SockaddrCtl>() as u8,
+            sc_family: DARWIN_AF_SYSTEM,
+            ss_sysaddr: 2,
+            sc_id: kCtlSkId,
+            sc_unit: 0,
+            sc_reserved: [0; 5],
+        };
+        assert_eq!(connect(fd, ptr::from_ref(&addr) as u64, size_of::<SockaddrCtl>() as u64), Some(Sys::ok(0)));
+        let (peer, _) = listener.accept().unwrap();
+        let spec = [1024u32, 63, 63];
+        assert_eq!(ioctl(fd, SK_SET_SPEC, spec.as_ptr() as u64), Some(Sys::ok(0)));
+        // SAFETY: ChInit has integer and byte array fields only.
+        let mut init: ChInit = unsafe { zeroed() };
+        init.ci_version = CHANNEL_INIT_CURRENT_VERSION;
+        init.ci_ch_mode = CHMODE_EXCLUSIVE;
+        init.ci_ch_ring_id = CHANNEL_RING_ID_ANY;
+        init.ci_nx_port = NEXUS_PORT_KERNEL_PIPE_CLIENT;
+        assert_eq!(ioctl(fd, SK_GET_UUID, init.ci_nx_uuid.as_mut_ptr() as u64), Some(Sys::ok(0)));
+        (ctl, peer, init)
+    }
+
+    #[test]
+    fn skywalk_host_disconnect_retires_the_channel_before_waking_the_reader() {
+        let _guard = SK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, listener) = skywalk_listener("eof");
+        let (ctl, peer, mut init) = connect_skywalk(&listener);
+        let open = channel_open(&[ptr::from_mut(&mut init) as u64, size_of::<ChInit>() as u64]);
+        assert_eq!(open.err, 0);
+        let fd = open.v0 as c_int;
+        // SAFETY: ChInfo has only integer and byte array fields.
+        let mut info: ChInfo = unsafe { zeroed() };
+        assert_eq!(
+            channel_get_info(&[open.v0, ptr::from_mut(&mut info) as u64, size_of::<ChInfo>() as u64]),
+            Sys::ok(0)
+        );
+        drop(peer);
+        assert!(poll_readable(fd, 2000), "host EOF must wake a blocked channel reader");
+        let schema = info.cinfo_mem_base as *mut UserChannelSchemaHdr;
+        // SAFETY: the guest still owns the channel fd and the mapping is live through close_fd.
+        let flags = unsafe { AtomicU32::from_ptr(&raw mut (*schema).csm_flags).load(Ordering::Acquire) };
+        let rx = channel_sync(&[open.v0, CHANNEL_SYNC_RX as u64, 0]);
+        let tx = channel_sync(&[open.v0, CHANNEL_SYNC_TX as u64, 0]);
+        close_fd(ctl.as_raw_fd());
+        close_fd(fd);
+        // SAFETY: the guest normally closes its descriptor after close_fd.
+        unsafe { libc::close(fd) };
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(flags & CSM_ACTIVE, 0, "the UART reader must not see an active ring after EOF");
+        assert_eq!(rx, Sys::fail(d::ENXIO_));
+        assert_eq!(tx, Sys::fail(d::ENXIO_));
+    }
+
+    #[test]
+    fn skywalk_power_cycle_during_open_rejects_only_the_stale_channel() {
+        let _guard = SK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, listener) = skywalk_listener("power-cycle");
+        let (old_ctl, mut old_peer, mut old) = connect_skywalk(&listener);
+        let (spec, host_fd) = reserve_sk_channel(old.ci_nx_uuid).unwrap();
+        assert_eq!(reserve_sk_channel(old.ci_nx_uuid), Err(d::EBUSY_));
+        let pending = create_sk_channel(&old, spec, host_fd).unwrap();
+
+        // Power off after the proxy starts, before its channel reaches the fd table.
+        close_fd(old_ctl.as_raw_fd());
+        drop(old_ctl);
+        let (ctl, mut peer, mut init) = connect_skywalk(&listener);
+        assert_ne!(old.ci_nx_uuid, init.ci_nx_uuid);
+        let (spec, host_fd) = reserve_sk_channel(init.ci_nx_uuid).unwrap();
+        let stale = finish_sk_channel(old, ptr::from_mut(&mut old) as u64, Ok(pending));
+        assert_eq!(stale, Sys::fail(d::ENXIO_));
+        assert_eq!(old.ci_guard, 0);
+        old_peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        assert_eq!(old_peer.read(&mut [0]).unwrap(), 0, "old proxy must release the HAL");
+        assert_eq!(reserve_sk_channel(init.ci_nx_uuid), Err(d::EBUSY_));
+
+        let channel = create_sk_channel(&init, spec, host_fd);
+        let open = finish_sk_channel(init, ptr::from_mut(&mut init) as u64, channel);
+        assert_eq!(open.err, 0);
+        assert_ne!(init.ci_guard, 0);
+        let fd = open.v0 as c_int;
+        peer.write_all(&[H4_EVENT, 0x0e, 4, 1, 3, 12, 0]).unwrap();
+        assert!(poll_readable(fd, 2000));
+        assert_eq!(channel_sync(&[open.v0, CHANNEL_SYNC_RX as u64, 0]), Sys::ok(0));
+        close_fd(ctl.as_raw_fd());
+        assert_eq!(channel_sync(&[open.v0, CHANNEL_SYNC_TX as u64, 0]), Sys::fail(d::ENXIO_));
+        // The old control's late cleanup must not lose the new controller's final event.
+        assert_eq!(channel_sync(&[open.v0, CHANNEL_SYNC_RX as u64, 0]), Sys::ok(0));
+        {
+            let _hold = Hold::new(&SK_LOCK);
+            // SAFETY: the proxy was joined on control close. The guest still owns this ring.
+            unsafe {
+                let ch = (*SK_CHANNELS.get()).iter().find(|c| c.chan_fd == fd).unwrap();
+                let ring = ch.ring_ptr(ch.rx_ring_off);
+                assert_eq!((*ring).ring_tail, 1);
+                (*ring).ring_head = 1;
+            }
+        }
+        assert_eq!(channel_sync(&[open.v0, CHANNEL_SYNC_RX as u64, 0]), Sys::fail(d::ENXIO_));
+        close_fd(fd);
+        // SAFETY: the guest normally closes its descriptor after close_fd.
+        unsafe { libc::close(fd) };
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn skywalk_eof_before_registration_allows_retry_on_the_same_control() {
+        let _guard = SK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, listener) = skywalk_listener("early-eof");
+        let (ctl, peer, mut init) = connect_skywalk(&listener);
+        let (spec, host_fd) = reserve_sk_channel(init.ci_nx_uuid).unwrap();
+        let ch = create_sk_channel(&init, spec, host_fd).unwrap();
+        drop(peer);
+        assert!(poll_readable(ch.chan_fd, 2000));
+        assert_eq!(finish_sk_channel(init, ptr::from_mut(&mut init) as u64, Ok(ch)), Sys::fail(d::ENXIO_));
+        assert_eq!(init.ci_guard, 0);
+
+        let open = channel_open(&[ptr::from_mut(&mut init) as u64, size_of::<ChInit>() as u64]);
+        assert_eq!(open.err, 0);
+        let (_peer, _) = listener.accept().unwrap();
+        let fd = open.v0 as c_int;
+        close_fd(fd);
+        // SAFETY: the guest normally closes its descriptor after close_fd.
+        unsafe { libc::close(fd) };
+        close_fd(ctl.as_raw_fd());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
