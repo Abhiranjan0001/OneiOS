@@ -289,6 +289,15 @@ simulated association. The native control tests also cover link loss and
 reset. Phone not booted. The captures do not establish whether this error
 alone stopped the guest from attempting to join.
 
+The native host also lost a directed probe when a general scan was already
+queued, running or about to return cached results. The worker now preserves
+the latest requested SSID and waits for a scan that includes its probe before
+sending scan completion. Clearing the cache during delayed reuse forces a
+fresh scan. Repeated requests for the same target share a radio operation.
+The host regression covers both races. The reports do not record the target
+of each probe, so this is still unverified on the S24 Ultra. Look for
+`first JOIN request`, `join done: associated` and `DHCP lease` in sequence.
+
 A host test found a scan mismatch with two WPA2 networks whose 32-byte names
 differed by one non-UTF-8 byte. Converting the names to text made them identical
 and the bridge could no longer match the selected network. The native bridge now

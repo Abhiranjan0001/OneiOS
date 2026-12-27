@@ -3413,7 +3413,7 @@ trait Radio: Send {
 
 enum Cmd {
     Power(bool),
-    Scan(Option<Vec<u8>>),
+    Scan,
     ScanReused,
     Join(JoinRequest),
     Disconnect,
@@ -3442,7 +3442,9 @@ struct ScanCache {
     /// Only a fresh dump resets this anchor. Reuse advances generation, never the observation.
     stored_at: Option<Instant>,
     good_until: Option<Instant>,
-    /// A scan is queued or running: another request gets its SCAN_DONE.
+    /// A wildcard scan also runs for a directed probe. The reverse is not true.
+    /// Keep the latest directed request until a scan actually covers it.
+    directed: Option<Vec<u8>>,
     busy: bool,
 }
 
@@ -3746,6 +3748,8 @@ impl Ctl {
                 Some((0, Vec::new()))
             }
             CTL_OP_SCAN => {
+                // Order admission with power changes and scan publication.
+                let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
                 if !self.with_live(|l| l.powered) {
                     return Some((-libc::ENETDOWN, Vec::new()));
                 }
@@ -3755,13 +3759,18 @@ impl Ctl {
                     .filter(|&n| n > 0 && payload.len() > n)
                     .map(|n| payload[1..1 + n].to_vec());
                 let mut cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
+                if ssid.is_some() {
+                    cache.directed = ssid;
+                }
                 if cache.busy {
-                    return Some((0, Vec::new())); // gets the running scan's SCAN_DONE
+                    return Some((0, Vec::new()));
                 }
                 cache.busy = true;
-                let reuse = ssid.is_none() && cache.good_until.is_some_and(|t| Instant::now() < t);
+                let reuse = cache.directed.is_none() && cache.good_until.is_some_and(|t| Instant::now() < t);
                 drop(cache);
-                self.enqueue(if reuse { Cmd::ScanReused } else { Cmd::Scan(ssid) });
+                queue.push_back(if reuse { Cmd::ScanReused } else { Cmd::Scan });
+                drop(queue);
+                self.cv.notify_all();
                 Some((0, Vec::new()))
             }
             CTL_OP_LAST_DEAUTH => {
@@ -3902,7 +3911,7 @@ impl Worker {
     fn handle(&mut self, cmd: Cmd) {
         // Discard work made obsolete while the worker was doing radio I/O.
         // A new scan or join *after* power-on is behind the power commands.
-        if matches!(cmd, Cmd::Scan(_) | Cmd::ScanReused | Cmd::Join(_)) {
+        if matches!(cmd, Cmd::Scan | Cmd::ScanReused | Cmd::Join(_)) {
             let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if queue.iter().any(|c| matches!(c, Cmd::Power(false)))
                 || (matches!(cmd, Cmd::Join(_)) && queue.iter().any(Cmd::ends_association))
@@ -3912,14 +3921,14 @@ impl Worker {
         }
         match cmd {
             Cmd::Power(on) => self.power(on),
-            Cmd::Scan(ssid) => self.scan(ssid.as_deref()),
+            Cmd::Scan => self.scan(),
             Cmd::ScanReused => {
                 // A queued off-on cycle may have invalidated the scan since admission.
                 let expiry = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).good_until;
                 if expiry.is_some_and(|t| Instant::now() < t) {
                     self.reuse_done_at = Some(Instant::now() + SCAN_REUSE_DELAY);
                 } else {
-                    self.scan(None);
+                    self.scan();
                 }
             }
             Cmd::Join(req) => self.join(req),
@@ -3951,13 +3960,19 @@ impl Worker {
         }
         if self.reuse_done_at.is_some_and(|t| t <= now) {
             self.reuse_done_at = None;
-            let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if !queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
                 let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
-                cache.busy = false;
-                cache.generation = cache.generation.wrapping_add(1); // every reader starts the list again
-                drop(cache);
-                self.ctl.post_80211(APPLE80211_M_SCAN_DONE, &[]);
+                // The guest can clear the cache or ask for a specific network
+                // during the delayed completion. Do not announce stale results.
+                if cache.directed.is_some() || !cache.good_until.is_some_and(|t| now < t) {
+                    queue.push_back(Cmd::Scan);
+                } else {
+                    cache.busy = false;
+                    cache.generation = cache.generation.wrapping_add(1);
+                    drop(cache);
+                    self.ctl.post_80211(APPLE80211_M_SCAN_DONE, &[]);
+                }
             }
         }
         if self.next_sample.is_some_and(|t| t <= now) {
@@ -4052,7 +4067,13 @@ impl Worker {
         n
     }
 
-    fn scan(&mut self, ssid: Option<&[u8]>) {
+    fn scan(&mut self) {
+        // Take the target under the same power fence as admission. A stale
+        // worker must not consume a target from a subsequent off/on cycle.
+        let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
+            return;
+        }
         if !self.ctl.with_live(|l| l.powered) {
             self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).busy = false;
             return;
@@ -4062,8 +4083,14 @@ impl Worker {
                 l.link = LINK_SCANNING;
             }
         });
-        let result = self.radio.scan(ssid);
-        let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let ssid = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).directed.take();
+        drop(queue);
+        let result = self.radio.scan(ssid.as_deref());
+        self.finish_scan(ssid, result);
+    }
+
+    fn finish_scan(&self, ssid: Option<Vec<u8>>, result: Result<Vec<ScannedBss>, i32>) {
+        let mut queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
             return;
         }
@@ -4072,6 +4099,16 @@ impl Worker {
                 l.link = LINK_IDLE;
             }
         });
+        {
+            let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.directed.is_some() && cache.directed != ssid {
+                // The current radio call did not probe the requested SSID.
+                // Queue behind pending link changes and coalesce repeated requests.
+                queue.push_back(Cmd::Scan);
+                return;
+            }
+            cache.directed = None;
+        }
         let (n, summary, err) = match result {
             Ok(list) => {
                 let summary = scan_summary(&list);
@@ -6666,6 +6703,58 @@ mod tests {
             assert_eq!(ctl.request(-1, reset, &request).unwrap().0, 0);
             assert_eq!(get(), (0, vec![0; 10]));
         }
+    }
+
+    #[test]
+    fn directed_scan_survives_wildcard_and_cache_clear_before_completion() {
+        let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = Worker {
+            ctl: ctl.clone(),
+            radio: Box::new(FakeRadio {
+                log: log.clone(),
+                sink: SupSink::new(),
+                scan: dual_band(Instant::now()).list,
+                selection: 0,
+                address_ready: None,
+            }),
+            pending: None,
+            reuse_done_at: None,
+            next_sample: None,
+            signal_sent: None,
+        };
+        let request = |bytes: &[u8]| assert_eq!(ctl.request(-1, CTL_OP_SCAN, bytes).unwrap().0, 0);
+        let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
+        request(&[0]);
+        assert!(matches!(next(), Cmd::Scan)); // general scan in flight
+        request(b"\x04Home");
+        request(b"\x04Home");
+        request(&[0]);
+        worker.finish_scan(None, Ok(vec![]));
+        assert_eq!(ctl.scan.lock().unwrap().generation, 0);
+        worker.handle(next());
+        assert!(ctl.queue.lock().unwrap().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["scan 4"]);
+
+        for directed in [true, false] {
+            request(&[0]);
+            worker.handle(next());
+            assert!(worker.reuse_done_at.is_some());
+            if directed {
+                request(b"\x04Home");
+            } else {
+                ctl.request(-1, CTL_OP_SCAN_CLEAR, &[]);
+            }
+            let generation = ctl.scan.lock().unwrap().generation;
+            worker.reuse_done_at = Some(Instant::now());
+            worker.timers();
+            assert_eq!(ctl.scan.lock().unwrap().generation, generation);
+            worker.handle(next());
+            let cache = ctl.scan.lock().unwrap();
+            assert_eq!(cache.generation, generation + 1);
+            assert!(!cache.busy && cache.directed.is_none() && !cache.list.is_empty());
+        }
+        assert_eq!(*log.lock().unwrap(), ["scan 4", "scan 4", "scan 0"]);
     }
 
     #[test]

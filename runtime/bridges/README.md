@@ -8,6 +8,9 @@ flag on teardown keep it separate from a new takeover
 Native `wifi.sock` operation 20 returns a little-endian 32-bit reason and the six-byte
 peer address for the last involuntary link loss. Apple80211 GET 29 reads this
 record without changing scan or association state.
+When a directed probe arrives during a wildcard scan, the worker retains the
+latest requested network until it has probed it. It releases the command queue
+lock during radio I/O and discards requests from before power-off.
 
 The crate `onebridges` (Rust, in the runtime's workspace `runtime/Cargo.toml`; `runtime/RUST.md`). What each device
 is, on the phone and for iOS: `docs/hardware.md`. The kernel side (C, built into the hosted kernel): `drivers/`. The

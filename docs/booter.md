@@ -3150,6 +3150,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   The worker releases the queue lock before calling the radio or starting DHCP.
   Native `wifi.sock` operation 20 returns the last involuntary disconnection reason
   and peer for Apple80211 GET 29. Power-off and a new join clear the record.
+  A directed scan that overlaps a wildcard scan keeps its target. The host
+  rechecks the target and cache validity before completing delayed scan reuse.
   DHCP has a separate deadline and
   sends the address event after configuring the lease and routing. If the
   initial address request fails, the radio worker retries after 500 ms with exponential backoff
