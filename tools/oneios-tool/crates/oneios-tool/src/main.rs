@@ -20,6 +20,7 @@ mod build_ikernel_gpu;
 mod build_ikernel_guest;
 mod build_kernel;
 mod build_kit;
+mod build_oneinstaller;
 mod build_package;
 mod build_progress;
 mod build_runtime;

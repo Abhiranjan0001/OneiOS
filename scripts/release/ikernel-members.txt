@@ -35,5 +35,6 @@ lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAud
 lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist
 lib/guest/ikernel/24B156/System/Library/MediaCapture/ISP.mediacapture
 lib/guest/ikernel/24B156/usr/libexec/idroid-dns
+lib/guest/ikernel/24B156/usr/libexec/idroid-installd
 lib/guest/ikernel/24B156/usr/libexec/ikernel-gpsd
 lib/guest/ikernel/24B156/usr/libexec/idroid-status-bar.dylib

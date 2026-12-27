@@ -955,9 +955,11 @@ fn notices(
     notice.push_str("\nxnuhost includes the AWDL core from https://github.com/brunostjohn/ios-on-switch-lmao\nand OneiOS's drivers/net/awdl (BSD-2-Clause-Patent).\n\n");
     notice.push_str(include_str!("../../../../../drivers/net/awdl/LICENSE"));
     if with_ikernel {
+        notice.push_str("\nOneiOS Apps tab adapted from Elijah (OneiOS #632) and TrollStore.\n");
+        notice.push_str(include_str!("../../../../../userland/OneiOSApp/LinuxUIKit/LICENSE.TrollStore"));
         notice.push_str("\nbin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later ports of tiann/iDroid.\nTheir source is in runtime/ikernel and runtime/ikernel-gpuhost in the OneiOS repository.\nSee LICENSE.ikernel for the license text.\n");
         notice.push_str(&format!(
-            "\n{}/ contains the iDroid audio driver, camera provider and DNS bridge (GPL-3.0-or-later, LICENSE.ikernel).\n\
+            "\n{}/ contains the iDroid audio driver, camera provider, installer and DNS bridge (GPL-3.0-or-later, LICENSE.ikernel).\n\
              The sources are at {}/tree/{}/guest with OneiOS adaptations in tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs.\n\
              The OneiOS GPS bridge is built from userland/ikernel-gpsd (LICENSE).\n",
             pack::IKERNEL_GUEST, crate::build_ikernel::IDROID_URL, crate::build_ikernel::IDROID_COMMIT,

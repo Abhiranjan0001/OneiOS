@@ -171,9 +171,16 @@ uses the host CLI for sync and needs no separate fwprep installation.
 oneios-tool build ikernel fwprep
 oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,camera-zoom,oneios-app
 oneios-tool build ikernel jailbreak
-oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbreak/jb.tar.gz # after return to One UI
+oneios-tool phone ikernel install-jailbreak # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench
 ```
+
+`oneios-tool build all --with-jailbreak` also builds the Sileo setup archive. The phone installer
+defaults to `out/ikernel-cache/jailbreak/jb.tar.gz`. Use `--replace` only to back up and replace
+a managed root. The normal refresh preserves package state. Android uses `--local` with the APK
+asset on stdin. Build the Apps tab and its user-app installer together with
+`oneios-tool build ikernel guest --guest-parts oneios-app,installer`. Check `xtool sdk status`
+and `swift sdk list` on a cross-build host. Standalone OneInstaller is optional.
 
 Compressed tar extraction reads a pipe once, drains padding, and checks the child
 exit status. It needs no temporary copy of the full uncompressed archive.
@@ -2900,7 +2907,7 @@ both kernel rollback files and verify them against the staged manifest.
 OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
 includes the signed DNS, audio, camera, GPS, Ultra layout, VPN status, SpringBoard startup guard, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
 For prebuilt inputs, supply the guest files from
-`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app`.
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer`.
 The Camera zoom shim is prepared automatically only on verified `SM-S948*` devices; unsupported models do not receive it. Older kits can omit the Ultra helper or the companion. New releases require both.
 On SM-S928 the optional helper
 corrects the compact Home grid without changing Island preferences.

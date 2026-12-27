@@ -95,6 +95,9 @@ struct Options {
     /// Build the experimental iOS 16.5 Radeon kit as an additional guest lane.
     #[arg(long)]
     with_radeon: bool,
+    /// Also assemble the separate rootless setup archive with Sileo.
+    #[arg(long)]
+    with_jailbreak: bool,
     /// Build and stage both Rust iKernel ports, the GPU stack and 24B156 native guest services.
     #[arg(long)]
     with_ikernel: bool,
@@ -334,6 +337,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         package
     };
     let mut lanes = vec![kernel, guest, helpers];
+    if plan.options.with_jailbreak {
+        lanes.push(Lane::new("jailbreak", jobs, vec!["ikernel".into(), "jailbreak".into()]));
+    }
     if plan.options.with_gunyah_guest_kit {
         let mut args = vec!["gunyah".into(), "host".into(), "guest-kit".into(), "--build".into(), build.into()];
         args.extend(crate::build_gunyah::ModuleBuilder::select(plan.options.no_docker).flag().map(str::to_owned));
@@ -1161,6 +1167,8 @@ mod tests {
 
     #[test]
     fn ikernel_runs_once_only_when_requested() {
+        let setup = Plan::new(Path::new("/repo"), parse(&["--with-jailbreak"]).unwrap());
+        assert_eq!(build_lanes(&setup, 12).iter().filter(|l| l.name == "jailbreak").count(), 1);
         let default_plan = Plan::new(Path::new("/repo"), parse(&[]).unwrap());
         let default_lanes = build_lanes(&default_plan, 12);
         assert!(!default_lanes.iter().any(|lane| lane.name == "ikernel"));
@@ -1182,7 +1190,7 @@ mod tests {
                 "gpu",
                 "guest",
                 "--guest-parts",
-                "audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,netbench",
+                "audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer,netbench",
                 "--gpu-parts",
                 "lib,driver,bundle",
                 "--out",
