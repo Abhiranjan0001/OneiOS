@@ -12,10 +12,10 @@ pub struct Call {
 }
 
 impl Call {
-    /// Only validated SIM slots and call states that need a route are accepted. Incoming ring
+    /// Only validated SIM slots and call states that need a route are accepted. Incoming setup, ring
     /// and call waiting use the guest's ringtone; do not switch audio for those notifications.
     pub fn from_modem(subscription: u8, state: u8, mode: u8) -> Option<Self> {
-        (subscription < 2 && matches!(state, 1 | 3..=6 | 10))
+        (subscription < 2 && matches!(state, 1 | 3..=6))
             .then_some(Self { slot: subscription + 1, over_ip: matches!(mode, 4 | 7 | 8) })
     }
 }
@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn ignores_ring_waiting_and_unknown_subscription() {
-        for state in [0, 2, 7, 8, 9, 255] {
+        for state in [0, 2, 7, 8, 9, 10, 11, 255] {
             assert_eq!(Call::from_modem(0, state, 4), None);
         }
         assert_eq!(Call::from_modem(2, 3, 4), None);

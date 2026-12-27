@@ -7177,3 +7177,12 @@ second.
 (Fold5 and S26 Ultra; no `iOS started recording` line, the same as the open S24 Ultra case in "the microphone is
 there but iOS never records"); the S26 Ultra Magnifier crash (no guest fault for it in the xnuhost log). Rear video
 recording is covered by the camera preset fallback in #541 and the S26 rear viewfinder routing in #537.
+
+### Native call routing on REDMAGIC
+
+For [#642](https://github.com/akshaynexus/OneiOS/issues/642), the physical iKernel
+[baseband bridge](../runtime/bridges/baseband/README.md#native-call-notifications)
+subscribes to call notifications on each VOICE connection. It also uses fresh call
+snapshots to route audio. Incoming setup leaves ringing to iOS. The original NX809J
+log showed a prepared AudioRecord with capture stopped. Incoming calls, microphone
+samples and two-way speech still need a phone test.

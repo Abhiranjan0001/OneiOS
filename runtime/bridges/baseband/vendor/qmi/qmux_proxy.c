@@ -34,6 +34,8 @@ enum { SVC_PDC = 0x24, PDC_ACTIVATE_CONFIG = 0x27 };
 #define WDS_START_NETWORK_INTERFACE 0x20
 #define WDS_LTE_ATTACH_PARAMS_INDICATION 0x00c6
 #define WDS_ERR_CALL_FAILED 0x000e   // IMS PDN already held by host imsd
+#define VOICE_GET_ALL_CALL_INFO 0x2f
+#define VOICE_REGISTER_TXN 0xfffdu  // outside the guest transaction map (< 0xfff0)
 #define VOICE_DIAL_CALL 0x20
 #define VOICE_ERR_CS_UNSUPPORTED 0x005a // CS voice dial refused on VoNR/IMS-only carriers (ril.cs_svc=0)
 // UIM's card and slot status, which the guest gets without the cards Android has turned off (uim_for_guest),
@@ -75,6 +77,7 @@ typedef struct client {
   // to the owner and to all that share it. Clients are grouped by the subscription they are bound to (bindval, -1: not set).
   struct client *via;
   int bindval;
+  uint16_t voice_snapshot;         // latest outstanding snapshot, invalidated by newer status
   int wds_sub;                     // only an acknowledged bind can supply an attach APN
   uint8_t wds_mux;
   struct { uint16_t up, guest; struct client *c; uint8_t uim_slot, uim_ch, uim_flags, mux; int8_t sub; } map[4 * MAX_PENDING];
@@ -428,6 +431,20 @@ static void send_bind(qmux_proxy *p, client *c)
   trace_frame(p, '>', f, b.size + 6, "proxy bind");
 }
 
+// QRTR preserves request order. Register once after binding, before guest traffic, so later
+// explicit guest preferences still win. The private reply has no guest transaction to match.
+static void start_endpoint(qmux_proxy *p, client *c)
+{
+  send_bind(p, c);
+  if (c->service != QMI_SVC_VOICE || c->fake || !c->up || !p->cfg.register_voice) return;
+  c->voice_snapshot = 0;
+  qmi_buf b;
+  qmi_msg_begin(&b, QMI_REQUEST, VOICE_REGISTER_TXN, 0x03);
+  qmi_tlv_u8(&b, 0x13, 1);
+  qmi_msg_end(&b);
+  c->t->send(c->t, c->srv.node, c->srv.port, b.data, b.size);
+}
+
 static void fail_one(qmux_proxy *p, client *c)
 {
   for (unsigned i = 0; i < c->npending; i++) reply_svc(p, c->service, c->cid, c->pending[i].txn, c->pending[i].msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "modem endpoint lost");
@@ -477,7 +494,7 @@ static void server_add(qmux_proxy *p, const qrtr_server *s)
     c->srv = *s;
     c->up = true;
     note_line(p, c->service, c->cid, "endpoint back", -1, NULL);
-    send_bind(p, c);
+    start_endpoint(p, c);
   }
 }
 static void server_del(qmux_proxy *p, const qrtr_server *s)
@@ -489,7 +506,7 @@ static void server_del(qmux_proxy *p, const qrtr_server *s)
     if (c->service != s->service || c->fake || !c->up || c->srv.node != s->node || c->srv.port != s->port) continue;
     fail_pending(p, c);
     const qrtr_server *alt = find_server(p, s->service);
-    if (alt) { c->srv = *alt; note_line(p, c->service, c->cid, "endpoint moved", -1, NULL); send_bind(p, c); }
+    if (alt) { c->srv = *alt; note_line(p, c->service, c->cid, "endpoint moved", -1, NULL); start_endpoint(p, c); }
     else { c->up = false; note_line(p, c->service, c->cid, "endpoint lost", -1, NULL); }
   }
 }
@@ -924,22 +941,18 @@ static void uim_close_all_channels(qmux_proxy *p)
 }
 
 // ---- the modem's side ----
-// VOICE All Call Status (0x2e), TLV 0x01: u8 count, then per call u8 id, state, type, direction, mode, is multiparty, ALS.
-static void report_calls(qmux_proxy *p, const client *c, const qmi_msg *m)
+// All Call Status uses TLV 0x01. Get All Call Info returns the same list in 0x10.
+static void report_calls(qmux_proxy *p, client *c, const qmi_msg *m)
 {
-  size_t n;
-  const uint8_t *v = qmi_find(m, 0x01, &n);
-  if (!v) return;
-  qmi_rd r;
-  qmi_rd_init(&r, v, n);
+  if (!qmi_find(m, m->type == QMI_INDICATION ? 0x01 : 0x10, NULL)) return;
+  qmi_voice_calls decoded;
+  if (qmi_voice_decode_calls(m, &decoded)) return;
+  c->voice_snapshot = 0;
   qmux_calls calls = { .subscription = c->bindval >= 0 ? c->bindval : p->bind };
-  unsigned count = qmi_rd_u8(&r);
-  for (unsigned i = 0; i < count && !r.bad; i++) {
-    const uint8_t *e = qmi_rd_bytes(&r, 7);
-    if (!e || calls.n == QMUX_CALLS_MAX) break;
-    calls.call[calls.n++] = (qmux_call){ e[0], e[1], e[2], e[3], e[4] };
+  for (int i = 0; i < decoded.n && calls.n < QMUX_CALLS_MAX; i++) {
+    calls.call[calls.n++] = (qmux_call){ decoded.c[i].id, decoded.c[i].state, decoded.c[i].type,
+                                          decoded.c[i].direction, decoded.c[i].mode };
   }
-  if (r.bad) return;
   p->cfg.calls(p->cfg.calls_ctx, &calls);
 }
 
@@ -1019,6 +1032,12 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
       memcpy(out, d, sdu);
       out[1] = (uint8_t)guest; out[2] = (uint8_t)(guest >> 8);
       pend_del(to, guest, m.msg);
+      if (c->service == QMI_SVC_VOICE && m.msg == VOICE_GET_ALL_CALL_INFO &&
+          m.txn == c->voice_snapshot && p->cfg.calls) {
+        uint16_t result, error;
+        c->voice_snapshot = 0;
+        if (qmi_result(&m, &result, &error) && !result && !error) report_calls(p, c, &m);
+      }
       if (c->service == SVC_UIM && uim_flags) {
         if (uim_flags & UIM_TRACK_OPEN) {
           uint16_t res = 1, err = 0;
@@ -1193,7 +1212,7 @@ static void ctl_handle(qmux_proxy *p, const uint8_t *sdu, size_t n)
       c->up = true;
     }
     c->next = p->clients; p->clients = c; p->nclients++;
-    send_bind(p, c);
+    start_endpoint(p, c);
     wake(p);
     uint8_t body[5] = { 0x01, 2, 0, (uint8_t)svc, (uint8_t)cid };
     ctl_reply(p, txn, msg, 0, body, sizeof body);
@@ -1487,7 +1506,7 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
     // Which subscription this client's calls are on (report_calls); the bind itself goes to the modem as it is.
     size_t tl;
     const uint8_t *v = qmi_find(&m, 0x01, &tl);
-    if (v && tl >= 1) c->bindval = v[0];
+    if (v && tl >= 1 && c->bindval != v[0]) { c->bindval = v[0]; c->voice_snapshot = 0; }
   }
   if (service == QMI_SVC_NAS && (int)m.msg == bind_msg(p, service)) {
     // The guest binds this client to a subscription: it must talk through a socket bound to the same one.
@@ -1536,6 +1555,7 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
     reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "send to the modem failed");
     return;
   }
+  if (service == QMI_SVC_VOICE && m.msg == VOICE_GET_ALL_CALL_INFO && p->cfg.register_voice) c->voice_snapshot = up;
   o->map[o->nmap].up = up; o->map[o->nmap].guest = m.txn; o->map[o->nmap].c = c;
   o->map[o->nmap].sub = -1;
   o->map[o->nmap].mux = 0;

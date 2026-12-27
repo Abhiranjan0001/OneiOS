@@ -74,3 +74,19 @@ Stage the rebuilt `bin/xnuhost` with the host power-request integration.
 Check for one `native QMUX1 startup NAS serving` per uninterrupted online period,
 bidirectional `guest QMUX` traffic and no `host state: link 0` caused by a PCI
 close alone. Check `ResetModem unsupported` separately.
+
+## Native call notifications
+
+On a physical iKernel VOICE endpoint the proxy requests call notifications
+after opening or reconnecting the socket. The registration reply stays private.
+CommCenter can still change the registration. All Call Status indications and
+successful Get All Call Info replies with a call list update the audio route.
+A newer indication or a change of subscription invalidates a pending snapshot.
+Incoming setup, ringing and waiting leave the ringtone with iOS.
+
+For [REDMAGIC 11 Pro+ #642](https://github.com/akshaynexus/OneiOS/issues/642),
+the submitted log shows AudioRecord preparation with capture stopped. It cannot
+confirm microphone samples or the vendor's call route. Host fixtures in
+`runtime/tests/pdn.sh` cover registration, invalid replies and stale snapshots.
+Verify incoming ringing, answer, two-way speech, hangup and Android audio
+restoration on NX809J before claiming device support.

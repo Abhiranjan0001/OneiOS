@@ -589,8 +589,65 @@ static void test_wds_metadata_privacy(void) {
     fclose(log);
 }
 
+static unsigned voice_requests, call_reports;
+static int voice_send(qmi_transport *t, uint32_t node, uint32_t port, const void *data, size_t n) {
+    (void)t; (void)node; (void)port;
+    qmi_msg m;
+    assert(qmi_parse(data, n, &m) && m.type == QMI_REQUEST);
+    if (voice_requests++ == 0) {
+        size_t len;
+        const uint8_t *events = qmi_find(&m, 0x13, &len);
+        assert(m.msg == 3 && m.txn == VOICE_REGISTER_TXN && events && len == 1 && *events == 1);
+    } else assert(m.msg == 0x2f && m.txn < 0xfff0);
+    return 0;
+}
+static void voice_report(void *ctx, const qmux_calls *calls) {
+    (void)ctx;
+    assert(calls->subscription == 1);
+    if (!call_reports++) {
+        assert(calls->n == 1 && calls->call[0].state == 3 && calls->call[0].mode == 4);
+    } else assert(calls->n == 0);
+}
+static void voice_session(void) {
+    qmi_transport t = { .send = voice_send };
+    client c = { .service = QMI_SVC_VOICE, .cid = 1, .t = &t, .up = true, .bindval = 1 };
+    qmux_proxy p = { .clients = &c, .bind = -1, .cfg.calls = voice_report };
+    start_endpoint(&p, &c);
+    assert(!voice_requests);
+    p.cfg.register_voice = true;
+    start_endpoint(&p, &c);
+    assert(voice_requests == 1);
+    qmi_buf b;
+    qmi_msg_begin(&b, QMI_RESPONSE, VOICE_REGISTER_TXN, 3);
+    qmi_msg_end(&b);
+    modem_packet(&p, &c, b.data, b.size);
+    assert(!p.outn);
+    const uint8_t list[] = {1, 9, 3, 0, 1, 4, 0, 0};
+    for (unsigned i = 0; i < 4; i++) {
+        qmi_msg_begin(&b, QMI_REQUEST, 42, 0x2f);
+        qmi_msg_end(&b);
+        service_handle(&p, c.service, c.cid, b.data, b.size);
+        assert(c.voice_snapshot == i + 1);
+        if (i == 3) {
+            qmi_msg_begin(&b, QMI_INDICATION, 0, 0x2e);
+            qmi_tlv_u8(&b, 1, 0);
+            qmi_msg_end(&b);
+            modem_packet(&p, &c, b.data, b.size);
+        }
+        qmi_msg_begin(&b, QMI_RESPONSE, i + 1, 0x2f);
+        qmi_tlv_u32(&b, 2, i == 1 ? 1 : 0);
+        qmi_tlv(&b, 0x10, list, i == 2 ? 2 : sizeof list);
+        qmi_msg_end(&b);
+        modem_packet(&p, &c, b.data, b.size);
+        assert(call_reports == (i == 3 ? 2u : 1u));
+        assert(!c.nmap && !c.voice_snapshot && p.outn);
+    }
+    free(p.out);
+}
+
 int main(void) {
     alarm(15);
+    voice_session();
     assert(qmi_wds_subscription_id(0) == 1 && qmi_wds_subscription_id(1) == 2);
     assert(qmi_wds_subscription_id(-1) < 0 && qmi_wds_subscription_id(2) < 0);
     char apn[APN_SIZE];
