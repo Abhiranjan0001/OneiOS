@@ -734,6 +734,12 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
 
 ## Unreleased native runtime
 
+- **GPU compatibility.** App revision `e688b1ff` and the automatic runtime profile recognize the reported
+  [Galaxy A07](https://github.com/akshaynexus/OneiOS/issues/620) and
+  [Galaxy A24](https://github.com/akshaynexus/OneiOS/issues/640) before setup.
+  The app shows **GPU not supported** and suppresses new and queued unsupported-device reports.
+  See [GPU checks](gpu.md) for the exact models. Host-tested only.
+
 - **iDroid 60710777.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
   move to [iDroid 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851).
   The Rust iKernel, GPU host, `xnuhost`, guest DNS bridge, and `oneios-fwprep` take the full `ab9709aa..60710777`

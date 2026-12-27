@@ -385,7 +385,8 @@ mali_refused() {
 # the GPU host. A similar model or the same SoC can still pass a real check.
 rm "$FIXTURE/metal-called"
 for id in SM-A346B: A346E: ' Samsung A346E/DS :' :a34x sm-a266b: SM_A266U1: :a26x SM-X510: :gts9fewifi SM-X115: :gta9 \
-    SM-A155M: :a15 SM-A165F: :a16 SM-A175F: :a17 SM-A336E: :a33x :LAGOS; do
+    SM-A155M: :a15 SM-A165F: :a16 SM-A175F: :a17 SM-A336E: :a33x :LAGOS \
+    SM-A075F: A075F/DS: :a07 sm-a245f: 'Samsung SM-A245F/DSN:' :A24; do
     TEST_MODEL=${id%:*} TEST_DEVICE=${id#*:} mali_refused
     [ ! -f "$FIXTURE/metal-called" ] || fail "known $id invoked the GPU host"
 done
@@ -398,7 +399,8 @@ for gpu in 'Adreno 750' 'Xclipse 940' 'Mali-G720'; do
     no_gpu_refusal
 done
 printf 'host-info: device=automatic takeover=untested engine=ikernel metal=required gpu-probe=mali-proprietary soc=s5e8835\n' > "$FIXTURE/host-info"
-for id in SM-X216B:gta9plus SM-X110:gta9wifi SM-X610:gts9fepwifi SM-A356B:a35x A346EXXUGGZJ9:a34x_fork SM-A3467: SM-A346B2:; do
+for id in SM-X216B:gta9plus SM-X110:gta9wifi SM-X610:gts9fepwifi SM-A356B:a35x A346EXXUGGZJ9:a34x_fork SM-A3467: SM-A346B2: \
+    SM-A075B:a07x SM-A245M:a24x SM-A245FXXS:a24_fork; do
     OUTPUT=$(TEST_MODEL=${id%:*} TEST_DEVICE=${id#*:} TEST_GPU_NAME=Mali-G720 mode_check takeover)
     contains 'MODE OK takeover'
     no_gpu_refusal

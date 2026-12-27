@@ -1419,7 +1419,8 @@ check_known_mali() {
         NR == 1 {
             model = toupper($0)
             sub(/^(SAMSUNG )?(SM[-_ ]?)?/, "", model)
-            if (model ~ /^[AX][0-9][0-9][0-9]([A-Z]1?|0)?(\/DSN?)?$/) code = substr(model, 1, 4)
+            if (model ~ /^A(075|245)F(\/DSN?)?$/) code = substr(model, 1, 5)
+            else if (model ~ /^[AX][0-9][0-9][0-9]([A-Z]1?|0)?(\/DSN?)?$/) code = substr(model, 1, 4)
         }
         NR == 2 { print code ":" tolower($0) }')
     case "$_m_id" in
@@ -1427,7 +1428,7 @@ check_known_mali() {
             unsupported_metal "Galaxy A34 (Mali-G68 MC4) lacks shaderOutputLayer and allows 512 of the required 1024 workgroup invocations." ;;
         A266:*|*:a26x|X510:*|*:gts9fewifi)
             unsupported_metal "Mali-G68 lacks shaderInt64 and shaderOutputLayer and allows 512 of the required 1024 workgroup invocations." ;;
-        X115:*|*:gta9|A165:*|*:a16|A175:*|*:a17)
+        X115:*|*:gta9|A165:*|*:a16|A175:*|*:a17|A075F:*|*:a07|A245F:*|*:a24)
             unsupported_metal "This Mali-G57 MC2 driver lacks a required Vulkan feature or compute limit." ;;
         A336:*|*:a33x)
             unsupported_metal "Galaxy A33 (Mali-G68) reports Vulkan 1.1. Hardware Metal needs Vulkan 1.3." ;;
