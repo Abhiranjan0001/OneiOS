@@ -395,6 +395,15 @@ struct IfReq {
     data: [u8; 24],
 }
 
+/// The guest side of a connected tunnel (one packet a message).
+pub(super) fn is_tunnel(fd: c_int) -> bool {
+    socket_cookie(fd).is_some_and(|cookie| with_state(|s| tunnel_cookie(&s.slots, cookie)).unwrap_or(false))
+}
+
+fn tunnel_cookie(slots: &[Interface; SLOTS], cookie: u64) -> bool {
+    slots.iter().any(|i| i.index != 0 && i.cookie == cookie)
+}
+
 fn open_tun(name: [u8; 16]) -> Result<c_int, c_int> {
     unsafe {
         let flags = libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC;
@@ -1617,6 +1626,25 @@ mod tests {
         state.slots[0].index = 0;
         assert_eq!(scoped_tunnel(&state, &device), None);
         assert!(!state.explicit_scope.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn only_the_guest_side_of_a_live_tunnel_takes_datagram_batches() {
+        let mut pair = [-1; 2];
+        // SAFETY: pair is writable; both descriptors are closed below.
+        assert_eq!(unsafe { socketpair(AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) }, 0);
+        let [guest, pump] = pair.map(|fd| socket_cookie(fd).unwrap());
+        let mut slots = [Interface::default(); SLOTS];
+        assert!(!tunnel_cookie(&slots, guest));
+        slots[3] = Interface { cookie: guest, owner_pid: 5, ..Default::default() };
+        assert!(!tunnel_cookie(&slots, guest), "a reserved slot is not a tunnel yet");
+        slots[3].index = IFINDEX_BASE + 3;
+        assert!(tunnel_cookie(&slots, guest));
+        assert!(!tunnel_cookie(&slots, pump));
+        unsafe {
+            close(pair[0]);
+            close(pair[1]);
+        }
     }
 
     #[test]
