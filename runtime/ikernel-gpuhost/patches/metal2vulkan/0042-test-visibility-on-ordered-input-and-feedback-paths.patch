@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From d3104f1a1682acb529449279848a62426a59087d Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Mon, 21 Dec 2026 16:30:00 +0300
 Subject: [PATCH] Test visibility around ordered input and feedback barriers
@@ -9,10 +9,12 @@ needs just the first barrier here. When feedback is used from the start,
 the first read needs a local barrier instead of the late layout move.
 Count the actual input and feedback reads as well as barriers, splits
 and the final 192 and 64 samples.
-
 ---
+ .../src/tests/visibility.rs                   | 34 ++++++++++++-------
+ 1 file changed, 21 insertions(+), 13 deletions(-)
+
 diff --git a/crates/metal2vulkan-runtime/src/tests/visibility.rs b/crates/metal2vulkan-runtime/src/tests/visibility.rs
-index 23593fdfafd2134625bf6b73bc31a9c65d02d4ee..7888984fee6c6d00fee74c8ec0aa6ed54da1a190 100644
+index b8a6988072610828fa344a7407781c7e48cfba5a..97927999d59cb467252dd39934c39c36a9491a82 100644
 --- a/crates/metal2vulkan-runtime/src/tests/visibility.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/visibility.rs
 @@ -25,8 +25,8 @@
@@ -68,7 +70,7 @@ index 23593fdfafd2134625bf6b73bc31a9c65d02d4ee..7888984fee6c6d00fee74c8ec0aa6ed5
              let before = counters.metrics();
 @@ -804,11 +801,22 @@ mod on_device {
              let after = counters.metrics();
-             let ordered = device.core().raster_order && !device.core().adreno_two_subpasses;
+             let ordered = device.core().raster_order && !device.core().separate_input_stores;
              let want = match (looped, in_place) {
 +                (true, _) if starts_in_feedback(&device, &color) => (3, 4),
                  (true, _) => (3, 3),
