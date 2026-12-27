@@ -262,6 +262,19 @@ fn parse_mac_bytes(text: &[u8]) -> Option<[u8; 6]> {
     (count == 6).then_some(out)
 }
 
+/// Only the fallback text file needs this encoding. The control socket carries raw SSIDs.
+fn parse_ssid_hex(text: &[u8]) -> Option<([u8; 32], u8)> {
+    let (pairs, remainder) = text.as_chunks::<2>();
+    if !remainder.is_empty() || !(1..=32).contains(&pairs.len()) || !text.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut ssid = [0; 32];
+    for (byte, pair) in ssid.iter_mut().zip(pairs) {
+        *byte = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some((ssid, pairs.len() as u8))
+}
+
 fn parse_uplink_state(text: &[u8]) -> UplinkHint {
     let mut h = UplinkHint::default();
     for line in text.split(|&b| b == b'\n') {
@@ -288,6 +301,12 @@ fn parse_uplink_state(text: &[u8]) -> UplinkHint {
                 h.wifi_meta.ssid.fill(0);
                 h.wifi_meta.ssid[..n].copy_from_slice(&val[..n]);
                 h.wifi_meta.ssid_len = n as u8;
+            }
+            b"wifi_ssid_hex" => {
+                if let Some((ssid, len)) = parse_ssid_hex(val) {
+                    h.wifi_meta.ssid = ssid;
+                    h.wifi_meta.ssid_len = len;
+                }
             }
             b"wifi_bssid" => {
                 if let Some(mac) = parse_mac_bytes(val) {
@@ -2725,6 +2744,17 @@ mod tests {
         assert!(!net_ioctl(-1, 0x4004667f, 0, &mut out)); // FIONREAD: not an interface ioctl
         assert!(net_ioctl(-1, 0xc0206933, 0, &mut out)); // SIOCGIFMTU on a bad descriptor
         assert_eq!(out, Sys::fail(d::err(libc::EBADF)));
+    }
+
+    #[test]
+    fn wifi_binary_ssid_in_uplink_state_stays_one_field() {
+        let hint = parse_uplink_state(b"wifi_ssid_hex=fe000a7072696d6172793d780d\nwifi_mtu=1500\n");
+        assert_eq!(&hint.wifi_meta.ssid[..hint.wifi_meta.ssid_len as usize], b"\xfe\0\nprimary=x\r");
+        assert_eq!(hint.wifi_mtu, 1500);
+        assert_eq!(parse_ssid_hex(&[b'F'; 64]), Some(([0xff; 32], 32)));
+        for malformed in [b"".as_slice(), b"a", b"00q1", b"+1", &[b'0'; 66]] {
+            assert_eq!(parse_ssid_hex(malformed), None);
+        }
     }
 
     #[test]

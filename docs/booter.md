@@ -3149,6 +3149,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   carries up to 2,048 bytes of complete information elements per network. Each
   page still fits one 32 KiB control packet. The first successful BSD scan
   copy per process logs its size without network names or addresses.
+  The control socket preserves the original SSID bytes through DHCP. In the
+  `uplink.state` fallback, letters, numbers, spaces, dots, hyphens and underscores
+  can appear directly in `wifi_ssid`. Other names use `wifi_ssid_hex` with two
+  hex digits per byte, up to 32 bytes. The uplink summary logs only the SSID length.
   A private eventfd interrupts the worker's DHCP receive wait on leave,
   power-off, replacement join, loss of the selected link or teardown.
   This covers discovery, renewal and rebinding. The next association

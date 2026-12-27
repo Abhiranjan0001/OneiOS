@@ -270,6 +270,21 @@ then confirm `phone ikernel status` shows an address, gateway and DNS servers.
 
 ### Native Wi-Fi join results
 
+The S24 Ultra reports [#643](https://github.com/akshaynexus/OneiOS/issues/643)
+on 24B156 and [#645](https://github.com/akshaynexus/OneiOS/issues/645) on 24C69
+show 13 and 7 successful scans respectively with native runtime 0.1.123. Both
+delivered a 2,280-byte scan result. Neither recorded a join request or a rejected
+association. The captures lack the guest Wi-Fi daemon's reason for stopping there.
+
+A host test found a scan mismatch with two WPA2 networks whose 32-byte names
+differed by one non-UTF-8 byte. Converting the names to text made them identical
+and the bridge could no longer match the selected network. The native bridge now
+preserves the exact SSID bytes from the radio through AP selection and DHCP.
+The reports omit the network names, so the cause of those alerts remains open.
+Host tested only. With matching `xnuhost` and `ikernel` on the phone, check
+`first JOIN request`, `join done: associated` and `DHCP lease` after selecting
+a test network in Settings. Keep network names and keys out of reports.
+
 On the [S26 Ultra running 24C69](port-handoff/wifi-autojoin.md#s26-ultra-on-24c69),
 iOS requests a background scan batch before its first live scan. Native iKernel
 returns the end of an empty batch without consuming any live results. The live
