@@ -31,6 +31,16 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > **Follow long jobs via logs, not polling (2026-11-25).** Use the environment's job monitor when available.
 > Read the result and exit status before reporting success or failure.
 
+> **Report live progress with `akcode-progress` when AK Code is available (2026-12-27).** When running under AK Code
+> (`T3CODE_PROGRESS_URL`, `AKCODE_PROGRESS_URL`, or `T3CODE_THREAD_ID` is set), run long-running `oneios-tool`
+> commands (`build`, `release`, `phone stage|pull-data|gsi flash`, `fwprep`) with progress reporting active — use the
+> default or `--progress text` (`oneios-tool build --progress text ...`, `oneios-tool release ... --progress text`) and
+> preserve the `T3CODE_*` / `AKCODE_*` environment variables so live stages, percentages, and ETAs stream automatically
+> to AK Code and emit throttled `[oneios progress]` lines on `stderr`. Do not pass `--progress off`, `--progress json`,
+> `--quiet`/`-q`, `--json`, or `AKCODE_PROGRESS=0` unless machine-readable output is required. Wire any new
+> long-running Rust subcommand or subprocess wrapper through `oneios_common::progress` (`akcode-progress`) rather than
+> running silent ad-hoc shell loops.
+
 > **Always skip the tests lane in releases (2026-12-11).** Build releases with
 > `oneios-tool release VERSION --skip-tests`: host tests are run and fixed separately before the release,
 > never as a release lane. The runtime lane's own package and auth add-on checks still run.
