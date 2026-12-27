@@ -734,6 +734,10 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
 
 ## Unreleased native runtime
 
+- **Snapdragon S22.** App revision `ed2ffbab` lets the runtime check Turnip on
+  [SCG13 and SM-S9010](s22.md#base-galaxy-s22-with-automatic-ikernel-detection) when Android advertises
+  Vulkan 1.1. The SCG13 session log confirms rendering through Turnip. Host tests cover both app decisions.
+
 - **GPU compatibility.** App revision `e688b1ff` and the automatic runtime profile recognize the reported
   [Galaxy A07](https://github.com/akshaynexus/OneiOS/issues/620) and
   [Galaxy A24](https://github.com/akshaynexus/OneiOS/issues/640) before setup.

@@ -36,6 +36,10 @@ The runtime flags confirmed incompatibilities with `ONEIOS_GPU_UNSUPPORTED` whil
 is still running. Follow [Mali support in #549](https://github.com/akshaynexus/OneiOS/issues/549)
 for these refusals. If a helper is missing or the check times out, investigate that error separately.
 
+On the [Snapdragon S22](s22.md#base-galaxy-s22-with-automatic-ikernel-detection), Android's Vulkan 1.1
+declaration describes the system driver. On SCG13 and SM-S9010 with matching SM8450 hardware the app
+defers to the live Metal check because iKernel can use the bundled Turnip driver.
+
 Check for `reims-vgpu: hardware Metal via Vulkan on`, `gpu-host: hardware Metal ready on @oneios-ikernel-gpu`
 and `ikernel: scanout: first flip committed`. A GPU node or a standalone self-test cannot prove a working
 guest display. On the Galaxy S25 Ultra (`SM-S938B`), a macOS iKernel boot reached the visible desktop; WindowServer
