@@ -27,6 +27,13 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
   - `kernel/unixnu/profiles/os/ipados-27.0.1-24A446/` and `kernel/unixnu/profiles/os/ipados-27.2.1-24B156/`
 - **J820 kernel support:** the `24A446` class layouts, reviewed prelink pairs, stubs, and hosted-driver fixtures are committed under `kernel/prelink/` and `kernel/patches/oneios-hosted/`. The CI workflow verifies a complete `kernel.kc` prelink; [run 48881408087](https://github.com/Abhiranjan0001/OneiOS/actions/runs/48881408087) built the kernel, runtime, and APK successfully.
 
+## macOS on the Tab S9 (owner decision, 2026-12-27)
+
+The tablet moves from iPadOS to macOS on iKernel. This branch carries upstream's macOS fixes (merged 2026-12-27) and
+the Tab S9's landscape macOS layout ([macos-ikernel.md](macos-ikernel.md#galaxy-tab-s9-wi-fi-sm-x710)). Set up
+macOS from the OneiOS app's OneMacOS page, which needs the runtime's `lib/guest-mac/` (Reims graphics, audio, DNS)
+and 65 GB free on `/data` for the restore-image download and the prepared root. Not booted on the tablet yet.
+
 ## Current Tab S9 defaults and known limits
 
 - The Apple ID stack is off by default (owner decision, 2026-12-27). The profile adds `oneios-sapd-inject=0

@@ -698,8 +698,17 @@ pub fn main(config: &Config) -> i32 {
         logi!("ikernel: scanout: {reason}: framebuffers as wide as their pitch");
     }
     start_boot_splash_monitor();
-    // A profile's own PPI (the Tab S9's 274, config.rs) counts as set, as the command line's does.
-    let explicit_ppi = (s.was_set("ikernel-ppi") || s.ppi != options::DEFAULT_PPI).then_some(s.ppi);
+    // Tab S9 macOS: a landscape desktop at the panel's own 2560x1600 (2x HiDPI, 1280x800 points) instead of the
+    // profile's 2048x1280, which is sized for the iPad's portrait guest; ikernel-panel=WxH still picks another size.
+    let x710_macos = is_macos && config.host.is_some_and(|h| h.0.name == "galaxy-tab-s9-wifi") && s.panel.is_none();
+    let (width, height) = x710_macos.then(display::drm_scanout_size).flatten().unwrap_or((width, height));
+    // A profile's own PPI (the Tab S9's 274, config.rs) counts as set, as the command line's does, for iOS. That PPI
+    // is the iPad's: macOS keeps its 2x default unless ikernel-ppi is set.
+    let explicit_ppi = if is_macos {
+        s.was_set("ikernel-ppi").then_some(s.ppi)
+    } else {
+        (s.was_set("ikernel-ppi") || s.ppi != options::DEFAULT_PPI).then_some(s.ppi)
+    };
     let mut plan = guest_display_plan(width, height, hz, config.panel_rotate, guest_os, s.panel, explicit_ppi);
     let panel = plan.panel;
     if is_macos {
@@ -724,7 +733,7 @@ pub fn main(config: &Config) -> i32 {
     let facts = host_read(&config.host_props, &config.host_root).unwrap_or_default();
     let s25_ultra = onebridges::thermal::is_s25_ultra(&facts);
     let model = facts.model;
-    let layout = PanelLayout::new(&model, panel, display::drm_scanout_size(), s.gpu_host().is_some());
+    let layout = PanelLayout::new(&model, panel, display::drm_scanout_size(), s.gpu_host().is_some(), guest_os);
     let panel = layout.guest;
     if layout.turned() {
         logi!(
@@ -1153,9 +1162,15 @@ struct PanelLayout {
     x710: bool,
 }
 impl PanelLayout {
-    fn new(model: &str, configured: Panel, physical: Option<(u32, u32)>, gpu: bool) -> Self {
+    fn new(model: &str, configured: Panel, physical: Option<(u32, u32)>, gpu: bool, guest_os: GuestOs) -> Self {
         let x710 = model == "SM-X710";
-        if gpu && x710 && physical == Some((2560, 1600)) && configured.width > configured.height {
+        // macOS is a landscape desktop: only the iPad's guest turns to portrait.
+        if gpu
+            && x710
+            && guest_os == GuestOs::Ios
+            && physical == Some((2560, 1600))
+            && configured.width > configured.height
+        {
             let scanout = Panel { width: 2560, height: 1600, ..configured };
             let guest = Panel { width: configured.height, height: configured.width, ..configured };
             Self { scanout, guest, x710 }
@@ -1346,7 +1361,7 @@ fn run_children(
         gpu_full_floor,
         balanced_display,
     );
-    if let Some(path) = s.gpu_host().filter(|_| s.native_adreno && layout.x710) {
+    if let Some(path) = s.gpu_host().filter(|_| s.native_adreno && layout.x710 && guest_os == GuestOs::Ios) {
         let socket = format!("@oneios-native-adreno-{}", std::process::id());
         let host_argv = [path.to_owned(), "--native-adreno-socket".into(), socket.clone()];
         match supervisor::spawn(&host_argv, &env, &policy.cfs_only()) {
@@ -1501,18 +1516,22 @@ mod tests {
     fn x710_turns_only_the_guest_frame() {
         let p = Panel { width: 2560, height: 1600, hz: 60 };
         let physical = Some((2560, 1600));
-        let l = PanelLayout::new("SM-X710", p, physical, true);
+        let l = PanelLayout::new("SM-X710", p, physical, true, GuestOs::Ios);
         assert!(l.turned());
         assert_eq!(l.scanout, p);
         assert_eq!(l.guest, Panel { width: 1600, height: 2560, hz: 60 });
         let scaled = Panel { width: 2048, height: 1280, ..p };
-        let l = PanelLayout::new("SM-X710", scaled, physical, true);
+        let l = PanelLayout::new("SM-X710", scaled, physical, true, GuestOs::Ios);
         assert!(l.turned());
         assert_eq!(l.scanout, p);
         assert_eq!(l.guest, Panel { width: 1280, height: 2048, hz: 60 });
-        assert!(!PanelLayout::new("SM-S928B", p, physical, true).turned());
-        assert!(!PanelLayout::new("SM-X710", p, physical, false).turned());
-        assert!(!PanelLayout::new("SM-X710", p, None, true).turned());
+        assert!(!PanelLayout::new("SM-S928B", p, physical, true, GuestOs::Ios).turned());
+        assert!(!PanelLayout::new("SM-X710", p, physical, false, GuestOs::Ios).turned());
+        assert!(!PanelLayout::new("SM-X710", p, None, true, GuestOs::Ios).turned());
+        // macOS keeps its landscape desktop on the X710's landscape panel.
+        let mac = PanelLayout::new("SM-X710", p, physical, true, GuestOs::MacOs);
+        assert!(!mac.turned());
+        assert_eq!(mac.guest, p);
     }
 
     #[test]

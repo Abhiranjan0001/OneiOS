@@ -71,6 +71,22 @@ The tested Galaxy S25 Ultra panel scans in portrait (`1440x3120` @ 120 Hz). For 
   - Override resolution with `ikernel-panel=WxH` (`320..=7680` x `240..=4320`, or `auto`) and density with
     `ikernel-ppi=N` (`120..=1000`).
 
+### Galaxy Tab S9 Wi-Fi (`SM-X710`)
+
+The Tab S9's DRM mode is already landscape (`2560x1600`), so macOS needs no scanout turn. On the
+`galaxy-tab-s9-wifi` profile a macOS session draws at the panel's own `2560x1600` with the macOS 2x default PPI
+(`1280x800` points), not at the profile's `2048x1280` and 274 PPI, which size the iPad's portrait guest. The X710
+layout that turns the iPad guest to portrait (`PanelLayout`, `run.rs`) turns only an iOS guest, and the NativeAdreno
+trial (an iOS Metal plug-in) is not started. The touchscreen keeps the profile's `touch-rotate=270`, which maps the
+portrait-native digitizer onto the landscape desktop. `ikernel-panel=2048x1280` draws 36% fewer pixels if the GPU
+cannot hold 120 Hz at the native size. Expected log line:
+
+```text
+ikernel: guest OS macOS, desktop 2560x1600@416, scanout-turn 0
+```
+
+Host test: `x710_turns_only_the_guest_frame`. Not booted on the tablet yet.
+
 ## 3. Input: Touchscreen Trackpad and USB/Bluetooth Keyboard & Mouse
 
 ### Touchscreen (`ikernel-input=auto|trackpad|touch-mouse`)
