@@ -19,7 +19,7 @@ if [ -z "$missing" ]; then
     echo "check-mac-guest: $(basename "$PKG") has lib/guest-mac with reims-graphics.bundle, iDroidAudio.driver and idroid-dns"
     exit 0
 fi
-msg="$(basename "$PKG") has no macOS guest files (lib/guest-mac:$missing). OneMacOS setup on the phone refuses this runtime. Build them on a Mac (oneios-tool build ikernel gpu --gpu-parts bundle-mac and build ikernel guest --guest-parts audio-mac,dns-mac,mac-input) to ship OneMacOS."
+msg="$(basename "$PKG") is missing OneMacOS files (lib/guest-mac:$missing). On Linux, set MACOS_SDK to a full MacOSX*.sdk or place it under out/macos-sdk/. Rebuild with oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input before packaging."
 echo "::warning title=OneMacOS cannot be set up with this runtime::$msg"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     printf '### OneMacOS\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"

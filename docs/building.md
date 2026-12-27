@@ -668,11 +668,15 @@ checks require both. A partial app bundle or an invalid identity stops packaging
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
 
 With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`, `dns-mac` and `mac-input`.
+On Linux, put the complete SDK directory under `out/macos-sdk/` (for example
+`out/macos-sdk/MacOSX26.5.sdk/`) or set `MACOS_SDK` to that directory. Check for
+`usr/include/stdio.h` and `System/Library/Frameworks/Metal.framework` inside it.
+The two CoreAudio headers in an iPhoneOS-only xtool installation are insufficient.
+Keep the SDK outside Git and release assets. `oneios-tool release` cross-compiles the guest locally.
 To build the macOS files alone, run
 `oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input`.
 The Linux cross-build signs both Reims slices with the same Info.plist and resource envelope as it stages.
-For a host without the SDK, dispatch **Build OneMacOS guest** on the release revision in GitHub Actions.
-Verify that run's commit and extract its `ci-ikernel-guest-mac` artifact into
+For a host without the SDK, extract the matching `ci-ikernel-guest-mac` artifact into
 `out/ikernel/guest-mac/`. If using `IKERNEL_DIR`, put the files in its `guest-mac/` or `lib/guest-mac/`.
 Runtime staging validates them and keeps them separate from iOS in `lib/guest-mac/`.
 Local iOS-only builds can omit them. Publishing a runtime requires graphics, audio and DNS for
