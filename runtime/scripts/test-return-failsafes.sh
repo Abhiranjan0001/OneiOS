@@ -1,8 +1,8 @@
 #!/bin/sh
-# Exercise oneios_switch.sh and oneios_return.sh against a private fake phone root for three
+# Exercise oneios_switch.sh and oneios_return.sh against a private fake phone root for
 # takeover return failsafe fixes:
 #   1. Android 16/17 audioserver return deadlock (#534, #510, #524)
-#   2. MediaTek / non-hardcoded display composer discovery and start/restart (#486, #514, #507, #505)
+#   2. Display composer discovery and start/restart (#486, #514, #507, #505), HIDL registration (#625, #628)
 #   3. Android 14 shmem_enabled sysfs write via shell builtin echo + readback (#503)
 set -eu
 
@@ -87,6 +87,7 @@ exit 0
 FAKE_SYNC
     cat > "$FIXTURE/bin/timeout" <<'FAKE_TIMEOUT'
 #!/bin/sh
+[ "$2" != lshal ] || echo "$*" >> "$ONEIOS_TEST_ROOT/state/lshal.log"
 shift
 exec "$@"
 FAKE_TIMEOUT
@@ -258,6 +259,33 @@ PROPS
     cp "$FIXTURE/state/props" "$BASE/props"
 }
 
+# Android 17 S23/S23 Ultra DRM takeover stops both services. The unrelated
+# HALs queried by 'lshal list -i' can time out even with a live composer.
+hidl_fixture() {
+    new_fixture
+    echo '<manifest><hal format="hidl"><name>android.hardware.graphics.composer</name></hal></manifest>' \
+        > "$FIXTURE/vendor/etc/vintf/manifest.xml"
+    echo vendor.qti.hardware.display.composer > "$BASE/composer"
+    ONEIOS_TEST_ROOT="$FIXTURE" "$FIXTURE/bin/setprop" ctl.stop vendor.qti.hardware.display.composer
+    rm -f "$FIXTURE/state/pid.surfaceflinger" "$FIXTURE/state/svc.android.hardware.graphics.composer3.IComposer/default"
+    cat > "$FIXTURE/bin/lshal" <<'FAKE_LSHAL'
+#!/bin/sh
+t=$ONEIOS_TEST_ROOT/state
+case "$*" in
+    'wait android.hardware.graphics.composer@2.1::IComposer/default')
+        [ "$(getprop init.svc.vendor.qti.hardware.display.composer)" = running ] || exit 128
+        [ ! -e "$t/composer_crash" ] || setprop ctl.stop vendor.qti.hardware.display.composer
+        exit "$(cat "$t/wait_status")" ;;
+    'list -i -S --types=b --neat')
+        [ -f "$t/binderized" ] || exit 124
+        cat "$t/binderized" ;;
+    *) exit 124 ;;
+esac
+FAKE_LSHAL
+    chmod 700 "$FIXTURE/bin/lshal"
+    echo "$1" > "$FIXTURE/state/wait_status"
+}
+
 run_return() {
     if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_SH="$TEST_SH" "$TEST_SH" "$RETURN" manual 2>&1); then
         return 0
@@ -273,6 +301,7 @@ run_return || { printf '%s\n' "$OUTPUT" >&2; fail "1a: S24 Ultra fast path retur
 contains "Gate B: display, audio and One UI's services up"
 contains "shmem_enabled back: never"
 contains "One UI restored in place"
+[ ! -e "$FIXTURE/state/lshal.log" ] || fail "1a: the AIDL path must not use lshal"
 grep -qx 'ctl.restart vendor.qti.hardware.display.composer' "$FIXTURE/state/setprop.log" ||
     fail "1a: expected ctl.restart on running S24 Ultra composer"
 grep -qx 'ctl.restart audioserver' "$FIXTURE/state/setprop.log" ||
@@ -431,6 +460,63 @@ grep -qx 'ctl.start vendor.custom_disp_hal' "$FIXTURE/state/setprop.log" ||
 contains "One UI restored in place"
 cleanup
 echo "return-failsafes test: pass (2c: custom composer discovered via /vendor/etc/init/*.rc fallback)"
+
+# --- Test 2d: a responsive composer passes even when a global HAL scan would time out. ---
+hidl_fixture 0
+run_return || { printf '%s\n' "$OUTPUT" >&2; fail "2d: HIDL wait failed"; }
+[ "$(cat "$FIXTURE/state/lshal.log")" = '10 lshal wait android.hardware.graphics.composer@2.1::IComposer/default' ] ||
+    fail "2d: expected one bounded lookup of SurfaceFlinger's HIDL interface"
+contains "display: composer vendor.qti.hardware.display.composer restarted (was stopped)"
+contains "One UI restored in place"
+cleanup
+echo "return-failsafes test: pass (2d: S23 HIDL composer restored without listing unrelated HALs)"
+
+# --- Test 2e: a tool without wait can still prove live registration. ---
+hidl_fixture 1
+echo 'android.hardware.graphics.composer@2.4::IComposer/default   alive' > "$FIXTURE/state/binderized"
+run_return || { printf '%s\n' "$OUTPUT" >&2; fail "2e: failed to find live binderized composer"; }
+[ "$(grep -c '^5 lshal list ' "$FIXTURE/state/lshal.log")" = 1 ] || fail "2e: expected one bounded fallback"
+contains "One UI restored in place"
+cleanup
+echo "return-failsafes test: pass (2e: live HIDL 2.4 binderized fallback)"
+
+# --- Test 2f: a declaration, a dead registration, and a different instance cannot start One UI. ---
+hidl_fixture 128
+cat > "$FIXTURE/state/binderized" <<'HALS'
+android.hardware.graphics.composer@2.1::IComposer/default declared
+android.hardware.graphics.composer@2.4::IComposer/default non-responsive
+android.hardware.graphics.composer@2.4::IComposer/default2 alive
+HALS
+if run_return; then fail "2f: HIDL without a live default composer passed"; fi
+contains "FAILSAFE: the display composer (HIDL) did not come back"
+grep -qx 'sys.powerctl reboot,oneios-inplace-failsafe' "$FIXTURE/state/setprop.log" ||
+    fail "2f: expected failsafe reboot"
+if grep -Eq '^ctl\.(re)?start (surfaceflinger|zygote)$' "$FIXTURE/state/setprop.log"; then
+    fail "2f: started Android without a live composer"
+fi
+cleanup
+echo "return-failsafes test: pass (2f: HIDL needs a live default composer)"
+
+hidl_fixture 0
+touch "$FIXTURE/state/composer_crash"
+if run_return; then fail "2g: HIDL composer stopped during registration check"; fi
+contains "FAILSAFE: the display composer (HIDL) did not come back"
+cleanup
+echo "return-failsafes test: pass (2g: HIDL composer must still be running)"
+
+hidl_fixture 0
+rm -f "$FIXTURE/state/svc.SurfaceFlinger"
+if run_return; then fail "2h: accepted an unregistered SurfaceFlinger"; fi
+contains "FAILSAFE: One UI's surfaceflinger did not register"
+cleanup
+echo "return-failsafes test: pass (2h: HIDL wait still requires live SurfaceFlinger)"
+
+hidl_fixture 124
+if run_return; then fail "2i: both HIDL checks timed out"; fi
+contains "FAILSAFE: the display composer (HIDL) did not come back"
+[ "$(wc -l < "$FIXTURE/state/lshal.log")" -eq 2 ] || fail "2i: repeated a timed-out lookup"
+cleanup
+echo "return-failsafes test: pass (2i: HIDL timeouts remain bounded and fail safe)"
 
 # --- Test 3a: shmem_enabled restore uses shell builtin echo (never external printf) and verifies readback (#503) ---
 new_fixture

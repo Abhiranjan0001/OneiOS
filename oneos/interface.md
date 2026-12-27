@@ -495,8 +495,9 @@ integrity and the return safeguards before launch and uses the Gunyah stage inst
    /data/local/tmp/oneios/session/wifi.state`: it puts wlan0's GRO and `disable_ipv6` back and removes the file.
    Without it nothing breaks (`docs/hardware.md` section 3, "Return": IPv6 off is how One UI's framework itself
    leaves wlan0 between networks, GRO off only costs receive speed); a clean stop of xnuhost does it itself.
-3. Checks that nothing of the session is left and One UI's vold, keystore2, surfaceflinger and SELinux mode
-   are as they were at the switch, on the same boot. Then starts One UI's zygote in place.
+3. Checks that nothing of the session is left and One UI's vold, keystore2, servicemanager and SELinux mode
+   are as they were at the switch, on the same boot. Restarts the display and other services before starting
+   One UI's zygote in place.
    - **shmem THP restore (2026-12-24, host-tested only, not phone-booted):** `shmem_restore` writes the saved
      bare mode to `/sys/kernel/mm/transparent_hugepage/shmem_enabled` with the shell builtin `echo` (one
      `write()` syscall rather than Toybox `printf`'s two writes that triggered `EINVAL` on the trailing
@@ -508,6 +509,14 @@ integrity and the return safeguards before launch and uses the Gunyah stage inst
      `hwcomposer-3-0`, `composer-hal-3-0`, `composer-3-0`), `control/base/props` and live `getprop` matching
      `running|stopped|restarting`, and a `/vendor/etc/init/*.rc` fallback for `android.hardware.graphics.composer`
      (#486, #514, #507, #505), using `ctl.start` when stopped and `ctl.restart` when running.
+   - **HIDL composer registration (2026-12-27, host-tested, not booted).** After init reports a successful
+     start or restart, Gate B gives [`lshal wait`](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/cmds/lshal/WaitCommand.cpp)
+     10 seconds to retrieve `android.hardware.graphics.composer@2.1::IComposer/default`, the base interface
+     [Android 17 SurfaceFlinger requests](https://android.googlesource.com/platform/frameworks/native/+/android-17.0.0_r1/services/surfaceflinger/DisplayHardware/HidlComposerHal.cpp).
+     If that fails, one five-second `lshal list -i -S --types=b --neat` fallback accepts only an exact HIDL 2.x
+     default composer with status `alive`. The init service must still be running. AIDL composer checks stay
+     unchanged. Both paths require a new SurfaceFlinger process and a registered `SurfaceFlinger` service.
+     See the [Galaxy S23 return reports](../docs/s23.md#return-to-one-ui-on-android-17).
    - **`audioserver` restart and Gate C deferral (2026-12-24, host-tested only, not phone-booted):** Gate B
      records the old `audioserver` PID, uses `ctl.restart audioserver` when running (or `ctl.start` when
      stopped) so vendor HAL `onrestart` hooks run, and verifies `init.svc.audioserver=running` with a fresh PID
