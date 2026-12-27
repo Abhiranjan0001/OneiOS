@@ -11,6 +11,8 @@ record without changing scan or association state.
 When a directed probe arrives during a wildcard scan, the worker retains the
 latest requested network until it has probed it. It releases the command queue
 lock during radio I/O and discards requests from before power-off.
+The guest accepts inline and list forms of Apple80211 scan request 10.
+The existing control packet carries one target alongside the wildcard probe.
 
 The crate `onebridges` (Rust, in the runtime's workspace `runtime/Cargo.toml`; `runtime/RUST.md`). What each device
 is, on the phone and for iOS: `docs/hardware.md`. The kernel side (C, built into the hosted kernel): `drivers/`. The

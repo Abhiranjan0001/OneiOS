@@ -64,19 +64,43 @@ delivery, including a no-senders notification and the receive port's context.
 
 ## Wi-Fi scan generations
 
+On 24B156 and 24C69, IO80211 sends both `SSID_STR` and `SCAN_SSID_LIST`
+through `SCAN_REQ` (10). In the 5,528-byte v1 request the inline length is
+at byte 16. When it is zero, the count at byte 4,884 covers up to ten
+56-byte rows starting at byte 4,888. Each row carries a version, a byte
+length, a 32-byte name field and 16 bytes of security metadata. The native
+control accepts one directed probe alongside the wildcard. The guest sends
+the inline name or the first usable list name, preserving its bytes. This
+prevents reuse of a wildcard scan that never looked for the target. A short
+SSID hash and the separate request 86 remain wildcard scans.
+
 [First scan delivery](https://github.com/tiann/iDroid/commit/ea2d3cec) uses
 xnuhost's per-subscriber `SCAN_DONE`, sent on real and reused completions.
 `CURRENT_NETWORK` already has its own radio record. Each of up to eight active
 Apple80211 readers pins one complete list until its own final `EIO`. A second
-reader cannot replace a list in progress. Observing a radio power-off through
-either a local request or another client's state clears the list and cursors.
+reader cannot replace a list in progress. A Control Center disconnect keeps
+the list and cursors. Observing a radio power-off through a local request
+or another client's state clears them.
 A changed power-cycle counter at offset 100 in `GET_STATE` also invalidates
 the scan view when the radio turned off and back on between state reads.
-A Control Center disconnect keeps them. Pages from different generations
-are discarded and retried once. `cargo test --locked -- wifi::tests` checks
-interleaved cursors, an empty cache, a rollover during paging, and a second
-rollover. From `runtime`, run `cargo test --locked -p xnuhost --lib -- net_uplink::`
+If `SCAN_RESULT` is the first read after another process powers on, the
+guest rechecks a cached off state before returning `EIO`. The remaining
+records share the powered snapshot. Pages from different generations
+are discarded and retried once.
+
+From `runtime/ikernel`, `cargo test --locked -- wifi::tests` checks
+interleaved cursors, an empty cache, two rollovers during paging and
+another client powering on. The BSD ioctl replay sends a wildcard scan,
+GET 29, a directed scan for a 5 GHz WPA2 candidate and a 656-byte
+association to a simulated control.
+From `runtime`, run `cargo test --locked -p xnuhost --lib -- net_uplink::`
 for host scan completion and event socket fan-out.
+
+The S24 Ultra reports for [#643](https://github.com/akshaynexus/OneiOS/issues/643),
+[#645](https://github.com/akshaynexus/OneiOS/issues/645) and
+[#646](https://github.com/akshaynexus/OneiOS/issues/646) show scan delivery
+without a JOIN. They do not identify the requested scan fields or why
+`wifid` stopped. These fixes are host-tested only.
 
 ## Thread policy test
 

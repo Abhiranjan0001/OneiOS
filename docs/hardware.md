@@ -298,6 +298,12 @@ The host regression covers both races. The reports do not record the target
 of each probe, so this is still unverified on the S24 Ultra. Look for
 `first JOIN request`, `join done: associated` and `DHCP lease` in sequence.
 
+On both builds, [the guest scan reader](../runtime/ikernel/PORTING.md#wi-fi-scan-generations)
+now forwards the first usable SSID in a request 10 list when the inline name
+is empty. After another client turns Wi-Fi on, the reader checks a cached
+off state again before ending the scan. The host replay reaches a simulated
+5 GHz WPA2 join. The original captures do not show the requested SSID fields.
+
 A host test found a scan mismatch with two WPA2 networks whose 32-byte names
 differed by one non-UTF-8 byte. Converting the names to text made them identical
 and the bridge could no longer match the selected network. The native bridge now
