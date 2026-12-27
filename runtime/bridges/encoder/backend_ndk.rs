@@ -1827,6 +1827,7 @@ mod tests {
                 max_bframes: Some(0),
                 bt709_sdr: true,
                 operating_rate: Some(30),
+                fractional_gop: None,
             }
         );
         // Default bitrate mode also selects CBR for the display profile, and explicit bitrates stay bounded.

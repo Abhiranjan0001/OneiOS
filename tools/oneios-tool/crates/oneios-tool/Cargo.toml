@@ -44,7 +44,6 @@ rand_core = { version = "0.6.4", features = ["getrandom"] }
 # and unpack the verified .tar.zst payloads directly.
 ureq = "2"
 tar = { version = "0.4", default-features = false }
-ruzstd.workspace = true
 
 # `build gunyah adt` edits the Apple device tree with the XNU loader's codec. The loader's base crate (xh-core) builds
 # for Linux and Android only, so the command is there only (the Gunyah build needs Linux anyway: the DDK container).
