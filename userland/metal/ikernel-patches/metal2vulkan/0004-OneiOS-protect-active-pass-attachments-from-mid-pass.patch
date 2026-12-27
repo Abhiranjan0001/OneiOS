@@ -194,7 +194,7 @@ index e814b6698fe6ca74347f11c642e630fcc485e18d..dafa55740d263d2caf11428e6bf27ecc
 +        OverCopy {
 +            draw_rows: false,
 +            image: vk::Image::from_raw(image),
-+            home: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
 +            into_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
 +            back_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
 +            aspects: vk::ImageAspectFlags::COLOR,

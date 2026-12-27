@@ -10,7 +10,7 @@
 //!   camctl [options] helper PATH              the same through the helper process (PATH = oneios-camera), the
 //!                                             way xnuhost uses it: socket, ring descriptor, frame notes
 //! options:
-//!   --backend auto|ndk|hal|test   auto: ndk while system_server runs, else hal
+//!   --backend auto|ndk|hal|hidl|test   auto: ndk while system_server runs, else hal
 //!   --camera WHICH                wide (default), front, ultrawide, tele3, tele5, id:<camera id>, or a list index
 //!   --size WxH                    default 1280x720 (at most 4096x2160)
 //!   --fps N                       default 30
@@ -219,6 +219,10 @@ struct Stats {
     last_ns: u64,
     first_wall: f64,
     last_wall: f64,
+    /// Sensor shutter to this reader's wake-up, in nanoseconds (frames that read as later than now are skipped).
+    delay_sum_ns: u64,
+    delay_max_ns: u64,
+    delay_n: u64,
 }
 
 impl Stats {
@@ -230,6 +234,12 @@ impl Stats {
             self.missed += f.sequence - self.last_seq - 1;
         }
         (self.last_seq, self.last_ns, self.last_wall) = (f.sequence, f.timestamp_ns, wall);
+        let delay = crate::util::boottime_ns().saturating_sub(f.timestamp_ns);
+        if f.timestamp_ns != 0 && delay < 2_000_000_000 {
+            self.delay_sum_ns += delay;
+            self.delay_max_ns = self.delay_max_ns.max(delay);
+            self.delay_n += 1;
+        }
         self.frames += 1;
     }
 }
@@ -258,6 +268,14 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
         line += &format!(", {:.2} read (wall clock)", (s.frames - 1) as f64 / wall);
     }
     println!("{line}");
+    if s.delay_n > 0 {
+        println!(
+            "latency: {:.1} ms from the sensor's shutter to the reader on average, {:.1} ms at worst ({} frames)",
+            s.delay_sum_ns as f64 / s.delay_n as f64 / 1e6,
+            s.delay_max_ns as f64 / 1e6,
+            s.delay_n
+        );
+    }
     let (w, h, stride) = (f.width as usize, f.height as usize, f.stride as usize);
     let sum: u64 = (0..h).map(|row| nv12[row * stride..][..w].iter().map(|&v| u64::from(v)).sum::<u64>()).sum();
     println!(
@@ -288,6 +306,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
 
 const USAGE: &str = "usage: camctl [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
+#[derive(Clone)]
 struct Options {
     backend: String,
     which: String,

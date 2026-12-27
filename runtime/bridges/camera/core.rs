@@ -106,6 +106,8 @@ pub fn backend_by_name(name: Option<&str>) -> Option<Box<dyn Backend>> {
         "ndk" => Some(Box::new(crate::backend_ndk::NdkBackend::default())),
         #[cfg(target_os = "android")]
         "hal" => Some(Box::new(crate::backend_hal::HalBackend::default())),
+        // The provider over HIDL, for vendor images without the AIDL one.
+        "hidl" => Some(Box::new(crate::backend_hidl::HidlBackend::default())),
         _ => None,
     }
 }
@@ -323,7 +325,14 @@ impl Backend for FallbackBackend {
 
 #[cfg(target_os = "android")]
 fn auto_backend() -> Box<dyn Backend> {
-    auto_with_hal(Box::new(crate::backend_hal::HalBackend::default()))
+    auto_with_hal(hal_then_hidl(crate::backend_hal::HalBackend::default()))
+}
+
+/// The provider HAL: the AIDL `ICameraProvider`, else (a HIDL-only vendor image such as the Galaxy S22 Ultra's)
+/// the HIDL one.
+#[cfg(target_os = "android")]
+fn hal_then_hidl(aidl: crate::backend_hal::HalBackend) -> Box<dyn Backend> {
+    Box::new(FallbackBackend::new(Box::new(aidl), Box::new(crate::backend_hidl::HidlBackend::default())))
 }
 
 #[cfg(target_os = "android")]
@@ -362,9 +371,12 @@ fn enumerate(backend: &mut dyn Backend) -> Result<Vec<CamInfo>, i32> {
 pub(crate) fn inventory(name: &str) -> Result<Vec<CamInfo>, i32> {
     let mut backend: Box<dyn Backend> = match name {
         #[cfg(target_os = "android")]
-        "auto" => auto_with_hal(Box::new(crate::backend_hal::HalBackend::default().for_inventory())),
+        "auto" => auto_with_hal(hal_then_hidl(crate::backend_hal::HalBackend::default().for_inventory())),
         #[cfg(target_os = "android")]
-        "hal" => Box::new(crate::backend_hal::HalBackend::default().for_inventory()),
+        // The provider HAL, AIDL first and, on a HIDL-only vendor image (Galaxy S22 Ultra), the HIDL provider: `sync-v54`
+        // enumerates with `--backend hal` and must not need the AIDL service.
+        "hal" => hal_then_hidl(crate::backend_hal::HalBackend::default().for_inventory()),
+        "hidl" => Box::new(crate::backend_hidl::HidlBackend::default()),
         // A host's default backend is synthetic. Require explicit opt-in for test records.
         "test" | "ndk" => backend_by_name(Some(name)).ok_or(libc::ENODEV)?,
         _ => return Err(libc::ENODEV),
@@ -391,6 +403,17 @@ fn process_running(expected: &[u8]) -> bool {
         let Ok(cmdline) = std::fs::read(e.path().join("cmdline")) else { return false };
         process_cmdline_matches(&cmdline, expected)
     })
+}
+
+/// What the `permission_checker` stub answers for a transaction of `IPermissionChecker` (AIDL order: checkPermission = 1,
+/// finishDataDelivery = 2, checkOp = 3): `Some(true)` an int result follows the status header, `Some(false)` the status
+/// header only, `None` an unknown transaction. Every question is answered "granted" (PERMISSION_GRANTED = 0).
+pub fn permission_stub_reply(code: u32) -> Option<bool> {
+    match code {
+        1 | 3 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether One UI's framework runs: a process whose first argument is "system_server" (`cam_system_server_running`).
@@ -1681,5 +1704,19 @@ mod tests {
         assert!(process_cmdline_matches(b"cameraserver\0", b"cameraserver"));
         assert!(!process_cmdline_matches(b"/system/bin/cameraserver2\0", b"cameraserver"));
         assert!(!process_cmdline_matches(b"", b"cameraserver"));
+    }
+}
+
+#[cfg(test)]
+mod permission_stub_tests {
+    use super::permission_stub_reply;
+
+    #[test]
+    fn permission_stub_answers_the_three_checker_calls_and_nothing_else() {
+        assert_eq!(permission_stub_reply(1), Some(true)); // checkPermission: status + int
+        assert_eq!(permission_stub_reply(3), Some(true)); // checkOp: status + int
+        assert_eq!(permission_stub_reply(2), Some(false)); // finishDataDelivery: void
+        assert_eq!(permission_stub_reply(0), None);
+        assert_eq!(permission_stub_reply(4), None);
     }
 }

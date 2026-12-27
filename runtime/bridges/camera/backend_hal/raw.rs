@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
+// Only the Android back ends use this; the host build compiles it for the tests' sake.
+#![cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 //! Camera3 RAW_SENSOR calibration for the guest's RAW1 Bayer processor.
 //! Android NDK NdkCameraMetadataTags.h (SENSOR, SENSOR_INFO, COLOR_CORRECTION).
 use super::{patch_camera_metadata, quality, MetaOverride};
 use crate::meta::{find, CamInfo, Entry, CAM_META_BYTE, CAM_META_FLOAT, CAM_META_INT32, CAM_META_RATIONAL};
 use crate::proto::OC_RAW_HEADER_BYTES;
 
-pub(super) const RAW16: i32 = 0x20;
+pub(crate) const RAW16: i32 = 0x20;
 const CAPABILITY_RAW: u8 = 3;
 const CFA: u32 = 0xf0002;
 const WHITE: u32 = 0xf0007;
@@ -39,7 +41,7 @@ fn d65(forward: [f32; 9]) -> [f32; 9] {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Calibration {
+pub(crate) struct Calibration {
     cfa: u8,
     white: u32,
     black: [u32; 4],
@@ -47,7 +49,7 @@ pub(super) struct Calibration {
 }
 
 impl Calibration {
-    pub(super) fn parse(meta: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(meta: &[u8]) -> Option<Self> {
         let cfa = field(meta, CFA, CAM_META_BYTE, 1)?.data[0];
         let white = field(meta, WHITE, CAM_META_INT32, 1)?.i32_at(0) as u32;
         let pattern = field(meta, BLACK, CAM_META_INT32, 4)?;
@@ -59,7 +61,7 @@ impl Calibration {
     }
 }
 
-pub(super) fn eligible(camera: &CamInfo, size: (i32, i32)) -> bool {
+pub(crate) fn eligible(camera: &CamInfo, size: (i32, i32)) -> bool {
     size == (camera.pixel_w, camera.pixel_h)
         && camera.modes.capabilities.contains(&CAPABILITY_RAW)
         && camera.modes.outputs.contains(&(RAW16, size.0, size.1))
@@ -68,7 +70,7 @@ pub(super) fn eligible(camera: &CamInfo, size: (i32, i32)) -> bool {
 /// RAW_SENSOR bypasses the processed-output pipeline. Disable optional ISP
 /// passes only when the device advertises OFF. Tonemap mode zero is a custom
 /// curve, not an OFF switch. Never replace the provider's 3A settings.
-pub(super) fn unprocessed(base: &[u8], camera: &CamInfo, parent: Option<&CamInfo>) -> Option<Vec<u8>> {
+pub(crate) fn unprocessed(base: &[u8], camera: &CamInfo, parent: Option<&CamInfo>) -> Option<Vec<u8>> {
     let allowed = |c: &CamInfo, key| {
         let m = &c.modes;
         let modes = match key {
@@ -124,18 +126,18 @@ impl Reading {
     }
 }
 
-pub(super) struct Sensor {
+pub(crate) struct Sensor {
     calibration: Calibration,
     // Keep recent per-frame values for delayed buffers and partial results.
     readings: [Option<(u32, Reading)>; 32],
 }
 
 impl Sensor {
-    pub(super) fn new(calibration: Calibration) -> Self {
+    pub(crate) fn new(calibration: Calibration) -> Self {
         Self { calibration, readings: [None; 32] }
     }
 
-    pub(super) fn update(&mut self, frame: u32, meta: &[u8]) {
+    pub(crate) fn update(&mut self, frame: u32, meta: &[u8]) {
         let index = frame as usize % self.readings.len();
         let entry = &mut self.readings[index];
         if entry.is_some_and(|(n, _)| n > frame) {
@@ -149,7 +151,7 @@ impl Sensor {
         }
     }
 
-    pub(super) fn header(&self, frame: u32, zoom: f32) -> [u8; OC_RAW_HEADER_BYTES] {
+    pub(crate) fn header(&self, frame: u32, zoom: f32) -> [u8; OC_RAW_HEADER_BYTES] {
         let c = self.calibration;
         let mut r = Reading::default();
         for n in (frame.saturating_sub(self.readings.len() as u32 - 1)..=frame).rev() {

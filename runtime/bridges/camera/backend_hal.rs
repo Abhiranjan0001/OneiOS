@@ -1125,10 +1125,9 @@ pub fn discover_provider_instances(root: &str, env_override: Option<&str>) -> Ve
 
 // ---- Camera2 capture-request metadata tags (verified against Android NDK 28 NdkCameraMetadataTags.h) ------------
 #[cfg(any(target_os = "android", test))]
-mod fmq;
+pub(crate) mod fmq;
 pub mod quality;
-#[cfg(any(target_os = "android", test))]
-mod raw;
+pub(crate) mod raw;
 pub const TAG_CONTROL_AE_EXPOSURE_COMPENSATION: u32 = 0x0001_0001; // int32
 pub const TAG_CONTROL_AE_LOCK: u32 = 0x0001_0002; // byte (0=OFF, 1=ON)
 pub const TAG_CONTROL_AE_MODE: u32 = 0x0001_0003; // byte (0=OFF, 1=ON, 2=ON_AUTO_FLASH, 3=ON_ALWAYS_FLASH)
@@ -1143,6 +1142,9 @@ pub const TAG_CONTROL_MODE: u32 = 0x0001_000f; // byte (0=OFF, 1=AUTO, 2=USE_SCE
 pub const TAG_CONTROL_AE_STATE: u32 = 0x0001_001f; // byte
 pub const TAG_CONTROL_AF_STATE: u32 = 0x0001_0020; // byte
 pub const TAG_CONTROL_ZOOM_RATIO: u32 = 0x0001_002f; // float
+/// `ANDROID_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID`: the physical lens a logical camera's frame came from (a NUL-ended
+/// byte string such as "2").
+pub const TAG_LOGICAL_ACTIVE_PHYSICAL_ID: u32 = 0x001a_0001;
 pub const TAG_FLASH_MODE: u32 = 0x0004_0002; // byte (0=OFF, 1=SINGLE, 2=TORCH)
 pub const TAG_LENS_FOCUS_DISTANCE: u32 = 0x0008_0003; // float (diopters)
 pub const TAG_LENS_STATE: u32 = 0x0008_0009; // byte (0=STATIONARY, 1=MOVING)
@@ -1673,7 +1675,7 @@ fn still_fps_range(ranges: &[(i32, i32)]) -> Option<(i32, i32)> {
 /// Camera3 reuses the preceding settings for an empty request. Always pair a shutter request
 /// with an explicit preview restore, preserving the selected lens, exposure and focus.
 #[cfg(any(target_os = "android", test))]
-fn still_and_restore(
+pub(crate) fn still_and_restore(
     preview_base: &[u8],
     still_base: &[u8],
     preview: crate::msg::ControlState,
@@ -1716,6 +1718,8 @@ pub struct ResultAe {
     pub exposure_ns: i64,
     pub iso: i32,
     pub zoom_ratio: f32,
+    /// The physical lens the HAL says made the latest frame of a logical camera (its numeric id), when it says.
+    pub active_physical: Option<u32>,
     pub ae_state: u8,
     pub af_state: u8,
     /// Partial results can deliver AF and AE separately. A new timestamp
@@ -1737,6 +1741,7 @@ impl ResultAe {
             exposure_ns: 0,
             iso: 0,
             zoom_ratio: 0.0,
+            active_physical: None,
             ae_state: 0,
             af_state: 0,
             ae_state_frame: None,
@@ -1773,7 +1778,12 @@ impl ResultAe {
     }
 
     #[cfg(any(target_os = "android", test))]
-    fn capture_locks(&mut self, live: &Self, prev: &crate::msg::ControlState, next: &crate::msg::ControlState) {
+    pub(crate) fn capture_locks(
+        &mut self,
+        live: &Self,
+        prev: &crate::msg::ControlState,
+        next: &crate::msg::ControlState,
+    ) {
         if next.af_mode == Some(0) && prev.af_mode != Some(0) {
             self.focus_distance = live.focus_distance;
         }
@@ -1786,7 +1796,7 @@ impl ResultAe {
     /// A lens switch can replay a lock while the first results are still in
     /// flight. Only fill missing fields. Later samples must never move a lock.
     #[cfg(any(target_os = "android", test))]
-    fn complete_locks(&mut self, live: &Self, controls: crate::msg::ControlState) -> bool {
+    pub(crate) fn complete_locks(&mut self, live: &Self, controls: crate::msg::ControlState) -> bool {
         let mut changed = false;
         if controls.af_mode == Some(0)
             && controls.manual_focus.is_none()
@@ -1818,7 +1828,7 @@ impl ResultAe {
     /// Keep these defaults separate from guest controls so clearing ISO or duration
     /// can still restore auto exposure.
     #[cfg(any(target_os = "android", test))]
-    fn manual_defaults(&self, mut controls: crate::msg::ControlState) -> crate::msg::ControlState {
+    pub(crate) fn manual_defaults(&self, mut controls: crate::msg::ControlState) -> crate::msg::ControlState {
         if controls.af_mode == Some(0) && controls.manual_focus.is_none() {
             controls.manual_focus = self.focus_distance.map(crate::msg::ManualFocus::Distance);
             if controls.manual_focus.is_none() {
@@ -1871,6 +1881,21 @@ impl ResultAe {
                 if z.is_finite() && z > 0.0 {
                     self.zoom_ratio = z;
                     self.frame = frame;
+                }
+            }
+        }
+        if let Ok(e) = find(meta, TAG_LOGICAL_ACTIVE_PHYSICAL_ID) {
+            if e.ty == CAM_META_BYTE && e.count >= 1 {
+                let digits: Vec<u8> = e.data.iter().copied().take_while(|b| b.is_ascii_digit()).collect();
+                let id = std::str::from_utf8(&digits).ok().and_then(|t| t.parse::<u32>().ok());
+                if id.is_some() && id != self.active_physical {
+                    crate::cam_log!(
+                        "active physical lens {} -> {} at zoom ratio {:.3} (frame {frame})",
+                        self.active_physical.map_or_else(|| "none".to_string(), |v| v.to_string()),
+                        id.unwrap_or(0),
+                        self.zoom_ratio
+                    );
+                    self.active_physical = id;
                 }
             }
         }
@@ -1945,6 +1970,20 @@ pub struct StillPlan {
 impl StillPlan {
     pub const fn new() -> Self {
         Self { asks: std::collections::VecDeque::new(), armed: None, inflight: Vec::new(), metering_from: 0 }
+    }
+
+    /// Whether a shutter press is waiting.
+    pub fn pending(&self) -> bool {
+        !self.asks.is_empty()
+    }
+
+    /// The first request that can reflect the current control settings.
+    pub fn meter_from(&mut self, frame: u32) {
+        self.metering_from = frame;
+    }
+
+    pub fn metered_from(&self) -> u32 {
+        self.metering_from
     }
 
     /// Enqueues a still request `(bias_milli, tag)`, keeping at most [`STILL_ASKS_MAX`] pending asks.
@@ -2081,7 +2120,7 @@ pub fn sensor_stand_in_main(_watch: i32) -> i32 {
 }
 
 #[cfg(target_os = "android")]
-mod ffi;
+pub(crate) mod ffi;
 
 #[cfg(test)]
 pub(crate) mod tests {

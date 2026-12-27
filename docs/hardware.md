@@ -514,7 +514,8 @@ for the separate delay when routing Safari media.
   its replies to `ksu` are refused. Not used.
 - On the [Galaxy S23 FE SM-S711B](https://github.com/akshaynexus/OneiOS/issues/641), scanning succeeded but
   the AIDL service lookup returned ENOENT four times. Join sessions now try the vendor HIDL station in
-  that case. The fallback supports open and WPA/WPA2 personal networks. SAE and OWE require AIDL.
+  that case. The fallback supports open and WPA/WPA2 personal networks. SAE and OWE require newer setters than HIDL 1.0.
+  The [Snapdragon S22 Ultra](s22-ultra.md) uses HIDL 1.4 callbacks and can use a HIDL camera provider when AIDL is absent.
   Host tests cover parcel decoding and security selection. Check `vendor HIDL station ready`,
   `completed: joined`, a DHCP lease and Android connectivity after return on the phone.
 - The supplicant's **AIDL service answers root**, and so does nl80211 (both run with our own client on 2026-11-12,

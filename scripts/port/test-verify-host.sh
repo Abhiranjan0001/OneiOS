@@ -74,6 +74,12 @@ phone SM-S906U1 g0q SM8450 taro kgsl;      expect 0 "profile ok (s22-plus)" "the
 phone SM-S906B g0s s5e9925 s5e9925 kgsl;  expect 2 "expected SM8450" "the Exynos Galaxy S22+ is refused"
 phone SM-S906U1 g1q SM8450 taro kgsl;      expect 2 "device=g1q (expected g0q)" "an S22+ model with another codename is refused"
 phone SM-S906U1 g0q SM8550 taro kgsl;      expect 2 "soc=SM8550 (expected SM8450)" "an S22+ model on an SM8550 is refused"
+# The Galaxy S22 Ultra (docs/s22-ultra.md): SM-S908, b0q, SM8450, taro; measured SM-S908U1.
+phone SM-S908U1 b0q SM8450 taro kgsl;      expect 0 "profile ok (s22-ultra)" "the Galaxy S22 Ultra (SM-S908U1) passes"
+phone SM-S908U b0q SM8450 taro kgsl;       expect 0 "profile ok (s22-ultra)" "the Galaxy S22 Ultra (SM-S908U) passes"
+phone SM-S908B b0s s5e9925 s5e9925 kgsl;  expect 2 "expected SM8450" "the Exynos Galaxy S22 Ultra is refused"
+phone SM-S908U1 g0q SM8450 taro kgsl;      expect 2 "device=g0q (expected b0q)" "an S22 Ultra model with the Plus codename is refused"
+phone SM-S908U1 b0q SM8550 taro kgsl;      expect 2 "soc=SM8550 (expected SM8450)" "an S22 Ultra model on an SM8550 is refused"
 phone SM-S928U pa3q SM8750 sun kgsl;       expect 2 "soc=SM8750 (expected SM8650)" "an S24 model on an SM8750 is refused"
 phone SM-S948B m3q SM8850 canoe kgsl;      expect 0 "profile ok (s26-ultra)" "the S26 Ultra passes"
 phone SM-S942B m1q SM8850 canoe kgsl;      expect 0 "profile ok (s26)" "the base S26 (SM8850) passes"

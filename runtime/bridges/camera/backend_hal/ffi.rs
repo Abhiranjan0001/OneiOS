@@ -31,7 +31,11 @@ fn flush_stderr() {
 macro_rules! opaque {
     ($($name:ident),*) => { $( #[repr(C)] pub struct $name { _p: [u8; 0] } )* };
 }
-opaque!(AIBinder, AIBinderClass, AParcel, AStatus, AHardwareBuffer);
+opaque!(AIBinder, AIBinderClass, AParcel, AStatus);
+#[repr(C)]
+pub(crate) struct AHardwareBuffer {
+    _p: [u8; 0],
+}
 
 const STATUS_OK: i32 = 0;
 const STATUS_UNKNOWN_TRANSACTION: i32 = -libc::EBADMSG;
@@ -45,38 +49,38 @@ type ArrayAllocator = extern "C" fn(*mut c_void, i32) -> bool;
 type ElementAllocator = extern "C" fn(*mut c_void, usize, i32, *mut *mut c_char) -> bool;
 
 #[repr(C)]
-struct HardwareBufferDesc {
-    width: u32,
-    height: u32,
-    layers: u32,
-    format: u32,
-    usage: u64,
-    stride: u32,
-    rfu0: u32,
-    rfu1: u64,
+pub(crate) struct HardwareBufferDesc {
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub format: u32,
+    pub usage: u64,
+    pub stride: u32,
+    pub rfu0: u32,
+    pub rfu1: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct HardwareBufferPlane {
-    data: *mut u8,
-    pixel_stride: u32,
-    row_stride: u32,
+pub(crate) struct HardwareBufferPlane {
+    pub data: *mut u8,
+    pub pixel_stride: u32,
+    pub row_stride: u32,
 }
 
 #[repr(C)]
-struct HardwareBufferPlanes {
-    count: u32,
-    planes: [HardwareBufferPlane; 4],
+pub(crate) struct HardwareBufferPlanes {
+    pub count: u32,
+    pub planes: [HardwareBufferPlane; 4],
 }
 
 /// native_handle_t: version, numFds, numInts, then the fds and the ints.
 #[repr(C)]
-struct RawNativeHandle {
-    version: c_int,
-    num_fds: c_int,
-    num_ints: c_int,
-    data: [c_int; 0],
+pub(crate) struct RawNativeHandle {
+    pub version: c_int,
+    pub num_fds: c_int,
+    pub num_ints: c_int,
+    pub data: [c_int; 0],
 }
 
 extern "C" {
@@ -129,24 +133,24 @@ extern "C" {
     ) -> i32;
     fn AParcel_readParcelFileDescriptor(parcel: *const AParcel, fd: *mut c_int) -> i32;
     fn AParcel_readStrongBinder(parcel: *const AParcel, binder: *mut *mut AIBinder) -> i32;
-    fn AHardwareBuffer_allocate(desc: *const HardwareBufferDesc, out: *mut *mut AHardwareBuffer) -> c_int;
-    fn AHardwareBuffer_release(buffer: *mut AHardwareBuffer);
-    fn AHardwareBuffer_describe(buffer: *const AHardwareBuffer, out: *mut HardwareBufferDesc);
-    fn AHardwareBuffer_lock(
+    pub(crate) fn AHardwareBuffer_allocate(desc: *const HardwareBufferDesc, out: *mut *mut AHardwareBuffer) -> c_int;
+    pub(crate) fn AHardwareBuffer_release(buffer: *mut AHardwareBuffer);
+    pub(crate) fn AHardwareBuffer_describe(buffer: *const AHardwareBuffer, out: *mut HardwareBufferDesc);
+    pub(crate) fn AHardwareBuffer_lock(
         buffer: *mut AHardwareBuffer,
         usage: u64,
         fence: i32,
         rect: *const c_void,
         out: *mut *mut c_void,
     ) -> c_int;
-    fn AHardwareBuffer_lockPlanes(
+    pub(crate) fn AHardwareBuffer_lockPlanes(
         buffer: *mut AHardwareBuffer,
         usage: u64,
         fence: i32,
         rect: *const c_void,
         out: *mut HardwareBufferPlanes,
     ) -> c_int;
-    fn AHardwareBuffer_unlock(buffer: *mut AHardwareBuffer, fence: *mut i32) -> c_int;
+    pub(crate) fn AHardwareBuffer_unlock(buffer: *mut AHardwareBuffer, fence: *mut i32) -> c_int;
 }
 
 // ---- parcels -----------------------------------------------------------------------------------------------------

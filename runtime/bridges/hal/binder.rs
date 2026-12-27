@@ -492,6 +492,19 @@ impl Binder {
         out: &dyn Outgoing,
         handler: &dyn Handler,
     ) -> Result<Reply<'_>, i32> {
+        self.transact_within(handle, code, out, handler, CALL_TIMEOUT_MS)
+    }
+
+    /// [`Binder::transact`] with its own limit in ms for the wait for the reply (a camera HAL's configureStreams
+    /// powers the sensor and may take longer than 5 s).
+    pub fn transact_within(
+        &self,
+        handle: u32,
+        code: u32,
+        out: &dyn Outgoing,
+        handler: &dyn Handler,
+        timeout_ms: i32,
+    ) -> Result<Reply<'_>, i32> {
         if out.overflow() {
             return Err(-libc::E2BIG);
         }
@@ -504,7 +517,7 @@ impl Binder {
                 Wait::Replied(tr) => return Ok(Reply { binder: self, tr }),
                 Wait::Failed(rc) => return Err(rc),
             }
-            if read == Read::Nothing && !self.wait_readable(CALL_TIMEOUT_MS) {
+            if read == Read::Nothing && !self.wait_readable(timeout_ms) {
                 return Err(-libc::ETIMEDOUT);
             }
         }

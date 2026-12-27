@@ -372,6 +372,28 @@ pub const TABLE: &[HostDevice] = &[
         env: &[],
         takeover: false,
     },
+
+    // Galaxy S22 Ultra (Snapdragon 8 Gen 1 / SM8450). Measured 2026-12-15 on SM-S908U1 / b0q.
+    // Kernel 5.10.236 non-GKI (no /dev/udmabuf), Adreno 730, 1440x3088@120 panel, ~12 GB RAM.
+    // Same SoC/platform family as galaxy-s22-plus; exact match required so the Ultra does not
+    // inherit the Plus 1080p panel or the broad SM8450 fallback. Takeover verified on SM-S908U1.
+    HostDevice {
+        name: "galaxy-s22-ultra",
+        label: "Galaxy S22 Ultra (SM-S908, SM8450)",
+        models: &["SM-S908"],
+        devices: &["b0q"],
+        socs: &["SM8450"],
+        platforms: &["taro"],
+        config: &[
+            "panel-fallback=1440x3088@120",
+            "gpu=auto",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-fault-around=8",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1", "ONEIOS_AUDIO_MMAP=off", "ONEIOS_HAPTIC_LEVEL_MAX=160", "METAL2VULKAN_PLAIN_TEXTURES=1", "METAL2VULKAN_FETCH_ONCE=1", "METAL2VULKAN_RASTER_ORDER=all"],
+        takeover: true,
+    },
     HostDevice {
         name: "galaxy-a35",
         label: "Galaxy A35 5G (SM-A356B, Exynos 1380)",
@@ -663,9 +685,9 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    // Do not apply this unverified port to other SM8450 phones or the Exynos S22+.
+    // The S22+ and S22 Ultra rows need the exact model, board and SoC: not other SM8450 phones, not the Exynos models.
     if let Some(e) = TABLE.iter().find(|e| {
-        e.name == "galaxy-s22-plus"
+        matches!(e.name, "galaxy-s22-plus" | "galaxy-s22-ultra")
             && e.models.iter().any(|m| f.model.starts_with(m))
             && any_case(e.devices, &f.device)
             && any_case(e.socs, &f.soc_model)
@@ -691,9 +713,12 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
     let candidates = || {
-        TABLE
-            .iter()
-            .filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"))
+        TABLE.iter().filter(|e| {
+            !matches!(
+                e.name,
+                "galaxy-s22-plus" | "galaxy-s22-ultra" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"
+            )
+        })
     };
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
@@ -919,7 +944,6 @@ mod tests {
             ("SM-S906U1", "g0q", "SM8450", true),
             ("SM-S906B", "g0s", "s5e9925", false),
             ("SM-S901U", "r0q", "SM8450", false),
-            ("SM-S908U", "b0q", "SM8450", false),
             ("unknown", "g0q", "SM8450", false),
             ("SM-S906U1", "g0q", "", false),
             ("SM-S906U1", "", "SM8450", false),
@@ -934,7 +958,48 @@ mod tests {
                 assert!(!row.takeover);
                 assert!(row.config.contains(&"session-mode=hosted"));
             } else {
-                assert!(found.is_none(), "unexpected host row for {model}/{device}/{soc}");
+                assert!(
+                    found.is_none_or(|r| r.name != "galaxy-s22-plus"),
+                    "unexpected S22+ host row for {model}/{device}/{soc}"
+                );
+            }
+        }
+        let ultra =
+            parse("ro.product.model=SM-S908U\nro.product.device=b0q\nro.soc.model=SM8450\nro.board.platform=taro\n");
+        let ultra_row = matched(&ultra).map(|(row, _)| row);
+        assert!(ultra_row.is_none_or(|r| r.name != "galaxy-s22-plus"), "S22 Ultra must not match galaxy-s22-plus");
+    }
+
+    #[test]
+    fn s22_ultra_requires_snapdragon_model_codename_and_soc() {
+        for (model, device, soc, expected) in [
+            ("SM-S908U1", "b0q", "SM8450", true),
+            ("SM-S908U", "b0q", "SM8450", true),
+            ("SM-S908B", "b0s", "s5e9925", false),
+            ("SM-S906U1", "g0q", "SM8450", false),
+            ("SM-S901U", "r0q", "SM8450", false),
+            ("SM-S908U1", "b0q", "SM8650", false),
+            ("SM-S908U1", "g0q", "SM8450", false),
+            ("SM-S908U1", "b0q", "", false),
+            ("SM-S908U1", "", "SM8450", false),
+        ] {
+            let f = parse(&format!(
+                "ro.product.model={model}\nro.product.device={device}\nro.soc.model={soc}\nro.board.platform=taro\n"
+            ));
+            let found = matched(&f).map(|(row, _)| row);
+            if expected {
+                let row = found.expect("S22 Ultra host row");
+                assert_eq!(row.name, "galaxy-s22-ultra");
+                assert!(row.takeover);
+                assert!(row.config.contains(&"panel-fallback=1440x3088@120"));
+            } else if model.starts_with("SM-S906") && device == "g0q" && soc == "SM8450" {
+                let row = found.expect("S22+ still has its own row");
+                assert_eq!(row.name, "galaxy-s22-plus");
+            } else {
+                assert!(
+                    found.is_none_or(|r| r.name != "galaxy-s22-ultra"),
+                    "unexpected S22 Ultra host row for {model}/{device}/{soc}"
+                );
             }
         }
     }
