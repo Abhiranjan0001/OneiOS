@@ -27,6 +27,24 @@ Both guest app builds use the mint numeral mark on a dark background. The Linux 
 opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog holds the
 1024 px rendering of the same mark and lets iOS derive its appearance variants.
 
+## Apps on native iOS
+
+Build with `oneios-tool build ikernel guest --guest-parts oneios-app,installer`.
+The shipping UIKit app shows **Apps** only in an enabled [jailbreak session](../../docs/jailbreak.md)
+with the matching installer. Choose an IPA from Files or an HTTPS URL, confirm the import and
+open the registered user app from the searchable list. Delete it from the Home Screen.
+The list records successful imports from this tab. Existing standalone installer records are separate.
+The tab adapts [Elijah's work](https://github.com/akshaynexus/OneiOS/pull/632) and retains the
+[TrollStore license](LinuxUIKit/LICENSE.TrollStore). The private inbox and receipt protocol is
+documented in [userland](../../docs/userland.md#install-user-apps).
+
+Run the import tests from the project root after cross-compiling the companion.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror userland/OneiOSApp/tests/import_test.c -lz -o out/oneios-import-test
+out/oneios-import-test out/ikernel/guest/Applications/OneiOS.app/OneiOS
+```
+
 ## Features
 
 - **Liquid Glass UI**: Uses native Apple iOS 26/27 Liquid Glass APIs (`GlassEffectContainer`, `.glassEffect(...)`, `.glassEffectID(...)`) guarded by `#if compiler(>=6.2)` and `#available(iOS 26.0, *)`, with an adaptive `.ultraThinMaterial` fallback so the project compiles on both Xcode 26/27 SDKs and older SDKs.

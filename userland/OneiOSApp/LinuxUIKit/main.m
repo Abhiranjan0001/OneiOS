@@ -3,8 +3,11 @@
  * OneiOS Companion App (org.oneios.ControlCenter)
  * Native arm64e iOS 27 UIKit system app following Apple iOS 27 Human Interface Guidelines.
  * Compiled on Linux against standard iOS frameworks only (UIKit, Foundation,
- * CoreFoundation, CoreGraphics, QuartzCore, NetworkExtension). Zero Apple private headers.
+ * CoreFoundation, CoreGraphics, QuartzCore, NetworkExtension, UniformTypeIdentifiers).
+ * Zero Apple private headers.
  */
+
+#import "OneiOSAppsTab.h"
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -3214,8 +3217,16 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
                                              symbol:@"doc.text.magnifyingglass"
                                                 tag:3];
 
+    NSMutableArray *controllers = [@[ overviewNav, thermalsNav, islandNav, logsNav ] mutableCopy];
+    if (OneiOSAppsEnabled()) {
+        UINavigationController *appsNav = [self wrapTab:[[OneiOSAppsViewController alloc] init]
+                                                 title:@"Apps"
+                                                symbol:@"square.grid.2x2"
+                                                   tag:4];
+        [controllers insertObject:appsNav atIndex:1];
+    }
     UITabBarController *tabs = [[UITabBarController alloc] init];
-    tabs.viewControllers = @[ overviewNav, thermalsNav, islandNav, logsNav ];
+    tabs.viewControllers = controllers;
 
     self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
     self.window.tintColor = UIColor.systemBlueColor;

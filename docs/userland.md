@@ -1,5 +1,15 @@
 # iOS 27 userland for OneiOS
 
+## Install user apps
+
+The UIKit [OneiOS app](../userland/OneiOSApp/README.md) and the signed iDroid installer
+read `kern.oneios_jailbreak`. Only an enabled session accepts jobs. The app publishes each
+checked IPA payload by renaming a private staging directory to a UUID under
+`/private/var/mobile/Library/OneiOSInbox`. It wakes the installer via a FIFO. The daemon
+uses the pinned iDroid transaction and registration code, writes a receipt under `.results`
+and posts `org.oneios.installer.receipt`. The app checks both job and bundle identifier.
+The flow requires no HTTP listener or additional Android companion. See [setup](jailbreak.md).
+
 ## Home on native iOS
 
 On iPhone and iPad roots, firmware data preparation and job refresh seed
