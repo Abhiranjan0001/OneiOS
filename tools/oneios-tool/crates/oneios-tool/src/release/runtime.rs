@@ -445,7 +445,7 @@ fn await_gunyah(ready: std::sync::mpsc::Receiver<Result<(), String>>) -> Result<
 }
 
 pub(super) fn prepare_compat(lane: &mut Lane) -> Result<PathBuf, String> {
-    let compat = lane.ctx.out.join("guest").join("compat");
+    let compat = lane.ctx.out.join("compat");
     let mut compat_inputs = vec![
         "compat",
         "tools/sapd/compat",
