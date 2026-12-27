@@ -57,7 +57,7 @@
 #include <zlib.h>
 
 #include "compat_policy.h"
-#include "oneios_anisette_http.h"
+#include "OneiOSLoopback.h"
 #if !ONEIOS_APPLEID_TEST
 #include <xpc/xpc.h>
 #include "fp_dead_xpc.h"
@@ -2316,33 +2316,6 @@ static NSString *oneios_amd_url(void)
     return url;
 }
 
-static void oneios_set_sock_timeout_ms(int fd, int optname, int64_t ms)
-{
-    struct timeval tv;
-    long sec = 0;
-    int usec = 0;
-    rw_sock_timeval_from_ms(ms, &sec, &usec);
-    tv.tv_sec = sec;
-    tv.tv_usec = usec;
-    (void)setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
-}
-
-static void oneios_configure_loopback_socket(int fd, int connect_ms, int io_ms)
-{
-    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-#ifdef TCP_CONNECTIONTIMEOUT
-    int conn_sec = rw_loopback_connect_timeout_sec(connect_ms);
-    (void)setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &conn_sec, sizeof(conn_sec));
-#endif
-    int snd_ms = (connect_ms > 0 && (io_ms <= 0 || connect_ms < io_ms)) ? connect_ms : io_ms;
-    oneios_set_sock_timeout_ms(fd, SO_SNDTIMEO, snd_ms > 0 ? snd_ms : 250);
-    oneios_set_sock_timeout_ms(fd, SO_RCVTIMEO, io_ms > 0 ? io_ms : 250);
-}
-
 /*
  * Direct POSIX TCP HTTP/1.1 client for loopback (127.0.0.1 / localhost) endpoints.
  * Never touches NSURLSession / dispatch_semaphore_wait (so no trap=-36 / 0x8BADF00D main-thread
@@ -2352,36 +2325,19 @@ static void oneios_configure_loopback_socket(int fd, int connect_ms, int io_ms)
  * thread, see rw_sync_http_loopback_timeout_ms).
  */
 static NSData *oneios_loopback_http_request(uint16_t port, const char *path, NSString *method,
-                                            NSDictionary<NSString *, NSString *> *hdrs, NSData *reqBody, int connect_ms,
-                                            int64_t deadline_ms, size_t max_body, long *status_out, int *connect_err_out)
+                                            NSDictionary<NSString *, NSString *> *hdrs, NSData *reqBody,
+                                            oneios_loopback_limits_t limits, long *status_out, int *connect_err_out)
 {
     if (status_out)
         *status_out = 0;
     if (connect_err_out)
         *connect_err_out = 0;
-    int64_t remaining_ms = deadline_ms - oneios_monotonic_ms();
-    if (port == 0u || path == NULL || path[0] != '/' || remaining_ms <= 0 || max_body == 0u)
+    if (path == NULL || path[0] != '/' || limits.max_body == 0u)
         return nil;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = oneios_loopback_connect(port, limits, connect_err_out);
     if (fd < 0)
         return nil;
-    oneios_configure_loopback_socket(fd, connect_ms > 0 ? connect_ms : 100, (int)remaining_ms);
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_len = sizeof(sa);
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(port);
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    int rc;
-    do {
-        rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
-    } while (rc < 0 && errno == EINTR && oneios_monotonic_ms() < deadline_ms);
-    if (rc != 0) {
-        if (connect_err_out)
-            *connect_err_out = errno;
-        close(fd);
-        return nil;
-    }
+    const size_t max_body = limits.max_body;
 
     NSString *mstr = (method != nil && method.length > 0) ? method : @"GET";
     NSMutableString *reqHdr = [NSMutableString
@@ -2403,32 +2359,8 @@ static NSData *oneios_loopback_http_request(uint16_t port, const char *path, NSS
     [reqHdr appendString:@"\r\n"];
 
     NSData *hdrData = [reqHdr dataUsingEncoding:NSUTF8StringEncoding];
-    if (hdrData.length == 0) {
-        close(fd);
-        return nil;
-    }
-    __block int send_fd = fd;
-    __block int64_t send_deadline = deadline_ms;
-    BOOL (^send_buf)(const uint8_t *, size_t) = ^BOOL(const uint8_t *buf, size_t len) {
-        size_t sent = 0u;
-        while (sent < len) {
-            int64_t rem = send_deadline - oneios_monotonic_ms();
-            if (rem <= 0LL)
-                return NO;
-            oneios_set_sock_timeout_ms(send_fd, SO_SNDTIMEO, rem);
-            ssize_t nw = send(send_fd, buf + sent, len - sent, 0);
-            if (nw > 0) {
-                sent += (size_t)nw;
-                continue;
-            }
-            if (nw < 0 && errno == EINTR)
-                continue;
-            return NO;
-        }
-        return YES;
-    };
-    if (!send_buf((const uint8_t *)hdrData.bytes, hdrData.length) ||
-        (reqBody.length > 0 && !send_buf((const uint8_t *)reqBody.bytes, reqBody.length))) {
+    if (hdrData.length == 0 || !oneios_loopback_send(fd, limits, hdrData.bytes, hdrData.length) ||
+        (reqBody.length > 0 && !oneios_loopback_send(fd, limits, reqBody.bytes, reqBody.length))) {
         close(fd);
         return nil;
     }
@@ -2443,15 +2375,7 @@ static NSData *oneios_loopback_http_request(uint16_t port, const char *path, NSS
     size_t expected_cl = 0u;
 
     for (;;) {
-        int64_t rem = deadline_ms - oneios_monotonic_ms();
-        if (rem <= 0LL) {
-            close(fd);
-            return nil;
-        }
-        oneios_set_sock_timeout_ms(fd, SO_RCVTIMEO, rem);
-        ssize_t nr = recv(fd, chunk, sizeof(chunk), 0);
-        if (nr < 0 && errno == EINTR)
-            continue;
+        ssize_t nr = oneios_loopback_recv(fd, limits, chunk, sizeof(chunk));
         if (nr < 0) {
             close(fd);
             return nil;
@@ -2554,17 +2478,16 @@ static NSDictionary *oneios_provider_get_json(NSString *urlStr, oneios_provider_
         char path[512] = "";
         uint16_t port = 0u;
         if (oneios_anisette_parse_http_endpoint(urlc, host, sizeof(host), &port, path, sizeof(path))) {
-            int64_t deadline_ms = oneios_monotonic_ms() + rw_sync_http_loopback_timeout_ms(12, is_main);
-            int conn_ms = is_main ? 80 : 1000;
+            const auto limits = oneios_provider_limits(oneios_monotonic_ms, is_main);
             auto request = [&](int *connect_error) {
                 return oneios_loopback_http_request(port, path, @"GET",
                                                     @{@"User-Agent": @"OneiOSAnisette/1.0",
                                                       @"Accept": @"application/json"},
-                                                    nil, conn_ms, deadline_ms, 65536u, &status, connect_error);
+                                                    nil, limits, &status, connect_error);
             };
             int connect_error = 0;
             respData = request(&connect_error);
-            if (oneios_anisette_should_retry_connect(is_main, connect_error, deadline_ms - oneios_monotonic_ms())) {
+            if (oneios_anisette_should_retry_connect(is_main, connect_error, oneios_loopback_remaining_ms(limits))) {
                 usleep(ONEIOS_CONNECT_RETRY_MS * 1000);
                 respData = request(NULL);
             }
@@ -3159,10 +3082,9 @@ NSDictionary *oneios_signin_provider_request(NSString *method, NSString *path, N
     if (!base || !oneios_anisette_is_loopback_url(base) ||
         !oneios_anisette_parse_http_endpoint(base, host, sizeof(host), &port, root, sizeof(root)))
         return nil;
-    const BOOL isMain = oneios_is_main_thread();
+    const auto limits = oneios_provider_limits(oneios_monotonic_ms, oneios_is_main_thread());
     NSData *json = oneios_loopback_http_request(port, path.UTF8String, method, @{@"Accept": @"application/json"}, body,
-                                                isMain ? 80 : 1000,
-                                                (int)rw_sync_http_loopback_timeout_ms(12, isMain), 65536u, status, NULL);
+                                                limits, status, NULL);
     id answer = json.length ? [NSJSONSerialization JSONObjectWithData:json options:0 error:nil] : nil;
     return [answer isKindOfClass:[NSDictionary class]] ? answer : nil;
 }
@@ -3174,7 +3096,7 @@ NSData *oneios_signin_nac_signature(NSData *body)
     long status = 0;
     NSData *signature = oneios_loopback_http_request((uint16_t)oneios_sapd_url().port.unsignedShortValue, "/nac/sign",
                                                      @"POST", @{@"Content-Type": @"application/octet-stream"}, body,
-                                                     250, 20000, 16384u, &status, NULL);
+                                                     oneios_nac_limits(oneios_monotonic_ms), &status, NULL);
     return status == 200 ? signature : nil;
 }
 
@@ -3182,7 +3104,8 @@ NSDictionary<NSString *, NSString *> *oneios_signin_machine(void)
 {
     long status = 0;
     NSData *json = oneios_loopback_http_request((uint16_t)oneios_sapd_url().port.unsignedShortValue, "/identity",
-                                                @"GET", nil, nil, 100, 250, 1024u, &status, NULL);
+                                                @"GET", nil, nil, oneios_identity_limits(oneios_monotonic_ms),
+                                                &status, NULL);
     if (status != 200 || json.length == 0)
         return nil;
     id machine = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
@@ -3195,7 +3118,8 @@ void oneios_signin_note(NSString *line)
     NSData *body = [line dataUsingEncoding:NSUTF8StringEncoding];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         (void)oneios_loopback_http_request((uint16_t)oneios_sapd_url().port.unsignedShortValue, "/note", @"POST",
-                                           @{@"Content-Type": @"text/plain"}, body, 250, 2000, 256u, NULL, NULL);
+                                           @{@"Content-Type": @"text/plain"}, body,
+                                           oneios_note_limits(oneios_monotonic_ms), NULL, NULL);
     });
 }
 

@@ -685,19 +685,35 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   (`/md`, `/store`, `/start`, `/finish`, `/erase`); iOS still sends the request between them. An erase is done at most
   every 15 s per type. Proof lines, in sapd's log: `store machine: type 1 start, provider 200, ok 1` and `store machine:
   type 1 finish, Apple's answer complete 1, provider 200`. Built, not phone-booted.
-- For [#639](https://github.com/akshaynexus/OneiOS/issues/639), failed TCP connections now count
-  toward the provider's four direct attempts per request. They share a four-second connect budget
-  and skip addresses already tried before URLSession fallback. Host-tested only. The S25 report
-  shows a Wi-Fi lease but lacks the provider response needed to confirm the cause of the timeout.
+- **Sign-in deadlines ([#639](https://github.com/akshaynexus/OneiOS/issues/639)).** The
+  [0.1.123 client](https://github.com/akshaynexus/OneiOS/blob/v0.1.123/tools/sapd/compat/OneiOSAppleID.mm#L3153-L3200)
+  passed durations as absolute deadlines. After 20 seconds of uptime, Store machine requests,
+  `/identity`, `/nac/sign` and `/note` all returned before opening a socket. The Galaxy S25
+  (SM-S931U, native 24C69) report shows a Wi-Fi lease at about 12 seconds and requests to load
+  the shim for Settings and App Store at 32 and 83 seconds. The 0.1.123 SAPD kit and the published
+  0.1.123 and 0.1.124 runtime add-ons for 24C69 contain the same affected library. The report
+  has no account error chain or provider response.
+  The shim now starts each deadline on the monotonic clock when the request begins. Store machine
+  operations get 250 ms on the main thread or 12 s in the background, identity gets 250 ms,
+  background NAC gets 20 s and queued notes get 2 s. Only the background provider GET can retry
+  a transient connect failure, once within its original deadline. The provider separately
+  [counts failed TCP connects](https://github.com/akshaynexus/OneiOS/commit/e05f52fb5)
+  toward four attempts in four seconds and skips previously tried addresses before URLSession fallback.
+  Host-tested with a simulated clock and a local TCP listener in `kernel/tests/host.sh`.
+  The arm64e shim passed `oneios-tool ios macho-check` against 24C69 and native staging selected
+  it from the rebuilt runtime add-on. Native sessions refresh the Apple ID library from the
+  matching runtime even with a complete kit. Install a runtime with the rebuilt add-on and start
+  a fresh session. Look for `store machine: type 1 start, provider 200, ok 1` or `NAC <n> bytes -> sapd <n> bytes`
+  with a nonzero reply when those steps run. The fix has not been booted on a phone.
 - **Loopback-only by default.** A configured Anisette/AMD URL that is not `http://127.0.0.1:<port>` or
   `http://localhost:<port>` is refused (the shim logs it and does nothing) unless `ONEIOS_ANISETTE_ALLOW_REMOTE=1` is
   set; even then a remote request never runs on the main thread.
-- **Hardened no-poll loopback client.** Loopback requests use a direct POSIX TCP HTTP/1.1 client with **zero**
-  `poll()`/`select()` (strict iOS Autobox, e.g. akd, denies `SYS_poll`=230): blocking sockets with
-  `TCP_CONNECTIONTIMEOUT` + `SO_SNDTIMEO`/`SO_RCVTIMEO`, a 250 ms hard cap on the main thread (so the `0x8BADF00D`
-  watchdog never fires) and up to 12 s off it, and a monotonic exponential-backoff circuit breaker (2 s..16 s) when the
-  provider is unreachable, so a down `oneios-anisetted` cannot storm. It never touches NSURLSession +
-  `dispatch_semaphore_wait` on loopback.
+- **Hardened no-poll loopback client.** Account and Store provider lookups use HTTP/1.1 over blocking
+  POSIX sockets with `TCP_CONNECTIONTIMEOUT`, `SO_SNDTIMEO` and `SO_RCVTIMEO`. They avoid `poll()` and
+  `select()` because strict iOS Autobox profiles such as akd deny `SYS_poll` (230). Loopback requests
+  never use NSURLSession or `dispatch_semaphore_wait`. Each provider lookup has a 250 ms main-thread
+  budget and up to 12 s in the background. When `oneios-anisetted` is unavailable, the account and
+  Store lookups back off independently for 2 to 16 s.
 - **FairPlay dead-XPC guard.** When no `fairplayd` can ever answer — no kernel FairPlay bridge (the 0118 software
   `FairPlayIOKit` or real SEP hardware), and the `com.apple.fairplayd*` LaunchDaemons absent or disabled in
   `/private/var/db/com.apple.xpc.launchd/disabled.plist` — the shim interposes `xpc_connection_create_mach_service` and
