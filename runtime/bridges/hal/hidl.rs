@@ -358,6 +358,31 @@ impl<'a> HidlReader<'a> {
         }
     }
 
+    /// A fixed-length HIDL array or struct, copied before releasing the reply.
+    pub fn fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let top = BufferObject::parse(self.next_object(BUFFER_OBJECT)?);
+        if top.kind != TYPE_PTR || top.buffer == 0 || top.length != N as u64 || top.flags & BUFFER_HAS_PARENT != 0 {
+            self.bad = true;
+            return None;
+        }
+        // SAFETY: HidlReader::new requires each buffer to be readable for its length.
+        Some(unsafe { std::ptr::read_unaligned(top.buffer as *const [u8; N]) })
+    }
+
+    /// Consume the embedded string of the preceding struct without reading its contents.
+    pub fn skip_string_child(&mut self, offset: u64) -> Result<(), i32> {
+        let parent = self.next_object.checked_sub(1).ok_or(-libc::EPROTO)?;
+        let child = BufferObject::parse(self.next_object(BUFFER_OBJECT).ok_or(-libc::EPROTO)?);
+        if child.kind != TYPE_PTR
+            || child.flags & BUFFER_HAS_PARENT == 0
+            || child.parent != parent as u64
+            || child.parent_offset != offset
+        {
+            return Err(-libc::EPROTO);
+        }
+        Ok(())
+    }
+
     /// The next hidl_vec<uint8_t>: its bytes. None (and bad) on a malformed parcel.
     pub fn bytes(&mut self) -> Option<&'a [u8]> {
         let parent_index = self.next_object as u64;

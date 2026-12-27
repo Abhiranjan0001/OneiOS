@@ -1,5 +1,15 @@
 # runtime/bridges: the host side of OneiOS's hardware
 
+If the AIDL supplicant is missing during a join session, the bridge also asks
+hwservicemanager for the vendor HIDL station. The fallback uses the 1.0
+interface for open and WPA/WPA2 personal networks and 1.1 to add a missing
+station. It rejects SAE and OWE requests. It removes the session network and
+any interface it added at teardown. Read-only inspection remains AIDL only.
+The [Galaxy S23 FE report](https://github.com/akshaynexus/OneiOS/issues/641)
+shows successful scans and four missing AIDL service lookups. Host tests cover
+the HIDL parcels and security selection. A device test must still confirm
+`vendor HIDL station ready`, `completed: joined`, DHCP and return to Android.
+
 Native [Wi-Fi scan handling](../ikernel/PORTING.md#wi-fi-scan-generations)
 keeps event delivery in xnuhost and pins results per guest reader. The supplicant
 callback holds its own session's sink. Its weak control reference and the quiet

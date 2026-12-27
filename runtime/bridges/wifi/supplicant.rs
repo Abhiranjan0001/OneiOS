@@ -13,6 +13,7 @@
 //! link drops, the network is removed, so the supplicant does not come back on its own.
 //! C: wifi/supplicant.h, wifi/supplicant.c.
 
+mod hidl;
 use super::proto::*;
 use crate::hal::aidl::{self, CallError, Connection, Parcel, Reader};
 use crate::hal::binder::strerror;
@@ -710,6 +711,7 @@ pub struct Status {
 }
 
 pub struct Supplicant {
+    legacy: Option<hidl::Station>,
     conn: Connection,
     shared: Arc<Shared>,
     ifname: String,
@@ -748,6 +750,7 @@ impl Supplicant {
         .ok()?;
         let name: String = if ifname.is_empty() { "wlan0".into() } else { ifname.chars().take(15).collect() };
         let mut s = Supplicant {
+            legacy: None,
             conn,
             shared,
             ifname: name,
@@ -809,7 +812,25 @@ impl Supplicant {
         let mut waited = 0;
         let found = loop {
             let rc = self.call_handle(0, SM_GET_SERVICE, &parcel_get_service(SUP_SERVICE));
-            if !matches!(rc, Err(e) if e.rc == -libc::ENOENT) || waited >= wait_ms {
+            if !matches!(rc, Err(e) if e.rc == -libc::ENOENT) {
+                break rc;
+            }
+            // hwservicemanager can also start a lazy HAL. Give init the
+            // remainder of the existing discovery window before retrying.
+            if !self.look_only() && (waited == 1000 || waited >= wait_ms) {
+                match hidl::Station::open(&self.ifname, self.shared.clone()) {
+                    Ok(station) => {
+                        self.legacy = Some(station);
+                        br_info!("wifi: supplicant: vendor HIDL station ready");
+                        return Ok(());
+                    }
+                    Err(rc) if waited >= wait_ms => {
+                        br_error!("wifi: supplicant: HIDL station unavailable: {}", strerror(rc))
+                    }
+                    Err(_) => (),
+                }
+            }
+            if waited >= wait_ms {
                 break rc;
             }
             std::thread::sleep(Duration::from_millis(200)); // init is starting it
@@ -895,6 +916,9 @@ impl Supplicant {
             s.joined = false;
             s.dead
         };
+        if let Some(station) = &mut self.legacy {
+            return station.leave();
+        }
         let Some(iface) = self.iface.filter(|_| !dead) else { return Err(-libc::ENODEV) };
         let rc = self.call(iface, STA_DISCONNECT, &parcel_empty(SUP_STA_IFACE), None);
         self.forget_network();
@@ -934,6 +958,7 @@ impl Supplicant {
 
     fn join_network(&mut self, join: &OwJoin, ies: Option<&[u8]>, target: Option<[u8; 6]>) -> Result<(), i32> {
         if self.is_dead() {
+            self.legacy.take();
             // it died: init starts it again on this lookup
             self.drop_handles();
             self.added_iface = false;
@@ -943,6 +968,14 @@ impl Supplicant {
         let plan = plan_join(join, seen.as_ref()).inspect_err(|_| {
             br_error!("wifi: join: the network is WPA3 only and iOS gave a WPA2 key, not the password: not joined")
         })?;
+        if self.legacy.is_some() {
+            self.leave()?;
+            let result = self.legacy.as_mut().ok_or(-libc::ENODEV)?.join(join, &plan);
+            if result.is_err() {
+                let _ = self.leave();
+            }
+            return result;
+        }
         let _ = self.leave(); // one network at a time
         let iface = self.iface.ok_or(-libc::ENODEV)?;
         let n = self

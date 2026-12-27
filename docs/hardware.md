@@ -512,6 +512,11 @@ for the separate delay when routing Safari media.
   0660). Cause [I]: AOSP lets the supplicant send to a client socket only of the `su` domain and only on userdebug
   and eng builds (`hal_wifi_supplicant.te`, `userdebug_or_eng(unix_socket_send(hal_wifi_supplicant, wpa, su))`), so
   its replies to `ksu` are refused. Not used.
+- On the [Galaxy S23 FE SM-S711B](https://github.com/akshaynexus/OneiOS/issues/641), scanning succeeded but
+  the AIDL service lookup returned ENOENT four times. Join sessions now try the vendor HIDL station in
+  that case. The fallback supports open and WPA/WPA2 personal networks. SAE and OWE require AIDL.
+  Host tests cover parcel decoding and security selection. Check `vendor HIDL station ready`,
+  `completed: joined`, a DHCP lease and Android connectivity after return on the phone.
 - The supplicant's **AIDL service answers root**, and so does nl80211 (both run with our own client on 2026-11-12,
   One UI running, SELinux Enforcing, no policy change; "On the phone" below).
 - No SIM in the phone on 2026-11-12 (`gsm.sim.state` ABSENT), mobile data off. One UI's Wi-Fi was on and joined to no
@@ -726,7 +731,7 @@ xnuhost: `wifi=auto` (the default; `xnuhost.conf` or `--set wifi=...`) takes wla
 makes no network device, `wifi=tap` is the old route, `wifi=sim` is `sim.rs`: a made-up radio with two networks
 ("OneiOS open", and "OneiOS WPA2" with the passphrase `password`) for a boot on a PC, where the guest's side can be
 run and read in the log; no frame goes anywhere (unit-tested; not yet run in a boot). Log lines: `wifi: wlan0 is iOS's for the session: ...`, `wifi:
-on: wlan0 (..) is the guest's en0`, `wifi: the vendor's supplicant is the bridge's`, `wifi: the guest's driver is up`,
+on: wlan0 (..) is the guest's en0`, `wifi: the vendor's supplicant is ready for joins`, `wifi: the guest's driver is up`,
 `wifi: join: network N in the supplicant, WPA2 (passphrase): selected`, `wifi: supplicant: <state>`, `wifi: join done`
 or `join failed (status S, code C)`, `wifi: link down (reason R)`, `wifi: 60 s: to iOS ...` (the traffic line, section "After
 the join" below), `wifi: scans while joined: flags 0x...`, `wifi: wlan0's AF_PACKET socket: receive buffer N KiB, send buffer N KiB (...)`, `wifi: closed (...)`, `wifi: wlan0 given back`.
@@ -801,7 +806,7 @@ logs `wifi: One UI had no Wi-Fi connection but mobile data on rmnet_dataN: iOS g
     (`frames::nl_group`).
 - **First session with it (prelink's session 2, 2026-11-12 10:28, `kernel.kc` 66faa3e8 and runtime 0.1.8-dev from
   `924a0d9`)**: worked: `ONEIOS WIFI: classes registered ...`, `on: the phone's Wi-Fi, address a6:a4:20:b8:00:0c`,
-  `the host has the phone's radio`; xnuhost: `the vendor's supplicant is the bridge's: joins by its AIDL service`,
+  `the host has the phone's radio`; xnuhost: `the vendor's supplicant is ready for joins`,
   `the guest's driver is up; it gets the radio` (so the binder client, the callback registration and the station's
   messages on the virtio-net queues work in a session). Did not work: no scan. 41 requests reached the driver in 20
   minutes, the first 261 s after the driver's start (en0 is named that late: for the owner of the boot), none of

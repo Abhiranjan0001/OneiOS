@@ -10,7 +10,7 @@
 //!   chip        the Wi-Fi chip's HAL: starting it when One UI's Wi-Fi was off at the switch (no wlan0 otherwise)
 //!   traffic     the frames and bytes each way, the drops and why, one line a minute (no C original)
 //!   uplink      the guest's frames that find wlan0's send buffer full wait for POLLOUT, in order (no C original)
-//!   supplicant  joins: the vendor's wpa_supplicant through its AIDL service (crate::hal::aidl)
+//!   supplicant  joins: the vendor's wpa_supplicant through AIDL or vendor HIDL
 //!   sim         a made-up radio for a boot with no phone (wifi=sim)
 //! C: wifi/wifi.h and the files of the same names.
 
