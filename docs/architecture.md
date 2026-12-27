@@ -2,6 +2,11 @@
 
 How OneiOS runs iOS 27 next to One UI, and which part does what. Detail lives in the per-part docs linked below.
 
+In native iOS the Android app offers [optional rootless setup](jailbreak.md) while the guest
+is stopped. Inside iOS the OneiOS Apps tab submits confirmed user-app installations through
+the [guest installer's private inbox](userland.md#install-user-apps). Both sides of that inbox
+check the read-only boot policy `kern.oneios_jailbreak`.
+
 ## The idea in one paragraph
 
 OneOS switches a rooted Galaxy into another Android by stopping One UI's framework (zygote, system_server) and

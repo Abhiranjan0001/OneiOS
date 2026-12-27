@@ -635,7 +635,9 @@ mod main_cpp {
                 );
             }
             let root_path = std::path::Path::new(cstr(root).to_str().unwrap_or(""));
-            if crate::jailbreak::JailbreakGates::resolve_current(root_path).jailbreak_enabled {
+            let gates = crate::jailbreak::JailbreakGates::resolve_current(root_path);
+            crate::bsd_sysctl::set_boot_jailbreak(gates.jailbreak_enabled);
+            if gates.jailbreak_enabled {
                 envs[0] =
                     c"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
                         .as_ptr();
