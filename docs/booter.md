@@ -3142,7 +3142,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
 - With the native Bluetooth socket available, the loader checks the 24C69
   `/usr/sbin/bluetoothd` dispatcher fingerprint before guarding its
   [missing H4 callback](hardware.md#native-bluetooth-h4-callback-on-24c69).
-  Only the private process mapping changes. Reverting the runtime restores the original behavior.
+  The selected Mach-O slice must also have an empty optional callback slot
+  and a populated close slot. Only the private process mapping changes.
+  Reverting the runtime restores the original behavior.
 - Native network (`net_uplink.rs`) reports [Wi-Fi association](hardware.md#native-wi-fi-join-results)
   as soon as the supplicant completes the join. The worker checks the selection
   number on every queued callback. It also checks for a newer request when

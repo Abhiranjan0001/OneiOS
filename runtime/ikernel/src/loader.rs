@@ -1997,6 +1997,21 @@ fn find_fairplay_cryptid(cmds: &[u8], ncmds: u32, sizeofcmds: u32) -> Option<u32
     None
 }
 
+// The dispatcher alone cannot tell whether H4 implements the optional
+// power-off callback. Check the selected 24C69 slice's transport table too.
+// The normal close at +0x20 must remain available after the skipped call.
+const H4_TABLE_24C69: u64 = 0xc31108;
+
+fn h4_callback_absent(file: &File, base: u64, limit: u64) -> bool {
+    let mut table = [0u8; 0x68];
+    limit >= H4_TABLE_24C69 + table.len() as u64
+        && base.checked_add(limit).is_some()
+        && file.read_exact_at(&mut table, base + H4_TABLE_24C69).is_ok()
+        && rd_u32(&table) == 1
+        && rd_u64(&table[0x20..]) != 0
+        && rd_u64(&table[0x60..]) == 0
+}
+
 // 24C69's Bluetooth transport dispatcher skips types 0 and 11 but also
 // needs to skip H4 (1), whose optional callback at +0x60 is null (#646).
 // Match the whole dispatcher before editing the private executable mapping.
@@ -2185,6 +2200,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                             && guest_path == c"/usr/sbin/bluetoothd"
                             && identity::get().os_build() == c"24C69"
                             && crate::bt::is_available()
+                            && h4_callback_absent(&file, base, limit)
                             && guard_h4_callback(text)
                         {
                             clear_cache(vmaddr + 0x30d638, vmaddr + 0x30d640);
@@ -2529,6 +2545,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn h4_callback_checks_the_selected_slice_and_preserves_a_live_callback() {
+        // SAFETY: create a private sparse file, owned by this test.
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"h4".as_ptr(), 1) as c_int };
+        assert!(fd >= 0);
+        // SAFETY: this is the sole owner of fd.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let base = 0x4000;
+        let limit = H4_TABLE_24C69 + 0x68;
+        let offset = base + H4_TABLE_24C69;
+        let mut table = [0u8; 0x68];
+        table[0] = 1;
+        file.write_all_at(&table, offset).unwrap();
+        assert!(!h4_callback_absent(&file, base, limit), "missing normal close");
+        file.write_all_at(&1u64.to_le_bytes(), offset + 0x20).unwrap();
+        assert!(h4_callback_absent(&file, base, limit));
+        assert!(!h4_callback_absent(&file, base, limit - 1));
+        assert!(!h4_callback_absent(&file, u64::MAX, limit));
+        file.write_all_at(&[2], offset).unwrap();
+        assert!(!h4_callback_absent(&file, base, limit), "different transport");
+        file.write_all_at(&[1], offset).unwrap();
+        file.write_all_at(&1u64.to_le_bytes(), offset + 0x60).unwrap();
+        assert!(!h4_callback_absent(&file, base, limit), "implemented callback");
+        file.set_len(offset + 0x60).unwrap();
+        assert!(!h4_callback_absent(&file, base, limit), "truncated table");
+    }
+
+    #[test]
     fn h4_callback_requires_exact_dispatcher() {
         assert!(!guard_h4_callback(&mut []));
         let mut words = vec![0; 0x30d650 / 4];
@@ -2536,13 +2579,21 @@ mod tests {
         assert!(words.iter().all(|&w| w == 0));
         // Optional local validation. No firmware is needed in CI.
         if let Some(path) = std::env::var_os("ONEIOS_TEST_BLUETOOTHD_24C69") {
-            let file = std::fs::read(path).unwrap();
-            let mut text: Vec<_> = file[..0x30d650].chunks_exact(4).map(rd_u32).collect();
-            assert_eq!(rd_u32(&file[0xc31108..]), 1);
-            assert_eq!(rd_u64(&file[0xc31168..]), 0);
+            let file = File::open(path).unwrap();
+            assert!(h4_callback_absent(&file, 0, file.metadata().unwrap().len()));
+            let mut bytes = vec![0u8; 0x318228];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            let mut text: Vec<_> = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
             assert!(guard_h4_callback(&mut text));
             assert!(!guard_h4_callback(&mut text));
             assert_eq!(text[0x30d638 / 4..0x30d640 / 4], [0x7100053f, 0x7a4b8924]);
+            // LR 0x100318218 belongs to the optional callback. The following
+            // BL still dispatches normal shutdown to the populated close slot.
+            for (site, target) in [(0x318214, 0x30d62c), (0x318224, 0x30d61c)] {
+                let mut branch = 0;
+                assert!(encode_b(site, target, &mut branch));
+                assert_eq!(text[site as usize / 4], branch | 0x80000000);
+            }
         }
     }
 

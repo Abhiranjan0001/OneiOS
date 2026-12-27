@@ -1486,7 +1486,9 @@ The S24 Ultra in [#646](https://github.com/akshaynexus/OneiOS/issues/646) record
 `bluetoothd` null calls with link register `0x100318218`. The same fault appears in
 [#645](https://github.com/akshaynexus/OneiOS/issues/645). The transport dispatcher
 called an empty H4 callback after controller startup. iKernel now includes H4 in
-the dispatcher's existing skip list for this one callback. Other HCI traffic and
+the dispatcher's existing skip list for this one callback. The loader checks
+the H4 table in the selected slice and preserves normal shutdown. If the
+optional callback is implemented, the dispatcher stays unchanged. Other HCI traffic and
 the hardware HAL stay on their usual path.
 
 Host-tested against the local 24C69 executable, phone not booted. From
