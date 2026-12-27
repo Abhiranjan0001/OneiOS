@@ -1648,6 +1648,7 @@ fn automatic_profiles_require_ikernel_and_hardware_metal() {
     write(runtime.join("bin/ikernel-gpuhost"), "fixture");
     let c = run(&base).unwrap();
     assert!(c.require_metal && c.host.is_none() && !c.confirmed_s24_ultra_b);
+    assert_eq!(c.host_device, "auto");
     assert_eq!(c.engine, Engine::Ikernel);
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert_eq!(c.display, DisplayBackend::Drm);

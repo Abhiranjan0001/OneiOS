@@ -6760,7 +6760,11 @@ The separate 24A446 BBUpdater transport error remains unverified.
 ### S25 Ultra and S26 Ultra data handoff
 
 The [native packet data fallback](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
-requires a matched SM-S938 / pa3q / SM8750 or SM-S948B / m3q / SM8850.
+accepts a matched SM-S938 / pa3q / SM8750 or SM-S948B / m3q / SM8850.
+On the automatic REDMAGIC NX809J (canoe, SM8850, QTI), explicit `native-cellular=1`
+also enables the bearer. Report #642 recorded `primary=cellular nameservers=0`.
+Verify a live PDN, nonzero nameservers and a page load with Wi-Fi off on the phone.
+Use `ONEIOS_S25_PDN=0` to restore the previous bearer selection.
 The S25 Ultra profile enables native cellular by default for takeover. A saved
 `native-cellular=0` still wins. S26 Ultra retains its separate opt-in.
 Each session owns its network changes and preserves pre-existing Android routes,

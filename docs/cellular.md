@@ -727,14 +727,25 @@ bearer. The contributor saw this with an MTS SIM, including after toggling
 cellular data in Settings.
 
 The fallback requires iKernel Takeover, an enabled native modem bridge and a
-matching physical phone and profile: SM-S938 / pa3q / SM8750 for S25 Ultra,
-or SM-S948B / m3q / SM8850 for S26 Ultra. On S26 Ultra, set
+matching physical phone and profile. The named matches are SM-S938 / pa3q / SM8750
+for S25 Ultra and SM-S948B / m3q / SM8850 for S26 Ultra. On S26 Ultra, set
 `s26-cellular=1`; explicit `native-cellular=0` wins. Simulation, hosted XNU,
 `wifi=cell`, other profiles and disabled native cellular leave the fallback
 off. `ONEIOS_S25_PDN=0` disables it without disabling the modem bridge.
 An environment override cannot opt another phone in. The host PDN path has
 no iOS-version whitelist; individual guest adaptations still require a verified
 code signature.
+
+The [REDMAGIC 11 Pro+ report](https://github.com/akshaynexus/OneiOS/issues/642)
+shows live QMUX on runtime 0.1.123, but switching from Wi-Fi to an inherited
+Android rmnet link repeatedly published `primary=cellular nameservers=0`.
+With `native-cellular=1`, the automatic iKernel profile now uses the same
+WDS worker when the live model and device both match NX809J, platform canoe,
+SoC SM8850 and manufacturer QTI. The S26 Ultra profile used for automatic
+display defaults grants no radio permissions. Host tests cover the gate and
+DNS handoff. On the phone, check for `pdn: PDN up on rmnet_data7`, nonzero
+cellular nameservers, a page load with Wi-Fi off and Android data after return.
+The carrier connection and the availability of rmnet_data7 remain unverified.
 
 The S25 Ultra device row requests native cellular for takeover by default. A saved
 `native-cellular=0` overrides the row. `native-cellular-apn` supplies an optional fallback
