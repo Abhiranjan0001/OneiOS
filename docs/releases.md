@@ -1,5 +1,13 @@
 # Releases
 
+## v0.1.124
+
+[OneiOS 0.1.124](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.124) · [Android app 0.5.264](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.124/OneiOS-0.5.264-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.124)
+
+The [main changelog](changelogs/v0.1.124.md) covers the OneMacOS setup files, GPU checks,
+Wi-Fi network names, return to Android and build progress. The [kit changelog](changelogs/sapd-kit-0.1.124.md)
+records the companion contents. Android revision `ed2ffbab` has version code 393.
+
 ## v0.1.123
 
 [OneiOS 0.1.123](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.123) · [Android app 0.5.262](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.123/OneiOS-0.5.262-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.123)
@@ -732,7 +740,7 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
 
 [Full runtime changelog](https://github.com/akshaynexus/OneiOS/compare/v0.1.93...v0.1.94) · [Full OneOS changelog](https://github.com/akshaynexus/OneOS/compare/fa6445de...a22cd1d6)
 
-## Unreleased native runtime
+## Android compatibility in 0.1.124
 
 - **Snapdragon S22.** App revision `ed2ffbab` lets the runtime check Turnip on
   [SCG13 and SM-S9010](s22.md#base-galaxy-s22-with-automatic-ikernel-detection) when Android advertises
@@ -743,6 +751,8 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
   [Galaxy A24](https://github.com/akshaynexus/OneiOS/issues/640) before setup.
   The app shows **GPU not supported** and suppresses new and queued unsupported-device reports.
   See [GPU checks](gpu.md) for the exact models. Host-tested only.
+
+## Unreleased native runtime
 
 - **iDroid 60710777.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
   move to [iDroid 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851).
