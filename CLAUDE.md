@@ -57,6 +57,17 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > closes them automatically. In PRs, technical docs and handoffs, distinguish host tests from phone boots.
 > Name the devices tested and include the evidence for each result.
 
+> **Galaxy A series and iKernel (2026-12-27).** OneiOS does not officially support iKernel on Samsung Galaxy
+> A-series phones. During issue triage, including after releases, check the model, engine, latest comments and
+> linked PRs. Reply once that the device is unsupported and close individual A-series iKernel reports and
+> support requests as **not planned**. Verify the closure and unlink the issue. A community boot or an
+> automatic profile alone does not establish support.
+>
+> Keep a report open when a project PR is adding support for that model. Review support PRs on their merits.
+> Once a support PR lands, check what it covers before applying this rule. Assess hosted XNU, mixed-device
+> trackers and bugs affecting supported phones separately. If the device or engine is unclear, check the
+> evidence before closing.
+
 > **Review open issues after every release (2026-12-26).** Once the release is public, automatically review all
 > open GitHub issues in this repository, including older reports. Read each report and its latest comments.
 > Compare the reported device, engine, build and symptoms with the fixes in the published tag and the assets
