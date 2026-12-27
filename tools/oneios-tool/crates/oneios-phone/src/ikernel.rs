@@ -7,6 +7,9 @@
 //! - `stage [DIR]`: `oneios-tool build ikernel`'s output (default `out/ikernel`) to `/data/local/tmp/oneios/ikernel`:
 //!   `bin/` (ikernel, ikernel-ref, fwprep), `guest/` (files for the iOS root, laid out as there) and `gpu/`
 //!   (gpu-host and its library). Each file is checked by SHA-256 on the phone before it is put in place.
+//! - `install-jailbreak [--archive PATH] [--replace]`: install the rootless bootstrap on a stopped guest.
+//!   Subsequent installs refresh the bundled apps and registration tools while keeping installed packages.
+//!   The Android app uses `install-jailbreak --local` as root with its bundled archive on stdin.
 //! - `prepare-root`: iDroid's firmware (iPhone14,7, iOS 27.2.1 24B156) made into a root ON THE PHONE: the three
 //!   IPSW members are downloaded there by the staged runtime's own `oneios-tool remotezip get` (no copy on this
 //!   computer), then `fwprep install` (iDroid's, Go) makes `ikernel/root`. Detached; its log is `prepare`.
@@ -276,8 +279,15 @@ pub enum Command {
     /// Install a verified rootless Procursus/Sileo archive and its included apps into the staged iKernel root.
     InstallJailbreak {
         /// Built `jb.tar.gz` from `oneios-tool build ikernel jailbreak`
-        #[arg(long)]
+        #[arg(long, default_value = "out/ikernel-cache/jailbreak/jb.tar.gz")]
         archive: PathBuf,
+        /// Replace a OneiOS-managed /var/jb and keep the old tree as jb.old-<time>.
+        /// By default, refresh Sileo, OneInstaller (when bundled) and the registration tools.
+        #[arg(long)]
+        replace: bool,
+        /// Android root only. Read the app's trusted bootstrap from stdin (maximum 128 MiB).
+        #[arg(long, conflicts_with_all = ["archive", "replace"])]
+        local: bool,
     },
     /// Copy a built guest app bundle into the staged root's /var/jb/Applications (no image rebuild; the
     /// boot-time uicache job registers it on the next guest start).
@@ -786,32 +796,299 @@ fn install_guest_app(adb: &Adb, app: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install_jailbreak(adb: &Adb, archive: &Path) -> Result<()> {
+// Procursus uses guest-absolute links and one system timezone link. Relative links must
+// resolve below the bootstrap, including when the tar is extracted outside the guest.
+fn valid_bootstrap_link(path: &Path, target: &Path) -> bool {
+    use std::path::Component;
+    if target.is_absolute() {
+        let timezone = path == Path::new("etc/localtime") && target == Path::new("/var/db/timezone/localtime");
+        return (timezone || target.starts_with("/var/jb") || target.starts_with("/private/var/jb"))
+            && !target.components().any(|c| c == Component::ParentDir);
+    }
+    let Some(parent) = path.parent() else { return false };
+    let mut resolved = parent.to_owned();
+    for part in target.components() {
+        match part {
+            Component::Normal(name) => resolved.push(name),
+            Component::ParentDir if !resolved.pop() => return false,
+            _ => (),
+        }
+    }
+    !target.as_os_str().is_empty()
+}
+
+/// Check the archive before publishing it or asking root to unpack it. No entry may be written
+/// through a guest link. Older Sileo-only bootstraps are accepted without OneInstaller.
+pub fn validate_jailbreak_archive(archive: &Path) -> Result<()> {
+    use std::io::Read;
+    use std::path::Component;
+
+    let relative = |path: &Path| -> Result<PathBuf> {
+        ensure!(
+            path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+            "unsafe bootstrap path {}",
+            path.display()
+        );
+        Ok(path.strip_prefix(".").unwrap_or(path).to_owned())
+    };
+    let mut entries = std::collections::HashMap::new();
+    let mut gzip = flate2::read::GzDecoder::new(fs::File::open(archive)?);
+    for entry in tar::Archive::new(&mut gzip).entries()? {
+        let mut entry = entry?;
+        let path = relative(&entry.path()?)?;
+        let kind = entry.header().entry_type();
+        ensure!(!path.as_os_str().is_empty() || kind.is_dir(), "invalid bootstrap root");
+        if kind.is_hard_link() {
+            let target = relative(&entry.link_name()?.context("missing bootstrap hard link target")?)?;
+            ensure!(matches!(entries.get(&target), Some((tar::EntryType::Regular, _))), "unsafe bootstrap hard link");
+        } else if kind.is_symlink() {
+            let target = entry.link_name()?.context("missing bootstrap symlink target")?;
+            ensure!(valid_bootstrap_link(&path, &target), "unsafe bootstrap symlink {}", path.display());
+        } else {
+            ensure!(kind.is_file() || kind.is_dir(), "unexpected bootstrap file type");
+        }
+        let mode = entry.header().mode()?;
+        ensure!(!kind.is_file() || mode & 0o6000 == 0, "unexpected set-id bootstrap file");
+        let file_mode = (kind.is_file() && entry.size() > 0).then_some(mode);
+        if path == Path::new("Applications/OneInstaller.app/Info.plist") {
+            ensure!(kind.is_file() && entry.size() <= 1024 * 1024, "invalid OneInstaller Info.plist");
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            let info = oneios_fwprep::plistx::unmarshal(&bytes).map_err(|e| anyhow!("OneInstaller Info.plist: {e}"))?;
+            let dict = info.as_dictionary().context("invalid OneInstaller Info.plist")?;
+            ensure!(
+                dict.get("CFBundleExecutable").and_then(|v| v.as_string()) == Some("TrollStoreLite")
+                    && dict.get("CFBundleIdentifier").and_then(|v| v.as_string()) == Some("com.opa334.TrollStoreLite"),
+                "unexpected OneInstaller Info.plist"
+            );
+        }
+        ensure!(entries.insert(path, (kind, file_mode)).is_none(), "duplicate bootstrap archive path");
+    }
+    std::io::copy(&mut gzip, &mut std::io::sink())?;
+    for path in entries.keys() {
+        ensure!(
+            path.ancestors().skip(1).all(|p| entries.get(p).is_none_or(|(kind, _)| kind.is_dir())),
+            "linked bootstrap parent of {}",
+            path.display()
+        );
+    }
+    let file_mode = |name: &str| entries.get(Path::new(name)).and_then(|(_, mode)| *mode);
+    let executable = |name: &str| file_mode(name).is_some_and(|mode| mode & 0o111 != 0);
+    for name in ["usr/bin/apt", "usr/bin/dpkg", "usr/bin/oneios-ipa", "usr/bin/uicache", "Applications/Sileo.app/Sileo"]
+    {
+        ensure!(executable(name), "missing or non-executable bootstrap tool {name}");
+    }
+    for name in ["Library/dpkg/status", "Applications/Sileo.app/Info.plist"] {
+        ensure!(file_mode(name).is_some(), "missing or empty bootstrap file {name}");
+    }
+    if entries.keys().any(|p| p.starts_with("Applications/OneInstaller.app")) {
+        ensure!(
+            file_mode("Applications/OneInstaller.app/Info.plist").is_some()
+                && executable("Applications/OneInstaller.app/TrollStoreLite")
+                && executable("Applications/OneInstaller.app/trollstorehelper"),
+            "incomplete OneInstaller.app"
+        );
+    }
+    Ok(())
+}
+
+/// Stage on the same filesystem as /var/jb. A fresh install is one rename. On an update only
+/// the bundled apps and tools move, with their originals held until every rename succeeds.
+fn install_jailbreak_script(remote: &str, digest: &str, root: &str, busybox: &str, replace: bool) -> String {
+    let replace = u8::from(replace);
+    format!(
+        r#"set -eu
+umask 022
+archive='{remote}'; var='{root}/private/var'; busybox='{busybox}'; replace={replace}; digest='{digest}'
+require_stopped() {{
+    if pidof xnuhost ikernel >/dev/null 2>&1; then fail 'stop iOS before installing'; fi
+    {busy}
+}}
+"#,
+        busy = busy_check().trim_end(),
+    ) + r#"
+fail() { echo "$*" >&2; exit 1; }
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+directory() { [ ! -L "$1" ] && [ -d "$1" ]; }
+regular() { [ ! -L "$1" ] && [ -f "$1" ] && [ -s "$1" ]; }
+executable() { regular "$1" && [ -x "$1" ]; }
+trap 'rm -f "$archive"' EXIT
+require_stopped
+jb="$var/jb"
+[ -d "$var" ] && [ "$(realpath "$var")" = "$var" ] || fail 'missing or linked iKernel root'
+
+# Exclusive staging also protects any backups left by an interrupted install.
+work="$var/.jb-bootstrap-new"
+tmp="$work/new"; saved="$work/saved"
+old=; restoring=; installing=; created=
+cleanup() {
+    trap - EXIT HUP INT TERM
+    rm -f "$archive" || :
+    # A missing source means that rename completed, even if a signal interrupted the shell.
+    for rel in $installing; do
+        if ! exists "$tmp/$rel"; then mv "$jb/$rel" "$tmp/$rel" || fail "rollback failed, kept $work"; fi
+    done
+    for rel in $restoring; do
+        if exists "$saved/$rel"; then mv "$saved/$rel" "$jb/$rel" || fail "rollback failed, kept $work"; fi
+    done
+    for dir in $created; do rmdir "$jb/$dir" || :; done
+    if [ -n "$old" ] && ! exists "$jb"; then mv "$old" "$jb" || fail "restore /var/jb from $old"; fi
+    rm -rf "$work"
+}
+mkdir -m 0700 "$work" || fail "another or interrupted installation, check $work"
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+if exists "$jb"; then
+    directory "$jb" && [ ! -L "$jb/.oneios_jb_enabled" ] && [ -f "$jb/.oneios_jb_enabled" ] ||
+        fail 'refusing to change an unmanaged or linked /var/jb'
+fi
+regular "$archive" || fail 'bootstrap archive missing'
+cp "$archive" "$work/jb.tar.gz"
+got=$("$busybox" sha256sum "$work/jb.tar.gz" | cut -d' ' -f1)
+[ "$got" = "$digest" ] || fail 'bootstrap archive SHA-256 mismatch'
+mkdir -m 0755 "$tmp"
+# Preserve the archive's sticky tmp and mobile-writable Sileo lists inside the private staging area.
+(umask 000; "$busybox" tar -xopzf "$work/jb.tar.gz" -C "$tmp")
+for dir in Applications Applications/Sileo.app usr usr/bin Library Library/dpkg; do
+    directory "$tmp/$dir" || fail "missing or linked bootstrap directory $dir"
+done
+regular "$tmp/Applications/Sileo.app/Info.plist" && executable "$tmp/Applications/Sileo.app/Sileo" ||
+    fail 'incomplete Sileo.app'
+executable "$tmp/usr/bin/oneios-ipa" && executable "$tmp/usr/bin/uicache" || fail 'bootstrap registration tools missing'
+executable "$tmp/usr/bin/dpkg" && executable "$tmp/usr/bin/apt" && regular "$tmp/Library/dpkg/status" ||
+    fail 'bootstrap package manager missing'
+apps=Sileo
+items='Applications/Sileo.app usr/bin/oneios-ipa usr/bin/uicache'
+legacy=
+app="$tmp/Applications/OneInstaller.app"
+if exists "$app"; then
+    directory "$app" && regular "$app/Info.plist" && executable "$app/TrollStoreLite" &&
+        executable "$app/trollstorehelper" || fail 'incomplete OneInstaller.app'
+    apps='Sileo and OneInstaller'
+    items="$items Applications/OneInstaller.app"
+    # Both names have the same bundle ID. Retire the legacy app only with a valid replacement.
+    legacy=Applications/TrollStoreLite.app
+    rm -rf "$tmp/$legacy"
+fi
+# Only this explicit command opts into the bootstrap. Never import an archive's tweak setting.
+rm -f "$tmp/.oneios_jb_enabled" "$tmp/.oneios_tweaks_enabled"
+printf '1\n' > "$tmp/.oneios_jb_enabled"
+"$busybox" chown -hR 0:0 "$tmp"
+if directory "$tmp/var" && directory "$tmp/var/mobile"; then
+    "$busybox" chown -hR 501:501 "$tmp/var/mobile"
+fi
+require_stopped
+if [ -d "$jb" ] && [ "$replace" = 0 ]; then
+    mkdir -p "$saved/Applications" "$saved/usr/bin" "$saved/usr/lib"
+    dirs='Applications usr usr/bin'
+    if [ -n "$legacy" ] && directory "$tmp/usr/lib"; then dirs="$dirs usr/lib"; fi
+    for dir in $dirs; do
+        if ! exists "$jb/$dir"; then mkdir -m 0755 "$jb/$dir"; created="$dir $created"; fi
+        directory "$jb/$dir" || fail "unsafe /var/jb/$dir"
+    done
+    # Older bootstraps can lack OneInstaller's ldid or its libraries. Leave installed packages intact.
+    if [ -n "$legacy" ] && directory "$tmp/usr/lib"; then
+        for rel in usr/bin/ldid usr/lib/libplist-2.0.3.dylib usr/lib/libiosexec.1.dylib usr/lib/libcrypto.3.dylib; do
+            if ! exists "$jb/$rel" && regular "$tmp/$rel"; then items="$items $rel"; fi
+        done
+    fi
+    restoring="$items $legacy"
+    for rel in $restoring; do
+        if exists "$jb/$rel"; then mv "$jb/$rel" "$saved/$rel"; fi
+    done
+    installing="$items"
+    for rel in $installing; do mv "$tmp/$rel" "$jb/$rel"; done
+    installing= restoring= created=
+    echo "refreshed $apps with registration tools, kept installed packages"
+else
+    if [ -d "$jb" ]; then
+        old="$jb.old-$(date +%s)"
+        if exists "$old"; then fail "backup already exists at $old"; fi
+        mv "$jb" "$old"
+    fi
+    mv "$tmp" "$jb"
+    if [ -n "$old" ]; then echo "kept the previous /var/jb at $old"; fi
+    echo "installed the bootstrap with $apps in /var/jb"
+fi
+"#
+}
+
+const MAX_BOOTSTRAP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Created exclusively in the locked, root-owned stage. Drop also covers short reads,
+/// validation failures and a failure to start the installer shell.
+struct BootstrapUpload(PathBuf);
+
+impl Drop for BootstrapUpload {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn receive_bootstrap(stage: &Path, mut input: impl std::io::Read, limit: u64) -> Result<BootstrapUpload> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = stage.join(format!(".jb-upload-{}.tar.gz", std::process::id()));
+    let mut file = fs::File::options().write(true).create_new(true).mode(0o600).open(&path)?;
+    let upload = BootstrapUpload(path);
+    let meta = file.metadata()?;
+    ensure!(meta.uid() == stage.metadata()?.uid() && meta.mode() & 0o077 == 0, "unsafe bootstrap upload");
+    let size = std::io::copy(&mut std::io::Read::take(&mut input, limit), &mut file)?;
+    ensure!(size > 0, "empty bootstrap on stdin");
+    ensure!(size < limit || input.read(&mut [0])? == 0, "bootstrap exceeds {limit} bytes");
+    Ok(upload)
+}
+
+fn install_jailbreak_local() -> Result<()> {
+    use prepare_v54::upgrade::{directory, stopped};
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    ensure!(cfg!(target_os = "android") && unsafe { libc::geteuid() } == 0, "--local requires Android root");
+    let stage = Path::new(crate::adb::STAGE);
+    let meta = directory(stage)?;
+    ensure!(meta.uid() == 0 && meta.mode() & 0o022 == 0, "unsafe OneiOS stage");
+    let lock = fs::File::open(stage)?;
+    lock.try_lock().context("another iKernel preparation is running")?;
+    stopped(stage)?;
+    let (root, _) = prepare_v54::configured_root(stage)?;
+    ensure!(root == stage.join("ikernel-root"), "bootstrap installation requires the default iKernel root");
+    directory(&root.join("private/var")).context("prepare iKernel first")?;
+    let upload = receive_bootstrap(stage, std::io::stdin().lock(), MAX_BOOTSTRAP_BYTES)?;
+    validate_jailbreak_archive(&upload.0).context("checking the bundled bootstrap")?;
+    let digest = oneios_common::sha256_file(&upload.0)?.1;
+    stopped(stage)?;
+    let script = install_jailbreak_script(
+        upload.0.to_str().context("invalid upload path")?,
+        &digest,
+        root.to_str().context("invalid root path")?,
+        crate::adb::BUSYBOX,
+        false,
+    );
+    let mut shell = std::process::Command::new("/system/bin/sh");
+    shell.env_clear().env("PATH", "/system/bin").args(["-c", &script]).stdin(std::process::Stdio::null());
+    let progress = oneios_common::progress::TaskProgress::new("Install rootless bootstrap");
+    let status = oneios_common::progress::run_command_with_progress(&mut shell, &progress, true)
+        .context("running the bootstrap installer")?;
+    if !status.success() {
+        progress.fail("bootstrap installation failed");
+        bail!("bootstrap installation failed ({status})");
+    }
+    progress.finish();
+    Ok(())
+}
+
+fn install_jailbreak(adb: &Adb, archive: &Path, replace: bool) -> Result<()> {
     adb.refuse_in_session()?;
     refuse_running(adb)?;
-    let archive = fs::canonicalize(archive).with_context(|| format!("archive {}", archive.display()))?;
+    let archive = fs::canonicalize(archive)
+        .with_context(|| format!("archive {} (run oneios-tool build ikernel jailbreak first)", archive.display()))?;
     ensure!(archive.is_file(), "{} is not a regular file", archive.display());
     let digest = oneios_common::sha256_file(&archive)?.1;
-    let remote = "/data/local/tmp/oneios-jailbreak-install.tar.gz".to_owned();
+    validate_jailbreak_archive(&archive).context("checking the rootless bootstrap")?;
+    let remote = format!("/data/local/tmp/oneios-jailbreak-{}.tar.gz", std::process::id());
     adb.push(archive.to_str().context("archive path is not UTF-8")?, &remote)?;
     let root = format!("{}/ikernel-root", crate::adb::STAGE);
-    let jb = format!("{root}/private/var/jb");
-    let temp = format!("{root}/private/var/.jb-bootstrap-new");
-    let script = format!(
-        "set -eu\narchive='{remote}'\nroot='{root}'\njb='{jb}'\ntmp='{temp}'\nbusybox='{busybox}'\n\
-         [ -d \"$root/private/var\" ] || {{ echo 'iKernel root is not prepared'; exit 1; }}\n\
-         [ ! -e \"$jb\" ] || [ -f \"$jb/.oneios_jb_enabled\" ] || {{ echo 'refusing to overwrite an existing /var/jb without its OneiOS marker'; exit 1; }}\n\
-         got=\"$($busybox sha256sum \"$archive\" | cut -d' ' -f1)\"\n\
-         [ \"$got\" = '{digest}' ] || {{ echo 'bootstrap archive SHA-256 mismatch'; exit 1; }}\n\
-         rm -rf \"$tmp\"; mkdir -p \"$tmp\"\n\
-         $busybox tar -xzf \"$archive\" -C \"$tmp\"\n\
-         [ -d \"$tmp/Applications/Sileo.app\" ] || {{ echo 'bootstrap app payload incomplete'; exit 1; }}\n\
-         [ -x \"$tmp/usr/bin/oneios-ipa\" ] && [ -x \"$tmp/usr/bin/uicache\" ] || {{ echo 'bootstrap registration tools missing'; exit 1; }}\n\
-         mkdir -p \"$jb/Applications\" \"$jb/usr/bin\"; for app in Sileo; do rm -rf \"$jb/Applications/$app.app\"; $busybox cp -a \"$tmp/Applications/$app.app\" \"$jb/Applications/$app.app\"; done; for tool in oneios-ipa uicache; do cp -f \"$tmp/usr/bin/$tool\" \"$jb/usr/bin/$tool\"; chmod 0755 \"$jb/usr/bin/$tool\"; done; printf '1\\n' > \"$jb/.oneios_jb_enabled\"\n\
-         rm -rf \"$tmp\" \"$archive\"\n\
-         echo 'installed Sileo under /var/jb/Applications (OneInstaller goes in with phone ikernel install-guest-app)'\n",
-        busybox = crate::adb::BUSYBOX,
-    );
+    let script = install_jailbreak_script(&remote, &digest, &root, crate::adb::BUSYBOX, replace);
     print!("{}", adb.root_ok(&script, "installing rootless bootstrap and apps")?);
     Ok(())
 }
@@ -1701,6 +1978,7 @@ pub fn collect_update_items(
             path == Path::new(pack::IKERNEL_ISLAND)
                 || path == Path::new(pack::IKERNEL_BOOT_GUARD)
                 || path == Path::new(pack::IKERNEL_VPN_AUTH)
+                || path == Path::new(pack::IKERNEL_INSTALLER)
                 || path == Path::new(pack::IKERNEL_CAMERA_ZOOM)
                 || pack::ikernel_guest_files()
                     .chain(pack::IKERNEL_APP_FILES)
@@ -2507,6 +2785,10 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
 // ---------------------------------------------------------------- the command
 
 pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
+    if let Command::InstallJailbreak { local: true, .. } = &command {
+        ensure!(serial.is_none(), "choose --local or --serial");
+        return install_jailbreak_local().map(|_| 0);
+    }
     if let Command::UpdateV54 { local, check } = &command {
         if serial.is_some() {
             bail!("choose --local or --serial");
@@ -2613,7 +2895,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
         Command::OldV54 { .. } => unreachable!("on-device cleanup handled before connecting to adb"),
         Command::Stage { dir, .. } => stage(&adb, &dir).map(|_| 0),
-        Command::InstallJailbreak { archive } => install_jailbreak(&adb, &archive).map(|_| 0),
+        Command::InstallJailbreak { archive, replace, .. } => install_jailbreak(&adb, &archive, replace).map(|_| 0),
         Command::InstallGuestApp { app } => install_guest_app(&adb, &app).map(|_| 0),
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
         Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
@@ -3962,6 +4244,331 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jailbreak_install_defaults_to_the_built_archive_and_keeps_existing_packages() {
+        use clap::{FromArgMatches, Subcommand};
+        let parse = |args: &[&str]| {
+            let cmd = Command::augment_subcommands(clap::Command::new("ikernel"));
+            let Command::InstallJailbreak { archive, replace, local: false } =
+                Command::from_arg_matches(&cmd.try_get_matches_from(args).unwrap()).unwrap()
+            else {
+                panic!("wrong subcommand")
+            };
+            (archive, replace)
+        };
+        assert_eq!(
+            parse(&["ikernel", "install-jailbreak"]),
+            (PathBuf::from("out/ikernel-cache/jailbreak/jb.tar.gz"), false)
+        );
+        assert_eq!(
+            parse(&["ikernel", "install-jailbreak", "--archive", "other.tgz", "--replace"]),
+            (PathBuf::from("other.tgz"), true)
+        );
+    }
+
+    #[test]
+    fn jailbreak_local_accepts_only_stdin_on_rooted_android() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let args = ["ikernel", "install-jailbreak", "--local"];
+        for extra in [&["--archive", "file"][..], &["--replace"], &["/tmp/stage"]] {
+            assert!(Cli::try_parse_from(args.iter().chain(extra)).is_err());
+        }
+        let parse = || Cli::try_parse_from(args).unwrap().cmd;
+        assert!(matches!(parse(), Command::InstallJailbreak { local: true, replace: false, .. }));
+        assert!(main(Some("SERIAL"), parse()).unwrap_err().to_string().contains("--serial"));
+        #[cfg(not(target_os = "android"))]
+        assert!(main(None, parse()).unwrap_err().to_string().contains("Android root"));
+    }
+
+    #[cfg(unix)]
+    mod jailbreak {
+        use super::*;
+        use oneios_fwprep::plistx::{dict, marshal_binary, s};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        const INSTALLER: &str = "Applications/OneInstaller.app";
+        const LEGACY: &str = "Applications/TrollStoreLite.app";
+        const STATUS: &str = "Library/dpkg/status";
+        const TWEAKS: &str = ".oneios_tweaks_enabled";
+
+        struct Fixture {
+            top: PathBuf,
+            src: PathBuf,
+            jb: PathBuf,
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.top);
+            }
+        }
+
+        impl Fixture {
+            fn new(name: &str) -> Self {
+                let top = std::env::temp_dir()
+                    .canonicalize()
+                    .unwrap()
+                    .join(format!("oneios-jb-{name}-{}", std::process::id()));
+                fs::create_dir(&top).unwrap();
+                let src = top.join("src");
+                let jb = top.join("root/private/var/jb");
+                fs::create_dir_all(jb.parent().unwrap()).unwrap();
+                for rel in [
+                    "Applications/Sileo.app/Info.plist",
+                    "Applications/Sileo.app/Sileo",
+                    "Applications/OneInstaller.app/TrollStoreLite",
+                    "Applications/OneInstaller.app/trollstorehelper",
+                    "usr/bin/oneios-ipa",
+                    "usr/bin/uicache",
+                    "usr/bin/dpkg",
+                    "usr/bin/apt",
+                    "usr/bin/ldid",
+                    "usr/lib/libplist-2.0.3.dylib",
+                    "etc/apt/sources.list",
+                    "var/mobile/profile",
+                    STATUS,
+                    TWEAKS,
+                ] {
+                    let f = src.join(rel);
+                    fs::create_dir_all(f.parent().unwrap()).unwrap();
+                    fs::write(&f, "new").unwrap();
+                    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                let info = dict([
+                    ("CFBundleIdentifier", s("com.opa334.TrollStoreLite")),
+                    ("CFBundleExecutable", s("TrollStoreLite")),
+                ]);
+                fs::write(src.join(INSTALLER).join("Info.plist"), marshal_binary(&info).unwrap()).unwrap();
+                // Exercise the actual shell script and tar. Only chown requires a root stand-in.
+                let busybox = top.join("busybox");
+                fs::write(&busybox, "#!/bin/sh\n[ \"$1\" = chown ] || exec \"$@\"\necho \"$@\" >> \"$0.log\"\n")
+                    .unwrap();
+                fs::set_permissions(&busybox, fs::Permissions::from_mode(0o755)).unwrap();
+                Self { top, src, jb }
+            }
+
+            fn run(&self, replace: bool, preamble: &str) -> Result<String> {
+                let archive = self.top.join("jb.tar.gz");
+                let status = std::process::Command::new("tar")
+                    .current_dir(&self.top)
+                    .env("COPYFILE_DISABLE", "1")
+                    .args(["-czf", "jb.tar.gz", "-C", "src", "."])
+                    .status()?;
+                ensure!(status.success(), "fixture tar failed");
+                validate_jailbreak_archive(&archive)?;
+                let script = install_jailbreak_script(
+                    archive.to_str().unwrap(),
+                    &oneios_common::sha256_file(&archive)?.1,
+                    self.top.join("root").to_str().unwrap(),
+                    self.top.join("busybox").to_str().unwrap(),
+                    replace,
+                );
+                let output = std::process::Command::new("sh")
+                    .current_dir(&self.top)
+                    .arg("-c")
+                    .arg(format!("pidof() {{ return 1; }}\n{preamble}\n{script}"))
+                    .output()?;
+                assert!(!archive.exists());
+                ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                Ok(String::from_utf8(output.stdout)?)
+            }
+
+            fn read(&self, rel: &str) -> String {
+                fs::read_to_string(self.jb.join(rel)).unwrap()
+            }
+        }
+
+        #[test]
+        fn local_upload_is_bounded_private_exclusive_and_cleaned_up() {
+            use std::os::unix::fs::MetadataExt;
+            let f = Fixture::new("stdin");
+            let receive = |bytes: &[u8]| receive_bootstrap(&f.top, bytes, 4);
+            assert!(receive(b"").is_err());
+            assert!(receive(b"12345").is_err());
+            let upload = receive(b"1234").unwrap();
+            let meta = upload.0.metadata().unwrap();
+            assert_eq!(meta.mode() & 0o777, 0o600);
+            assert_eq!(meta.uid(), f.top.metadata().unwrap().uid());
+            assert!(receive(b"new").is_err());
+            assert_eq!(fs::read(&upload.0).unwrap(), b"1234");
+            let path = upload.0.clone();
+            drop(upload);
+            assert!(!path.exists());
+            symlink(f.src.join(STATUS), &path).unwrap();
+            assert!(receive(b"bad").is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+        }
+
+        #[test]
+        fn fresh_install_sets_ownership_and_never_opts_into_tweaks() {
+            use std::os::unix::fs::MetadataExt;
+            let f = Fixture::new("fresh");
+            for (dir, mode) in [("tmp", 0o1777), ("var/lib/apt/sileolists", 0o777)] {
+                fs::create_dir_all(f.src.join(dir)).unwrap();
+                fs::set_permissions(f.src.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+            }
+            assert!(f.run(false, "echo corrupt >> jb.tar.gz").unwrap_err().to_string().contains("SHA-256 mismatch"));
+            assert!(!f.jb.exists());
+            assert!(f.run(false, "pidof() { return 0; }").unwrap_err().to_string().contains("stop iOS"));
+            assert!(!f.jb.exists());
+            assert!(f.run(false, "").unwrap().contains("Sileo and OneInstaller"));
+            for rel in [
+                "usr/bin/dpkg",
+                "usr/bin/apt",
+                STATUS,
+                "var/mobile/profile",
+                "Applications/OneInstaller.app/trollstorehelper",
+            ] {
+                assert_eq!(f.read(rel), "new");
+            }
+            assert_eq!(f.read(".oneios_jb_enabled"), "1\n");
+            assert!(!f.jb.join(TWEAKS).exists());
+            assert_eq!(f.jb.join("tmp").metadata().unwrap().mode() & 0o7777, 0o1777);
+            assert_eq!(f.jb.join("var/lib/apt/sileolists").metadata().unwrap().mode() & 0o7777, 0o777);
+            let work = f.jb.parent().unwrap().join(".jb-bootstrap-new");
+            assert!(!work.exists());
+            let staging = work.join("new");
+            assert_eq!(
+                fs::read_to_string(f.top.join("busybox.log")).unwrap(),
+                format!("chown -hR 0:0 {0}\nchown -hR 501:501 {0}/var/mobile\n", staging.display())
+            );
+        }
+
+        #[test]
+        fn preflight_accepts_guest_links_and_rejects_escaping_links() {
+            let f = Fixture::new("links");
+            symlink("/var/db/timezone/localtime", f.src.join("etc/localtime")).unwrap();
+            symlink("/var/jb/usr/bin/dpkg", f.src.join("usr/bin/absolute")).unwrap();
+            symlink("../bin/dpkg", f.src.join("usr/bin/relative")).unwrap();
+            f.run(false, "").unwrap();
+            assert_eq!(fs::read_link(f.jb.join("usr/bin/relative")).unwrap(), Path::new("../bin/dpkg"));
+            let link = f.src.join("usr/bin/escape");
+            for target in ["/data/local/tmp", "/var/jb/../other", "../../../outside"] {
+                symlink(target, &link).unwrap();
+                assert!(f.run(false, "").unwrap_err().to_string().contains("unsafe bootstrap symlink"));
+                fs::remove_file(&link).unwrap();
+            }
+        }
+
+        #[test]
+        fn managed_refresh_keeps_packages_sources_settings_and_optional_apps() {
+            let f = Fixture::new("managed");
+            fs::rename(f.src.join(INSTALLER), f.top.join("app")).unwrap();
+            assert!(!f.run(false, "").unwrap().contains("OneInstaller"));
+            fs::create_dir(f.jb.join(LEGACY)).unwrap();
+            fs::remove_file(f.jb.join("usr/bin/ldid")).unwrap();
+            let keep =
+                [STATUS, "etc/apt/sources.list", "usr/bin/local-package", "usr/lib/libplist-2.0.3.dylib", TWEAKS];
+            let renew = ["Applications/Sileo.app/Sileo", "usr/bin/uicache", "usr/bin/oneios-ipa"];
+            for rel in keep.into_iter().chain(renew) {
+                fs::write(f.jb.join(rel), "old").unwrap();
+            }
+            fs::rename(f.top.join("app"), f.src.join(INSTALLER)).unwrap();
+            assert!(f.run(false, "").unwrap().contains("kept installed packages"));
+            assert!(!f.jb.join(LEGACY).exists());
+            assert_eq!(f.read("usr/bin/ldid"), "new");
+            for rel in keep {
+                assert_eq!(f.read(rel), "old");
+            }
+            for rel in renew {
+                assert_eq!(f.read(rel), "new");
+            }
+            let binary = "Applications/OneInstaller.app/TrollStoreLite";
+            assert_eq!(f.read(binary), "new");
+            fs::remove_dir_all(f.src.join(INSTALLER)).unwrap();
+            fs::write(f.jb.join(binary), "user").unwrap();
+            f.run(false, "").unwrap();
+            assert_eq!(f.read(binary), "user");
+        }
+
+        #[test]
+        fn malformed_installer_cannot_replace_a_working_install() {
+            let f = Fixture::new("bad-app");
+            f.run(false, "").unwrap();
+            fs::write(f.jb.join(STATUS), "old").unwrap();
+            let app = f.src.join(INSTALLER);
+            for name in ["TrollStoreLite", "trollstorehelper"] {
+                let binary = app.join(name);
+                fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+                assert!(f.run(true, "").unwrap_err().to_string().contains("incomplete OneInstaller"));
+                fs::set_permissions(binary, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let info = app.join("Info.plist");
+            fs::write(&info, "invalid").unwrap();
+            assert!(f.run(false, "").unwrap_err().to_string().contains("OneInstaller Info.plist"));
+            fs::remove_file(&info).unwrap();
+            assert!(f.run(false, "").unwrap_err().to_string().contains("incomplete OneInstaller"));
+            assert_eq!(f.read(STATUS), "old");
+        }
+
+        #[test]
+        fn unmanaged_linked_and_interrupted_installs_are_protected() {
+            let f = Fixture::new("unmanaged");
+            fs::create_dir(&f.jb).unwrap();
+            fs::write(f.jb.join("user"), "old").unwrap();
+            assert!(f.run(false, "").is_err());
+            assert!(f.run(true, "").is_err());
+            let marker = f.jb.join(".oneios_jb_enabled");
+            symlink("user", &marker).unwrap();
+            assert!(f.run(false, "").is_err());
+            fs::remove_file(&marker).unwrap();
+            fs::write(marker, "1").unwrap();
+            let outside = f.top.join("outside");
+            fs::create_dir(&outside).unwrap();
+            symlink(&outside, f.jb.join("usr")).unwrap();
+            assert!(f.run(false, "").unwrap_err().to_string().contains("unsafe /var/jb/usr"));
+            assert!(!outside.join("bin").exists());
+            assert_eq!(f.read("user"), "old");
+            fs::rename(&f.jb, f.top.join("previous")).unwrap();
+            symlink(f.top.join("previous"), &f.jb).unwrap();
+            assert!(f.run(true, "").is_err());
+            fs::remove_file(&f.jb).unwrap();
+            let work = f.jb.parent().unwrap().join(".jb-bootstrap-new");
+            fs::create_dir(&work).unwrap();
+            fs::write(work.join("backup"), "saved").unwrap();
+            assert!(f.run(false, "").is_err());
+            assert_eq!(fs::read_to_string(work.join("backup")).unwrap(), "saved");
+        }
+
+        #[test]
+        fn failed_moves_restore_apps_helpers_and_the_complete_previous_tree() {
+            let f = Fixture::new("rollback");
+            f.run(false, "").unwrap();
+            let previous = [
+                STATUS,
+                "Applications/Sileo.app/Sileo",
+                "usr/bin/oneios-ipa",
+                "usr/bin/uicache",
+                "Applications/OneInstaller.app/TrollStoreLite",
+            ];
+            for rel in previous {
+                fs::write(f.jb.join(rel), "old").unwrap();
+            }
+            fs::create_dir(f.jb.join(LEGACY)).unwrap();
+            let fail_last =
+                r#"mv() { case "$1" in */new/Applications/OneInstaller.app) return 1;; esac; command mv "$@"; }"#;
+            assert!(f.run(false, fail_last).is_err());
+            for rel in previous {
+                assert_eq!(f.read(rel), "old");
+            }
+            assert!(f.jb.join(LEGACY).is_dir());
+            let fail_tree = r#"mv() { case "$1" in */.jb-bootstrap-new/new) return 1;; esac; command mv "$@"; }"#;
+            assert!(f.run(true, fail_tree).is_err());
+            assert_eq!(f.read(STATUS), "old");
+            let fixed_time = "date() { echo 123; }";
+            f.run(true, fixed_time).unwrap();
+            assert_eq!(f.read(STATUS), "new");
+            assert!(f.run(true, fixed_time).unwrap_err().to_string().contains("backup already exists"));
+            let previous = f.jb.parent().unwrap().join("jb.old-123");
+            assert_eq!(fs::read_to_string(previous.join(STATUS)).unwrap(), "old");
+        }
+    }
+
     #[test]
     fn relative_paths_reject_tildes() {
         assert!(super::valid_rel_path("assets/icon@3x.png", "file").is_ok());

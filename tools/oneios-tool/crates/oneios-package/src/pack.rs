@@ -470,6 +470,7 @@ pub const IKERNEL_BOOT_GUARD: &str = "usr/local/lib/liboneios-boot-guard.dylib";
 pub const IKERNEL_STATUS_BAR: &str = "usr/libexec/idroid-status-bar.dylib";
 /// Camera.app zoom stops shim, automatically prepared only for verified SM-S948 models.
 pub const IKERNEL_CAMERA_ZOOM: &str = "usr/local/lib/liboneios-camera-zoom.dylib";
+pub const IKERNEL_INSTALLER: &str = "usr/libexec/idroid-installd";
 /// The runtime importers accept '-' but not '@'. Only the two UIKit icon names
 /// change between the installed bundle and the transport paths below.
 pub const IKERNEL_APP: &str = "Applications/OneiOS.app";
@@ -509,6 +510,7 @@ pub fn ikernel_guest_files_in(dir: &Path) -> impl Iterator<Item = (&'static str,
         .chain(present(IKERNEL_BOOT_GUARD).then_some((IKERNEL_BOOT_GUARD, 0o755)))
         .chain(present(IKERNEL_STATUS_BAR).then_some((IKERNEL_STATUS_BAR, 0o755)))
         .chain(present(IKERNEL_CAMERA_ZOOM).then_some((IKERNEL_CAMERA_ZOOM, 0o755)))
+        .chain(present(IKERNEL_INSTALLER).then_some((IKERNEL_INSTALLER, 0o755)))
         .chain(present(IKERNEL_APP).then_some(IKERNEL_APP_FILES).into_iter().flatten())
 }
 
@@ -539,6 +541,8 @@ fn check_guest_layout(dir: &Path, name: fn(&'static str) -> &'static str) -> Res
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.UltraIsland")))?;
         } else if relative == IKERNEL_CAMERA_ZOOM {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.CameraZoom")))?;
+        } else if relative == IKERNEL_INSTALLER {
+            own_guest_code(dir, relative, Some((MH_EXECUTE, "idroid-installd")))?;
         } else if relative == APP_CODE {
             for parent in ["Applications", IKERNEL_APP] {
                 if !dir.join(parent).symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -693,6 +697,7 @@ fn own_guest_code(stage: &Path, relative: &str, native: Option<(u32, &str)>) -> 
         let marker = match id {
             "com.apple.gpsd" => Some("com.apple.gpsd.ikernel"),
             "idroid-dns" => Some("dev.idroid.dns.udp.oneios.v1"),
+            "idroid-installd" => Some("kern.oneios_jailbreak"),
             _ => None,
         };
         if marker.is_some_and(|s| !data.windows(s.len()).any(|w| w == s.as_bytes())) {

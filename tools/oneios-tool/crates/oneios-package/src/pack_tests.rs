@@ -72,6 +72,12 @@ fn boot_guard_is_optional_but_requires_its_own_dylib_identity() {
     )
     .unwrap();
     check(&root).unwrap();
+    let installer = guest.join(IKERNEL_INSTALLER);
+    std::fs::write(&installer, signed_macho("idroid-installd", MH_EXECUTE, true, b"old").0).unwrap();
+    assert!(matches!(check(&root), Err(Stop::Refused(_))));
+    std::fs::write(&installer, signed_macho("idroid-installd", MH_EXECUTE, true, b"kern.oneios_jailbreak").0).unwrap();
+    check(&root).unwrap();
+    assert!(ikernel_guest_files_in(&guest).any(|file| file == (IKERNEL_INSTALLER, 0o755)));
     let bar = guest.join(IKERNEL_STATUS_BAR);
     std::fs::write(&bar, signed_macho("org.oneios.BootGuard", MH_DYLIB, true, b"wrong").0).unwrap();
     assert!(matches!(check(&root),Err(Stop::Refused(text)) if text.contains("org.oneios.StatusBar")));

@@ -4,6 +4,7 @@ OneiOS provides **strictly opt-in** rootless jailbreak support for the native `i
 
 - **Procursus rootless bootstrap** installed under `/var/jb` (`dpkg`, `apt`, coreutils, `dash`/`bash`, CLI tools)
 - **Sileo** (`org.coolstar.sileo`) rootless package manager
+- **Apps** in OneiOS for confirmed user-app installations from Files or HTTPS
 - **Opt-in ElleKit tweak injection** separated from bootstrap installation
 - **Automatic SpringBoard Safe Mode crash recovery** with backtrace culprit attribution
 
@@ -11,9 +12,8 @@ This subsystem is ported from upstream [`tiann/iDroid#1381`](https://github.com/
 (GPL-3.0-or-later for `runtime/ikernel/src/jailbreak.rs`; MIT for `tools/oneios-tool/crates/oneios-tool/src/jailbreak.rs`)
 and adapted to OneiOS's opt-in configuration, Rust build interface, and security boundaries.
 
-> **Status:** Host-tested only (14 standalone unit tests passing across `runtime/ikernel/src/jailbreak.rs` and
-> `tools/oneios-tool/crates/oneios-tool/src/jailbreak.rs`). Not yet wired into `ikernel` or phone-booted on the Galaxy
-> S24 Ultra.
+The current Android setup and guest Apps tab have been cross-compiled and host-tested. They have not
+been booted on a phone. The earlier device evidence below covers registration with the legacy app.
 
 ## Opt-In Gates (Default Off)
 
@@ -34,30 +34,40 @@ Precedence rules:
 3. An explicit `ONEIOS_IKERNEL_TWEAKS=0` (`ikernel-tweaks=0`) disables ElleKit tweak injection while keeping `/var/jb`
    CLI tools and Sileo available.
 
-## On-Demand Bootstrap Assembly (No Binaries in Git)
+## Install from Android
 
-OneiOS does not commit Procursus, Sileo, ElleKit, or Apple binaries to git. Once wired into `oneios-tool`, the optional
-CLI downloads and verifies artifacts on demand into `out/ikernel-cache/jailbreak/`:
+Start the native iKernel iOS guest once and return to Android. In the full OneOS app, open
+**Jailbreak and hardware options** on the iOS page, choose **Set up jailbreak and Sileo** and confirm.
+The app streams its bundled archive to the staged runtime. Installation creates the jailbreak marker
+and respects an explicit Off. Loading tweaks requires its own setting and a compatible installed loader.
+
+Start iOS and open **OneiOS → Apps**. Use **+** to select a local IPA or an HTTPS download, then confirm.
+The tab shows user apps successfully installed from here. Use the Home Screen to delete them.
+Use only unencrypted apps you trust and have permission to install. The importer accepts a single app
+in a ZIP32 archive with stored or deflated files, up to 2 GiB total. Links and special files are refused.
+The tab stays hidden without the active jailbreak gate and the matching guest installer.
+
+## Install from a computer
+
+From the project root with the iOS toolchain set up and iOS stopped, run
 
 ```sh
-# Download Procursus iphoneos-arm64 bootstrap + Sileo 2.5.1, build/sign the
-# LaunchServices helper, and assemble jb.tar.gz with virtual dpkg packages:
 oneios-tool build ikernel jailbreak
-
-# After returning to One UI, install the archive into the prepared iKernel guest root:
-oneios-tool phone ikernel install-jailbreak --archive out/ikernel-cache/jailbreak/jb.tar.gz
-
-# Or unpack a user-supplied archive safely into a local staging directory:
-oneios-tool phone ikernel jailbreak unpack --archive /path/to/jb.tar.gz --dest /path/to/root/private/var/jb
-
-# Manage opt-in markers and Safe Mode recovery on the phone:
-oneios-tool phone ikernel jailbreak status
-oneios-tool phone ikernel jailbreak enable
-oneios-tool phone ikernel jailbreak enable-tweaks
-oneios-tool phone ikernel jailbreak safe-mode-reset
+oneios-tool phone ikernel install-jailbreak
 ```
 
-The pure-Rust tar extractor (`tools/oneios-tool/crates/oneios-tool/src/jailbreak.rs`) enforces:
+The build verifies Procursus and Sileo against pinned SHA-256 values and produces
+`out/ikernel-cache/jailbreak/jb.tar.gz`. Use `--archive PATH` only with a trusted override.
+A fresh install stages the full bootstrap, including dpkg and apt, and sets guest ownership.
+Refreshing a managed installation replaces Sileo and registration tools while preserving packages,
+sources and preferences. `--replace` keeps the previous managed tree as `jb.old-<timestamp>`.
+An unmanaged or linked root is refused. The first-install and ownership changes adapt
+[Elijah's bootstrap work](https://github.com/akshaynexus/OneiOS/pull/634).
+
+The next guest preparation updates the registration job when the effective jailbreak setting or the
+installed `uicache` executable changes, even if the runtime version stays the same.
+
+The build's Rust tar extractor (`tools/oneios-tool/crates/oneios-tool/src/jailbreak.rs`) enforces:
 
 - POSIX ustar, PAX (`x`/`g`), and GNU LongName (`L`/`K`) support
 - Rejection of `..` path traversal, backslashes, NUL bytes, and writes through symlinked ancestor directories
@@ -67,8 +77,7 @@ The pure-Rust tar extractor (`tools/oneios-tool/crates/oneios-tool/src/jailbreak
   SELinux denies hard links
 - Stripping of setuid (`04000`) and setgid (`02000`) mode bits on extraction
 
-The bootstrap includes `oneios-ipa` and the OneiOS `uicache` shim; the installer app itself is not part of it —
-see OneInstaller below. `uicache` is a drop-in replacement for Procursus uikittools-ng's `uicache` (same options
+The bootstrap includes `oneios-ipa` and the OneiOS `uicache` shim. The shim is a drop-in replacement for Procursus uikittools-ng's `uicache` (same options
 `-a -f -p -s -u -r -l -i -v -h`, same order of operations): `-p` mounts a `/var/jb/Applications` bundle
 read-only at `/Applications` through the root-only `/dev/oneios-appmount` endpoint when xnuhost asks for
 it, then every requested bundle is registered by forcing a LaunchServices rescan and verifying it is
@@ -100,38 +109,16 @@ Two source changes on top of upstream 2.1.1, both carried by the OneInstaller fo
 - `RootHelper/devmode.m`: the iOS SDK stubs hide `xpc_connection_create_mach_service` (Apple marks it
   macOS-only); resolve it with `dlsym(RTLD_DEFAULT, ...)` at runtime instead of linking it.
 
-Build the fork with Theos as described in the OneInstaller section below; its `trollstorehelper` carries
-the patched registration path.
+## Legacy standalone installer
 
-- Upgrade-safe preservation of user `Library/dpkg/status`, `Library/dpkg/info/*`, `etc/apt/sources.list*`,
-  `etc/apt/sileo.list.d/*`, `etc/apt/trusted.gpg.d/*`, and `var/lib/apt/{lists,sileolists}/*`
-
-## OneInstaller (the TrollStore Lite fork, as a guest part)
-
-[OneInstaller](https://github.com/denis0001-dev/OneInstaller) is a fork of TrollStore Lite kept as a submodule at
-`userland/OneInstaller` and built like the OneiOS guest app. It carries the registration fix below plus the
-SwiftUI UI work (HIG sheets, glass install progress, simulated installs) and ships as the same bundle id
-`com.opa334.TrollStoreLite`, so installing it replaces the bootstrap's TrollStore Lite on the phone.
-
-Build (opt-in guest part, not in the default list; needs the jailbreak bootstrap first):
-
-```sh
-oneios-tool build ikernel jailbreak                                  # once, produces out/ikernel-cache/jailbreak/jb.tar.gz
-git submodule update --init userland/OneInstaller
-oneios-tool build ikernel guest --guest-parts oneinstaller           # -> out/ikernel/guest/Applications/OneInstaller.app
-```
-
-Install onto the phone without an image rebuild (refused while a session is open; accepts an `.app` bundle or
-an `.ipa`, whose `Payload/*.app` is unpacked):
-
-```sh
-oneios-tool phone ikernel install-guest-app out/ikernel/guest/Applications/OneInstaller.app
-oneios-tool phone switch                  # the boot-time com.oneios.uicache job registers it
-```
-
-The command copies the bundle into the staged root's `/var/jb/Applications` (replacing any existing
-`TrollStoreLite.app` when installing `OneInstaller.app`); registration happens at the next guest start, not
-at copy time. The bootstrap's patched `uicache` (see above) is what the app's own installs rely on.
+The standard runtime uses the Apps tab adapted from [#632](https://github.com/akshaynexus/OneiOS/pull/632).
+Setup does not install OneInstaller or remove an existing copy. For compatibility the separate
+`oneinstaller` guest part is still available. Initialize `userland/OneInstaller` with
+`git submodule update --init userland/OneInstaller` and run
+`oneios-tool build ikernel guest --guest-parts oneinstaller`. With xtool installed, the pinned Swift
+and Objective-C UI is compiled locally. The checksum-pinned 2.1.3 release supplies resources and the
+signed helper. Theos remains the fallback without a configured xtool SDK. This standalone app needs
+guest ldid and its dependencies.
 
 ## ElleKit Tweak Injection and Automatic SpringBoard Safe Mode
 
@@ -162,9 +149,8 @@ To prevent a broken tweak from boot-looping SpringBoard:
   - Suppresses `/var/jb` ElleKit injection for SpringBoard while keeping OneiOS's own system shims (such as
     `/usr/local/lib/liboneios-ultra-island.dylib`) active.
 - Running stably for 60+ seconds or exiting cleanly (`status == 0`) resets the consecutive crash counter automatically.
-- To exit Safe Mode after removing the incompatible tweak in Sileo, run
-  `oneios-tool phone ikernel jailbreak safe-mode-reset` (or remove `/var/jb/.oneios_safe_mode` and
-  `/private/var/idroid/safe-mode.txt`).
+- Remove the incompatible tweak before clearing the Safe Mode markers `/var/jb/.oneios_safe_mode` and
+  `/private/var/idroid/safe-mode.txt`.
 
 ## Security Boundaries
 
@@ -183,7 +169,7 @@ To prevent a broken tweak from boot-looping SpringBoard:
 
 ## Rollback
 
-To immediately disable all jailbreak behavior without rebuilding the image or runtime:
+To disable jailbreak behavior on the next boot without rebuilding the image or runtime, run
 
 ```sh
 # Disable via session config (overrides guest markers):
@@ -199,7 +185,10 @@ To remove the rootless environment completely, delete `/private/var/jb` and `/pr
 
 ## Planned Phone Boot Proof Lines
 
-Once wired and booted on an authorized Galaxy S24 Ultra (`SM-S928`), verify both stock and opt-in sessions:
+Stage the updated Android app, phone tool, iKernel and guest kit. Verify Apps is hidden with an explicit Off.
+With jailbreak enabled, check for `ikernel: uicache: /var/jb/Applications/Sileo.app mounted read-only`.
+Open Sileo, install a trusted test IPA and verify `installation registering` in the iOS log,
+the final `installed` receipt and a successful Home Screen launch.
 
 1. **Stock regression check (`ikernel-jailbreak=0`, default):**
    - No `ikernel: jailbreak:` lines appear.
