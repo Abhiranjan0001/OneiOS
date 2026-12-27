@@ -1465,6 +1465,22 @@ publish completed packets when a later transmit slot fails. After repair
 the retry starts at the failed slot. Twenty host tests covered partial
 errors and delivery order. Bluetooth audio on a phone remains unverified.
 
+### Native Bluetooth H4 callback on 24C69
+
+The S24 Ultra in [#646](https://github.com/akshaynexus/OneiOS/issues/646) recorded 17
+`bluetoothd` null calls with link register `0x100318218`. The same fault appears in
+[#645](https://github.com/akshaynexus/OneiOS/issues/645). The transport dispatcher
+called an empty H4 callback after controller startup. iKernel now includes H4 in
+the dispatcher's existing skip list for this one callback. Other HCI traffic and
+the hardware HAL stay on their usual path.
+
+Host-tested against the local 24C69 executable, phone not booted. From
+`runtime/ikernel`, run `ONEIOS_TEST_BLUETOOTHD_24C69=/path/to/bluetoothd cargo test --locked h4_callback`
+to verify the table entry and exact dispatcher match. Stage the updated iKernel,
+look for `bt: guarded absent H4 callback (24C69)` and `bt: sk init ok`, toggle
+Bluetooth in Control Center and reopen Settings. Confirm discovery works and the
+null call and repeated HAL restarts are gone. Settings responsiveness is unverified.
+
 ### Native Bluetooth startup without host flow control
 
 On [the S25 FE report](https://github.com/akshaynexus/OneiOS/issues/621), twelve controller sessions

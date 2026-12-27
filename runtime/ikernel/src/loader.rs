@@ -1997,6 +1997,30 @@ fn find_fairplay_cryptid(cmds: &[u8], ncmds: u32, sizeofcmds: u32) -> Option<u32
     None
 }
 
+// 24C69's Bluetooth transport dispatcher skips types 0 and 11 but also
+// needs to skip H4 (1), whose optional callback at +0x60 is null (#646).
+// Match the whole dispatcher before editing the private executable mapping.
+fn guard_h4_callback(text: &mut [u32]) -> bool {
+    use sha2::{Digest, Sha256};
+    const START: usize = 0x30d62c / 4;
+    let Some(dispatch) = text.get_mut(START..START + 9) else { return false };
+    let mut hash = Sha256::new();
+    for word in dispatch.iter() {
+        hash.update(word.to_le_bytes());
+    }
+    if hash.finalize()[..]
+        != [
+            0x05, 0xa2, 0x6d, 0xc6, 0x5c, 0x7d, 0x9a, 0xa5, 0x3d, 0x67, 0x03, 0x55, 0x0b, 0x0b, 0x81, 0x09, 0x00, 0x8a,
+            0x5e, 0x3d, 0x8e, 0xac, 0x0d, 0x3a, 0xb0, 0x82, 0x62, 0xa8, 0x1f, 0x09, 0x56, 0x59,
+        ]
+    {
+        return false;
+    }
+    dispatch[3] = 0x7100053f; // cmp w9, #1
+    dispatch[4] = 0x7a4b8924; // ccmp w9, #11, #4, hi (Z set for 0, 1 and 11)
+    true
+}
+
 fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let mut host = [0u8; path::kMax];
     let mut canonical = [0u8; path::kMax];
@@ -2155,6 +2179,17 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         // SAFETY: mmap just returned a writable, page-aligned private
                         // mapping of this slice. Ignore any trailing partial instruction.
                         let text = unsafe { core::slice::from_raw_parts_mut(r.cast::<u32>(), (filesize / 4) as usize) };
+                        if filetype == 2
+                            && fileoff == 0
+                            && vmaddr == 0x100000000
+                            && guest_path == c"/usr/sbin/bluetoothd"
+                            && identity::get().os_build() == c"24C69"
+                            && crate::bt::is_available()
+                            && guard_h4_callback(text)
+                        {
+                            clear_cache(vmaddr + 0x30d638, vmaddr + 0x30d640);
+                            logf!("ikernel: bt: guarded absent H4 callback (24C69)");
+                        }
                         let candidates = if LinkerIndex::eligible(filetype, cbuf(&host)) {
                             LinkerIndex::candidates(&DYLD, LinkerSegment::new(&st, base + fileoff, filesize), text)
                         } else {
@@ -2492,6 +2527,24 @@ pub fn build_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h4_callback_requires_exact_dispatcher() {
+        assert!(!guard_h4_callback(&mut []));
+        let mut words = vec![0; 0x30d650 / 4];
+        assert!(!guard_h4_callback(&mut words));
+        assert!(words.iter().all(|&w| w == 0));
+        // Optional local validation. No firmware is needed in CI.
+        if let Some(path) = std::env::var_os("ONEIOS_TEST_BLUETOOTHD_24C69") {
+            let file = std::fs::read(path).unwrap();
+            let mut text: Vec<_> = file[..0x30d650].chunks_exact(4).map(rd_u32).collect();
+            assert_eq!(rd_u32(&file[0xc31108..]), 1);
+            assert_eq!(rd_u64(&file[0xc31168..]), 0);
+            assert!(guard_h4_callback(&mut text));
+            assert!(!guard_h4_callback(&mut text));
+            assert_eq!(text[0x30d638 / 4..0x30d640 / 4], [0x7100053f, 0x7a4b8924]);
+        }
+    }
 
     #[test]
     fn cache_tables_and_mappings_must_fit_the_file() {

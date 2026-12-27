@@ -93,6 +93,10 @@ checks both multicast groups and the live guest DNS-SD socket.
 
 ## Native Bluetooth rings
 
+On 24C69, the [H4 callback guard](../../docs/hardware.md#native-bluetooth-h4-callback-on-24c69)
+keeps the guest from calling a missing transport function after startup.
+It leaves the real HAL and Skywalk rings enabled.
+
 The iKernel HCI and user-pipe transmit paths advance their Skywalk cursors
 through every successful packet on a partial error. A retry begins at the
 failed slot, preserving packet order across the existing Bluetooth link.

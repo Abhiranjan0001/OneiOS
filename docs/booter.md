@@ -3139,6 +3139,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   including after a long AOD interval. A stale entry forces discovery. The worker
   indexes children by parent and skips processes already visited. See the
   [scan timings and phone checks](gpu.md#native-aod-input-and-wake-latency).
+- With the native Bluetooth socket available, the loader checks the 24C69
+  `/usr/sbin/bluetoothd` dispatcher fingerprint before guarding its
+  [missing H4 callback](hardware.md#native-bluetooth-h4-callback-on-24c69).
+  Only the private process mapping changes. Reverting the runtime restores the original behavior.
 - Native network (`net_uplink.rs`) reports [Wi-Fi association](hardware.md#native-wi-fi-join-results)
   as soon as the supplicant completes the join. The worker checks the selection
   number on every queued callback. It also checks for a newer request when
