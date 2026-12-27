@@ -146,6 +146,11 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
   they replace, and skip patches already included in the pinned source. If the workflow cannot apply the series,
   fix the workflow or the affected individual patches. Verify the series applies cleanly from the pinned base
   before committing or pushing. Any temporary combined diff must stay in ignored build output.
+- **Prefer xtool for cross-compilation.** When xtool and a compatible SDK are installed, use them to
+  cross-compile iOS and other supported apps from source. Check `xtool sdk status` and `swift sdk list`.
+  Keep app builds in `oneios-tool`, using the xtool Darwin SDK with Swift and Clang as appropriate.
+  Respect explicit SDK overrides. Document any target or component that still requires another toolchain
+  or a prebuilt dependency and verify the resulting app bundle.
 - **One Rust build interface (2026-12-04).** Every new build step and its orchestration belongs in the Rust
   `tools/oneios-tool` crates. Do not add a Bash, Python, or second-language build entry point, and do not leave two
   competing ways to build the same component. Each component must work both as a standalone
