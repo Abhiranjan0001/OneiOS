@@ -1380,19 +1380,12 @@ cat > "$stage/session/xnuhost.log" <<'EOF'
 [    0.150] xnuhost I ikernel: started, pid 4250
 [    1.200] xnuhost I ikernel: panel link on 127.0.0.1:27042
 EOF
-# Flip state away from starting on the next loop tick so --bootui exits after recording step 10.
-(
-    n=0
-    while [ "$n" -lt 40 ] && [ ! -s "$stage/control/bootui/status" ]; do
-        sleep 0.1
-        n=$((n + 1))
-    done
-    printf 'returning\n' > "$stage/control/state"
-) &
-helper_pid=$!
+# The fixture ends the session at the first tick after both status and progress
+# are published. Changing state on the status write races the progress write.
+: > "$FIXTURE/thermal-next"
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --bootui 2>&1) ||
     fail 'ikernel DRM --bootui feeder failed on partial NativeMetal boot log'
-wait "$helper_pid" 2>/dev/null || true
+equals_file "$FIXTURE/thermal-step" '1'
 equals_file "$stage/control/bootui/status" 'Starting the display (backboardd)'
 case "$(cat "$stage/control/bootui/progress")" in
     '10 12 0.'*[1-9]*) ;;
