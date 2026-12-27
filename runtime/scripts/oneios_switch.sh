@@ -12,6 +12,7 @@
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
 # --check only validates an installed root or the inputs for that preparation.
 # An installed 24B156 or 24C69 iKernel root can run after hosted image removal.
+# macOS roots under /data are checked inside the stage that replaces /data at takeover.
 # Automatic phone profiles require iKernel, DRM takeover and hardware Metal.
 # ONEIOS_GPU_UNSUPPORTED identifies a known device or a confirmed Metal requirement failure before takeover.
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
@@ -543,6 +544,9 @@ stage_checks() {
         I_FORMAT=ikernel-macos I_VERSION=macOS I_BUILD=ikernel
         return 0
     fi
+    if [ "$ENGINE" = ikernel ] && [ "$(takeover_conf ikernel-os)" = macos ] && [ -n "$(takeover_conf ikernel-root)" ]; then
+        refuse "macOS root is unavailable in the session: check ikernel-root or prepare macOS in One UI"
+    fi
     if [ "$ENGINE" = ikernel ] && [ -d "$STAGE/ikernel-root" ] && hosted_image_absent; then
         native_ios_stage
         return 0
@@ -1012,14 +1016,13 @@ macos_ikernel_root_detect() {
     [ "$ENGINE" = ikernel ] || return 1
     _mr=$(takeover_conf ikernel-root)
     [ -n "$_mr" ] || return 1
+    # --inner replaces /data with the stage. Never approve a host-only
+    # fallback that the loader cannot see after that bind (#648).
+    case "$_mr/" in /data/../*|/data/*/../*) return 1 ;; esac
     case "$_mr" in
         "$STAGE"/*) _mhost="$_mr" ;;
         /data/local/tmp/oneios/*) _mhost="$STAGE/${_mr#/data/local/tmp/oneios/}" ;;
-        /data/*)
-            _stage_path="$STAGE/${_mr#/data/}"
-            if [ -d "$_stage_path" ]; then _mhost="$_stage_path"
-            elif [ -n "$T" ]; then _mhost="$T$_mr"
-            else _mhost="$_mr"; fi ;;
+        /data/*) _mhost="$STAGE/${_mr#/data/}" ;;
         /*)
             if [ -n "$T" ]; then
                 case "$_mr" in "$T"/*) _mhost="$_mr" ;; *) _mhost="$T$_mr" ;; esac

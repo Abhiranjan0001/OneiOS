@@ -734,6 +734,11 @@ oneios-tool phone conf unset ikernel-root
 oneios-tool phone conf unset ikernel-scratch
 ```
 
+The OneMacOS app saves the same paths with One UI's `/data/local/tmp/oneios/` prefix.
+The runtime maps that prefix to `/data/` during takeover. For [#648](macos-ikernel.md#41-setting-up-on-the-phone-oneos-app-onemacos),
+update the runtime including its switch script. An existing macOS installation that passes
+`ikernel --check-root` needs no new IPSW extraction or configuration change.
+
 ```sh
 export ANDROID_SERIAL=SERIAL
 oneios-tool build ikernel rust ref fwprep guest

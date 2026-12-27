@@ -145,6 +145,17 @@ The OneOS app's OneMacOS page sets macOS up on the phone with no computer. Its r
 downloads the four IPSW members with `remotezip`, needs 65 GB free on `/data`, and builds
 `$STAGE/ikernel-macos-root`. The iOS `ikernel-root` and `image/` stay as they are.
 
+On the [S26 Ultra in #648](https://github.com/akshaynexus/OneiOS/issues/648), runtime 0.1.124
+passed the macOS root check, then launchd exited with status 134 after a missing cache directory.
+The app had saved One UI's paths. After the stage was mounted over `/data`, those paths pointed
+into a different directory. The updated runtime translates both saved paths for takeover without
+editing the config or copying the cache. Preflight rejects a macOS root visible only under One UI's
+original `/data`. Host-tested with `sh runtime/scripts/test-cpu-cap.sh` and, from `runtime/`,
+`cargo test -p xnuhost --lib ikernel_host::options::tests`. Not booted on the S26 Ultra.
+On a retest, check for `iKernel macOS root ready` in the switch log and
+`--root /data/ikernel-macos-root --scratch /data/ikernel-macos-scratch` in the iKernel
+command line, followed by WindowServer and the first KMS flip.
+
 - A release runtime has no `bin/fwprep`. When neither `$STAGE/runtime/bin/fwprep` nor
   `/data/local/tmp/oneios/ikernel/bin/fwprep` exists, the script runs the Rust fwprep inside the runtime's tool
   (`oneios-tool fwprep install|job|registry ...`, a hidden subcommand). A runtime tool without that subcommand is

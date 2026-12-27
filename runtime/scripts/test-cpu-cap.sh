@@ -1167,12 +1167,25 @@ S24_INFO
 }
 
 new_ikernel_stage_fixture
-printf 'engine=ikernel\nikernel-root=/data/ikernel-macos-root\n' > "$stage/config/xnuhost.conf"
+printf 'engine=ikernel\nikernel-os=macos\nikernel-root=/data/ikernel-macos-root\n' > "$stage/config/xnuhost.conf"
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1) ||
     fail 'standalone macOS ikernel-root preflight failed without hosted image/'
 contains 'iKernel macOS root ready'
 contains 'image macOS ikernel format ikernel-macos'
 contains 'TEST ROOT: stage checks passed'
+
+# The app saves One UI's paths. Both spellings must check the staged root,
+# never a directory hidden by the takeover bind mount (#648).
+mv "$stage/ikernel-macos-root" "$FIXTURE/data/ikernel-macos-root"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1); then
+    fail 'macOS preflight accepted a root hidden after takeover'
+fi
+contains 'macOS root is unavailable in the session'
+mv "$FIXTURE/data/ikernel-macos-root" "$stage/ikernel-macos-root"
+printf 'engine=ikernel\nikernel-os=macos\nikernel-root=/data/local/tmp/oneios/ikernel-macos-root\nikernel-scratch=/data/local/tmp/oneios/ikernel-macos-scratch\n' > "$stage/config/xnuhost.conf"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1) ||
+    fail 'preflight rejected the app macOS paths'
+contains "iKernel macOS root ready ($stage/ikernel-macos-root)"
 
 # Failing `ikernel --check-root` must refuse preflight cleanly.
 touch "$FIXTURE/macos-check-fail"

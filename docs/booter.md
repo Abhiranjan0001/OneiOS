@@ -2907,7 +2907,11 @@ by these queries. See the [memory and process backports](port-handoff/idroid-nex
 
 The OneOS switch checks the effective `ikernel-root` before stopping Android.
 In the mount namespace `/data/ikernel-root` means `/data/local/tmp/oneios/ikernel-root`
-outside it. A read-only check runs `bin/ikernel --root DIR --check-root` for existing
+outside it. In the switch's session layout, xnuhost translates the app's
+`/data/local/tmp/oneios/` prefix to `/data/` for both `ikernel-root` and
+`ikernel-scratch` before OS detection, bridge setup and launch. This keeps
+[OneMacOS](macos-ikernel.md#41-setting-up-on-the-phone-oneos-app-onemacos) on the
+same root that preflight checked. A read-only check runs `bin/ikernel --root DIR --check-root` for existing
 installations. An empty or absent default root can be [prepared from a staged V54
 image](building.md#first-ikernel-switch-on-iphone182-24b156). Only the actual switch
 does this. It then restarts preflight to check current power, temperature, space,

@@ -580,6 +580,18 @@ impl Settings {
     /// (the GPU host's and GPU driver's `auto`).
     pub fn resolve(&mut self, runtime: &str, image: &str, data: &str, exists: &dyn Fn(&str) -> bool) {
         let rt = runtime.trim_end_matches('/');
+        // The app stores the paths used by One UI's preflight. The switch then binds
+        // the stage over /data, hiding those names (#648). Translate before guest
+        // detection and socket setup, only in the switch's session layout.
+        if rt == "/data/runtime" && image == "/data/image" && data == "/data/data" {
+            for path in [&mut self.root, &mut self.scratch] {
+                if let Some(relative) = path.strip_prefix("/data/local/tmp/oneios/") {
+                    if !relative.is_empty() && !relative.split('/').any(|part| part == "..") {
+                        *path = format!("/data/{relative}");
+                    }
+                }
+            }
+        }
         if self.bin.is_empty() {
             self.bin = format!("{rt}/bin/ikernel");
         }
@@ -1120,6 +1132,30 @@ mod tests {
         assert_eq!(s.effective_ppi(Panel { width: 1080, height: 2400, hz: 120 }, None, false), 400);
         assert_eq!(s.effective_ppi(Panel { width: 1220, height: 2712, hz: 120 }, Some((0, 0)), false), 460);
         assert_eq!(s.effective_ppi(Panel { width: 1440, height: 3200, hz: 120 }, None, false), DEFAULT_PPI);
+    }
+
+    #[test]
+    fn macos_switch_uses_the_preflight_root_and_scratch_inside_the_bind_mount() {
+        let mut app = Settings::default();
+        app.set("ikernel-root", "/data/local/tmp/oneios/ikernel-macos-root").unwrap();
+        app.set("ikernel-scratch", "/data/local/tmp/oneios/ikernel-macos-scratch").unwrap();
+        let mut session = app.clone();
+        session.resolve("/data/runtime", "/data/image", "/data/data", &|_| false);
+        let args = argv_for_guest(&session, Panel { width: 2560, height: 1182, hz: 60 }, 416, GuestOs::MacOs, 270);
+        assert!(args.windows(2).any(|w| w == ["--root", "/data/ikernel-macos-root"]));
+        assert!(args.windows(2).any(|w| w == ["--scratch", "/data/ikernel-macos-scratch"]));
+        assert!(args.iter().any(|arg| arg == "/data/ikernel-macos-scratch/battery.sock"));
+        assert!(!args.iter().any(|arg| arg.contains("/data/local/tmp/oneios/")));
+
+        app.resolve("/data/local/tmp/oneios/runtime", "/data/local/tmp/oneios/image", "/data/data", &|_| false);
+        assert_eq!(app.root, "/data/local/tmp/oneios/ikernel-macos-root");
+        assert_eq!(app.scratch, "/data/local/tmp/oneios/ikernel-macos-scratch");
+        for root in ["/data/ikernel-macos-root", "/data/local/tmp/oneios-other/root", "/data/local/tmp/oneios/../root"]
+        {
+            session.set("ikernel-root", root).unwrap();
+            session.resolve("/data/runtime", "/data/image", "/data/data", &|_| false);
+            assert_eq!(session.root, root);
+        }
     }
 
     #[test]
