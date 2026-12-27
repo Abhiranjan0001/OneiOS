@@ -105,6 +105,9 @@ It leaves the real HAL and Skywalk rings enabled.
 Each Bluetooth control reserves a channel by UUID. A late open from an older
 control cannot replace it. On disconnect the guest clears the active flag
 before waking the reader and keeps the mapping until the channel closes.
+The host watches for client hangup while opening the HAL and waiting for
+Reset. A pending Reset shares the bounded shutdown wait. The next client
+gets a fresh session even if the previous command failed to queue.
 
 The iKernel HCI and user-pipe transmit paths advance their Skywalk cursors
 through every successful packet on a partial error. A retry begins at the

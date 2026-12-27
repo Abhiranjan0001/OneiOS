@@ -1486,6 +1486,8 @@ The native Skywalk channel belongs to the control that opened it, even if
 Android reuses a file descriptor during a power cycle. A disconnect marks
 the channel inactive before waking readers. Host tests cover an old open
 finishing after replacement and a disconnect before registration.
+The host also [cancels interrupted initialization](native-runtime.md#settings-and-bluetooth-power-changes-on-24c69)
+and ends the session if the HAL rejects a command so the next client can reconnect.
 
 The S24 Ultra in [#646](https://github.com/akshaynexus/OneiOS/issues/646) recorded 17
 `bluetoothd` null calls with link register `0x100318218`. The same fault appears in

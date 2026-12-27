@@ -3145,6 +3145,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   The selected Mach-O slice must also have an empty optional callback slot
   and a populated close slot. Only the private process mapping changes.
   Reverting the runtime restores the original behavior.
+  During [Bluetooth initialization](native-runtime.md#settings-and-bluetooth-power-changes-on-24c69),
+  xnuhost watches the guest socket for hangup. Closing the session waits
+  up to 250 ms for an outstanding Reset without sending a duplicate.
 - Native network (`net_uplink.rs`) reports [Wi-Fi association](hardware.md#native-wi-fi-join-results)
   as soon as the supplicant completes the join. The worker checks the selection
   number on every queued callback. It also checks for a newer request when
