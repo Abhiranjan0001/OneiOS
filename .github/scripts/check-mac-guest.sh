@@ -2,9 +2,8 @@
 # CI and release: whether a runtime package can set up OneMacOS (docs/macos-ikernel.md, 4.1).
 #   .github/scripts/check-mac-guest.sh PACKAGE.tar.zst
 # OneMacOS needs lib/guest-mac/ with Reims graphics (reims-graphics.bundle), audio (iDroidAudio.driver) and DNS
-# (idroid-dns). They build only on a macOS host, so a Linux-only build has none, and `prepare-macos` on the phone
-# refuses such a runtime before its download. This check says so where the release is read: a warning annotation and
-# the job summary. With ONEIOS_REQUIRE_MAC_GUEST=1 a missing part fails the job, for a release that ships OneMacOS.
+# (idroid-dns). Build them with a full macOS SDK or stage the signed guest from the Mac producer.
+# CI warns on developer packages and sets ONEIOS_REQUIRE_MAC_GUEST=1 for runtime releases.
 set -euo pipefail
 PKG=${1:?usage: check-mac-guest.sh PACKAGE.tar.zst}
 d=$(mktemp -d)

@@ -194,11 +194,13 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   [2× notch helper](../../docs/userland.md#split-status-bar) in `guest/usr/libexec/`.
   `oneios-tool build ikernel guest --guest-parts boot-guard` builds the signed
   [S25 FE startup guard](../../docs/native-runtime.md#s25-fe-springboard-startup) alone.
-  On a macOS host with the macOS SDK, opt-in
-  `--gpu-parts bundle-mac` builds the universal `arm64e arm64` macOS `reims-graphics.bundle` and
-  `--guest-parts audio-mac,dns-mac,mac-input` builds the macOS audio HAL driver, DNS daemon and
-  input helper under `out/ikernel/guest-mac/` (optionally staged into `lib/guest-mac/` in the
-  runtime package). Use `oneios-tool phone ikernel prepare-macos [--ipsw PATH_OR_URL] [--root /data/ikernel-macos-root] [--scratch /data/ikernel-macos-scratch] [--guest-mac DIR] [--force]`
+  With a full macOS SDK, `build runtime`, `build package` and `build all` with `--with-ikernel` also build
+  the universal macOS graphics bundle, audio driver, DNS daemon and input helper. To build just those files, run
+  `oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input`.
+  A Linux host without a full SDK can stage the matching signed files under `out/ikernel/guest-mac/`.
+  Publishing requires graphics, audio and DNS in the final runtime's `lib/guest-mac/`.
+  An iOS-only local release build can use `--build-only`.
+  Use `oneios-tool phone ikernel prepare-macos [--ipsw PATH_OR_URL] [--root /data/ikernel-macos-root] [--scratch /data/ikernel-macos-scratch] [--guest-mac DIR] [--force]`
   to install `MacBookAir10,1` (`26B131`) into an isolated root without touching `ikernel-root` or `image/`.
   On macOS build hosts, the Android GPU library build uses the NDK's `llvm-ar` and `llvm-ranlib` for Cargo and
   jemalloc's Autoconf build; Apple's host archiver cannot create a usable archive from Android ELF members. Its

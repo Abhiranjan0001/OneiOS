@@ -7,6 +7,7 @@
 #          ├── linux-tool / android-phone-tool builds current-run CLI artifacts on Linux
 #          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
 #          ├── ikernel-android                  builds Android native binaries independently of Mac Reims
+#          ├── macos-guest (runtime releases)   builds the signed OneMacOS guest independently of iOS guest reuse
 #          ├── runtime-package (Ubuntu + Reims)  stages native outputs and verifies the runtime package
 #          ├── runtime                           requires both package-tests and runtime-package
 #          ├── apk          (ubuntu-24.04)       app/ at the head of the fork's branch (skipped unless app/ changed or release)
@@ -1439,9 +1440,42 @@ jobs:
           path: out/gunyah/logs
           if-no-files-found: ignore
 
+  macos-guest:
+    needs: plan
+    if: needs.plan.outputs.release == 'true' && needs.plan.outputs.runtime == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the OneMacOS guest from the release revision
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx --show-sdk-path
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input
+          cd out/ikernel/guest-mac
+          bundle=System/Library/Extensions/reims-graphics.bundle
+          xcrun lipo "$bundle/Contents/MacOS/reims-graphics" -verify_arch arm64 arm64e
+          codesign --verify --strict "$bundle"
+          # The HAL is signed as a standalone Mach-O. Verify it outside the driver directory.
+          cp -p Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio "$RUNNER_TEMP/iDroidAudio"
+          codesign --verify "$RUNNER_TEMP/iDroidAudio"
+          codesign --verify usr/libexec/idroid-dns
+          codesign --verify usr/libexec/idroid-mac-input
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-ikernel-guest-mac
+          path: out/ikernel/guest-mac/
+          if-no-files-found: error
+          retention-days: 14
+
   runtime-package:
-    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims, macos-guest]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.plan.outputs.release != 'true' || needs.macos-guest.result == 'success') && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
     runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 120
     env:
@@ -1539,6 +1573,12 @@ jobs:
         with:
           name: ci-ikernel-android
           path: out/ikernel
+      - name: Include this release's OneMacOS guest even when the iOS guest is cached
+        if: needs.plan.outputs.release == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-ikernel-guest-mac
+          path: out/ikernel/guest-mac
       - name: Verify the same-checkout Android iKernel and GPU binaries
         working-directory: out/ikernel
         run: |
@@ -1615,7 +1655,9 @@ jobs:
           pkg="oneios-runtime-$VERSION-arm64.tar.zst"
           (cd out/release && sha256sum -c "$pkg.sha256")
           .github/scripts/check-release-runtime.sh "out/release/$pkg" "$VERSION" "$GITHUB_SHA"
-      - name: Flag a runtime without the macOS guest files (OneMacOS cannot be set up with it)
+      - name: Require the OneMacOS setup files in runtime releases
+        env:
+          ONEIOS_REQUIRE_MAC_GUEST: ${{ needs.plan.outputs.release == 'true' && '1' || '0' }}
         run: .github/scripts/check-mac-guest.sh "out/release/oneios-runtime-$VERSION-arm64.tar.zst"
       - name: The phone's oneios-tool is the package's bin/oneios-tool, stripped, with its .sha256
         run: .github/scripts/check-phone-tool.sh "$VERSION"

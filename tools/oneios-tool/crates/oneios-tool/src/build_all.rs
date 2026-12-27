@@ -164,6 +164,7 @@ struct Plan {
     kit: PathBuf,
     radeon: PathBuf,
     ikernel: PathBuf,
+    mac_guest: bool,
     gunyah: PathBuf,
     image_out: PathBuf,
     runtime_stage: PathBuf,
@@ -191,6 +192,9 @@ impl Plan {
             kit: root.join("out/kit").join(&options.package_version),
             radeon: root.join("out/metal-amd"),
             ikernel: root.join("out/ikernel"),
+            mac_guest: options.with_ikernel
+                && !options.no_package
+                && crate::build_ikernel::resolve_macos_sdk(root).is_ok(),
             gunyah: root.join("out/gunyah"),
             image_out,
             runtime_stage,
@@ -343,6 +347,14 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         ));
     }
     if plan.options.with_ikernel && !plan.options.no_package {
+        let (gpu, guest) = crate::build_ikernel::runtime_parts(plan.mac_guest);
+        fn part_names<T: ValueEnum>(parts: &[T]) -> String {
+            parts
+                .iter()
+                .map(|part| part.to_possible_value().unwrap().get_name().to_owned())
+                .collect::<Vec<_>>()
+                .join(",")
+        }
         lanes.push(Lane::new(
             "ikernel",
             jobs,
@@ -353,13 +365,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
                 "gpu".into(),
                 "guest".into(),
                 "--guest-parts".into(),
-                crate::build_ikernel::runtime_guest_parts()
-                    .iter()
-                    .map(|part| part.to_possible_value().unwrap().get_name().to_owned())
-                    .collect::<Vec<_>>()
-                    .join(","),
+                part_names(&guest),
                 "--gpu-parts".into(),
-                "lib,driver,bundle".into(),
+                part_names(&gpu),
                 "--out".into(),
                 text(&plan.ikernel),
             ],
@@ -1160,7 +1168,8 @@ mod tests {
         assert!(!pkg.args.contains(&"--with-ikernel".to_owned()));
         assert!(!pkg.env.iter().any(|(k, _)| *k == "IKERNEL_DIR"));
 
-        let pkg_plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel"]).unwrap());
+        let mut pkg_plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel"]).unwrap());
+        pkg_plan.mac_guest = false;
         let pkg_lanes = build_lanes(&pkg_plan, 12);
         let native: Vec<_> = pkg_lanes.iter().filter(|lane| lane.name == "ikernel").collect();
         assert_eq!(native.len(), 1);
@@ -1184,6 +1193,14 @@ mod tests {
         let pkg = pkg_lanes.iter().find(|lane| lane.name == "package").unwrap();
         assert!(pkg.args.contains(&"--with-ikernel".to_owned()));
         assert!(pkg.env.contains(&("IKERNEL_DIR", "/repo/out/ikernel".into())));
+
+        pkg_plan.mac_guest = true;
+        let lanes = build_lanes(&pkg_plan, 12);
+        let mut native = lanes.iter().filter(|lane| lane.name == "ikernel");
+        let args = &native.next().unwrap().args;
+        assert!(native.next().is_none());
+        assert!(args.iter().any(|arg| arg.ends_with(",netbench,audio-mac,dns-mac,mac-input")));
+        assert!(args.iter().any(|arg| arg == "lib,driver,bundle,bundle-mac"));
 
         let rt_plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel", "--no-package"]).unwrap());
         let rt_lanes = build_lanes(&rt_plan, 12);

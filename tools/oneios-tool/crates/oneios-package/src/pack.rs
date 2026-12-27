@@ -393,6 +393,17 @@ fn own_mac_guest_code(dir: &Path, relative: &str, kind: u32, expected_id: Option
     Ok(())
 }
 
+/// A published runtime must contain everything the phone needs for prepare-macos.
+/// The optional input helper is validated when present, just like in a developer package.
+pub fn check_complete_mac_guest(dir: &Path) -> Result<()> {
+    for file in [MAC_GPU_BIN, MAC_AUDIO_BIN, MAC_DNS_BIN] {
+        if !dir.join(file).is_file() {
+            return refused(format!("OneMacOS setup needs {}", dir.join(file).display()));
+        }
+    }
+    check_mac_guest(dir)
+}
+
 /// Validate all present macOS guest bundles in `dir` (`out/ikernel/guest-mac` or `lib/guest-mac`).
 /// Rejects unknown files, partial bundles, wrong platforms, and non-ad-hoc or Apple-signed binaries.
 pub fn check_mac_guest(dir: &Path) -> Result<()> {
@@ -1294,6 +1305,7 @@ mod mac_guest_tests {
         let _ = fs::remove_dir_all(&dir);
         let stage = dir.join("stage");
         let mac = stage.join(MAC_GUEST);
+        assert!(matches!(check_complete_mac_guest(&mac), Err(Stop::Refused(m)) if m.contains(MAC_GPU_BIN)));
         fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/MacOS")).unwrap();
         fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/Resources")).unwrap();
         fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/_CodeSignature")).unwrap();
@@ -1315,7 +1327,10 @@ mod mac_guest_tests {
              <key>CFBundleExecutable</key><string>iDroidAudio</string></dict></plist>",
         )
         .unwrap();
+        check_mac_guest(&mac).unwrap();
+        assert!(matches!(check_complete_mac_guest(&mac), Err(Stop::Refused(m)) if m.contains(MAC_DNS_BIN)));
         fs::write(mac.join(MAC_DNS_BIN), signed_macos_macho("idroid-dns", MH_EXECUTE, true)).unwrap();
+        check_complete_mac_guest(&mac).unwrap();
         fs::write(mac.join(MAC_INPUT_BIN), signed_macos_macho("idroid-mac-input", MH_EXECUTE, true)).unwrap();
 
         check(&stage).unwrap();
@@ -1323,6 +1338,7 @@ mod mac_guest_tests {
         // An iOS binary placed under lib/guest-mac must be refused.
         let (ios_dns, _) = oneios_testkit::fixture::signed_macho("idroid-dns", MH_EXECUTE, true, b"ios");
         fs::write(mac.join(MAC_DNS_BIN), ios_dns).unwrap();
+        assert!(matches!(check_complete_mac_guest(&mac), Err(Stop::Refused(m)) if m.contains("not macOS")));
         assert!(matches!(check(&stage), Err(Stop::Refused(m)) if m.contains("not macOS")));
 
         // Restore valid macOS DNS, then add an unexpected file -> refused.

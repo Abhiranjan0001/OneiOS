@@ -104,6 +104,17 @@ pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
     V54_PARTS.into_iter().chain([GuestPart::Netbench]).collect()
 }
 
+/// Both package entry points pass explicit part lists, so the standalone builders' SDK defaults do not run.
+pub(crate) fn runtime_parts(with_mac: bool) -> (Vec<GpuPart>, Vec<GuestPart>) {
+    let mut gpu = vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle];
+    let mut guest = runtime_guest_parts();
+    if with_mac {
+        gpu.push(GpuPart::BundleMac);
+        guest.extend([GuestPart::AudioMac, GuestPart::DnsMac, GuestPart::MacInput]);
+    }
+    (gpu, guest)
+}
+
 #[derive(ClapArgs, Debug, Default)]
 pub struct Args {
     /// What to build (default: rust gpuhost)
@@ -1155,16 +1166,20 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn stage_mac_guest(dir: &Path, out: &Path) -> Result<()> {
+pub(crate) fn mac_guest_source(dir: &Path) -> PathBuf {
     let raw_src = dir.join("guest-mac");
-    let staged_src = dir.join(pack::MAC_GUEST);
-    let source = if raw_src.is_dir() {
+    if raw_src.is_dir() {
         raw_src
-    } else if staged_src.is_dir() {
-        staged_src
     } else {
+        dir.join(pack::MAC_GUEST)
+    }
+}
+
+fn stage_mac_guest(dir: &Path, out: &Path) -> Result<()> {
+    let source = mac_guest_source(dir);
+    if !source.is_dir() {
         return Ok(());
-    };
+    }
     let files = pack::mac_guest_files_in(&source);
     if files.is_empty() {
         return Ok(());
@@ -1202,11 +1217,11 @@ pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
     if let Some(dir) = std::env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()) {
         return stage_runtime_from_dir(root, Path::new(&dir), out);
     }
-    let mut gpu_parts = vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle];
+    let (mut gpu_parts, guest_parts) = runtime_parts(resolve_macos_sdk(root).is_ok());
     if !metal_dir_has_nativemetal() {
         gpu_parts.push(GpuPart::NativeMetal);
     }
-    let ctx = Ctx::new(root, root.join("out/ikernel"), jobs()?, None, gpu_parts, runtime_guest_parts(), false);
+    let ctx = Ctx::new(root, root.join("out/ikernel"), jobs()?, None, gpu_parts, guest_parts, false);
     for bin in ["ikernel", "ikernel-gpuhost"] {
         build_and_stage_port(&ctx, bin)?;
     }

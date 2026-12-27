@@ -155,10 +155,11 @@ downloads the four IPSW members with `remotezip`, needs 65 GB free on `/data`, a
   `idroid-dns` (name lookup). `idroid-mac-input` is optional. They build natively on macOS and cross-compile on Linux
   using `clang`/`ld64`/`lipo` + `oneios_ios::sign` whenever a full `MacOSX*.sdk` is available (`MACOS_SDK` env var,
   `MACOS_SDK_DIR`, `out/macos-sdk/`, or `darwin.artifactbundle`); `build ikernel gpu` and `build ikernel guest` include
-  them automatically when the SDK is present. A Linux build without a `MacOSX*.sdk` omits `lib/guest-mac/`, and
-  `prepare-macos` refuses such a runtime before its download and names the missing parts. `--guest-mac DIR` from a
-  computer needs the same three. The release job runs `.github/scripts/check-mac-guest.sh` on the package: a missing
-  part is a warning and a line in the job summary, and with `ONEIOS_REQUIRE_MAC_GUEST=1` it fails the job.
+  them automatically when the SDK is present, as do source builds of the runtime with `--with-ikernel`.
+  [Runtime 0.1.123](https://github.com/akshaynexus/OneiOS/issues/644) omitted these files.
+  `prepare-macos` stops before downloading macOS and names the missing parts. Changing phone profiles or
+  deleting an existing iOS root cannot supply them. From a computer, `--guest-mac DIR` accepts the same
+  three components. Runtime releases now require them. Local development builds can still omit them.
 
 Firmware preparation hard-links the patched OS cryptex's `dyld_shared_cache_arm64e*` files into its
 `System/Library/Caches/com.apple.dyld` path. iKernel probes this path before the native macOS

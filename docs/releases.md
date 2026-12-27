@@ -1401,6 +1401,14 @@ oneios-tool build package 0.1.7-dev                  # -> out/release/oneios-run
 
 ## CI and releases
 
+The [OneMacOS setup failure on the S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/644)
+also affects other phones using v0.1.123. The published runtime lacks `lib/guest-mac/`.
+For runtime releases, including manual dry runs, the `macos-guest` job builds the signed guest
+with Xcode and uploads `ci-ikernel-guest-mac`. The Linux packaging job consumes it even on an iOS
+guest cache hit and runs `.github/scripts/check-mac-guest.sh` with `ONEIOS_REQUIRE_MAC_GUEST=1`.
+Local `oneios-tool release` checks for a full macOS SDK or a complete prebuilt guest before building
+and checks the extracted archive before publishing. See [building](building.md) for local staging.
+
 The hosted guest seed is [v0.1.123](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.123)
 from [055a7f22](https://github.com/akshaynexus/OneiOS/commit/055a7f22556475d49e7712c33423be08d5b7e833).
 The public runtime digest matches the local archive and its manifest records a clean build.
@@ -1424,6 +1432,7 @@ the hosted Metal plug-in for a selected target.
 plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
        ├── host-test-shards ubuntu-24.04 tool/iKernel tests, ELF and host scripts, runtime units/lint/ARM64 → host-tests
        ├── reims        ubuntu/xcode   tries xcode-27 (30s acquire timeout), else falls back to Linux iOS cross-compile
+       ├── macos-guest  xcode-27       OneMacOS graphics, audio, DNS and input for runtime releases
        ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
        ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
        ├── apk-script-tests ubuntu-24.04 all StageScriptTest and OneiosScriptTest cases across ten lanes

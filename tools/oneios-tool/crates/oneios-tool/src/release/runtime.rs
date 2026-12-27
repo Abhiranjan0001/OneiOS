@@ -1,4 +1,5 @@
 use super::{Args, Lane};
+use oneios_package::pack;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -93,6 +94,25 @@ fn may_stage_metal(kind: &str, build_only: bool, allow_legacy: Option<&str>) -> 
     kind != "624bab3" || build_only || allow_legacy == Some("1")
 }
 
+fn require_mac_guest(dir: &Path) -> Result<(), String> {
+    pack::check_complete_mac_guest(dir).map_err(|err| match err {
+        pack::Stop::Failed(s) | pack::Stop::Refused(s) => format!("cannot publish runtime: {s}"),
+    })
+}
+
+fn check_mac_inputs(root: &Path, prebuilt: Option<&Path>, has_sdk: bool) -> Result<(), String> {
+    // IKERNEL_DIR bypasses compilation even on a host with the SDK.
+    if prebuilt.is_none() && has_sdk {
+        return Ok(());
+    }
+    let dir = root.join(prebuilt.unwrap_or_else(|| Path::new("out/ikernel")));
+    let guest = crate::build_ikernel::mac_guest_source(&dir);
+    require_mac_guest(&guest).map_err(|e| format!(
+        "{e}. Supply a full MACOS_SDK for a source build or stage the signed macOS guest files under {}/guest-mac. Use --build-only for an iOS-only local build.",
+        dir.display()
+    ))
+}
+
 pub(super) fn validate(root: &Path, args: &Args) -> Result<(), String> {
     if !args.metal_more_dir.is_empty() && args.metal_dir.is_none() {
         return Err("--metal-more-dir requires --metal-dir".into());
@@ -126,6 +146,10 @@ pub(super) fn validate(root: &Path, args: &Args) -> Result<(), String> {
     }
     if !args.build_only && args.no_metal {
         return Err("use --build-only for a runtime built with --no-metal".into());
+    }
+    if !args.build_only {
+        let prebuilt = env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+        check_mac_inputs(root, prebuilt.as_deref(), crate::build_ikernel::resolve_macos_sdk(root).is_ok())?;
     }
     Ok(())
 }
@@ -640,6 +664,9 @@ fn check_package(lane: &mut Lane, args: &Args, gunyah: &Path, loaders_enabled: b
     }
     fs::write(out.join("members.txt"), members).map_err(|e| path_error(&out, e))?;
     untar(lane, &archive, &unpacked)?;
+    if !args.build_only {
+        require_mac_guest(&unpacked.join(pack::MAC_GUEST))?;
+    }
     for f in ["bin/xnuhost", "bin/gpuctl"] {
         let contents = bytes(&unpacked.join(f))?;
         let needle = b"this build has no drm2kgsl";
@@ -730,6 +757,18 @@ mod tests {
             }
             drop(send);
             assert_eq!(await_gunyah(receive).is_ok(), expected);
+        }
+    }
+
+    #[test]
+    fn publishing_needs_a_mac_build_or_the_complete_prebuilt_guest() {
+        let root = Path::new("/nonexistent-oneios-test");
+        check_mac_inputs(root, None, true).unwrap();
+        let missing = check_mac_inputs(root, None, false).unwrap_err();
+        assert!(missing.contains("out/ikernel/guest-mac") && missing.contains("--build-only"));
+        for has_sdk in [true, false] {
+            let error = check_mac_inputs(root, Some(Path::new("prebuilt")), has_sdk).unwrap_err();
+            assert!(error.contains("prebuilt/guest-mac") && error.contains("reims-graphics.bundle"));
         }
     }
 

@@ -662,13 +662,20 @@ An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebui
 ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
 The native runtime also carries the signed V54 DNS, audio, camera, GPS, Ultra layout
 helper and [OneiOS companion](../userland/OneiOSApp/README.md) in
-`lib/guest/ikernel/24B156/`. If `out/ikernel/guest-mac/` is present with validated macOS
-guest bundles (`reims-graphics.bundle`, `iDroidAudio.driver`, `idroid-dns`, optional
-`idroid-mac-input`), runtime staging copies them into `lib/guest-mac/` without touching
-`lib/guest/`; Linux-only builds omit `lib/guest-mac/` without error. If a prebuilt has no guest kit, packaging builds the
+`lib/guest/ikernel/24B156/`. If a prebuilt has no iOS guest kit, packaging builds the
 kit from source. Older kits may omit the layout helper or the companion. Release
 checks require both. A partial app bundle or an invalid identity stops packaging.
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
+
+With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`, `dns-mac` and `mac-input`.
+To build the macOS files alone, run
+`oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input`.
+The Linux cross-build signs both Reims slices with the same Info.plist and resource envelope as it stages.
+For a host without the SDK, extract the matching `ci-ikernel-guest-mac` artifact into
+`out/ikernel/guest-mac/`. If using `IKERNEL_DIR`, put the files in its `guest-mac/` or `lib/guest-mac/`.
+Runtime staging validates them and keeps them separate from iOS in `lib/guest-mac/`.
+Local iOS-only builds can omit them. Publishing a runtime requires graphics, audio and DNS for
+[OneMacOS setup](macos-ikernel.md#41-setting-up-on-the-phone-oneos-app-onemacos).
 
 The Reims guest build checks the selected iPhoneOS SDK's Metal declarations before compilation. It adds
 compatibility declarations only for types or properties that its headers lack. The ad hoc signature covers the
