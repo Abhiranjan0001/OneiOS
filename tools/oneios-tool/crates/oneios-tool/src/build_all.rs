@@ -479,10 +479,20 @@ fn text_progress(value: &Value) -> String {
     line
 }
 
-fn emit_line(lane: &str, mode: Mode, stderr: bool, line: &str, stage: Option<&StageTracker>) {
+fn emit_line(
+    lane: &str,
+    mode: Mode,
+    stderr: bool,
+    line: &str,
+    stage: Option<&StageTracker>,
+    lane_handle: Option<&progress::LaneHandle>,
+) {
     if let Some(value) = transformed_progress(lane, line) {
         if let Some(stage) = stage {
             let _ = stage.feed_line(&format!("{PROGRESS}{value}"));
+        }
+        if let Some(lh) = lane_handle {
+            progress::apply_build_progress_json(lh, &value);
         }
         match mode {
             Mode::Json => {
@@ -499,6 +509,9 @@ fn emit_line(lane: &str, mode: Mode, stderr: bool, line: &str, stage: Option<&St
     if let Some(stage) = stage {
         let _ = stage.feed_line(line);
     }
+    if let Some(lh) = lane_handle {
+        let _ = lh.feed_line(line);
+    }
     if matches!(mode, Mode::Bars) {
         crate::build_bars::shared().line(lane, stderr, line);
         return;
@@ -511,7 +524,14 @@ fn emit_line(lane: &str, mode: Mode, stderr: bool, line: &str, stage: Option<&St
     let _ = if stderr { io::stderr().lock().flush() } else { io::stdout().lock().flush() };
 }
 
-fn stream_output<R: Read>(reader: R, lane: &'static str, mode: Mode, stderr: bool, stage: Option<Arc<StageTracker>>) {
+fn stream_output<R: Read>(
+    reader: R,
+    lane: &'static str,
+    mode: Mode,
+    stderr: bool,
+    stage: Option<Arc<StageTracker>>,
+    lane_handle: Option<progress::LaneHandle>,
+) {
     let mut reader = BufReader::new(reader);
     let mut bytes = Vec::new();
     loop {
@@ -522,7 +542,7 @@ fn stream_output<R: Read>(reader: R, lane: &'static str, mode: Mode, stderr: boo
                 while matches!(bytes.last(), Some(b'\n' | b'\r')) {
                     bytes.pop();
                 }
-                emit_line(lane, mode, stderr, &String::from_utf8_lossy(&bytes), stage.as_deref());
+                emit_line(lane, mode, stderr, &String::from_utf8_lossy(&bytes), stage.as_deref(), lane_handle.as_ref());
             }
             Err(error) => {
                 let _ = writeln!(io::stderr().lock(), "[{lane}] could not read child output: {error}");
@@ -539,17 +559,26 @@ fn run_lane(
     lane: Lane,
     mode: Mode,
     stage: Option<Arc<StageTracker>>,
+    lane_handle: Option<progress::LaneHandle>,
 ) -> Result<(), String> {
     println!("build all: starting {} ({} jobs)", lane.name, lane.jobs);
+    if let Some(lh) = &lane_handle {
+        lh.set_detail(format!("starting ({} jobs)", lane.jobs));
+    }
     let mut child =
         command(tool, root, inputs, &lane, mode).spawn().map_err(|error| format!("could not start: {error}"))?;
+    if let Some(lh) = &lane_handle {
+        lh.set_pid(child.id());
+    }
     let stdout = child.stdout.take().expect("piped child stdout");
     let stderr = child.stderr.take().expect("piped child stderr");
     let name = lane.name;
     let out_stage = stage.clone();
     let err_stage = stage;
-    let out = thread::spawn(move || stream_output(stdout, name, mode, false, out_stage));
-    let err = thread::spawn(move || stream_output(stderr, name, mode, true, err_stage));
+    let out_lh = lane_handle.clone();
+    let err_lh = lane_handle.clone();
+    let out = thread::spawn(move || stream_output(stdout, name, mode, false, out_stage, out_lh));
+    let err = thread::spawn(move || stream_output(stderr, name, mode, true, err_stage, err_lh));
     let status = child.wait().map_err(|error| format!("wait: {error}"))?;
     if out.join().is_err() || err.join().is_err() {
         return Err("an output reader panicked".into());
@@ -558,9 +587,16 @@ fn run_lane(
         crate::build_bars::shared().finish(name);
     }
     if status.success() {
+        if let Some(lh) = &lane_handle {
+            lh.finish();
+        }
         Ok(())
     } else {
-        Err(status_text(status))
+        let err = status_text(status);
+        if let Some(lh) = &lane_handle {
+            lh.fail(err.clone());
+        }
+        Err(err)
     }
 }
 
@@ -581,6 +617,7 @@ fn wait_for_lanes(
     lanes: Vec<Lane>,
     mode: Mode,
     stage: Option<Arc<StageTracker>>,
+    build_reporter: Option<&progress::BuildReporter>,
 ) -> Vec<(&'static str, String)> {
     let total = lanes.len();
     let done = std::sync::atomic::AtomicUsize::new(0);
@@ -589,11 +626,12 @@ fn wait_for_lanes(
         for lane in lanes {
             let name = lane.name;
             let stage_clone = stage.clone();
+            let lane_handle = build_reporter.map(|b| b.lane(name, name));
             let done_ref = &done;
             tasks.push((
                 name,
                 scope.spawn(move || {
-                    let result = run_lane(tool, root, inputs, lane, mode, stage_clone.clone());
+                    let result = run_lane(tool, root, inputs, lane, mode, stage_clone.clone(), lane_handle);
                     if result.is_ok() {
                         let finished = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         if let Some(stage) = &stage_clone {
@@ -623,6 +661,7 @@ fn run_build_lanes(
     lanes: Vec<Lane>,
     mode: Mode,
     stage: Option<(&Arc<StageTracker>, usize, Option<usize>)>,
+    build_reporter: Option<&progress::BuildReporter>,
 ) -> i32 {
     // Package and the SAPD kit read the kernel, guest and helper outputs. They start once the input lanes are
     // done, and run beside each other.
@@ -635,7 +674,7 @@ fn run_build_lanes(
     if let Some((stage, input_stage_idx, _)) = stage {
         stage.enter_stage(input_stage_idx);
     }
-    let mut failures = wait_for_lanes(tool, root, inputs, input_lanes, mode, stage_ref.cloned());
+    let mut failures = wait_for_lanes(tool, root, inputs, input_lanes, mode, stage_ref.cloned(), build_reporter);
     if !failures.is_empty() {
         if !dependents.is_empty() {
             let names = dependents.iter().map(|lane| lane.name).collect::<Vec<_>>().join(", ");
@@ -648,7 +687,7 @@ fn run_build_lanes(
         if let Some((stage, _, Some(dep_stage_idx))) = stage {
             stage.enter_stage(dep_stage_idx);
         }
-        failures = wait_for_lanes(tool, root, inputs, dependents, mode, stage_ref.cloned());
+        failures = wait_for_lanes(tool, root, inputs, dependents, mode, stage_ref.cloned(), build_reporter);
     }
     if failures.is_empty() {
         0
@@ -760,7 +799,13 @@ fn reuse_image(plan: &Plan, root: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-fn image(plan: &Plan, root: &Path, tool: &Path, stage: Option<Arc<StageTracker>>) -> i32 {
+fn image(
+    plan: &Plan,
+    root: &Path,
+    tool: &Path,
+    stage: Option<Arc<StageTracker>>,
+    lane_handle: Option<progress::LaneHandle>,
+) -> i32 {
     let result = (|| -> Result<i32, String> {
         if reuse_image(plan, root)? {
             return Ok(0);
@@ -780,7 +825,7 @@ fn image(plan: &Plan, root: &Path, tool: &Path, stage: Option<Arc<StageTracker>>
         let mode = crate::build_progress::mode();
         let lane_args = std::iter::once("image".to_owned()).chain(args).collect();
         let lane = Lane::new("image", thread::available_parallelism().map_or(1, usize::from), lane_args);
-        run_lane(tool, root, &plan.inputs, lane, mode, stage)?;
+        run_lane(tool, root, &plan.inputs, lane, mode, stage, lane_handle)?;
         if target != plan.image_out {
             let previous = parent.join(format!(".{name}.previous-{}", std::process::id()));
             fs::rename(&plan.image_out, &previous)
@@ -912,33 +957,76 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         stage_names.push("Assemble & pack iOS image");
         idx
     });
-    let stage = progress::stage_pipeline(format!("OneiOS build all ({})", plan.options.profile.build()), &stage_names);
+    let build_reporter = progress::build_reporter(
+        format!("oneios-build-all-{}", plan.options.profile.build()),
+        format!("oneios-tool · Build All ({})", plan.options.profile.build()),
+        "oneios-build-all",
+    );
+    let stage = if build_reporter.is_some() {
+        progress::stage_pipeline_milestones_only(
+            format!("OneiOS build all ({})", plan.options.profile.build()),
+            &stage_names,
+        )
+    } else {
+        progress::stage_pipeline(format!("OneiOS build all ({})", plan.options.profile.build()), &stage_names)
+    };
 
     if let Some(idx) = fetch_idx {
         stage.enter_stage(idx);
         let lane = fetch_lane(&plan, jobs);
-        if let Err(error) = run_lane(&tool, &root, &plan.inputs, lane, mode, Some(stage.stage().clone())) {
+        let fetch_lh = build_reporter.as_ref().map(|b| b.lane("fetch", "Fetch IPSW"));
+        if let Err(error) = run_lane(&tool, &root, &plan.inputs, lane, mode, Some(stage.stage().clone()), fetch_lh) {
             report_failures(&[("fetch", error.clone())]);
+            if let Some(b) = &build_reporter {
+                b.fail(format!("fetch failed: {error}"));
+            }
             stage.fail(format!("fetch failed: {error}"));
             return 1;
         }
     }
-    let code = run_build_lanes(&tool, &root, &plan.inputs, lanes, mode, Some((stage.stage(), input_idx, dep_idx)));
+    let code = run_build_lanes(
+        &tool,
+        &root,
+        &plan.inputs,
+        lanes,
+        mode,
+        Some((stage.stage(), input_idx, dep_idx)),
+        build_reporter.as_ref(),
+    );
     if code != 0 {
+        if let Some(b) = &build_reporter {
+            b.fail("component lane failed");
+        }
         stage.fail("component lane failed");
         return code;
     }
     if let Some(idx) = image_idx {
         stage.enter_stage(idx);
-        let image_code = image(&plan, &root, &tool, Some(stage.stage().clone()));
+        let image_lh = build_reporter.as_ref().map(|b| b.lane("image", "Image"));
+        let image_code = image(&plan, &root, &tool, Some(stage.stage().clone()), image_lh.clone());
         if image_code != 0 {
+            if let Some(lh) = &image_lh {
+                lh.fail("image build failed");
+            }
+            if let Some(b) = &build_reporter {
+                b.fail("image build failed");
+            }
             stage.fail("image build failed");
         } else {
+            if let Some(lh) = &image_lh {
+                lh.finish();
+            }
+            if let Some(b) = &build_reporter {
+                b.finish();
+            }
             stage.finish();
         }
         image_code
     } else {
         println!("build all: components finished (image disabled)");
+        if let Some(b) = &build_reporter {
+            b.finish();
+        }
         stage.finish();
         0
     }
@@ -1307,7 +1395,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let log = root.join("calls");
         let (tool, lanes) = fake_lanes(&root, &log, false);
-        assert_eq!(run_build_lanes(&tool, &root, &root, lanes, Mode::Off, None), 0);
+        assert_eq!(run_build_lanes(&tool, &root, &root, lanes, Mode::Off, None, None), 0);
         let calls = fs::read_to_string(&log).unwrap();
         let lines = calls.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 5);
@@ -1328,7 +1416,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let log = root.join("calls");
         let (tool, lanes) = fake_lanes(&root, &log, true);
-        assert_eq!(run_build_lanes(&tool, &root, &root, lanes, Mode::Off, None), 1);
+        assert_eq!(run_build_lanes(&tool, &root, &root, lanes, Mode::Off, None, None), 1);
         let calls = fs::read_to_string(&log).unwrap();
         for name in ["kernel", "guest", "helpers"] {
             assert!(calls.lines().any(|line| line.ends_with(&format!(" {name}"))));

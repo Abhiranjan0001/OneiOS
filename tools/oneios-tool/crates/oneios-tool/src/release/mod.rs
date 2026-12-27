@@ -159,6 +159,7 @@ struct Context {
     path: Option<std::ffi::OsString>,
     gunyah_host_cache_key: Option<String>,
     stage: Option<Arc<StageTracker>>,
+    build_reporter: Option<progress::BuildReporter>,
 }
 
 impl Context {
@@ -184,13 +185,15 @@ struct Lane {
     name: &'static str,
     log: Mutex<File>,
     budget: Option<Arc<Budget>>,
+    lane_handle: Option<progress::LaneHandle>,
 }
 
 impl Lane {
     fn new(ctx: Arc<Context>, name: &'static str) -> Result<Self> {
         let log =
             File::create(ctx.out.join("logs").join(format!("{name}.log"))).map_err(|e| format!("{name} log: {e}"))?;
-        Ok(Self { ctx, name, log: Mutex::new(log), budget: None })
+        let lane_handle = ctx.build_reporter.as_ref().map(|b| b.lane(name, name));
+        Ok(Self { ctx, name, log: Mutex::new(log), budget: None, lane_handle })
     }
 
     fn jobs(&self) -> usize {
@@ -225,6 +228,9 @@ impl Lane {
     }
 
     fn progress(&self, value: &Value) {
+        if let Some(lh) = &self.lane_handle {
+            progress::apply_build_progress_json(lh, value);
+        }
         match self.ctx.mode {
             Mode::Bars => crate::build_bars::shared().progress(self.name, value),
             Mode::Json => eprintln!("{PREFIX}{value}"),
@@ -248,10 +254,16 @@ impl Lane {
         if let Some(stage) = &self.ctx.stage {
             stage.set_stage_detail(format!("{}: {label}", self.name));
         }
+        if let Some(lh) = &self.lane_handle {
+            lh.set_detail(label);
+        }
         self.progress(&json!({"lane": self.name, "phase": label}));
     }
 
     fn complete(&self) {
+        if let Some(lh) = &self.lane_handle {
+            lh.finish();
+        }
         if self.ctx.mode == Mode::Bars {
             crate::build_bars::shared().finish(self.name);
         } else {
@@ -274,6 +286,9 @@ impl Lane {
         }
         if let Some(stage) = &self.ctx.stage {
             let _ = stage.feed_line(line);
+        }
+        if let Some(lh) = &self.lane_handle {
+            let _ = lh.feed_line(line);
         }
         // A real terminal gets a stable dashboard. Unabridged child output
         // stays in the lane log; pipes and --progress text still stream it.
@@ -302,6 +317,9 @@ impl Lane {
         // lane children, and Rust does not start them with SIGINT ignored.
         let mut child =
             command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{name}: {e}"))?;
+        if let Some(lh) = &self.lane_handle {
+            lh.set_pid(child.id());
+        }
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let (status, out, err) = thread::scope(|scope| {
@@ -554,6 +572,7 @@ fn preflight(root: &Path, args: &Args) -> Result<Context> {
         path,
         gunyah_host_cache_key: None,
         stage: None,
+        build_reporter: None,
     };
     let host = needs_gunyah_build(args);
     if host {
@@ -636,8 +655,18 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
         waves.iter().map(|w| format!("Build release lanes ({})", w.join(", "))).collect();
     let publish_stage_idx = stage_names.len();
     stage_names.push(if args.build_only { "Finalize local release" } else { "Publish GitHub release" }.to_owned());
-    let stage = progress::stage_pipeline(format!("OneiOS Release {}", ctx.tag), &stage_names);
+    let build_reporter = progress::build_reporter(
+        format!("oneios-release-{}", ctx.version),
+        format!("oneios-tool · Release {}", ctx.tag),
+        "oneios-release",
+    );
+    let stage = if build_reporter.is_some() {
+        progress::stage_pipeline_milestones_only(format!("OneiOS Release {}", ctx.tag), &stage_names)
+    } else {
+        progress::stage_pipeline(format!("OneiOS Release {}", ctx.tag), &stage_names)
+    };
     ctx.stage = Some(stage.stage().clone());
+    ctx.build_reporter = build_reporter.clone();
     let ctx = Arc::new(ctx);
     // Build the signed compatibility shims and oneios-anisetted once when both runtime and SAPD kit
     // pack them, so neither is compiled twice and ld64 GOT ordering cannot diverge between archives.
@@ -668,6 +697,7 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                     let ready = if name == "gunyah" { sender.take() } else { None };
                     let prerequisite = if name == "runtime" && use_gunyah { receiver.take() } else { None };
                     let shared_compat = shared_compat.clone();
+                    let build_reporter = build_reporter.clone();
                     (
                         name,
                         scope.spawn(move || {
@@ -700,6 +730,9 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                                 let _ = ready.send(result.clone());
                             }
                             if let Err(error) = &result {
+                                if let Some(b) = &build_reporter {
+                                    b.lane(name, name).fail(error.clone());
+                                }
                                 report_lane_failure(mode, name, error, true);
                             }
                             result
@@ -733,8 +766,18 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
         }
     });
     match &final_result {
-        Ok(()) => stage.finish(),
-        Err(err) => stage.fail(err.clone()),
+        Ok(()) => {
+            if let Some(b) = &build_reporter {
+                b.finish();
+            }
+            stage.finish();
+        }
+        Err(err) => {
+            if let Some(b) = &build_reporter {
+                b.fail(err.clone());
+            }
+            stage.fail(err.clone());
+        }
     }
     final_result
 }
@@ -817,6 +860,7 @@ mod tests {
             path: None,
             gunyah_host_cache_key: None,
             stage: None,
+            build_reporter: None,
         };
         let lane = Lane::new(Arc::new(context), "apk").unwrap();
         let status = lane.run_redacted(

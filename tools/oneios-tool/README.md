@@ -61,7 +61,10 @@ Builds emit phase changes, completed units, measured units per second, and a pha
 Long-running build, release, fetch, GSI, image, fwprep, and phone commands also report live progress, stages,
 and ETA through `akcode-progress` (`oneios-common/src/progress.rs`):
 - In AK Code (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL` / `T3CODE_THREAD_ID`) and interactive OSC 9;4
-  terminals, updates stream via loopback HTTP and/or OSC 9;4 with RAII cleanup on drop or failure.
+  terminals, every pipeline, task, and parallel orchestrator (`build all`, `release`) streams `akcode-progress`
+  v0.2 `BuildReporter` / `LaneHandle` updates via loopback HTTP and/or OSC 9;4 (per-stage or parallel-lane
+  progress, EWMA ETAs, child PIDs, and live process-tree CPU/RAM/Disk I/O telemetry) with RAII cleanup on
+  drop or failure.
 - When `stderr` is non-interactive or `T3CODE_THREAD_ID` is set, throttled plain-text single-line milestones
   go to `stderr` only on stage transitions, every >=10% step or >=15s elapsed, and on done/error
   (`[oneios progress] 42% | Stage 2/4: ... | ... | ETA ...`), keeping `stdout` clean and forwarding child

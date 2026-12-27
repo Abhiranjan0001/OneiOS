@@ -114,10 +114,15 @@ fn emits_akcode_http_and_agent_milestones_without_polluting_stdout() {
 
     assert!(!requests.is_empty(), "expected AK Code loopback HTTP progress POSTs");
     assert!(
-        requests
-            .iter()
-            .any(|r| r.contains("Authorization: Bearer test-secret-token") && r.contains("\"state\":\"done\"")),
-        "expected bearer token and final done payload, got: {requests:?}"
+        requests.iter().any(|r| {
+            r.contains("Authorization: Bearer test-secret-token")
+                && r.contains("\"state\":\"completed\"")
+                && r.contains("\"lanes\":[")
+                && r.contains("\"pid\":")
+                && r.contains("\"groupId\":\"oneios-tool\"")
+                && r.contains("\"threadId\":\"thread-42\"")
+        }),
+        "expected AK Code v2 payload with bearer token, lanes, pid, groupId, threadId, and completed state, got: {requests:?}"
     );
 }
 

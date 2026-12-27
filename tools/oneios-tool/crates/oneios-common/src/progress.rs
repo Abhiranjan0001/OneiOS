@@ -21,8 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use akcode_progress::{
-    format_eta, parse_progress_line, ParsedProgress, Progress, ProgressIteratorExt, ProgressState, StageProgress,
-    TransportMode,
+    format_eta, parse_progress_line, BuildPayload, BuildReporter, BuildState, EnvConfig, LaneHandle, LanePayload,
+    LaneUpsertReporter, ParsedProgress, ProcessTreeSampler, Progress, ProgressIteratorExt, ProgressState,
+    ResourceMetrics, StageProgress, TransportMode,
 };
 
 use crate::job::{self, Reading, Sink, Snapshot};
@@ -409,6 +410,30 @@ pub fn parse_child_line(line: &str) -> Option<ParsedProgress> {
     None
 }
 
+fn slug_id(prefix: &str, title: &str) -> String {
+    let mut slug = String::with_capacity(title.len().min(32));
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 32 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let pid = std::process::id();
+    if slug.is_empty() {
+        format!("{prefix}-{pid}")
+    } else {
+        format!("{prefix}-{slug}-{pid}")
+    }
+}
+
 struct TaskState {
     label: String,
     unit: Option<String>,
@@ -416,11 +441,34 @@ struct TaskState {
     current: u64,
     detail: Option<String>,
     progress: Option<Progress>,
+    transport: TransportMode,
+    custom_id: Option<String>,
+    group_id: String,
+    build: Option<BuildReporter>,
+    lane: Option<LaneHandle>,
     milestones: MilestoneEmitter,
     finished: bool,
 }
 
 impl TaskState {
+    fn ensure_lane(&mut self) -> Option<&LaneHandle> {
+        if self.transport == TransportMode::Off || self.finished {
+            return None;
+        }
+        if self.build.is_none() {
+            let id = self.custom_id.clone().unwrap_or_else(|| slug_id("oneios-task", &self.label));
+            let build = BuildReporter::new(id, self.label.clone())
+                .group_id(self.group_id.clone())
+                .pid(std::process::id())
+                .with_transport(self.transport)
+                .with_resource_sampling(Duration::from_secs(2));
+            let lane = build.lane("task", self.label.clone());
+            self.build = Some(build);
+            self.lane = Some(lane);
+        }
+        self.lane.as_ref()
+    }
+
     fn emit_milestone(&mut self, now: Instant, force: bool, state: MilestoneState, override_detail: Option<&str>) {
         let percent = self.progress.as_ref().and_then(Progress::percent);
         let eta = self.progress.as_ref().and_then(Progress::eta);
@@ -437,6 +485,12 @@ impl TaskState {
             return;
         }
         self.finished = true;
+        if let Some(lane) = self.lane.take() {
+            lane.finish();
+        }
+        if let Some(build) = self.build.take() {
+            build.finish();
+        }
         if let Some(p) = self.progress.take() {
             p.finish();
         }
@@ -458,6 +512,12 @@ impl TaskState {
             return;
         }
         self.finished = true;
+        if let Some(lane) = self.lane.take() {
+            lane.fail(reason);
+        }
+        if let Some(build) = self.build.take() {
+            build.fail(reason);
+        }
         if let Some(p) = self.progress.take() {
             p.fail(reason);
         }
@@ -477,7 +537,9 @@ impl TaskState {
 
 /// Auto-detecting single-task progress tracker for AK Code, OSC 9;4, and coding agents.
 ///
-/// Safe to share across threads (`Send + Sync`); automatically clears progress on `Drop`
+/// Safe to share across threads (`Send + Sync`); drives AK Code v2 [`BuildReporter`]
+/// with process-tree resource telemetry lazily on first update so unused fallback
+/// trackers never emit empty cards, and automatically clears progress on `Drop`
 /// so early returns or errors never leave stuck bars.
 pub struct TaskProgress {
     state: Mutex<TaskState>,
@@ -490,7 +552,7 @@ impl TaskProgress {
 
     pub fn with_policy(label: impl Into<String>, policy: Policy) -> Self {
         let label = label.into();
-        let progress = Progress::new(label.clone()).with_transport(policy.transport);
+        let progress = Progress::new(label.clone()).with_transport(TransportMode::Off);
         Self {
             state: Mutex::new(TaskState {
                 label,
@@ -499,6 +561,11 @@ impl TaskProgress {
                 current: 0,
                 detail: None,
                 progress: Some(progress),
+                transport: policy.transport,
+                custom_id: None,
+                group_id: "oneios-tool".to_owned(),
+                build: None,
+                lane: None,
                 milestones: MilestoneEmitter::new(policy.agent_milestones),
                 finished: false,
             }),
@@ -506,12 +573,26 @@ impl TaskProgress {
     }
 
     pub fn with_id(self, id: impl Into<String>) -> Self {
+        let id = id.into();
         let mut s = self.lock();
+        s.custom_id = Some(id.clone());
         if let Some(p) = s.progress.take() {
             s.progress = Some(p.with_id(id));
         }
         drop(s);
         self
+    }
+
+    pub fn with_group_id(self, group_id: impl Into<String>) -> Self {
+        self.lock().group_id = group_id.into();
+        self
+    }
+
+    pub fn set_child_pid(&self, pid: u32) {
+        let mut s = self.lock();
+        if let Some(lane) = s.ensure_lane() {
+            lane.set_pid(pid);
+        }
     }
 
     pub fn with_total(self, total: u64) -> Self {
@@ -555,7 +636,10 @@ impl TaskProgress {
         let d = detail.into();
         s.detail = if d.trim().is_empty() { None } else { Some(d.clone()) };
         if let Some(p) = &mut s.progress {
-            p.set_detail(d);
+            p.set_detail(d.clone());
+        }
+        if let Some(lane) = s.ensure_lane() {
+            lane.set_detail(d);
         }
     }
 
@@ -563,6 +647,9 @@ impl TaskProgress {
         let mut s = self.lock();
         if let Some(p) = &mut s.progress {
             p.set_eta(eta);
+        }
+        if let Some(lane) = s.ensure_lane() {
+            lane.set_eta(eta);
         }
     }
 
@@ -584,20 +671,29 @@ impl TaskProgress {
             return;
         }
         s.current = value;
-        if let Some(unit) = s.unit.clone() {
-            let detail = format_counts(value, s.total.unwrap_or(0), &unit);
+        let unit = s.unit.clone();
+        if let Some(unit) = unit.as_deref() {
+            let detail = format_counts(value, s.total.unwrap_or(0), unit);
             s.detail = Some(detail.clone());
             if let Some(p) = &mut s.progress {
                 p.set_detail(detail);
             }
         }
-        let has_total = s.total.is_some();
+        let total = s.total;
         let label = s.label.clone();
         if let Some(p) = &mut s.progress {
-            if has_total {
+            if total.is_some() {
                 p.set(value);
             } else {
-                p.set_indeterminate(label);
+                p.set_indeterminate(label.clone());
+            }
+        }
+        if let Some(lane) = s.ensure_lane() {
+            if let Some(tot) = total {
+                lane.set_progress(value, tot, unit.as_deref().unwrap_or("items"));
+            } else {
+                lane.set_state(BuildState::Indeterminate);
+                lane.set_detail(label);
             }
         }
         s.emit_milestone(now, false, MilestoneState::Running, None);
@@ -620,6 +716,9 @@ impl TaskProgress {
         if let Some(p) = &mut s.progress {
             p.set_percent(percent);
         }
+        if let Some(lane) = s.ensure_lane() {
+            lane.set_percent(percent as f64);
+        }
         s.emit_milestone(now, false, MilestoneState::Running, None);
     }
 
@@ -637,7 +736,11 @@ impl TaskProgress {
         s.label = label.clone();
         s.detail = None;
         if let Some(p) = &mut s.progress {
-            p.set_indeterminate(label);
+            p.set_indeterminate(label.clone());
+        }
+        if let Some(lane) = s.ensure_lane() {
+            lane.set_state(BuildState::Indeterminate);
+            lane.set_detail(label);
         }
         s.emit_milestone(now, changed, MilestoneState::Running, None);
     }
@@ -651,6 +754,10 @@ impl TaskProgress {
         s.detail = Some(reason.clone());
         if let Some(p) = &mut s.progress {
             p.set_paused(reason.clone());
+        }
+        if let Some(lane) = s.ensure_lane() {
+            lane.set_detail(reason.clone());
+            lane.pause();
         }
         s.emit_milestone(Instant::now(), true, MilestoneState::Paused, Some(&reason));
     }
@@ -670,7 +777,7 @@ impl TaskProgress {
             return false;
         }
         let mut stage_changed = false;
-        if let Some(label) = parsed.label {
+        if let Some(label) = parsed.label.clone() {
             if !label.is_empty() && s.label != label {
                 s.label = label.clone();
                 if let Some(p) = &mut s.progress {
@@ -679,7 +786,7 @@ impl TaskProgress {
                 stage_changed = true;
             }
         }
-        if let Some(detail) = parsed.detail {
+        if let Some(detail) = parsed.detail.clone() {
             s.detail = Some(detail.clone());
             if let Some(p) = &mut s.progress {
                 p.set_detail(detail);
@@ -698,6 +805,20 @@ impl TaskProgress {
             let label = s.label.clone();
             if let Some(p) = &mut s.progress {
                 p.set_indeterminate(label);
+            }
+        }
+        let lane_detail = parsed.detail.or(parsed.label);
+        if let Some(lane) = s.ensure_lane() {
+            if let Some(detail) = lane_detail {
+                lane.set_detail(detail);
+            }
+            if let Some(eta) = parsed.eta {
+                lane.set_eta(eta);
+            }
+            if let Some(pct) = parsed.percent {
+                lane.set_percent(pct as f64);
+            } else if parsed.state == ProgressState::Indeterminate {
+                lane.set_state(BuildState::Indeterminate);
             }
         }
         let mstate = match parsed.state {
@@ -727,7 +848,7 @@ impl TaskProgress {
         s.detail = Some(detail.clone());
         let label = s.label.clone();
         if let Some(p) = &mut s.progress {
-            p.set_detail(detail);
+            p.set_detail(detail.clone());
             if let Some(eta) = snapshot.eta {
                 p.set_eta(Duration::from_secs(eta));
             }
@@ -736,6 +857,17 @@ impl TaskProgress {
                 p.set_percent(pct);
             } else {
                 p.set_indeterminate(label);
+            }
+        }
+        if let Some(lane) = s.ensure_lane() {
+            lane.set_detail(detail);
+            if let Some(eta) = snapshot.eta {
+                lane.set_eta(Duration::from_secs(eta));
+            }
+            if snapshot.total > 0 {
+                lane.set_progress(snapshot.done, snapshot.total, snapshot.unit);
+            } else {
+                lane.set_state(BuildState::Indeterminate);
             }
         }
         s.emit_milestone(Instant::now(), stage_changed, MilestoneState::Running, None);
@@ -763,7 +895,12 @@ impl Drop for TaskProgress {
         let mut s = self.lock();
         if !s.finished {
             s.finished = true;
-            // Dropping `akcode_progress::Progress` sends Clear (OSC 9;4;0;0 and HTTP done) so bars never stick.
+            if let Some(lane) = s.lane.take() {
+                lane.finish();
+            }
+            if let Some(build) = s.build.take() {
+                build.finish();
+            }
             let _ = s.progress.take();
         }
     }
@@ -775,11 +912,55 @@ struct StageState {
     current_stage: usize,
     detail: Option<String>,
     progress: Option<Progress>,
+    transport: TransportMode,
+    custom_id: Option<String>,
+    group_id: String,
+    build: Option<BuildReporter>,
+    stage_lanes: Vec<LaneHandle>,
     milestones: MilestoneEmitter,
     finished: bool,
 }
 
 impl StageState {
+    fn ensure_build(&mut self) -> Option<&BuildReporter> {
+        if self.transport == TransportMode::Off || self.finished {
+            return None;
+        }
+        if self.build.is_none() {
+            let id = self.custom_id.clone().unwrap_or_else(|| slug_id("oneios-stage", &self.title));
+            let build = BuildReporter::new(id, self.title.clone())
+                .group_id(self.group_id.clone())
+                .pid(std::process::id())
+                .with_transport(self.transport)
+                .with_resource_sampling(Duration::from_secs(2));
+            let lanes: Vec<LaneHandle> = if self.stages.is_empty() {
+                vec![build.lane("stage-1", self.title.clone())]
+            } else {
+                self.stages
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, name)| {
+                        let lh = build.lane(format!("stage-{}", idx + 1), name.clone());
+                        lh.set_percent(0.0);
+                        if idx > self.current_stage {
+                            lh.set_detail("queued");
+                        }
+                        lh
+                    })
+                    .collect()
+            };
+            self.stage_lanes = lanes;
+            self.build = Some(build);
+        }
+        self.build.as_ref()
+    }
+
+    fn active_lane(&mut self) -> Option<&LaneHandle> {
+        self.ensure_build()?;
+        let idx = self.current_stage.min(self.stage_lanes.len().saturating_sub(1));
+        self.stage_lanes.get(idx)
+    }
+
     fn stage_label_agent(&self) -> String {
         let count = self.stages.len().max(1);
         let idx = self.current_stage.min(count - 1);
@@ -818,6 +999,9 @@ impl StageState {
             p.set_label(ak_label);
             p.set_percent(overall);
         }
+        if let Some(lane) = self.active_lane() {
+            lane.set_percent(stage_percent.min(100) as f64);
+        }
         let eta = self.progress.as_ref().and_then(Progress::eta);
         let agent_label = self.stage_label_agent();
         self.milestones.maybe_emit_at(
@@ -838,6 +1022,12 @@ impl StageState {
             return;
         }
         self.finished = true;
+        for lane in self.stage_lanes.drain(..) {
+            lane.finish();
+        }
+        if let Some(build) = self.build.take() {
+            build.finish();
+        }
         if let Some(p) = self.progress.take() {
             p.finish();
         }
@@ -854,6 +1044,14 @@ impl StageState {
             return;
         }
         self.finished = true;
+        let idx = self.current_stage.min(self.stage_lanes.len().saturating_sub(1));
+        if let Some(lane) = self.stage_lanes.get(idx) {
+            lane.fail(reason);
+        }
+        self.stage_lanes.clear();
+        if let Some(build) = self.build.take() {
+            build.fail(reason);
+        }
         if let Some(p) = self.progress.take() {
             p.fail(reason);
         }
@@ -866,8 +1064,9 @@ impl StageState {
     }
 }
 
-/// Auto-detecting multi-stage pipeline tracker (analogous to [`akcode_progress::StageProgress`])
-/// with policy-aware transport and throttled coding-agent milestones:
+/// Auto-detecting multi-stage pipeline tracker backed by AK Code v2 [`BuildReporter`]
+/// (per-stage lanes, EWMA ETAs, and live process-tree CPU/RAM/Disk I/O sampling)
+/// plus throttled coding-agent milestones:
 /// `[oneios progress] 42% | Stage 2/4: Packing super.img | 2.1 GB / 5.0 GB | ETA 1m 20s`
 pub struct StageTracker {
     state: Mutex<StageState>,
@@ -881,7 +1080,7 @@ impl StageTracker {
     pub fn with_policy<S: Into<String> + Clone>(title: impl Into<String>, stages: &[S], policy: Policy) -> Self {
         let title = title.into();
         let stage_list: Vec<String> = stages.iter().cloned().map(Into::into).collect();
-        let progress = Progress::new(title.clone()).with_total(100).with_transport(policy.transport);
+        let progress = Progress::new(title.clone()).with_total(100).with_transport(TransportMode::Off);
         Self {
             state: Mutex::new(StageState {
                 title,
@@ -889,6 +1088,11 @@ impl StageTracker {
                 current_stage: 0,
                 detail: None,
                 progress: Some(progress),
+                transport: policy.transport,
+                custom_id: None,
+                group_id: "oneios-tool".to_owned(),
+                build: None,
+                stage_lanes: Vec::new(),
                 milestones: MilestoneEmitter::new(policy.agent_milestones),
                 finished: false,
             }),
@@ -896,12 +1100,26 @@ impl StageTracker {
     }
 
     pub fn with_id(self, id: impl Into<String>) -> Self {
+        let id = id.into();
         let mut s = self.lock();
+        s.custom_id = Some(id.clone());
         if let Some(p) = s.progress.take() {
             s.progress = Some(p.with_id(id));
         }
         drop(s);
         self
+    }
+
+    pub fn with_group_id(self, group_id: impl Into<String>) -> Self {
+        self.lock().group_id = group_id.into();
+        self
+    }
+
+    pub fn set_child_pid(&self, pid: u32) {
+        let mut s = self.lock();
+        if let Some(lane) = s.active_lane() {
+            lane.set_pid(pid);
+        }
     }
 
     pub fn with_writer(self, writer: Box<dyn Write + Send>) -> Self {
@@ -925,11 +1143,23 @@ impl StageTracker {
         if s.stages.is_empty() || s.finished {
             return;
         }
-        s.current_stage = index.min(s.stages.len() - 1);
+        let next_idx = index.min(s.stages.len() - 1);
+        s.current_stage = next_idx;
         s.detail = None;
         if let Some(p) = &mut s.progress {
             p.set_detail("");
             p.clear_explicit_eta();
+        }
+        if s.ensure_build().is_some() {
+            for (idx, lane) in s.stage_lanes.iter().enumerate() {
+                if idx < next_idx {
+                    lane.finish();
+                } else if idx == next_idx {
+                    lane.set_state(BuildState::Normal);
+                    lane.set_detail("");
+                    lane.set_percent(0.0);
+                }
+            }
         }
         s.apply_stage_percent(0, true, now);
     }
@@ -954,7 +1184,13 @@ impl StageTracker {
         let detail = format_counts(done, total, unit);
         s.detail = Some(detail.clone());
         if let Some(p) = &mut s.progress {
-            p.set_detail(detail);
+            p.set_detail(detail.clone());
+        }
+        if let Some(lane) = s.active_lane() {
+            lane.set_detail(detail);
+            if total > 0 {
+                lane.set_progress(done, total, unit);
+            }
         }
         let pct = if total > 0 { ((done.min(total) as f64 * 100.0) / total as f64).round() as u8 } else { 0 };
         s.apply_stage_percent(pct, false, now);
@@ -965,7 +1201,10 @@ impl StageTracker {
         let d = detail.into();
         s.detail = if d.trim().is_empty() { None } else { Some(d.clone()) };
         if let Some(p) = &mut s.progress {
-            p.set_detail(d);
+            p.set_detail(d.clone());
+        }
+        if let Some(lane) = s.active_lane() {
+            lane.set_detail(d);
         }
     }
 
@@ -973,6 +1212,9 @@ impl StageTracker {
         let mut s = self.lock();
         if let Some(p) = &mut s.progress {
             p.set_eta(eta);
+        }
+        if let Some(lane) = s.active_lane() {
+            lane.set_eta(eta);
         }
     }
 
@@ -985,9 +1227,18 @@ impl StageTracker {
         let detail = format_counts(snapshot.done, snapshot.total, snapshot.unit);
         s.detail = Some(detail.clone());
         if let Some(p) = &mut s.progress {
-            p.set_detail(detail);
+            p.set_detail(detail.clone());
             if let Some(eta) = snapshot.eta {
                 p.set_eta(Duration::from_secs(eta));
+            }
+        }
+        if let Some(lane) = s.active_lane() {
+            lane.set_detail(detail);
+            if let Some(eta) = snapshot.eta {
+                lane.set_eta(Duration::from_secs(eta));
+            }
+            if snapshot.total > 0 {
+                lane.set_progress(snapshot.done, snapshot.total, snapshot.unit);
             }
         }
         if snapshot.total > 0 {
@@ -1025,7 +1276,8 @@ impl StageTracker {
         if s.finished {
             return false;
         }
-        if let Some(detail) = parsed.detail.or(parsed.label) {
+        let detail = parsed.detail.or(parsed.label);
+        if let Some(detail) = detail.clone() {
             s.detail = Some(detail.clone());
             if let Some(p) = &mut s.progress {
                 p.set_detail(detail);
@@ -1034,6 +1286,14 @@ impl StageTracker {
         if let Some(eta) = parsed.eta {
             if let Some(p) = &mut s.progress {
                 p.set_eta(eta);
+            }
+        }
+        if let Some(lane) = s.active_lane() {
+            if let Some(detail) = detail {
+                lane.set_detail(detail);
+            }
+            if let Some(eta) = parsed.eta {
+                lane.set_eta(eta);
             }
         }
         if let Some(pct) = parsed.percent {
@@ -1081,6 +1341,12 @@ impl Drop for StageTracker {
         let mut s = self.lock();
         if !s.finished {
             s.finished = true;
+            for lane in s.stage_lanes.drain(..) {
+                lane.finish();
+            }
+            if let Some(build) = s.build.take() {
+                build.finish();
+            }
             let _ = s.progress.take();
         }
     }
@@ -1191,31 +1457,35 @@ pub fn run_command_capture_with_progress(
     Ok(CommandOutput { status: status?, stdout: out_text, stderr: err_text })
 }
 
-/// Run a child command while forwarding its stdout/stderr lines into a [`TaskProgress`].
-/// When `echo_output` is true, non-progress lines are echoed to stderr/stdout as appropriate.
+/// Run a child command while forwarding its stdout/stderr lines and process-tree PID
+/// into a [`TaskProgress`]. When `echo_output` is true, non-progress lines are echoed
+/// to stderr/stdout as appropriate.
 pub fn run_command_with_progress(
     command: &mut Command,
     progress: &TaskProgress,
     echo_output: bool,
 ) -> io::Result<ExitStatus> {
-    run_command_streaming(command, |line| progress.feed_line(line), echo_output)
+    run_command_streaming(command, |pid| progress.set_child_pid(pid), |line| progress.feed_line(line), echo_output)
 }
 
-/// Run a child command while forwarding its stdout/stderr lines into a [`StageTracker`].
+/// Run a child command while forwarding its stdout/stderr lines and process-tree PID
+/// into a [`StageTracker`].
 pub fn run_command_with_stage(
     command: &mut Command,
     stage: &StageTracker,
     echo_output: bool,
 ) -> io::Result<ExitStatus> {
-    run_command_streaming(command, |line| stage.feed_line(line), echo_output)
+    run_command_streaming(command, |pid| stage.set_child_pid(pid), |line| stage.feed_line(line), echo_output)
 }
 
 fn run_command_streaming(
     command: &mut Command,
+    on_spawn: impl FnOnce(u32),
     feed: impl Fn(&str) -> bool + Send + Sync,
     echo_output: bool,
 ) -> io::Result<ExitStatus> {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    on_spawn(child.id());
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     std::thread::scope(|scope| {
@@ -1278,6 +1548,68 @@ static ACTIVE_STAGE: std::sync::RwLock<Option<Arc<StageTracker>>> = std::sync::R
 /// Return the process's currently active [`StageTracker`], if any.
 pub fn active_stage() -> Option<Arc<StageTracker>> {
     ACTIVE_STAGE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Create a multi-lane AK Code v2 [`BuildReporter`] with automatic 2-second process-tree
+/// resource sampling (CPU %, RSS/Peak RAM, Disk I/O, process & thread counts), respecting
+/// `--quiet`, `--json`, `--progress off|json`, and `AKCODE_PROGRESS=0`.
+///
+/// Uses [`TransportMode::HttpOnly`] when `stderr` is non-TTY with an AK Code HTTP endpoint
+/// so raw OSC `9;4` bytes never pollute piped stderr.
+pub fn build_reporter(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    group_id: impl Into<String>,
+) -> Option<BuildReporter> {
+    build_reporter_for_env(id, label, group_id, &Environment::detect())
+}
+
+fn build_reporter_transport(env: &Environment) -> Option<TransportMode> {
+    if env.is_suppressed() {
+        return None;
+    }
+    if !env.stderr_is_tty || env.term_is_dumb {
+        env.akcode_url.as_ref().map(|_| TransportMode::HttpOnly)
+    } else {
+        Some(TransportMode::Auto)
+    }
+}
+
+fn build_reporter_for_env(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    group_id: impl Into<String>,
+    env: &Environment,
+) -> Option<BuildReporter> {
+    let transport = build_reporter_transport(env)?;
+    Some(
+        BuildReporter::new(id, label)
+            .group_id(group_id)
+            .pid(std::process::id())
+            .with_transport(transport)
+            .with_resource_sampling(Duration::from_secs(2)),
+    )
+}
+
+/// Apply a parsed `@@BUILD_PROGRESS` JSON record (`phase`, `done`, `total`, `unit`, `eta_secs`)
+/// to an AK Code v2 [`LaneHandle`].
+pub fn apply_build_progress_json(lane: &LaneHandle, value: &serde_json::Value) {
+    if let Some(phase) = value.get("phase").and_then(serde_json::Value::as_str) {
+        if !phase.trim().is_empty() {
+            lane.set_detail(phase);
+        }
+    }
+    if let Some(eta) = value.get("eta_secs").and_then(serde_json::Value::as_u64) {
+        lane.set_eta(Duration::from_secs(eta));
+    }
+    if let (Some(done), Some(total)) =
+        (value.get("done").and_then(serde_json::Value::as_u64), value.get("total").and_then(serde_json::Value::as_u64))
+    {
+        if total > 0 {
+            let unit = value.get("unit").and_then(serde_json::Value::as_str).unwrap_or("items");
+            lane.set_progress(done, total, unit);
+        }
+    }
 }
 
 /// RAII guard that registers a [`StageTracker`] as the process's active stage reporter so
@@ -1348,6 +1680,18 @@ impl Drop for ActiveStageGuard {
 /// Convenience helper: construct a [`StageTracker`] and activate it with an [`ActiveStageGuard`].
 pub fn stage_pipeline<S: Into<String> + Clone>(title: impl Into<String>, stages: &[S]) -> ActiveStageGuard {
     ActiveStageGuard::install(Arc::new(StageTracker::new(title, stages)))
+}
+
+/// Construct a [`StageTracker`] that emits only throttled `[oneios progress]` agent milestones
+/// (`TransportMode::Off`), used by parallel orchestrators (`build all`, `release`) that own a
+/// dedicated multi-lane [`BuildReporter`] so AK Code shows one unified card without duplicates.
+pub fn stage_pipeline_milestones_only<S: Into<String> + Clone>(
+    title: impl Into<String>,
+    stages: &[S],
+) -> ActiveStageGuard {
+    let mut policy = Policy::detect();
+    policy.transport = TransportMode::Off;
+    ActiveStageGuard::install(Arc::new(StageTracker::with_policy(title, stages, policy)))
 }
 
 /// RAII guard that bridges `oneios_common::job` progress events to [`TaskProgress`]
@@ -1663,5 +2007,56 @@ mod tests {
         let text = buf.text();
         assert!(text.contains("50 / 100 files"), "{text}");
         assert!(text.contains("| done"), "{text}");
+    }
+
+    #[test]
+    fn build_reporter_transport_respects_suppression_and_tty() {
+        let piped_akcode = Environment {
+            akcode_url: Some("http://127.0.0.1:3773/api/progress".into()),
+            stderr_is_tty: false,
+            ..Default::default()
+        };
+        assert_eq!(build_reporter_transport(&piped_akcode), Some(TransportMode::HttpOnly));
+
+        let piped_plain = Environment { stderr_is_tty: false, ..Default::default() };
+        assert_eq!(build_reporter_transport(&piped_plain), None);
+
+        let tty = Environment { stderr_is_tty: true, ..Default::default() };
+        assert_eq!(build_reporter_transport(&tty), Some(TransportMode::Auto));
+
+        let suppressed = Environment { quiet: true, ..piped_akcode.clone() };
+        assert_eq!(build_reporter_transport(&suppressed), None);
+        assert!(build_reporter_for_env("id", "label", "group", &suppressed).is_none());
+    }
+
+    #[test]
+    fn apply_build_progress_json_updates_lane_snapshot() {
+        let build = BuildReporter::new("test-build", "OneiOS · Test")
+            .group_id("oneios-test")
+            .with_transport(TransportMode::Off);
+        let lane = build.lane("kernel", "Kernel");
+        let record = serde_json::json!({
+            "phase": "compile",
+            "done": 40,
+            "total": 80,
+            "unit": "objs",
+            "eta_secs": 35
+        });
+        apply_build_progress_json(&lane, &record);
+
+        let snap = build.snapshot();
+        assert_eq!(snap.id, "test-build");
+        assert_eq!(snap.group_id.as_deref(), Some("oneios-test"));
+        assert_eq!(snap.lanes.len(), 1);
+        let l = &snap.lanes[0];
+        assert_eq!(l.id, "kernel");
+        assert_eq!(l.detail.as_deref(), Some("compile"));
+        assert_eq!(l.current, Some(40));
+        assert_eq!(l.total, Some(80));
+        assert_eq!(l.unit.as_deref(), Some("objs"));
+        assert_eq!(l.eta_seconds, Some(35));
+        assert_eq!(l.percent, Some(50.0));
+        lane.finish();
+        build.finish();
     }
 }
