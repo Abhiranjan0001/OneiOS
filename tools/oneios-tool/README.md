@@ -181,6 +181,7 @@ a managed root. The normal refresh preserves package state. Android uses `--loca
 asset on stdin. Build the Apps tab and its user-app installer together with
 `oneios-tool build ikernel guest --guest-parts oneios-app,installer`. Check `xtool sdk status`
 and `swift sdk list` on a cross-build host. Standalone OneInstaller is optional.
+The shipped installer omits debug symbols so Linux cross-builds do not require `dsymutil`.
 
 Compressed tar extraction reads a pipe once, drains padding, and checks the child
 exit status. It needs no temporary copy of the full uncompressed archive.

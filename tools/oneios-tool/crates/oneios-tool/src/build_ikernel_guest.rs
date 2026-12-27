@@ -3948,7 +3948,7 @@ pub(crate) fn plan_units(
                     target: target27.clone(),
                     flags: [
                         "-O1",
-                        "-g",
+                        "-g0", // The shipped daemon has no dSYM. Linux cross-builds need no dsymutil.
                         "-Wall",
                         "-fobjc-arc",
                         "-framework",

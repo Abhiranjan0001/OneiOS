@@ -600,6 +600,7 @@ a managed root. The normal refresh preserves package state. Android uses `--loca
 asset on stdin. Build the Apps tab and its user-app installer together with
 `oneios-tool build ikernel guest --guest-parts oneios-app,installer`. Check `xtool sdk status`
 and `swift sdk list` on a cross-build host. Standalone OneInstaller is optional.
+The shipped installer omits debug symbols so Linux cross-builds do not require `dsymutil`.
 
 The jailbreak bundle includes a guest `uicache` shim. Its `-p APP.app` mode mounts and registers a package
 app during a native iKernel session. Update both the runtime and jailbreak bundle to use this mode.
