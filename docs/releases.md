@@ -1,5 +1,18 @@
 # Releases
 
+## Built-in setup
+
+Local APK releases build the [Sileo bootstrap](jailbreak.md) before assembling the full app.
+Set `ONEIOS_SKIP_JAILBREAK=1` to omit it. In CI the iOS guest producer supplies the archive
+and manifest to combined runtime and app builds. APK-only CI builds and standalone Android
+checkouts without the archive offer computer setup. Probe builds never include it.
+
+Gradle checks the size and SHA-256 against `out/ikernel-cache/jailbreak/manifest.txt`.
+Only `assets/oneios/jb.tgz` may carry that archive. The APK audit checks its digest again.
+The runtime ships the updated OneiOS app and signed `usr/libexec/idroid-installd`.
+Installing the APK alone leaves the guest unchanged. The Android setup and recovery changes
+adapt [#631](https://github.com/akshaynexus/OneiOS/pull/631) in the existing app.
+
 ## v0.1.124
 
 [OneiOS 0.1.124](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.124) · [Android app 0.5.264](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.124/OneiOS-0.5.264-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.124)

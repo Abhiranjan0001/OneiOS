@@ -445,6 +445,9 @@ jobs:
           set -euo pipefail
           # A pre-status-bar manifest can verify without covering the new helper.
           grep -Eq '^[[:xdigit:]]{64} [ *]usr/libexec/idroid-status-bar\.dylib$' guest.sha256
+          grep -Eq '^[[:xdigit:]]{64} [ *]usr/libexec/idroid-installd$' guest.sha256
+          test -s setup/jb.tar.gz
+          test "$(sha256sum setup/jb.tar.gz | cut -d' ' -f1)" = "$(sed -n 's/^archive_sha256=//p' setup/manifest.txt)"
           sha256sum --strict -c guest.sha256
           (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
       - name: Forward verified guest files into this run
@@ -681,14 +684,16 @@ jobs:
         if: steps.xcode.outputs.used != 'true'
         run: |
           set -euo pipefail
-          "$ONEIOS_TOOL" build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app
+          "$ONEIOS_TOOL" build ikernel gpu guest jailbreak --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer
+          mkdir -p out/ikernel/guest/setup
+          cp out/ikernel-cache/jailbreak/{jb.tar.gz,manifest.txt} out/ikernel/guest/setup/
           (
             cd out/ikernel/guest
             audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
             app=Applications/OneiOS.app
             sha256sum "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
               "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
-              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/libexec/idroid-status-bar.dylib \
+              usr/libexec/idroid-dns usr/libexec/idroid-installd usr/libexec/ikernel-gpsd usr/libexec/idroid-status-bar.dylib \
               usr/local/lib/liboneios-ultra-island.dylib usr/local/lib/liboneios-vpn-auth.dylib \
               usr/local/lib/liboneios-boot-guard.dylib usr/local/lib/liboneios-camera-zoom.dylib > guest.sha256
           )
@@ -723,6 +728,8 @@ jobs:
           retention-days: 1
           path: |
             out/ikernel/guest/guest.sha256
+            out/ikernel/guest/setup/jb.tar.gz
+            out/ikernel/guest/setup/manifest.txt
             out/ikernel/guest/Applications/OneiOS.app/OneiOS
             out/ikernel/guest/Applications/OneiOS.app/Info.plist
             out/ikernel/guest/Applications/OneiOS.app/AppIcon60x60@2x.png
@@ -731,6 +738,7 @@ jobs:
             out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist
             out/ikernel/guest/System/Library/MediaCapture/ISP.mediacapture
             out/ikernel/guest/usr/libexec/idroid-dns
+            out/ikernel/guest/usr/libexec/idroid-installd
             out/ikernel/guest/usr/libexec/ikernel-gpsd
             out/ikernel/guest/usr/libexec/idroid-status-bar.dylib
             out/ikernel/guest/usr/local/lib/liboneios-ultra-island.dylib
@@ -1688,8 +1696,11 @@ jobs:
           [ "$PACKAGE_TEST_RESULT" = success ] && [ "$RUNTIME_PACKAGE_RESULT" = success ]
 
   apk-build:
-    needs: plan
-    if: needs.plan.outputs.apk == 'true'
+    needs: [plan, reims-cache, reims]
+    if: always() && !cancelled() && needs.plan.outputs.apk == 'true' && (needs.plan.outputs.runtime != 'true' || needs.reims.result == 'success' || needs.reims-cache.outputs.available == 'true')
+    env:
+      ONEIOS_SKIP_JAILBREAK: ${{ needs.plan.outputs.runtime == 'true' && '0' || '1' }}
+      ONEIOS_REQUIRE_SETUP: ${{ needs.plan.outputs.runtime == 'true' && '1' || '0' }}
     runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 45
     permissions:
@@ -1706,6 +1717,17 @@ jobs:
       signed_with: ${{ steps.apk.outputs.signed_with }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch the matching setup archive from the guest producer
+        if: needs.plan.outputs.runtime == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.reims.result == 'success' && 'ikernel-guest' || 'ikernel-guest-cached' }}
+          path: out/guest-assets
+      - name: Stage only the full app's rootless setup payload
+        if: needs.plan.outputs.runtime == 'true'
+        run: |
+          mkdir -p out/ikernel-cache/jailbreak
+          cp out/guest-assets/setup/{jb.tar.gz,manifest.txt} out/ikernel-cache/jailbreak/
       - name: The OneOS commit resolved by the plan (app/)
         id: fork
         env:

@@ -167,6 +167,10 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
         Err(error) => return Err(file_error(&src, error)),
     }
 
+    if env::var("ONEIOS_SKIP_JAILBREAK").as_deref() != Ok("1") {
+        lane.phase("Build rootless setup with Sileo");
+        lane.run(&mut lane.tool(&["build", "ikernel", "jailbreak"]))?;
+    }
     lane.phase("Assemble signed APK");
     let workers = lane.jobs();
     let mut gradle = lane.exec("./gradlew", &["--no-daemon"]);
@@ -229,6 +233,9 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
     let sum = lane.ctx.files.join(format!("{filename}.sha256"));
     fs::write(&sum, format!("{:x}  {filename}\n", hash.finalize())).map_err(|error| file_error(&sum, error))?;
     let mut checks = lane.exec(".github/scripts/check-apk.sh", &[]);
+    if env::var("ONEIOS_SKIP_JAILBREAK").as_deref() != Ok("1") {
+        checks.env("ONEIOS_REQUIRE_SETUP", "1");
+    }
     checks.arg(&path).arg("app/app-android/packages").env("ANDROID_HOME", &sdk);
     lane.run(&mut checks)?;
     let receipt = lane.ctx.out.join("apk.txt");
