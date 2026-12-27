@@ -589,14 +589,14 @@ fn lock(root: &Path, version: &str) -> Result<File> {
     Ok(lock)
 }
 
-fn kit(lane: &mut Lane, _: &Args) -> Result<()> {
+fn kit(lane: &mut Lane, _: &Args, shared_compat: Option<&Path>) -> Result<()> {
     lane.phase("Build SAPD kit");
-    lane.run(
-        lane.tool(&["build", "kit", &lane.ctx.version, "--out"])
-            .arg(&lane.ctx.files)
-            .arg("--work")
-            .arg(lane.ctx.out.join("kit")),
-    )
+    let mut cmd = lane.tool(&["build", "kit", &lane.ctx.version, "--out"]);
+    cmd.arg(&lane.ctx.files).arg("--work").arg(lane.ctx.out.join("kit"));
+    if let Some(compat) = shared_compat {
+        cmd.arg("--compat").arg(compat);
+    }
+    lane.run(&mut cmd)
 }
 
 #[cfg(unix)]
@@ -639,6 +639,17 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
     let stage = progress::stage_pipeline(format!("OneiOS Release {}", ctx.tag), &stage_names);
     ctx.stage = Some(stage.stage().clone());
     let ctx = Arc::new(ctx);
+    // Build the signed compatibility shims and oneios-anisetted once when both runtime and SAPD kit
+    // pack them, so neither is compiled twice and ld64 GOT ordering cannot diverge between archives.
+    let shared_compat = if !args.apk_only && !args.no_metal && args.metal_dir.is_none() && !args.no_kit {
+        let mut compat_lane = Lane::new(ctx.clone(), "compat")?;
+        compat_lane.phase("Build shared compatibility shims and Anisette");
+        let dir = runtime::prepare_compat(&mut compat_lane)?;
+        compat_lane.complete();
+        Some(dir)
+    } else {
+        None
+    };
     let (sender, receiver) = mpsc::sync_channel::<Result<()>>(1);
     let (mut sender, mut receiver) = (Some(sender), Some(receiver));
     let mut errors = Vec::new();
@@ -656,6 +667,7 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                     let wave_done_ref = &wave_done;
                     let ready = if name == "gunyah" { sender.take() } else { None };
                     let prerequisite = if name == "runtime" && use_gunyah { receiver.take() } else { None };
+                    let shared_compat = shared_compat.clone();
                     (
                         name,
                         scope.spawn(move || {
@@ -667,9 +679,9 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                                 lane.phase("Starting");
                                 match name {
                                     "gunyah" => runtime::prepare_gunyah(&mut lane, args),
-                                    "runtime" => runtime::run(&mut lane, args, prerequisite),
+                                    "runtime" => runtime::run(&mut lane, args, prerequisite, shared_compat),
                                     "apk" => apk::run(&mut lane, args),
-                                    "kit" => kit(&mut lane, args),
+                                    "kit" => kit(&mut lane, args, shared_compat.as_deref()),
                                     "tests" => apk::tests(&mut lane),
                                     _ => unreachable!("unregistered release lane"),
                                 }?;

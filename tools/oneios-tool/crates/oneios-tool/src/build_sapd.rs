@@ -79,6 +79,9 @@ pub struct Options {
     /// Pinned hakios injection source revision.
     #[arg(long, default_value = "507298ae")]
     hakios_inject_commit: String,
+    /// Reuse prebuilt signed compatibility shims from this directory instead of compiling them again.
+    #[arg(long)]
+    compat: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +97,7 @@ struct SapdBuild<'a> {
     unicorn_tarball: Option<PathBuf>,
     archive: OnceLock<std::result::Result<PathBuf, String>>,
     inject_commit: &'a str,
+    compat: Option<PathBuf>,
 }
 
 impl<'a> SapdBuild<'a> {
@@ -445,7 +449,10 @@ impl<'a> SapdBuild<'a> {
             checked(Command::new(&ldid).arg("-S").arg(library), "sign sapd injection dylib")?;
             copy_artifact(library, &self.out.join("lib").join(library.file_name().unwrap()))?;
         }
-        let compat_dir = build_compat_with_jobs(self.root, Some(work.join("compat")), jobs)?;
+        let compat_dir = match &self.compat {
+            Some(dir) => dir.clone(),
+            None => build_compat_with_jobs(self.root, Some(work.join("compat")), jobs)?,
+        };
         for name in oneios_ios::addon::COMPAT_DYLIBS.into_iter().chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB]) {
             copy_artifact(&compat_dir.join(name), &self.out.join("lib").join(name))?;
         }
@@ -1164,6 +1171,7 @@ pub fn full_kit(root: &Path, out: Option<PathBuf>) -> Result<PathBuf> {
         unicorn_tarball: std::env::var_os("UNICORN_TARBALL").map(PathBuf::from),
         unicorn_src: std::env::var_os("UNICORN_SRC").map(PathBuf::from),
         hakios_inject_commit: std::env::var("HAKIOS_INJECT_COMMIT").unwrap_or_else(|_| "507298ae".into()),
+        compat: None,
     };
     build(root, &options)
 }
@@ -1214,6 +1222,7 @@ pub fn build(root: &Path, options: &Options) -> Result<PathBuf> {
             .or_else(|| std::env::var_os("UNICORN_TARBALL").map(PathBuf::from)),
         archive: OnceLock::new(),
         inject_commit: &options.hakios_inject_commit,
+        compat: options.compat.clone(),
     };
     let host_lane = selected.contains(&Component::Host) || selected.contains(&Component::Assets);
     let ios_lane = selected.contains(&Component::Ios);
@@ -1406,6 +1415,7 @@ mod tests {
             unicorn_tarball: Some(root.join("out/unicorn.tar.gz")),
             archive: OnceLock::new(),
             inject_commit: "",
+            compat: None,
         }
     }
 

@@ -85,6 +85,9 @@ struct Options {
     /// Take the helpers build from this directory instead of running `build helpers core`.
     #[arg(long)]
     helpers: Option<PathBuf>,
+    /// Reuse prebuilt signed compatibility shims and oneios-anisetted from this directory.
+    #[arg(long)]
+    compat: Option<PathBuf>,
     /// Jobs made available to the builders this command starts (default: every CPU, or JOBS).
     #[arg(long)]
     jobs: Option<usize>,
@@ -344,19 +347,27 @@ fn execute(root: &Path, options: Options) -> Result<()> {
         Some(directory) => directory.clone(),
         None => {
             let directory = work.join("sapd");
-            let args = ["guest", "sapd", "--component", "ios,inject", "--out"]
+            let mut args = ["guest", "sapd", "--component", "ios,inject", "--out"]
                 .map(str::to_owned)
                 .into_iter()
                 .chain([text(&directory)])
                 .collect::<Vec<_>>();
+            if let Some(compat_dir) = &options.compat {
+                args.push("--compat".to_owned());
+                args.push(text(compat_dir));
+            }
             run_builder(root, jobs, "build guest sapd", &args)?;
-            let anisette_args = [
-                "guest".to_owned(),
-                "anisette".to_owned(),
-                "--out".to_owned(),
-                text(&directory.join(kit::ANISETTE_DAEMON)),
-            ];
-            run_builder(root, jobs, "build guest anisette", &anisette_args)?;
+            let anisette_dest = directory.join(kit::ANISETTE_DAEMON);
+            if let Some(prebuilt) =
+                options.compat.as_ref().map(|d| d.join(kit::ANISETTE_DAEMON)).filter(|p| p.is_file())
+            {
+                io(fs::copy(&prebuilt, &anisette_dest), &anisette_dest)?;
+                set_mode(&anisette_dest, 0o755)?;
+            } else {
+                let anisette_args =
+                    ["guest".to_owned(), "anisette".to_owned(), "--out".to_owned(), text(&anisette_dest)];
+                run_builder(root, jobs, "build guest anisette", &anisette_args)?;
+            }
             directory
         }
     };
@@ -496,10 +507,24 @@ mod tests {
 
     #[test]
     fn parser_takes_the_version_and_every_option() {
-        let options =
-            parse(&["0.1.14", "--out", "files", "--work", "kit", "--sapd", "s", "--helpers", "h", "--jobs", "3"])
-                .unwrap();
+        let options = parse(&[
+            "0.1.14",
+            "--out",
+            "files",
+            "--work",
+            "kit",
+            "--sapd",
+            "s",
+            "--helpers",
+            "h",
+            "--compat",
+            "c",
+            "--jobs",
+            "3",
+        ])
+        .unwrap();
         assert_eq!(options.version, "0.1.14");
+        assert_eq!(options.compat.as_deref(), Some(Path::new("c")));
         assert_eq!(options.out.as_deref(), Some(Path::new("files")));
         assert_eq!(options.work.as_deref(), Some(Path::new("kit")));
         assert_eq!(options.sapd.as_deref(), Some(Path::new("s")));
