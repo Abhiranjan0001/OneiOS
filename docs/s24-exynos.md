@@ -147,3 +147,12 @@ its request by frame and stream (preview 0, still 1).
 start, front likewise, autofocus on, a 4080x3060 still from the rear and a 4000x3000 still from the front, both
 saved in Photos sharp and correctly shown, no buffer error and no helper recycled. That build also waited 5 s for the
 first preview frame on SM-S921B (not part of these changes; the first frame came in 0.5 s).
+
+Stills are YUV by default on SM-S921B (`YUV_STILL_MODELS` in `runtime/xnuhost/src/ikernel_host/camera_link.rs`;
+`ONEIOS_CAMERA_RAW=1` asks for RAW16 again). [F] 2026-12-23 16:02, RAW16 (the camera code of this branch alone):
+three stills rendered by the guest's `CIRAWFilter`, but the front ones (ISO 2918, 30 ms, indoors) came out very noisy;
+the provider's processed YUV stills of 15:11 in the same room were clean.
+[F] 2026-12-28 04:25 (v0.1.124 with this change alone, engine=ikernel, takeover): a 4080x3060 still from the rear and
+a 4000x3000 still from the front, both delivered as NV12 (`format=1` in the helper's still line); the front one, at the
+same ISO 2918 and 30 ms in a dim room at night, was acceptable. The 4-minute session returned to One UI in place
+(exit 0).

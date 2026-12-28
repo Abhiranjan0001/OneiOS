@@ -1428,9 +1428,11 @@ fn close_helper(helper: &mut Option<HelperSession>, source: &SharedCamera) {
     }
 }
 
-/// The models whose stills are YUV unless `ONEIOS_CAMERA_RAW` asks for RAW16: the S26 Ultra, and the Z Fold5, whose
-/// HAL does not return from the rear camera's start with a RAW16 stream (#416).
-const YUV_STILL_MODELS: [&str; 2] = ["SM-S948", "SM-F946"];
+/// The models whose stills are YUV unless `ONEIOS_CAMERA_RAW` asks for RAW16: the S26 Ultra, the Z Fold5, whose
+/// HAL does not return from the rear camera's start with a RAW16 stream (#416), and the Galaxy S24 Exynos (SM-S921B),
+/// whose front RAW16 stills came out very noisy (ISO 2918, 30 ms indoors, 2026-12-23 16:02) where its provider's
+/// processed YUV stills of the same scene were clean (15:11).
+const YUV_STILL_MODELS: [&str; 3] = ["SM-S948", "SM-F946", "SM-S921B"];
 
 fn yuv_still_model(model: &str) -> bool {
     YUV_STILL_MODELS.iter().any(|m| model.starts_with(m))
@@ -2573,7 +2575,7 @@ mod tests {
         assert!(raw_camera_allowed(None, false));
         assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
         assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
-        assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B"));
+        assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B") && yuv_still_model("SM-S921B"));
         assert!(!yuv_still_model("SM-S928B") && !yuv_still_model(""));
         let mut hung = false;
         assert!(!yuv_still_model("SM-S911U1"));
