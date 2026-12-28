@@ -24,7 +24,7 @@
 #   oneios_switch.sh --stop-loop X (internal) keeps One UI's zygote (and the takeover's stops) stopped; X: xnuhost, for --prop-wait
 #   oneios_switch.sh --bootui   (internal) the boot screen's stage line, from xnuhost's log
 #   oneios_switch.sh --usb-watch (internal) keeps adb on the USB gadget through the session
-#   oneios_switch.sh --cpu-cap  (internal) the Android takeover's CPU cap (session-mode=takeover only)
+#   oneios_switch.sh --cpu-cap  (internal) takeover CPU cap, including SM-S948B lrp and CPU/GPU junction limits
 #   oneios_switch.sh --takeover-stops (tests only) the Android takeover's stops against a fake phone
 #
 # The session mode (docs/oneios.md, "Android takeover"; OneiOS's oneos/interface.md 4a): session-mode=hosted, the
@@ -1599,7 +1599,8 @@ takeover_checks() {
 
 # The Android takeover's CPU cap (--cpu-cap) uses two independent readings in tenths of a degree C. The case sensor
 # (Samsung's lrp; the board thermistor where there is none) applies the reversible cap already used by the app's
-# takeover path: 45/47/50 C, with 2 C hysteresis, at 80/65/50 % of each policy's top. The cell
+# takeover path: 45/47/50 C (42/44/46 C on SM-S948B iKernel with lrp), with 2 C hysteresis,
+# at 80/65/50 % of each policy's top. The cell
 # (power_supply/battery/temp) caps at 80 % at 50 C and 60 % at 52 C. At 55 C it requests return to One UI
 # and holds the cap until the session ends. Case levels and battery levels 1-2 recover one step after three
 # readings 2 C below the holding threshold. S26 junction caps recover independently after 24 quarter-second ticks.
@@ -1619,11 +1620,11 @@ cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
     elif [ $cl_b -ge 500 ]; then LV=1
     else LV=0; fi
 }
-cap_case_level() { # <case> <margin>, tenths of a degree: LV; matches app/switcher/assets/oneos_switch.sh
+cap_case_level() { # <case> <margin>, tenths of a degree: LV
     cl_b=$(($1 + $2))
-    if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge 500 ]; then LV=3
-    elif [ $cl_b -ge 470 ]; then LV=2
-    elif [ $cl_b -ge 450 ]; then LV=1
+    if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge "$CASE_L3" ]; then LV=3
+    elif [ "$cl_b" -ge "$CASE_L2" ]; then LV=2
+    elif [ "$cl_b" -ge "$CASE_L1" ]; then LV=1
     else LV=0; fi
 }
 cap_pct() { # choose the stricter percentage, battery wins ties
@@ -1913,7 +1914,7 @@ case "$MODE" in
         csay() { echo "$(date '+%F %T') cpu-cap: $*"; }
         CASE_F="$T/sys/class/power_supply/battery/lrp" CASE_N=lrp
         [ -r "$CASE_F" ] || CASE_F="$T/sys/class/sec/sec-ap-thermistor/temperature" CASE_N=sec-ap-thermistor
-        CASE_POLICY=standard
+        CASE_POLICY=standard CASE_L1=450 CASE_L2=470 CASE_L3=500
         if [ "$(getprop ro.product.model)" = SM-S931B ]; then
             CASE_POLICY=off
             case "$(takeover_conf s25-case-cpu-cap):$(getprop ro.product.device):$(getprop ro.soc.model):$CASE_N" in
@@ -2017,6 +2018,11 @@ case "$MODE" in
         SOC_ON=0 SOC_PCT=100 SOC_LEVEL=0 SOC_ASKED=0 SOC_LOW=0
         if [ -s "$CTL/base/s26-soc-policy" ]; then
             SOC_ON=1
+            # #650: the enclosure stayed above 42 C for minutes below the 70 C junction trip.
+            # Use the thermal bridge's moderate/heavy/trapping case steps only with Samsung lrp.
+            if [ "$CASE_N" = lrp ]; then
+                CASE_POLICY=s26-lrp CASE_L1=420 CASE_L2=440 CASE_L3=460
+            fi
             SOC_ZONES=$(soc_zones)
         fi
         soc_tick() {
@@ -3379,7 +3385,7 @@ if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
     fi
     echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
 fi
-# The Android takeover's CPU cap: case 45/47/50 C, battery 50/52/55 C; only battery level 3 asks for return.
+# The Android takeover's CPU cap: model-specific case policy, battery 50/52/55 C.
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
 # thermal step); the return writes One UI's clocks back either way.
 if [ "$SMODE" = takeover ]; then

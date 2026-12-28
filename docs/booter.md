@@ -2388,7 +2388,10 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   headroom (`ram-session-reserve`) stays the measured one (below, "The RAM").
   The runtime switch applies the stricter of these two `scaling_max_freq` caps. The reversible case cap uses the
   Samsung `lrp` case sensor (or the board thermistor fallback): 45/47/50 C selects 80/65/50 % of each saved CPU
-  policy's top on other phones. On the Galaxy S25 SM-S931B (pa1q / SM8750), the runtime watcher uses battery only
+  policy's top by default. On the [Galaxy S26 Ultra SM-S948B](s26.md#s26-ultra-junction-caps-2026-12-16)
+  with the iKernel junction monitor, `policy=s26-lrp` applies those percentages at 42/44/46 C
+  on `lrp` only. The board fallback keeps the standard thresholds. On the Galaxy S25 SM-S931B
+  (pa1q / SM8750), the runtime watcher uses battery only
   by default. Set `s25-case-cpu-cap=1` in the session config (for example, `oneios-tool phone conf set s25-case-cpu-cap=1`
   before switching) to opt in to `lrp` at 45/47 C (80/60 %). With no readable `lrp`, it stays battery-only.
   Set it back to `0` to return to battery-only for the next session. This does not affect the battery cap or
@@ -2399,8 +2402,8 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   for levels 1-2; **battery level 3 alone** requests `session/return.request` and holds its 60 % cap until return.
   A case-only level 3 is reversible and never requests return; if both caps are active,
   the lower percentage applies (for example, case level 3 caps at 50 % while battery level 3 still requests return
-  with its own 60 % cap). The switch writes only CPU `scaling_max_freq`, bounded by the saved top and hardware
-  minimum; it does not write thermal, GPU, or power nodes.
+  with its own 60 % cap). The case and battery rules limit CPU clocks only, bounded by the saved top and
+  hardware minimum. On SM-S948B the independent junction rule can further limit CPU and GPU clocks.
 
 For a full Android identity without a named match, the line begins
 `host-info: device=automatic takeover=untested engine=ikernel metal=required` followed by single-word

@@ -590,6 +590,57 @@ add_gpu_nodes() {
     printf '1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk"
 }
 
+# #650: a warm enclosure while all junctions are below 70 C. Each case reading lasts eight SoC ticks.
+s26_case_fixture() {
+    new_fixture "$1" "$2"
+    add_soc_zones 27 67500
+    printf '1\n' > "$stage/control/base/s26-soc-policy"
+    add_gpu_nodes
+}
+s26_case_fixture 419 404
+printf '%s\n' 420 439 440 452 460 440 439 439 439 419 419 419 399 399 399 |
+    awk '{for (i=0; i<8; i++) print $1, 432}' > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 enclosure loop exited unsuccessfully'
+contains 'policy=s26-lrp'
+contains 'case 42.0 C (lrp), cell 43.2 C: policy0=2400000'
+contains 'case 44.0 C (lrp), cell 43.2 C: policy0=1950000'
+contains 'case 46.0 C (lrp), cell 43.2 C: policy0=1500000'
+levels=$(printf '%s\n' "$OUTPUT" | sed -n 's/.*cpu-cap: level \([0-3]\) (.*/\1/p' | tr -d '\n')
+[ "$levels" = 123210 ] || fail "S26 case cap sequence: $levels"
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
+[ ! -e "$stage/session/return.request" ] || fail 'S26 case heat alone requested return'
+cleanup
+
+# A stricter case cap must not mask the battery return or lift the latched 60% ceiling on cooling.
+s26_case_fixture 460 549
+awk 'BEGIN {for (i=0; i<32; i++) print (i<8 ? "460 550" : "430 400")}' > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 case and battery loop exited unsuccessfully'
+contains 'stricter cap from case, battery level 3, case level 3'
+contains 'stricter cap from battery, battery level 3, case level 2'
+grep -F 'battery limit: cell 55.0 C' "$stage/session/return.request" >/dev/null ||
+    fail 'S26 case cap masked the battery return'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
+cleanup
+
+# The board thermistor has a different scale. Keep its existing thresholds.
+s26_case_fixture 449 404
+mkdir -p "$FIXTURE/sys/class/sec/sec-ap-thermistor"
+mv "$FIXTURE/sys/class/power_supply/battery/lrp" "$FIXTURE/sys/class/sec/sec-ap-thermistor/temperature"
+: > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 board fallback exited unsuccessfully'
+contains 'policy=standard'
+equals_file "$stage/control/cpu-cap.level" 0
+cleanup
+
+new_fixture 449 404
+: > "$FIXTURE/thermal-next"
+run_cap || fail 'standard lrp loop exited unsuccessfully'
+contains 'policy=standard'
+equals_file "$stage/control/cpu-cap.level" 0
+cleanup
+echo 'S26 thermal test: pass (42/44/46 C enclosure steps, recovery, battery latch, board and standard thresholds)'
+
 # A stable 86 C must retry the same target after a failed write, even without a level transition.
 gpu_failure_fixture() {
     new_fixture 350 300
