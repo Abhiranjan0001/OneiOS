@@ -13,6 +13,15 @@ The runtime ships the updated OneiOS app and signed `usr/libexec/idroid-installd
 Installing the APK alone leaves the guest unchanged. The Android setup and recovery changes
 adapt [#631](https://github.com/akshaynexus/OneiOS/pull/631) in the existing app.
 
+## v0.1.125
+
+[OneiOS 0.1.125](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.125) · [Android app 0.5.270](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.125/OneiOS-0.5.270-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.125)
+
+The [main changelog](changelogs/v0.1.125.md) covers Android setup and recovery, the guest Apps tab,
+wireless connections and [device changes](#device-changes-in-0125). The [kit changelog](changelogs/sapd-kit-0.1.125.md)
+covers Apple ID connection timeouts. Android revision [`536d8d94`](https://github.com/akshaynexus/OneOS/commit/536d8d94)
+has version code 399.
+
 ## v0.1.124
 
 [OneiOS 0.1.124](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.124) · [Android app 0.5.264](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.124/OneiOS-0.5.264-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.124)
@@ -765,7 +774,7 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
   The app shows **GPU not supported** and suppresses new and queued unsupported-device reports.
   See [GPU checks](gpu.md) for the exact models. Host-tested only.
 
-## Unreleased native runtime
+## Device changes in 0.1.125
 
 - [Galaxy S22 SCG13](https://github.com/akshaynexus/OneiOS/issues/652) and
   [REDMAGIC 11 Pro+](https://github.com/akshaynexus/OneiOS/issues/642) gain named profiles.
@@ -776,6 +785,8 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
   change the audio route after a more recent call notification.
 - [Galaxy S26 Ultra SM-S948B](https://github.com/akshaynexus/OneiOS/issues/650)
   starts limiting CPU clocks at 42 °C on the Samsung case sensor in iKernel takeover.
+
+## Unreleased native runtime
 
 - **iDroid 60710777.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
   move to [iDroid 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851).
