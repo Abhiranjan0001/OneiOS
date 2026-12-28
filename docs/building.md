@@ -2383,12 +2383,19 @@ kernel config, KGSL, panel, touch, haptics, battery, Bluetooth HAL kind, SELinux
 tools/probe/s25-probe.sh /data/local/tmp/` then `adb shell su -c 'sh /data/local/tmp/s25-probe.sh'` (`... s25-probe.sh s25-plus` on an S25+: the output names only); it prints the
 path of `oneios-<s25|s25-plus>-probe-<time>.tar.gz` (a folder per run; with the runtime staged, `gpu_crash.txt` holds gpuctl's crash-buffer lines and tombstones). What each file decides: [s25.md](s25.md).
 
-**Galaxy S25 Ultra, S25, S25+, S26 Ultra, S26, A56, S23, Xiaomi Mi A3:** `scripts/port/verify-host.sh` is the read-only gate before any of the above on a
-phone other than the S24 Ultra (root, One UI running): it accepts `SM-S928`/`e3q`/`SM8650` (S24 Ultra),
-`SM-S938`/`pa3q`/`SM8750` (S25 Ultra), `SM-S931`/`pa1q`/`SM8750` (S25), `SM-S936`/`pa2q`/`SM8750` (S25+), `SM-S948`/`m3q`/`SM8850` (S26 Ultra, since 2026-11-23: [s26.md](s26.md)), `SM-S942`/`m1q`/`SM8850` and `SC-51G` (S26) and `SM-S942`/`m1s`/`s5e9965` (S26 Exynos), `SM-A566`/`a56x`/`s5e8855` (A56), `SM-S911`/`dm1q`/`SM8550` (S23, issue #111: [s23.md](s23.md)) and `Mi A3`/`laurel_sprout`/`SM6125` (Xiaomi Mi A3), the
-model, codename and SoC as one row (an S24 model on an SM8750 is refused), prints the KGSL chip id (the A56: its amdgpu
-render node, 2D only in this tree) and udmabuf limits, and exits 2 otherwise. Host test against stand-in phones:
-`sh scripts/port/test-verify-host.sh` (34 cases; part `port` of `runtime/host-tests.sh`).
+**Read-only host check.** Run `scripts/port/verify-host.sh` as root with Android running.
+Supported model, codename and SoC combinations include `SM-S928`/`e3q`/`SM8650` (S24 Ultra),
+`SM-S938`/`pa3q`/`SM8750` (S25 Ultra), `SM-S931`/`pa1q`/`SM8750` (S25),
+`SM-S936`/`pa2q`/`SM8750` (S25+), `SM-S948`/`m3q`/`SM8850` ([S26 Ultra](s26.md)),
+`SM-S942` or `SC-51G` with `m1q`/`SM8850` (S26), `SM-S942`/`m1s`/`s5e9965` (S26 Exynos),
+`SM-A566`/`a56x`/`s5e8855` (A56), `SM-S911`/`dm1q`/`SM8550` ([S23](s23.md))
+and `Mi A3`/`laurel_sprout`/`SM6125` (Xiaomi Mi A3). Mismatches exit with code 2.
+The [Galaxy S22](s22.md) requires `SCG13/SCG13/SM8450/taro` and the
+[REDMAGIC 11 Pro+](redmagic.md) requires `NX809J/NX809J/SM8850/canoe` and
+`ro.soc.manufacturer=QTI`. These checks include the board platform and ignore case.
+The script prints GPU and udmabuf details. Both phones still require hardware Metal
+when the KGSL chip ID is unreadable. Run `sh scripts/port/test-verify-host.sh` for the
+stand-in phones used by the `port` part of `runtime/host-tests.sh`.
 `adb push scripts/port/verify-host.sh /data/local/tmp/` then `adb shell su -c 'sh /data/local/tmp/verify-host.sh'`.
 The Ultra's host record is `profiles/host-galaxy-s25-ultra-sm8750.toml`; its bring-up deltas (Adreno 830 fence
 default, `virgl_fence_table_init`) are in [s25.md](s25.md), "Galaxy S25 Ultra". While a session runs, the guest's
@@ -2967,6 +2974,13 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+`oneios-tool devices --json` includes [galaxy-s22](s22.md) for SCG13 and
+[redmagic-11-pro-plus](redmagic.md) for NX809J. Install the updated OneOS app
+and stage the matching runtime with its switch scripts. The image picker
+offers `24C69` and `24B156`. Check `xnuhost --host-info` on the phone for
+the named device and `engine=ikernel metal=required` before switching.
+Both profiles retain the untested-device warning.
 
 The `build ikernel jailbreak` target creates and validates the optional Sileo archive.
 `phone ikernel install-jailbreak` deploys it. Local APK releases include it unless

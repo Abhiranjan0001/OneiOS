@@ -93,12 +93,14 @@ fn device_tested(name: &str) -> bool {
     name == "galaxy-s24-ultra"
 }
 
+const NATIVE_IMAGES: &[&str] = &["24C69", "24B156"];
+
 fn device_images(name: &str) -> &'static [&'static str] {
     match name {
         "galaxy-a56" | "galaxy-a55" | "galaxy-a35" => &["20F66"],
         // iKernel has run iOS 27.3 (24C69, the default) and 27.2.1 (24B156) on the Exynos S24 (2026-12-21);
         // S25 FE shares Exynos 2400 (s5e9945) / Xclipse 940 and mirrors its iKernel defaults.
-        "galaxy-s25-fe" | "galaxy-s24-exynos" => &["24C69", "24B156"],
+        "galaxy-s25-fe" | "galaxy-s24-exynos" => NATIVE_IMAGES,
         _ => &["24C69", "24B156", "24A446"],
     }
 }
@@ -106,6 +108,7 @@ fn device_images(name: &str) -> &'static [&'static str] {
 fn device_note(name: &str) -> Option<&'static str> {
     match name {
         "galaxy-s24-ultra" => None,
+        "redmagic-11-pro-plus" => Some("REDMAGIC 11 Pro+ (NX809J) requires iKernel and hardware Metal. Home Screen, display, touch, GPU acceleration and Android return were reported on iOS 27.3 with the automatic profile. Native data, calls and microphone remain experimental."),
         "galaxy-s26-ultra" => Some("On the Galaxy S26 Ultra iOS ran only in another fork's root-only test, never through this switch; its watchdog hand-off and the return to One UI in place are not verified there. A return that fails restarts the phone into One UI."),
         "galaxy-s25-ultra" => Some("On the Galaxy S25 Ultra this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25-ultra host row; another fork reports sessions and a return in place on an SM-S938B, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25 Ultra here. A return that fails restarts the phone into One UI."),
         "galaxy-s25-plus" => Some("On the Galaxy S25+ this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25-plus host row (1440x3120@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25+ here. A return that fails restarts the phone into One UI."),
@@ -113,6 +116,7 @@ fn device_note(name: &str) -> Option<&'static str> {
         "galaxy-flip6" => Some("Galaxy Z Flip6 is an experimental hosted profile (1080x2640@120 main-panel fallback). An iOS boot, main-panel touch and in-place return to One UI are not verified. The cover screen and takeover are not supported."),
         "galaxy-s23" => Some("On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550; the S23+ and S23 Ultra use their own galaxy-s23-plus and galaxy-s23-ultra host rows); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI."),
         "galaxy-s23-ultra" => Some("On the Galaxy S23 Ultra (SM-S918 / dm3q, SM8550, 1440x3088@120 fallback), a report on SM-S918U1 (issue #531) booted iOS 27.3 (24C69) in iKernel with Home Screen, display, touch, and hardware GPU acceleration verified at 120 Hz. Post-0.1.114 App Store stability and clean in-place return to One UI are still being confirmed, so this profile stays experimental. A return that fails restarts the phone into One UI."),
+        "galaxy-s22" => Some("Galaxy S22 (au SCG13 / SCG13 / SM8450) requires iKernel and hardware Metal. Home Screen, display, touch and return were reported on iOS 27.3 with the automatic profile."),
         "galaxy-s22-plus" => Some("The Snapdragon Galaxy S22+ (SM-S906 / g0q / SM8450) has an experimental hosted-only profile. Boot and graphics are unverified on hardware; takeover is not supported."),
         "galaxy-s22-ultra" => Some("The Snapdragon Galaxy S22 Ultra (SM-S908 / b0q / SM8450) has an experimental profile. Measured on SM-S908U1: 1440x3088@120 panel, 5.10 kernel, ~12 GB RAM. Takeover boots on SM-S908U1."),
         "galaxy-s26" | "galaxy-s26-exynos" => Some("On the Galaxy S26 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s26 / galaxy-s26-exynos host row (1080x2340@120 fallback); another fork reports a session and a return in place on the SC-51G, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S26 here. A return that fails restarts the phone into One UI."),
@@ -129,14 +133,23 @@ fn device_json(e: &HostDevice) -> Value {
     let mut obj = json!({
         "name": e.name,
         "label": e.label,
-        "models": e.models,
+        // Older apps read 'models' as prefixes and unlock the engine picker on any match.
+        // Leave those clients on automatic detection, which already requests ikernel-metal.
+        "models": if e.requires_metal() { &[] } else { e.models },
         "devices": e.devices,
         "socs": e.socs,
         "platforms": e.platforms,
         "takeover": e.takeover,
         "tested": device_tested(e.name),
-        "images": device_images(e.name),
+        "images": if e.requires_metal() { NATIVE_IMAGES } else { device_images(e.name) },
     });
+    if e.requires_metal() {
+        obj["exact_models"] = json!(e.models);
+        obj["requires_metal"] = json!(true);
+    }
+    if let Some(vendor) = e.required_soc_manufacturer() {
+        obj["soc_manufacturer"] = json!(vendor);
+    }
     if let Some(note) = device_note(e.name) {
         obj["note"] = json!(note);
     }
@@ -198,6 +211,30 @@ mod tests {
                 && note.contains("24B156")
                 && note.contains("iKernel")
         );
+    }
+
+    #[test]
+    fn native_only_rows_keep_legacy_clients_on_automatic_detection() {
+        let manifest = manifest_json();
+        let devices = manifest["devices"].as_array().unwrap();
+        for (name, model, soc, platform, vendor) in [
+            ("galaxy-s22", "SCG13", "SM8450", "taro", None),
+            ("redmagic-11-pro-plus", "NX809J", "SM8850", "canoe", Some("QTI")),
+        ] {
+            let row = devices.iter().find(|row| row["name"] == name).unwrap();
+            assert_eq!(row["models"], json!([]));
+            assert_eq!(row["exact_models"], json!([model]));
+            assert_eq!(row["devices"], json!([model]));
+            assert_eq!(row["socs"], json!([soc]));
+            assert_eq!(row["platforms"], json!([platform]));
+            assert_eq!(row["soc_manufacturer"].as_str(), vendor);
+            assert_eq!(row["requires_metal"], true);
+            assert_eq!(row["tested"], false);
+            assert_eq!(row["takeover"], false);
+            assert_eq!(row["images"], json!(["24C69", "24B156"]));
+            let note = row["note"].as_str().unwrap();
+            assert!(note.contains("iKernel and hardware Metal") && note.contains("automatic profile"));
+        }
     }
 
     #[test]

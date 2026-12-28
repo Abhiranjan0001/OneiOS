@@ -317,6 +317,12 @@ exclusive, mmap 1, burst B, ...; MMAP exclusive: the DSP reads the buffer`, or t
 given`, `MMAP shared ...`). Beside One UI system_server runs, so an MMAP shared answer is kept there (in a session
 it is not): `ONEIOS_AUDIO_SYSTEM_SERVER=0 bridgectl audio ...` behaves as a session does. Its reports end
 `latency about N ms; end-to-end N ms (...)`; on MMAP exclusive about 10-20 ms is expected [I], was 128-137.
+On the [REDMAGIC 11 Pro+](../../docs/redmagic.md), the named profile sets
+`ONEIOS_AUDIO_MMAP=off` to open the mixer directly after repeated exclusive
+playback stalls in [#642](https://github.com/akshaynexus/OneiOS/issues/642).
+An explicit `ONEIOS_AUDIO_MMAP=exclusive` restores the previous selection.
+This setting only affects playback.
+
 `audio-loop` plays N clicks (20 ms of 1 kHz at -30 dBFS, 0.5 s apart) while the microphone records, and prints
 when each was heard after it was handed to the helper (`audio-loop: click K: heard N ms after ...`), the noise and
 the threshold (`noise -52 dBFS`: 18 dB above it, at least -56 dBFS), and `audio-loop: round trip (the speaker + the

@@ -1367,6 +1367,12 @@ impl HostRig {
         }
         if let Some(d) = device {
             a.extend(["--set".into(), format!("host-device={d}")]);
+            if bhw::host_find(d).map(Host).is_some_and(Host::requires_metal) {
+                let runtime = Path::new(&self.root).join("runtime");
+                fs::create_dir_all(runtime.join("bin")).unwrap();
+                write(runtime.join("bin/ikernel-gpuhost"), "fixture");
+                a.extend(["--runtime".into(), runtime.display().to_string()]);
+            }
         }
         for e in extras {
             a.extend(["--set".into(), (*e).to_owned()]);
@@ -1673,6 +1679,44 @@ fn automatic_profiles_require_ikernel_and_hardware_metal() {
         "session-mode=hosted",
         "display=shm",
     ] {
+        assert!(run(&[&base[..], &["--set", bad]].concat()).is_err(), "{bad}");
+    }
+    // #652: moving the SCG13 to a named row keeps its iKernel and Metal checks.
+    write(&props, "ro.product.model=SCG13\nro.product.device=SCG13\nro.soc.model=SM8450\nro.board.platform=taro\n");
+    let au = run(&base).unwrap();
+    assert_eq!(au.host, bhw::host_find("galaxy-s22").map(Host));
+    assert!(au.require_metal && au.takeover_untested_warning().is_some());
+    assert_eq!(au.engine, Engine::Ikernel);
+    assert_eq!(au.session_mode, SessionMode::Takeover);
+    assert_eq!(au.panel_fallback, Some(PanelMode { width: 1080, height: 2340, hz: 120 }));
+    assert_eq!(au.hw.all, Backend::Samsung);
+    assert_eq!(au.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
+    assert!(au.hw.fallback_allowed());
+    assert!(raw
+        .host_info_line()
+        .unwrap()
+        .starts_with("host-info: device=galaxy-s22 takeover=untested engine=ikernel metal=required "));
+    for bad in ["engine=xnu", "gpu=2d", "ikernel-gpu-host=off"] {
+        assert!(run(&[&base[..], &["--set", bad]].concat()).is_err(), "{bad}");
+    }
+    // #642: preserve the automatic Treble defaults and skip the stalled MMAP output.
+    write(&props, "ro.product.model=NX809J\nro.product.device=NX809J\nro.soc.model=SM8850\nro.soc.manufacturer=QTI\nro.board.platform=canoe\n");
+    let nx = run(&base).unwrap();
+    assert_eq!(nx.host, bhw::host_find("redmagic-11-pro-plus").map(Host));
+    assert!(nx.require_metal && nx.takeover_untested_warning().is_some());
+    assert_eq!((nx.engine, nx.session_mode, nx.display), (Engine::Ikernel, SessionMode::Takeover, DisplayBackend::Drm));
+    assert_eq!(nx.panel_fallback, Some(PanelMode { width: 1216, height: 2688, hz: 0 }));
+    assert_eq!(nx.hw.all, Backend::Treble);
+    assert_eq!(nx.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
+    assert!(nx.hw.fallback_allowed());
+    assert_eq!(nx.sensors_hz, 20);
+    assert_eq!(nx.ram_session_reserve, 2048 << 20);
+    assert!(nx.host_line.contains("ONEIOS_AUDIO_MMAP=off"));
+    assert!(raw
+        .host_info_line()
+        .unwrap()
+        .starts_with("host-info: device=redmagic-11-pro-plus takeover=untested engine=ikernel metal=required "));
+    for bad in ["engine=xnu", "gpu=2d", "ikernel-gpu-host=off"] {
         assert!(run(&[&base[..], &["--set", bad]].concat()).is_err(), "{bad}");
     }
     // Fold8 (SM-F976B / q8q / SM8850): gets galaxy-fold7 safe defaults (haptics=treble, sensors-hz=20, 2048M reserve)

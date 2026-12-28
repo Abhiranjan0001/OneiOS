@@ -663,8 +663,15 @@ For an unlisted ARM64 phone with a complete identity, OneOS can request
 The app launcher sets `ONEIOS_ENGINE=ikernel`, `ONEIOS_SESSION_MODE=takeover`
 and `ONEIOS_REQUIRE_METAL=1` for this request. Saved engine preferences stay intact.
 The staged switch asks xnuhost for `--host-info` before selecting the engine.
-It requires the prefix `host-info: device=automatic takeover=untested engine=ikernel metal=required `
-and prints `Automatic profile: iKernel with hardware Metal required` when the takeover checks pass.
+It accepts `host-info: device=automatic takeover=untested engine=ikernel metal=required `
+or the same prefix with `device=galaxy-s22` or `device=redmagic-11-pro-plus`.
+The named rows use `exact_models` and `requires_metal=true` in `devices.json`.
+OneOS checks the device, SoC, board platform and any required SoC manufacturer,
+then sends the same status and switch arguments as for an automatic profile.
+Their empty `models` lists leave older apps on automatic detection. Updated
+apps limit native image choices to `24C69` and `24B156` and recheck saved
+choices before resuming a download. The switch prints
+`Automatic profile: iKernel with hardware Metal required` when the takeover checks pass.
 OneOS requires that exact line as well as successful preflight. The detached switch checks again,
 records `control/base/require-metal` and passes the requirement to the inner xnuhost.
 

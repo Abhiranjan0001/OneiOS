@@ -835,11 +835,15 @@ read_host_info() {
     HOST_RAW=$("$@" 2>&1 </dev/null)
     HOST_RC=$?
     HOST_INFO=$(printf '%s\n' "$HOST_RAW" | grep -m1 '^host-info: ')
-    case "$HOST_INFO" in
-        "host-info: device=automatic takeover=untested engine=ikernel metal=required "*)
-            [ "$HOST_RC" = 0 ] || refuse "automatic profile detection failed"
-            AUTOMATIC=1 ;;
-        "host-info: device=automatic "*) refuse "automatic profiles require a runtime with iKernel and hardware Metal enforcement" ;;
+    # Keep the automatic app handshake and GPU checks when a phone gains a named iKernel-only profile.
+    host_profile=${HOST_INFO#host-info: device=}
+    case "${host_profile%% *}" in
+        automatic|galaxy-s22|redmagic-11-pro-plus)
+            [ "$HOST_RC" = 0 ] || refuse "host profile detection failed"
+            case "${host_profile#* }" in
+                "takeover=untested engine=ikernel metal=required "*) AUTOMATIC=1 ;;
+                *) refuse "these profiles require a runtime with iKernel and hardware Metal enforcement" ;;
+            esac ;;
     esac
 }
 engine_select() {

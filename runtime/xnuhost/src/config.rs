@@ -486,6 +486,12 @@ pub struct PanelMode {
 /// The host phone's table entry, compared by identity (the table is static).
 #[derive(Clone, Copy)]
 pub struct Host(pub &'static HostDevice);
+impl Host {
+    /// These profiles retain the iKernel and hardware Metal requirements of their automatic boots.
+    fn requires_metal(self) -> bool {
+        matches!(self.0.name, "galaxy-s22" | "redmagic-11-pro-plus")
+    }
+}
 impl PartialEq for Host {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self.0, other.0)
@@ -1166,7 +1172,7 @@ pub struct Config {
     pub host_root: String,
     pub host: Option<Host>,
     pub host_line: String,
-    /// Automatic profiles require iKernel's hardware Metal path. Also latched
+    /// Automatic profiles and selected named hosts require iKernel's hardware Metal path. Also latched
     /// by the switch preflight across the transition to the session namespace.
     pub require_metal: bool,
     // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
@@ -2229,12 +2235,12 @@ impl Config {
             if self.mode != Mode::Takeover
                 || (self.given("engine") || image.given("engine")) && self.engine != Engine::Ikernel
             {
-                return Err(ConfigError::new("automatic profiles require engine=ikernel with hardware Metal"));
+                return Err(ConfigError::new("this profile requires engine=ikernel with hardware Metal"));
             }
             self.engine = Engine::Ikernel;
             if self.given("session-mode") || image.given("session-mode") {
                 if self.session_mode != SessionMode::Takeover {
-                    return Err(ConfigError::new("automatic profiles require session-mode=takeover"));
+                    return Err(ConfigError::new("this profile requires session-mode=takeover"));
                 }
             } else {
                 self.session_mode = SessionMode::Takeover;
@@ -2280,7 +2286,7 @@ impl Config {
             self.gpu = if image.given("gpu") { image.gpu } else { device.gpu };
         }
         if self.require_metal && self.gpu == Gpu::TwoD {
-            return Err(ConfigError::new("automatic profiles require hardware Metal, remove gpu=2d"));
+            return Err(ConfigError::new("this profile requires hardware Metal, remove gpu=2d"));
         }
         if self.host.is_some_and(|host| host.0.name == "galaxy-a35") {
             if self.gpu == Gpu::ThreeD {
@@ -2682,7 +2688,7 @@ impl Config {
             self.ram_session_reserve = device.ram_session_reserve;
         }
         if self.require_metal && self.ikernel.gpu_host != "auto" {
-            return Err(ConfigError::new("automatic profiles require ikernel-gpu-host=auto"));
+            return Err(ConfigError::new("this profile requires ikernel-gpu-host=auto"));
         }
         let (runtime, image_dir, data, host_root) =
             (self.runtime.clone(), self.image.clone(), self.data.clone(), self.host_root.clone());
@@ -2699,7 +2705,7 @@ impl Config {
         });
         if self.require_metal && self.ikernel.gpu_host().is_none() {
             return Err(ConfigError::new(
-                "automatic profiles need the bundled bin/ikernel-gpuhost and ikernel-gpu-host=auto",
+                "this profile needs the bundled bin/ikernel-gpuhost and ikernel-gpu-host=auto",
             ));
         }
         if !self.given("display") && !image.given("display") {
@@ -3052,6 +3058,7 @@ impl Config {
             return Ok((device, auto_backend));
         };
         self.host = Some(Host(entry));
+        self.require_metal |= Host(entry).requires_metal();
         if entry.name == "galaxy-s25-ultra"
             && facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
         {
@@ -3156,8 +3163,9 @@ impl Config {
                 } else {
                     ""
                 };
+                let metal = if Host(e).requires_metal() { " engine=ikernel metal=required" } else { "" };
                 format!(
-                    "host-info: device={} takeover={}{}{takeover_display}{profile} ({why})",
+                    "host-info: device={} takeover={}{metal}{}{takeover_display}{profile} ({why})",
                     e.name,
                     if e.takeover { "yes" } else { "untested" },
                     if oneui { " clocks-top=oneui" } else { "" }

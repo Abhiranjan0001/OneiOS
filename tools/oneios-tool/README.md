@@ -1048,6 +1048,12 @@ when the model and codename are known but have no matching row. This reports the
 session mode. Verify actual acceleration in the session log. Automatic profiles do not appear
 in `devices --json` and never inherit another phone's tested status from a shared SoC.
 
+The named `galaxy-s22` (SCG13) and `redmagic-11-pro-plus` (NX809J) rows
+require iKernel and hardware Metal. Their `tested` and `takeover` flags
+remain false pending boots of the named profiles. Their `images` lists contain
+only `24C69` and `24B156`. See the
+[S22](../../docs/s22.md) and [REDMAGIC](../../docs/redmagic.md) reports.
+
 `oneios-tool devices` (crate `crates/oneios-phone`, `devices.rs`) prints the OneiOS host table — the phones xnuhost
 knows, from `runtime/bridges/hw/host_device.rs` (the source of truth; `crates/oneios-phone/src/host.rs` mirrors it and
 `table_matches_the_bridges` keeps them in sync) — so the OneOS app's device-support check can read the host-device list
@@ -1060,9 +1066,11 @@ oneios-tool devices [--json] [--runtime DIR]   # --json the manifest ({devices: 
 
 `devices --json` is `{"devices": [{"name", "label", "models": [...], "devices": [...], "socs": [...], "platforms": [...],
 "takeover", "tested", "note", "images": [...]}], "images": [...]}`, one object per host row plus the image-build catalog.
-The OneOS app reads it with `OneiosSystem.hostDevicesOf` (docs/oneios.md,
-"the device list is de-centralized into the OneiOS repo") and matches a phone's `ro.product.model`/soc with
-`hostDeviceFor` / `offeredOnHost`. Test: `devices.rs`'s `the_manifest_lists_every_host_row`.
+For the two native profiles, `exact_models` replaces the prefix list and
+`requires_metal` is true. An empty `models` list keeps older apps on automatic detection.
+OneOS reads the manifest with `OneiosSystem.hostDevicesOf`. For exact matches it checks
+the model, device, SoC, board platform and any required `soc_manufacturer` (QTI for NX809J).
+See `the_manifest_lists_every_host_row` in `devices.rs`.
 
 ## checks: hardware-check catalog and classifier (2026-12-07)
 

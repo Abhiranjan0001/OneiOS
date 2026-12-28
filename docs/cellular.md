@@ -739,7 +739,7 @@ code signature.
 The [REDMAGIC 11 Pro+ report](https://github.com/akshaynexus/OneiOS/issues/642)
 shows live QMUX on runtime 0.1.123, but switching from Wi-Fi to an inherited
 Android rmnet link repeatedly published `primary=cellular nameservers=0`.
-With `native-cellular=1`, the automatic iKernel profile now uses the same
+With `native-cellular=1`, both the [named profile](redmagic.md) and automatic iKernel detection use the same
 WDS worker when the live model and device both match NX809J, platform canoe,
 SoC SM8850 and manufacturer QTI. The S26 Ultra profile used for automatic
 display defaults grants no radio permissions. Host tests cover the gate and

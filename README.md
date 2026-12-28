@@ -118,6 +118,8 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Pixel 6 Pro](docs/pixel6pro.md) (`raven`, Tensor GS101) | 27.2.1 target | Experimental hosted-only 2D profile (`Mali-G78`, `1440x3120@120` fallback). Contributor reported boot without usable GPU acceleration; takeover is not supported. |
 | Galaxy S23+ / S23 Ultra (`SM-S916*`, `SM-S918*`, SM8550) | 27 target | Experimental profile only (Adreno 740, `hw-backend-haptics=treble`). No hardware boot confirmed. |
 | [Galaxy S22+ (Snapdragon)](docs/s22.md) (`SM-S906*` / `g0q` / `SM8450`) | 27 target | Experimental hosted-only profile. No hardware boot confirmed; Exynos not covered. |
+| [Galaxy S22 (au)](docs/s22.md) (`SCG13`) | 27.3 | Home Screen, Turnip rendering, touch and return reported on automatic iKernel. Named profile awaits a boot. |
+| [REDMAGIC 11 Pro+](docs/redmagic.md) (`NX809J`) | 27.3 | Home Screen, accelerated graphics, touch and return reported on automatic iKernel. Named profile, cellular data and call audio need verification. |
 | [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
 | Galaxy Z Flip5 / Flip7 (`SM-F731*`, `SM-F766*`) | 27 target | Experimental profile only (main screen targeted; cover-screen / foldable iPhone Duo IPSW support planned). |
 | Galaxy Z Fold5 / Fold6 / Fold7 (`SM-F946*`, `SM-F956*`, `SM-F966*`) | 27 target | Experimental profile only (inner unfolded panel targeted; dual-display / future foldable iPhone Duo IPSW support planned). |

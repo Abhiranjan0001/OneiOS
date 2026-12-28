@@ -200,7 +200,7 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-s22-ultra, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe, galaxy-s24-exynos, pixel-6-pro"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-s22, galaxy-s22-ultra, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe, galaxy-s24-exynos, pixel-6-pro, redmagic-11-pro-plus"
     );
     for (model, dev, soc, want) in [
         ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
@@ -253,6 +253,8 @@ fn host_device() {
         ("s26u", "SM-S948B", "", "", "SM8850", "QTI", "galaxy-s26-ultra"),
         ("s26-sc51g", "SC-51G", "m1q", "canoe", "SM8850", "QTI", "galaxy-s26"),
         ("s26-snap", "SM-S942B", "m1q", "canoe", "SM8850", "QTI", "galaxy-s26"),
+        ("nx809j", "NX809J", "NX809J", "canoe", "SM8850", "QTI", "redmagic-11-pro-plus"),
+        ("nx809j-maker", "NX809J", "NX809J", "canoe", "SM8850", "other", "unknown"),
         ("s26-exynos", "SM-S942B", "m1s", "s5e9965", "s5e9965", "Samsung", "galaxy-s26-exynos"),
         ("a56", "SM-A566E", "a56x", "s5e8855", "s5e8855", "Samsung", "galaxy-a56"),
         ("a55", "SM-A556B", "a55x", "s5e8845", "s5e8845", "Samsung", "galaxy-a55"),
@@ -263,6 +265,11 @@ fn host_device() {
         ("a35-other", "SM-A356E", "a35x", "s5e8835", "s5e8835", "Samsung", "unknown"),
         ("a35-a54", "SM-A546B", "a54x", "s5e8835", "s5e8835", "Samsung", "unknown"),
         ("a35-model-only", "SM-A356B", "", "", "", "Samsung", "unknown"),
+        ("s22-au", "SCG13", "SCG13", "taro", "SM8450", "QTI", "galaxy-s22"),
+        ("s22-au-prefix", "SCG130", "SCG13", "taro", "SM8450", "QTI", "unknown"),
+        ("s22-au-device", "SCG13", "g0q", "taro", "SM8450", "QTI", "unknown"),
+        ("s22-au-board", "SCG13", "SCG13", "kalama", "SM8450", "QTI", "unknown"),
+        ("s22-au-soc", "SCG13", "SCG13", "taro", "", "QTI", "unknown"),
         ("s22-plus", "SM-S906U1", "g0q", "taro", "SM8450", "QTI", "galaxy-s22-plus"),
         ("s22-plus-exynos", "SM-S906B", "g0s", "s5e9925", "s5e9925", "Samsung", "unknown"),
         ("s22-ultra", "SM-S908U1", "b0q", "taro", "SM8450", "QTI", "galaxy-s22-ultra"),

@@ -308,6 +308,16 @@ cat > "$FIXTURE/bin/xnuhost" <<'HOST_INFO'
 #!/bin/sh
 cat "$ONEIOS_TEST_ROOT/host-info"
 HOST_INFO
+for named in galaxy-s22 redmagic-11-pro-plus; do
+    printf 'host-info: device=%s takeover=untested (old runtime)\n' "$named" > "$FIXTURE/host-info"
+    if OUTPUT=$(mode_check hosted); then fail "$named accepted a missing Metal requirement"; fi
+    contains 'require a runtime with iKernel and hardware Metal enforcement'
+    printf 'host-info: device=%s takeover=untested engine=ikernel metal=required (matched)\n' "$named" > "$FIXTURE/host-info"
+    if OUTPUT=$(ONEIOS_ENGINE=xnu mode_check hosted); then fail "$named accepted hosted XNU"; fi
+    contains 'require engine=ikernel'
+    if OUTPUT=$(ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail "$named passed without a GPU host"; fi
+    contains 'require bin/ikernel-gpuhost'
+done
 printf 'host-info: device=automatic takeover=untested engine=ikernel metal=required gpu-probe=drm-amdgpu panel=1080x2340 backend=samsung\n' > "$FIXTURE/host-info"
 no_gpu_refusal() {
     case "$OUTPUT" in *ONEIOS_GPU_UNSUPPORTED*|*'#549'*) fail "unexpected unsupported GPU: $OUTPUT" ;; esac
@@ -360,10 +370,14 @@ echo "gpu-host: hardware Metal ready" >&2
 exit 0
 GPU_CHECK
 chmod 700 "$stage/runtime/bin/ikernel-gpuhost"
-OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover)
-contains 'Automatic profile: iKernel with hardware Metal required'
-contains 'Hardware Metal preflight: ok (hardware Metal via Vulkan on Test GPU)'
-contains 'Host profile: host-info: device=automatic'
+for profile in galaxy-s22 redmagic-11-pro-plus automatic; do
+    printf 'host-info: device=%s takeover=untested engine=ikernel metal=required (matched)\n' "$profile" > "$FIXTURE/host-info"
+    OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover)
+    contains 'Automatic profile: iKernel with hardware Metal required'
+    contains 'Hardware Metal preflight: ok (hardware Metal via Vulkan on Test GPU)'
+    contains "Host profile: host-info: device=$profile "
+    contains 'MODE OK takeover'
+done
 
 metal_refused() {
     rc=0

@@ -458,7 +458,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // A SoC or platform is a fallback only when the Android phone identity is incomplete.
-static TABLE: [HostDevice; 25] = [
+static TABLE: [HostDevice; 27] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -1047,6 +1047,24 @@ static TABLE: [HostDevice; 25] = [
         takeover: false,
     },
 
+    // Galaxy S22 (au, #652). Keep the working automatic iKernel path separate from the hosted S22+.
+    HostDevice {
+        name: "galaxy-s22",
+        label: "Galaxy S22 (au SCG13, SM8450)",
+        models: &["SCG13"],
+        devices: &["SCG13"],
+        socs: &["SM8450"],
+        platforms: &["taro"],
+        config: &[
+            "panel-fallback=1080x2340@120",
+            "hw-backend=samsung",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &[],
+        takeover: false,
+    },
+
     // Galaxy S22 Ultra (Snapdragon 8 Gen 1 / SM8450). Measured 2026-12-15 on SM-S908U1 / b0q.
     // Kernel 5.10.236 non-GKI (no /dev/udmabuf), Adreno 730, 1440x3088@120 panel, ~12 GB RAM.
     // Same SoC/platform family as galaxy-s22-plus; exact match required so the Ultra does not
@@ -1322,6 +1340,25 @@ static TABLE: [HostDevice; 25] = [
         env: NONE,
         takeover: false,
     },
+    // #642. Keep the portable Treble defaults and use the mixer that recovered after MMAP stalled.
+    HostDevice {
+        name: "redmagic-11-pro-plus",
+        label: "REDMAGIC 11 Pro+ (NX809J, SM8850)",
+        models: &["NX809J"],
+        devices: &["NX809J"],
+        socs: &["SM8850"],
+        platforms: &["canoe"],
+        config: &[
+            "hw-backend=treble",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "panel-fallback=1216x2688",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: &["ONEIOS_AUDIO_MMAP=off"],
+        takeover: false,
+    },
 ];
 
 /// The table, in match order (the home device first).
@@ -1496,11 +1533,28 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
+    // The new iKernel profiles require the full model, device, SoC and board from the phone report.
+    if let Some(e) = TABLE.iter().find(|e| {
+        matches!(e.name, "galaxy-s22" | "redmagic-11-pro-plus")
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+            && any_case(e.platforms, &f.platform)
+            && (e.name != "redmagic-11-pro-plus" || f.soc_manufacturer.eq_ignore_ascii_case("QTI"))
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
     let candidates = || {
         TABLE.iter().filter(|e| {
             !matches!(
                 e.name,
-                "galaxy-s22-plus" | "galaxy-s22-ultra" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"
+                "galaxy-s22-plus"
+                    | "galaxy-s22"
+                    | "galaxy-s22-ultra"
+                    | "galaxy-a35"
+                    | "galaxy-s25-fe"
+                    | "galaxy-s24-exynos"
+                    | "redmagic-11-pro-plus"
             )
         })
     };
@@ -1727,6 +1781,29 @@ mod tests {
             soc_model: soc.to_owned(),
             props: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn redmagic_requires_the_reported_tuple() {
+        let mut f = facts("NX809J", "NX809J", "canoe", "SM8850");
+        let lookup = |f: &HostFacts| host_match(f).map(|(row, _)| row);
+        assert!(lookup(&f).is_none());
+        f.soc_manufacturer = "QTI".into();
+        let row = lookup(&f).unwrap();
+        assert_eq!(row.name, "redmagic-11-pro-plus");
+        assert!(!row.takeover);
+        assert_eq!(row.env, &["ONEIOS_AUDIO_MMAP=off"]);
+        assert!(row.config.contains(&"hw-backend=treble"));
+        assert!(row.config.contains(&"panel-fallback=1216x2688"));
+        for mut other in [
+            facts("NX809JX", "NX809J", "canoe", "SM8850"),
+            facts("NX809J", "other", "canoe", "SM8850"),
+            facts("NX809J", "NX809J", "canoe", "SM8750"),
+            facts("NX809J", "NX809J", "", "SM8850"),
+        ] {
+            other.soc_manufacturer = "QTI".into();
+            assert!(lookup(&other).is_none());
         }
     }
 

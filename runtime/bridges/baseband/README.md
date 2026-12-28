@@ -37,8 +37,8 @@ only the selected SIM, or a single verified SIM when no slot is selected.
 Discovery has no PDN pointer. Guest interfaces borrow the session until their
 readers exit. The packet reader never changes link flags.
 
-The automatic NX809J profile requires explicit `native-cellular=1` and a
-matching physical board. It uses the worker's modem DNS and bearer identity
+The named and automatic NX809J profiles require explicit `native-cellular=1` and a
+matching physical board. They use the worker's modem DNS and bearer identity
 when Wi-Fi drops. `ONEIOS_S25_PDN=0` restores legacy link discovery.
 
 The worker copies the optional `native-cellular-apn` at session creation. It is used

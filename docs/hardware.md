@@ -6767,7 +6767,7 @@ The separate 24A446 BBUpdater transport error remains unverified.
 
 The [native packet data fallback](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
 accepts a matched SM-S938 / pa3q / SM8750 or SM-S948B / m3q / SM8850.
-On the automatic REDMAGIC NX809J (canoe, SM8850, QTI), explicit `native-cellular=1`
+On the REDMAGIC NX809J (canoe, SM8850, QTI) with named or automatic detection, explicit `native-cellular=1`
 also enables the bearer. Report #642 recorded `primary=cellular nameservers=0`.
 Verify a live PDN, nonzero nameservers and a page load with Wi-Fi off on the phone.
 Use `ONEIOS_S25_PDN=0` to restore the previous bearer selection.
@@ -7192,3 +7192,9 @@ subscribes to call notifications on each VOICE connection. It also uses fresh ca
 snapshots to route audio. Incoming setup leaves ringing to iOS. The original NX809J
 log showed a prepared AudioRecord with capture stopped. Incoming calls, microphone
 samples and two-way speech still need a phone test.
+
+All four submitted sessions logged `the server took no frames in 300 ms` on
+exclusive MMAP playback. The [NX809J profile](redmagic.md) starts on the
+shared mixer that recovered playback. The [au Galaxy S22](s22.md) matches
+SCG13 model and device on taro with SM8450 and keeps
+Samsung bridges and Treble haptics. Both profiles require iKernel and hardware Metal.

@@ -756,7 +756,7 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
 ## Android compatibility in 0.1.124
 
 - **Snapdragon S22.** App revision `ed2ffbab` lets the runtime check Turnip on
-  [SCG13 and SM-S9010](s22.md#base-galaxy-s22-with-automatic-ikernel-detection) when Android advertises
+  [SCG13 and SM-S9010](s22.md#galaxy-s22-vulkan-checks) when Android advertises
   Vulkan 1.1. The SCG13 session log confirms rendering through Turnip. Host tests cover both app decisions.
 
 - **GPU compatibility.** App revision `e688b1ff` and the automatic runtime profile recognize the reported
@@ -766,6 +766,15 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
   See [GPU checks](gpu.md) for the exact models. Host-tested only.
 
 ## Unreleased native runtime
+
+- [Galaxy S22 SCG13](https://github.com/akshaynexus/OneiOS/issues/652) and
+  [REDMAGIC 11 Pro+](https://github.com/akshaynexus/OneiOS/issues/642) gain named profiles.
+  OneOS keeps the iKernel and hardware Metal checks and offers compatible
+  builds `24C69` and `24B156`. The REDMAGIC uses shared speaker playback.
+- An older call-state reply from a second client on the same SIM can no longer
+  change the audio route after a more recent call notification.
+- [Galaxy S26 Ultra SM-S948B](https://github.com/akshaynexus/OneiOS/issues/650)
+  starts limiting CPU clocks at 42 °C on the Samsung case sensor in iKernel takeover.
 
 - **iDroid 60710777.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
   move to [iDroid 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851).
