@@ -21,6 +21,11 @@ MMAP output before reopening the speaker on a shared mixer. The profile
 sets `ONEIOS_AUDIO_MMAP=off` so playback starts on the mixer. An explicit
 `ONEIOS_AUDIO_MMAP=exclusive` restores the previous first attempt.
 
+With native cellular enabled, the phone uses Android audio policy for calls
+without sending Samsung vendor parameters. A delayed call list from a second
+VOICE client on the same SIM no longer overrides a newer call notification.
+Host tests cover both reply orders and independent SIMs.
+
 ## What still needs a phone test
 
 - After staging the new runtime, check for `host: redmagic-11-pro-plus`,

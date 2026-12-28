@@ -7189,7 +7189,8 @@ recording is covered by the camera preset fallback in #541 and the S26 rear view
 For [#642](https://github.com/akshaynexus/OneiOS/issues/642), the physical iKernel
 [baseband bridge](../runtime/bridges/baseband/README.md#native-call-notifications)
 subscribes to call notifications on each VOICE connection. It also uses fresh call
-snapshots to route audio. Incoming setup leaves ringing to iOS. The original NX809J
+snapshots to route audio. The NX809J uses Android call mode directly so refusal
+of Samsung-specific parameters cannot block routing. Incoming setup leaves ringing to iOS. The original NX809J
 log showed a prepared AudioRecord with capture stopped. Incoming calls, microphone
 samples and two-way speech still need a phone test.
 

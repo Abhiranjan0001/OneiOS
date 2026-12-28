@@ -770,7 +770,8 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
 - [Galaxy S22 SCG13](https://github.com/akshaynexus/OneiOS/issues/652) and
   [REDMAGIC 11 Pro+](https://github.com/akshaynexus/OneiOS/issues/642) gain named profiles.
   OneOS keeps the iKernel and hardware Metal checks and offers compatible
-  builds `24C69` and `24B156`. The REDMAGIC uses shared speaker playback.
+  builds `24C69` and `24B156`. The REDMAGIC uses shared speaker playback
+  and Android call mode without Samsung audio parameters.
 - An older call-state reply from a second client on the same SIM can no longer
   change the audio route after a more recent call notification.
 - [Galaxy S26 Ultra SM-S948B](https://github.com/akshaynexus/OneiOS/issues/650)

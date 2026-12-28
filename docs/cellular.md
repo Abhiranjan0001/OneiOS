@@ -747,6 +747,13 @@ DNS handoff. On the phone, check for `pdn: PDN up on rmnet_data7`, nonzero
 cellular nameservers, a page load with Wi-Fi off and Android data after return.
 The carrier connection and the availability of rmnet_data7 remain unverified.
 
+On a physical NX809J, [call routing](../runtime/bridges/baseband/README.md#native-call-notifications)
+uses Android audio policy directly. No Samsung vendor parameter needs to
+succeed before entering call mode. The proxy tracks call state per SIM across
+VOICE clients. Delayed snapshots still reach the requesting client, but an
+older snapshot cannot undo a newer routing decision. The report lacks a microphone capture
+request, so it cannot establish whether the handset delivered microphone samples.
+
 The S25 Ultra device row requests native cellular for takeover by default. A saved
 `native-cellular=0` overrides the row. `native-cellular-apn` supplies an optional fallback
 when the modem has provided no attach APN. It accepts up to 100 ASCII bytes in dot-separated

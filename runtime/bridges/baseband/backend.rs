@@ -327,7 +327,12 @@ impl Backend {
             let mut bootstrap_due = false;
             let mut reported_up = false;
             let mut ip = None::<Pipe>;
-            let mut route = Route::default();
+            // Select once from the physical phone, independently of the guest or forced profile.
+            let mut route = if native_guest && !simulated {
+                Route::for_host(&crate::hw::host_read("", "").unwrap_or_default())
+            } else {
+                Route::default()
+            };
             let mut connection = None;
             let mut failed_audio = false;
             let mut update_audio = |desired| {
@@ -339,7 +344,7 @@ impl Backend {
                         connection
                             .as_ref()
                             .ok_or_else(|| crate::hal::aidl::CallError::from(-libc::ENODEV))
-                            .and_then(|binder| call_audio::send_to_samsung(binder, c))
+                            .and_then(|binder| call_audio::send_to_android(binder, c))
                     });
                     if result.is_err() && !failed_audio {
                         xh_core::loge!("cellular: call audio route failed; Android route cleanup requested");

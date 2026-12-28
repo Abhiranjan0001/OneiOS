@@ -4,7 +4,7 @@
 //! Bridges iOS `CommCenter` (`AppleBaseband`, `AppleBasebandPCIControl`, `AppleBasebandPCIInterface` `qmux1`/`qmux2`,
 //! and `pdp_ip0..9`) to OneiOS's real Android host modem stack:
 //! - [`onebridges::baseband::backend::Backend`] — Qualcomm QRTR/QMUX proxy (`qmux_proxy.c`), raw-IP `rmnet_data*`
-//!   cellular data bridge (`celldata.c`), and Samsung call-audio routing (`call_audio.rs`).
+//!   cellular data bridge (`celldata.c`), and Android call-audio routing (`call_audio.rs`).
 //! - [`onecell`] — privacy-safe Android property / SIM slot / `rmnet_data*` uplink inspection (plus read-only
 //!   `IRadio*` HAL probe).
 //!
@@ -33,7 +33,7 @@
 //! - Power-on starts a private NAS watcher. Guest QMUX opens and closes own only their PCI channels.
 //! - On client disconnect (e.g. `CommCenter` restart), closes any QMUX interfaces owned by that client cleanly; when
 //!   the last client disconnects (`clients: 1 -> 0`) or on [`BasebandServer::stop`] / `Drop`, closes the backend
-//!   immediately so QRTR sockets, `rmnet` packet sockets, and Samsung call-audio routing are released for One UI.
+//!   immediately so QRTR sockets, `rmnet` packet sockets, and Android call-audio routing are released for One UI.
 //! - Privacy: IMEI, ICCID, EID, IMSI, and raw QMI TLV payloads are never written to logs.
 
 use std::collections::VecDeque;
@@ -1211,7 +1211,7 @@ fn selected_data_slot(active: u8, explicit: u8, synced: bool, requested: u8) -> 
 }
 
 /// Real host baseband backend backed by [`onebridges::baseband::backend::Backend`] (Qualcomm QRTR/QMUX + `celldata`
-/// `rmnet_data*` + Samsung call-audio route).
+/// `rmnet_data*` + Android call-audio route).
 pub struct NativeBasebandBackend {
     cfg: BasebandConfig,
     session: Arc<Mutex<NativeSession>>,

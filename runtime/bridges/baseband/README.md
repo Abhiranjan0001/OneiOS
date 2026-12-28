@@ -87,6 +87,11 @@ supersedes older snapshots. Rebinding a client discards its pending snapshot.
 The proxy still forwards each reply to the guest with its original transaction ID.
 Incoming setup, ringing and waiting leave the ringtone with iOS.
 
+On a physically matched NX809J the worker sends Android audio policy
+`IN_CALL` on a routed call and `NORMAL` on teardown. It skips Samsung's
+`g_call_sim_slot` and `g_call_state` parameters, whose failure would otherwise
+abort the mode change. A failed reset is retried on the next cleanup.
+
 For [REDMAGIC 11 Pro+ #642](https://github.com/akshaynexus/OneiOS/issues/642),
 the submitted log shows AudioRecord preparation with capture stopped. It cannot
 confirm microphone samples or the vendor's call route. Host fixtures in
