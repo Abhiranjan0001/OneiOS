@@ -1464,14 +1464,13 @@ On Linux, `oneios-tool release` cross-compiles the guest with the SDK in `out/ma
 or `MACOS_SDK`. It checks for a full SDK or a complete prebuilt guest before building
 and checks the extracted archive before publishing. See [building](building.md) for local staging.
 
-The hosted guest seed is [v0.1.124](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.124)
-from [42e8b69e](https://github.com/akshaynexus/OneiOS/commit/42e8b69ee4cccad0feb8e667a7e49ee4e8e99a7b).
-The public runtime digest matches the local archive and its manifest records a clean build.
-Host-side staging from that archive reproduced the published kit's Apple ID, activation and
-location libraries and Anisette daemon on 24A446, 24B156 and 24C69. The local release cross-compiled
-the OneMacOS guest on Linux with macOS SDK 26.5. The setup file check reproduced the refusal
-in [#644](https://github.com/akshaynexus/OneiOS/issues/644) on v0.1.123 and passed on v0.1.124.
-This release was not phone-booted.
+The hosted guest seed is [v0.1.125](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.125)
+from [b269eeb8](https://github.com/akshaynexus/OneiOS/commit/b269eeb897e6b9f3349a8d9006e8006ba5cc41b2).
+The host release used `oneios-tool release 0.1.125 --skip-tests --gunyah-host-dir out/gunyah/host`
+after separate host tests. The Gunyah firmware, modules and crosvm matched v0.1.124.
+The downloaded runtime matched the local SHA-256 and recorded a clean build. CI staging verified
+the three pinned kernels and extracted the hosted boot add-ons for 24A446, 24B156 and 24C69.
+The runtime passed the required auth add-on checks. This release was not booted on a phone.
 
 The iKernel release inventory requires the signed `vpn-auth`, `boot-guard`, `status-bar` and `camera-zoom`
 libraries. The local release and CI guest builders include all four. A cached guest manifest
