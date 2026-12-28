@@ -78,6 +78,7 @@ pub const TABLE: &[HostDevice] = &[
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
             "pen=auto",
             "encoder=auto",
+            "decoder-av1-seq=1",
             "session-mode=takeover",
             "native-cellular=1",
             "display-ack=send",
@@ -970,6 +971,7 @@ mod tests {
         let f = parse("ro.product.model=SM-S938B\nro.product.device=pa3q\nro.soc.model=SM8750\n");
         assert!(line(&f).starts_with("host: galaxy-s25-ultra (Galaxy S25 Ultra (SM-S938, SM8750)), matched by ro.product.model=SM-S938B; defaults: panel-fallback=1440x3120@120, width=1179, height=2556, scale=3, artwork-subtype=2556, corner-radius=19, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"));
         assert!(line(&f).contains("oneios-fault-around=8"));
+        assert!(line(&f).contains("decoder-av1-seq=1"));
         assert!(line(&f).ends_with("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1"));
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
         assert!(line(&f).contains("defaults: encoder=auto, session-mode=takeover, display-ack=send"));

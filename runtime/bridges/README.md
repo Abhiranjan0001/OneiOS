@@ -69,7 +69,7 @@ stages them), `oneios-audio` (dynamic: the NDK's libaaudio), `fake-hal` (the sta
 | `battery/` | the phone's battery for iOS: Android's `power_supply` nodes read every 3 s, normalized, changes sent to the guest; `batteryctl` (the phone test); its own `README.md` |
 | `thermal/` | temperatures and thermal steps, `thermalctl`; its own `README.md` |
 | `camera/` | the camera (fable-camera), crate `onecamera`: the helper process `oneios-camera`, the frame ring, xnuhost's end and `camctl`; its own `README.md` |
-| `encoder/` | the video encoder, crate `oneencoder`: `oneios-encoder`, `encctl`; its own `README.md` |
+| [`encoder/`](encoder/README.md) | Video encoding and decoding through MediaCodec, with `oneios-encoder` and `encctl` in crate `oneencoder` |
 | `tools/bridgectl.rs` | tries each bridge on the phone without xnuhost (root) |
 | `tools/wifictl.rs` | the Wi-Fi bridge on the phone without xnuhost (root): `status`, `scan`, `join`, `restore`, `p2p` (every radio's peer-to-peer paths and Google's Wonder radio: `wifi/p2p.rs`), `wonder` (a session on Wonder's raw 802.11 path beside wlan0, AWDL's frames counted: `wifi/wonder.rs`) |
 | `tools/sensorctl.rs` | the sensor hub on the phone without xnuhost (root): `qrtr [--sensors]` (read only: QRTR's services, service 400, each sensor's SUIDs), `stream` (`sensors/README.md`) |

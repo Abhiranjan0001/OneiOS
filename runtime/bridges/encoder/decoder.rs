@@ -706,11 +706,8 @@ impl Core {
         }
         let data = sized.as_deref().unwrap_or(data);
         // decoder-av1-seq: one sequence header, the stream's own (the av1C's put first by the guest dropped)
-        let one = if self.codec == MEDIA_PIXFMT_AV1 && crate::switches::decoder_av1_seq() {
-            av1_one_sequence_header(data)
-        } else {
-            None
-        };
+        let av1_seq = self.codec == MEDIA_PIXFMT_AV1 && crate::switches::decoder_av1_seq();
+        let one = if av1_seq { av1_one_sequence_header(data) } else { None };
         if one.is_some() {
             self.seq_dropped += 1;
         }
@@ -734,6 +731,12 @@ impl Core {
             }
         } else {
             &[]
+        };
+        // On restart the cached sequence header belongs inside the temporal unit, after its delimiter.
+        let (td, data) = if av1_seq && prepend_headers && data.starts_with(&AV1_TD) {
+            data.split_at(AV1_TD.len())
+        } else {
+            (td, data)
         };
         self.fed_since += 1;
         if self.fed.len() >= TIMED {
@@ -1615,8 +1618,6 @@ mod tests {
         fn release_output(&mut self, _index: usize) {}
     }
 
-    /// decoder-av1-sizes (2026-12-13): an MP4 sample's last OBU without its size field gets one; a frame whose OBUs all
-    /// have one is not copied; the first frame of a session is described once.
     /// decoder-av1-seq: of the sequence headers before a frame (the av1C's, then the stream's own) only the last is fed, and
     /// the one sent again after a drain is that one. The shape is Instagram's first frames (two sequence headers that
     /// differ, then the frame OBU); the switch is only read here and in `stream_headers`.
@@ -1624,6 +1625,9 @@ mod tests {
     fn an_av1_frame_keeps_only_its_last_sequence_header_with_the_switch() {
         let two = [0x0a, 2, 0x11, 0x22, 0x0a, 2, 0x33, 0x44, 0x32, 1, 0x55];
         assert_eq!(av1_one_sequence_header(&two).unwrap(), [0x0a, 2, 0x33, 0x44, 0x32, 1, 0x55]);
+        // The other S25 Ultra prefix in #666 has a temporal delimiter between av1C and the stream's header.
+        let between = [0x0a, 1, 0x11, 0x12, 0, 0x0a, 1, 0x33, 0x32, 1, 0x55];
+        assert_eq!(av1_one_sequence_header(&between).unwrap(), between[3..]);
         let td = [0x12, 0, 0x0a, 1, 0x11, 0x0a, 1, 0x33, 0x30, 0x55];
         assert_eq!(av1_one_sequence_header(&td).unwrap(), [0x12, 0, 0x0a, 1, 0x33, 0x30, 0x55]);
         assert_eq!(av1_one_sequence_header(&[0x0a, 2, 0x33, 0x44, 0x32, 1, 0x55]), None, "one: left as it is");
@@ -1640,6 +1644,11 @@ mod tests {
         let b = &c.queued[0].0;
         assert_eq!(b.strip_prefix(&AV1_TD[..]).unwrap_or(b), [0x0a, 2, 0x33, 0x44, 0x32, 1, 0x55]);
         assert_eq!(core.seq_dropped, 1);
+        // A stream with a temporal delimiter must still start with it after a drain.
+        core.flushed();
+        core.feed(&mut c, &[0x12, 0, 0x32, 1, 0x66], 1);
+        core.input_available(&mut c, 1);
+        assert_eq!(c.queued[1].0, [0x12, 0, 0x0a, 2, 0x33, 0x44, 0x32, 1, 0x66]);
         crate::switches::set_decoder_av1_seq(false);
         assert_eq!(stream_headers(MEDIA_PIXFMT_AV1, &two).unwrap(), [0x0a, 2, 0x11, 0x22, 0x0a, 2, 0x33, 0x44]);
     }
@@ -1660,6 +1669,8 @@ mod tests {
         assert!(Dump::open(MEDIA_PIXFMT_H264, 640, 360).is_none(), "VP9 and AV1 only");
     }
 
+    /// decoder-av1-sizes (2026-12-13): an MP4 sample's last OBU without its size field gets one; a frame whose OBUs all
+    /// have one is not copied; the first frame of a session is described once.
     #[test]
     fn an_av1_frames_last_obu_gets_its_size_only_with_the_switch() {
         // sized: a sequence header (type 1, 2 bytes) and a frame OBU (type 6, 2 bytes)

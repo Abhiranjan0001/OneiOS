@@ -104,6 +104,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--set wifi-ring-wait=0\|1` \| `wifi-send-wait=0\|1` \| `wifi-buffers=0\|1` \| `wifi-joined-scan=cache\|low\|plain` | 1, 1, 1, cache | the Wi-Fi bridge's switches (docs/switches.md, docs/hardware.md 3) |
 | `--set encoder-10bit=main10\|8bit\|nv12` \| `encoder-warmup=0\|1` | main10, 1 | the video encoder's switches (docs/switches.md, docs/hardware.md 7g) |
 | `--set decoder=auto\|off` \| `decoder-codecs=h264,hevc,vp9,av1` | auto, all four | the video decoder (2026-11-24): the same device decodes for iOS's paravirtualized VideoToolbox decoder (MediaCodec in the helper; the stand-in on a PC boot); needs `encoder=auto` or `sim` (docs/switches.md, docs/hardware.md 7g "The video decoder") |
+| `--set decoder-av1-seq=0\|1` | 1 on `galaxy-s25-ultra`, 0 elsewhere | When both the container and the stream supply AV1 sequence headers, keep the stream's header for MediaCodec and for reuse after a drain. Set `0` to pass both through. |
 | `--set stop-loop=wait\|poll` | wait | read by the fork's stop loop (poll: no `--prop-wait`); xnuhost checks the word only |
 | `--set memory-class=off\|auto\|0\|1\|2\|3\|4\|6\|8\|9\|12\|15\|16` (`memory-class=`, also in `xnuhost.conf`) | `off` | opt-in `/product device-perf-memory-class` for CoreUI cache sizing (section 2.1, docs/switches.md); explicit `ONEIOS_MEMORY_CLASS` in the environment still wins |
 | `--set brightness-hold-off=0\|1` (`brightness-hold-off=`, also in `xnuhost.conf`) | `0` | opt-in: hold non-zero brightness writes while iOS's display is off and apply them on wake (docs/switches.md, docs/hardware.md); explicit `ONEIOS_BRIGHTNESS_HOLD_OFF` in the environment still wins |
@@ -2975,6 +2976,7 @@ given; `display=shm` is refused).
 | `ikernel-gpu-host` | `auto` (`<runtime>/bin/ikernel-gpuhost` if present, else `off`) | the GPU host (Reims engine); ikernel gets `--gpu @oneios-ikernel-gpu` |
 | `ikernel-gpu-driver` | `auto` (`<runtime>/lib` or `<runtime>/lib/ikernel-gpu` for Turnip, with the shim in `bin`, `lib`, or `lib/ikernel-gpu`) | custom Vulkan driver folder passed to `ikernel-gpuhost --driver DIR`. `off` uses the vendor Vulkan driver. Auto selection keeps the vendor driver on unsupported hardware. |
 | `decoder`, `decoder-codecs` | `auto`, `h264,hevc,vp9,av1` | VideoToolbox decoder formats advertised by the native codec socket. `decoder=off` leaves encoding available. |
+| `decoder-av1-seq` | 1 on `galaxy-s25-ultra`, 0 elsewhere | The native codec socket starts the same [AV1 helper](hardware.md#galaxy-s25-ultra-av1-playback) as hosted XNU. The setting leaves the advertised codecs unchanged. |
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
@@ -2983,6 +2985,10 @@ given; `display=shm` is refused).
 | `ikernel-os` | `auto` | `auto\|ios\|macos`: guest OS selection for `ikernel-root` (`auto` checks `SystemVersion.plist` for `macOS` or `Caches/idroid/identity` for `machine=Mac`; see [macos-ikernel.md](macos-ikernel.md), host-tested only) |
 | `ikernel-panel` | `auto` | optional guest desktop resolution override `WxH` (`320..=7680` x `240..=4320`, or `auto`); on macOS over portrait S24 Ultra `1440x3120`, `auto` rotates 270 degrees to `2560x1182@416` |
 | `ikernel-input` | `auto` | `auto\|trackpad\|touch-mouse`: touchscreen mode (`auto` uses `IDTP` relative trackpad on macOS and `IDTC` multitouch on iOS; `touch-mouse` sends rotated `IDPT` absolute pointer events on macOS) |
+
+For [iKernel video playback](hardware.md#ikernel-video-bursts), xnuhost requeues a decoder
+buffer when the guest releases the corresponding picture. All native decoder formats use
+the existing OCDC `MSG_RELEASE` message. This needs only a runtime update.
 
 The native codec socket forwards [AVConference screen timing](port-handoff/airplay-codec.md#screen-rate-and-keyframes)
 in the existing 36-byte OCDC encoder open. A GOP word of `4294967294`

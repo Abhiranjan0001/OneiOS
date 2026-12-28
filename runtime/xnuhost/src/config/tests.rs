@@ -1400,6 +1400,39 @@ fn host_clear(mut c: Config) -> Config {
 }
 
 #[test]
+fn s25_ultra_av1_uses_the_stream_header_unless_overridden() {
+    let helper_uses_stream_header = |cfg: &Config| {
+        crate::session::set_decoder_switches(cfg);
+        oneencoder::switches::helper_args().contains(&"av1-seq")
+    };
+    let dir = testdir("s25u-av1");
+    let image = image_set(&dir, "image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal: 11746000 kB\nMemAvailable: 9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.display().to_string(), root: dir.display().to_string() };
+    let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
+    let native = rig.finish(Some(&props), None, Some("engine=ikernel")).unwrap();
+    assert_eq!(native.engine, Engine::Ikernel);
+    assert!(helper_uses_stream_header(&native));
+    assert!(native.host_line.contains("decoder-av1-seq=1"));
+    assert_eq!(native.decoder_codecs, oneencoder::switches::ALL_CODECS);
+    for (model, soc) in [("SM-S928B", "SM8650"), ("SM-S931B", "SM8750"), ("SM-S936B", "SM8750")] {
+        let other = host_props(&dir, model, model, soc);
+        let cfg = rig.finish(Some(&other), None, Some("engine=ikernel")).unwrap();
+        assert!(!helper_uses_stream_header(&cfg), "{model}");
+    }
+
+    fs::create_dir(dir.join("config")).unwrap();
+    write(dir.join("config/xnuhost.conf"), "decoder-av1-seq=0\n");
+    let forced = rig.finish_sets(Some(&props), None, &["engine=ikernel", "decoder-av1-seq=1"]).unwrap();
+    assert!(helper_uses_stream_header(&forced));
+    let rollback = rig.finish(Some(&props), None, Some("engine=ikernel")).unwrap();
+    assert!(!helper_uses_stream_header(&rollback));
+    assert!(rollback.host_line.contains("decoder-av1-seq=1 not taken"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn native_touch_wake_host_requires_matching_known_oled_hardware() {
     for (row, model, device, soc) in [
         ("galaxy-s23", "SM-S911B", "dm1q", "SM8550"),
@@ -1962,6 +1995,7 @@ fn host_device() {
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
+    assert!(c.decoder_av1_seq);
     assert_eq!(c.native_cellular, Some(true));
     let disabled = rig.finish_sets(Some(&props), None, &["native-cellular=0"]).unwrap();
     assert_eq!(disabled.native_cellular, Some(false));
@@ -2007,6 +2041,7 @@ fn host_device() {
     assert!(std::env::var_os("ONEIOS_CPU_FAST_FIRST").is_none());
     let mut c = host_clear(c);
     c.native_cellular = off.native_cellular;
+    c.decoder_av1_seq = false;
     c.panel_fallback = None;
     (c.width, c.height, c.scale, c.hz) = (off.width, off.height, off.scale, off.hz);
     (c.artwork_subtype, c.corner_radius) = (off.artwork_subtype, off.corner_radius);

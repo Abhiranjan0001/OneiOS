@@ -513,6 +513,8 @@ static TABLE: [HostDevice; 27] = [
     // pen=auto [F]: sec_e-pen digitizer (event12, read-only, never grabbed; same S Pen bridge as galaxy-s24-ultra).
     // encoder=auto [I] (2026-11-30, issue #109): enables virtio-media hardware H.264/HEVC/VP9/AV1 via Android MediaCodec
     // (as on galaxy-s24-ultra and galaxy-s25-plus; without it video falls back to CPU software decode).
+    // #666: on SM-S938B the Qualcomm AV1 component produced no pictures in 56 sessions starting with adjacent
+    // av1C and in-band sequence headers. Keep the stream's header when both are present.
     // boot-args-add [I]: side keys and power key as built-in Consumer Control buttons with haptics (same SM8750 S25
     // family as galaxy-s25 and galaxy-s25-plus).
     // ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3 [F] (the same sessions): the kernel's first passive trip on
@@ -571,6 +573,7 @@ static TABLE: [HostDevice; 27] = [
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
             "pen=auto",
             "encoder=auto",
+            "decoder-av1-seq=1",
             "session-mode=takeover",
             "native-cellular=1",
             "display-ack=send",

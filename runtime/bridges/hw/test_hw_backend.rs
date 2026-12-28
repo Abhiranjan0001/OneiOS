@@ -45,9 +45,8 @@ fn host_device() {
 
     // The table: the home device first; names unique; every entry matches by a model; its xnuhost settings are only the
     // keys the config merges as device defaults (gpu, panel-fallback, hz, width, height, scale, return-graceful-ms, astc,
-    // ios16-serial, pen, encoder, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve,
-    // ram-heap, hw-backend*), its
-    // environment ones only
+    // ios16-serial, pen, encoder, decoder-av1-seq, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost,
+    // ram-session-reserve, ram-heap, hw-backend*), its environment ones only
     // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
     // default: its bridges behave as today.
     let t = host_table();
@@ -89,6 +88,7 @@ fn host_device() {
                     | "ios16-serial"
                     | "pen"
                     | "encoder"
+                    | "decoder-av1-seq"
                     | "session-mode"
                     | "wifi"
                     | "gpu-level"
@@ -165,12 +165,14 @@ fn host_device() {
     // since 2026-12-08 the cooler @3x frame (1179x2556 @3x subtype 2556 corner-radius 19 at 60 Hz, gpu-level=deadline) and the earlier step.
     let s25u = host_find("galaxy-s25-ultra").unwrap();
     for profile in t {
-        assert_eq!(
-            profile.config.contains(&"native-cellular=1"),
-            profile.name == "galaxy-s25-ultra",
-            "{}",
-            profile.name
-        );
+        for setting in ["native-cellular=1", "decoder-av1-seq=1"] {
+            assert_eq!(
+                profile.config.contains(&setting),
+                profile.name == "galaxy-s25-ultra",
+                "{} {setting}",
+                profile.name
+            );
+        }
     }
     assert!(
         s25u.config.contains(&"panel-fallback=1440x3120@120")

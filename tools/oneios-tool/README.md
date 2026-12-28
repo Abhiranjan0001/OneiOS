@@ -3379,6 +3379,13 @@ unit tests (each phone, a codename, the SoC, the platform, soc0, the compatible 
 (`tests/phone/run.sh`: the S24 Ultra, S26 Ultra, A56, S25 Ultra, an unknown phone and soc0's machine with no
 properties, via the stand-in's `getprop` reading `.fake/props`). Not run on a phone.
 
+**Galaxy S25 Ultra video playback.** When an AV1 stream and its container both supply a sequence
+header, the updated runtime keeps the stream's header. With the matching CLI, `oneios-tool phone status`
+lists the profile default `decoder-av1-seq=1` and `oneios-tool phone conf show` lists saved overrides.
+With iOS stopped, run `oneios-tool phone conf set decoder-av1-seq=0` to pass both headers through
+or `oneios-tool phone conf unset decoder-av1-seq` to remove the override. The next session picks
+up the change. Host-tested only.
+
 **The local forms (2026-11-15): the same readings on the phone itself, without adb.** The OneOS app runs the tool
 on the phone (`oneios-tool serve`, "serve" above), where there is no adb and `serve` starts no shell. Four of the
 commands above have a request there that does the same reading from the stage's and the phone's own files

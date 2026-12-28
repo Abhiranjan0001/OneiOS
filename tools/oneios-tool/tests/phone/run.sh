@@ -80,7 +80,7 @@ check "status: host A56" 0 "^host: galaxy-a56 .*matched by ro.product.model=SM-A
 printf '[ro.product.model]: [SM-A556B]\n[ro.product.device]: [a55x]\n[ro.soc.model]: [s5e8845]\n' > "$P/.fake/props"
 check "status: host A55" 0 "^host: galaxy-a55 .*matched by ro.product.model=SM-A556B; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, ios16-serial=ONEIOS16A55, ram-heap=1$" hs
 printf '[ro.product.model]: [SM-S938B]\n' > "$P/.fake/props"
-check "status: host S25 Ultra" 0 "^host: galaxy-s25-ultra .*defaults: panel-fallback=1440x3120@120, width=1179, height=2556, scale=3, artwork-subtype=2556, corner-radius=19, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard.*pen=auto, encoder=auto, session-mode=takeover, native-cellular=1, display-ack=send, gpu-level=deadline, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1$" hs
+check "status: host S25 Ultra" 0 "^host: galaxy-s25-ultra .*defaults: panel-fallback=1440x3120@120, width=1179, height=2556, scale=3, artwork-subtype=2556, corner-radius=19, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard.*pen=auto, encoder=auto, decoder-av1-seq=1, session-mode=takeover, native-cellular=1, display-ack=send, gpu-level=deadline, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1$" hs
 printf '[ro.product.model]: [Pixel 11 Pro]\n[ro.soc.model]: [Tensor G5]\n' > "$P/.fake/props"
 check "status: host unknown" 0 "^host: unknown phone \(ro.product.model=Pixel 11 Pro ro.product.device=\(none\) .*ro.soc.model=Tensor G5 .*\): xnuhost keeps today's defaults" hs
 : > "$P/.fake/props"; mkdir -p "$P/sys/devices/soc0"; echo SM8750 > "$P/sys/devices/soc0/machine"
@@ -175,6 +175,11 @@ check "image-check after xnuhost.conf edit: still agrees" 0 "image: manifest.jso
 check "phone conf set: writes STAGE/config/xnuhost.conf" 0 "staged [0-9a-f]{64}  config/xnuhost.conf" phone conf set pen=off encoder=auto
 check "phone conf show: shows the separate config" 0 "pen=off" phone conf show
 check "phone conf unset: removes one key" 0 "staged [0-9a-f]{64}  config/xnuhost.conf" phone conf unset pen
+check "phone conf set: opt out of AV1 header filtering" 0 "staged" phone conf set decoder-av1-seq=0
+check "phone conf set: refuse a non-boolean AV1 override" 1 "decoder-av1-seq takes" phone conf set decoder-av1-seq=2
+check "phone conf show: keep the saved AV1 override" 0 "^decoder-av1-seq=0$" phone conf show
+check "phone conf unset: return to the profile's AV1 default" 0 "staged" phone conf unset decoder-av1-seq
+[ "$(cat "$S/config/xnuhost.conf")" = "encoder=auto" ] && ok "phone conf unset: kept the encoder setting" || bad "phone conf unset: wrong remaining settings"
 check "phone conf clear: removes STAGE/config/xnuhost.conf" 0 "removed config/xnuhost.conf" phone conf clear
 check "image-check after phone conf: still agrees" 0 "image: manifest.json and the 3 files it lists agree" phone image-check
 

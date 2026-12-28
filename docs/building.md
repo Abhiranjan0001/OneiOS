@@ -1970,6 +1970,14 @@ with `oneios-tool phone conf set KEY=VALUE` / `phone conf push FILE` (outside `i
 `phone manifest --stage` and never invalidates the image set). Legacy `image/overlay/userland/xnuhost.conf` is still read
 as a lower-precedence fallback and ignored by manifest verification.
 
+**Galaxy S25 Ultra AV1 playback.** The updated runtime uses the stream's own AV1 sequence header
+when the container and the first frame both provide one ([#666](https://github.com/akshaynexus/OneiOS/issues/666)).
+No image rebuild is needed. With the matching CLI, `oneios-tool phone status` shows the profile default
+`decoder-av1-seq=1`. Check saved overrides with `oneios-tool phone conf show`.
+With iOS stopped, use `oneios-tool phone conf set decoder-av1-seq=0` to pass both headers through,
+or `oneios-tool phone conf unset decoder-av1-seq` to remove the override for the next session.
+Host-tested only.
+
 **iKernel takeover speaker volume.** The handoff is tried by default and keeps software volume
 when the device's Android audio policy cannot safely hand over the built-in speaker.
 To keep Android's speaker level for a direct switch, pass `ONEIOS_AUDIO_HOST_VOLUME=keep` to
@@ -3230,6 +3238,10 @@ list, `runtime/switches` (crate `oneios-switches`), from which xnuhost's own `sw
 `config::tests::the_catalog` fails when the two disagree. The runtime package carries it as `lib/switches.json`
 (`oneios-tool build package` step 1d). The JSON of each command, the checks and the write rules:
 [tools/oneios-tool/README.md](../tools/oneios-tool/README.md) "switches and conf".
+
+The catalog includes `decoder-av1-seq` as a boolean configuration key. It defaults to `0` globally
+and to `1` in the [Galaxy S25 Ultra profile](#staging-and-session-settings). Use `phone conf` to
+override it. The app's Switches screen has no toggle for this key.
 
 ```sh
 oneios-tool switches --json [--runtime DIR]          # every switch: where, kind, values, default, off, group, title, help, phone, warning

@@ -568,6 +568,12 @@ fn stop_signals() -> libc::sigset_t {
     }
 }
 
+/// Both iKernel and hosted XNU spawn the same MediaCodec helper.
+pub(crate) fn set_decoder_switches(config: &Config) {
+    oneencoder::switches::set_decoder(config.decoder == config::Decoder::Auto, config.decoder_codecs);
+    oneencoder::switches::set_decoder_av1_seq(config.decoder_av1_seq);
+}
+
 /// The switches of docs/switches.md that act outside the config: set once, before the devices and the bridges start.
 fn set_switches(config: &Config) {
     use crate::config::{Encoder10, GpuDown, WifiJoinedScan};
@@ -715,7 +721,7 @@ pub fn main() -> i32 {
             format!("{versions}, engine {}", config.engine)
         })
     );
-    oneencoder::switches::set_decoder(config.decoder == config::Decoder::Auto, config.decoder_codecs);
+    set_decoder_switches(&config);
     // engine=ikernel (`--mode ikernel`): no XNU, no vCPUs, no guest RAM; xnuhost supervises ikernel and bridges the
     // phone's drivers to it (ikernel_host/run.rs). Nothing of the hosted machine below runs.
     if config.engine == config::Engine::Ikernel {

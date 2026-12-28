@@ -1318,6 +1318,7 @@ pub const KEYS: &[Key] = &[
     flag("s24-motion-coalesce"),
     flag("motion-coalesce"),
     flag("gpu-frame-offload"),
+    flag("decoder-av1-seq"),
     flag("task-trim-pacing"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
