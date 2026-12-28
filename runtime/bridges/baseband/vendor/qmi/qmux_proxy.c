@@ -77,7 +77,8 @@ typedef struct client {
   // to the owner and to all that share it. Clients are grouped by the subscription they are bound to (bindval, -1: not set).
   struct client *via;
   int bindval;
-  uint16_t voice_snapshot;         // latest outstanding snapshot, invalidated by newer status
+  uint16_t voice_snapshot;         // latest outstanding snapshot on this endpoint
+  uint64_t voice_generation;       // subscription generation when it was sent
   int wds_sub;                     // only an acknowledged bind can supply an attach APN
   uint8_t wds_mux;
   struct { uint16_t up, guest; struct client *c; uint8_t uim_slot, uim_ch, uim_flags, mux; int8_t sub; } map[4 * MAX_PENDING];
@@ -102,6 +103,7 @@ struct qmux_proxy {
   client *clients;
   unsigned nclients;
   unsigned slot_for_sub[2];       // physical slot, zero when unknown or not ready
+  uint64_t voice_generation[2];   // each interface has one audio route per subscription, shared by all VOICE clients
   bool single_card;
   int bind;                       // resolved: -1 none, 0, 1
   uint8_t rx[2 * MAX_FRAME];
@@ -941,14 +943,25 @@ static void uim_close_all_channels(qmux_proxy *p)
 }
 
 // ---- the modem's side ----
+static int voice_subscription(const qmux_proxy *p, const client *c)
+{
+  return c->bindval >= 0 ? c->bindval : p->bind;
+}
+
 // All Call Status uses TLV 0x01. Get All Call Info returns the same list in 0x10.
 static void report_calls(qmux_proxy *p, client *c, const qmi_msg *m)
 {
+  int sub = voice_subscription(p, c);
+  if (sub < 0 || sub > 1) return;
+  // Transaction numbers are local to a client. A newer query or valid indication on
+  // another client of the same subscription supersedes this reply for audio only.
+  if (m->type == QMI_RESPONSE && c->voice_generation != p->voice_generation[sub]) return;
   if (!qmi_find(m, m->type == QMI_INDICATION ? 0x01 : 0x10, NULL)) return;
   qmi_voice_calls decoded;
   if (qmi_voice_decode_calls(m, &decoded)) return;
+  if (m->type == QMI_INDICATION) p->voice_generation[sub]++;
   c->voice_snapshot = 0;
-  qmux_calls calls = { .subscription = c->bindval >= 0 ? c->bindval : p->bind };
+  qmux_calls calls = { .subscription = sub };
   for (int i = 0; i < decoded.n && calls.n < QMUX_CALLS_MAX; i++) {
     calls.call[calls.n++] = (qmux_call){ decoded.c[i].id, decoded.c[i].state, decoded.c[i].type,
                                           decoded.c[i].direction, decoded.c[i].mode };
@@ -1555,7 +1568,13 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
     reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "send to the modem failed");
     return;
   }
-  if (service == QMI_SVC_VOICE && m.msg == VOICE_GET_ALL_CALL_INFO && p->cfg.register_voice) c->voice_snapshot = up;
+  if (service == QMI_SVC_VOICE && m.msg == VOICE_GET_ALL_CALL_INFO && p->cfg.register_voice) {
+    int sub = voice_subscription(p, c);
+    if (sub >= 0 && sub < 2) {
+      c->voice_snapshot = up;
+      c->voice_generation = ++p->voice_generation[sub];
+    }
+  }
   o->map[o->nmap].up = up; o->map[o->nmap].guest = m.txn; o->map[o->nmap].c = c;
   o->map[o->nmap].sub = -1;
   o->map[o->nmap].mux = 0;

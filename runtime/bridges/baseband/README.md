@@ -81,12 +81,16 @@ On a physical iKernel VOICE endpoint the proxy requests call notifications
 after opening or reconnecting the socket. The registration reply stays private.
 CommCenter can still change the registration. All Call Status indications and
 successful Get All Call Info replies with a call list update the audio route.
-A newer indication or a change of subscription invalidates a pending snapshot.
+Each QMUX interface tracks the latest request separately for each subscription.
+A newer query or a valid indication on any VOICE client of that subscription
+supersedes older snapshots. Rebinding a client discards its pending snapshot.
+The proxy still forwards each reply to the guest with its original transaction ID.
 Incoming setup, ringing and waiting leave the ringtone with iOS.
 
 For [REDMAGIC 11 Pro+ #642](https://github.com/akshaynexus/OneiOS/issues/642),
 the submitted log shows AudioRecord preparation with capture stopped. It cannot
 confirm microphone samples or the vendor's call route. Host fixtures in
-`runtime/tests/pdn.sh` cover registration, invalid replies and stale snapshots.
+`runtime/tests/pdn.sh` cover registration, invalid replies and out-of-order
+snapshots across multiple clients on two subscriptions.
 Verify incoming ringing, answer, two-way speech, hangup and Android audio
 restoration on NX809J before claiming device support.

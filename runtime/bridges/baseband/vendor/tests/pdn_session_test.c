@@ -594,7 +594,8 @@ static int voice_send(qmi_transport *t, uint32_t node, uint32_t port, const void
     (void)t; (void)node; (void)port;
     qmi_msg m;
     assert(qmi_parse(data, n, &m) && m.type == QMI_REQUEST);
-    if (voice_requests++ == 0) {
+    if (m.txn == VOICE_REGISTER_TXN) {
+        voice_requests++;
         size_t len;
         const uint8_t *events = qmi_find(&m, 0x13, &len);
         assert(m.msg == 3 && m.txn == VOICE_REGISTER_TXN && events && len == 1 && *events == 1);
@@ -645,9 +646,91 @@ static void voice_session(void) {
     free(p.out);
 }
 
+struct voice_log {
+    unsigned reports[2], active[2];
+};
+
+static void record_calls(void *ctx, const qmux_calls *calls) {
+    struct voice_log *log = ctx;
+    int sub = calls->subscription;
+    assert(sub == 0 || sub == 1);
+    log->reports[sub]++;
+    log->active[sub] = calls->n;
+}
+
+static void request_calls(qmux_proxy *p, client *c) {
+    qmi_buf b;
+    qmi_msg_begin(&b, QMI_REQUEST, 42, VOICE_GET_ALL_CALL_INFO);
+    qmi_msg_end(&b);
+    service_handle(p, c->service, c->cid, b.data, b.size);
+    assert(c->nmap == 1 && c->npending == 1);
+}
+
+static void deliver_calls(qmux_proxy *p, client *c, uint8_t type, bool active) {
+    qmi_buf b;
+    bool reply = type == QMI_RESPONSE;
+    qmi_msg_begin(&b, type, reply ? c->next_txn : 0, reply ? VOICE_GET_ALL_CALL_INFO : QMUX_VOICE_ALL_CALL_STATUS);
+    if (reply) qmi_tlv_u32(&b, 2, 0);
+    const uint8_t list[] = {active, 9, 3, 0, 1, 4, 0, 0};
+    qmi_tlv(&b, reply ? 0x10 : 0x01, list, active ? sizeof list : 1);
+    qmi_msg_end(&b);
+    size_t offset = p->outn;
+    modem_packet(p, c, b.data, b.size);
+    // Even a stale snapshot must reach its own guest client with the original transaction.
+    assert(p->outn == offset + 4 + 6 + b.size);
+    const uint8_t *f = p->out + offset + 4;
+    assert(f[4] == QMI_SVC_VOICE && f[5] == c->cid);
+    qmi_msg m;
+    assert(qmi_parse(f + 6, b.size, &m) && m.type == type && m.txn == (reply ? 42 : 0));
+    if (reply) assert(!c->nmap && !c->npending);
+}
+
+static void voice_multiple_clients(void) {
+    qmi_transport t = { .send = voice_send };
+    struct voice_log log = {0};
+    client other = { .service = QMI_SVC_VOICE, .cid = 3, .t = &t, .up = true, .bindval = 1 };
+    client b = { .service = QMI_SVC_VOICE, .cid = 2, .t = &t, .up = true, .bindval = -1, .next = &other };
+    client a = { .service = QMI_SVC_VOICE, .cid = 1, .t = &t, .up = true, .bindval = 0, .next = &b };
+    qmux_proxy p = { .clients = &a, .bind = 0, .cfg = { .calls = record_calls, .calls_ctx = &log, .register_voice = true } };
+
+    // B's incoming call and hangup supersede A's earlier queries on the same SIM.
+    request_calls(&p, &a);
+    request_calls(&p, &other);
+    deliver_calls(&p, &b, QMI_INDICATION, true);
+    deliver_calls(&p, &a, QMI_RESPONSE, false);
+    assert(log.reports[0] == 1 && log.active[0] == 1);
+    request_calls(&p, &a);
+    deliver_calls(&p, &b, QMI_INDICATION, false);
+    deliver_calls(&p, &a, QMI_RESPONSE, true);
+    assert(log.reports[0] == 2 && !log.active[0]);
+    deliver_calls(&p, &other, QMI_RESPONSE, true);
+    assert(log.reports[1] == 1 && log.active[1] == 1);
+
+    // A stale response cannot cancel B's newer request, regardless of reply order.
+    request_calls(&p, &a);
+    request_calls(&p, &b);
+    deliver_calls(&p, &a, QMI_RESPONSE, false);
+    deliver_calls(&p, &b, QMI_RESPONSE, true);
+    assert(log.reports[0] == 3 && log.active[0] == 1);
+    request_calls(&p, &a);
+    request_calls(&p, &b);
+    deliver_calls(&p, &b, QMI_RESPONSE, false);
+    deliver_calls(&p, &a, QMI_RESPONSE, true);
+    assert(log.reports[0] == 4 && !log.active[0]);
+
+    // Do not attach an unbound query to a SIM that only became known after sending it.
+    p.bind = -1;
+    request_calls(&p, &b);
+    p.bind = 1;
+    deliver_calls(&p, &b, QMI_RESPONSE, false);
+    assert(log.reports[1] == 1 && log.active[1] == 1);
+    free(p.out);
+}
+
 int main(void) {
     alarm(15);
     voice_session();
+    voice_multiple_clients();
     assert(qmi_wds_subscription_id(0) == 1 && qmi_wds_subscription_id(1) == 2);
     assert(qmi_wds_subscription_id(-1) < 0 && qmi_wds_subscription_id(2) < 0);
     char apn[APN_SIZE];
