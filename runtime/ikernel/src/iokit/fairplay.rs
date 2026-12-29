@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     chain, conforms, kIOReturnBadArgument, kIOReturnNoSpace, kIOReturnUnsupported, program_name, set_prop, vstr, Node,
-    PlatformIdentity, Reader, ReplySpec,
+    Reader, ReplySpec,
 };
 use crate::fairplay_relay;
 use crate::global::Global;
@@ -212,13 +212,15 @@ fn derive_key(root: &[u8; 32], slot: u32, label: &[u8]) -> Option<[u8; 32]> {
 /// registry node IODeviceTree:/arm-io/data-store when present, else the xnuhost-provided
 /// `ONEIOS_DATASTORE_UUID` / `ONEIOS_DATASTORE_SHA256` environment. None unless both are present.
 pub(crate) fn store_identity_bytes_for_aks() -> Option<(Vec<u8>, Vec<u8>)> {
+    super::load();
     store_identity_bytes()
 }
 
-pub(super) fn store_identity_bytes() -> Option<(Vec<u8>, Vec<u8>)> {
+// The caller has either loaded the registry or is the builder holding REGISTRY_LOCK.
+// Loading here would make FairPlay publication wait for its own build to finish.
+fn store_identity_bytes() -> Option<(Vec<u8>, Vec<u8>)> {
     let mut uuid = Vec::new();
     let mut sha = Vec::new();
-    super::load();
     let idx = super::from_path(b"IODeviceTree:/arm-io/data-store");
     if idx >= 0 {
         let props = &super::g_nodes()[idx as usize].props;
@@ -249,22 +251,17 @@ pub(super) fn store_identity_bytes() -> Option<(Vec<u8>, Vec<u8>)> {
     Some((uuid, sha))
 }
 
-/// SHA-256 of a label and the Data store's identity bytes, exactly hosted storeDigest().
-pub(super) fn store_digest(label: &[u8]) -> Option<[u8; 32]> {
-    let (uuid, sha) = store_identity_bytes()?;
-    Some(sha256_bytes(&[label, &uuid, &sha]))
-}
-
 /// The FairPlay device root: SHA-256("OneiOSFairPlayDeviceRoot" || volume-uuid || sha256).
 fn store_identity() -> Option<[u8; 32]> {
-    store_digest(b"OneiOSFairPlayDeviceRoot")
+    let (uuid, sha) = store_identity_bytes()?;
+    Some(sha256_bytes(&[b"OneiOSFairPlayDeviceRoot", &uuid, &sha]))
 }
 
-fn build_device_state(_platform_id: Option<&PlatformIdentity>, model: &[u8]) -> DeviceState {
+fn build_device_state(store_root: Option<[u8; 32]>, model: &[u8]) -> DeviceState {
     let mut st = DeviceState::default();
     // The device root is SHA-256 of "OneiOSFairPlayDeviceRoot" and the Data store's own identity
     // (volume UUID + seed hash), exactly as hosted storeRoot() reads it; constant fallback otherwise.
-    if let Some(root) = store_identity() {
+    if let Some(root) = store_root {
         st.root = root;
         st.store_keyed = true;
     } else {
@@ -479,18 +476,19 @@ pub(super) fn init_shm() {
     fairplay_relay::init_shm();
 }
 
-pub(super) fn publish(nodes: &mut Vec<Node>, platform_id: Option<&PlatformIdentity>, model: &[u8]) {
+pub(super) fn publish(model: &[u8]) {
     if !enabled_from_env() {
         logf!("ikernel: oneios-fairplay: disabled (oneios-fairplay=0)");
         return;
     }
+    let nodes = super::g_nodes();
     if nodes.iter().any(handles) {
         return;
     }
     let Some(parent) = nodes.iter().position(|n| n.cls == b"IOResources") else { return };
     let Some(id) = nodes.iter().map(|n| n.id).max().and_then(|top| top.checked_add(1)) else { return };
 
-    let state = build_device_state(platform_id, model);
+    let state = build_device_state(store_identity(), model);
     if !state.self_tested {
         logf!("ikernel: oneios-fairplay: self-test failed; refusing to publish FairPlayIOKit");
         return;
@@ -516,6 +514,8 @@ pub(super) fn publish(nodes: &mut Vec<Node>, platform_id: Option<&PlatformIdenti
     set_prop(&mut node.props, b"IOProviderClass", vstr(b"IOResources"));
     set_prop(&mut node.props, b"IOUserClientClass", vstr(USER_CLIENT_CLASS));
     set_prop(&mut node.props, b"OneiOSFairPlayMode", vstr(b"software-device-identity"));
+    // The device-tree lookup above must finish before borrowing the nodes mutably.
+    let nodes = super::building_nodes();
     let index = nodes.len() as c_int;
     nodes[parent].children.push(index);
     nodes.push(node);
@@ -1003,25 +1003,21 @@ mod tests {
 
     #[test]
     fn self_test_and_per_device_keying_hold() {
-        let id_a = PlatformIdentity {
-            serial: b"ONEIOSTESTA1".to_vec(),
-            uuid: b"11111111-2222-3333-4444-555555555555".to_vec(),
-            mlb: b"C02TESTMLB0000001".to_vec(),
-            ecid: 0x0123_4567_89ab_cdef,
-        };
-        let id_b = PlatformIdentity { serial: b"ONEIOSTESTB2".to_vec(), ..id_a.clone() };
+        if !crate::proc::tests::isolated_guest_root(std::thread::current().name().unwrap()) {
+            return;
+        }
         // Drive the Data store identity through the environment (the registry has no data-store node here).
         std::env::set_var("ONEIOS_DATASTORE_UUID", "AAAA1111-0000-4000-8000-000000000001");
         std::env::set_var(
             "ONEIOS_DATASTORE_SHA256",
             "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
         );
-        let dev_a = build_device_state(Some(&id_a), b"iPhone18,2");
+        let dev_a = build_device_state(store_identity(), b"iPhone18,2");
         std::env::set_var("ONEIOS_DATASTORE_UUID", "BBBB2222-0000-4000-8000-000000000002");
-        let dev_b = build_device_state(Some(&id_b), b"iPhone18,2");
+        let dev_b = build_device_state(store_identity(), b"iPhone18,2");
         std::env::remove_var("ONEIOS_DATASTORE_UUID");
         std::env::remove_var("ONEIOS_DATASTORE_SHA256");
-        let fallback = build_device_state(None, b"iPhone18,2");
+        let fallback = build_device_state(store_identity(), b"iPhone18,2");
 
         assert!(dev_a.self_tested && dev_a.store_keyed);
         assert!(dev_b.self_tested && dev_b.store_keyed);
@@ -1033,18 +1029,8 @@ mod tests {
 
     #[test]
     fn selectors_cover_identity_provisioning_hwinfo_and_honest_drm_refusal() {
-        let id = PlatformIdentity {
-            serial: b"ONEIOSFP24B1".to_vec(),
-            uuid: b"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_vec(),
-            mlb: b"C02FP24B100000001".to_vec(),
-            ecid: 0x1122_3344_5566_7788,
-        };
-        std::env::set_var("ONEIOS_DATASTORE_UUID", "AAAA1111-0000-4000-8000-000000000001");
-        std::env::set_var(
-            "ONEIOS_DATASTORE_SHA256",
-            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
-        );
-        let dev = build_device_state(Some(&id), b"iPhone18,2");
+        let _registry = crate::iokit::tests::REGISTRY_TEST_LOCK.lock().unwrap();
+        let dev = build_device_state(Some([1; 32]), b"iPhone18,2");
         // SAFETY: serialized within test state setup.
         unsafe { *STATE.get() = dev };
         READY.store(true, Ordering::Release);
@@ -1158,6 +1144,45 @@ mod tests {
     }
 
     #[test]
+    fn cold_registry_publishes_fairplay_before_readers_use_the_store() {
+        use crate::iokit::{building_registry, g_nodes, load_registry_once, vbytes, REGISTRY_READY};
+
+        // Isolate the process-global tree and bound a regression that waits on its own registry lock.
+        if !crate::proc::tests::isolated_guest_root(std::thread::current().name().unwrap()) {
+            return;
+        }
+        std::env::remove_var("ONEIOS_IKERNEL_FAIRPLAY");
+        std::env::set_var("ONEIOS_DATASTORE_UUID", "fallback");
+        std::env::set_var("ONEIOS_DATASTORE_SHA256", "fallback");
+        assert!(!REGISTRY_READY.load(Ordering::Acquire));
+        // SAFETY: only the isolated child receives the alarm.
+        unsafe { libc::alarm(8) };
+        load_registry_once(|| {
+            let tree = building_registry();
+            tree.g_dt_root = 0;
+            tree.g_nodes = vec![
+                Node { planes: 2, children: vec![1], ..Default::default() },
+                Node { name: b"arm-io".to_vec(), planes: 2, children: vec![2], ..Default::default() },
+                Node { name: b"data-store".to_vec(), planes: 2, ..Default::default() },
+                Node { cls: b"IOResources".to_vec(), id: 20, ..Default::default() },
+            ];
+            let props = &mut tree.g_nodes[2].props;
+            set_prop(props, b"oneios,volume-uuid", vstr(b"volume"));
+            set_prop(props, b"oneios,sha256", vbytes(b"seed\0"));
+            publish(b"iPhone18,2");
+            assert!(!REGISTRY_READY.load(Ordering::Acquire));
+        });
+        assert!(REGISTRY_READY.load(Ordering::Acquire));
+        assert_eq!(g_nodes().iter().filter(|n| handles(n)).count(), 1);
+        // SAFETY: the only builder has finished in this isolated process.
+        let state = unsafe { *STATE.get() };
+        assert_eq!(state.root, sha256_bytes(&[b"OneiOSFairPlayDeviceRoot", b"volume\0", b"seed\0"]));
+        assert_eq!(store_identity_bytes_for_aks(), Some((b"volume\0".to_vec(), b"seed\0".to_vec())));
+        // SAFETY: cancel the isolated child's alarm.
+        unsafe { libc::alarm(0) };
+    }
+
+    #[test]
     fn iokit_mig_open_and_call_round_trip() {
         use crate::iokit::{
             building_registry, g_conns, serve, tests::REGISTRY_TEST_LOCK, Kobj, ObjectList, Registry, REGISTRY_READY,
@@ -1171,15 +1196,9 @@ mod tests {
         let loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
         let mut tree = Registry::empty();
         tree.g_nodes.push(Node { cls: b"IOResources".to_vec(), id: 20, ..Default::default() });
-        let id = PlatformIdentity {
-            serial: b"ONEIOSMIGFP1".to_vec(),
-            uuid: b"12345678-1234-4321-8765-1234567890ab".to_vec(),
-            mlb: b"C02MIGFP100000001".to_vec(),
-            ecid: 0xfeed_face_cafe_beef,
-        };
-        publish(&mut tree.g_nodes, Some(&id), b"iPhone18,2");
-        let fp_idx = tree.g_nodes.iter().position(handles).expect("FairPlayIOKit published") as u64;
         let saved = std::mem::replace(building_registry(), tree);
+        publish(b"iPhone18,2");
+        let fp_idx = crate::iokit::g_nodes().iter().position(handles).expect("FairPlayIOKit published") as u64;
         // SAFETY: serialized under REGISTRY_TEST_LOCK + shm::TEST_LOCK.
         let conns = unsafe { g_conns.get().replace(ObjectList::new()) };
         let page = vm::test_guest_page();

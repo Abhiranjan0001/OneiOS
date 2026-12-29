@@ -2805,6 +2805,15 @@ One UI. A hosted image is unnecessary for this engine. See [Gunyah setup](gunyah
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+In runtime 0.1.127, iKernel could stall at “Loading kernel” while publishing FairPlayIOKit
+([Galaxy S25 report #680](https://github.com/akshaynexus/OneiOS/issues/680)). The registry builder
+called `load()` again and waited on its own `REGISTRY_LOCK`. It now reads the Data store identity
+directly from `IODeviceTree:/arm-io/data-store` in the tree under construction, with the same
+`ONEIOS_DATASTORE_UUID` and `ONEIOS_DATASTORE_SHA256` fallback. Other readers still wait for
+the complete registry. A runtime update suffices without an image rebuild or settings change.
+To verify a phone boot with FairPlay enabled, check `xnuhost.log` for
+`oneios-fairplay: FairPlayIOKit started in software` followed by `guest ready: first frame (it has content)`.
+
 The [native GNSS link](hardware.md#native-gnss-availability) retires pending
 fixes when its last reader disconnects or the HAL dies. The next reader
 starts a fresh session. The OGNS accuracy hint is independent of interval.

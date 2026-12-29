@@ -526,6 +526,7 @@ checks still run there.
 | Part | What |
 |---|---|
 | `workspace` | `cd runtime && cargo test --workspace --locked`: every crate's tests. drm2kgsl's and the stand-in KGSL scenarios when `external/virglrenderer` is there (the memory ones need `/dev/udmabuf`); the binder tests on a binderfs in a user namespace (`runtime/bridges/hal/binderfs.rs`; they print "skipped" where the kernel has none); the encoder's stand-in streams decoded by `ffmpeg` when it is there |
+| `ikernel-boot` | Runs native iKernel's IOKit startup against a synthetic `registry.bin` in an isolated child with a timeout. Runs by default on Linux, including the Mac's Linux container, without firmware, an NDK or QEMU. |
 | `lint` | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | `boot` | only with `QEMU=1` (skipped by default since 2026-11-24: the phone is the test, CLAUDE.md): `env -u QEMU runtime/xnuhost/check-arm64.sh smoke check` (when the NDK is there; `QEMU` there is a qemu binary and is used only when executable, so `QEMU=1` never reaches it as one): the vCPU machinery alone, then the static Android xnuhost booting the Rust test kernel three times, under qemu-aarch64 on an x86_64 PC, as it is on an arm64 host |
 | `port` | `sh scripts/port/test-verify-host.sh` (the read-only phone preflight against stand-in phones) |
@@ -551,6 +552,13 @@ failed. `runtime/tests/host.sh` is the shorter set CI runs (CI runs every execut
 `workspace` and `lint` parts and `check-arm64.sh smoke check` when the NDK and `qemu-aarch64` are there (skipped with a
 line otherwise). Other host tests: `userland/tests/host.sh` (the guest helpers' C, built for this machine).
 `scripts/image/tests/run.sh` (the Python image tool's tests) was deleted with that tool on 2026-11-21.
+
+### Native iKernel host tests
+
+To rerun just the native boot smoke test on Linux, use
+`bash runtime/ikernel/test-host.sh --bin ikernel iokit::tests::boot_smoke_loads_native_registry -- --exact --test-threads=1`.
+The `ikernel` CI shard runs it in the full native suite for runtime pull requests and pushes to `main`.
+This checks registry initialization. A phone boot is still needed to verify the first frame.
 
 On Linux, run the native tests with eight workers to exercise [AWDL and baseband
 isolation](port-handoff/awdl-test-isolation.md). The second command also checks

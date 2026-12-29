@@ -1587,7 +1587,8 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   still runs everything in its original order. The ELF, kernel and other shell checks use a locally built debug host
   `oneios-tool`; the runtime release/Android build profile is unchanged. The CLI tests still validate the three pinned
   XnuPrelink fixtures, phone benchmarks, [KB pairing](port-handoff/kb-fixtures.md) and native upgrades. The iKernel
-  shard still uses [eight test threads](port-handoff/awdl-test-isolation.md) and the separate
+  shard covers [native IOKit startup](building.md#native-ikernel-host-tests) in its full suite with
+  [eight test threads](port-handoff/awdl-test-isolation.md) and retains the separate
   [1,024-descriptor fileport run](port-handoff/fileport-limits.md). Host shards restore separate Cargo caches and only
   trusted main pushes save them. A cold run does not establish the warm timing.
 - **runtime** uses the pinned NDK (`28.2.13676358`), Rust and pinned reference caches. The Ubuntu 24.04 jobs resolve

@@ -2355,7 +2355,7 @@ fn build_registry() {
         // The software FairPlayIOKit device-identity service (oneios-fairplay=, default on): adid/fairplayd then get
         // device-identity and Anisette provisioning selectors keyed to the persistent OneiOS identity; content-key DRM
         // is never faked. Device-tree healing (udid-version, production fuses) stays in the loader (machine.rs), gated.
-        fairplay::publish(building_nodes(), platform_id.as_ref(), identity::get().machine().to_bytes());
+        fairplay::publish(identity::get().machine().to_bytes());
         if identity::phone() && GUEST_LOCK_STATE == GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT {
             acm::publish(building_nodes());
         }
@@ -9853,6 +9853,78 @@ mod tests {
         assert_eq!(value[size], 0x55);
         *building_registry() = saved;
         REGISTRY_READY.store(loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn boot_smoke_loads_native_registry() {
+        use std::os::unix::ffi::OsStrExt;
+
+        // Start with fresh globals, as launchd does. The parent owns cleanup even if the child hangs.
+        const CHILD_ROOT: &str = "IKERNEL_BOOT_SMOKE_ROOT";
+        let Some(root) = std::env::var_os(CHILD_ROOT) else {
+            let root = std::env::temp_dir().join(format!("ikernel-boot-smoke-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD_ROOT, &root)
+                .env_remove("ONEIOS_IKERNEL_FAIRPLAY")
+                .output();
+            std::fs::remove_dir_all(&root).unwrap();
+            let output = output.unwrap();
+            let trace = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && trace.contains("boot smoke: registry ready"),
+                "{}\n{trace}",
+                output.status
+            );
+            return;
+        };
+
+        fn node(name: &[u8], class: &[u8], id: u64, children: Vec<Value>) -> Value {
+            let mut value = Value::default();
+            set_prop(&mut value, b"name", vstr(name));
+            set_prop(&mut value, b"class", vstr(class));
+            set_prop(&mut value, b"id", make_num(id, 64));
+            set_prop(&mut value, b"planes", make_num(3, 32));
+            set_prop(&mut value, b"children", Value { t: T::kArray, arr: children, ..Default::default() });
+            value
+        }
+
+        let cache = std::path::Path::new(&root).join("System/Library/Caches/idroid");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("identity"), b"machine=iPhone18,2\nos_build=24C69\n").unwrap();
+        let display = node(b"disp0", b"IOMobileFramebufferShim", 3, vec![]);
+        let platform = node(b"device-tree", b"AppleARMPE", 2, vec![display]);
+        let resources = node(b"IOResources", b"IOResources", 4, vec![]);
+        let registry = node(b"Root", b"IORegistryEntry", 1, vec![platform, resources]);
+        std::fs::write(cache.join("registry.bin"), serialize(&registry)).unwrap();
+
+        // SAFETY: this alarm bounds only the isolated process, including any futex wait.
+        unsafe { libc::alarm(15) };
+        // Capture native startup and lock diagnostics in the parent's failure message.
+        crate::log::log_init();
+        path::set_root(&std::ffi::CString::new(root.as_bytes()).unwrap());
+        hostlink::g_refresh_hz.store(60, Ordering::Relaxed);
+        crate::features::init();
+        shm::init();
+        path::init_cache_epoch();
+        crate::battery::init();
+        crate::baseband::init();
+        brightness::init();
+        init();
+        hostlink::init();
+        crate::ipc::init(1);
+        assert_eq!(identity::get().os_build().to_bytes(), b"24C69");
+        let mut out = ReplySpec::default();
+        assert!(serve(Kobj::kIoMain, &Request { id: 2877, ..Default::default() }, &mut out));
+        assert_eq!(out.ret, 0);
+        assert_eq!(out.payload, 0x13480000u64.to_ne_bytes());
+        assert!(REGISTRY_READY.load(Ordering::Acquire));
+        let display = g_nodes().iter().find(|n| n.name == b"disp0").unwrap();
+        assert!(display.props.get(b"IOMFBDisplayRefresh").is_some());
+        assert!(g_nodes().iter().any(fairplay::handles));
+        assert_eq!(fairplay::open(0), Ok(()));
+        eprintln!("boot smoke: registry ready");
     }
 
     #[test]
