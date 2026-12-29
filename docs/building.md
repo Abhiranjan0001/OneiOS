@@ -1766,6 +1766,11 @@ The snapshot includes `clocksyncd` and the TCP queue sizes and timers for
 Each requests a guest stack dump in the private host log. Collect the frames with
 `$T phone log --save out/private/playback.log` after the dump completes.
 
+When the app handles its own downloads, use `$T phone media-waits --client YouTube`
+or `$T phone media-waits --client Music`. The extra row includes the app's TCP
+queues and total UDP queue sizes. These are instantaneous queue readings.
+Check the player's buffer and frame counters separately.
+
 To exercise Safari's direct URL cache without a receiver, run `$T phone media-sample`
 and open the printed loopback URL in Safari. The command serves a generated 40-second
 stereo WAV through a temporary adb reverse mapping, checks coverage across byte ranges

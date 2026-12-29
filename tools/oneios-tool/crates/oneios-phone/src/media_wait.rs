@@ -1,5 +1,6 @@
 //! One snapshot, read-only by default. Filter process names, thread waits and I/O on the phone.
 //! PR_SET_NAME in ikernel's exec_image sets the guest basename, truncated to 15 bytes.
+//! --client adds an exact guest name shorter than the 15-byte truncation boundary.
 //! Several WebKit processes therefore have the same name and are deliberately omitted.
 
 use crate::adb::{Adb, STAGE};
@@ -8,6 +9,18 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 const DAEMONS: [&str; 4] = ["mediaplaybackd", "mediaparserd", "airplayd", "clocksyncd"];
+
+pub(crate) fn client_name(value: &str) -> Result<String, String> {
+    if !(1..15).contains(&value.len())
+        || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || DAEMONS.contains(&value)
+        || matches!(value, "launchd" | "xnuhost")
+    {
+        return Err("expected a distinct 1–14 byte guest name using letters, digits, dot, underscore or hyphen".into());
+    }
+    Ok(value.to_owned())
+}
+
 const IO: [&str; 7] = ["rchar", "wchar", "syscr", "syscw", "read_bytes", "write_bytes", "cancelled_write_bytes"];
 const WAITS: [&str; 10] =
     ["running", "futex", "epoll", "sigsuspend", "poll", "timer", "socket", "disk", "unknown", "other"];
@@ -21,6 +34,7 @@ export LC_ALL=C
 set -f
 cd /proc || exit 1
 stage=@STAGE@
+client='@CLIENT@'
 marker=$stage/session/xnuhost.pid
 host_pid() {
     [ ! -L "$stage" ] && [ ! -L "$stage/session" ] && [ ! -L "$marker" ] && [ -f "$marker" ] || return 1
@@ -28,12 +42,12 @@ host_pid() {
     case "$p" in ""|0|*[!0-9]*) return 1 ;; esac
     echo "$p"
 }
-# net/tcp lists the entire network namespace. Keep only socket inodes in
-# this daemon's descriptor table. Collapse duplicate descriptors (including
+# TCP and UDP tables list the entire network namespace. Keep only socket inodes in
+# this process's descriptor table. Collapse duplicate descriptors (including
 # epoll watches) to the lowest fd. No endpoint or inode leaves the phone.
-airplay_tcp() {
+socket_queues() {
     links=$(ls -ln "$1/fd") || return 1
-    printf '%s\n' "$links" | awk '
+    printf '%s\n' "$links" | awk -v proto="$2" '
         FILENAME=="-" {
             if ($1 ~ /^l/ && NF>=3 && $(NF-2) ~ /^[0-9]+$/ && $(NF-1)=="->" && $NF ~ /^socket:\[[0-9]+\]$/) {
                 id=substr($NF,9,length($NF)-9)
@@ -48,12 +62,17 @@ airplay_tcp() {
             next
         }
         $10 in owned {
+            if (proto=="udp") {
+                if ($5 !~ /^[0-9A-Fa-f]+:[0-9A-Fa-f]+$/) exit 1
+                print "datagram",owned[$10],$5
+                next
+            }
             if ($4 !~ /^[0-9A-Fa-f]+$/ || $5 !~ /^[0-9A-Fa-f]+:[0-9A-Fa-f]+$/ ||
                 $6 !~ /^[0-9A-Fa-f]+:[0-9A-Fa-f]+$/ || $7 !~ /^[0-9A-Fa-f]+$/ || $9 !~ /^[0-9]+$/) exit 1
             print "connection",owned[$10],$4,$5,$6,$7,$9
         }
         END {if (headers!=2) exit 1}
-    ' - "$1/net/tcp" "$1/net/tcp6"
+    ' - "$1/net/$2" "$1/net/${2}6"
 }
 # A fixed comm without spaces, its executable and its parent must all agree.
 # Field 22 is the start time in host clock ticks, not a guest PID or wall time.
@@ -103,7 +122,7 @@ for p in $(children "$launch"); do
         [ ! -d "$p" ] || echo incomplete
         continue
     fi
-    case "$name" in mediaplaybackd|mediaparserd|airplayd|clocksyncd) ;; *) continue ;; esac
+    case "$name" in mediaplaybackd|mediaparserd|airplayd|clocksyncd) ;; *) [ -n "$client" ] && [ "$name" = "$client" ] || continue ;; esac
     start=$(identity "$p" "$name" "$launch")
     case "$start" in
         ""|*[!0-9]*) echo "skip $name $p $start"; continue ;;
@@ -141,11 +160,17 @@ for entry in $records; do
         sub(/:$/, "", $1); print "io", $1, $2
     }' "$p/io") || io=
     tcp=
-    if [ "$name" = airplayd ] && [ "$(identity "$p" "$name" "$launch")" = "$start" ]; then
-        if connections=$(airplay_tcp "$p"); then
+    udp=
+    if { [ "$name" = airplayd ] || [ "$name" = "$client" ]; } && [ "$(identity "$p" "$name" "$launch")" = "$start" ]; then
+        if connections=$(socket_queues "$p" tcp); then
             tcp=tcp
             if [ -n "$connections" ]; then tcp="$tcp
 $connections"; fi
+        fi
+        if [ "$name" = "$client" ] && datagrams=$(socket_queues "$p" udp); then
+            udp=udp
+            if [ -n "$datagrams" ]; then udp="$udp
+$datagrams"; fi
         fi
     fi
     after=$(identity "$p" "$name" "$launch")
@@ -156,6 +181,7 @@ $connections"; fi
         echo "live $name $p $start"
         [ -z "$io" ] || printf '%s\n' "$io"
         [ -z "$tcp" ] || printf '%s\n' "$tcp"
+        [ -z "$udp" ] || printf '%s\n' "$udp"
     fi
 done
 [ "$(identity "$launch" launchd "$host")" = "$launch_start" ] &&
@@ -173,11 +199,13 @@ fi
 echo done
 "#;
 
-fn phone_script(stacks: bool, clock_stacks: bool) -> String {
-    SCRIPT
+fn phone_script(stacks: bool, clock_stacks: bool, client: Option<&str>) -> Result<String> {
+    let client = client.map(client_name).transpose().map_err(anyhow::Error::msg)?.unwrap_or_default();
+    Ok(SCRIPT
+        .replace("@CLIENT@", &client)
         .replace("@STAGE@", STAGE)
         .replace("@STACKS@", if stacks || clock_stacks { "1" } else { "0" })
-        .replace("@TARGET@", if clock_stacks { "clocksyncd" } else { "mediaplaybackd" })
+        .replace("@TARGET@", if clock_stacks { "clocksyncd" } else { "mediaplaybackd" }))
 }
 
 #[derive(Default)]
@@ -185,6 +213,7 @@ struct Sample<'a> {
     waits: BTreeMap<&'a str, u32>,
     io: BTreeMap<&'a str, i128>,
     tcp: Option<BTreeMap<u32, Tcp>>,
+    udp: Option<BTreeMap<u32, (u32, u32)>>,
 }
 
 struct Tcp {
@@ -197,7 +226,7 @@ struct Tcp {
     probes: u32,
 }
 
-fn report(data: &str) -> Result<String> {
+fn client_report(data: &str, client: Option<&str>) -> Result<String> {
     let mut lines = data.lines();
     let bad = || anyhow!("incomplete or invalid native media snapshot");
     let head: Vec<_> = lines.next().ok_or_else(bad)?.split_ascii_whitespace().collect();
@@ -227,7 +256,7 @@ fn report(data: &str) -> Result<String> {
                     "invalid wait count"
                 );
             }
-            [kind @ ("skip" | "live"), name, p, value] if DAEMONS.contains(name) => {
+            [kind @ ("skip" | "live"), name, p, value] if DAEMONS.contains(name) || client == Some(*name) => {
                 let pid = p.parse::<u32>().map_err(|_| bad())?;
                 let status = if *kind == "live" {
                     let tick = value.parse::<u64>().map_err(|_| bad())?;
@@ -251,8 +280,21 @@ fn report(data: &str) -> Result<String> {
             }
             ["tcp"] => {
                 let pid = current.ok_or_else(bad)?;
-                ensure!(matches!(rows.get(&pid), Some(("airplayd", _))), "unexpected TCP sample");
+                ensure!(rows[&pid].0 == "airplayd" || Some(rows[&pid].0) == client, "unexpected TCP sample");
                 ensure!(samples.entry(pid).or_default().tcp.replace(BTreeMap::new()).is_none(), "duplicate TCP sample");
+            }
+            ["udp"] => {
+                let pid = current.ok_or_else(bad)?;
+                ensure!(Some(rows[&pid].0) == client, "unexpected UDP sample");
+                ensure!(samples.entry(pid).or_default().udp.replace(BTreeMap::new()).is_none(), "duplicate UDP sample");
+            }
+            ["datagram", fd, queues] => {
+                let udp = samples.get_mut(&current.ok_or_else(bad)?).and_then(|s| s.udp.as_mut()).ok_or_else(bad)?;
+                let fd = fd.parse::<u32>().map_err(|_| bad())?;
+                let (tx, rx) = queues.split_once(':').ok_or_else(bad)?;
+                let q =
+                    (u32::from_str_radix(tx, 16).map_err(|_| bad())?, u32::from_str_radix(rx, 16).map_err(|_| bad())?);
+                ensure!(udp.insert(fd, q).is_none(), "duplicate UDP descriptor");
             }
             ["connection", fd, state, queues, timer, retrans, probes] => {
                 let tcp = samples.get_mut(&current.ok_or_else(bad)?).and_then(|s| s.tcp.as_mut()).ok_or_else(bad)?;
@@ -284,7 +326,7 @@ fn report(data: &str) -> Result<String> {
         }
     }
     ensure!(done && samples.keys().all(|p| rows.contains_key(p)), "incomplete media snapshot");
-    for daemon in DAEMONS {
+    for daemon in DAEMONS.into_iter().chain(client) {
         let mut found = false;
         for (&pid, (_, state)) in rows.iter().filter(|(_, (name, _))| *name == daemon) {
             found = true;
@@ -309,7 +351,16 @@ fn report(data: &str) -> Result<String> {
                         write!(out, " {key}={}", sample.io[key])?;
                     }
                 }
-                if daemon == "airplayd" {
+                if Some(daemon) == client {
+                    if let Some(udp) = &sample.udp {
+                        let (tx, rx) =
+                            udp.values().fold((0u64, 0u64), |(tx, rx), &(t, r)| (tx + u64::from(t), rx + u64::from(r)));
+                        write!(out, " udp={} udp_tx_bytes={tx} udp_rx_bytes={rx}", udp.len())?;
+                    } else {
+                        out += " udp=inaccessible";
+                    }
+                }
+                if daemon == "airplayd" || Some(daemon) == client {
                     if let Some(tcp) = &sample.tcp {
                         write!(out, " tcp={}", tcp.len())?;
                         for (fd, s) in tcp {
@@ -330,17 +381,18 @@ fn report(data: &str) -> Result<String> {
     Ok(out)
 }
 
-pub fn run(serial: Option<&str>, stacks: bool, clock_stacks: bool) -> Result<()> {
+pub fn run(serial: Option<&str>, stacks: bool, clock_stacks: bool, client: Option<&str>) -> Result<()> {
     let adb = Adb::connect(serial).map_err(|_| anyhow!("select one ready adb device with --serial"))?;
     adb.need_root().map_err(|_| anyhow!("media-waits requires root"))?;
-    let snapshot = adb.root(&phone_script(stacks, clock_stacks)).map_err(|_| anyhow!("media snapshot failed"))?;
+    let snapshot =
+        adb.root(&phone_script(stacks, clock_stacks, client)?).map_err(|_| anyhow!("media snapshot failed"))?;
     if !snapshot.ok() {
         if stacks || clock_stacks {
             bail!("media-waits needs a stable native session and one live target with the iKernel dump handler");
         }
         bail!("media-waits requires a stable, live native takeover with readable process identities");
     }
-    print!("{}", report(&snapshot.out)?);
+    print!("{}", client_report(&snapshot.out, client)?);
     Ok(())
 }
 
@@ -349,6 +401,24 @@ mod tests {
     use super::*;
 
     const SESSION: &str = "session 123456 10 900 20 1200\n";
+    fn report(data: &str) -> Result<String> {
+        client_report(data, None)
+    }
+
+    #[test]
+    fn app_stats_are_opt_in_and_scoped_to_the_live_client() {
+        let sample = format!("{SESSION}live Music 36 1400\ntcp\nudp\ndatagram 8 0A:01\ndatagram 9 00:0B\ndone\n");
+        assert!(report(&sample).is_err());
+        assert!(client_report(&sample, Some("YouTube")).is_err());
+        let out = client_report(&sample, Some("Music")).unwrap();
+        assert!(out.contains("udp=2 udp_tx_bytes=10 udp_rx_bytes=12 tcp=0"));
+        for bad in
+            ["udp\nudp", "udp\ndatagram 7 x:00", "datagram 1 00:00", "udp\ndatagram 1 0:0\ndatagram 1 0:0", "stacks 36"]
+        {
+            assert!(client_report(&format!("{SESSION}live Music 36 1400\n{bad}\ndone\n"), Some("Music")).is_err());
+        }
+        assert!(phone_script(false, false, Some("x';id")).is_err());
+    }
 
     #[test]
     fn refuses_incomplete_or_unrecognized_data_without_repeating_it() {
@@ -405,18 +475,19 @@ mod tests {
         fixture(31, "airplayd", 20, 1500, "ikernel");
         fixture(32, "mediaparserd", 1, 1300, "ikernel");
         fixture(33, "com.apple.WebKi", 20, 1450, "ikernel");
+        fixture(34, "YouTube", 20, 1560, "ikernel");
         fs::write(
             root.join("30/io"),
             "rchar: 12345\nwchar: 0\nsyscr: 10\nsyscw: 1\nread_bytes: 0\nwrite_bytes: 99\ncancelled_write_bytes: -3\nprivate: 123\n",
         )
         .unwrap();
-        let capture = |during: &str, stacks: bool, clock_stacks: bool| {
+        let capture_with = |during: &str, stacks: bool, clock_stacks: bool, client: Option<&str>| {
             let ps = format!(
                 r#"
 kill() {{ echo "$*" >> mock-signals; }}
 ps() {{
     case "$*" in
-      '-A -o PID=,PPID=') printf '%s\n' '10 1' '20 10' '30 20' '31 20' '32 1' '33 20' ;;
+      '-A -o PID=,PPID=') printf '%s\n' '10 1' '20 10' '30 20' '31 20' '32 1' '33 20' '34 20' ;;
       '-A -T -w -o PID=,TID=,S=,WCHAN=')
         {during}
         printf '%s\n' '30 30 S futex_wait_queue' '30 44 S do_futex' '30 45 S do_epoll_wait' \
@@ -428,9 +499,11 @@ ps() {{
 }}
 "#
             );
-            let script = phone_script(stacks, clock_stacks).replace(STAGE, "stage").replace("cd /proc", "cd .");
+            let script =
+                phone_script(stacks, clock_stacks, client).unwrap().replace(STAGE, "stage").replace("cd /proc", "cd .");
             Command::new("sh").current_dir(&root).args(["-c", &format!("{ps}{script}")]).output().unwrap()
         };
+        let capture = |during: &str, stacks: bool, clock_stacks: bool| capture_with(during, stacks, clock_stacks, None);
         let snapshot = |during: &str, stacks: bool| capture(during, stacks, false);
         let run = |during: &str| snapshot(during, false);
         let sample = run(":");
@@ -439,6 +512,7 @@ ps() {{
         assert!(data.starts_with(SESSION));
         assert!(!data.contains("private") && !data.contains("ffff") && !data.contains("WebKi"));
         let result = report(&data).unwrap();
+        assert!(!result.contains("YouTube"));
         assert!(result.contains("mediaplaybackd pid=30 start_ticks=1400 threads=8 disk=1 epoll=1 futex=2"));
         assert!(result.contains("other=1 running=1 sigsuspend=1 unknown=1"));
         assert!(result
@@ -449,6 +523,29 @@ ps() {{
         fs::create_dir(root.join("31/net")).unwrap();
         fs::create_dir(root.join("31/fd")).unwrap();
         let header = "  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n";
+        fs::create_dir(root.join("34/net")).unwrap();
+        fs::create_dir(root.join("34/fd")).unwrap();
+        for fd in ["8", "98"] {
+            symlink("socket:[834652]", root.join("34/fd").join(fd)).unwrap();
+        }
+        fs::write(
+            root.join("34/net/udp"),
+            format!(
+                "{header}\
+            0: 0100007F:BAAD 0200007F:CAFE 01 0000000B:0000000D 00:00000000 00000000 501 0 834652 1 private\n\
+            1: 0300007F:BEEF 0400007F:FACE 07 00000001:00000002 00:00000000 00000000 501 0 676767 1 private\n"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("34/net/udp6"), header).unwrap();
+        let app = capture_with(":", false, false, Some("YouTube"));
+        assert!(app.status.success());
+        let data = String::from_utf8(app.stdout).unwrap();
+        for hidden in ["private", "834652", "676767", "BAAD", "CAFE", "BEEF", "FACE", "0100007F"] {
+            assert!(!data.contains(hidden));
+        }
+        let output = client_report(&data, Some("YouTube")).unwrap();
+        assert!(output.contains("udp=1 udp_tx_bytes=11 udp_rx_bytes=13 tcp=inaccessible"));
         fs::write(
             root.join("31/net/tcp"),
             format!(

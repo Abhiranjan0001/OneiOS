@@ -210,6 +210,9 @@ pub enum Command {
     },
     /// One snapshot of native media daemons, their I/O counters and grouped thread waits
     MediaWaits {
+        /// Include one guest media client by its exact process name, with private TCP and UDP queue counters
+        #[arg(long, value_name = "NAME", value_parser = media_wait::client_name)]
+        client: Option<String>,
         /// Also request mediaplaybackd guest stacks in the private xnuhost log
         #[arg(long)]
         stacks: bool,
@@ -936,7 +939,9 @@ pub fn main(cli: Cli) -> i32 {
         Command::Qrtr { sensors, binary, save } => {
             Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save))
         }
-        Command::MediaWaits { stacks, clock_stacks } => media_wait::run(serial, stacks, clock_stacks),
+        Command::MediaWaits { stacks, clock_stacks, client } => {
+            media_wait::run(serial, stacks, clock_stacks, client.as_deref())
+        }
         Command::MediaSample => media_sample::run(serial),
         Command::Procs { seconds, top, threads: Some(pid), sample, .. } => {
             Adb::connect(serial).and_then(|adb| procs::threads(&adb, pid, seconds, top, sample))
@@ -1237,9 +1242,13 @@ mod cli_tests {
     #[test]
     fn media_waits_is_one_snapshot_without_raw_output() {
         let cli = TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "media-waits"]).unwrap();
-        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: false, clock_stacks: false }));
+        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: false, clock_stacks: false, client: None }));
         let cli = TestPhoneCli::try_parse_from(["phone", "media-waits", "--stacks"]).unwrap();
-        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: true, clock_stacks: false }));
+        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: true, clock_stacks: false, client: None }));
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--client", "YouTube"]).is_ok());
+        for invalid in ["", "mediaplaybackd", "com.apple.WebKi", "too-long-for-comm", "a b", "a;id", "*", "a/b", "a'"] {
+            assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--client", invalid]).is_err());
+        }
         assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--clock-stacks"]).is_ok());
         assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--stacks", "--clock-stacks"]).is_err());
         assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--raw"]).is_err());
