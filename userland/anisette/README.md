@@ -24,10 +24,17 @@ the connect budget. The S25 sign-in result remains unverified.
 | `anisetted_http.h` | MIT | `anisetted/anisetted_http.h`, adapted |
 | `auth_native.h` | MIT | Native account request matching from the same header |
 | `fpdec.c`, `fpdec.h` | MPL-2.0 | `anisetted/fpdec.c` / `.h` (offline FairPlay decryptor) |
-| `apple-auth-store-v1-md.patch` | (applies to apple-auth, MIT) | kept verbatim; applied to the pinned apple-auth checkout at build time |
+| `AppleAuthStore/` | MPL-2.0 repo, `redwood_fp_enroll*` GPL-3.0-or-later (submodule) | `UniXNU/AppleAuthStore` PR [#12](https://github.com/UniXNU/AppleAuthStore/pull/12) at `39ff0b8` (`Allenwdk/AppleAuthStore`, ref `pr/zero-vm-icloud-appstore-apns`): `anisetted/redwood_fp_enroll.{h,cpp}`, `anisetted/redwood_fp_enroll_assets.h` (from GIT-LINCC/nx789j-hakios-ios26; protocol tables from hyperion-cs/appleseum, Apache-2.0) and `anisetted/apple-auth-store-v1-md.patch` — zero-VM FairPlay machine authorization (`kbsync` + `commerce/machine/authorize` + keybag -> 16-byte `.cred` credentials) and per-DSID Store provisioning |
 | `com.oneios.anisetted.plist` | MIT | `anisetted/org.unixnu.anisetted.plist`, adapted |
 | `entitlements.plist` | MIT | `anisetted/entitlements.plist` |
-| `tests/test_anisetted_http.c`, `tests/test_fpdec_crypto.c` | MIT | `tests/`, adapted |
+| `tests/test_anisetted_http.c`, `tests/test_fpdec_crypto.c`, `tests/test_fp_enroll.cpp`, `tests/kb_vecs.h` | MIT / GPL-3.0-or-later (test) | `tests/`, adapted; `test_fp_enroll.cpp` from AppleAuthStore PR #12's `test_fp_enroll_host.py` |
+
+`AppleAuthStore/` is the git submodule `userland/anisette/AppleAuthStore`
+(`git submodule update --init userland/anisette/AppleAuthStore`).
+`oneios_anisetted.mm` includes `redwood_fp_enroll.h` from
+`AppleAuthStore/anisetted/`, and `oneios-tool build guest anisette` compiles
+`AppleAuthStore/anisetted/redwood_fp_enroll.cpp` and applies
+`AppleAuthStore/anisetted/apple-auth-store-v1-md.patch` to apple-auth v0.1.6.
 
 Each vendored C/C++ source keeps its SPDX header and carries a
 `// Vendored from UniXNU/AppleAuthStore@ceacc01 (MPL-2.0); adapted for OneiOS.`
@@ -47,6 +54,14 @@ still overriding.
 
 ## Network contract (loopback only, `127.0.0.1:6969`)
 
+- `GET /login_code` → `{code, counter, ttl, adi_platform}`: the 6-digit trusted-device code
+  derived clean-room from the provider's GSA `otp16 || mid60` (`SHA-1` low 64 bits `% 1000000`);
+  the compat shim's `AKAppleIDCodeGenerator generateLoginCode:` hook returns it as a number.
+- ADI platform: `apple-auth` v0.1.6 provisions a GrandSlam profile for the iPhone platform
+  (`ProfilePlatform::iphone`, client info `<iPhone18,2> <iPhone OS;27.0.1;24A446> ...`) by default,
+  or the Mac platform when `/private/var/oneios/adi_platform.txt` says `mac`; `GET /reprovision?platform=iphone|mac`
+  (or `platform=ios`) overrides it for that reset. `profile.bin`/`store_profile.bin` use the shared
+  `apple-auth-store-v1-md.patch` (v0.1.6: per-DSID Store provisioning and the platform fix).
 - `GET /`, `GET /v1/headers`, `GET /anisette` → Type 1 GrandSlam Anisette JSON
   (`X-Apple-I-MD`, `-MD-M`, `-MD-RINFO`, `-MD-LU`, `-SRL-NO`, `-Client-Time`,
   `-TimeZone`, `X-Apple-Locale`, `X-Mme-Device-Id`).
@@ -54,6 +69,22 @@ still overriding.
 - `POST /reprovision`, `POST /store/erase`, `GET /health`.
 - `GET|POST /v1/fairplay/{setup,status,decrypt,scan,import}` → `fpdec`
   (gated by `oneios-fpdec`).
+- `POST /v1/fairplay/auto_enroll` → zero-VM FairPlay machine authorization
+  (`redwood_fp_enroll`): body `{dsid, x_token, pod?, storefront?, force?}`; it
+  derives the type-2 Store `kbsync` packet with the daemon's persisted store
+  GUID, posts `commerce/machine/authorize` with the daemon's GSA/AMD headers,
+  unwraps the keybag + SC Info.sidb and writes 16-byte
+  `/private/var/oneios/fairplay/<user>_<key>.cred` files (0600), then runs a
+  `fpdec` scan. `409` when the account's 5-computer limit was reached,
+  `429` while in the 60 s cooldown, `200` with `{status:"already_enrolled"}`
+  when a credential already exists (unless `force:true`). State is in
+  `<adi state dir>/fp_enroll_state.json`.
+- `GET /v1/fairplay/enroll_status` → enrollment state (credentials, selectors,
+  last DSID/status/error; the store GUID is shown only as its first 6 hex).
+
+`oneios-fairplayd` mirrors `/private/var/oneios/fairplay/*.cred` into its own
+`credentials/<sha256>.bin` layout, so an auto-enrolled credential works with
+the offline IPA decrypt and install hooks without a Mac export.
 
 The daemon binds `INADDR_LOOPBACK` only.
 
@@ -63,10 +94,11 @@ The daemon binds `INADDR_LOOPBACK` only.
 pinned arm64e iOS target:
 
 1. MbedTLS 3.6.2 → `libmbedcrypto.a` (cmake);
-2. the pinned `apple-auth` v0.1.3 (`98c862f`, `get-references.sh apple-auth`,
-   `docs/references.md`), with `apple-auth-store-v1-md.patch` applied, →
+2. the pinned `apple-auth` v0.1.6 (`e8d4002`, `get-references.sh apple-auth` /
+   `out/` cache, `docs/references.md`), with `apple-auth-store-v1-md.patch` applied, →
    `libapple_auth_adi.a`;
-3. `fpdec.c` (`-DUNIXNU_FPDEC_LIBRARY_ONLY`);
+3. `fpdec.c` (`-DUNIXNU_FPDEC_LIBRARY_ONLY`) and
+   `AppleAuthStore/anisetted/redwood_fp_enroll.cpp` (MbedTLS 3.6.2 AES/MD5/SHA-1 only);
 4. `oneios_anisetted.mm`, linked against the two static libs + Foundation +
    Security,
 
@@ -91,7 +123,11 @@ userland/anisette/tests/host-test.sh
 ```
 
 Compiles and runs the two pure-C unit tests with `-Wall -Wextra -Werror`
-(ASan+UBSan by default; `ANISETTE_SAN=` to disable). `test_fpdec_crypto` also
+(ASan+UBSan by default; `ANISETTE_SAN=` to disable), then `test_fp_enroll.cpp`
+(the AppleAuthStore PR #12 vectors: 32 kbsync golden vectors, keybag seed and
+decrypt vectors, synthetic keybag/SIDB round-trip) when MbedTLS 3.6.2 headers
+are found (`MBEDTLS_DIR` or `/tmp/mbedtls-3.6.2`), and
+`userland/fairplay/tests/host-test.sh`. `test_fpdec_crypto` also
 runs byte-exact parity assertions against the in-kernel FairPlay pager core
 (Stream D, `kernel/patches/oneios-hosted/fairplay/`) when that header is present
 or symlinked next to the test as `FairPlayPagerCore.h`; otherwise the parity

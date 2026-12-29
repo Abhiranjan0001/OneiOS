@@ -181,6 +181,9 @@ fn dos_time(mtime: Option<SystemTime>) -> (u16, u16) {
 pub fn file_name_of(id: &str) -> String {
     match id {
         "session" | "xnuhost" => "xnuhost-session.log".to_owned(),
+        "guest-sapd" => "oneios-sapd.log".to_owned(),
+        "guest-anisette" => "oneios-anisetted.log".to_owned(),
+        "guest-fairplayd" => "oneios-fairplayd.log".to_owned(),
         gunyah if gunyah.starts_with("gunyah-") => format!("{gunyah}.log"),
         other => {
             let rel = rel_path_of(other).unwrap_or_else(|_| other.to_owned());
@@ -208,10 +211,26 @@ fn gunyah_ids(stage: &str) -> Vec<String> {
     GUNYAH_FILES.iter().filter(|_| ran).map(|f| f.0.to_owned()).collect()
 }
 
+/// Guest daemon logs under `ikernel-root/private/var/tmp/`, when a staged root holds them.
+const GUEST_DAEMON_FILES: [(&str, &str); 3] = [
+    ("guest-sapd", "ikernel-root/private/var/tmp/oneios-sapd.log"),
+    ("guest-anisette", "ikernel-root/private/var/tmp/oneios-anisetted.log"),
+    ("guest-fairplayd", "ikernel-root/private/var/tmp/oneios-fairplayd.log"),
+];
+
+fn guest_daemon_ids(stage: &str) -> Vec<String> {
+    GUEST_DAEMON_FILES
+        .iter()
+        .filter(|(_, rel)| Path::new(stage).join(rel).is_file())
+        .map(|(id, _)| (*id).to_owned())
+        .collect()
+}
+
 fn default_ids(stage: &str, history: History) -> Vec<String> {
     let mut ids = vec!["xnuhost".to_owned()];
     if history == History::Latest {
         ids.extend(["ioslog", "switch", "return", "display", "watchdog", "usb"].map(str::to_owned));
+        ids.extend(guest_daemon_ids(stage));
         ids.extend(gunyah_ids(stage));
         return ids;
     }
@@ -239,6 +258,7 @@ fn default_ids(stage: &str, history: History) -> Vec<String> {
     updates.sort();
     ids.extend(updates);
     ids.extend(["ioslog", "switch", "return", "display", "watchdog", "usb"].map(str::to_owned));
+    ids.extend(guest_daemon_ids(stage));
     ids.extend(gunyah_ids(stage));
     ids
 }
@@ -261,7 +281,9 @@ pub fn stage_inputs_for_history(
     let mut missing = Vec::new();
     for id in &wanted {
         let lookup = if id == "session" { "xnuhost" } else { id.as_str() };
-        let rel = if lookup.starts_with("logs/update-")
+        let rel = if let Some((_, rel)) = GUEST_DAEMON_FILES.iter().find(|(name, _)| *name == lookup) {
+            (*rel).to_owned()
+        } else if lookup.starts_with("logs/update-")
             && lookup.ends_with(".log")
             && !lookup["logs/update-".len()..lookup.len() - 4].contains(['/', '\0'])
         {
@@ -1129,6 +1151,26 @@ mod tests {
             assert_eq!(names, ["gunyah-session.log", "gunyah-crosvm.log"], "{history:?}");
             assert!(missing.iter().any(|id| id == "gunyah-console"));
         }
+    }
+
+    #[test]
+    fn guest_daemon_logs_join_the_bundle_when_staged() {
+        let stage = Stage::new("guest-daemons");
+        let tmp = stage.root.join("stage/ikernel-root/private/var/tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("oneios-sapd.log"), "sapd started\n").unwrap();
+        std::fs::write(tmp.join("oneios-anisetted.log"), "anisetted ready\n").unwrap();
+        std::fs::write(tmp.join("oneios-fairplayd.log"), "fairplayd ready\n").unwrap();
+        let (inputs, missing) = stage_inputs(&stage.stage(), &[]).unwrap();
+        let names: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
+        for expected in ["oneios-sapd.log", "oneios-anisetted.log", "oneios-fairplayd.log"] {
+            assert!(names.contains(&expected), "{expected} missing from {names:?}");
+        }
+        assert_eq!(missing, ["ioslog", "return", "display", "watchdog", "usb"]);
+        // Without a staged root the guest ids stay out of the default set.
+        let plain = Stage::new("no-guest-daemons");
+        let (inputs, _) = stage_inputs(&plain.stage(), &[]).unwrap();
+        assert!(!inputs.iter().any(|i| i.name.starts_with("oneios-")));
     }
 
     #[test]

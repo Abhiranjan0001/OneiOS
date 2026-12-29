@@ -14,6 +14,8 @@ use rayon::prelude::*;
 mod anisette_build;
 #[path = "build_fairplay.rs"]
 mod fairplay_build;
+#[path = "build_fairplayd.rs"]
+mod fairplayd_build;
 #[path = "build_metal.rs"]
 mod metal_build;
 #[path = "build_nativemetal.rs"]
@@ -249,6 +251,8 @@ enum Action {
     Fairplay(fairplay_build::Options),
     /// Build the on-device Anisette/ADI provider oneios-anisetted (+ fpdec).
     Anisette(anisette_build::Options),
+    /// Build the on-device offline FairPlay decrypt daemon oneios-fairplayd.
+    Fairplayd(fairplayd_build::Options),
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
@@ -294,6 +298,10 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         anisette_build::build(root, options)?;
         return Ok(());
     }
+    if let Action::Fairplayd(options) = &action {
+        fairplayd_build::build(root, options)?;
+        return Ok(());
+    }
 
     let settings = match &action {
         Action::All(settings) => &settings.guest,
@@ -306,6 +314,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         | Action::Sapd(_)
         | Action::Fairplay(_)
         | Action::Anisette(_)
+        | Action::Fairplayd(_)
         | Action::Radeon { .. } => {
             unreachable!()
         }
@@ -389,11 +398,21 @@ fn execute(root: &Path, action: Action) -> Result<()> {
                     fs::set_permissions(&dst, fs::metadata(&anisetted)?.permissions())?;
                 }
             }
+            // The offline FairPlay daemon ships with the Anisette provider (both are Apple ID / FairPlay
+            // default components); build it into out/fairplayd and copy beside oneios-anisetted.
+            let fairplayd = fairplayd_build::build(root, &fairplayd_build::Options::with_out(None))?;
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
+                let dst = sapd_dir.join(oneios_sapd::FAIRPLAYD_DAEMON);
+                if dst != fairplayd {
+                    fs::copy(&fairplayd, &dst)?;
+                    fs::set_permissions(&dst, fs::metadata(&fairplayd)?.permissions())?;
+                }
+            }
         }
         if !options.no_compat {
             let dest = out.join("compat");
-            if let Some(sapd_dir) = sapd_dir {
-                fs::create_dir_all(&dest)?;
+            fs::create_dir_all(&dest)?;
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
                 for name in
                     oneios_ios::addon::COMPAT_DYLIBS.into_iter().chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB])
                 {
@@ -404,6 +423,35 @@ fn execute(root: &Path, action: Action) -> Result<()> {
                 }
             } else {
                 sapd_build::build_compat(root, Some(dest.clone()))?;
+            }
+            // The two Apple ID / FairPlay daemons belong in the compat directory with the shims, so an
+            // addon assembled from out/compat carries them even when sapd itself is omitted.
+            if !options.no_anisette {
+                let anisette =
+                    options.anisette_out.clone().unwrap_or_else(|| root.join("out/anisette/oneios-anisetted"));
+                let fairplayd = root.join("out/fairplayd/oneios-fairplayd");
+                for (name, src) in
+                    [(oneios_sapd::ANISETTE_DAEMON, anisette), (oneios_sapd::FAIRPLAYD_DAEMON, fairplayd)]
+                {
+                    if src.is_file() {
+                        let dst = dest.join(name);
+                        if dst != src {
+                            fs::copy(&src, &dst)?;
+                            fs::set_permissions(&dst, fs::metadata(&src)?.permissions())?;
+                        }
+                    }
+                }
+            }
+            // The SAPD kit dir (out/sapd) carries the daemons too.
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
+                for name in [oneios_sapd::ANISETTE_DAEMON, oneios_sapd::FAIRPLAYD_DAEMON] {
+                    let src = dest.join(name);
+                    let dst = sapd_dir.join(name);
+                    if src.is_file() && dst != src {
+                        fs::copy(&src, &dst)?;
+                        fs::set_permissions(&dst, fs::metadata(&src)?.permissions())?;
+                    }
+                }
             }
             compat_dir = Some(dest);
         }

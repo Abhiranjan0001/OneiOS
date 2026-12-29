@@ -1084,6 +1084,181 @@ fuxi_ani_dns_should_try_public_fallback(size_t sys_good_count, bool has_fake_ip,
 	return (sys_good_count == 0u) || sys_connect_failed;
 }
 
+/* ============================================================================
+ * apple-auth v0.1.6 ADI platform selection + clean-room self-2FA code derivation
+ * (ported from GIT-LINCC/nx789j-hakios-ios26 redwood_anisetted.mm)
+ * ============================================================================ */
+#define FUXI_ANI_PLATFORM_PATH        "/private/var/oneios/adi_platform.txt"
+#define FUXI_ANI_PLATFORM_MAX_BYTES   64LL
+#define FUXI_ANI_PROV_CLIENT_INFO_MAC "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define FUXI_ANI_PROV_CLIENT_INFO_IOS "<iPhone18,2> <iPhone OS;27.0.1;24A446> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+
+typedef enum {
+    FUXI_ANI_PLAT_MAC    = 1,
+    FUXI_ANI_PLAT_IPHONE = 3,
+} fuxi_ani_platform_t;
+
+static inline bool
+fuxi_ani_eq_ci(const char *s, size_t slen, const char *lit)
+{
+    size_t llen = strlen(lit);
+    if (slen != llen) return false;
+    for (size_t i = 0u; i < llen; i++) {
+        if (fuxi_ani_ascii_tolower((unsigned char)s[i]) !=
+            fuxi_ani_ascii_tolower((unsigned char)lit[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline fuxi_ani_platform_t
+fuxi_ani_parse_platform_flag(const char *raw, size_t len)
+{
+    if (raw == NULL || len == 0u) {
+        return FUXI_ANI_PLAT_IPHONE;
+    }
+    size_t s = 0u;
+    while (s < len && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) {
+        s++;
+    }
+    if (s >= len || raw[s] == '#') {
+        return FUXI_ANI_PLAT_IPHONE;
+    }
+    size_t e = s;
+    while (e < len && raw[e] != '\r' && raw[e] != '\n' && raw[e] != ' ' && raw[e] != '\t') {
+        e++;
+    }
+    size_t tlen = e - s;
+    if (fuxi_ani_eq_ci(raw + s, tlen, "mac") || fuxi_ani_eq_ci(raw + s, tlen, "macos")) {
+        return FUXI_ANI_PLAT_MAC;
+    }
+    if (fuxi_ani_eq_ci(raw + s, tlen, "iphone") || fuxi_ani_eq_ci(raw + s, tlen, "ios")) {
+        return FUXI_ANI_PLAT_IPHONE;
+    }
+    return FUXI_ANI_PLAT_IPHONE;
+}
+
+static inline const char *
+fuxi_ani_client_info_for_platform(fuxi_ani_platform_t plat)
+{
+    return (plat == FUXI_ANI_PLAT_IPHONE) ? FUXI_ANI_PROV_CLIENT_INFO_IOS : FUXI_ANI_PROV_CLIENT_INFO_MAC;
+}
+
+static inline const char *
+fuxi_ani_platform_name(fuxi_ani_platform_t plat)
+{
+    return (plat == FUXI_ANI_PLAT_IPHONE) ? "iphone" : "mac";
+}
+
+static inline bool
+fuxi_ani_serial_is_valid(const char *s, size_t len)
+{
+    if (s == NULL || len < 8u || len > 32u) {
+        return false;
+    }
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static inline uint32_t
+fuxi_ani_rotl32(uint32_t x, unsigned n)
+{
+    return (n == 0u || n >= 32u) ? x : ((x << n) | (x >> (32u - n)));
+}
+
+static inline void
+fuxi_ani_sha1_compress(uint32_t h[5], const uint8_t block[64])
+{
+    uint32_t w[80];
+    for (size_t i = 0u; i < 16u; i++) {
+        w[i] = ((uint32_t)block[i * 4u] << 24) |
+               ((uint32_t)block[i * 4u + 1u] << 16) |
+               ((uint32_t)block[i * 4u + 2u] << 8) |
+               ((uint32_t)block[i * 4u + 3u]);
+    }
+    for (size_t i = 16u; i < 80u; i++) {
+        w[i] = fuxi_ani_rotl32(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (size_t i = 0u; i < 80u; i++) {
+        uint32_t f, k;
+        if (i < 20u) {
+            f = (b & c) | ((~b) & d);
+            k = 0x5A827999u;
+        } else if (i < 40u) {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1u;
+        } else if (i < 60u) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDCu;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6u;
+        }
+        uint32_t tmp = fuxi_ani_rotl32(a, 5u) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = fuxi_ani_rotl32(b, 30u);
+        b = a;
+        a = tmp;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+    volatile uint32_t *vw = w;
+    for (size_t i = 0u; i < 80u; i++) vw[i] = 0u;
+}
+
+/*
+ * Clean-room ADIGenerateOTPCode:
+ *   digest = SHA-1(otp16 || mid60) (76-byte input)
+ *   code   = be64(digest[0..7]) % 1000000
+ */
+static inline bool
+fuxi_ani_derive_login_code(const uint8_t otp16[16], const uint8_t mid60[60], uint32_t *out_code)
+{
+    if (otp16 == NULL || mid60 == NULL || out_code == NULL) {
+        return false;
+    }
+    uint8_t blk0[64];
+    uint8_t blk1[64];
+    memcpy(blk0, otp16, 16u);
+    memcpy(blk0 + 16u, mid60, 48u);
+    memset(blk1, 0, sizeof(blk1));
+    memcpy(blk1, mid60 + 48u, 12u);
+    blk1[12] = 0x80u;
+    blk1[62] = 0x02u;
+    blk1[63] = 0x60u;
+
+    uint32_t h[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+    fuxi_ani_sha1_compress(h, blk0);
+    fuxi_ani_sha1_compress(h, blk1);
+    uint64_t v = ((uint64_t)h[0] << 32) | (uint64_t)h[1];
+    *out_code = (uint32_t)(v % 1000000ULL);
+
+    volatile uint8_t *v0 = blk0;
+    volatile uint8_t *v1 = blk1;
+    volatile uint32_t *vh = h;
+    for (size_t i = 0u; i < 64u; i++) { v0[i] = 0u; v1[i] = 0u; }
+    for (size_t i = 0u; i < 5u; i++) vh[i] = 0u;
+    return true;
+}
+
+static inline uint32_t
+fuxi_ani_login_code_ttl_sec(int64_t unix_sec)
+{
+    int64_t s = (unix_sec >= 0LL) ? unix_sec : 0LL;
+    return (uint32_t)(30LL - (s % 30LL));
+}
+
 #ifdef __cplusplus
 }
 #endif

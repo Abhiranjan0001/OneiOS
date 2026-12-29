@@ -738,12 +738,15 @@ fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
         Path::new("out/sapd/lib/libhakios-mescal.dylib").to_path_buf(),
         Path::new("out/sapd/lib/libhakios-store.dylib").to_path_buf(),
         Path::new("out/sapd/lib/liboneios-fairplay.dylib").to_path_buf(),
+        Path::new("out/sapd/lib/liboneios-appleid.dylib").to_path_buf(),
         plan.profile.clone(),
     ];
     if !plan.options.no_anisette && !plan.options.no_sapd {
-        let anisetted = root.join("out/sapd").join(oneios_sapd::ANISETTE_DAEMON);
-        if anisetted.is_file() {
-            files.push(anisetted);
+        for daemon in [oneios_sapd::ANISETTE_DAEMON, oneios_sapd::FAIRPLAYD_DAEMON] {
+            let path = root.join("out/sapd").join(daemon);
+            if path.is_file() {
+                files.push(path);
+            }
         }
     }
     let mut hash = Sha256::new();

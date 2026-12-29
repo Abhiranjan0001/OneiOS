@@ -308,6 +308,9 @@ jobs:
       SETUP_QEMU: ${{ matrix.shard == 'runtime-arm64' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The iOSStore and AppleAuthStore submodules (FairPlay engine and enrollment tests)
+        if: matrix.shard == 'tools' || matrix.shard == 'kernel-and-scripts'
+        run: git submodule update --init userland/fairplay/iOSStore userland/anisette/AppleAuthStore
       - name: Cache the pinned NDK
         if: (matrix.pool == 'a' && needs.plan.outputs.shard_a_runner == 'ubuntu-24.04') || (matrix.pool == 'b' && needs.plan.outputs.shard_b_runner == 'ubuntu-24.04')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)

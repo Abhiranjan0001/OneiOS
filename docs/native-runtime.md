@@ -794,7 +794,9 @@ every ten seconds with `Unexpected aks_key_type 0`. CommCenter waited for `ident
 
 AppleKeyStore selector 43 carries every operation on a SEP reference key. iKernel answered it with success and an
 empty reply, so CryptoTokenKit got a key of type 0. There is no SEP here, so on the phone profiles iKernel now
-answers `kIOReturnUnsupported`. This supplies no hardware key and does not establish Apple Account sign-in.
+answers `kIOReturnUnsupported`; the hosted kernel's AppleKeyStoreState (`25b0619`) answers selector 43 with
+symmetric software reference keys keyed by its per-device software `deviceKey()`, with no SEP attestation and no
+asymmetric keys. This supplies no hardware key and does not establish Apple Account sign-in.
 
 The contributor reported on the SM-S918B with the v0.1.114-based branch: no `aks_key_type` abort in the first two
 minutes, and the Phone app drew its keypad. This backport has not been booted on a phone. The

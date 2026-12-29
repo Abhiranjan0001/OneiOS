@@ -23,6 +23,13 @@ const UNICORN_HOST_SHA: &str = "ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c
 const UNICORN_HOST_WHEEL_SHA: &str = "9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239";
 const UNICORN_WHEEL_URL: &str = "https://files.pythonhosted.org/packages/e7/df/ded5e3684c2d7600b30cc8a7530277b8cb36644a1a9d34cade7ebb45604c/unicorn-2.1.4-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl";
 const UNICORN_TAR_URL: &str = "https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz";
+/// The AOSKit x86-64 NAC slice `sapd assets fetch --flavor macos` stages into `sapd-home/fp-engines`.
+const NAC_ENGINE_FILES: [&str; 2] = ["AOSKit_x86_64.zlib", "AOSKit_x86_64"];
+
+/// The `sapd-home/fp-engines` directory under a sapd build output.
+fn fp_engines(out: &Path) -> PathBuf {
+    out.join("sapd-home/fp-engines")
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, ValueEnum)]
 pub enum Component {
@@ -38,7 +45,7 @@ pub enum Component {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum SapdFlavor {
-    /// macOS x86-64 CoreFP SAP engine + AOSKit NAC slice (default; runs end to end).
+    /// macOS x86-64 CoreFP SAP engine + AOSKit NAC slice + arm64 AppleAccount NAC engine (default).
     Macos,
     /// Also stage and verify the Android arm64-v8a CoreFP engines into fp-engines.
     Android,
@@ -366,15 +373,37 @@ impl<'a> SapdBuild<'a> {
     fn assets(&self, binary: &Path) -> Result<PathBuf> {
         job::step("sapd verified assets");
         let home = self.out.join("sapd-home");
-        checked(Command::new(binary).arg("assets").arg("fetch").arg(&home), "fetch and verify sapd Apple assets")?;
+        // --flavor macos fetches the four pinned CoreFP files AND the AOSKit x86-64
+        // NAC slice into sapd-home/fp-engines; without --flavor only the four are fetched.
+        android::fetch_macos(binary, &home)?;
         let cache = home.join("Library/Caches/ipatool/sap/apple-assets-v2");
         for name in ["CoreFP", "CommerceKit", "CommerceCore", "CoreFP.icxs"] {
             if !cache.join(name).is_file() {
                 return Err(format!("sapd-build: verified asset cache lacks {} ({})", name, cache.display()).into());
             }
         }
+        let engines = fp_engines(&self.out);
+        if !NAC_ENGINE_FILES.iter().any(|name| engines.join(name).is_file()) {
+            return Err(format!(
+                "sapd-build: verified asset cache lacks the AOSKit x86-64 NAC slice ({})",
+                engines.display()
+            )
+            .into());
+        }
         println!("sapd-build: verified assets: {}", cache.display());
+        println!("sapd-build: verified NAC engine: {}", engines.display());
         Ok(cache)
+    }
+
+    /// Fetch the arm64 `AppleAccount` NAC engine (macOS 27.0.1 26A434) beside AOSKit into
+    /// `sapd-home/fp-engines`; the kit's arm64 AppleAccount handshake prefers it over AOSKit.
+    fn apple_account(&self) -> Result<PathBuf> {
+        job::step("sapd arm64 AppleAccount NAC engine");
+        let engines = fp_engines(&self.out);
+        let opts = oneios_sapd::nac_fetch::Opts { out: engines.clone(), ipsw: None, key_cache: None };
+        let path = oneios_sapd::nac_fetch::fetch(&opts)?;
+        println!("sapd-build: verified arm64 NAC engine: {}", path.display());
+        Ok(path)
     }
 
     fn inject(&self, jobs: usize) -> Result<()> {
@@ -483,6 +512,7 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
         // The iOS-27 clean sign-in/sign-out hooks (GPL-3.0, ported from tiann/iauth) ship in the
         // same AppleID shim; they call thin bridges exported from OneiOSAppleID.mm.
         // OneiOSGsaIdentity.mm and OneiOSICloudSignIn.mm (MIT, from UniXNU/AppleAuthStore) use the same bridges.
+        // OneiOSFairPlayCompat.mm bridges Apple ID to the on-device oneios-fairplayd (:6968).
         extra_sources: &[
             "OneiOSSignInCompat.mm",
             "OneiOSGsaIdentity.mm",
@@ -491,6 +521,7 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
             "OneiOSStoreGuid.mm",
             "OneiOSStoreMachine.mm",
             "OneiOSStoreSignIn.mm",
+            "OneiOSFairPlayCompat.mm",
         ],
         dylib: "liboneios-appleid.dylib",
         identifier: "org.oneios.compat.appleid",
@@ -1248,13 +1279,13 @@ pub fn build(root: &Path, options: &Options) -> Result<PathBuf> {
         let jobs = lane_jobs(0);
         let binary = build.host_binary(selected.contains(&Component::Host), jobs)?;
         if selected.contains(&Component::Assets) {
+            // The signer is mandatory and both NAC engines are on by default: assets()
+            // fetches the CoreFP files plus the AOSKit x86-64 slice, and apple_account()
+            // fetches the arm64 AppleAccount engine beside it into fp-engines.
             build.assets(&binary)?;
-            // The signer is mandatory and its NAC engine is on by default, so the
-            // AOSKit slice is fetched beside the four CoreFP files (cache reused).
-            let home = build.out.join("sapd-home");
-            android::fetch_macos(&binary, &home)?;
+            build.apple_account()?;
             if matches!(options.flavor, SapdFlavor::Android) {
-                android::fetch_android(&home.join("fp-engines"), android::DEFAULT_APK_URL, &[])?;
+                android::fetch_android(&fp_engines(&build.out), android::DEFAULT_APK_URL, &[])?;
             }
         }
         Ok(selected.contains(&Component::Host).then_some(binary))
@@ -1417,6 +1448,20 @@ mod tests {
             inject_commit: "",
             compat: None,
         }
+    }
+
+    #[test]
+    fn nac_engines_share_the_sapd_home_fp_engines_directory() {
+        let out = Path::new("/tmp/sapd-out");
+        let engines = fp_engines(out);
+        assert_eq!(engines, out.join("sapd-home/fp-engines"));
+        for rel in [oneios_sapd::AOSKIT_REL, oneios_sapd::AOSKIT_ZLIB_REL, oneios_sapd::APPLE_ACCOUNT_REL] {
+            assert_eq!(out.join(rel).parent(), Some(engines.as_path()), "{rel}");
+        }
+        assert_eq!(oneios_sapd::AOSKIT_ZLIB_REL, "sapd-home/fp-engines/AOSKit_x86_64.zlib");
+        assert_eq!(oneios_sapd::APPLE_ACCOUNT_REL, "sapd-home/fp-engines/AppleAccount_26A434");
+        assert!(NAC_ENGINE_FILES.contains(&"AOSKit_x86_64.zlib"));
+        assert!(COMPAT_SPECS[0].extra_sources.contains(&"OneiOSFairPlayCompat.mm"));
     }
 
     #[test]

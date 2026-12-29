@@ -20,14 +20,27 @@ TREE=$UNIXNU_OUT_DIR/oneios/$OS_PROFILE/${CONFIG_NAME%_defconfig}/tree
 stage_sources() {
   "$ROOT/kernel/fetch.sh"
   # The kernel needs three of UniXNU's submodules. Its driver would check out all of them on every run (and stops when a
-  # submodule commit is not on its server yet, as AppleKeyStoreState's at this pin); kernel/patches/unixnu/0001 lets us
-  # keep the ones checked out here.
+  # submodule commit is not on its server yet, as AppleKeyStoreState's recorded commit is older than AKS_COMMIT);
+  # kernel/patches/unixnu/0001 lets us keep the ones checked out here, and the AppleKeyStoreState pin is fetched below.
   git -C "$UNIXNU" submodule --quiet update --init --force -- drivers/ArmCpu drivers/ArmDTPlatform kits/XnuPrelink
   # The hosted kernel's software AES archive (kernel/patches/oneios-hosted/aes) compiles NativeAES from this one.
   git -C "$UNIXNU" submodule --quiet update --init --force -- drivers/SoftwareAES
   # The hosted kernel's key store archive (kernel/patches/oneios-hosted/keystore) compiles NativeKeyStoreEvents.cpp
-  # from this one (its pinned commit is on its server now: fetched by hash on 2026-11-11).
+  # and its six headers from this one at AKS_COMMIT (kernel/pins.sh), newer than Droid-VM-UniXNU's recorded submodule
+  # commit: fetch the pin by hash into the submodule checkout when its HEAD differs, then verify HEAD is the pin.
   git -C "$UNIXNU" submodule --quiet update --init --force -- drivers/AppleKeyStoreState
+  local aks=$UNIXNU/drivers/AppleKeyStoreState
+  if [ "$(git -C "$aks" rev-parse HEAD)" != "$AKS_COMMIT" ]; then
+    git -C "$aks" fetch -q --depth 1 origin "$AKS_COMMIT" || {
+      echo "stage: drivers/AppleKeyStoreState could not fetch $AKS_COMMIT from https://github.com/UniXNU/AppleKeyStoreState.git" >&2
+      return 1
+    }
+    git -C "$aks" checkout -q --detach FETCH_HEAD || return 1
+  fi
+  [ "$(git -C "$aks" rev-parse HEAD)" = "$AKS_COMMIT" ] || {
+    echo "stage: drivers/AppleKeyStoreState is at $(git -C "$aks" rev-parse HEAD), the pin is $AKS_COMMIT" >&2
+    return 1
+  }
   export UNIXNU_SUBMODULES=keep
   local sm
   for sm in drivers/ArmCpu drivers/ArmDTPlatform kits/XnuPrelink; do

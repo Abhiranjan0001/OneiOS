@@ -8,6 +8,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -22,6 +23,8 @@ enum OneiOSAppleIDRole {
     kOneiOSAppleIDRoleBagShim = 1u << 1,
     kOneiOSAppleIDRoleFairPlay = 1u << 2,
     kOneiOSAppleIDRoleStore = 1u << 3,
+    /* installd verifies decrypted Mach-O code signatures (OneiOSFairPlayCompat.mm). */
+    kOneiOSAppleIDRoleInstall = 1u << 4,
 };
 
 enum OneiOSKeychainDowngradeAction {
@@ -52,6 +55,10 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
     if (!strcmp(progname, "appstored") || !strcmp(progname, "itunesstored") || !strcmp(progname, "AppStore") ||
         !strcmp(progname, "amsaccountsd"))
         return kOneiOSAppleIDRoleBagShim | kOneiOSAppleIDRoleFairPlay | kOneiOSAppleIDRoleStore;
+    // installd gets only the offline FairPlay signature-verification fallback for binaries just
+    // decrypted by oneios-fairplayd. It is class-gated on MICodeSigningVerifier.
+    if (!strcmp(progname, "installd"))
+        return kOneiOSAppleIDRoleInstall;
     return kOneiOSAppleIDRoleNone;
 }
 
@@ -447,6 +454,240 @@ static inline int oneios_store_should_auto_download_stdq_c(int is_iap, int statu
     if (is_iap || !status_is_zero || has_dialog || has_failure_type || has_valid_song_list)
         return 0;
     return pricing_parameters == NULL || pricing_parameters[0] == '\0' || strcmp(pricing_parameters, "STDQ") == 0;
+}
+
+/* --- Offline FairPlay daemon (oneios-fairplayd on 127.0.0.1:6968) helpers ---
+ * The daemon HTTP API and URL/credential policy are shared by the GPL install hooks
+ * (OneiOSFairPlayCompat.mm) and the host tests. */
+
+#define ONEIOS_FAIRPLAY_PORT 6968
+#define ONEIOS_FAIRPLAY_STATUS_PATH "/v1/fairplay/status"
+#define ONEIOS_FAIRPLAY_ASSET_PATH "/v1/fairplay/asset"
+#define ONEIOS_FAIRPLAY_ASSET_STATUS_PATH "/v1/fairplay/asset/status"
+#define ONEIOS_FAIRPLAY_ASSET_REMOVE_PATH "/v1/fairplay/asset/remove"
+#define ONEIOS_FAIRPLAY_VERIFIED_PATH "/v1/fairplay/verified"
+#define ONEIOS_FAIRPLAY_SINF_CACHE_DIR "/private/var/tmp"
+
+/* Loopback hosts the daemon-served package URLs use (iauth: 127.0.0.1, localhost, ::1). */
+static inline int oneios_fairplay_is_loopback_host_c(const char *host)
+{
+    if (!host)
+        return 0;
+    return !strcasecmp(host, "127.0.0.1") || !strcasecmp(host, "localhost") || !strcasecmp(host, "::1") ||
+           !strcasecmp(host, "[::1]");
+}
+
+/* Strict suffix match on an Apple Store/CDN host (same list as oneios-fairplayd's
+ * is_apple_cdn_host: *.apple.com, *.mzstatic.com, *.cdn-apple.com). The bare domain does not count. */
+static inline int oneios_fairplay_is_cdn_host_c(const char *host)
+{
+    static const char *const kSuffixes[] = {".apple.com", ".mzstatic.com", ".cdn-apple.com"};
+    if (!host)
+        return 0;
+    for (size_t i = 0; i < sizeof(kSuffixes) / sizeof(kSuffixes[0]); ++i) {
+        const size_t suffixLen = strlen(kSuffixes[i]);
+        const size_t hostLen = strlen(host);
+        if (hostLen > suffixLen && !strcasecmp(host + hostLen - suffixLen, kSuffixes[i]))
+            return 1;
+    }
+    return 0;
+}
+
+/* The appstored hook only hands HTTPS Store/CDN package URLs to the daemon, never its own
+ * loopback asset URLs. */
+static inline int oneios_fairplay_source_url_eligible_c(const char *scheme, const char *host)
+{
+    return scheme && host && !strcasecmp(scheme, "https") && !oneios_fairplay_is_loopback_host_c(host) &&
+           oneios_fairplay_is_cdn_host_c(host);
+}
+
+/* A daemon asset id is a short path/query token; never let a slash or query delimiter through. */
+static inline int oneios_fairplay_asset_id_valid_c(const char *id)
+{
+    if (!id || id[0] == '\0')
+        return 0;
+    for (size_t i = 0; id[i]; ++i) {
+        if (i >= 128)
+            return 0;
+        const char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+              c == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+static inline int oneios_fairplay_asset_url_c(char *out, size_t cap, const char *asset_id)
+{
+    if (!out || cap == 0 || !oneios_fairplay_asset_id_valid_c(asset_id))
+        return 0;
+    const int n = snprintf(out, cap, "http://127.0.0.1:%d/v1/fairplay/asset/%s", ONEIOS_FAIRPLAY_PORT, asset_id);
+    return n > 0 && (size_t)n < cap;
+}
+
+static inline int oneios_fairplay_asset_status_path_c(char *out, size_t cap, const char *asset_id)
+{
+    if (!out || cap == 0 || !oneios_fairplay_asset_id_valid_c(asset_id))
+        return 0;
+    const int n = snprintf(out, cap, "/v1/fairplay/asset/status?id=%s", asset_id);
+    return n > 0 && (size_t)n < cap;
+}
+
+static inline int oneios_fairplay_verified_path_c(char *out, size_t cap, const char *sha256_hex)
+{
+    if (!out || cap == 0 || !sha256_hex || strlen(sha256_hex) != 64)
+        return 0;
+    for (size_t i = 0; i < 64; ++i) {
+        const char c = sha256_hex[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    const int n = snprintf(out, cap, "/v1/fairplay/verified?sha256=%s", sha256_hex);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Content-Type the daemon's CSRF check requires: octet-stream for /v1/fairplay/import,
+ * application/json for every other mutating POST; GET needs none. */
+static inline const char *oneios_fairplay_request_content_type_c(const char *method, const char *path)
+{
+    if (!method || !path || strcasecmp(method, "POST") != 0)
+        return NULL;
+    if (!strcmp(path, "/v1/fairplay/import"))
+        return "application/octet-stream";
+    if (!strcmp(path, "/v1/fairplay/asset") || !strcmp(path, "/v1/fairplay/asset/remove") ||
+        !strcmp(path, "/v1/fairplay/erase"))
+        return "application/json";
+    return NULL;
+}
+
+/* New disk_usage after replacing a compressed download with the daemon-served IPA: max(old, need),
+ * where need is max(uncompressed, size + 50%), as iauth's dd_rewrite_package_asset computes it. */
+static inline unsigned long long oneios_fairplay_disk_usage_c(unsigned long long old_disk,
+                                                              unsigned long long file_size,
+                                                              unsigned long long uncompressed_size)
+{
+    unsigned long long need = 0;
+    if (file_size > 0) {
+        const unsigned long long half = file_size / 2ULL;
+        const unsigned long long est = file_size > ~0ULL - half ? ~0ULL : file_size + half;
+        need = uncompressed_size > est ? uncompressed_size : est;
+    }
+    return need > old_disk ? need : old_disk;
+}
+
+/* Keys for the per-process caches (sinf/sinfs/asset id by item and by bundle). */
+static inline int oneios_fairplay_cache_key_item_c(char *out, size_t cap, unsigned long long item_id)
+{
+    if (!out || cap == 0 || item_id == 0)
+        return 0;
+    const int n = snprintf(out, cap, "i:%llu", item_id);
+    return n > 0 && (size_t)n < cap;
+}
+
+static inline int oneios_fairplay_cache_key_bundle_c(char *out, size_t cap, const char *bundle_id)
+{
+    if (!out || cap == 0 || !bundle_id || bundle_id[0] == '\0')
+        return 0;
+    const int n = snprintf(out, cap, "b:%s", bundle_id);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* --- Zero-VM FairPlay auto-enrollment trigger (appstored side, UniXNU/AppleAuthStore PR #12) ---
+ * oneios-anisetted's /v1/fairplay/auto_enroll does the kbsync + commerce/machine/authorize +
+ * keybag -> 16-byte .cred enrollment itself. appstored asks for it once per DSID when no credential
+ * is armed yet and the store request carries an X-Token; this pure-C gate is the appstored decision. */
+static inline int oneios_fp_should_auto_enroll_c(int is_appstored, int loopback, int armed_marker_exists,
+                                                 unsigned long long dsid, int has_xtoken,
+                                                 unsigned long long latched_done_dsid,
+                                                 unsigned long long last_attempt_dsid, long long now_ms,
+                                                 long long last_attempt_ms)
+{
+    if (!is_appstored || !loopback || armed_marker_exists || dsid == 0ULL || !has_xtoken)
+        return 0;
+    if (latched_done_dsid == dsid)
+        return 0;
+    if (last_attempt_dsid == dsid && last_attempt_ms > 0LL && now_ms >= last_attempt_ms &&
+        (now_ms - last_attempt_ms) < 120000LL)
+        return 0;
+    return 1;
+}
+
+/* Build the /v1/fairplay/auto_enroll request JSON body (dsid, x_token, optional pod / storefront). */
+static inline int oneios_fp_auto_enroll_json_c(char *out, size_t cap, unsigned long long dsid, const char *x_token,
+                                               const char *pod, const char *storefront)
+{
+    if (!out || cap == 0 || dsid == 0ULL || !x_token || x_token[0] == '\0')
+        return 0;
+    int n = snprintf(out, cap, "{\"dsid\":%llu,\"x_token\":\"%s\"", dsid, x_token);
+    if (n <= 0 || (size_t)n >= cap)
+        return 0;
+    if (pod && pod[0] != '\0') {
+        int m = snprintf(out + n, cap - (size_t)n, ",\"pod\":\"%s\"", pod);
+        if (m <= 0 || (size_t)m >= cap - (size_t)n)
+            return 0;
+        n += m;
+    }
+    if (storefront && storefront[0] != '\0') {
+        int m = snprintf(out + n, cap - (size_t)n, ",\"storefront\":\"%s\"", storefront);
+        if (m <= 0 || (size_t)m >= cap - (size_t)n)
+            return 0;
+        n += m;
+    }
+    int c = snprintf(out + n, cap - (size_t)n, "}");
+    if (c <= 0 || (size_t)c >= cap - (size_t)n)
+        return 0;
+    return 1;
+}
+
+/* The armed marker oneios-anisetted/fpdec writes when a FairPlay credential is present. */
+#define ONEIOS_FP_ARMED_MARKER_PATH "/private/var/containers/Bundle/Application/.fpdec_armed"
+#define ONEIOS_FAIRPLAY_ANISETTE_PORT 6969
+
+/* Is the host a Store buy host (buy.itunes.apple.com or pNN-buy.itunes.apple.com)? */
+static inline int oneios_fp_is_buy_host_c(const char *host)
+{
+    if (!host || host[0] == '\0')
+        return 0;
+    if (!strcasecmp(host, "buy.itunes.apple.com"))
+        return 1;
+    const size_t hlen = strlen(host);
+    static const char suffix[] = "-buy.itunes.apple.com";
+    const size_t slen = sizeof(suffix) - 1u;
+    return hlen > slen && !strcasecmp(host + hlen - slen, suffix);
+}
+
+/* Extract the pod number (`p11-buy.itunes.apple.com` -> `11`, `buy.itunes.apple.com` -> `none`). */
+static inline int oneios_fairplay_enroll_pod_c(const char *host, char *out, size_t cap)
+{
+    if (out && cap > 0)
+        out[0] = '\0';
+    if (!host || !out || cap < 5 || !oneios_fp_is_buy_host_c(host))
+        return 0;
+    if (host[0] != 'p' && host[0] != 'P') {
+        if (cap < 5)
+            return 0;
+        memcpy(out, "none", 5);
+        return 1;
+    }
+    const char *p = host + 1;
+    size_t d = 0;
+    while (p[d] >= '0' && p[d] <= '9')
+        d++;
+    if (d == 0 || d >= cap)
+        return 0;
+    memcpy(out, p, d);
+    out[d] = '\0';
+    return 1;
+}
+
+/* Best-effort on-disk sinf cache for an item, to survive an appstored restart between download and
+ * install. The in-memory cache is authoritative while appstored runs. */
+static inline int oneios_fairplay_sinf_cache_path_c(char *out, size_t cap, unsigned long long item_id)
+{
+    if (!out || cap == 0 || item_id == 0)
+        return 0;
+    const int n = snprintf(out, cap, "%s/oneios-fairplay-sinf-%llu.bin", ONEIOS_FAIRPLAY_SINF_CACHE_DIR, item_id);
+    return n > 0 && (size_t)n < cap;
 }
 
 /* --- Objective-C method type encodings: "is this the ABI the hook was written for?" --- */

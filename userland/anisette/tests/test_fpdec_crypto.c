@@ -6,25 +6,27 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
+#include <stdint.h>
 #include <unistd.h>
 
 #include "../fpdec.h"
 
 // OneiOS: the in-kernel FairPlay pager (Stream D) lives under
-// kernel/patches/oneios-hosted/fairplay/. When its userspace-includable core
+// kernel/patches/oneios-hosted/fairplay-pager/. When its userspace-includable core
 // header is present we run the byte-exact parity assertions below; otherwise
 // (e.g. this stream built standalone before Stream D lands) the fpdec.c
 // assertions still run and the parity block compiles out. An integration
 // harness can also drop/symlink FairPlayPagerCore.h next to this test.
 #if defined(__has_include)
-#  if __has_include("../../../kernel/patches/oneios-hosted/fairplay/FairPlayPagerCore.h")
+#  if __has_include("../../../kernel/patches/oneios-hosted/fairplay-pager/FairPlayPagerCore.h")
 #    define ONEIOS_FP_PARITY 1
-#    define UNIXNU_FP_USERSPACE 1
-#    include "../../../kernel/patches/oneios-hosted/fairplay/FairPlayPagerCore.h"
+#    define ONEIOS_FP_USERSPACE 1
+#    include "../../../kernel/patches/oneios-hosted/fairplay-pager/FairPlayPagerCore.h"
 #  elif __has_include("FairPlayPagerCore.h")
 #    define ONEIOS_FP_PARITY 1
-#    define UNIXNU_FP_USERSPACE 1
+#    define ONEIOS_FP_USERSPACE 1
 #    include "FairPlayPagerCore.h"
 #  endif
 #endif
@@ -97,26 +99,75 @@ int main(void) {
     // core (Stream D): byte-exact AES-128-ECB, MD5, SHA-1, SHA-256 and per-page
     // key derivation must match, so the pager and the offline decryptor agree.
     uint8_t e2[16];
-    assert(unixnu_fp_aes128_ecb_encrypt(key, blk, e2) == UNIXNU_FP_OK);
+    assert(oneios_fp_aes128_ecb_encrypt(key, blk, e2) == ONEIOS_FP_OK);
     assert(memcmp(e1, e2, 16u) == 0);
 
     uint8_t h2_md5[16];
-    unixnu_fp_md5((const uint8_t *)"fairplay-parity", 15u, h2_md5);
+    oneios_fp_md5((const uint8_t *)"fairplay-parity", 15u, h2_md5);
     assert(memcmp(h1_md5, h2_md5, 16u) == 0);
 
     uint8_t h2_sha1[20];
-    unixnu_fp_sha1((const uint8_t *)"fairplay-parity", 15u, h2_sha1);
+    oneios_fp_sha1((const uint8_t *)"fairplay-parity", 15u, h2_sha1);
     assert(memcmp(h1_sha1, h2_sha1, 20u) == 0);
 
     uint8_t h2_sha256[32];
-    unixnu_fp_sha256((const uint8_t *)"fairplay-parity", 15u, h2_sha256);
+    oneios_fp_sha256((const uint8_t *)"fairplay-parity", 15u, h2_sha256);
     assert(memcmp(h1_sha256, h2_sha256, 32u) == 0);
 
     uint8_t pk_kern[16];
-    uint8_t work_rk[UNIXNU_FP_AES128_RK_BYTES];
-    unixnu_fp_aes128_expand_key(work16, work_rk);
-    assert(unixnu_fp_derive_page_key_rk(wrapped16, page_off, work_rk, pk_kern) == UNIXNU_FP_OK);
+    uint8_t work_rk[ONEIOS_FP_AES128_RK_BYTES];
+    oneios_fp_aes128_expand_key(work16, work_rk);
+    assert(oneios_fp_derive_page_key_rk(wrapped16, page_off, work_rk, pk_kern) == ONEIOS_FP_OK);
     assert(memcmp(pk_user, pk_kern, 16u) == 0);
+#endif
+
+    // 4b. Default kernel pager device path (kernel/patches/oneios-hosted/fairplay-pager/FairPlayPager.c)
+    {
+        const char *dev = RW_FPDEC_DEFAULT_KERNEL_DEV;
+        const char *want = "/dev/oneios_fp";
+        size_t dl = strlen(dev), wl = strlen(want);
+        assert(dl >= wl && strcmp(dev + dl - wl, want) == 0);
+    }
+#if ONEIOS_FP_PARITY
+    // Userspace ioctl ABI parity: fpdec.c's struct hakios_fp_reg_req layout must
+    // equal FairPlayPagerCore.h's struct oneios_fp_reg_req (96 bytes, same
+    // field offsets, magic and flag bits).
+    {
+        struct hakios_fp_reg_req_like {
+            uint32_t magic;
+            uint32_t version;
+            uint32_t flags;
+            uint32_t dev;
+            uint64_t ino;
+            uint64_t file_size;
+            uint64_t slice_offset;
+            uint32_t cpu_type;
+            uint32_t cpu_subtype;
+            uint32_t cryptoff;
+            uint32_t cryptsize;
+            uint32_t page_count;
+            uint32_t reserved0;
+            uint8_t work16[16];
+            uint64_t records_user_addr;
+            uint64_t records_bytes;
+        };
+        _Static_assert(sizeof(struct hakios_fp_reg_req_like) == sizeof(struct oneios_fp_reg_req),
+                       "hakios_fp_reg_req size differs from oneios_fp_reg_req");
+        _Static_assert(sizeof(struct hakios_fp_reg_req_like) == 96u, "reg_req must be 96 bytes");
+        _Static_assert(offsetof(struct hakios_fp_reg_req_like, magic) == offsetof(struct oneios_fp_reg_req, magic), "magic offset");
+        _Static_assert(offsetof(struct hakios_fp_reg_req_like, flags) == offsetof(struct oneios_fp_reg_req, flags), "flags offset");
+        _Static_assert(offsetof(struct hakios_fp_reg_req_like, ino) == offsetof(struct oneios_fp_reg_req, ino), "ino offset");
+        _Static_assert(offsetof(struct hakios_fp_reg_req_like, file_size) == offsetof(struct oneios_fp_reg_req, file_size), "file_size offset");
+        _Static_assert(offsetof(struct hakios_fp_reg_req_like, slice_offset) == offsetof(struct oneios_fp_reg_req, slice_offset), "slice_offset offset");
+        _Static_assert(offsetof(struct hakios_fp_reg_req_like, page_count) == offsetof(struct oneios_fp_reg_req, page_count), "page_count offset");
+        _Static_assert(offsetof(struct hakios_fp_reg_req_like, work16) == offsetof(struct oneios_fp_reg_req, work16), "work16 offset");
+        _Static_assert(offsetof(struct hakios_fp_reg_req_like, records_user_addr) == offsetof(struct oneios_fp_reg_req, records_user_addr), "records_user_addr offset");
+        _Static_assert(offsetof(struct hakios_fp_reg_req_like, records_bytes) == offsetof(struct oneios_fp_reg_req, records_bytes), "records_bytes offset");
+        assert(0x554E4650u == ONEIOS_FP_ABI_MAGIC);
+        assert(1u == ONEIOS_FP_ABI_VERSION);
+        assert(ONEIOS_FP_FLAG_NONE == 0u);
+        assert(ONEIOS_FP_FLAG_REPLACE == (1u << 0));
+    }
 #endif
 
     // 5. TeamID & entitlement XML extraction

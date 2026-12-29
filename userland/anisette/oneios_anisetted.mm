@@ -30,6 +30,10 @@
 #include <sys/event.h>
 #endif
 #include "fpdec.h"
+#ifndef ONEIOS_ANISETTED_NO_FP_ENROLL
+#include "redwood_fp_enroll.h"
+#define ONEIOS_FP_ENROLL 1
+#endif
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -57,6 +61,7 @@
 #include <unistd.h>
 
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -848,6 +853,7 @@ struct AnisetteState {
     apple_auth::HardwareId hw{};
     std::string device_id;
     std::string local_user_hash;
+    std::string serial_number;
     std::string store_guid;
     std::string routing_info = FUXI_ANI_DEFAULT_RINFO;
     std::unique_ptr<apple_auth::Profile> profile;
@@ -884,6 +890,36 @@ struct AnisetteState {
         }
     }
 
+    static fuxi_ani_platform_t configured_platform(void) {
+        int fd = open(FUXI_ANI_PLATFORM_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return FUXI_ANI_PLAT_IPHONE;
+        fuxi_ani_platform_t plat = FUXI_ANI_PLAT_IPHONE;
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
+            st.st_size >= 0 && st.st_size <= FUXI_ANI_PLATFORM_MAX_BYTES) {
+            char raw[FUXI_ANI_PLATFORM_MAX_BYTES + 1];
+            ssize_t n;
+            do { n = read(fd, raw, (size_t)FUXI_ANI_PLATFORM_MAX_BYTES); } while (n < 0 && errno == EINTR);
+            if (n > 0) { raw[n] = '\0'; plat = fuxi_ani_parse_platform_flag(raw, (size_t)n); }
+        }
+        close(fd);
+        return plat;
+    }
+
+    static fuxi_ani_platform_t platform_of_profile(const apple_auth::Profile &p) {
+        return (p.platform() == apple_auth::ProfilePlatform::iphone) ? FUXI_ANI_PLAT_IPHONE : FUXI_ANI_PLAT_MAC;
+    }
+
+    static std::string generate_synthetic_serial(void) {
+        static const char kAlpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        uint8_t rnd[10];
+        arc4random_buf(rnd, sizeof(rnd));
+        std::string s;
+        s.reserve(10u);
+        for (size_t i = 0u; i < sizeof(rnd); i++) s.push_back(kAlpha[rnd[i] & 31u]);
+        return s;
+    }
+
     void ensure_identity_locked(void) {
         if (device_id.empty() || local_user_hash.empty()) {
             arc4random_buf(hw.data(), hw.size());
@@ -892,6 +928,9 @@ struct AnisetteState {
             local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
             device_id = [[[NSUUID UUID] UUIDString] UTF8String];
             routing_info = FUXI_ANI_DEFAULT_RINFO;
+        }
+        if (!fuxi_ani_serial_is_valid(serial_number.c_str(), serial_number.size())) {
+            serial_number = generate_synthetic_serial();
         }
         if (store_guid.empty()) {
             uint8_t g_raw[6];
@@ -905,6 +944,7 @@ struct AnisetteState {
             @"hw_hex": safe_nsstr(bytes_to_hex(hw.data(), hw.size(), false).c_str(), @""),
             @"device_id": safe_nsstr(device_id.c_str(), @""),
             @"local_user_hash": safe_nsstr(local_user_hash.c_str(), @""),
+            @"serial_number": safe_nsstr(serial_number.c_str(), @""),
             @"store_guid": safe_nsstr(store_guid.c_str(), @""),
             @"rinfo": safe_nsstr(routing_info.c_str(), @FUXI_ANI_DEFAULT_RINFO),
         };
@@ -924,6 +964,7 @@ struct AnisetteState {
         NSString *hwHex = d[@"hw_hex"];
         NSString *devId = d[@"device_id"];
         NSString *lu = d[@"local_user_hash"];
+        NSString *sn = d[@"serial_number"];
         NSString *sg = d[@"store_guid"];
         NSString *ri = d[@"rinfo"];
         if (![hwHex isKindOfClass:[NSString class]] ||
@@ -936,6 +977,10 @@ struct AnisetteState {
         hw = parsed_hw;
         device_id = devId.UTF8String;
         local_user_hash = lu.UTF8String;
+        if ([sn isKindOfClass:[NSString class]] && sn.UTF8String != NULL &&
+            fuxi_ani_serial_is_valid(sn.UTF8String, strlen(sn.UTF8String))) {
+            serial_number = sn.UTF8String;
+        }
         if ([sg isKindOfClass:[NSString class]] && sg.length > 0) {
             store_guid = sg.UTF8String;
         }
@@ -949,8 +994,9 @@ struct AnisetteState {
                 auto p = apple_auth::Profile::import_file(
                     apple_auth::ByteView(pb.data(), pb.size()), hw, FUXI_ANI_PROFILE_NAME);
                 profile = std::make_unique<apple_auth::Profile>(std::move(p));
-                os_log_error(g_log, "oneios-anisetted: loaded persisted GSA profile (%zu B, rinfo=%{public}s, dev=%{public}s)",
-                             pb.size(), routing_info.c_str(), device_id.c_str());
+                fuxi_ani_platform_t loaded_plat = platform_of_profile(*profile);
+                os_log_error(g_log, "oneios-anisetted: loaded persisted GSA profile (%zu B, plat=%{public}s, rinfo=%{public}s, dev=%{public}s)",
+                             pb.size(), fuxi_ani_platform_name(loaded_plat), routing_info.c_str(), device_id.c_str());
             } catch (const std::exception &e) {
                 os_log_error(g_log, "oneios-anisetted: persisted GSA profile invalid (%{public}s), will re-provision", e.what());
                 profile.reset();
@@ -983,19 +1029,25 @@ struct AnisetteState {
                 os_log_error(g_log, "oneios-anisetted: served GSA OTP #%llu (mdLen=%zu mdmLen=%zu rinfo=%{public}s)",
                              (unsigned long long)gsa_hits, otp.size(), mid.size(), routing_info.c_str());
             }
-            NSDictionary *d = @{
+            fuxi_ani_platform_t active_plat = platform_of_profile(*profile);
+            const char *ci_str = fuxi_ani_client_info_for_platform(active_plat);
+            const char *aplat = fuxi_ani_platform_name(active_plat);
+            NSMutableDictionary *d = [@{
                 @"ok": @YES,
                 @"X-Apple-I-MD": safe_nsstr(otp.c_str(), @""),
                 @"X-Apple-I-MD-M": safe_nsstr(mid.c_str(), @""),
                 @"X-Apple-I-MD-RINFO": safe_nsstr(routing_info.c_str(), @FUXI_ANI_DEFAULT_RINFO),
                 @"X-Apple-I-MD-LU": safe_nsstr(local_user_hash.c_str(), @""),
-                @"X-Apple-I-SRL-NO": @"0",
+                @"X-Apple-I-SRL-NO": fuxi_ani_serial_is_valid(serial_number.c_str(), serial_number.size())
+                    ? safe_nsstr(serial_number.c_str(), @"0") : @"0",
                 @"X-Apple-I-Client-Time": safe_nsstr(now.c_str(), @""),
                 @"X-Apple-I-TimeZone": @"UTC",
                 @"X-Apple-Locale": @"en_US",
-                @"X-Redwood-GSA-Client-Info": @FUXI_ANI_PROV_CLIENT_INFO,
+                @"X-Redwood-GSA-Client-Info": safe_nsstr(ci_str, @FUXI_ANI_PROV_CLIENT_INFO),
                 @"X-Redwood-GSA-Device-Id": safe_nsstr(device_id.c_str(), @""),
-            };
+                @"X-Redwood-ADI-Platform": safe_nsstr(aplat, @"mac"),
+            } mutableCopy];
+            if (active_plat == FUXI_ANI_PLAT_IPHONE) d[@"X-Apple-I-Locale"] = @"en_US";
             NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
             if (json.length) {
                 out.assign((const char *)json.bytes, json.length);
@@ -1006,12 +1058,14 @@ struct AnisetteState {
         return out;
     }
 
-    bool ensure_gsa_provisioned(bool force_reset) {
+    bool ensure_gsa_provisioned(bool force_reset, int plat_override = 0) {
         pthread_mutex_lock(&gsa_prov_mu);
 
         apple_auth::HardwareId snap_hw{};
         std::string snap_dev;
         std::string snap_lu;
+        std::string snap_serial;
+        fuxi_ani_platform_t target_plat = FUXI_ANI_PLAT_IPHONE;
         uint64_t snap_epoch = 0ULL;
 
         pthread_mutex_lock(&mu);
@@ -1034,9 +1088,19 @@ struct AnisetteState {
         }
         ensure_dir_tree(state_dir);
         ensure_identity_locked();
+        target_plat = configured_platform();
+        if (plat_override == FUXI_ANI_PLAT_MAC || plat_override == FUXI_ANI_PLAT_IPHONE) {
+            target_plat = (fuxi_ani_platform_t)plat_override;
+        }
+        if (force_reset && target_plat == FUXI_ANI_PLAT_IPHONE && !device_id.empty()) {
+            NSData *didBytes = [NSData dataWithBytes:device_id.data() length:device_id.size()];
+            NSString *b64 = [didBytes base64EncodedStringWithOptions:0];
+            if (b64.length > 0) local_user_hash = b64.UTF8String;
+        }
         snap_hw = hw;
         snap_dev = device_id;
         snap_lu = local_user_hash;
+        snap_serial = serial_number;
         snap_epoch = gsa_epoch;
         pthread_mutex_unlock(&mu);
 
@@ -1047,17 +1111,21 @@ struct AnisetteState {
             return dms;
         };
 
+        const char *ci_str = fuxi_ani_client_info_for_platform(target_plat);
         NSMutableDictionary<NSString *, NSString *> *hdrs = [@{
-            @"User-Agent": @FUXI_ANI_PROV_USER_AGENT,
+            @"User-Agent": (target_plat == FUXI_ANI_PLAT_IPHONE) ? @"akd/1.0" : @FUXI_ANI_PROV_USER_AGENT,
             @"Content-Type": @"application/x-www-form-urlencoded",
             @"X-Mme-Device-Id": safe_nsstr(snap_dev.c_str(), @""),
             @"X-Apple-I-MD-LU": safe_nsstr(snap_lu.c_str(), @""),
-            @"X-MMe-Client-Info": @FUXI_ANI_PROV_CLIENT_INFO,
-            @"X-Apple-Client-App-Name": @FUXI_ANI_PROV_APP_NAME,
+            @"X-MMe-Client-Info": safe_nsstr(ci_str, @FUXI_ANI_PROV_CLIENT_INFO),
+            @"X-Apple-Client-App-Name": (target_plat == FUXI_ANI_PLAT_IPHONE) ? @"akd" : @FUXI_ANI_PROV_APP_NAME,
             @"X-Apple-I-Client-Time": safe_nsstr(iso_utc_now().c_str(), @""),
             @"X-Apple-I-TimeZone": @"UTC",
-            @"X-Apple-Locale": @"en_US",
         } mutableCopy];
+        if (target_plat == FUXI_ANI_PLAT_IPHONE) hdrs[@"X-Apple-I-Locale"] = @"en_US";
+        else hdrs[@"X-Apple-Locale"] = @"en_US";
+        if (fuxi_ani_serial_is_valid(snap_serial.c_str(), snap_serial.size()))
+            hdrs[@"X-Apple-I-SRL-NO"] = safe_nsstr(snap_serial.c_str(), @"");
 
         long st = 0;
         NSData *bagData = https_apple_request(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup", hdrs, nil, &st);
@@ -1104,9 +1172,11 @@ struct AnisetteState {
         }
 
         try {
+            apple_auth::ProfilePlatform aa_plat = (target_plat == FUXI_ANI_PLAT_IPHONE)
+                ? apple_auth::ProfilePlatform::iphone : apple_auth::ProfilePlatform::mac;
             apple_auth::ProvisioningSession ps(
                 apple_auth::ByteView((const uint8_t *)spim.bytes, spim.length),
-                snap_hw, (uint32_t)time(NULL), apple_auth::ProfilePlatform::mac);
+                snap_hw, (uint32_t)time(NULL), aa_plat);
             std::string cpimB64 = apple_auth::base64(ps.request());
 
             hdrs[@"X-Apple-I-Client-Time"] = safe_nsstr(iso_utc_now().c_str(), @"");
@@ -1172,7 +1242,7 @@ struct AnisetteState {
         }
     }
 
-    std::string build_headers_json(bool force_reprovision) {
+    std::string build_headers_json(bool force_reprovision, int plat_override = 0) {
         if (!force_reprovision) {
             pthread_mutex_lock(&mu);
             if (profile) {
@@ -1182,11 +1252,45 @@ struct AnisetteState {
             }
             pthread_mutex_unlock(&mu);
         }
-        if (!ensure_gsa_provisioned(force_reprovision)) {
+        if (!ensure_gsa_provisioned(force_reprovision, plat_override)) {
             return "";
         }
         pthread_mutex_lock(&mu);
         std::string out = profile ? build_gsa_json_locked() : "";
+        pthread_mutex_unlock(&mu);
+        return out;
+    }
+
+    std::string build_login_code_json(void) {
+        if (!ensure_gsa_provisioned(false, 0)) return "";
+        pthread_mutex_lock(&mu);
+        std::string out;
+        if (profile) {
+            try {
+                int64_t now = (int64_t)time(NULL);
+                if (now < 0LL) now = 0LL;
+                uint32_t ctr = apple_auth::time_counter(now);
+                uint32_t ttl = fuxi_ani_login_code_ttl_sec(now);
+                apple_auth::Block otp16 = profile->otp(ctr);
+                apple_auth::MachineId mid60 = profile->machine_id();
+                uint32_t code = 0u;
+                bool derived = fuxi_ani_derive_login_code(otp16.data(), mid60.data(), &code);
+                volatile uint8_t *votp = otp16.data();
+                for (size_t i = 0u; i < otp16.size(); i++) votp[i] = 0u;
+                volatile uint8_t *vmid = mid60.data();
+                for (size_t i = 0u; i < mid60.size(); i++) vmid[i] = 0u;
+                if (derived) {
+                    const char *aplat = fuxi_ani_platform_name(platform_of_profile(*profile));
+                    char buf[160];
+                    int n = snprintf(buf, sizeof(buf),
+                        "{\"code\":%u,\"counter\":%u,\"ttl\":%u,\"adi_platform\":\"%s\"}",
+                        code, ctr, ttl, aplat);
+                    if (n > 0 && (size_t)n < sizeof(buf)) out.assign(buf, (size_t)n);
+                }
+            } catch (const std::exception &e) {
+                os_log_error(g_log, "oneios-anisetted: login_code error: %{public}s", e.what());
+            }
+        }
         pthread_mutex_unlock(&mu);
         return out;
     }
@@ -1712,18 +1816,19 @@ struct AnisetteState {
         bool prov = (profile != nullptr);
         bool sprov = (store_profile != nullptr);
         size_t md_cnt = md_profiles.size();
+        const char *aplat = prov ? fuxi_ani_platform_name(platform_of_profile(*profile)) : "none";
         std::string ri = json_escape(routing_info);
         uint64_t gh = gsa_hits, sh = store_hits, kh = kbsync_hits;
         pthread_mutex_unlock(&mu);
         std::string ver = json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
-        char buf[512];
+        char buf[640];
         snprintf(buf, sizeof(buf),
                  "{\"status\":\"ok\",\"engine\":\"redwood-apple-auth\","
-                 "\"provisioned\":%s,\"store_provisioned\":%s,"
-                 "\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,"
+                 "\"provisioned\":%s,\"adi_platform\":\"%s\",\"store_provisioned\":%s,"
+                 "\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"login_code\":true,"
                  "\"gsa_hits\":%llu,\"store_hits\":%llu,\"kbsync_hits\":%llu,"
                  "\"rinfo\":\"%s\",\"version\":\"%s\"}",
-                 prov ? "true" : "false", sprov ? "true" : "false", md_cnt,
+                 prov ? "true" : "false", aplat, sprov ? "true" : "false", md_cnt,
                  (unsigned long long)gh, (unsigned long long)sh, (unsigned long long)kh,
                  ri.c_str(), ver.c_str());
         return std::string(buf);
@@ -2386,6 +2491,722 @@ struct UnixnuFpdecWatcher {
 
 static UnixnuFpdecWatcher g_fpdec_watcher;
 
+/* ============================================================================
+ * Zero-VM On-Device FairPlay Machine Authorization & Credential Enrollment
+ * (Pure-C++20 kbsync + commerce/machine/authorize + keybag + SC Info.sidb)
+ * Ported from GIT-LINCC/nx789j-hakios-ios26 (redwood_fp_enroll + auto_enroll),
+ * algorithm tables adapted from hyperion-cs/appleseum (Apache-2.0).
+ * ============================================================================ */
+
+static bool
+fuxi_fp_enroll_contains_ci(const char *hay, const char *needle)
+{
+    if (hay == NULL || needle == NULL || needle[0] == '\0') return false;
+    size_t nlen = strlen(needle);
+    size_t hlen = strlen(hay);
+    if (nlen > hlen) return false;
+    for (size_t i = 0u; i + nlen <= hlen; i++) {
+        size_t j = 0u;
+        for (; j < nlen; j++) {
+            if (fuxi_ani_ascii_tolower((unsigned char)hay[i + j]) !=
+                fuxi_ani_ascii_tolower((unsigned char)needle[j])) {
+                break;
+            }
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static bool
+fuxi_fp_enroll_is_limit_failure(const char *failure_type, const char *message)
+{
+    if (failure_type != NULL) {
+        if (strcmp(failure_type, "2015") == 0 ||
+            strcmp(failure_type, "3005") == 0 ||
+            strcmp(failure_type, "5002") == 0) {
+            return true;
+        }
+    }
+    if (message != NULL && message[0] != '\0') {
+        if (fuxi_fp_enroll_contains_ci(message, "5 computers") ||
+            fuxi_fp_enroll_contains_ci(message, "authorized 5") ||
+            fuxi_fp_enroll_contains_ci(message, "deauthorize") ||
+            fuxi_fp_enroll_contains_ci(message, "authorization limit")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
+fuxi_fp_enroll_is_auth_expired(long http_status, const char *failure_type)
+{
+    if (http_status == 401L || http_status == 403L) return true;
+    if (failure_type != NULL) {
+        if (strcmp(failure_type, "2002") == 0 ||
+            strcmp(failure_type, "2034") == 0 ||
+            strcmp(failure_type, "2042") == 0 ||
+            strcmp(failure_type, "5000") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
+fuxi_fp_enroll_build_pod_url(const char *pod, char *out, size_t cap)
+{
+    if (out != NULL && cap > 0u) out[0] = '\0';
+    if (pod == NULL || pod[0] == '\0' || out == NULL || cap < 64u) return false;
+    const char *p = pod;
+    if (*p == 'p' || *p == 'P') p++;
+    if (*p < '0' || *p > '9') return false;
+    unsigned long v = 0UL;
+    size_t digits = 0u;
+    while (p[digits] != '\0') {
+        if (p[digits] < '0' || p[digits] > '9' || digits >= 3u) return false;
+        v = v * 10UL + (unsigned long)(p[digits] - '0');
+        digits++;
+    }
+    if (v < 1UL || v > 999UL) return false;
+    int n = snprintf(out, cap, "https://p%lu-buy.itunes.apple.com/commerce/machine/authorize", v);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool
+fuxi_fp_enroll_valid_apple_url(const char *url)
+{
+    if (url == NULL || strncmp(url, "https://", 8u) != 0) return false;
+    const char *h = url + 8u;
+    const char *slash = strchr(h, '/');
+    if (slash == NULL || slash == h) return false;
+    size_t hlen = (size_t)(slash - h);
+    if (hlen < 11u || hlen > 128u) return false;
+    for (size_t i = 0u; i < hlen; i++) {
+        unsigned char c = (unsigned char)h[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '-';
+        if (!ok) return false;
+    }
+    static const char k_suf[] = ".apple.com";
+    size_t slen = sizeof(k_suf) - 1u;
+    if (hlen <= slen) return false;
+    for (size_t i = 0u; i < slen; i++) {
+        if (fuxi_ani_ascii_tolower((unsigned char)h[hlen - slen + i]) != (unsigned char)k_suf[i]) {
+            return false;
+        }
+    }
+    for (const char *q = slash; *q != '\0'; q++) {
+        unsigned char c = (unsigned char)*q;
+        if (c <= 0x20u || c >= 0x7fu) return false;
+    }
+    return true;
+}
+
+static bool
+fuxi_fp_enroll_format_cred_name(uint32_t user_id, uint32_t key_id, char out[32])
+{
+    if (out == NULL || user_id == 0u || key_id == 0u) return false;
+    int n = snprintf(out, 32u, "%08x_%08x.cred", user_id, key_id);
+    return n == 22;
+}
+
+static std::vector<std::string>
+fuxi_fpdec_list_selectors(const char *cred_dir)
+{
+    std::vector<std::string> out;
+    const char *dir = (cred_dir != NULL && cred_dir[0] != '\0') ? cred_dir : RW_FPDEC_DEFAULT_CRED_DIR;
+    DIR *d = opendir(dir);
+    if (d == NULL) return out;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        size_t l = strlen(de->d_name);
+        if (l > 5u && strcmp(de->d_name + l - 5u, ".cred") == 0 && l - 5u <= 32u) {
+            out.emplace_back(de->d_name, l - 5u);
+            if (out.size() >= 32u) break;
+        }
+    }
+    closedir(d);
+    return out;
+}
+
+typedef enum {
+    FUXI_FP_ENROLL_RUN = 0,
+    FUXI_FP_ENROLL_SKIP_LIMIT = 1,
+    FUXI_FP_ENROLL_SKIP_EXISTS = 2,
+    FUXI_FP_ENROLL_SKIP_BACKOFF = 3,
+} fuxi_fp_enroll_gate_t;
+
+static fuxi_fp_enroll_gate_t
+fuxi_fp_enroll_decide_gate(size_t existing_creds, bool force, bool limit_reached, bool in_backoff)
+{
+    if (limit_reached && !force) return FUXI_FP_ENROLL_SKIP_LIMIT;
+    if (existing_creds > 0u && !force) return FUXI_FP_ENROLL_SKIP_EXISTS;
+    if (in_backoff && !force) return FUXI_FP_ENROLL_SKIP_BACKOFF;
+    return FUXI_FP_ENROLL_RUN;
+}
+
+struct FairPlayAutoEnroll {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint64_t> limit_reached_dsids;
+    uint64_t last_dsid = 0ULL;
+    uint32_t last_user_id = 0u;
+    size_t last_keys_written = 0u;
+    int64_t last_attempt_ts = 0LL;
+    int64_t backoff_until_ms = 0LL;
+    std::string last_status = "idle";
+    std::string last_error;
+
+    std::string state_path(void) const {
+        return g_state.state_dir + "/fp_enroll_state.json";
+    }
+
+    bool is_limit_reached_locked(uint64_t dsid) const {
+        for (uint64_t d : limit_reached_dsids) {
+            if (d == dsid) return true;
+        }
+        return false;
+    }
+
+    void mark_limit_reached_locked(uint64_t dsid) {
+        if (dsid == 0ULL || is_limit_reached_locked(dsid)) return;
+        if (limit_reached_dsids.size() >= 32u) {
+            limit_reached_dsids.erase(limit_reached_dsids.begin());
+        }
+        limit_reached_dsids.push_back(dsid);
+    }
+
+    void load_state(void) {
+        pthread_mutex_lock(&mu);
+        std::vector<uint8_t> raw;
+        if (read_whole_file(state_path(), raw, 16384u)) {
+            id obj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:raw.data() length:raw.size()] options:0 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *d = (NSDictionary *)obj;
+                id lds = d[@"limit_reached_dsids"];
+                if ([lds isKindOfClass:[NSArray class]]) {
+                    limit_reached_dsids.clear();
+                    for (id it in (NSArray *)lds) {
+                        uint64_t dv = 0ULL;
+
+                        if ([it isKindOfClass:[NSNumber class]]) {
+                            dv = [(NSNumber *)it unsignedLongLongValue];
+                        } else if ([it isKindOfClass:[NSString class]]) {
+                            NSString *s = (NSString *)it;
+                            if (s.UTF8String != NULL) {
+                                (void)fuxi_ani_parse_positive_dsid(s.UTF8String, strlen(s.UTF8String), &dv);
+                            }
+                        }
+                        if (dv > 0ULL) mark_limit_reached_locked(dv);
+                    }
+                }
+                if ([d[@"last_dsid"] isKindOfClass:[NSNumber class]]) {
+                    last_dsid = [(NSNumber *)d[@"last_dsid"] unsignedLongLongValue];
+                }
+                if ([d[@"last_user_id"] isKindOfClass:[NSNumber class]]) {
+                    last_user_id = [(NSNumber *)d[@"last_user_id"] unsignedIntValue];
+                }
+                if ([d[@"last_keys_written"] isKindOfClass:[NSNumber class]]) {
+                    last_keys_written = (size_t)[(NSNumber *)d[@"last_keys_written"] unsignedLongLongValue];
+                }
+                if ([d[@"last_attempt_ts"] isKindOfClass:[NSNumber class]]) {
+                    last_attempt_ts = [(NSNumber *)d[@"last_attempt_ts"] longLongValue];
+                }
+                if ([d[@"last_status"] isKindOfClass:[NSString class]]) {
+                    const char *p = [(NSString *)d[@"last_status"] UTF8String];
+                    if (p != NULL) last_status = p;
+                }
+                if ([d[@"last_error"] isKindOfClass:[NSString class]]) {
+                    const char *p = [(NSString *)d[@"last_error"] UTF8String];
+                    if (p != NULL) last_error = p;
+                }
+            }
+        }
+        pthread_mutex_unlock(&mu);
+    }
+
+    void save_state_locked(void) const {
+        NSMutableArray *lds = [NSMutableArray arrayWithCapacity:limit_reached_dsids.size()];
+        for (uint64_t d : limit_reached_dsids) {
+            [lds addObject:[NSString stringWithFormat:@"%llu", (unsigned long long)d]];
+        }
+        NSDictionary *obj = @{
+            @"limit_reached_dsids": lds,
+            @"last_dsid": @(last_dsid),
+            @"last_user_id": @(last_user_id),
+            @"last_keys_written": @((unsigned long long)last_keys_written),
+            @"last_attempt_ts": @(last_attempt_ts),
+            @"last_status": safe_nsstr(last_status.c_str(), @"idle"),
+            @"last_error": safe_nsstr(last_error.c_str(), @""),
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+        if (json.length > 0) {
+            ensure_dir_tree(g_state.state_dir);
+            (void)atomic_write_file(state_path(), json.bytes, json.length, 0600);
+        }
+    }
+
+    std::string build_status_json(void) {
+        std::vector<std::string> sels = fuxi_fpdec_list_selectors(RW_FPDEC_DEFAULT_CRED_DIR);
+        size_t cred_cnt = fuxi_fpdec_count_creds(RW_FPDEC_DEFAULT_CRED_DIR);
+
+        std::string sg_pfx;
+        pthread_mutex_lock(&g_state.mu);
+        if (g_state.store_guid.size() >= 6u) {
+            sg_pfx = g_state.store_guid.substr(0, 6) + "******";
+        }
+        pthread_mutex_unlock(&g_state.mu);
+
+        pthread_mutex_lock(&mu);
+        uint64_t ldsid = last_dsid;
+        uint32_t luid = last_user_id;
+        size_t lkw = last_keys_written;
+        int64_t lts = last_attempt_ts;
+        size_t lim_cnt = limit_reached_dsids.size();
+        bool in_bo = (fuxi_monotonic_ms() < backoff_until_ms);
+        std::string lst = last_status;
+        std::string lerr = last_error;
+        pthread_mutex_unlock(&mu);
+
+        NSMutableArray *selArr = [NSMutableArray arrayWithCapacity:sels.size()];
+        for (const auto &s : sels) {
+            [selArr addObject:safe_nsstr(s.c_str(), @"")];
+        }
+        NSDictionary *d = @{
+            @"status": @"ok",
+            @"zero_vm_enroll": @YES,
+            @"has_creds": @(cred_cnt > 0u),
+            @"cred_count": @((unsigned long long)cred_cnt),
+            @"selectors": selArr,
+            @"last_dsid": @(ldsid),
+            @"last_user_id": [NSString stringWithFormat:@"%08x", luid],
+            @"last_keys_written": @((unsigned long long)lkw),
+            @"last_attempt_ts": @(lts),
+            @"last_status": safe_nsstr(lst.c_str(), @"idle"),
+            @"last_error": safe_nsstr(lerr.c_str(), @""),
+            @"limit_reached_count": @((unsigned long long)lim_cnt),
+            @"in_cooldown": @(in_bo),
+            @"store_guid_hint": safe_nsstr(sg_pfx.c_str(), @""),
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+        return json.length ? std::string((const char *)json.bytes, json.length) : "{\"status\":\"ok\"}";
+    }
+
+    int enroll_sync(const std::vector<uint8_t> &req_body, std::string &out_json) {
+        out_json.clear();
+        if (req_body.empty()) {
+            out_json = "{\"status\":\"error\",\"error\":\"empty_body\"}";
+            return 400;
+        }
+        NSData *raw = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+        id obj = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) {
+            out_json = "{\"status\":\"error\",\"error\":\"invalid_json\"}";
+            return 400;
+        }
+        NSDictionary *req = (NSDictionary *)obj;
+
+        uint64_t dsid = 0ULL;
+        id dsidObj = req[@"dsid"];
+        if ([dsidObj isKindOfClass:[NSNumber class]]) {
+            dsid = [(NSNumber *)dsidObj unsignedLongLongValue];
+        } else if ([dsidObj isKindOfClass:[NSString class]]) {
+            NSString *ds = (NSString *)dsidObj;
+            if (ds.UTF8String != NULL) {
+                (void)fuxi_ani_parse_positive_dsid(ds.UTF8String, strlen(ds.UTF8String), &dsid);
+            }
+        }
+        NSString *xtokNs = [req[@"x_token"] isKindOfClass:[NSString class]] ? (NSString *)req[@"x_token"] : nil;
+        NSString *podNs = [req[@"pod"] isKindOfClass:[NSString class]] ? (NSString *)req[@"pod"] : nil;
+        NSString *sfNs = [req[@"storefront"] isKindOfClass:[NSString class]] ? (NSString *)req[@"storefront"] : nil;
+        NSString *urlNs = [req[@"authorize_url"] isKindOfClass:[NSString class]] ? (NSString *)req[@"authorize_url"] : nil;
+        NSString *mnameNs = [req[@"machine_name"] isKindOfClass:[NSString class]] ? (NSString *)req[@"machine_name"] : nil;
+        bool force = [req[@"force"] isKindOfClass:[NSNumber class]] && [(NSNumber *)req[@"force"] boolValue];
+
+        if (dsid == 0ULL || xtokNs == nil || xtokNs.length == 0 || xtokNs.length > 4096) {
+            out_json = "{\"status\":\"error\",\"error\":\"missing_dsid_or_x_token\"}";
+            return 400;
+        }
+
+        char target_url[256] = "";
+        if (urlNs.length > 0 && urlNs.UTF8String != NULL && fuxi_fp_enroll_valid_apple_url(urlNs.UTF8String)) {
+            snprintf(target_url, sizeof(target_url), "%s", urlNs.UTF8String);
+        } else if (podNs.length > 0 && podNs.UTF8String != NULL &&
+                   fuxi_fp_enroll_build_pod_url(podNs.UTF8String, target_url, sizeof(target_url))) {
+            /* resolved from pod */
+        } else {
+            snprintf(target_url, sizeof(target_url), "https://buy.itunes.apple.com/commerce/machine/authorize");
+        }
+
+        pthread_mutex_lock(&mu);
+        std::vector<std::string> existing_sels = fuxi_fpdec_list_selectors(RW_FPDEC_DEFAULT_CRED_DIR);
+        size_t existing_cnt = fuxi_fpdec_count_creds(RW_FPDEC_DEFAULT_CRED_DIR);
+        bool lim = is_limit_reached_locked(dsid);
+        int64_t now_ms = fuxi_monotonic_ms();
+        bool in_bo = (now_ms < backoff_until_ms);
+        fuxi_fp_enroll_gate_t gate = fuxi_fp_enroll_decide_gate(existing_cnt, force, lim, in_bo);
+        if (gate == FUXI_FP_ENROLL_SKIP_LIMIT) {
+            pthread_mutex_unlock(&mu);
+            out_json = "{\"status\":\"limit_reached\",\"error\":\"max_5_computers\"}";
+            return 409;
+        }
+        if (gate == FUXI_FP_ENROLL_SKIP_EXISTS) {
+            pthread_mutex_unlock(&mu);
+            NSMutableArray *arr = [NSMutableArray arrayWithCapacity:existing_sels.size()];
+            for (const auto &s : existing_sels) [arr addObject:safe_nsstr(s.c_str(), @"")];
+            NSDictionary *d = @{
+                @"status": @"already_enrolled",
+                @"cred_count": @((unsigned long long)existing_cnt),
+                @"selectors": arr,
+            };
+            NSData *j = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+            out_json = j.length ? std::string((const char *)j.bytes, j.length) : "{\"status\":\"already_enrolled\"}";
+            return 200;
+        }
+        if (gate == FUXI_FP_ENROLL_SKIP_BACKOFF) {
+            int64_t rem = (backoff_until_ms - now_ms + 999LL) / 1000LL;
+            pthread_mutex_unlock(&mu);
+            char buf[128];
+            snprintf(buf, sizeof(buf), "{\"status\":\"cooldown\",\"retry_after_sec\":%lld}", (long long)rem);
+            out_json = buf;
+            return 429;
+        }
+
+        last_dsid = dsid;
+        last_attempt_ts = (int64_t)time(NULL);
+        last_status = "enrolling";
+        last_error.clear();
+
+        uint8_t hw6[rw_fp_enroll::kHardwareBytes] = {};
+        std::string guid_upper;
+        std::string dev_id_snap;
+        std::string lu_snap;
+        std::string rinfo_snap;
+        std::string md_otp, md_mid, amd_otp, amd_mid;
+        bool gsa_ok = false, store_ok = false;
+
+        pthread_mutex_lock(&g_state.mu);
+        bool had_guid = !g_state.store_guid.empty();
+        g_state.ensure_identity_locked();
+        if (!had_guid) {
+            ensure_dir_tree(g_state.state_dir);
+            (void)g_state.save_meta_locked();
+        }
+        guid_upper = g_state.store_guid;
+        dev_id_snap = g_state.device_id;
+        lu_snap = g_state.local_user_hash;
+        rinfo_snap = g_state.routing_info;
+        pthread_mutex_unlock(&g_state.mu);
+
+        gsa_ok = g_state.ensure_gsa_provisioned(false);
+        if (gsa_ok) {
+            pthread_mutex_lock(&g_state.mu);
+            lu_snap = g_state.local_user_hash;
+            rinfo_snap = g_state.routing_info;
+            if (g_state.profile) {
+                try {
+                    md_mid = g_state.profile->machine_id_header();
+                    md_otp = g_state.profile->otp_header(apple_auth::time_counter(time(NULL)));
+                } catch (...) { gsa_ok = false; }
+            } else {
+                gsa_ok = false;
+            }
+            pthread_mutex_unlock(&g_state.mu);
+        }
+        store_ok = g_state.ensure_store_provisioned(false);
+        if (store_ok) {
+            pthread_mutex_lock(&g_state.mu);
+            if (g_state.store_profile) {
+                try {
+                    amd_mid = g_state.store_profile->machine_id_header();
+                    amd_otp = g_state.store_profile->otp_header(apple_auth::time_counter(time(NULL)));
+                } catch (...) { store_ok = false; }
+            } else {
+                store_ok = false;
+            }
+            pthread_mutex_unlock(&g_state.mu);
+        }
+
+        if (guid_upper.size() != 12u || !hex_to_bytes(guid_upper.c_str(), hw6, 6u)) {
+            last_status = "error";
+            last_error = "invalid_store_guid";
+            backoff_until_ms = fuxi_monotonic_ms() + 60000LL;
+            save_state_locked();
+            pthread_mutex_unlock(&mu);
+            out_json = "{\"status\":\"error\",\"error\":\"invalid_store_guid\"}";
+            return 500;
+        }
+        for (char &ch : guid_upper) {
+            if (ch >= 'a' && ch <= 'f') ch = (char)(ch - ('a' - 'A'));
+        }
+
+        std::string machine_name = "RedwoodMac";
+        if (mnameNs.length > 0 && mnameNs.length <= 48 && mnameNs.UTF8String != NULL) {
+            std::string clean;
+            const char *ms = mnameNs.UTF8String;
+            for (size_t i = 0u; ms[i] != '\0'; i++) {
+                unsigned char c = (unsigned char)ms[i];
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                    clean.push_back((char)c);
+                }
+            }
+            if (!clean.empty()) machine_name = clean;
+        } else if (guid_upper.size() >= 4u) {
+            machine_name = "RedwoodMac-" + guid_upper.substr(8, 4);
+        }
+
+        uint8_t kbsync[rw_fp_enroll::kStoreKbsyncBytes] = {};
+        uint8_t payload[rw_fp_enroll::kSessionPayloadBytes] = {};
+        std::string kberr;
+        if (!rw_fp_enroll::derive_machine_authorize(hw6, dsid, kbsync, payload, &kberr)) {
+            rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+            last_status = "error";
+            last_error = kberr.empty() ? "kbsync_derive_failed" : kberr;
+            backoff_until_ms = fuxi_monotonic_ms() + 60000LL;
+            save_state_locked();
+            pthread_mutex_unlock(&mu);
+            out_json = "{\"status\":\"error\",\"error\":\"kbsync_derive_failed\"}";
+            return 500;
+        }
+        NSString *kbB64 = [[NSData dataWithBytes:kbsync length:sizeof(kbsync)] base64EncodedStringWithOptions:0];
+        rw_fp_enroll::secure_zero(kbsync, sizeof(kbsync));
+
+        NSDictionary *plistDict = @{
+            @"kbsync": kbB64 ?: @"",
+            @"guid": safe_nsstr(guid_upper.c_str(), @""),
+            @"machineName": safe_nsstr(machine_name.c_str(), @"RedwoodMac"),
+            @"ownerDsid": @(dsid),
+            @"needDiv": @"1",
+            @"xToken": xtokNs,
+            @"reason": @"refetchApps",
+        };
+        NSError *plErr = nil;
+        NSData *plistBody = [NSPropertyListSerialization dataWithPropertyList:plistDict
+                                                                      format:NSPropertyListXMLFormat_v1_0
+                                                                     options:0
+                                                                       error:&plErr];
+        if (!plistBody.length) {
+            rw_fp_enroll::secure_zero(payload, sizeof(payload));
+            rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+            last_status = "error";
+            last_error = "plist_encode_failed";
+            backoff_until_ms = fuxi_monotonic_ms() + 60000LL;
+            save_state_locked();
+            pthread_mutex_unlock(&mu);
+            out_json = "{\"status\":\"error\",\"error\":\"plist_encode_failed\"}";
+            return 500;
+        }
+
+        NSString *dsidStr = [NSString stringWithFormat:@"%llu", (unsigned long long)dsid];
+        NSMutableDictionary *hdrs = [@{
+            @"User-Agent": @FUXI_ANI_STORE_USER_AGENT,
+            @"Content-Type": @"application/x-apple-plist",
+            @"Accept-Language": @"en-US",
+            @"X-MMe-Client-Info": @FUXI_ANI_PROV_CLIENT_INFO,
+            @"X-FM-Dsid": dsidStr,
+            @"X-Dsid": dsidStr,
+            @"ICloud-DSID": dsidStr,
+            @"X-Token": xtokNs,
+            @"X-Apple-I-Client-Time": safe_nsstr(iso_utc_now().c_str(), @""),
+            @"X-Apple-Locale": @"en_US",
+            @"X-Apple-I-TimeZone": @"UTC",
+        } mutableCopy];
+        if (!dev_id_snap.empty()) hdrs[@"X-Mme-Device-Id"] = safe_nsstr(dev_id_snap.c_str(), @"");
+        if (!lu_snap.empty()) hdrs[@"X-Apple-I-MD-LU"] = safe_nsstr(lu_snap.c_str(), @"");
+        if (!rinfo_snap.empty()) hdrs[@"X-Apple-I-MD-RINFO"] = safe_nsstr(rinfo_snap.c_str(), @FUXI_ANI_DEFAULT_RINFO);
+        if (gsa_ok && !md_otp.empty() && !md_mid.empty()) {
+            hdrs[@"X-Apple-I-MD"] = safe_nsstr(md_otp.c_str(), @"");
+            hdrs[@"X-Apple-I-MD-M"] = safe_nsstr(md_mid.c_str(), @"");
+        }
+        if (store_ok && !amd_otp.empty() && !amd_mid.empty()) {
+            hdrs[@"X-Apple-AMD"] = safe_nsstr(amd_otp.c_str(), @"");
+            hdrs[@"X-Apple-AMD-M"] = safe_nsstr(amd_mid.c_str(), @"");
+        }
+        if (sfNs.length > 0 && sfNs.length <= 64) {
+            hdrs[@"X-Apple-Store-Front"] = sfNs;
+        }
+
+        os_log_error(g_log, "oneios-anisetted: fp_enroll POST %{public}s dsid=%llu gsa=%d amd=%d guid=%{public}s...",
+                     target_url, (unsigned long long)dsid, gsa_ok ? 1 : 0, store_ok ? 1 : 0,
+                     guid_upper.substr(0, 6).c_str());
+
+        long http_st = 0;
+        NSData *respData = https_apple_request(@"POST", safe_nsstr(target_url, @""), hdrs, plistBody, &http_st);
+        if (http_st == 0 || !respData.length) {
+            rw_fp_enroll::secure_zero(payload, sizeof(payload));
+            rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+            last_status = "network_error";
+            last_error = "apple_connect_failed";
+            backoff_until_ms = fuxi_monotonic_ms() + 60000LL;
+            save_state_locked();
+            pthread_mutex_unlock(&mu);
+            out_json = "{\"status\":\"error\",\"error\":\"apple_connect_failed\"}";
+            return 502;
+        }
+
+        id respPl = [NSPropertyListSerialization propertyListWithData:respData options:0 format:NULL error:nil];
+        NSDictionary *fields = [respPl isKindOfClass:[NSDictionary class]] ? (NSDictionary *)respPl : nil;
+
+        std::string ft_str;
+        std::string msg_str;
+        if (fields != nil) {
+            id ftObj = fields[@"failureType"];
+            if ([ftObj isKindOfClass:[NSString class]]) {
+                const char *p = [(NSString *)ftObj UTF8String];
+                if (p != NULL) ft_str = p;
+            } else if ([ftObj isKindOfClass:[NSNumber class]]) {
+                const char *p = [[(NSNumber *)ftObj stringValue] UTF8String];
+                if (p != NULL) ft_str = p;
+            }
+            if ([fields[@"customerMessage"] isKindOfClass:[NSString class]]) {
+                const char *p = [(NSString *)fields[@"customerMessage"] UTF8String];
+                if (p != NULL) msg_str += p;
+            }
+            id dlg = fields[@"dialog"];
+            if ([dlg isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *dd = (NSDictionary *)dlg;
+                if ([dd[@"message"] isKindOfClass:[NSString class]]) {
+                    const char *p = [(NSString *)dd[@"message"] UTF8String];
+                    if (p != NULL) { msg_str += " "; msg_str += p; }
+                }
+                if ([dd[@"explanation"] isKindOfClass:[NSString class]]) {
+                    const char *p = [(NSString *)dd[@"explanation"] UTF8String];
+                    if (p != NULL) { msg_str += " "; msg_str += p; }
+                }
+            }
+        }
+
+        if (fuxi_fp_enroll_is_limit_failure(ft_str.c_str(), msg_str.c_str())) {
+            rw_fp_enroll::secure_zero(payload, sizeof(payload));
+            rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+            mark_limit_reached_locked(dsid);
+            last_status = "limit_reached";
+            last_error = ft_str.empty() ? "max_5_computers" : ("failureType_" + ft_str);
+            save_state_locked();
+            pthread_mutex_unlock(&mu);
+            os_log_error(g_log, "oneios-anisetted: fp_enroll LIMIT REACHED (5 computers) dsid=%llu ft=%{public}s",
+                         (unsigned long long)dsid, ft_str.c_str());
+            out_json = "{\"status\":\"limit_reached\",\"error\":\"max_5_computers\"}";
+            return 409;
+        }
+
+        if (fuxi_fp_enroll_is_auth_expired(http_st, ft_str.c_str())) {
+            rw_fp_enroll::secure_zero(payload, sizeof(payload));
+            rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+            last_status = "session_expired";
+            last_error = ft_str.empty() ? ("http_" + std::to_string(http_st)) : ("failureType_" + ft_str);
+            backoff_until_ms = fuxi_monotonic_ms() + 60000LL;
+            save_state_locked();
+            pthread_mutex_unlock(&mu);
+            os_log_error(g_log, "oneios-anisetted: fp_enroll session expired http=%ld ft=%{public}s",
+                         http_st, ft_str.c_str());
+            out_json = "{\"status\":\"session_expired\",\"error\":\"auth_expired\"}";
+            return 401;
+        }
+
+        NSData *kbData = (fields != nil && [fields[@"keybag"] isKindOfClass:[NSData class]])
+            ? (NSData *)fields[@"keybag"] : nil;
+        if (http_st != 200 || !ft_str.empty() || kbData.length == 0) {
+            rw_fp_enroll::secure_zero(payload, sizeof(payload));
+            rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+            char ebuf[128];
+            snprintf(ebuf, sizeof(ebuf), "http_%ld_ft_%s_kb_%lu",
+                http_st, ft_str.empty() ? "none" : ft_str.c_str(), (unsigned long)kbData.length);
+            last_status = "rejected";
+            last_error = ebuf;
+            backoff_until_ms = fuxi_monotonic_ms() + 60000LL;
+            save_state_locked();
+            pthread_mutex_unlock(&mu);
+            os_log_error(g_log, "oneios-anisetted: fp_enroll rejected: %{public}s", ebuf);
+            NSDictionary *ed = @{
+                @"status": @"error",
+                @"error": @"authorize_rejected",
+                @"http_status": @(http_st),
+                @"failure_type": safe_nsstr(ft_str.c_str(), @""),
+            };
+            NSData *ej = [NSJSONSerialization dataWithJSONObject:ed options:0 error:nil];
+            out_json = ej.length ? std::string((const char *)ej.bytes, ej.length) : "{\"status\":\"error\"}";
+            return 502;
+        }
+
+        rw_fp_enroll::EnrollResult eres;
+        std::string uerr;
+        bool unwrapped = rw_fp_enroll::unwrap_keybag_to_keys(
+            (const uint8_t *)kbData.bytes, kbData.length, payload, hw6, dsid, eres, &uerr);
+        rw_fp_enroll::secure_zero(payload, sizeof(payload));
+        rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+        if (!unwrapped || eres.keys.empty()) {
+            eres.clear();
+            last_status = "unwrap_failed";
+            last_error = uerr.empty() ? "keybag_unwrap_failed" : uerr;
+            backoff_until_ms = fuxi_monotonic_ms() + 60000LL;
+            save_state_locked();
+            pthread_mutex_unlock(&mu);
+            os_log_error(g_log, "oneios-anisetted: fp_enroll unwrap failed: %{public}s", last_error.c_str());
+            NSDictionary *ed = @{
+                @"status": @"error",
+                @"error": @"unwrap_failed",
+                @"detail": safe_nsstr(uerr.c_str(), @"unwrap_failed"),
+            };
+            NSData *ej = [NSJSONSerialization dataWithJSONObject:ed options:0 error:nil];
+            out_json = ej.length ? std::string((const char *)ej.bytes, ej.length) : "{\"status\":\"error\"}";
+            return 500;
+        }
+
+        g_fpdec_watcher.ensure_cred_dir();
+        size_t written = 0u;
+        NSMutableArray *writtenSels = [NSMutableArray arrayWithCapacity:eres.keys.size()];
+        for (const auto &ak : eres.keys) {
+            char fn[32] = "";
+            if (!fuxi_fp_enroll_format_cred_name(eres.user_id, ak.key_id, fn)) continue;
+            std::string full = std::string(RW_FPDEC_DEFAULT_CRED_DIR) + "/" + fn;
+            if (atomic_write_file(full, ak.credential, rw_fp_enroll::kModelKeyBytes, 0600)) {
+                written++;
+                char sel[24];
+                snprintf(sel, sizeof(sel), "%08x_%08x", eres.user_id, ak.key_id);
+                [writtenSels addObject:[NSString stringWithUTF8String:sel]];
+            }
+        }
+        uint32_t uid_done = eres.user_id;
+        eres.clear();
+
+        last_user_id = uid_done;
+        last_keys_written = written;
+        last_status = (written > 0u) ? "enrolled" : "write_failed";
+        last_error = (written > 0u) ? "" : "cred_write_failed";
+        backoff_until_ms = 0LL;
+        save_state_locked();
+        pthread_mutex_unlock(&mu);
+
+        os_log_error(g_log, "oneios-anisetted: fp_enroll OK user=%08x keys_written=%zu (zero-VM)",
+                     uid_done, written);
+
+        rw_fpdec_stats_t scan_st;
+        memset(&scan_st, 0, sizeof(scan_st));
+        rw_fpdec_err_t scan_err = g_fpdec_watcher.scan_installed_sync(&scan_st);
+        NSDictionary *okd = @{
+            @"status": @"ok",
+            @"user_id": [NSString stringWithFormat:@"%08x", uid_done],
+            @"keys_written": @((unsigned long long)written),
+            @"selectors": writtenSels,
+            @"scan_ok": @(scan_err == RW_FPDEC_OK),
+            @"bundles": @(scan_st.bundles_scanned),
+            @"decrypted_bundles": @(scan_st.bundles_decrypted),
+            @"binaries_decrypted": @(scan_st.binaries_decrypted),
+            @"pages": @((unsigned long long)scan_st.pages_decrypted),
+            @"errors": @(scan_st.errors),
+        };
+        NSData *okj = [NSJSONSerialization dataWithJSONObject:okd options:0 error:nil];
+        out_json = okj.length ? std::string((const char *)okj.bytes, okj.length) : "{\"status\":\"ok\"}";
+        return (written > 0u) ? 200 : 500;
+    }
+};
+
+static FairPlayAutoEnroll g_fpenroll;
+
 static void
 handle_client(int cfd)
 {
@@ -2410,6 +3231,18 @@ handle_client(int cfd)
 
         if (strcmp(path, "/health") == 0) {
             send_http_json(cfd, 200, "OK", g_state.build_health_json());
+            close(cfd);
+            return;
+        }
+        if (fuxi_ani_path_is_endpoint(path, "/login_code")) {
+            if (strcmp(method, "GET") != 0) {
+                send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+                close(cfd);
+                return;
+            }
+            std::string body = g_state.build_login_code_json();
+            if (!body.empty()) send_http_json(cfd, 200, "OK", body);
+            else send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"login_code_unavailable\"}");
             close(cfd);
             return;
         }
@@ -2649,6 +3482,11 @@ handle_client(int cfd)
         }
 
         bool reprov = (fuxi_ani_path_is_endpoint(path, "/reprovision") || strstr(path, "reprovision=1") != NULL);
+        int plat_override = 0;
+        if (reprov) {
+            if (strstr(path, "platform=mac") != NULL) plat_override = FUXI_ANI_PLAT_MAC;
+            else if (strstr(path, "platform=iphone") != NULL || strstr(path, "platform=ios") != NULL) plat_override = FUXI_ANI_PLAT_IPHONE;
+        }
         if (fuxi_ani_path_is_endpoint(path, "/store")) {
             std::string body = g_state.build_store_headers_json(reprov);
             if (!body.empty()) {
@@ -2663,7 +3501,7 @@ handle_client(int cfd)
             fuxi_ani_path_is_endpoint(path, "/v1/headers") ||
             fuxi_ani_path_is_endpoint(path, "/anisette") ||
             reprov) {
-            std::string body = g_state.build_headers_json(reprov);
+            std::string body = g_state.build_headers_json(reprov, plat_override);
             if (!body.empty()) {
                 send_http_json(cfd, 200, "OK", body);
             } else {
@@ -2721,6 +3559,66 @@ handle_client(int cfd)
             close(cfd);
             return;
         }
+#ifdef ONEIOS_FP_ENROLL
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/enroll_status")) {
+            if (strcmp(method, "GET") != 0) {
+                send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+                close(cfd);
+                return;
+            }
+            send_http_json(cfd, 200, "OK", g_fpenroll.build_status_json());
+            close(cfd);
+            return;
+        }
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/auto_enroll")) {
+            if (strcmp(method, "POST") != 0) {
+                send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+                close(cfd);
+                return;
+            }
+            struct FpEnrollJob {
+                int fd;
+                std::vector<uint8_t> body;
+            };
+            FpEnrollJob *job = new (std::nothrow) FpEnrollJob{ cfd, std::move(req_body) };
+            if (job != NULL) {
+                pthread_t th;
+                if (pthread_create(&th, NULL, [](void *arg) -> void * {
+                    @autoreleasepool {
+                        FpEnrollJob *j = (FpEnrollJob *)arg;
+                        struct timeval etv = { 30, 0 };
+                        (void)setsockopt(j->fd, SOL_SOCKET, SO_SNDTIMEO, &etv, sizeof(etv));
+                        std::string resp;
+                        int st = g_fpenroll.enroll_sync(j->body, resp);
+                        if (!j->body.empty()) {
+                            rw_fp_enroll::secure_zero(j->body.data(), j->body.size());
+                        }
+                        send_http_json(j->fd, st, http_reason(st), resp);
+                        close(j->fd);
+                        delete j;
+                    }
+                    return NULL;
+                }, job) == 0) {
+                    pthread_detach(th);
+                    return; /* the worker owns cfd */
+                }
+                struct timeval etv = { 30, 0 };
+                (void)setsockopt(job->fd, SOL_SOCKET, SO_SNDTIMEO, &etv, sizeof(etv));
+                std::string resp;
+                int st = g_fpenroll.enroll_sync(job->body, resp);
+                if (!job->body.empty()) {
+                    rw_fp_enroll::secure_zero(job->body.data(), job->body.size());
+                }
+                send_http_json(job->fd, st, http_reason(st), resp);
+                close(job->fd);
+                delete job;
+            } else {
+                send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"oom\"}");
+                close(cfd);
+            }
+            return;
+        }
+#endif
         if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/decrypt")) {
             static pthread_mutex_t s_fpdec_mu = PTHREAD_MUTEX_INITIALIZER;
             if (strcmp(method, "POST") != 0) {
@@ -3538,6 +4436,9 @@ main(int argc, char **argv)
         g_state.load_from_disk_locked();
         pthread_mutex_unlock(&g_state.mu);
         g_fpdec_watcher.start();
+#ifdef ONEIOS_FP_ENROLL
+        g_fpenroll.load_state();
+#endif
         if (g_fpdec_watcher.sync_armed_marker() > 0u) {
             os_log_error(g_log, "oneios-anisetted: FairPlay decryptor armed (%{public}s, kqueue watcher active)", RW_FPDEC_DEFAULT_CRED_DIR);
         }

@@ -1965,13 +1965,22 @@ fn macho_header(file: &File, guest_path: &CStr, filetype: u32, file_size: u64) -
     macho::commands_in_file(header.sizeofcmds, limit).then_some((base, limit, header))
 }
 
-/// Returns `Some(cryptid)` if the Mach-O command table contains a FairPlay-encrypted range
-/// (`LC_ENCRYPTION_INFO` `0x21` or `LC_ENCRYPTION_INFO_64` `0x2c`) with `cryptid != 0` and
-/// `cryptsize != 0`. Native `iKernel` has no Apple FairPlay decryption keys, so callers must
-/// fail cleanly (`ENOEXEC`) rather than mapping ciphertext into executable guest memory
-/// (otherwise the guest faults on garbage instructions far from the refusal). Vendored from the
-/// AppleAuthStore integration (PR #547), fixed to log and return ENOEXEC.
-fn find_fairplay_cryptid(cmds: &[u8], ncmds: u32, sizeofcmds: u32) -> Option<u32> {
+/// The FairPlay encryption range of a Mach-O slice (`LC_ENCRYPTION_INFO` / `LC_ENCRYPTION_INFO_64`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FairPlayEncryption {
+    cryptoff: u32,
+    cryptsize: u32,
+    cryptid: u32,
+    /// Offset of the `cryptid` u32 field inside the command table (command table starts after the 32-byte header).
+    cryptid_field_off: u32,
+}
+
+/// Returns the FairPlay-encrypted range if the Mach-O command table contains
+/// `LC_ENCRYPTION_INFO` (`0x21`) or `LC_ENCRYPTION_INFO_64` (`0x2c`) with `cryptid != 0` and
+/// `cryptsize != 0`. Native `iKernel` decrypts the range from per-page keys registered through
+/// `/dev/oneios_fp` (`fairplay_keys`); without keys, callers fail cleanly (`ENOEXEC`) rather than
+/// mapping ciphertext into executable guest memory.
+fn find_fairplay_encryption(cmds: &[u8], ncmds: u32, sizeofcmds: u32) -> Option<FairPlayEncryption> {
     let mut off: u32 = 0;
     for _ in 0..ncmds {
         let mut cmd = 0u32;
@@ -1986,15 +1995,71 @@ fn find_fairplay_cryptid(cmds: &[u8], ncmds: u32, sizeofcmds: u32) -> Option<u32
         };
         if min_sz != 0 && size >= min_sz {
             let c = &cmds[off as usize..(off + size) as usize];
+            let cryptoff = rd_u32(&c[8..]);
             let cryptsize = rd_u32(&c[12..]);
             let cryptid = rd_u32(&c[16..]);
             if cryptid != 0 && cryptsize != 0 {
-                return Some(cryptid);
+                return Some(FairPlayEncryption {
+                    cryptoff,
+                    cryptsize,
+                    cryptid,
+                    cryptid_field_off: macho::kHeaderSize + off + 16,
+                });
             }
         }
         off += size;
     }
     None
+}
+
+/// Cryptid (non-zero) of the FairPlay-encrypted range, if any.
+fn find_fairplay_cryptid(cmds: &[u8], ncmds: u32, sizeofcmds: u32) -> Option<u32> {
+    find_fairplay_encryption(cmds, ncmds, sizeofcmds).map(|e| e.cryptid)
+}
+
+/// Decrypts the FairPlay-encrypted pages of one mapped slice segment.
+///
+/// `vmaddr` is the writable guest mapping of the slice segment whose file range is
+/// `[fileoff, fileoff + filesize)` relative to the slice start (`cryptoff` is relative to the slice
+/// too). Returns the number of pages decrypted, or an error when a page cannot be decrypted.
+///
+/// SAFETY: `vmaddr` must be a writable mapping of `filesize` bytes of the slice at `vmaddr`.
+unsafe fn decrypt_fairplay_segment(
+    keys: &crate::fairplay_keys::KeySet,
+    vmaddr: u64,
+    fileoff: u64,
+    filesize: u64,
+) -> Result<u64, c_int> {
+    let crypt_start = u64::from(keys.cryptoff);
+    let crypt_end = crypt_start + u64::from(keys.cryptsize);
+    let seg_start = fileoff;
+    let seg_end = fileoff + filesize;
+    let lo = crypt_start.max(seg_start);
+    let hi = crypt_end.min(seg_end);
+    if hi <= lo {
+        return Ok(0);
+    }
+    let first = ((lo - crypt_start) >> 12) as u32;
+    let last = ((hi - crypt_start - 1) >> 12) as u32;
+    let mut decrypted = 0u64;
+    for page in first..=last {
+        let page_slice_off = crypt_start + u64::from(page) * u64::from(crate::fairplay_keys::PAGE_SIZE);
+        if page_slice_off < seg_start || page_slice_off + u64::from(crate::fairplay_keys::PAGE_SIZE) > seg_end {
+            return Err(8); // ENOEXEC: encrypted page not wholly mapped by a segment
+        }
+        let rel = (page_slice_off - seg_start) as usize;
+        let ptr = (vmaddr as *mut u8).add(rel);
+        let mut ct = [0u8; crate::fairplay_keys::PAGE_SIZE as usize];
+        // SAFETY: rel..rel+4096 lies inside the writable mapping of filesize bytes.
+        unsafe { ptr::copy_nonoverlapping(ptr, ct.as_mut_ptr(), ct.len()) };
+        let Some(plain) = keys.decrypt_page(page, &ct) else {
+            return Err(8);
+        };
+        // SAFETY: as above; writes decrypted plaintext into the private mapping.
+        unsafe { ptr::copy_nonoverlapping(plain.as_ptr(), ptr, plain.len()) };
+        decrypted += 1;
+    }
+    Ok(decrypted)
 }
 
 // The dispatcher alone cannot tell whether H4 implements the optional
@@ -2069,13 +2134,53 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     if file.read_exact_at(&mut cmds, base + u64::from(macho::kHeaderSize)).is_err() {
         return 8;
     }
-    if let Some(cryptid) = find_fairplay_cryptid(&cmds, ncmds, sizeofcmds) {
-        logf!(
-            "ikernel: loader: %s is FairPlay-encrypted (cryptid=%u); cannot execute without decryption",
-            guest_path.as_ptr(),
-            cryptid as libc::c_uint
-        );
-        return 8; // ENOEXEC
+    let fairplay_enc = find_fairplay_encryption(&cmds, ncmds, sizeofcmds);
+    let mut fairplay_keys: Option<crate::fairplay_keys::KeySet> = None;
+    if let Some(enc) = fairplay_enc {
+        let file_size = st.st_size.max(0) as u64;
+        let slice_ok = enc.cryptid == 1
+            && enc.cryptoff & 4095 == 0
+            && enc.cryptsize & 4095 == 0
+            && enc.cryptsize != 0
+            && u64::from(enc.cryptoff) <= limit
+            && u64::from(enc.cryptsize) <= limit - u64::from(enc.cryptoff);
+        let dev = trap::volume_dev(cbuf(&host)) as u32;
+        let keys = if slice_ok {
+            crate::fairplay_keys::lookup_slice(
+                dev,
+                st.st_ino as u64,
+                file_size,
+                base,
+                header.cputype,
+                header.cpusubtype,
+            )
+            .filter(|k| {
+                k.cryptoff == enc.cryptoff && k.cryptsize == enc.cryptsize && k.page_count == enc.cryptsize / 4096
+            })
+        } else {
+            None
+        };
+        match keys {
+            Some(k) => {
+                ilog!(
+                    kLoad,
+                    "fairplay: %s decrypting %u pages (cryptoff=%u slice=%#llx)",
+                    guest_path.as_ptr(),
+                    k.page_count,
+                    enc.cryptoff,
+                    base as c_ulonglong
+                );
+                fairplay_keys = Some(k);
+            }
+            None => {
+                logf!(
+                    "ikernel: loader: %s is FairPlay-encrypted (cryptid=%u); cannot execute without decryption (no registered /dev/oneios_fp keys or slice mismatch)",
+                    guest_path.as_ptr(),
+                    enc.cryptid as libc::c_uint
+                );
+                return 8; // ENOEXEC
+            }
+        }
     }
     let mut mh: u64 = 0;
     let mut entry: u64 = 0;
@@ -2118,6 +2223,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let mut off: u32 = 0;
     let mut exec_ranges: Vec<(u64, u64)> = Vec::new();
     let mut prefetch_left = readahead::EXE_BUDGET;
+    let mut fairplay_decrypted: u64 = 0;
     for _ in 0..ncmds {
         let mut cmd = 0u32;
         let size = macho::command_at(&cmds, sizeofcmds, off, &mut cmd);
@@ -2186,6 +2292,13 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         // SAFETY: tail of the final host page mapped writable above.
                         unsafe {
                             ptr::write_bytes((vmaddr + filesize) as *mut u8, 0, (mapped - filesize) as usize);
+                        }
+                    }
+                    if let Some(keys) = fairplay_keys.as_ref() {
+                        // SAFETY: r is the writable private mapping of this segment (filesize bytes of the slice).
+                        match unsafe { decrypt_fairplay_segment(keys, r as u64, fileoff, filesize) } {
+                            Ok(pages) => fairplay_decrypted += pages,
+                            Err(e) => return e,
                         }
                     }
                     if (initprot & 4) != 0 {
@@ -2307,6 +2420,17 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         off += size;
     }
     drop(file);
+    if let Some(keys) = fairplay_keys.as_ref() {
+        if fairplay_decrypted != u64::from(keys.page_count) {
+            logf!(
+                "ikernel: loader: %s FairPlay decrypted %llu of %u registered pages; refusing image",
+                guest_path.as_ptr(),
+                fairplay_decrypted as c_ulonglong,
+                keys.page_count
+            );
+            return 8; // ENOEXEC
+        }
+    }
     if !exec_ranges.is_empty() {
         let min_bytes = pacga::STUB_BYTES.max(crate::lse_stub::MAX_STUB_BYTES);
         let _guard = PacgaLockGuard::lock();
@@ -2650,6 +2774,83 @@ mod tests {
         assert!(header(104).is_none(), "short second record");
         file.set_len(8).unwrap();
         assert!(header(104).is_none(), "short file header");
+    }
+
+    #[test]
+    fn fairplay_encryption_command_and_registered_pages_decrypt() {
+        // LC_ENCRYPTION_INFO_64 with cryptoff=0x1000, cryptsize=0x2000 (2 pages), cryptid=1.
+        let mut cmds = Vec::new();
+        cmds.extend_from_slice(&0x2cu32.to_le_bytes());
+        cmds.extend_from_slice(&24u32.to_le_bytes());
+        cmds.extend_from_slice(&0x1000u32.to_le_bytes());
+        cmds.extend_from_slice(&0x2000u32.to_le_bytes());
+        cmds.extend_from_slice(&1u32.to_le_bytes());
+        cmds.extend_from_slice(&0u32.to_le_bytes());
+        let enc = find_fairplay_encryption(&cmds, 1, cmds.len() as u32).unwrap();
+        assert_eq!((enc.cryptoff, enc.cryptsize, enc.cryptid), (0x1000, 0x2000, 1));
+        assert_eq!(enc.cryptid_field_off, macho::kHeaderSize + 16);
+
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::fairplay_keys::init_shm();
+        crate::fairplay_keys::flush_all();
+
+        // Encrypt two deterministic plaintext pages as FairPlay CBC pages with per-page derived keys,
+        // matching fpdec.c's inverse of derive_page_key + AES-128-CBC.
+        let work16: [u8; 16] = [0x5a; 16];
+        let mut records = Vec::new();
+        let mut ciphertext = Vec::new();
+        let mut plaintext = Vec::new();
+        for page in 0..2u64 {
+            let page_off = 0x1000 + page * 0x1000;
+            let wrapped: [u8; 16] = core::array::from_fn(|i| (page as u8) * 0x10 + i as u8 + 1);
+            let iv: [u8; 16] = core::array::from_fn(|i| (page as u8) * 0x20 + i as u8 + 3);
+            let mut pt = [0u8; 0x1000];
+            for (i, b) in pt.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(13).wrapping_add(page as u8 * 7 + 1);
+            }
+            let key = crate::fairplay_keys::derive_page_key(&wrapped, page_off, &work16);
+            // CBC encrypt with the same AES block core used by the decryptor: decryptor exposes only
+            // page decrypt, so encrypt via the module test helper contract (encrypt block through CBC).
+            let ct = crate::fairplay_keys::aes128_cbc_encrypt_page_for_test(&key, &iv, &pt);
+            records.extend_from_slice(&wrapped);
+            records.extend_from_slice(&iv);
+            ciphertext.extend_from_slice(&ct);
+            plaintext.extend_from_slice(&pt);
+        }
+        let req = crate::fairplay_keys::RegReq {
+            magic: crate::fairplay_keys::ABI_MAGIC,
+            version: crate::fairplay_keys::ABI_VERSION,
+            flags: crate::fairplay_keys::FLAG_REPLACE,
+            dev: 0x77,
+            ino: 1234,
+            file_size: 0x3000,
+            slice_offset: 0,
+            cpu_type: macho::kCpuTypeArm64,
+            cpu_subtype: 2,
+            cryptoff: 0x1000,
+            cryptsize: 0x2000,
+            page_count: 2,
+            reserved0: 0,
+            work16,
+            records_user_addr: 1, // unused by register_req (the ioctl layer copies records)
+            records_bytes: records.len() as u64,
+        };
+        crate::fairplay_keys::register_req_for_test(&req, &records).unwrap();
+        let keys = crate::fairplay_keys::lookup_slice(0x77, 1234, 0x3000, 0, macho::kCpuTypeArm64, 2)
+            .expect("registered keyset");
+        // Map a writable buffer representing the slice: header page then 2 ciphertext pages.
+        let mut image = vec![0u8; 0x3000];
+        image[0x1000..0x3000].copy_from_slice(&ciphertext);
+        let pages =
+            unsafe { decrypt_fairplay_segment(&keys, image.as_mut_ptr() as u64, 0, image.len() as u64) }.unwrap();
+        assert_eq!(pages, 2);
+        assert_eq!(&image[0x1000..0x3000], &plaintext[..]);
+        // Wrong slice offset does not match.
+        assert!(crate::fairplay_keys::lookup_slice(0x77, 1234, 0x3000, 0x4000, macho::kCpuTypeArm64, 2).is_none());
+        // Different file size (inode reuse) does not match.
+        assert!(crate::fairplay_keys::lookup_slice(0x77, 1234, 0x3001, 0, macho::kCpuTypeArm64, 2).is_none());
+        crate::fairplay_keys::flush_all();
     }
 
     #[test]

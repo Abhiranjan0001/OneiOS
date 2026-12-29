@@ -5,6 +5,7 @@
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#include <stdint.h>
 
 #include "OneiOSCompatLogic.h"
 

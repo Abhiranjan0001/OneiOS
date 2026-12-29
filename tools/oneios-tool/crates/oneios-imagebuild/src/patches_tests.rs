@@ -301,6 +301,7 @@ fn disabled_sapd_sidecar_is_an_opt_out_even_with_a_downloaded_kit() {
     let root = image_stage("disabled-sapd", &files, &hashes_of(&files));
     conf(&root, "sapd-kit/sapd-ios", "already fetched");
     conf(&root, "sapd-kit/oneios-anisetted", "already fetched");
+    conf(&root, "sapd-kit/oneios-fairplayd", "already fetched");
     conf(&root, "sapd-kit/sapd-home/fp-engines/AOSKit_x86_64", "already fetched");
     let items = scan(&root).unwrap();
     assert_eq!(state_of(&items, "conf"), State::Missing);
@@ -454,6 +455,11 @@ fn native_ikernel_24c69_stage_reports_sapd_kit_and_overlay() {
     assert_eq!(state_of(&stale, "sapd-assets"), State::Applied);
 
     std::fs::write(kit.join(oneios_sapd::ANISETTE_DAEMON), b"oneios-anisetted").unwrap();
+    // Missing oneios-fairplayd also flags sapd-service as Missing.
+    let stale_fp = scan(&root).unwrap();
+    assert_eq!(state_of(&stale_fp, "sapd-service"), State::Missing);
+    assert!(detail_of(&stale_fp, "sapd-service").contains("oneios-fairplayd"));
+    std::fs::write(kit.join(oneios_sapd::FAIRPLAYD_DAEMON), b"oneios-fairplayd").unwrap();
     // Missing AOSKit NAC slice also flags sapd-service as Missing so OneOS refreshes the kit atomically.
     let stale_nac = scan(&root).unwrap();
     assert_eq!(state_of(&stale_nac, "sapd-service"), State::Missing);

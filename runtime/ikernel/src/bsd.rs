@@ -547,6 +547,12 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/idroid-camera-stream" => return open_camera(lflags, 5),
             b"/dev/idroid-camera-front-stream" => return open_camera(lflags, 7),
             b"/dev/idroid-haptic" => return open_haptic(lflags),
+            b"/dev/oneios_fp" => {
+                return match crate::fairplay_keys::open_device(lflags) {
+                    Ok(fd) => Sys::ok(fd as u64),
+                    Err(e) => Sys::fail(e),
+                }
+            }
             b"/dev/oneios-appmount" => return open_package_appmount(lflags),
             b"/dev/idroid-mic-pcm" => return open_microphone(lflags, false),
             b"/dev/idroid-mic-demand" => return open_microphone(lflags, true),
@@ -693,6 +699,15 @@ unsafe fn stat_into(host_path: &CStr, follow: bool, out: &mut d::stat64_, pre_st
             d::stat_from_linux(&st, out);
             return Sys::ok(0);
         }
+        if err == ENOENT && crate::fairplay_keys::is_device_path(host_path) {
+            // SAFETY: lstat failed because the host has no /dev/oneios_fp node; report the emulated char device.
+            let st = &mut st;
+            crate::fairplay_keys::stat_device(host_path, st);
+            st.st_uid = 0;
+            st.st_gid = 0;
+            d::stat_from_linux(&st, out);
+            return Sys::ok(0);
+        }
         if r != 0
             && err == ENOENT
             && crate::baseband::is_available()
@@ -791,6 +806,14 @@ fn do_mmap(a: &[u64]) -> Sys {
             let mut st = zeroed::<libc::stat>();
             if fstat(fd, &mut st) == 0 && st.st_mode & S_IFMT == S_IFREG && st.st_size > off {
                 in_file = (st.st_size - off) as u64;
+            }
+        }
+        // FairPlay cryptid=1 pages registered through /dev/oneios_fp: decrypt the
+        // private file mapping in RAM before it gets executable protection.
+        if !anon && !shared && in_file != 0 && off >= 0 {
+            let plain = crate::fairplay_keys::decrypt_mapping_fd(fd, r.cast::<u8>(), off as u64, len);
+            if plain != 0 {
+                ilog!(kVm, "fairplay: mmap fd %d off %#llx: decrypted %llu pages", fd, off as u64, plain);
             }
         }
         if code {
@@ -952,6 +975,7 @@ fn duplicated(from: c_int, to: c_int, clofork: bool) -> Sys {
         bsd_fs::revision::duplicated(from, to);
         bsd_net::necp_duplicated(from, to, clofork);
         fsevents::fd_duplicated(from, to);
+        crate::fairplay_keys::fd_duplicated(from, to);
     }
     host(to)
 }
@@ -1402,6 +1426,9 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
         return res;
     }
     if let Some(res) = crate::gnss::ioctl(fd, req, arg) {
+        return res;
+    }
+    if let Some(res) = crate::fairplay_keys::ioctl(fd, req, arg) {
         return res;
     }
     unsafe {
@@ -2906,6 +2933,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 bsd_net::net_fd_closed(fd);
                 crate::bt::close_fd(fd);
                 crate::gnss::close_fd(fd);
+                crate::fairplay_keys::close_fd(fd);
                 crate::baseband::close_device_fd(fd);
                 fsevents::forget(fd);
             }
@@ -3105,6 +3133,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             let amode = (if num == B_access { a[1] } else { a[2] } as c_int) & 7;
             if hp == torch::kDevice {
+                return if amode & X_OK != 0 { Sys::fail(d::EACCES_) } else { Sys::ok(0) };
+            }
+            if crate::fairplay_keys::is_device_path(hp) {
                 return if amode & X_OK != 0 { Sys::fail(d::EACCES_) } else { Sys::ok(0) };
             }
             if crate::bt::is_available() && crate::bt::is_device_path(hp) {

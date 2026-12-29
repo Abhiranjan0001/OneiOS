@@ -60,6 +60,16 @@ bool native_aks_state_enabled(void);
 uint32_t native_aks_lock_state(void);
 void native_aks_call(uint32_t selector, int32_t result, IOExternalMethodArguments *args);
 void native_aks_opened(void);
+// AppleKeyStoreState (25b0619) hooks. native_aks_device_id is required (no weak default); the others have weak
+// defaults in NativeKeyStoreEvents.cpp and these strong definitions set the hosted board's policy.
+size_t native_aks_device_id(uint8_t *out, size_t capacity);
+int native_aks_ref_key_enabled(void);
+int native_aks_keybag_enabled(void);
+int native_aks_passcode_reset(void);
+int native_aks_soft_screen_lock(void);
+int native_aks_per_user_not_found(void);
+int native_aks_per_user_enabled(void);
+void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result);
 }
 
 namespace {
@@ -210,15 +220,12 @@ IOReturn writeStructOutput(IOExternalMethodArguments *args, const uint8_t *bytes
 
 // Stable per-device 16-byte system keybag UUID derived from /arm-io/data-store's volume UUID and seed hash
 // (written by xnuhost's loader), falling back to kRoot when absent.
-void makeSystemBagUuid()
+// SHA-256 over `label` and the Data store's volume UUID + seed hash, or kRoot when the store is absent.
+void storeDigest(const char *label, size_t labelSize, uint8_t digest[32])
 {
     SHA256_CTX ctx;
     SHA256_Init(&ctx);
-    static const char label[] = "OneiOS AppleKeyStore bag uuid v1";
-    const uint8_t handleBe[4] = {0, 0, 0, 0};
-    SHA256_Update(&ctx, label, sizeof label - 1);
-    SHA256_Update(&ctx, handleBe, sizeof handleBe);
-
+    SHA256_Update(&ctx, label, labelSize);
     bool fromStore = false;
     if (IORegistryEntry *dt = IORegistryEntry::fromPath("/arm-io/data-store", gIODTPlane)) {
         OSData *uuid = OSDynamicCast(OSData, dt->getProperty("oneios,volume-uuid"));
@@ -233,13 +240,87 @@ void makeSystemBagUuid()
     if (!fromStore) {
         SHA256_Update(&ctx, kRoot, sizeof kRoot);
     }
+    SHA256_Final(digest, &ctx);
+}
 
+void makeSystemBagUuid()
+{
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    static const char label[] = "OneiOS AppleKeyStore bag uuid v1";
+    const uint8_t handleBe[4] = {0, 0, 0, 0};
+    SHA256_Update(&ctx, label, sizeof label - 1);
+    SHA256_Update(&ctx, handleBe, sizeof handleBe);
+    bool fromStore = false;
+    if (IORegistryEntry *dt = IORegistryEntry::fromPath("/arm-io/data-store", gIODTPlane)) {
+        OSData *uuid = OSDynamicCast(OSData, dt->getProperty("oneios,volume-uuid"));
+        OSData *sha = OSDynamicCast(OSData, dt->getProperty("oneios,sha256"));
+        if (uuid && uuid->getLength() > 0 && sha && sha->getLength() > 0) {
+            SHA256_Update(&ctx, uuid->getBytesNoCopy(), uuid->getLength());
+            SHA256_Update(&ctx, sha->getBytesNoCopy(), sha->getLength());
+            fromStore = true;
+        }
+        dt->release();
+    }
+    if (!fromStore) {
+        SHA256_Update(&ctx, kRoot, sizeof kRoot);
+    }
     uint8_t digest[32];
     SHA256_Final(digest, &ctx);
     oneios_aks::formatBagUuidV8(digest, gSystemBagUuid);
     memset(digest, 0, sizeof digest);
 }
 }  // namespace
+
+// Stable per-device identity for AppleKeyStoreState's software deviceKey() (selector 43 ref-key blobs, 31 guuid/uuuid,
+// 23 UUID, 10/11 native wrap): SHA-256 of a domain label and the Data store's volume UUID + seed hash, falling back
+// to kRoot. Returns the bytes written (up to capacity, all 32 when capacity >= 32) or 0 when capacity is too small.
+extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity)
+{
+    if (!out || capacity == 0) return 0;
+    uint8_t digest[32];
+    static const char label[] = "OneiOS AppleKeyStore device id v1";
+    storeDigest(label, sizeof label - 1, digest);
+    const size_t n = capacity < sizeof digest ? capacity : sizeof digest;
+    memset(out, 0, capacity);
+    memcpy(out, digest, n);
+    memset(digest, 0, sizeof digest);
+    return n;
+}
+
+extern "C" int native_aks_ref_key_enabled(void)
+{
+    return 1; // ctkd symmetric ref keys through the software deviceKey (derived from native_aks_device_id)
+}
+
+extern "C" int native_aks_keybag_enabled(void)
+{
+    return 0; // hosted keybag stays off (software class-key wraps, system bag always loaded)
+}
+
+extern "C" int native_aks_passcode_reset(void)
+{
+    return 0;
+}
+
+extern "C" int native_aks_soft_screen_lock(void)
+{
+    return 0; // no soft screen-lock latch; selectors 8/32 are native now
+}
+
+extern "C" int native_aks_per_user_not_found(void)
+{
+    return 0;
+}
+
+extern "C" int native_aks_per_user_enabled(void)
+{
+    return 0;
+}
+
+extern "C" void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t)
+{
+}
 
 IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args)
 {

@@ -15,7 +15,7 @@ use crate::shm;
 mod acm;
 mod awdl;
 mod car_touch;
-mod fairplay;
+pub(crate) mod fairplay;
 mod pointer;
 mod time_sync;
 
@@ -235,6 +235,7 @@ pub fn init() {
     }
     g_io_stats.store(shm::make::<IoStats>(1), Ordering::Release);
     fairplay::init_shm();
+    crate::fairplay_keys::init_shm();
     crate::bsd_fs::storage::init();
     prepare_registry();
 }
@@ -485,6 +486,10 @@ const kIOReturnNoDevice: i32 = 0xe00002c0_u32 as i32;
 const kIOReturnNotPrivileged: i32 = 0xe00002c1_u32 as i32;
 const kIOReturnNoMemory: i32 = 0xe00002bd_u32 as i32;
 const kIOReturnNoSpace: i32 = 0xe00002db_u32 as i32;
+const kIOReturnTimeout: i32 = 0xe00002d6_u32 as i32;
+const kIOReturnNotReady: i32 = 0xe00002d8_u32 as i32;
+const kIOReturnBusy: i32 = 0xe00002d5_u32 as i32;
+const kIOReturnNotPermitted: i32 = 0xe00002e2_u32 as i32;
 const kAksRefKeyOperation: u32 = 43; // AppleKeyStore: an operation on a SEP reference key
 const kWrappedKeyMagic: u32 = 0x574b4449; // 'IDKW': AppleKeyStore wrapped keys
 
@@ -7269,6 +7274,117 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
 // User clients: services that accept io_connect_method without doing anything need a
 // class name here; the rest answer kIOReturnUnsupported.
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
+/// Selector dispatch for AppleKeyStore (native iKernel, no SEP): returns (inband bytes, scalar outputs).
+fn aks_selector(
+    selector: u32,
+    scalars: &[u64],
+    inband: &[u8],
+    inband_out: usize,
+    scalar_out: usize,
+) -> Result<(Vec<u8>, Vec<u64>, u64), i32> {
+    use crate::aks_soft;
+    let mut oscal = vec![0u64; scalar_out];
+    match selector {
+        0 | 4 | 5 | 12 | 13 | 26 | 27 | 55 | 101 | 102 | 160 | 8 | 32 => Ok((Vec::new(), oscal, 0)),
+        7 => {
+            if scalar_out < 1 {
+                return Err(kIOReturnBadArgument);
+            }
+            // Hosted AppleKeyStoreState: unlocked since boot (4), no passcode bits on the phone.
+            oscal[0] = if identity::phone() { 4 } else { GUEST_LOCK_STATE };
+            Ok((Vec::new(), oscal, 0))
+        }
+        17 | 35 if identity::phone() => {
+            if scalars.len() > 1 || scalar_out != 0 || !inband.is_empty() {
+                return Err(kIOReturnBadArgument);
+            }
+            if scalars.first().is_some_and(|&h| h != 0) {
+                return Err(kIOReturnNotFound);
+            }
+            let state = guest_device_state(GUEST_LOCK_STATE)?;
+            Ok((state, oscal, 0))
+        }
+        10 => {
+            // aks_wrap_key: scalars {handle, class}, key in, wrapped out, class as scalar out.
+            let cls = scalars.get(1).copied().unwrap_or(0) as u32;
+            let key = inband;
+            if key.is_empty() || key.len() > 512 {
+                return Err(kIOReturnBadArgument);
+            }
+            let wrapped = aks_soft::wrap_key(&aks_soft::class_key(cls), key).ok_or(kIOReturnError)?;
+            if inband_out < wrapped.len() {
+                return Err(kIOReturnNoSpace);
+            }
+            if scalar_out >= 1 {
+                oscal[0] = cls as u64;
+            }
+            Ok((wrapped, oscal, 0))
+        }
+        11 => {
+            // aks_unwrap_key: scalars {handle, class}, wrapped in, key out. Accept legacy 'IDKW' too.
+            let cls = scalars.get(1).copied().unwrap_or(0) as u32;
+            if inband.len() > 8 && u32::from_le_bytes(inband[0..4].try_into().unwrap()) == kWrappedKeyMagic {
+                let env_cls = u32::from_le_bytes(inband[4..8].try_into().unwrap());
+                if env_cls != cls || inband_out < inband.len() - 8 {
+                    return Err(kIOReturnBadArgument);
+                }
+                return Ok((inband[8..].to_vec(), oscal, 0));
+            }
+            let key = aks_soft::unwrap_key(&aks_soft::class_key(cls), inband).ok_or(kIOReturnError)?;
+            if inband_out < key.len() {
+                return Err(kIOReturnNoSpace);
+            }
+            Ok((key, oscal, 0))
+        }
+        23 => {
+            // aks_get_bag_uuid: handle 0 -> stable RFC 9562 v8 UUID; other handles NotFound.
+            if scalars.len() != 1 || scalar_out != 0 {
+                return Err(kIOReturnBadArgument);
+            }
+            if scalars[0] != 0 {
+                return Err(kIOReturnNotFound);
+            }
+            let uuid = aks_soft::system_bag_uuid();
+            if inband_out < 16 {
+                return Err(kIOReturnNoSpace);
+            }
+            Ok((uuid.to_vec(), oscal, 0))
+        }
+        31 => {
+            // aks_get_configuration: optional single bag scalar, DER set out.
+            if scalars.len() > 1 || scalar_out != 0 {
+                return Err(kIOReturnBadArgument);
+            }
+            let cfg = aks_soft::encode_config();
+            if inband_out < cfg.len() {
+                return Err(kIOReturnNoSpace);
+            }
+            Ok((cfg, oscal, 0))
+        }
+        40 => {
+            // aks_generation: scalars {bag, operation}, scalar out generation 0.
+            if scalars.len() != 2 || scalar_out != 1 {
+                return Err(kIOReturnBadArgument);
+            }
+            Ok((Vec::new(), oscal, 0))
+        }
+        43 if identity::phone() => {
+            // aks_ref_key_*: scalar_in {bag}, DER request in, DER reply out, or an error code.
+            if scalars.len() != 1 || scalar_out != 0 || inband.is_empty() {
+                return Err(kIOReturnBadArgument);
+            }
+            let reply = aks_soft::ref_key_method(inband)?;
+            if inband_out < reply.len() {
+                return Err(kIOReturnNoSpace);
+            }
+            Ok((reply, oscal, 0))
+        }
+        57 => Err(kIOReturnNotReady),
+        139 => Err(kIOReturnNotFound),
+        _ => Ok((Vec::new(), oscal, 0)),
+    }
+}
+
 fn accepting(cls: &[u8]) -> bool {
     matches!(
         cls,
@@ -8722,9 +8838,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     return true;
                 }
                 if fairplay::handles(node) {
-                    if async_ || cn.type_ != 0 {
+                    if async_ {
                         out.ret = kIOReturnUnsupported;
-                    } else if let Err(err) = fairplay::call(&rd, out) {
+                    } else if let Err(err) = fairplay::call(&rd, cn.type_, out) {
                         out.ret = err;
                     }
                     return true;
@@ -9210,91 +9326,43 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     let command = inband[kCommand];
                     obytes[kResult] = if command == kGetKeyFromIndex { kKeyIndexRangeError } else { kKeyNotFound };
                 }
-            } else if cls == b"AppleKeyStore" && selector == 7 && scalar_out >= 1 {
-                // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
-                // has been unlocked since boot 4. A phone without a passcode: its keybag is open
-                // from boot on (what waits for "first unlock" goes ahead).
-                oscal[0] = GUEST_LOCK_STATE;
-            } else if cls == b"AppleKeyStore" && matches!(selector, 17 | 35) && identity::phone() {
-                // Device state and extended device state, read-only. The
-                // native phone models just the system bag (handle zero).
-                if scalars.len() > 1 || scalar_out != 0 || !inband.is_empty() {
-                    out.ret = kIOReturnBadArgument;
-                    return true;
-                }
-                if scalars.first().is_some_and(|&handle| handle != 0) {
-                    out.ret = kIOReturnNotFound;
-                    return true;
-                }
-                let state = match guest_device_state(GUEST_LOCK_STATE) {
-                    Ok(state) => state,
+            } else if cls == b"AppleKeyStore" {
+                // The software AppleKeyStore, at parity with hosted OneiOSKeyStore.cpp + AppleKeyStoreState 25b0619:
+                // lock state 4 (unlocked since boot), device state DER (17/35), RFC 5649 per-class wrap (10/11),
+                // v8 bag UUID (23), configuration DER (31), generation (40), symmetric ref keys (43), remote peer
+                // NotReady (57) and the handshake/bookkeeping selectors. No keybag and no SEP.
+                let result = aks_selector(selector, &scalars, &inband, inband_out as usize, scalar_out as usize);
+                match result {
                     Err(err) => {
                         out.ret = err;
                         return true;
                     }
-                };
-                if ool_out != 0 {
-                    if ool_out < state.len() as u64 {
-                        out.ret = kIOReturnNoSpace;
-                        return true;
+                    Ok((reply, oscal_out, ool_len)) => {
+                        let mut reply = reply;
+                        if ool_out != 0 {
+                            if reply.len() as u64 > ool_out {
+                                out.ret = kIOReturnNoSpace;
+                                return true;
+                            }
+                            if !guest_output(ool_addr, &reply) {
+                                out.ret = kIOReturnBadArgument;
+                                return true;
+                            }
+                            ool_written = reply.len() as u64;
+                            inband_out = 0;
+                            reply = Vec::new();
+                        } else if reply.len() > inband_out as usize {
+                            out.ret = kIOReturnNoSpace;
+                            return true;
+                        }
+                        obytes = reply;
+                        inband_out = obytes.len() as u32;
+                        for (i, v) in oscal_out.iter().enumerate().take(oscal.len()) {
+                            oscal[i] = *v;
+                        }
+                        let _ = ool_len;
                     }
-                    if !crate::trap::copy_out(ool_addr, state.as_ptr().cast(), state.len()) {
-                        out.ret = kIOReturnBadArgument;
-                        return true;
-                    }
-                    ool_written = state.len() as u64;
-                    inband_out = 0;
-                } else if state.len() > inband_out as usize {
-                    out.ret = kIOReturnNoSpace;
-                    return true;
-                } else {
-                    inband_out = state.len() as u32;
-                    obytes = state;
                 }
-            } else if cls == b"AppleKeyStore" && selector == 10 && !inband.is_empty() && inband.len() <= 64 {
-                // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
-                // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
-                // that keeps a secret from whoever holds the files: a wrapped key is the key in an
-                // envelope (magic, class, then the key: 8 bytes longer, as AES key wrap makes it)
-                // that only unwraps as the class it was wrapped for.
-                let cls_id = if scalars.len() > 1 { scalars[1] as u32 } else { 0 };
-                if (inband_out as usize) < 8 + inband.len() {
-                    out.ret = kIOReturnNoSpace;
-                    return true;
-                }
-                inband_out = (8 + inband.len()) as u32;
-                obytes.resize(inband_out as usize, 0);
-                obytes[0..4].copy_from_slice(&kWrappedKeyMagic.to_le_bytes());
-                obytes[4..8].copy_from_slice(&cls_id.to_le_bytes());
-                obytes[8..8 + inband.len()].copy_from_slice(&inband);
-                if scalar_out >= 1 {
-                    oscal[0] = cls_id as u64;
-                }
-            } else if cls == b"AppleKeyStore" && selector == 11 {
-                // aks_unwrap_key(wrapped, class, handle) -> key
-                let mut env = [0u32; 2];
-                if inband.len() >= 8 {
-                    env[0] = u32::from_le_bytes(inband[0..4].try_into().unwrap());
-                    env[1] = u32::from_le_bytes(inband[4..8].try_into().unwrap());
-                }
-                let cls_wanted = if scalars.len() > 1 { scalars[1] as u32 } else { 0 };
-                if inband.len() <= 8
-                    || env[0] != kWrappedKeyMagic
-                    || env[1] != cls_wanted
-                    || (inband_out as usize) < inband.len() - 8
-                {
-                    out.ret = kIOReturnBadArgument; // not a key wrapped here, or for another class
-                    return true;
-                }
-                inband_out = (inband.len() - 8) as u32;
-                obytes = inband[8..].to_vec();
-            } else if cls == b"AppleKeyStore" && selector == kAksRefKeyOperation && identity::phone() {
-                // Every reference key operation (create, sign, key agreement): the key lives in the
-                // SEP, and there is none here. A success with an empty reply gave ctkd a key of type 0,
-                // which aborts it ("Unexpected aks_key_type 0"). Its clients then wait for ever:
-                // identityservicesd, CommCenter, callservicesd and with them the Phone app.
-                out.ret = kIOReturnUnsupported;
-                return true;
             } else if cls == b"IOPMrootDomain" && selector == 17 && scalar_out >= 1 {
                 // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
                 // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;
@@ -10692,7 +10760,7 @@ mod tests {
         let lock = aks_query(&build_method_req(7, &[0], &[], 0, 1));
         assert_eq!(lock.ret, 0);
         let flags = u64::from_ne_bytes(lock.payload[8..16].try_into().unwrap());
-        assert_eq!(flags, GUEST_LOCK_STATE);
+        assert_eq!(flags, 4); // hosted AppleKeyStoreState: unlocked since boot
         assert_eq!(guest_device_state(flags & !GUEST_NO_PASSCODE), Err(kIOReturnUnsupported));
         assert_eq!(guest_device_state(flags | 1), Err(kIOReturnUnsupported));
         for selector in [17, 35] {
@@ -10715,12 +10783,13 @@ mod tests {
             assert_eq!(aks_query(&indirect).ret, kIOReturnBadArgument);
         }
 
-        // A reference key operation (43) must fail: there is no SEP to hold the key.
-        let denied = aks_query(&build_method_req(kAksRefKeyOperation, &[], &[0x31, 0], 64, 0));
+        // A reference key operation (43) is a DER request: an empty dict asks for an unknown op (Unsupported).
+        let unknown_op = [0x31, 0x07, 0x30, 0x05, 0x0c, 0x01, b'o', 0x0c, 0x00];
+        let denied = aks_query(&build_method_req(kAksRefKeyOperation, &[0], &unknown_op, 64, 0));
         assert_eq!(denied.ret, kIOReturnUnsupported);
         assert!(denied.payload.is_empty());
 
-        // AppleKeyStore wrap (10) & unwrap (11)
+        // AppleKeyStore wrap (10) & unwrap (11): RFC 5649 under the per-class key (24 bytes for this 16-byte key).
         let key = b"0123456789abcdef";
         let body = build_method_req(10, &[0, 4], key, 64, 1);
         let rq = Request {
@@ -10734,7 +10803,7 @@ mod tests {
         assert!(serve(Kobj::kIoConnect, &rq, &mut out));
         assert_eq!(out.ret, 0);
         let wrapped_len = u32::from_ne_bytes(out.payload[0..4].try_into().unwrap()) as usize;
-        assert_eq!(wrapped_len, 8 + key.len());
+        assert_eq!(wrapped_len, 24);
         let wrapped = out.payload[4..4 + wrapped_len].to_vec();
 
         // Unwrap with matching class succeeds
@@ -10763,7 +10832,7 @@ mod tests {
         };
         let mut out3 = ReplySpec::default();
         assert!(serve(Kobj::kIoConnect, &rq3, &mut out3));
-        assert_eq!(out3.ret, kIOReturnBadArgument);
+        assert_eq!(out3.ret, kIOReturnError);
 
         // AppleSMC selector 2 (kGetKeyFromIndex -> 0xb8, other -> 0x84)
         let smc_conn = conns().add(Connection::new(base + 1, 0)) as u64;

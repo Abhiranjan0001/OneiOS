@@ -477,11 +477,14 @@ pub(super) fn prepare_compat(lane: &mut Lane) -> Result<PathBuf, String> {
         "tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs",
         "userland/anisette",
         "tools/oneios-tool/crates/oneios-tool/src/build_anisette.rs",
+        "userland/fairplay",
+        "tools/oneios-tool/crates/oneios-tool/src/build_guest.rs",
     ];
     compat_inputs.extend_from_slice(GUEST_TOOLS);
     cached(lane, "compat", &compat_inputs, &compat, |l| {
         l.run(l.tool(&["build", "guest", "compat", "--out"]).arg(&compat))?;
-        l.run(l.tool(&["build", "guest", "anisette", "--out"]).arg(compat.join("oneios-anisetted")))
+        l.run(l.tool(&["build", "guest", "anisette", "--out"]).arg(compat.join("oneios-anisetted")))?;
+        l.run(l.tool(&["build", "guest", "fairplayd", "--out"]).arg(compat.join("oneios-fairplayd")))
     })?;
     Ok(compat)
 }
@@ -519,7 +522,8 @@ pub(super) fn run(
         } else {
             let guest = out.join("guest");
             let mut compat = shared_compat.unwrap_or_else(|| guest.join("compat"));
-            let has_shared_compat = compat.join("oneios-anisetted").is_file();
+            let has_shared_compat =
+                compat.join("oneios-anisetted").is_file() && compat.join("oneios-fairplayd").is_file();
             let metal_kind = default_metal_kind(args.metal_rt, args.metal_legacy);
             let dir_flavor = match metal_kind {
                 "624bab3" => "default",

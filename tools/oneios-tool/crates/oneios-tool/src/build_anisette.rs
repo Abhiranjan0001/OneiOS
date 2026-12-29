@@ -5,8 +5,8 @@
 //! A Rust port of AppleAuthStore's `scripts/build-anisetted.py` (no Python per
 //! CLAUDE.md). It cross-compiles, for the pinned arm64e iOS target:
 //!   1. MbedTLS 3.6.2 `libmbedcrypto.a` (cmake),
-//!   2. `apple-auth` v0.1.3 ADI/Store core (pinned commit, with the vendored
-//!      `apple-auth-store-v1-md.patch` applied as a separate patch) into
+//!   2. `apple-auth` v0.1.6 ADI/Store core (pinned commit, with
+//!      `apple-auth-store-v1-md.patch` from the AppleAuthStore submodule applied as a separate patch) into
 //!      `libapple_auth_adi.a` (MIT),
 //!   3. the vendored `userland/anisette/fpdec.c` (`-DUNIXNU_FPDEC_LIBRARY_ONLY`),
 //!   4. the vendored `userland/anisette/oneios_anisetted.mm`, linked against the
@@ -29,9 +29,12 @@ use rayon::prelude::*;
 
 use super::{build_jobs, checked, output_text, IosEnv, Result};
 
+/// The AppleAuthStore submodule (gitlink `39ff0b8`, PR #12): its `anisetted/` supplies
+/// `redwood_fp_enroll.*` and `apple-auth-store-v1-md.patch` at the same pin as the files.
+pub const APPLEAUTHSTORE_DIR: &str = "userland/anisette/AppleAuthStore";
 const APPLE_AUTH_REPO: &str = "https://github.com/apple-auth/apple-auth.git";
-const APPLE_AUTH_TAG: &str = "v0.1.3";
-const APPLE_AUTH_COMMIT: &str = "98c862f7bebc8283a9b87f1578e703f0765dc81d";
+const APPLE_AUTH_TAG: &str = "v0.1.6";
+const APPLE_AUTH_COMMIT: &str = "e8d4002c6eb51944d5aa05b0f45d035205939e0b";
 
 const MBEDTLS_URL: &str = "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2";
 const MBEDTLS_SHA256: &str = "8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca";
@@ -139,9 +142,14 @@ impl Tooling {
 
 pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
     let ani_dir = root.join("userland/anisette");
-    let patch = ani_dir.join("apple-auth-store-v1-md.patch");
+    let aas_dir = root.join(APPLEAUTHSTORE_DIR);
+    let patch = aas_dir.join("anisetted/apple-auth-store-v1-md.patch");
     if !patch.is_file() {
-        return Err(format!("anisette: missing {}", patch.display()).into());
+        return Err(format!(
+            "anisette: missing {} (git submodule update --init {APPLEAUTHSTORE_DIR})",
+            patch.display()
+        )
+        .into());
     }
 
     if let Some(checkout) = &opts.self_test_patch {
@@ -161,7 +169,9 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
 
     let mm = ani_dir.join("oneios_anisetted.mm");
     let fpdec = ani_dir.join("fpdec.c");
-    for p in [&mm, &fpdec] {
+    let enroll_dir = aas_dir.join("anisetted");
+    let enroll_src = enroll_dir.join("redwood_fp_enroll.cpp");
+    for p in [&mm, &fpdec, &enroll_src] {
         if !p.is_file() {
             return Err(format!("anisette: missing {}", p.display()).into());
         }
@@ -198,6 +208,21 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
     ios.apply(&mut cc);
     checked(&mut cc, "compile fpdec.c")?;
 
+    let enroll_obj = out.with_file_name("redwood_fp_enroll.o");
+    let mut ecxx = Command::new(root.join("scripts/ios/ios-clang++"));
+    ecxx.current_dir(root)
+        .args(["-std=c++20", "-O2", "-g0", "-Wall", "-Wextra", "-Wno-unused-function"])
+        .arg("-I")
+        .arg(&enroll_dir)
+        .arg("-I")
+        .arg(&deps.mbed_inc)
+        .arg("-c")
+        .arg(&enroll_src)
+        .arg("-o")
+        .arg(&enroll_obj);
+    ios.apply(&mut ecxx);
+    checked(&mut ecxx, "compile redwood_fp_enroll.cpp")?;
+
     let mut cxx = Command::new(root.join("scripts/ios/ios-clang++"));
     cxx.current_dir(root)
         .args(["-std=c++20", "-O2", "-g0", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-function"])
@@ -205,11 +230,14 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
         .arg("-I")
         .arg(&ani_dir)
         .arg("-I")
+        .arg(&enroll_dir)
+        .arg("-I")
         .arg(&deps.aa_inc)
         .arg("-I")
         .arg(&deps.mbed_inc)
         .arg(&mm)
         .arg(&fpdec_obj)
+        .arg(&enroll_obj)
         .arg(&deps.aa_lib)
         .arg(&deps.mbed_lib)
         .args(["-framework", "Foundation", "-framework", "Security"])
@@ -218,6 +246,7 @@ pub fn build(root: &Path, opts: &Options) -> Result<PathBuf> {
     ios.apply(&mut cxx);
     checked(&mut cxx, "compile and link oneios-anisetted")?;
     let _ = fs::remove_file(&fpdec_obj);
+    let _ = fs::remove_file(&enroll_obj);
     fs::set_permissions(&out, fs::Permissions::from_mode(0o755))?;
 
     if !opts.no_sign {

@@ -33,16 +33,24 @@ const ANISETTE_ADDON_PATH: &str = "addons/oneios-anisetted";
 const ANISETTE_LABEL: &str = "com.oneios.anisetted";
 const ANISETTE_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.anisetted.plist";
 
+// The on-device offline FairPlay IPA decryption daemon, staged beside sapd-ios and started on 127.0.0.1:6968.
+const FAIRPLAYD_DAEMON: &str = kit::FAIRPLAYD_DAEMON;
+const FAIRPLAYD_ADDON_PATH: &str = "addons/oneios-fairplayd";
+const FAIRPLAYD_LABEL: &str = "com.oneios.fairplayd";
+const FAIRPLAYD_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.fairplayd.plist";
+
 // The optional AppleAuthStore compat members: OneiOS's split Apple ID / activation / location / FairPlay shims
-// (injected per program by runtime/ikernel/src/proc.rs) and the Anisette provider. Each is staged when present in
-// the source and cleaned from the scratch payload when absent; none is required, so older sets still prepare.
+// (injected per program by runtime/ikernel/src/proc.rs), the Anisette provider and the offline FairPlay daemon.
+// Each is staged when present in the source and cleaned from the scratch payload when absent; none is required, so
+// older sets still prepare.
 // `(payload rel under /private/var/oneios/native-sapd, addon-entry name)`.
-const OPTIONAL_COMPAT: [(&str, &str); 5] = [
+const OPTIONAL_COMPAT: [(&str, &str); 6] = [
     (APPLEID_DYLIB, APPLEID_ADDON_PATH),
     (ACTIVATION_DYLIB, ACTIVATION_ADDON_PATH),
     (LOCATION_DYLIB, LOCATION_ADDON_PATH),
     (FAIRPLAY_DYLIB, FAIRPLAY_ADDON_PATH),
     (ANISETTE_DAEMON, ANISETTE_ADDON_PATH),
+    (FAIRPLAYD_DAEMON, FAIRPLAYD_ADDON_PATH),
 ];
 
 const OPTIONAL_NAC_ASSETS: [&str; 3] = [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL];
@@ -69,10 +77,10 @@ fn verify_nac_asset(rel: &str, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// True for an optional member that must land in the guest with an execute bit (the Anisette daemon and the shim
-/// dylibs under `lib/`).
+/// True for an optional member that must land in the guest with an execute bit (the Anisette and FairPlay daemons
+/// and the shim dylibs under `lib/`).
 fn optional_is_executable(rel: &str) -> bool {
-    rel == ANISETTE_DAEMON || rel.starts_with("lib/")
+    rel == ANISETTE_DAEMON || rel == FAIRPLAYD_DAEMON || rel.starts_with("lib/")
 }
 
 fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -106,7 +114,12 @@ fn daemon_job(label: &str, program: &str, log: &str, env: &[(&str, &str)]) -> P 
     job
 }
 
-fn session_cache(root: &Path, include_sapd: bool, include_anisette: bool) -> Result<Option<Vec<u8>>> {
+fn session_cache(
+    root: &Path,
+    include_sapd: bool,
+    include_anisette: bool,
+    include_fairplayd: bool,
+) -> Result<Option<Vec<u8>>> {
     let disabled = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
     let disabled_doc = if disabled.try_exists()? { Some(document(&disabled)?) } else { None };
     if include_sapd && disabled_doc.as_ref().is_some_and(|d| d.get(LABEL).is_some_and(P::truthy)) {
@@ -118,6 +131,8 @@ fn session_cache(root: &Path, include_sapd: bool, include_anisette: bool) -> Res
         jobs.contains(JOB) || jobs.items().iter().any(|(_, job)| job.get("Label").and_then(P::as_str) == Some(LABEL));
     let has_existing_anisette = jobs.contains(ANISETTE_JOB)
         || jobs.items().iter().any(|(_, job)| job.get("Label").and_then(P::as_str) == Some(ANISETTE_LABEL));
+    let has_existing_fairplayd = jobs.contains(FAIRPLAYD_JOB)
+        || jobs.items().iter().any(|(_, job)| job.get("Label").and_then(P::as_str) == Some(FAIRPLAYD_LABEL));
     if include_sapd && has_existing_sapd {
         return Ok(None);
     }
@@ -145,6 +160,20 @@ fn session_cache(root: &Path, include_sapd: bool, include_anisette: bool) -> Res
                 "/private/var/oneios/native-sapd/oneios-anisetted",
                 "/private/var/tmp/oneios-anisetted.log",
                 &[("ONEIOS_ADI_DIR", "/private/var/oneios/adi")],
+            ),
+        );
+        added = true;
+    }
+    // The on-device offline FairPlay IPA decryption daemon on 127.0.0.1:6968.
+    let fairplayd_disabled = disabled_doc.as_ref().is_some_and(|d| d.get(FAIRPLAYD_LABEL).is_some_and(P::truthy));
+    if include_fairplayd && !fairplayd_disabled && !has_existing_fairplayd {
+        jobs.set(
+            FAIRPLAYD_JOB,
+            daemon_job(
+                FAIRPLAYD_LABEL,
+                "/private/var/oneios/native-sapd/oneios-fairplayd",
+                "/private/var/tmp/oneios-fairplayd.log",
+                &[("ONEIOS_FAIRPLAY_STATE_DIR", "/private/var/oneios")],
             ),
         );
         added = true;
@@ -186,7 +215,7 @@ fn read_under(base: &Path, rel: &str, limit: u64) -> Result<Vec<u8>> {
 }
 
 fn verify_binary(rel: &str, data: &[u8], trust: Option<&json::Value>) -> Result<()> {
-    let kind: u32 = if rel == SAPD_DAEMON || rel == ANISETTE_DAEMON { 2 } else { 6 };
+    let kind: u32 = if rel == SAPD_DAEMON || rel == ANISETTE_DAEMON || rel == FAIRPLAYD_DAEMON { 2 } else { 6 };
     let slices = macho::describe(data).map_err(anyhow::Error::msg)?;
     ensure!(data.get(12..16) == Some(&kind.to_le_bytes()) && slices.len() == 1, "wrong Mach-O type for {rel}");
     let slice = &slices[0];
@@ -473,10 +502,11 @@ fn prepare_with_runtime(
     }
     let has_sapd = payload.contains_key(SAPD_DAEMON);
     let has_anisette = payload.contains_key(ANISETTE_DAEMON);
-    if !has_sapd && !has_anisette {
+    let has_fairplayd = payload.contains_key(FAIRPLAYD_DAEMON);
+    if !has_sapd && !has_anisette && !has_fairplayd {
         return Ok("off (no enabled service)");
     }
-    let Some(cache) = session_cache(root, has_sapd, has_anisette)? else {
+    let Some(cache) = session_cache(root, has_sapd, has_anisette, has_fairplayd)? else {
         return Ok("off (unsupported root or existing job policy)");
     };
     // The caller mounts only after a successful ready response. Never activate a previous session on error. Remove any
@@ -624,7 +654,8 @@ mod tests {
         ];
         if complete {
             for (rel, _) in OPTIONAL_COMPAT {
-                let data = if rel == ANISETTE_DAEMON { &files[2].2 } else { &files[3].2 };
+                let is_daemon = rel == ANISETTE_DAEMON || rel == FAIRPLAYD_DAEMON;
+                let data = if is_daemon { &files[2].2 } else { &files[3].2 };
                 files.push((format!("oneios/sapd/{rel}"), 0o755, data.clone()));
             }
         }
@@ -695,7 +726,8 @@ mod tests {
             let replacements = OPTIONAL_COMPAT
                 .iter()
                 .map(|&(rel, name)| {
-                    let mut bytes = if rel == ANISETTE_DAEMON { files[2].2.clone() } else { old.clone() };
+                    let is_daemon = rel == ANISETTE_DAEMON || rel == FAIRPLAYD_DAEMON;
+                    let mut bytes = if is_daemon { files[2].2.clone() } else { old.clone() };
                     *bytes.last_mut().unwrap() ^= 1;
                     (name.into(), 0o755, bytes)
                 })
@@ -713,6 +745,7 @@ mod tests {
                 assert_eq!(fs::read(scratch.join(rel)).unwrap(), *old);
             }
             assert_eq!(fs::read(scratch.join(ANISETTE_DAEMON)).unwrap(), files[2].2);
+            assert_eq!(fs::read(scratch.join(FAIRPLAYD_DAEMON)).unwrap(), files[2].2);
             assert_eq!(fs::read(scratch.join(SAPD_ASSETS_DIR).join("sample")).unwrap(), b"abc");
             assert_eq!(fs::read(kit_dir.unwrap_or(&overlay).join(APPLEID_DYLIB)).unwrap(), *old);
             if sidecar.exists() {
@@ -955,6 +988,7 @@ mod tests {
         fs::write(kit_dir.join(LOCATION_DYLIB), &files[3].2).unwrap();
         fs::write(kit_dir.join(FAIRPLAY_DYLIB), &files[3].2).unwrap();
         fs::write(kit_dir.join(ANISETTE_DAEMON), &files[2].2).unwrap(); // the daemon is a kind-2 exe
+        fs::write(kit_dir.join(FAIRPLAYD_DAEMON), &files[2].2).unwrap(); // the daemon is a kind-2 exe
         fs::write(kit_dir.join(SAPD_ASSETS_DIR).join("sample"), &files[4].2).unwrap();
 
         let out = dir.join("out");
@@ -971,21 +1005,27 @@ mod tests {
         }
         let daemon = out.join("payload/oneios-anisetted");
         assert!(daemon.is_file() && daemon.metadata().unwrap().mode() & 0o777 == 0o755);
-        // The native session cache carries the Anisette launchd job when the daemon is staged.
+        let fairplayd = out.join("payload/oneios-fairplayd");
+        assert!(fairplayd.is_file() && fairplayd.metadata().unwrap().mode() & 0o777 == 0o755);
+        // The native session cache carries the Anisette and FairPlay launchd jobs when the daemons are staged.
         let cache = document(&out.join("launchd.plist")).unwrap();
         let jobs = cache.get("LaunchDaemons").unwrap();
         assert_eq!(jobs.get(ANISETTE_JOB).unwrap().get("Label").unwrap().as_str(), Some(ANISETTE_LABEL));
+        assert_eq!(jobs.get(FAIRPLAYD_JOB).unwrap().get("Label").unwrap().as_str(), Some(FAIRPLAYD_LABEL));
 
-        // Removing the shims from the kit cleans the previously staged copies and drops the Anisette job.
-        for rel in [APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB, FAIRPLAY_DYLIB, ANISETTE_DAEMON] {
+        // Removing the shims from the kit cleans the previously staged copies and drops the daemon jobs.
+        for rel in [APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB, FAIRPLAY_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]
+        {
             fs::remove_file(kit_dir.join(rel)).unwrap();
         }
         assert_eq!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap(), "ready (staged kit)");
         assert!(out.join("payload/lib/libhakios-mescal.dylib").is_file());
         assert!(!out.join("payload/lib/liboneios-appleid.dylib").exists());
         assert!(!out.join("payload/oneios-anisetted").exists());
+        assert!(!out.join("payload/oneios-fairplayd").exists());
         let cache = document(&out.join("launchd.plist")).unwrap();
         assert!(cache.get("LaunchDaemons").unwrap().get(ANISETTE_JOB).is_none());
+        assert!(cache.get("LaunchDaemons").unwrap().get(FAIRPLAYD_JOB).is_none());
 
         // A corrupt compat shim is rejected (not valid Mach-O).
         fs::write(kit_dir.join(APPLEID_DYLIB), b"not-a-macho").unwrap();
@@ -1057,6 +1097,40 @@ mod tests {
         assert!(out.join("payload/lib/liboneios-appleid.dylib").is_file());
         let cache = document(&out.join("launchd.plist")).unwrap();
         assert!(cache.get("LaunchDaemons").unwrap().get(ANISETTE_JOB).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_addon_starts_fairplayd_and_its_launchd_job() {
+        let (dir, files) = fixture("runtime-only-fairplayd");
+        fs::remove_dir_all(dir.join("overlay/userland/sapd")).unwrap();
+        let runtime_dir = dir.join("runtime");
+        fs::create_dir_all(runtime_dir.join("kernel")).unwrap();
+        let rt_addon = vec![(FAIRPLAYD_ADDON_PATH.to_owned(), 0o755, files[2].2.clone())];
+        fs::write(runtime_dir.join("kernel/gpuaddon"), addon::pack(&rt_addon).unwrap()).unwrap();
+
+        let out = dir.join("out");
+        assert_eq!(
+            prepare_with_runtime(&dir, &dir, &out, None, Some(&runtime_dir), &[ASSET]).unwrap(),
+            "ready (runtime anisette)"
+        );
+        assert!(out.join("payload/oneios-fairplayd").is_file());
+        let cache = document(&out.join("launchd.plist")).unwrap();
+        let daemons = cache.get("LaunchDaemons").unwrap();
+        let job = daemons.get(FAIRPLAYD_JOB).unwrap();
+        assert_eq!(job.get("Label").unwrap().as_str(), Some(FAIRPLAYD_LABEL));
+        let P::Array(args) = job.get("ProgramArguments").unwrap() else { panic!("ProgramArguments is not an array") };
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].as_str(), Some("/private/var/oneios/native-sapd/oneios-fairplayd"));
+        assert_eq!(job.get("StandardErrorPath").unwrap().as_str(), Some("/private/var/tmp/oneios-fairplayd.log"));
+        assert_eq!(job.get("UserName").unwrap().as_str(), Some("mobile"));
+        assert!(job.get("RunAtLoad").unwrap().truthy());
+        assert!(job.get("KeepAlive").unwrap().truthy());
+        assert_eq!(
+            job.get("EnvironmentVariables").unwrap().get("ONEIOS_FAIRPLAY_STATE_DIR").unwrap().as_str(),
+            Some("/private/var/oneios")
+        );
+        assert!(daemons.get(JOB).is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

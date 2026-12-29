@@ -668,11 +668,11 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
     ctx.stage = Some(stage.stage().clone());
     ctx.build_reporter = build_reporter.clone();
     let ctx = Arc::new(ctx);
-    // Build the signed compatibility shims and oneios-anisetted once when both runtime and SAPD kit
-    // pack them, so neither is compiled twice and ld64 GOT ordering cannot diverge between archives.
+    // Build the signed compatibility shims, oneios-anisetted and oneios-fairplayd once when both runtime and SAPD
+    // kit pack them, so neither is compiled twice and ld64 GOT ordering cannot diverge between archives.
     let shared_compat = if !args.apk_only && !args.no_metal && args.metal_dir.is_none() && !args.no_kit {
         let mut compat_lane = Lane::new(ctx.clone(), "compat")?;
-        compat_lane.phase("Build shared compatibility shims and Anisette");
+        compat_lane.phase("Build shared compatibility shims, Anisette and FairPlay daemon");
         let dir = runtime::prepare_compat(&mut compat_lane)?;
         compat_lane.complete();
         Some(dir)

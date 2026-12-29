@@ -21,7 +21,8 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    line instead of skipping silently.
    Both `sapd-kit-<version>.tar.zst` (where `oneios-anisetted` is required) and `oneios-runtime`'s
    `kernel/{,24A446/,24C69/}gpuaddon` archives (checked by `check-release-addons`) carry
-   `oneios-anisetted` (`addons/oneios-anisetted`) alongside all four Apple ID / FairPlay compat shims.
+   `oneios-anisetted` (`addons/oneios-anisetted`) and `oneios-fairplayd` (`addons/oneios-fairplayd`, loopback
+   `127.0.0.1:6968`) alongside all four Apple ID / FairPlay compat shims.
    `oneios-tool sapd kit-fetch` also extracts and SHA-256 verifies Apple's `AOSKit_x86_64` NAC whitebox slice
    from the same `OSXUpd10.9.pkg` into `sapd-home/fp-engines/AOSKit_x86_64` for iCloud qualification (`/nac/sign`),
    and `oneios-tool sapd native --runtime` stages it alongside CoreFP. The runtime can supply missing
@@ -213,9 +214,49 @@ key. Apple's servers still decide what a given signature may buy. Specifically:
 **The DRM boundary now that fpdec and the kernel pager exist.** sapd still only *signs* — both the SAP
 (Mescal) engine and the Absinthe (NAC) engine produce the signatures/validation data Apple's software
 would produce on a recognized device. FairPlay *decryption* is a separate concern and lives elsewhere:
-the offline `fpdec` decryptor (in `oneios-anisetted`) and the in-kernel `apple_protect_pager` FairPlay
-driver (hosted XNU). sapd does not decrypt content and does not call those paths; keeping the signer and
-the decryptor apart is deliberate so each stays auditable.
+the offline `fpdec` decryptor (in `oneios-anisetted`), the standalone `oneios-fairplayd` daemon
+(`userland/fairplay/`, below) and the in-kernel `apple_protect_pager` FairPlay driver (hosted XNU
+`/dev/oneios_fp`; native iKernel emulates the same device). sapd does not decrypt content and does not
+call those paths; keeping the signer and the decryptor apart is deliberate so each stays auditable.
+
+### Offline FairPlay decryption (`oneios-fairplayd` and the install hooks)
+
+`oneios-fairplayd` (`oneios-tool build guest fairplayd`, `userland/fairplay/oneios_fairplayd.mm`, ported
+from `tiann/iauth`'s `idroid_fairplayd`; GPL-3.0-or-later, built against the MIT iOSStore
+FairPlay engine submodule `userland/fairplay/iOSStore`) runs on loopback `127.0.0.1:6968` with state under `/private/var/oneios/fairplay` and log
+`/private/var/tmp/oneios-fairplayd.log`. On hosted XNU it is a root service; native iKernel stages it into
+the runtime add-on and starts `com.oneios.fairplayd`. It accepts a `.fpauth` authorization (`IPATFPA1`) or a
+16-byte iPhone credential through `/v1/fairplay/import` (or mirrors the zero-VM `.cred` files
+`oneios-anisetted` writes), serves decrypted IPAs to `appstored` as Range assets
+(`/v1/fairplay/asset`), and keeps a 15-minute verified Mach-O SHA-256 registry (`/v1/fairplay/verified`).
+
+`oneios-anisetted` (`:6969`, above) also runs zero-VM FairPlay machine authorization
+(`userland/anisette/AppleAuthStore/anisetted/redwood_fp_enroll.*`, the AppleAuthStore submodule at PR #12, GPL-3.0-or-later;
+tables from hyperion-cs/appleseum). `POST /v1/fairplay/auto_enroll` takes the account's DSID and
+`X-Token`, posts `commerce/machine/authorize` with the daemon's own store GUID and GSA/AMD headers,
+unwraps the keybag and writes 16-byte `.cred` credentials into `/private/var/oneios/fairplay`.
+`GET /v1/fairplay/enroll_status` reports the state. `oneios-anisetted` (apple-auth v0.1.6) also
+provisions the GSA profile for the iPhone ADI platform by default (`/reprovision?platform=mac|iphone`
+switches it) and serves `GET /login_code` for the self-2FA hook in `akd`
+(`+[AKAppleIDCodeGenerator generateLoginCode:]` returns that code). With no external export, this is how the first
+credential appears: `OneiOSFairPlayCompat.mm` observes `appstored`'s Store buy-host requests and
+asks `oneios-anisetted` to enroll once per DSID when `.fpdec_armed` is absent. `oneios-fairplayd`
+mirrors those `.cred` files into its own `credentials/` layout.
+
+The injected `liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSFairPlayCompat.mm`, GPL-3.0-or-later, a
+separate translation unit calling the BSD shim's bridges) hooks `appstored`'s `AppInstallDownloadTask` and
+`AppInstallInstallTask` to redirect a Store download to the decrypted asset and inject SINF, and hooks
+`installd`'s `+[MICodeSigningVerifier _validateSignatureAndCopyInfoForURL:withOptions:error:]` to accept a
+binary whose SHA-256 the daemon reported as verified when its own signature check fails. The `installd`
+role is new (`kOneiOSAppleIDRoleInstall`), so the shim does nothing else in that process. When the daemon
+has no credential or authorization yet, the hooks leave the old path unchanged.
+
+On native iKernel, `fpdec` (`oneios-anisetted`, `RW_FPDEC_BACKEND_AUTO`) registers per-page keys through the
+emulated `/dev/oneios_fp` ioctls (`runtime/ikernel/src/fairplay_keys.rs`, matching
+`FairPlayPagerCore.h`), and the loader decrypts a `cryptid=1` Mach-O in RAM when a registered key set matches
+its `(dev, ino, file_size, slice_offset, cpu_type/subtype)` and crypt range; without keys it still logs and
+fails with `ENOEXEC`. `FairPlayIOKit` selector 40 (`fairplaydeviceidentityd`, 32-byte in/out) now answers a
+stable per-device derived value instead of `0xe00002c7`. Host-tested only; not booted.
 
 Signing happens on the phone's own Wi-Fi (sapd does the small SAP setup handshake with Apple once, then
 signs from then on; the NAC engine does the iCloud qualify handshake and re-establishes its session every
@@ -594,7 +635,8 @@ the remaining hooks of the same activator from being installed, and the activato
     "Sign-In Required" over and over (same phone and day). That request now becomes the same
     `volumeStoreDownloadProduct` as after a purchase, on the account's server (`itspod` in its cookies). Phone-booted
     (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): TestFlight was downloaded and installed. iOS cannot open it: the app is
-    encrypted by Apple and the iKernel loader refuses it (`cryptid=1`). Proof lines in sapd's log: `store download: sent to`, then `store download: HTTP 200` with `songList`.
+    encrypted by Apple and the iKernel loader refuses it (`cryptid=1`) unless the daemon decrypts the IPA first
+    (`oneios-fairplayd`, above) or `fpdec` registered its pages. Proof lines in sapd's log: `store download: sent to`, then `store download: HTTP 200` with `songList`.
     To reproduce the fault: tap Get on a free app, give the password, then tap the cloud.
   - The answer with HTTP 200 was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
     `buy.itunes.apple.com/.../convertWizard`. The Mac user agent went out on that request too, so Apple sent the Mac's
@@ -740,11 +782,15 @@ addon).** Verified live on the phone:
   1. `fairplayd.H2` called selectors 22 and 23 with `(in=0 out=4)` and hit `0xe00002db` (`kIOReturnNoSpace`) because
      `OneiOSFairPlay.cpp` demanded `out >= 104` / `out >= 24`, while `fairplaydeviceidentityd` flooded selector 40
      `(in=32 out=32)` (~35x `0xe00002c7`). `OneiOSFairPlay.cpp` now answers 4-byte wire queries on selectors 22/23
-     alongside the full 104/24-byte structs (verified `0x0` in boot 13), keeps hardware-keyed selectors 21 (`in=552`)
-     and 40 (`in=32`) honestly refused (`0xe00002c7`, zero DRM bypass), and raises `kMaxSelector` to 48 to deduplicate
-     selector 40 logs. Since 2026-12-10 a refused selector-21 frame also prints why, a bounded number of times per
-     boot: `oneios-fairplay: selector 21 refused: <reason> (len=<n> in[0]=<b0> in[1]=<b1> head=<w0> <w1>)`, so a boot
-     log says which check saw the frame and what its head was (kernel/patches/oneios-hosted/fairplay/README.md).
+     alongside the full 104/24-byte structs (verified `0x0` in boot 13), and raises `kMaxSelector` to 48 to deduplicate
+     selector 40 logs. Selector 21 (`in=552`) and selector 40 (`in=32`) were honestly refused (`0xe00002c7`) until
+     2026-12-10; since then (owner) nothing is refused by design: a selector-21 frame that is not OneiOS's
+     `[mode][scope]` shape is answered in place like selector 100's frame (the software identity in the payload,
+     the consumed length and a success status in the tail words), and every selector this build does not implement
+     is answered with the 4-byte OneiOS version/status word and no key material. A bounded number of lines per boot
+     says what was answered: `oneios-fairplay: selector 21 answered as the multiplexed frame (len=<n> in[0]=<b0>
+     in[1]=<b1> head=<w0> <w1>)` (kernel/patches/oneios-hosted/fairplay/README.md). The honest boundary is unchanged:
+     no content key, no SEP, no decryption.
   2. When real `fairplayd.H2` returned from `main()` (~2–5 s after startup), dyld's `libSystemHelpers->exit()` bypassed
      `__DATA,__interpose` on `exit`/`_exit` and caused a 10.5 s respawn loop that left `com.apple.fairplayd.versioned`
      unserviced and stalled Apple Music's Radio tab. `fairplay_serve.c` now arms `atexit()` + `__attribute__((destructor))`
