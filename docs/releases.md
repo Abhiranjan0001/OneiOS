@@ -13,6 +13,15 @@ The runtime ships the updated OneiOS app and signed `usr/libexec/idroid-installd
 Installing the APK alone leaves the guest unchanged. The Android setup and recovery changes
 adapt [#631](https://github.com/akshaynexus/OneiOS/pull/631) in the existing app.
 
+## v0.1.128
+
+[OneiOS 0.1.128](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.128) · [Android app 0.5.273](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.128/OneiOS-0.5.273-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.128)
+
+The [runtime update](changelogs/v0.1.128.md) fixes the iKernel startup hang from 0.1.127 and
+the Galaxy S24 Exynos macOS display stride. It also adds lock waits to log summaries.
+The [Android revision](https://github.com/akshaynexus/OneOS/commit/df989b08) bumps the app to
+version code 402. The [SAPD kit](changelogs/sapd-kit-0.1.128.md) has no functional changes.
+
 ## v0.1.127
 
 [OneiOS 0.1.127](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.127) · [Android app 0.5.272](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.127/OneiOS-0.5.272-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.127)
