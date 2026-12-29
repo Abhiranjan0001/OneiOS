@@ -444,12 +444,21 @@ static void publish_service(void) {
           dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)necp_fd, 0, queue);
       if (necp_src) {
         dispatch_source_set_event_handler(necp_src, ^{
-          uint8_t buf[128];
-          while (necp_client_action(necp_fd, 16 /* COPY_UPDATED_RESULT */, client_id,
-                                    sizeof client_id, buf, sizeof buf) > 0) {
+          uint8_t *buf = malloc(65536);
+          int result = -1;
+          if (buf) {
+            while ((result = necp_client_action(necp_fd, 16 /* COPY_UPDATED_RESULT */, client_id,
+                                                sizeof client_id, buf, 65536)) > 0) {}
+            free(buf);
+          }
+          // A failed copy leaves the descriptor readable. Stop watching it so
+          // the recovery timer can continue publishing without a busy loop.
+          if (result < 0) {
+            dispatch_source_cancel(necp_src);
           }
           sync_now();
         });
+        dispatch_source_set_cancel_handler(necp_src, ^{ close(necp_fd); });
         dispatch_resume(necp_src);
       } else {
         close(necp_fd);

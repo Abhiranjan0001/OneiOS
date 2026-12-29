@@ -74,6 +74,8 @@ pub enum GuestPart {
     UltraIsland,
     VpnAuth,
     BootGuard,
+    Passcode,
+    FaceId,
     StatusBar,
     CameraZoom,
     OneiosApp,
@@ -99,6 +101,9 @@ const V54_PARTS: [GuestPart; 11] = [
     GuestPart::OneiosApp,
     GuestPart::Installer,
 ];
+
+pub(crate) const PASSCODE_OUT: &str = "out/ikernel-passcode";
+pub(crate) const FACE_ID_OUT: &str = "out/ikernel-faceid";
 
 /// The benchmark is built alongside the native stack but never copied to the runtime.
 pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
@@ -127,13 +132,13 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac,native-metal; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
+    /// Subset of guest steps to run (passcode, face-id and oneinstaller are opt-in).
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
     #[arg(long)]
     fwprep_ref: bool,
-    /// The output folder (default: out/ikernel)
+    /// The output folder (default: out/ikernel, or out/ikernel-passcode when building passcode)
     #[arg(long, value_name = "DIR")]
     out: Option<PathBuf>,
     /// An iDroid source tree to build instead of the pinned commit (e.g. a checkout with local changes)
@@ -1154,6 +1159,9 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         pack::IKERNEL_STATUS_BAR,
         pack::IKERNEL_CAMERA_ZOOM,
         pack::IKERNEL_INSTALLER,
+        pack::IKERNEL_PASSCODE,
+        pack::IKERNEL_FACE_ID,
+        pack::IKERNEL_FACE_UNLOCK,
     ] {
         if source.join(optional).is_file() {
             continue;
@@ -1505,7 +1513,14 @@ pub fn main(args: Args, root: &Path) -> i32 {
             return 2;
         }
     };
-    let out = match std::path::absolute(args.out.unwrap_or_else(|| root.join("out/ikernel"))) {
+    let default_out = if targets.contains(&Target::Guest) && args.guest_parts.contains(&GuestPart::FaceId) {
+        FACE_ID_OUT
+    } else if targets.contains(&Target::Guest) && args.guest_parts.contains(&GuestPart::Passcode) {
+        PASSCODE_OUT
+    } else {
+        "out/ikernel"
+    };
+    let out = match std::path::absolute(args.out.unwrap_or_else(|| root.join(default_out))) {
         Ok(out) => out,
         Err(error) => {
             eprintln!("build ikernel: output path: {error}");
@@ -1877,6 +1892,11 @@ mod tests {
         fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
         write_test_guest(&src.join("guest"), true);
+        fs::write(
+            src.join("guest").join(pack::IKERNEL_PASSCODE),
+            oneios_testkit::fixture::signed_macho("org.oneios.Passcode", 6, true, b"passcode").0,
+        )
+        .unwrap();
         fs::write(src.join("guest/usr/libexec/test-only"), b"extraneous").unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         for (rel, want_mode) in [
@@ -1905,7 +1925,7 @@ mod tests {
         }
 
         let kit = dst.join(pack::IKERNEL_GUEST);
-        assert_eq!(pack::files_of(&kit).unwrap().len(), 15);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 16);
         for (name, mode) in pack::IKERNEL_APP_FILES {
             let staged = kit.join(name);
             assert_eq!(
@@ -1923,6 +1943,7 @@ mod tests {
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_VPN_AUTH).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_BOOT_GUARD).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_STATUS_BAR).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_PASSCODE).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_INSTALLER).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).join("OneiOS").is_file());
         fs::remove_dir_all(src.join("guest").join(pack::IKERNEL_APP)).unwrap();
@@ -1930,6 +1951,7 @@ mod tests {
         fs::remove_file(src.join("guest").join(pack::IKERNEL_VPN_AUTH)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_BOOT_GUARD)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_STATUS_BAR)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_PASSCODE)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_CAMERA_ZOOM)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_INSTALLER)).unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
@@ -1938,6 +1960,7 @@ mod tests {
         assert!(!kit.join(pack::IKERNEL_VPN_AUTH).exists());
         assert!(!kit.join(pack::IKERNEL_BOOT_GUARD).exists());
         assert!(!kit.join(pack::IKERNEL_STATUS_BAR).exists());
+        assert!(!kit.join(pack::IKERNEL_PASSCODE).exists());
         assert!(!kit.join(pack::IKERNEL_APP).exists());
         let dns = src.join("guest/usr/libexec/idroid-dns");
         fs::remove_file(&dns).unwrap();

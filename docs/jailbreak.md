@@ -67,6 +67,13 @@ An unmanaged or linked root is refused. The first-install and ownership changes 
 The next guest preparation updates the registration job when the effective jailbreak setting or the
 installed `uicache` executable changes, even if the runtime version stays the same.
 
+Native iKernel guest preparation installs a root launchd job that creates
+missing `/var/jb/etc/pwd.db` and `spwd.db` from the bootstrap's
+`master.passwd`. Procursus tools linked to the prefixed-root version of
+libiosexec use these databases for account lookups. Existing databases are
+preserved. The job runs when the jailbreak and its registration helper are
+enabled during guest preparation.
+
 The build's Rust tar extractor (`tools/oneios-tool/crates/oneios-tool/src/jailbreak.rs`) enforces:
 
 - POSIX ustar, PAX (`x`/`g`), and GNU LongName (`L`/`K`) support
@@ -119,6 +126,8 @@ Setup does not install OneInstaller or remove an existing copy. For compatibilit
 and Objective-C UI is compiled locally. The checksum-pinned 2.1.3 release supplies resources and the
 signed helper. Theos remains the fallback without a configured xtool SDK. This standalone app needs
 guest ldid and its dependencies.
+
+The standalone OneInstaller CLI is linked at `/var/jb/bin/oneinstaller` when installed with `phone ikernel install-guest-app`. Run `oneinstaller --help` in the guest. The helper also requires guest `ldid` and its dependencies.
 
 ## ElleKit Tweak Injection and Automatic SpringBoard Safe Mode
 

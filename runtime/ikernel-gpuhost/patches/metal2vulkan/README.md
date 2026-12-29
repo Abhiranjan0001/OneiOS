@@ -167,3 +167,12 @@ After the update, the [combined tree](../../../../docs/port-handoff/gpu-patches.
 passed 91 Vulkan tests on lavapipe and 91 in the desktop GPU run. The build
 tool also checks the order and contents of all eight userland patches that
 follow this series.
+
+## Pinned source compatibility
+
+The runtime overlays apply in filename order after the pinned iDroid series.
+The queue scheduler, device test labels, two-plane fetch ownership and
+visibility tests retain their separate patches. Their context is aligned
+with Metal2Vulkan 2d78d33a. The complete runtime series was applied to the
+pinned source in an isolated checkout on macOS. This verifies patch application;
+Android compilation and phone behavior require the matching GPU build and boot.

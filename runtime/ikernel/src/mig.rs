@@ -59,6 +59,7 @@ pub struct Request {
     // Filled by parse(): inline data after the descriptors and the NDR record, and the
     // port names carried by port descriptors (in order).
     pub kobj_data: u64, // the destination kernel object's data (task index, ...)
+    pub(crate) bank: Option<ipc::BankVoucher>, // copied under the IPC lock for voucher queries
     pub data: *const u8,
     pub data_size: u32,
     pub nports: u32,
@@ -77,6 +78,7 @@ impl Default for Request {
             id: 0,
             body: core::ptr::null(),
             kobj_data: 0,
+            bank: None,
             data: core::ptr::null(),
             data_size: 0,
             nports: 0,
@@ -410,11 +412,20 @@ fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
             8
         }
         17 => {
-            // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
-            if cap < 5 {
-                cap
-            } else {
+            // TASK_DYLD_INFO is packed to four bytes. Older clients request the first four words.
+            if cap < 4 {
+                return 0;
+            }
+            let Some((addr, size)) = proc::dyld_info_of_pid(ipc::pid_of_task(task)) else { return 0 };
+            out[0] = addr as i32;
+            out[1] = (addr >> 32) as i32;
+            out[2] = size as i32;
+            out[3] = (size >> 32) as i32;
+            if cap >= 5 {
+                out[4] = 1; // TASK_DYLD_ALL_IMAGE_INFO_64
                 5
+            } else {
+                4
             }
         }
         _ => {
@@ -766,19 +777,58 @@ pub fn serve(
         }
         MIG_mach_voucher_attr_command if kind == Kobj::kVoucher => {
             // (voucher) key, command, in_content[*], out_content size -> out_content[*].
-            // The bank attribute's BANK_PERSONA_ID (3) returns the voucher's persona;
-            // BANK_PERSONA_ADOPT_ANY (4) reports whether the caller may adopt arbitrary personas.
+            // Bank commands: TOKEN (2), ID (3), ADOPT_ANY (4), originator/proximate PID (5).
             let key: u32 = arg(rq, 0);
             let command: u32 = arg(rq, 4);
             let in_count: u32 = arg(rq, 8);
             let out_cap: u32 = if in_count <= 4096 { arg(rq, 12 + ((in_count + 3) & !3u32)) } else { 0 };
-            if key != 3 || (command != 3 && command != 4) || out_cap < 4 {
+            if key != 3 || !matches!(command, 1..=5) {
                 *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
                 return 0;
             }
-            let val: u32 = if command == 3 { rq.kobj_data as u32 } else { 1 };
-            let payload: [u32; 2] = [4, val];
-            *n = r.simple(KERN_SUCCESS, bytes_of(&payload));
+            let Some(bank) = rq.bank else {
+                *n = r.simple(17, &[]); // KERN_INVALID_OBJECT
+                return 0;
+            };
+            let mut payload = [0u8; 100];
+            let size = match command {
+                2 => {
+                    // proc_persona_info describes the two tasks as they were
+                    // when the voucher was created and sent. Either may have
+                    // exited, and the adopted persona can differ from both.
+                    for (token, task) in payload[4..].chunks_exact_mut(48).zip([bank.originator, bank.proximate]) {
+                        token[0..8].copy_from_slice(&(task.pid as u64).to_ne_bytes());
+                        token[8..12].copy_from_slice(&task.pid.to_ne_bytes());
+                        token[12..16].copy_from_slice(&1u32.to_ne_bytes());
+                        token[16..20].copy_from_slice(&1u32.to_ne_bytes());
+                        token[20..24].copy_from_slice(&task.persona.to_ne_bytes());
+                        token[24..28].copy_from_slice(&task.euid.to_ne_bytes());
+                        token[28..32].copy_from_slice(&task.egid.to_ne_bytes());
+                        token[32..48].copy_from_slice(&task.uuid);
+                    }
+                    96u32
+                }
+                1 => {
+                    payload[4..8].copy_from_slice(&bank.originator.pid.to_ne_bytes());
+                    4
+                }
+                5 => {
+                    payload[4..8].copy_from_slice(&bank.originator.pid.to_ne_bytes());
+                    payload[8..12].copy_from_slice(&bank.proximate.pid.to_ne_bytes());
+                    8
+                }
+                _ => {
+                    let val = if command == 3 { bank.persona } else { 1 };
+                    payload[4..8].copy_from_slice(&val.to_ne_bytes());
+                    4
+                }
+            };
+            if out_cap < size {
+                *n = r.simple(3, &[]); // KERN_NO_SPACE
+                return 0;
+            }
+            payload[..4].copy_from_slice(&size.to_ne_bytes());
+            *n = r.simple(KERN_SUCCESS, &payload[..4 + size as usize]);
             return 0;
         }
         MIG_semaphore_destroy => {

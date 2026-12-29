@@ -2965,6 +2965,11 @@ valve do not exist in this mode; iOS's processes allocate and free like any Linu
 whole phone, like OneOS's Android GSI). The panel is DRM takeover at its own mode (`display=drm` is forced unless
 given; `display=shm` is refused).
 
+For iKernel processes running as mobile (UID 501) without an explicit persona,
+the runtime supplies the mobile bank persona (ID 1000). Bank voucher queries return
+the original holder and the most recent sender separately, even after either
+process exits. Explicit personas retain their assigned value.
+
 | Key | Default | What |
 |---|---|---|
 | `engine` | `xnu` | `ikernel` selects this mode |
@@ -3483,6 +3488,16 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
    guest side UniXNU-droidvm's `DroidVMVirtioGpu3D.cpp` and the Metal plugin. (In since: `src/virtio_gpu.rs` serves 2D and 3D, the renderer is `src/gpu3d_kgsl.rs` on drm2kgsl, [gpu.md](gpu.md).)
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.
+
+### Native iKernel route lookups
+
+The guest's PF_ROUTE `RTM_GET` replies include the selected interface, route
+prefix and source address. Scoped queries select the longest matching prefix
+on the requested interface. A split tunnel has no implicit default route.
+Wi-Fi and cellular report a default route only when the selected interface
+has one. Local-only Wi-Fi can still reach its connected subnet when the
+subnet mask is known. Missing routes return an error in the reply. These
+lookups leave Android's routes unchanged.
 
 ### Native iKernel VPN shutdown
 

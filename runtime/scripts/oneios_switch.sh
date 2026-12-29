@@ -1809,6 +1809,17 @@ usb_cable() {
             case "$_ac" in ''|0|*[!0-9]*) _ac="" ;; *) cable=1; _ac=" (ac $_ac)" ;; esac ;;
         *) cable=1 ;;
     esac
+    # Samsung's charging supply may report offline even with a configured
+    # USB data connection. The UDC is authoritative for enumeration.
+    if [ "$cable" != 1 ] && [ -n "${CTRL:-}" ]; then
+        usb_udc_state "$CTRL"
+        case "$udc_state" in
+            configured|addressed|default|powered) cable=1; _ac=" (UDC $udc_state)" ;;
+            *)
+                _present=""; IFS= read -r _present 2>/dev/null < "$T/sys/class/power_supply/usb/present" || :
+                case "$_present" in ''|0|*[!0-9]*) ;; *) cable=1; _ac=" (USB present)" ;; esac ;;
+        esac
+    fi
 }
 usb_now() { # full sample, also used by this tick's repair checks
     _uc=$(usb_name "$(getprop sys.usb.controller)")
@@ -2292,8 +2303,16 @@ case "$MODE" in
             tries=$((tries + 1)); fix=$n
             usay "$1: re-armed (sys.usb.config none, then $CFG; $tries of 2 for this plug-in)$OFF"
             act setprop sys.usb.config none
+            if [ "${2:-}" = restart-adbd ]; then
+                # A running adbd can retain the old FunctionFS endpoints after
+                # unplugging. Stop it before init recreates the ADB function.
+                act setprop ctl.stop adbd
+            fi
             sleep 1
             act setprop sys.usb.config "$CFG"
+            if [ "${2:-}" = restart-adbd ]; then
+                act setprop ctl.start adbd
+            fi
             sleep 2
             usb_binding
             if [ -n "$CTRL" ] && [ -z "$b" ] && usb_ffs_ready; then
@@ -2306,6 +2325,7 @@ case "$MODE" in
         }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
         last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0; failed_bind=0
+        unplugged=0; reconnect_adbd=0; last_udc=""
         while [ ! -e "$CTL/usb-watch.off" ]; do
             st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
             case "$st" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
@@ -2321,15 +2341,28 @@ case "$MODE" in
             # (SuperManzDev/oneios-s25u-bringup 109c3bce, thermalsafe4).
             if [ "$cable" != 1 ]; then
                 [ "$offline" = 1 ] || usay "cable is '${cable_raw:-unreadable}': offline immediately; USB repairs suspended"
-                offline=1; online_samples=0
+                unplugged=1
+                offline=1; online_samples=0; last_udc=""
             elif [ "$offline" = 1 ]; then
                 online_samples=$((online_samples + 1))
                 if [ "$online_samples" -ge 2 ]; then
                     offline=0; plug=$n; tries=0; failed_bind=0
+                    if [ "$unplugged" = 1 ]; then reconnect_adbd=1; unplugged=0; fi
                     usay "cable=1 for two samples in a row: online after debounce; USB repairs may resume"
                 else
                     usay "cable=1 once: still offline (1 of 2 samples)"
                 fi
+            fi
+            # Some USB-C reconnects leave VBUS online. Detect the controller
+            # losing its configured host even when the power sensor never falls.
+            if [ "$offline" = 0 ] && [ -n "$CTRL" ]; then
+                usb_udc_state "$CTRL"
+                if [ "$last_udc" = configured ] && [ "$tries" -lt 2 ] && [ $((n - fix)) -ge 7 ]; then
+                    case "$udc_state" in
+                        "not attached"|attached|powered) reconnect_adbd=1 ;;
+                    esac
+                fi
+                last_udc=$udc_state
             fi
             if [ "$offline" = 0 ] && [ $((n - fix)) -ge 7 ]; then
                 if [ "$full" = 0 ]; then
@@ -2337,7 +2370,13 @@ case "$MODE" in
                     adbd=$(getprop init.svc.adbd)
                 fi
                 [ -z "$b" ] || failed_bind=0
-                if [ "$TAKEOVER_USB" = 1 ] && usb_has_accessory "$cfg"; then
+                if [ "$reconnect_adbd" = 1 ]; then
+                    reconnect_adbd=0
+                    usb_rearm_gadget "USB reconnected: restart adbd on fresh FunctionFS endpoints" restart-adbd
+                    if [ "$REPAIR" = 1 ] && [ "$(getprop init.svc.adbd)" != running ]; then
+                        act setprop ctl.start adbd
+                    fi
+                elif [ "$TAKEOVER_USB" = 1 ] && usb_has_accessory "$cfg"; then
                     if [ $tries -lt 2 ]; then
                         usb_rearm_gadget "Android Open Accessory in sys.usb.config '$cfg'"
                     fi

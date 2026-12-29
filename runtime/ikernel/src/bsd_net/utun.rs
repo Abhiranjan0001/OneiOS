@@ -30,7 +30,7 @@ pub(crate) struct Interface {
     pub peer: u32,
     pub mtu: u32,
     pub flags: u32,
-    is_vpn: bool,
+    pub(crate) is_vpn: bool,
     pub addr6: [u8; 16],
     pub prefix6: u8,
     external_flags: u32,
@@ -800,13 +800,15 @@ pub(crate) fn route_write(packet: &[u8]) -> Result<(), c_int> {
     .unwrap_or(Ok(()))
 }
 
-fn select_tunnel(routes: &[GuestRoute], remote: IpAddr) -> Option<u32> {
+fn matching_route(routes: &[GuestRoute], remote: IpAddr, scope: u32) -> Option<&GuestRoute> {
     routes
         .iter()
-        .filter(|r| r.index != 0 && route_matches(r, remote))
+        .filter(|r| r.index != 0 && (scope == 0 || scope == r.index) && route_matches(r, remote))
         .max_by_key(|r| (r.prefix, r.index >= IFINDEX_BASE))
-        .map(|r| r.index)
-        .filter(|&i| i >= IFINDEX_BASE)
+}
+
+fn select_tunnel(routes: &[GuestRoute], remote: IpAddr) -> Option<u32> {
+    matching_route(routes, remote, 0).map(|r| r.index).filter(|&i| i >= IFINDEX_BASE)
 }
 
 pub(super) fn tunnel_route(remote: IpAddr) -> Option<u32> {
@@ -814,6 +816,42 @@ pub(super) fn tunnel_route(remote: IpAddr) -> Option<u32> {
         return None;
     }
     with_state(|s| select_tunnel(&s.guest_routes, remote)).flatten()
+}
+
+/// Return the guest's most specific recorded route for a routing socket query.
+pub(crate) fn lookup_guest_route(remote: IpAddr, scope: u32) -> Option<(u32, u8, IpAddr)> {
+    with_state(|s| {
+        matching_route(&s.guest_routes, remote, scope).map(|r| {
+            let address = if r.family == 4 {
+                IpAddr::from([r.address[0], r.address[1], r.address[2], r.address[3]])
+            } else {
+                IpAddr::from(r.address)
+            };
+            (r.index, r.prefix, address)
+        })
+    })
+    .flatten()
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_split_tunnel() {
+    init();
+    with_state(|s| {
+        s.slots[0] = Interface {
+            index: IFINDEX_BASE,
+            name: name_bytes("utun0").unwrap(),
+            addr: u32::from_ne_bytes([198, 18, 0, 1]),
+            flags: 1,
+            ..Default::default()
+        };
+        let mut address = [0; 16];
+        address[0] = 10;
+        s.guest_routes[0] = GuestRoute { index: IFINDEX_BASE, family: 4, prefix: 8, address };
+        s.guest_routes[1] = GuestRoute { index: bsd_if::IFINDEX_WIFI, family: 4, prefix: 24, address };
+        s.route_count.store(1, Ordering::Release);
+        s.route_generation = 1;
+    })
+    .unwrap();
 }
 
 /// Route guest sockets through the configured tunnel while keeping the host's

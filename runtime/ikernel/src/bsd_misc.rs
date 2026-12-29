@@ -200,7 +200,7 @@ fn personas() -> *mut PersonaTable {
                 persona_fill(&mut (*t).info[0], 1000, 5, 501, b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
                 persona_fill(&mut (*t).info[1], 1001, 6, 0, b"systemproxy");
                 (*t).n = 2;
-                (*t).next_id = 2;
+                (*t).next_id = 502;
                 if identity::watch() {
                     persona_fill(&mut (*t).info[2], proc::kSystemPersona, 4, 0, b"system");
                     (*t).n = 3;
@@ -210,6 +210,29 @@ fn personas() -> *mut PersonaTable {
         PERSONAS.store(t, Ordering::Release);
     }
     t
+}
+
+/// XNU permits a task to inherit a different bank persona only from an
+/// adoption-enabled system or system-proxy persona with a compatible UID.
+pub fn persona_can_adopt(current: u32, requested: u32) -> bool {
+    if current == requested {
+        return true;
+    }
+    let table = personas();
+    if table.is_null() {
+        return false;
+    }
+    // SAFETY: the shared persona table is protected by its lock.
+    unsafe {
+        let _hold = Hold::new(&(*table).lock);
+        let entries = &(&(*table).info)[..(*table).n as usize];
+        let find = |id| entries.iter().find(|e| u32::from_ne_bytes(e[4..8].try_into().unwrap()) == id);
+        let (Some(own), Some(other)) = (find(current), find(requested)) else { return false };
+        let kind = i32::from_ne_bytes(own[8..12].try_into().unwrap());
+        let own_uid = u32::from_ne_bytes(own[344..348].try_into().unwrap());
+        let other_uid = u32::from_ne_bytes(other[344..348].try_into().unwrap());
+        matches!(kind, 4 | 6) && (own_uid == u32::MAX || own_uid == proc::kAuthIdNone || own_uid == other_uid)
+    }
 }
 
 // A Mach fileport retains an open file description, even after its creating
@@ -647,7 +670,11 @@ fn persona_call(th: *mut crate::signals::ThreadHost, a: &[u64]) -> Sys {
             if id == 0 || id == u32::MAX {
                 // SAFETY: next_id and the table are protected by _hold.
                 unsafe {
-                    id = 1000u32.wrapping_add((*t).next_id);
+                    // The systemproxy persona already occupies 1001.
+                    if (*t).next_id == 1001 {
+                        (*t).next_id += 1;
+                    }
+                    id = (*t).next_id;
                     (*t).next_id = (*t).next_id.wrapping_add(1);
                 }
             }
@@ -1180,13 +1207,13 @@ mod tests {
             assert_eq!(run(op, 1000, 5, UID501_UUID, 1, p + 640), (Sys::ok(0), 1));
             let mut id = 0u32;
             assert!(fetch(p + 640, &mut id));
-            assert_eq!(id, 1000);
+            assert_eq!(id, proc::kMobilePersona);
             assert_eq!(run(op, u32::MAX, 5, b"", 0, 0), (Sys::ok(0), 1));
             assert_eq!(run(op, 1000, 5, b"mobile", 1, 0), (Sys::fail(d::ESRCH_), 0));
             assert_eq!(run(op, 1001, 5, UID501_UUID, 1, 0), (Sys::fail(d::ESRCH_), 0));
             assert_eq!(run(op, 1000, 0, b"", 1, 0), (Sys::fail(d::EFAULT_), 1));
             assert_eq!(run(op, u32::MAX, 0, b"", 1, 0), (Sys::fail(d::EINVAL_), 0));
-            assert_eq!(run(op, 1000, 9, b"", 1, 0), (Sys::fail(d::EINVAL_), 0));
+            assert_eq!(run(op, proc::kMobilePersona, 9, b"", 1, 0), (Sys::fail(d::EINVAL_), 0));
         }
     }
 

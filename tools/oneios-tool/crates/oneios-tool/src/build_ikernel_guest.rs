@@ -12,6 +12,7 @@
 //!   Explicit `--fwprep-ref` keeps the upstream Mach listener required by Go fwprep.
 //! - `status-bar` builds the 2x notch helper at `guest/usr/libexec/idroid-status-bar.dylib`
 //! - `boot-guard`: SpringBoard startup guard (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`
+//! - `passcode`: opt-in software passcode (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-passcode.dylib`
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
 //! - `oneinstaller`: legacy standalone installer, built only when explicitly selected.
 //! - `installer`: app installer daemon (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-installd`
@@ -49,7 +50,7 @@ const DEFAULT_PARTS: [GuestPart; 14] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 18] = [
+const ALL_PARTS: [GuestPart; 20] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -58,6 +59,8 @@ const ALL_PARTS: [GuestPart; 18] = [
     GuestPart::UltraIsland,
     GuestPart::VpnAuth,
     GuestPart::BootGuard,
+    GuestPart::Passcode,
+    GuestPart::FaceId,
     GuestPart::StatusBar,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
@@ -3796,6 +3799,93 @@ pub(crate) fn plan_units(
                     sign_id: "org.oneios.BootGuard".into(),
                 });
             }
+            GuestPart::FaceId => {
+                let dir = repo_root.join("userland/ikernel-faceid");
+                let ui = oneios_package::pack::IKERNEL_FACE_ID;
+                let daemon = oneios_package::pack::IKERNEL_FACE_UNLOCK;
+                for (key, source, path, sign, frameworks, dynamic) in [
+                    (
+                        "faceid",
+                        "faceid.m",
+                        ui,
+                        "org.oneios.FaceID",
+                        vec!["Foundation", "UIKit", "QuartzCore", "CoreGraphics"],
+                        true,
+                    ),
+                    (
+                        "faceunlockd",
+                        "faceunlockd.m",
+                        daemon,
+                        "org.oneios.FaceUnlock",
+                        vec!["Foundation", "AVFoundation", "Vision", "CoreMedia", "CoreVideo", "CoreGraphics"],
+                        false,
+                    ),
+                ] {
+                    let mut flags: Vec<String> = ["-O2", "-Wall", "-fobjc-arc", "-Wno-deprecated-declarations"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    if dynamic {
+                        flags.extend([
+                            "-dynamiclib".into(),
+                            "-install_name".into(),
+                            format!("/{path}"),
+                            "-lMobileGestalt".into(),
+                        ]);
+                    }
+                    for framework in frameworks {
+                        flags.extend(["-framework".into(), framework.into()]);
+                    }
+                    units.push(GuestUnit {
+                        cache_key: key.into(),
+                        label: key.into(),
+                        sources: vec![require_file(&dir.join(source))?],
+                        extra_inputs: vec![],
+                        entitlements: if dynamic { None } else { Some(require_file(&dir.join("entitlements.plist"))?) },
+                        plist_copy: None,
+                        dest_rel: Path::new("guest").join(path),
+                        expected_arch: "arm64e",
+                        min_ios: ios_min.to_owned(),
+                        target: target27.clone(),
+                        flags,
+                        sign_id: sign.into(),
+                    });
+                }
+            }
+            GuestPart::Passcode => {
+                let dir = repo_root.join("userland/ikernel-passcode");
+                let path = oneios_package::pack::IKERNEL_PASSCODE;
+                units.push(GuestUnit {
+                    cache_key: "passcode".into(),
+                    label: "iKernel software passcode".into(),
+                    sources: vec![require_file(&dir.join("passcode.m"))?, require_file(&dir.join("store.m"))?],
+                    extra_inputs: vec![require_file(&dir.join("store.h"))?],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: Path::new("guest").join(path),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: [
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        // Objective-C method hooks keep all arguments from the original ABI.
+                        "-Wno-unused-parameter",
+                        "-fobjc-arc",
+                        "-dynamiclib",
+                        "-install_name",
+                        &format!("/{path}"),
+                        "-framework",
+                        "Foundation",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.Passcode".into(),
+                });
+            }
             GuestPart::UltraIsland => {
                 let dir = repo_root.join("userland/ultra-island");
                 units.push(GuestUnit {
@@ -4783,6 +4873,8 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
                     | GuestPart::Gpsd
                     | GuestPart::UltraIsland
                     | GuestPart::BootGuard
+                    | GuestPart::Passcode
+                    | GuestPart::FaceId
                     | GuestPart::CameraZoom
                     | GuestPart::OneiosApp
                     | GuestPart::Netbench
@@ -5385,6 +5477,9 @@ int main(void) {
             ("userland/ultra-island/UltraIslandTweak.m", ""),
             ("userland/vpn-auth/OneiOSVPNAuth.m", ""),
             ("userland/boot-guard/oneios_boot_guard.c", ""),
+            ("userland/ikernel-passcode/passcode.m", ""),
+            ("userland/ikernel-passcode/store.h", ""),
+            ("userland/ikernel-passcode/store.m", ""),
             ("userland/ultra-island/ultra_island_geometry.h", ""),
             ("userland/ultra-island/ultra_island_targets.h", ""),
             ("userland/camera-zoom/CameraZoom.m", ""),
@@ -5456,6 +5551,27 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
     fn boot_guard_is_in_the_runtime_and_selectable_on_its_own() {
         assert!(crate::build_ikernel::runtime_guest_parts().contains(&GuestPart::BootGuard));
         assert_eq!(resolve_parts(&[GuestPart::BootGuard]), [GuestPart::BootGuard]);
+    }
+
+    #[test]
+    fn passcode_is_opt_in_and_plans_one_signed_guest_library() {
+        assert!(!resolve_parts(&[]).contains(&GuestPart::Passcode));
+        assert!(!crate::build_ikernel::runtime_guest_parts().contains(&GuestPart::Passcode));
+        let parts = resolve_parts(&[GuestPart::Passcode]);
+        assert_eq!(parts, [GuestPart::Passcode]);
+        let root = std::env::temp_dir().join(format!("oneios-passcode-plan-{}", std::process::id()));
+        write_fixture_idroid(&root);
+        let _cleanup = job::temp(&root);
+        let (units, skipped) = plan_units(&root, &root, &root.join("cache"), &parts, "27.0", None, false).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(units.len(), 1);
+        let unit = &units[0];
+        let source = root.join("userland/ikernel-passcode");
+        assert_eq!(unit.sources, [source.join("passcode.m"), source.join("store.m")]);
+        assert_eq!(unit.extra_inputs, [source.join("store.h")]);
+        assert_eq!(unit.target, "arm64e-apple-ios27.0");
+        assert_eq!(unit.sign_id, "org.oneios.Passcode");
+        assert_eq!(unit.dest_rel, Path::new("guest").join(oneios_package::pack::IKERNEL_PASSCODE));
     }
 
     #[test]

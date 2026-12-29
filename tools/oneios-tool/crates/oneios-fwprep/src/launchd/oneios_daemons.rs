@@ -118,6 +118,49 @@ fn has_label(daemons: &Dictionary, label: &str) -> bool {
 /// whether the cache changed, so the caller rewrites it only when needed.
 pub(super) fn ensure(root: &Path, daemons: &mut Dictionary) -> bool {
     let mut changed = false;
+    const FACE_JOB: &str = "/System/Library/LaunchDaemons/org.oneios.faceunlockd.plist";
+    const GESTALT_JOB: &str = "/System/Library/LaunchDaemons/org.oneios.face-gestalt.plist";
+    if root.join("usr/local/lib/liboneios-faceid.dylib").is_file()
+        && root.join("usr/libexec/oneios-faceunlockd").is_file()
+    {
+        if !daemons.contains_key(GESTALT_JOB) && !has_label(daemons, "org.oneios.face-gestalt") {
+            let cache_dir =
+                "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches";
+            daemons.insert(
+                GESTALT_JOB.into(),
+                dict([
+                    ("Label", s("org.oneios.face-gestalt")),
+                    ("ProgramArguments", strs(&["/usr/libexec/oneios-faceunlockd", "gestalt"])),
+                    ("RunAtLoad", b(true)),
+                    ("WatchPaths", strs(&[cache_dir, "/private/var/containers/Shared/SystemGroup"])),
+                    ("ThrottleInterval", int(1)),
+                    ("UserName", s("root")),
+                    ("StandardErrorPath", s("/private/var/tmp/oneios-faceunlockd.log")),
+                ]),
+            );
+            changed = true;
+        }
+        if !daemons.contains_key(FACE_JOB) && !has_label(daemons, "org.oneios.faceunlockd") {
+            daemons.insert(
+                FACE_JOB.into(),
+                dict([
+                    ("Label", s("org.oneios.faceunlockd")),
+                    ("ProgramArguments", strs(&["/usr/libexec/oneios-faceunlockd"])),
+                    ("UserName", s("root")),
+                    ("ProcessType", s("Adaptive")),
+                    ("RunAtLoad", b(true)),
+                    ("KeepAlive", b(true)),
+                    ("ThrottleInterval", int(30)),
+                    ("StandardErrorPath", s("/private/var/tmp/oneios-faceunlockd.log")),
+                    ("StandardOutPath", s("/private/var/tmp/oneios-faceunlockd.log")),
+                ]),
+            );
+            changed = true;
+        }
+    } else {
+        changed |= daemons.remove(FACE_JOB).is_some();
+        changed |= daemons.remove(GESTALT_JOB).is_some();
+    }
 
     // Anisette: default-on, present exactly when its binary is staged. Never
     // clobber an existing job with this label (a user or the native path may own

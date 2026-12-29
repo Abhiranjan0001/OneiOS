@@ -4,7 +4,8 @@
 
 use super::super::{
     airplay_clock_default, camera_lens_map, current_cellular_host, pin_bundle_in_icon_state,
-    sync_native_cellular_for_host, CameraLenses, CellularHost, AIRPLAY_PREFS, CAMERA_PREFS, ONEIOS_APP_BUNDLE_ID,
+    sync_native_cellular_for_host, CameraLenses, CellularHost, AIRPLAY_PREFS, AUTH_HELPERS, CAMERA_PREFS,
+    ONEIOS_APP_BUNDLE_ID,
 };
 use super::{check_bundle, optional, regular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA};
 use anyhow::{ensure, Context, Result};
@@ -20,6 +21,8 @@ pub(super) const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
 const LAUNCHD: &str = "System/Library/xpc/launchd.plist";
 const UICACHE: &str = "/var/jb/usr/bin/uicache";
 const UICACHE_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.uicache.plist";
+const PWDB_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.pwdb.plist";
+const PWDB_SCRIPT: &str = include_str!("pwdb.sh");
 const STOCK: &str = "System/Library/xpc/launchd.plist.orig";
 const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
 const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
@@ -79,13 +82,16 @@ fn uicache_enabled(root: &Path, jailbreak: bool) -> Result<bool> {
 fn stamp_jailbreak(stamp: &mut String, root: &Path, config: &str) -> Result<bool> {
     let marker = root.join("private/var/jb/.oneios_jb_enabled");
     let jailbreak = super::super::session_flag(config, "ikernel-jailbreak", marker.is_file())?;
+    if jailbreak {
+        stamp.push_str(":pwdb");
+    }
     if uicache_enabled(root, jailbreak)? {
         stamp.push_str(":uicache");
     }
     Ok(jailbreak)
 }
 
-fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
+fn configure_bootstrap_jobs(cache: &Path, enabled: bool, uicache_enabled: bool) -> Result<()> {
     use oneios_fwprep::plistx::{b, dict, marshal_binary, s, strs, unmarshal};
     let mut doc = unmarshal(&fs::read(cache)?).map_err(|e| anyhow::anyhow!("reading launchd.plist: {e}"))?;
     let jobs = doc
@@ -93,7 +99,7 @@ fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
         .and_then(|d| d.get_mut("LaunchDaemons"))
         .and_then(|v| v.as_dictionary_mut())
         .context("missing LaunchDaemons")?;
-    let job = dict([
+    let uicache = dict([
         ("Label", s("com.oneios.uicache")),
         ("ProgramArguments", strs(&[UICACHE, "-a"])),
         ("UserName", s("mobile")),
@@ -102,27 +108,22 @@ fn configure_uicache(cache: &Path, enabled: bool) -> Result<()> {
         ("StandardErrorPath", s("/private/var/tmp/oneios-uicache.log")),
         ("StandardOutPath", s("/private/var/tmp/oneios-uicache.log")),
     ]);
-    if enabled {
-        if jobs.get(UICACHE_JOB) == Some(&job) {
-            return Ok(());
+    let pwdb = dict([
+        ("Label", s("com.oneios.pwdb")),
+        ("ProgramArguments", strs(&["/var/jb/bin/sh", "-c", PWDB_SCRIPT])),
+        ("UserName", s("root")),
+        ("RunAtLoad", b(true)),
+    ]);
+    for (path, label, job) in [(UICACHE_JOB, "com.oneios.uicache", uicache), (PWDB_JOB, "com.oneios.pwdb", pwdb)] {
+        let owned = jobs
+            .get(path)
+            .is_some_and(|v| v.as_dictionary().and_then(|d| d.get("Label")).and_then(|v| v.as_string()) == Some(label));
+        if enabled && (path != UICACHE_JOB || uicache_enabled) {
+            ensure!(!jobs.contains_key(path) || owned, "conflicting {label} launchd job");
+            jobs.insert(path.into(), job);
+        } else if owned {
+            jobs.remove(path);
         }
-        ensure!(
-            !jobs.contains_key(UICACHE_JOB)
-                || jobs
-                    .get(UICACHE_JOB)
-                    .and_then(|v| v.as_dictionary())
-                    .and_then(|d| d.get("Label"))
-                    .and_then(|v| v.as_string())
-                    == Some("com.oneios.uicache"),
-            "conflicting com.oneios.uicache launchd job"
-        );
-        jobs.insert(UICACHE_JOB.into(), job);
-    } else if jobs.get(UICACHE_JOB).is_some_and(|v| {
-        v.as_dictionary().and_then(|d| d.get("Label")).and_then(|v| v.as_string()) == Some("com.oneios.uicache")
-    }) {
-        jobs.remove(UICACHE_JOB);
-    } else {
-        return Ok(());
     }
     fs::write(cache, marshal_binary(&doc).map_err(|e| anyhow::anyhow!("writing launchd.plist: {e}"))?)?;
     Ok(())
@@ -387,9 +388,12 @@ impl Payload {
     /// install() checked the signed bundle in the private update directory.
     /// Re-read the final System copy against that same manifest before publication.
     pub(super) fn verify_migrated_companion(&self, stage: &Path, old: &Path, root: &Path) -> Result<()> {
+        self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_PASSCODE)?;
+        self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_FACE_ID)?;
+        self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_FACE_UNLOCK)?;
         if !self.has_companion() {
             self.check_upgrade_kit(stage, old)?;
-            return self.verify_camera_zoom_copy(stage, root);
+            return self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_CAMERA_ZOOM);
         }
         let sums = self.runtime_sums(stage)?;
         let app = root.join(pack::IKERNEL_APP);
@@ -403,31 +407,29 @@ impl Payload {
             verify_runtime_file(&sums, &format!("{}/{name}", pack::IKERNEL_GUEST), &target)
                 .context("migrated OneiOS.app differs from the verified runtime")?;
         }
-        self.verify_camera_zoom_copy(stage, root)
+        self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_CAMERA_ZOOM)
     }
 
-    fn verify_camera_zoom_copy(&self, stage: &Path, root: &Path) -> Result<()> {
-        let target = root.join(pack::IKERNEL_CAMERA_ZOOM);
-        let Some(installed) = optional(&target)? else {
-            ensure!(!self.camera_zoom, "migrated SM-S948 root is missing the Camera zoom shim");
-            return Ok(());
-        };
-        ensure!(self.camera_zoom, "unsupported model's migrated root contains the Camera zoom shim");
-        let (source, _, mode) = self
-            .files
-            .iter()
-            .find(|(_, rel, _)| rel == pack::IKERNEL_CAMERA_ZOOM)
-            .context("Camera zoom shim absent from prepared V54 payload")?;
+    fn verify_optional_dylib_copy(&self, stage: &Path, root: &Path, path: &str) -> Result<()> {
+        let target = root.join(path);
+        let payload = self.files.iter().find(|(_, rel, _)| rel == path);
+        let installed = optional(&target)?;
+        ensure!(installed.is_some() == payload.is_some(), "migrated {path} presence differs from the payload");
+        let (Some(installed), Some((source, _, mode))) = (installed, payload) else { return Ok(()) };
         ensure!(
             installed.is_file()
                 && installed.len() == regular(source)?
                 && installed.permissions().mode() & 0o777 == *mode,
-            "migrated Camera zoom shim metadata differs from the verified runtime"
+            "migrated {path} metadata differs from the verified runtime"
         );
         let sums = self.runtime_sums(stage)?;
         let relative = source.strip_prefix(stage.join("runtime"))?.to_str().context("guest file name")?;
         verify_runtime_file(&sums, relative, &target)?;
         Ok(())
+    }
+
+    fn absent_auth_helpers(&self) -> impl Iterator<Item = &'static str> + '_ {
+        AUTH_HELPERS.into_iter().filter(|path| !self.files.iter().any(|(_, rel, _)| rel == path))
     }
 
     pub(super) fn current(&self, root: &Path) -> Result<bool> {
@@ -446,6 +448,9 @@ impl Payload {
                 || rel == pack::IKERNEL_CAMERA_ZOOM
                 || rel == pack::IKERNEL_VPN_AUTH
                 || rel == pack::IKERNEL_BOOT_GUARD
+                || rel == pack::IKERNEL_PASSCODE
+                || rel == pack::IKERNEL_FACE_ID
+                || rel == pack::IKERNEL_FACE_UNLOCK
                 || rel == pack::IKERNEL_INSTALLER
                 || rel == pack::IKERNEL_STATUS_BAR
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
@@ -465,6 +470,11 @@ impl Payload {
         }
         if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
             return Ok(false);
+        }
+        for path in self.absent_auth_helpers() {
+            if optional(&root.join(path))?.is_some() {
+                return Ok(false);
+            }
         }
         if optional(&root.join(LEGACY_CELL_DATA))?.is_some() {
             return Ok(false);
@@ -539,7 +549,7 @@ impl Payload {
             }
         }
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
-        configure_uicache(&tmp.join(LAUNCHD), uicache_enabled(root, self.jailbreak)?)?;
+        configure_bootstrap_jobs(&tmp.join(LAUNCHD), self.jailbreak, uicache_enabled(root, self.jailbreak)?)?;
         let grid = tmp.join(pack::IKERNEL_ISLAND);
         let model = if grid.is_file() && super::super::session_flag(config, "ikernel-home-grid", true)? {
             Some(android_model()?)
@@ -600,7 +610,9 @@ impl Payload {
         updates.push((STAMP, 0o600));
 
         oneios_fwprep::data::restore_wallpapers(root)?;
-        publish(cleanup, root, &updates, &[LEGACY_CELL_DATA])?;
+        let mut removals = vec![LEGACY_CELL_DATA];
+        removals.extend(self.absent_auth_helpers());
+        publish(cleanup, root, &updates, &removals)?;
         if self.cellular_host == CellularHost::S26Ultra {
             let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, self.native_cellular)
                 .map_err(|e| anyhow::anyhow!("native dual-SIM capability: {e}"))?;
@@ -895,6 +907,7 @@ fn remove_files(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
+        parent_dirs(root, rel)?;
         ensure!(metadata.file_type().is_file(), "expected a regular file at {}", dst.display());
         regular(&dst)?;
         let backup = base.join("old").join(rel);
@@ -920,15 +933,15 @@ mod tests {
         };
         assert_eq!(state(""), (false, "runtime".into()));
         member(&root, "private/var/jb/.oneios_jb_enabled", b"1");
-        assert_eq!(state(""), (true, "runtime".into()));
+        assert_eq!(state(""), (true, "runtime:pwdb".into()));
         let rel = "private/var/jb/usr/bin/uicache";
         member(&root, rel, b"tool");
         fs::set_permissions(root.join(rel), Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(state(""), (true, "runtime:uicache".into()));
+        assert_eq!(state(""), (true, "runtime:pwdb:uicache".into()));
         assert_eq!(state("ikernel-jailbreak=0"), (false, "runtime".into()));
         fs::remove_file(root.join(rel)).unwrap();
         symlink("/bin/sh", root.join(rel)).unwrap();
-        assert_eq!(state("ikernel-jailbreak=1"), (true, "runtime".into()));
+        assert_eq!(state("ikernel-jailbreak=1"), (true, "runtime:pwdb".into()));
     }
 
     #[test]
@@ -957,6 +970,24 @@ mod tests {
 
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn bootstrap_jobs_install_and_remove_password_database_job() {
+        use oneios_fwprep::plistx::{dict, marshal_binary, unmarshal};
+        let (stage, _guard) = super::super::tests::fixture();
+        let cache = stage.join("launchd.plist");
+        fs::write(&cache, marshal_binary(&dict([("LaunchDaemons", dict([]))])).unwrap()).unwrap();
+        configure_bootstrap_jobs(&cache, true, true).unwrap();
+        let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+        assert!(jobs.contains_key(UICACHE_JOB));
+        let job = jobs[PWDB_JOB].as_dictionary().unwrap();
+        assert_eq!(job["UserName"].as_string(), Some("root"));
+        configure_bootstrap_jobs(&cache, false, false).unwrap();
+        let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+        assert!(!jobs.contains_key(UICACHE_JOB) && !jobs.contains_key(PWDB_JOB));
+    }
 
     fn setup_work(stage: &Path) -> oneios_common::job::Temp {
         let base = stage.join("work");
@@ -1091,6 +1122,9 @@ mod tests {
             assert!(!payload.current(&root).unwrap());
             fs::set_permissions(&helper, Permissions::from_mode(0o755)).unwrap();
             assert!(payload.current(&root).unwrap());
+            if AUTH_HELPERS.contains(&name) {
+                assert!(!legacy.current(&root).unwrap(), "a restored {name} must be removed from a stock kit");
+            }
         }
     }
 
@@ -1104,6 +1138,13 @@ mod tests {
         check_restored_helper(pack::IKERNEL_BOOT_GUARD, "SM-S731B");
         check_restored_helper(pack::IKERNEL_STATUS_BAR, "SM-A550");
         check_restored_helper(pack::IKERNEL_INSTALLER, "SM-S928B");
+    }
+
+    #[test]
+    fn restored_root_with_current_stamp_still_needs_the_matching_auth_helpers() {
+        for name in AUTH_HELPERS {
+            check_restored_helper(name, "SM-S928B");
+        }
     }
 
     #[test]

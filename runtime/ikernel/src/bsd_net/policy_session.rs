@@ -237,12 +237,30 @@ fn parse_policy(mut bytes: &[u8]) -> Option<Policy<'_>> {
     Some(Policy { order: order?, result: result?, conditions, has_routes })
 }
 
+fn policy_interface(result: &[u8]) -> Option<&[u8]> {
+    let name = match result {
+        // XNU's IP_TUNNEL result starts with a secondary IP-output action.
+        // Support no action and PASS, which applies after routing to the tunnel.
+        [6, secondary @ ..] => {
+            let (secondary, name) = secondary.split_at_checked(4)?;
+            if !matches!(u32::from_ne_bytes(secondary.try_into().ok()?), 0 | 1) {
+                return None;
+            }
+            name
+        }
+        [12, name @ ..] => name,
+        _ => return None,
+    };
+    let name = before_nul(name);
+    (!name.is_empty() && name.len() < IFNAMSIZ).then_some(name)
+}
+
 fn supported_policy(policy: &Policy<'_>) -> bool {
     let result_ok = match policy.result {
         [1] | [3] | [16] | [17] => true,
         [1 | 3, rest @ ..] if rest.len() == 4 => true,
         [2, rest @ ..] if rest.len() == 4 => true,
-        [6 | 12, rest @ ..] if !before_nul(rest).is_empty() && before_nul(rest).len() < IFNAMSIZ => true,
+        [6 | 12, ..] => policy_interface(policy.result).is_some(),
         [14 | 15 | 18, rest @ ..] if rest.len() == 16 => true,
         [19, rest @ ..] if rest.len() == 64 => true,
         _ => false,
@@ -252,9 +270,13 @@ fn supported_policy(policy: &Policy<'_>) -> bool {
         && policy.conditions.iter().all(|c| {
             c[1] & !3 == 0
                 && match c[0] {
-                    0 | 8 | 17 | 25 | 26 | 27 | 31 => c.len() == 2,
+                    0 | 8 | 17 | 25 | 26 | 27 | 31 | 32 => c.len() == 2,
                     1 | 2 => c.len() == 18,
                     3 => c.len() > 2 && before_nul(&c[2..]).len() <= 253,
+                    4 => c.len() > 2 && !before_nul(&c[2..]).is_empty(),
+                    // XNU uses an empty value for the NECP match entitlement
+                    // and a NUL-terminated name for a custom entitlement.
+                    5 => c[1] == 0 && (c.len() == 2 || valid_entitlement_name(&c[2..])),
                     6 => c.len() == 6 || c.len() == 10,
                     7 | 40 => c.len() == 6,
                     9 | 29 => c.len() > 2,
@@ -264,6 +286,7 @@ fn supported_policy(policy: &Policy<'_>) -> bool {
                     14 | 15 | 22 | 23 => c.len() == 58 && endpoint(&c[2..]).zip(endpoint(&c[30..])).is_some(),
                     18 => c.len() == 2 || c.len() == 3,
                     24 => c.len() == 2 || c.len() == 6,
+                    43 => c.len() == 14,
                     _ => false,
                 }
         })
@@ -281,15 +304,22 @@ fn publish(state: &mut State, session: u64) -> Result<(), c_int> {
     }
     // Validate the entire update before replacing the live snapshot.
     let mut records: Vec<_> = state.records.iter().filter(|r| r.id != 0 && r.deleting == 0).collect();
-    if let Some(record) = records.iter().find(|r| r.supported == 0) {
-        let policy = parse_policy(&record.bytes[..record.len as usize]).unwrap();
+    if records.iter().any(|r| r.supported == 0) {
         if state.reported == 0 {
-            let kinds: Vec<_> = policy.conditions.iter().map(|c| c[0]).collect();
-            logf!(
-                "ikernel: NECP session: unsupported result %u, conditions %s",
-                record.result as u32,
-                std::ffi::CString::new(format!("{kinds:?}")).unwrap().as_ptr()
-            );
+            let mut seen = Vec::new();
+            for record in records.iter().filter(|r| r.supported == 0) {
+                let policy = parse_policy(&record.bytes[..record.len as usize]).unwrap();
+                let kinds: Vec<_> = policy.conditions.iter().map(|c| c[0]).collect();
+                let signature = (record.result, kinds);
+                if seen.len() < 16 && !seen.contains(&signature) {
+                    logf!(
+                        "ikernel: NECP session: unsupported result %u, conditions %s",
+                        record.result as u32,
+                        std::ffi::CString::new(format!("{:?}", signature.1)).unwrap().as_ptr()
+                    );
+                    seen.push(signature);
+                }
+            }
             state.reported = 1;
         }
         return Err(d::ENOTSUP_);
@@ -364,12 +394,31 @@ struct Flow {
     path: [u8; 512],
     protocol: Option<u16>,
     socket_flow: bool,
+    delegated_platform: Option<bool>,
     bound: Option<[u8; 16]>,
+    bound_flags: [u32; 3],
     has_client: bool,
     client_flags: u32,
     local: Option<Endpoint>,
     remote: Option<Endpoint>,
     domain: [u8; 253],
+    account: Option<Vec<u8>>,
+}
+
+impl Flow {
+    fn update_bound_flags(&mut self) {
+        self.bound_flags = self.bound.as_ref().map_or([0; 3], |name| bsd_if::policy_interface_flags(before_nul(name)));
+    }
+}
+
+fn bound_flags_match(value: &[u8], actual: [u32; 3], negative: bool) -> bool {
+    let Some(value) = value.get(..12) else { return false };
+    let masks = value.chunks_exact(4).map(|word| u32::from_ne_bytes(word.try_into().unwrap()));
+    if negative {
+        masks.zip(actual).all(|(mask, flags)| mask & flags == 0)
+    } else {
+        masks.zip(actual).all(|(mask, flags)| mask == 0 || mask & flags != 0)
+    }
 }
 
 fn domain_matches(host: &[u8], pattern: &[u8], exact: bool) -> bool {
@@ -387,12 +436,28 @@ fn domain_matches(host: &[u8], pattern: &[u8], exact: bool) -> bool {
                 && host[host.len() - pattern.len()..].eq_ignore_ascii_case(pattern)))
 }
 
+fn valid_entitlement_name(value: &[u8]) -> bool {
+    value.len() > 1 && value.len() <= 256 && value.last() == Some(&0) && !value[..value.len() - 1].contains(&0)
+}
+
+fn entitlement_condition(value: &[u8], has: impl Fn(&std::ffi::CStr) -> bool) -> bool {
+    if value.is_empty() {
+        return has(c"com.apple.private.necp.match") || has(c"com.apple.developer.CaptiveNetworkPlugin");
+    }
+    std::ffi::CStr::from_bytes_with_nul(value).is_ok_and(has)
+}
+
 fn condition_matches(c: &[u8], flow: &Flow) -> bool {
     let Some((&kind, rest)) = c.split_first() else { return false };
     let Some((&flags, value)) = rest.split_first() else { return false };
+    // XNU tests each nonzero mask independently. A negated condition rejects
+    // any overlapping bit across all three words.
+    if kind == 43 {
+        return bound_flags_match(value, flow.bound_flags, flags & 1 != 0);
+    }
     // Flow-specific predicates require a socket. A client can still supply
     // protocol, addresses and a domain for the non-flow policy conditions.
-    if !flow.socket_flow && matches!(kind, 19..=23 | 25 | 26 | 31) {
+    if !flow.socket_flow && matches!(kind, 4 | 5 | 19..=23 | 25 | 26 | 31 | 32) {
         return false;
     }
     // Missing client parameters cannot satisfy even a negated predicate.
@@ -414,6 +479,11 @@ fn condition_matches(c: &[u8], flow: &Flow) -> bool {
         0 | 8 => true,
         1 | 2 => value == flow.uuid,
         3 => domain_matches(&flow.domain, value, flags & 2 != 0),
+        4 => flow.account.as_deref().is_some_and(|account| account == before_nul(value)),
+        5 => entitlement_condition(value, |key| {
+            let mut out = [0u8; 256];
+            crate::codesign::entitlement(path(), key, &mut out)
+        }),
         6 => u32_value() == Some(flow.pid as u32),
         7 => u32_value() == Some(flow.uid),
         40 => u32_value() == Some(flow.real_uid),
@@ -459,6 +529,7 @@ fn condition_matches(c: &[u8], flow: &Flow) -> bool {
         27 => crate::codesign::validation_category(path()) == 1,
         29 => before_nul(&crate::codesign::signing_identifier(path())) == before_nul(value),
         31 => flow.remote.is_some_and(|a| a.ip.is_loopback()) || flow.local.is_some_and(|a| a.ip.is_loopback()),
+        32 => flow.delegated_platform.unwrap_or_else(|| crate::codesign::validation_category(path()) == 1),
         _ => return false,
     };
     if flags & 1 != 0 {
@@ -489,12 +560,15 @@ fn process_flow(pid: i32, flags: u32) -> Option<Flow> {
         path,
         protocol: None,
         socket_flow: false,
+        delegated_platform: None,
         bound: None,
+        bound_flags: [0; 3],
         has_client: true,
         client_flags: flags,
         local: None,
         remote: None,
         domain: [0; 253],
+        account: None,
     })
 }
 
@@ -520,7 +594,13 @@ fn evaluate(flow: &Flow) -> Decision {
                     continue;
                 }
                 skip_to = None;
-                if !policy.conditions.iter().all(|c| condition_matches(c, flow)) {
+                // XNU ignores the delegate predicate for an undelegated socket
+                // when the policy already identifies the effective app or PID.
+                let identifies_app = policy.conditions.iter().any(|c| matches!(c[0], 1 | 6));
+                if !policy.conditions.iter().all(|c| {
+                    (c[0] == 32 && flow.socket_flow && flow.delegated_platform.is_none() && identifies_app)
+                        || condition_matches(c, flow)
+                }) {
                     continue;
                 }
                 match policy.result[0] {
@@ -538,7 +618,7 @@ fn evaluate(flow: &Flow) -> Decision {
                         skip_to = Some(order);
                     }
                     6 | 12 => {
-                        decision.interface = bsd_if::interface_index(before_nul(&policy.result[1..]));
+                        decision.interface = policy_interface(policy.result).and_then(bsd_if::interface_index);
                         decision.denied = decision.interface.is_none();
                         decision.routing_result = if decision.denied { 3 } else { u32::from(policy.result[0]) };
                         return decision;
@@ -596,6 +676,7 @@ fn apply_client_parameters(flow: &mut Flow, mut parameters: &[u8]) {
                 let len = name.len().min(flow.domain.len());
                 flow.domain[..len].copy_from_slice(&name[..len]);
             }
+            4 if !before_nul(value).is_empty() => flow.account = Some(before_nul(value).to_vec()),
             9 if !value.is_empty() && value.len() <= 16 => {
                 let name = before_nul(value);
                 if !name.is_empty() {
@@ -637,6 +718,7 @@ pub(crate) fn evaluate_client(pid: i32, flags: u32, parameters: &[u8]) -> Decisi
     process_flow(pid, flags)
         .map(|mut flow| {
             apply_client_parameters(&mut flow, parameters);
+            flow.update_bound_flags();
             evaluate(&flow)
         })
         .unwrap_or_default()
@@ -732,14 +814,28 @@ fn check_socket(fd: c_int, destination: Option<&Address>, connected: bool) -> Re
     if !has_policy {
         return utun::route_socket(fd, remote.unwrap().ip, connected).map(|_| ());
     }
-    let (client, flags) = client_for_socket(fd).unwrap_or(([0; 16], 0));
-    let mut flow = process_flow(crate::proc::self_pid(), flags).ok_or(d::EPERM_)?;
+    let client = client_for_socket(fd);
+    let flags = client.as_ref().map_or(0, |c| c.flags);
+    let current = crate::proc::self_pid();
+    let delegate = super::socket_attrs::delegated_pid(fd).filter(|pid| *pid != current);
+    let mut flow = process_flow(delegate.unwrap_or(current), flags).ok_or(d::EPERM_)?;
+    if delegate.is_some() {
+        let real = process_flow(current, flags).ok_or(d::EPERM_)?;
+        flow.delegated_platform = Some(crate::codesign::validation_category(cbuf(&real.path)) == 1);
+    }
     flow.socket_flow = true;
-    flow.has_client = client != [0; 16];
+    flow.has_client = client.as_ref().is_some_and(|c| c.id != [0; 16]);
+    if let Some(client) = client {
+        flow.domain = client.domain;
+        flow.account = client.account;
+    }
     flow.protocol = get_socket_int(fd, libc::SO_PROTOCOL).map(|p| p as u16);
     flow.local = socket_endpoint(fd, false);
     flow.remote = remote;
-    flow.domain = super::socket_attrs::domain(fd);
+    let socket_domain = super::socket_attrs::domain(fd);
+    if !before_nul(&socket_domain).is_empty() {
+        flow.domain = socket_domain;
+    }
     let bound = bound_ifindex(fd).unwrap_or(0);
     let name: Option<&[u8]> = match bound {
         bsd_if::IFINDEX_LO => Some(b"lo0"),
@@ -755,6 +851,7 @@ fn check_socket(fd: c_int, destination: Option<&Address>, connected: bool) -> Re
             out
         })
     });
+    flow.update_bound_flags();
     let decision = evaluate(&flow);
     if decision.denied {
         return Err(d::EACCES_);
@@ -996,8 +1093,56 @@ mod tests {
     }
 
     #[test]
+    fn ip_tunnel_policy_reads_the_interface_after_the_secondary_result() {
+        let packed = b"\x06\x01\x00\x00\x00utun4\0";
+        assert_eq!(policy_result(&policy(packed)), Some((6, true)));
+        assert_eq!(policy_interface(packed), Some(b"utun4".as_slice()));
+        assert_eq!(policy_interface(b"\x0cutun4\0"), Some(b"utun4".as_slice()));
+        assert_eq!(policy_result(&policy(b"\x06utun4\0")), Some((6, false)));
+        assert_eq!(policy_result(&policy(b"\x06\x03\x00\x00\x00utun4\0")), Some((6, false)));
+    }
+
+    #[test]
+    fn bound_interface_flag_conditions_follow_xnu_masks() {
+        let mut masks = [0u8; 12];
+        for (word, mask) in masks.chunks_exact_mut(4).zip([0x41u32, 0x10, 0x10000]) {
+            word.copy_from_slice(&mask.to_ne_bytes());
+        }
+        let mut record = policy(&[PASS]);
+        record.extend_from_slice(&[CONDITION, 14, 0, 0, 0, 43, 0]);
+        record.extend_from_slice(&masks);
+        assert_eq!(policy_result(&record), Some((PASS, true)));
+        assert!(bound_flags_match(&masks, [1, 0x10, 0x10000], false));
+        assert!(!bound_flags_match(&masks, [1, 0, 0x10000], false));
+        assert!(!bound_flags_match(&masks, [1, 0, 0], true));
+        assert!(bound_flags_match(&masks, [0; 3], true));
+        assert!(!bound_flags_match(&masks[..8], [0; 3], true));
+        record.pop();
+        assert_eq!(policy_result(&record), None);
+    }
+
+    #[test]
+    fn entitlement_policies_are_published_only_with_supported_conditions() {
+        let mut generic = policy(&[PASS]);
+        generic.extend_from_slice(&[CONDITION, 2, 0, 0, 0, 5, 0]);
+        assert_eq!(policy_result(&generic), Some((PASS, true)));
+        assert!(entitlement_condition(b"", |key| key == c"com.apple.private.necp.match"));
+        assert!(!entitlement_condition(b"", |_| false));
+
+        let mut custom = policy(&[PASS]);
+        custom.extend_from_slice(&[CONDITION, 6, 0, 0, 0, 5, 0, b'k', b'e', b'y', 0]);
+        assert_eq!(policy_result(&custom), Some((PASS, true)));
+        assert!(entitlement_condition(b"key\0", |key| key == c"key"));
+        assert!(!entitlement_condition(b"key\0", |_| false));
+        custom.pop();
+        assert_eq!(policy_result(&custom), None);
+        assert!(!valid_entitlement_name(b"key"));
+        assert!(!valid_entitlement_name(b"k\0ey\0"));
+    }
+
+    #[test]
     fn matches_address_prefixes_and_negative_conditions() {
-        let flow = Flow {
+        let mut flow = Flow {
             pid: 12,
             uid: 501,
             real_uid: 501,
@@ -1005,16 +1150,36 @@ mod tests {
             path: [0; 512],
             protocol: Some(6),
             socket_flow: true,
+            delegated_platform: None,
             bound: None,
+            bound_flags: [0; 3],
             has_client: true,
             client_flags: 3,
             local: None,
             remote: Some(Endpoint { ip: Ipv4Addr::new(192, 0, 2, 8).into(), port: 443 }),
             domain: [0; 253],
+            account: None,
         };
         assert!(condition_matches(&[6, 0, 12, 0, 0, 0], &flow));
         assert!(!condition_matches(&[6, 1, 12, 0, 0, 0], &flow));
         assert!(condition_matches(&[17, 0], &flow));
+        flow.delegated_platform = Some(true);
+        assert!(condition_matches(&[32, 0], &flow));
+        assert!(!condition_matches(&[32, 1], &flow));
+        flow.delegated_platform = Some(false);
+        assert!(condition_matches(&[32, 1], &flow));
+        flow.delegated_platform = None;
+        let mut account = policy(&[PASS]);
+        account.extend_from_slice(&[CONDITION, 5, 0, 0, 0, 4, 0, b'a', b'c', 0]);
+        assert_eq!(policy_result(&account), Some((PASS, true)));
+        assert!(!condition_matches(b"\x04\x00ac\0", &flow));
+        let mut params = Vec::new();
+        client_tlv(&mut params, 4, b"ac\0");
+        apply_client_parameters(&mut flow, &params);
+        assert!(condition_matches(b"\x04\x00ac\0", &flow));
+        assert!(!condition_matches(b"\x04\x01ac\0", &flow));
+        flow.socket_flow = false;
+        assert!(!condition_matches(b"\x04\x00ac\0", &flow));
         assert!(prefix_matches(flow.remote.unwrap().ip, Ipv4Addr::new(192, 0, 2, 0).into(), 24));
         assert!(!prefix_matches(flow.remote.unwrap().ip, Ipv4Addr::new(192, 0, 3, 0).into(), 24));
         assert!(prefix_matches(Ipv6Addr::LOCALHOST.into(), Ipv6Addr::UNSPECIFIED.into(), 0));
@@ -1050,12 +1215,15 @@ mod tests {
             path: [0; 512],
             protocol: None,
             socket_flow: false,
+            delegated_platform: None,
             bound: None,
+            bound_flags: [0; 3],
             has_client: true,
             client_flags: 0,
             local: None,
             remote: None,
             domain: [0; 253],
+            account: None,
         };
         let mut address = [0; 28];
         address[..8].copy_from_slice(&[16, 2, 1, 187, 192, 0, 2, 8]);
@@ -1094,12 +1262,15 @@ mod tests {
             path: [0; 512],
             protocol: None,
             socket_flow: false,
+            delegated_platform: None,
             bound: None,
+            bound_flags: [0; 3],
             has_client: true,
             client_flags: 0,
             local: None,
             remote: None,
             domain: [0; 253],
+            account: None,
         };
         apply_client_parameters(&mut flow, &[11, 255, 255, 255, 255, 6]);
         assert!(flow.protocol.is_none());

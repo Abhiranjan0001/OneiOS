@@ -973,6 +973,16 @@ fn notices(
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_BOOT_GUARD).is_file() {
             notice.push_str("The SpringBoard startup guard is built from userland/boot-guard (GPL-3.0-or-later, LICENSE.ikernel).\n");
         }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_PASSCODE).is_file() {
+            notice.push_str(
+                "The native software passcode library is built from userland/ikernel-passcode (MIT, LICENSE).\n",
+            );
+        }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_FACE_ID).is_file() {
+            notice.push_str(
+                "Face ID components are adapted from ios-hyper (APSL-2.0, userland/ikernel-faceid/LICENSE).\n",
+            );
+        }
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).is_dir() {
             notice.push_str("The OneiOS companion app is built from userland/OneiOSApp/LinuxUIKit (MIT, LICENSE).\n");
         }

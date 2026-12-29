@@ -5,6 +5,10 @@ guest, helper, runtime-package, SAPD-kit and image flow with shared caches and f
 `oneios-tool build --help` also lists every standalone fetch, kernel, runtime, ikernel, gsi, guest, image, package,
 helper and kit builder.
 
+Before starting build tools, `oneios-tool` drops environment variables whose names
+contain invalid UTF-8. For valid names, it replaces invalid UTF-8 in values with
+U+FFFD. Use UTF-8 paths so child processes can locate the intended files.
+
 ### Project Treble iKernel GSI builder & flasher (`build gsi`, `phone gsi`)
 
 Initial V54 preparation from host firmware includes any regular `.key` file
@@ -211,6 +215,21 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   Publishing requires graphics, audio and DNS in the final runtime's `lib/guest-mac/`.
   An iOS-only local release build can use `--build-only`.
   Use `oneios-tool phone ikernel prepare-macos [--ipsw PATH_OR_URL] [--root /data/ikernel-macos-root] [--scratch /data/ikernel-macos-scratch] [--guest-mac DIR] [--force]`
+
+  `oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode` builds the experimental
+  [native software passcode library](../../docs/native-runtime.md#native-iphone-passcode-state).
+  To include it in a complete local package, use `oneios-tool build all --with-ikernel --with-ikernel-passcode`.
+  The passcode component is opt-in and uses the same native build cache.
+  Select `passcode,face-id` with `build ikernel guest --guest-parts` to build
+  the camera-based Face ID library and daemon. For a complete local package,
+  add `--with-ikernel-face-id` alongside `--with-ikernel --with-ikernel-passcode`.
+  With iOS stopped, use `phone ikernel update --passcode FILE` to update both the guest and
+  the staged V54 runtime, including its file hashes and IDs. Add `--ikernel FILE` when rebuilding iKernel.
+  For the first Face ID install include `--passcode FILE --face-id FILE --face-unlock FILE` together.
+  A later update can reuse the remaining helpers when their runtime hashes match.
+  While iOS is stopped, `oneios-tool phone passcode reset` clears the software passcode
+  from the default iKernel guest root. It refuses an active session.
+  The optional OneInstaller app can be installed with `phone ikernel install-guest-app`, which also links `/var/jb/bin/oneinstaller`.
   to install `MacBookAir10,1` (`26B131`) into an isolated root without touching `ikernel-root` or `image/`.
   On macOS build hosts, the Android GPU library build uses the NDK's `llvm-ar` and `llvm-ranlib` for Cargo and
   jemalloc's Autoconf build; Apple's host archiver cannot create a usable archive from Android ELF members. Its
@@ -3227,6 +3246,19 @@ Existing icon placements, folders and widgets stay in their original slots.
 netbench, synced V54 and reached the native first frame. The first screenshot produced no new PNG.
 
 ### Phone command reference
+
+Use the running guest's SSH service through a temporary, automatically
+allocated ADB forward. App operations require `/var/jb/bin/oneinstaller` on
+the guest and default to its custom method. The shell also supports piped
+input and commands. See [the SSH and OneInstaller guide](../../docs/building.md#oneinstaller-and-ssh-on-the-running-guest)
+for host-key verification and options.
+
+```sh
+oneios-tool phone oneinstaller install ./MyApp.ipa
+oneios-tool phone oneinstaller uninstall com.example.app
+oneios-tool phone shell
+oneios-tool phone shell id
+```
 
 `oneios-tool phone [--serial S] CMD`: the phone on adb. Written against a stand-in (`tests/phone/fake-adb.sh`);
 **run on the real phone on 2026-11-12** (the Mac, SM-S928B): `status`, `stage runtime` (runtime 0.1.7 from the

@@ -454,6 +454,14 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
     let buf = a[4];
     let cap = a[5];
     match call {
+        15 => {
+            // PROC_INFO_CALL_SET_DYLD_IMAGES: dyld replaces the disk anchor after entering the cache.
+            if pid != proc::self_pid() || cap > u32::MAX as u64 || !proc::register_dyld_info(buf, cap) {
+                Sys::fail(d::EINVAL_)
+            } else {
+                Sys::ok(0)
+            }
+        }
         1 => {
             // LISTPIDS
             if buf == 0 {

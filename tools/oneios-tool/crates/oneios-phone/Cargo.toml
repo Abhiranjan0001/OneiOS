@@ -34,3 +34,6 @@ oneios-package.workspace = true
 oneios-tweaks.workspace = true
 regex = "1"
 tar = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+oneios-testkit.workspace = true

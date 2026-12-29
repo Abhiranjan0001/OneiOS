@@ -4976,14 +4976,28 @@ impl NecpClient {
     // Both client path evaluation and assigned flows use the guest route,
     // unless the client required a specific interface or owns the tunnel.
     fn routed_interface(&self, routes: NecpRoutes, remote: Option<u32>) -> u32 {
+        self.routed_interface_with(routes, remote, utun::tunnel_route, || {
+            utun::provider_tree(crate::proc::guest_pid_of_signal_safe(self.pid))
+        })
+    }
+
+    fn routed_interface_with(
+        &self,
+        routes: NecpRoutes,
+        remote: Option<u32>,
+        tunnel_route: impl FnOnce(IpAddr) -> Option<u32>,
+        is_provider: impl FnOnce() -> bool,
+    ) -> u32 {
         let destination = match self.scope {
             NecpScope::Ipv4Peer(ip) => Some(IpAddr::from(ip.to_ne_bytes())),
             NecpScope::Ipv6Peer(ip) => Some(IpAddr::from(ip)),
-            NecpScope::Primary if self.socket_wifi => remote.map(|ip| IpAddr::from(ip.to_ne_bytes())),
+            // Network.framework can retain the physical Wi-Fi scope while
+            // the guest's destination route selects a packet tunnel.
+            NecpScope::Primary | NecpScope::Wifi if self.socket_wifi => remote.map(|ip| IpAddr::from(ip.to_ne_bytes())),
             _ => None,
         };
-        if let Some(index) = destination.and_then(utun::tunnel_route) {
-            if !utun::provider_tree(crate::proc::guest_pid_of_signal_safe(self.pid)) {
+        if let Some(index) = destination.and_then(tunnel_route) {
+            if !is_provider() {
                 return NecpScope::Tunnel(index).interface(routes);
             }
         }
@@ -5045,10 +5059,8 @@ impl NecpScope {
     fn changed(self, old: NecpRoutes, new: NecpRoutes) -> bool {
         let index = self.interface(new);
         index != self.interface(old)
-            || (matches!(self, Self::Primary | Self::Ipv4Peer(_) | Self::Ipv6Peer(_) | Self::Tunnel(_))
-                && (old.tunnel_route_generation != new.tunnel_route_generation
-                    || old.tunnel_families != new.tunnel_families
-                    || old.tunnel_ipv4 != new.tunnel_ipv4))
+            || (matches!(self, Self::Primary | Self::Wifi | Self::Ipv4Peer(_) | Self::Ipv6Peer(_) | Self::Tunnel(_))
+                && tunnel_routes_changed(old, new))
             || (index >= utun::IFINDEX_BASE
                 && (old.tunnel_family_flags(index) != new.tunnel_family_flags(index)
                     || old.tunnel_ipv4_address(index) != new.tunnel_ipv4_address(index)))
@@ -5058,6 +5070,12 @@ impl NecpScope {
                 && (old.wifi_ipv6_ll != new.wifi_ipv6_ll
                     || (self != Self::WifiLinkLocal && old.wifi_addr != new.wifi_addr)))
     }
+}
+
+fn tunnel_routes_changed(old: NecpRoutes, new: NecpRoutes) -> bool {
+    old.tunnel_route_generation != new.tunnel_route_generation
+        || old.tunnel_families != new.tunnel_families
+        || old.tunnel_ipv4 != new.tunnel_ipv4
 }
 
 #[repr(C)]
@@ -5070,8 +5088,8 @@ struct NecpFlow {
     stream: bool,
     updated: bool,
     path: NecpSocketPath,
-    // Fixed at verified TCP assignment; route changes never relabel the old socket.
-    stream_scope: NecpScope,
+    // Keep the policy that assigned this socket even if its route later changes.
+    assigned_scope: NecpScope,
 }
 
 impl NecpFlow {
@@ -5084,7 +5102,7 @@ impl NecpFlow {
             stream: false,
             updated: false,
             path: NecpSocketPath::default(),
-            stream_scope: NecpScope::Unavailable,
+            assigned_scope: NecpScope::Unavailable,
         }
     }
 
@@ -5100,9 +5118,25 @@ impl NecpFlow {
         self.stream && self.cookie != 0 && self.path.interface == 0
     }
 
-    fn stream_viability_changed(&self, old: NecpRoutes, new: NecpRoutes) -> bool {
-        let viable = |routes| self.path.stream_viable(self.stream_scope.interface(routes), routes);
-        self.stream && self.cookie != 0 && self.path.interface != 0 && viable(old) != viable(new)
+    fn viable(&self, active: u32, routes: NecpRoutes) -> bool {
+        if self.stream {
+            self.path.stream_viable(active, routes)
+        } else {
+            self.path.viable(active, routes)
+        }
+    }
+
+    fn viability_changed(&self, old: NecpRoutes, new: NecpRoutes) -> bool {
+        if self.cookie == 0 || self.path.interface == 0 {
+            return false;
+        }
+        // The previous destination route is gone. A tunnel change can reroute
+        // both TCP and connected UDP even when the physical Wi-Fi lease is unchanged.
+        if self.assigned_scope == NecpScope::Wifi && tunnel_routes_changed(old, new) {
+            return true;
+        }
+        let viable = |routes| self.viable(self.assigned_scope.interface(routes), routes);
+        viable(old) != viable(new)
     }
 }
 
@@ -5122,25 +5156,25 @@ struct NecpSocketPath {
 
 impl NecpSocketPath {
     fn sample(fd: c_int, routes: NecpRoutes, stream_interface: Option<u32>) -> Option<Self> {
-        // SAFETY: both calls provide full IPv4 buffers and validate the family.
+        // Network.framework can use an IPv6 socket for an IPv4 destination.
+        // Read full addresses and normalize mapped IPv4 before assigning the flow.
         unsafe {
-            let mut local: sockaddr_in = zeroed();
-            let mut remote: sockaddr_in = zeroed();
-            let size = size_of::<sockaddr_in>() as socklen_t;
+            let mut local: sockaddr_storage = zeroed();
+            let mut remote: sockaddr_storage = zeroed();
+            let size = size_of::<sockaddr_storage>() as socklen_t;
             let mut len = size;
             if getsockname(fd, ptr::from_mut(&mut local).cast(), &mut len) != 0
-                || len != size
-                || local.sin_family as c_int != AF_INET
-                || local.sin_port == 0
+                || len > size
                 || getpeername(fd, ptr::from_mut(&mut remote).cast(), &mut len) != 0
-                || len != size
-                || remote.sin_family as c_int != AF_INET
-                || remote.sin_port == 0
+                || len > size
             {
                 return None;
             }
-            let src = local.sin_addr.s_addr;
-            let dst = remote.sin_addr.s_addr;
+            let (src, local_port) = ipv4_socket_tuple(&local)?;
+            let (dst, remote_port) = ipv4_socket_tuple(&remote)?;
+            if local_port == 0 || remote_port == 0 {
+                return None;
+            }
             let bound = if routes.tunnel_families.0 != 0 { bound_ifindex(fd).ok()? } else { 0 };
             let interface = if Ipv4Addr::from(dst.to_ne_bytes()).is_loopback()
                 && Ipv4Addr::from(src.to_ne_bytes()).is_loopback()
@@ -5161,14 +5195,7 @@ impl NecpSocketPath {
                 return None;
             };
             let cell_device = if interface == CELL_INTERFACE_INDEX { routes.cell_route_device } else { [0; IFNAMSIZ] };
-            Some(Self {
-                interface,
-                local: src,
-                remote: dst,
-                local_port: local.sin_port,
-                remote_port: remote.sin_port,
-                cell_device,
-            })
+            Some(Self { interface, local: src, remote: dst, local_port, remote_port, cell_device })
         }
     }
 
@@ -5191,6 +5218,24 @@ impl NecpSocketPath {
                 && active == INTERFACE_INDEX
                 && self.local != 0
                 && self.local == routes.wifi_addr)
+    }
+}
+
+fn ipv4_socket_tuple(addr: &sockaddr_storage) -> Option<(u32, u16)> {
+    // SAFETY: sockaddr_storage has sufficient size and alignment for either family.
+    unsafe {
+        match c_int::from(addr.ss_family) {
+            AF_INET => {
+                let sin = &*ptr::from_ref(addr).cast::<sockaddr_in>();
+                Some((sin.sin_addr.s_addr, sin.sin_port))
+            }
+            AF_INET6 => {
+                let sin = &*ptr::from_ref(addr).cast::<sockaddr_in6>();
+                let ip = Ipv6Addr::from(sin.sin6_addr.s6_addr).to_ipv4_mapped()?;
+                Some((u32::from_ne_bytes(ip.octets()), sin.sin6_port))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -5421,7 +5466,14 @@ fn socket_cookie(fd: c_int) -> Option<u64> {
 
 /// Return the NECP client identity and its requested flags for this socket's
 /// open description. A duplicated or passed descriptor retains the cookie.
-pub(crate) fn client_for_socket(fd: c_int) -> Option<([u8; 16], u32)> {
+pub(crate) struct SocketClient {
+    id: [u8; 16],
+    flags: u32,
+    domain: [u8; 253],
+    account: Option<Vec<u8>>,
+}
+
+pub(crate) fn client_for_socket(fd: c_int) -> Option<SocketClient> {
     if !G_HAS_NECP.load(Ordering::Acquire) {
         return None;
     }
@@ -5435,16 +5487,23 @@ pub(crate) fn client_for_socket(fd: c_int) -> Option<([u8; 16], u32)> {
             let Some(flow) = state.flow[..state.nflows].iter().find(|f| f.cookie == cookie) else { continue };
             let Some(index) = state.clients().iter().position(|c| c.id == flow.client) else { continue };
             let mut params = state.parameters[index].data();
-            let mut flags = 0;
+            let mut client = SocketClient { id: flow.client, flags: 0, domain: [0; 253], account: None };
             while let Some(header) = params.get(..5) {
                 let len = u32::from_ne_bytes(header[1..5].try_into().unwrap()) as usize;
                 let Some((value, next)) = params[5..].split_at_checked(len) else { break };
-                if header[0] == 250 && value.len() == 4 {
-                    flags = u32::from_ne_bytes(value.try_into().unwrap());
+                match header[0] {
+                    3 => {
+                        let name = before_nul(value);
+                        let len = name.len().min(client.domain.len());
+                        client.domain[..len].copy_from_slice(&name[..len]);
+                    }
+                    4 if !before_nul(value).is_empty() => client.account = Some(before_nul(value).to_vec()),
+                    250 if value.len() == 4 => client.flags = u32::from_ne_bytes(value.try_into().unwrap()),
+                    _ => (),
                 }
                 params = next;
             }
-            return Some((flow.client, flags));
+            return Some(client);
         }
     }
     None
@@ -5485,9 +5544,9 @@ impl NecpInner {
         }
         if old != routes {
             // COPY_UPDATED_RESULT may consume the shared client result for just one
-            // flow. Wake every affected assigned stream independently; no fd scan.
+            // flow. Wake every affected assigned socket independently, without an fd scan.
             for flow in &mut self.flow[..self.nflows] {
-                if flow.stream_viability_changed(old, routes) {
+                if flow.viability_changed(old, routes) {
                     flow.updated = true;
                     self.flow_updates = true;
                 }
@@ -5517,7 +5576,7 @@ impl NecpInner {
         let Some(path) = NecpSocketPath::sample(fd, self.routes, Some(active)) else { return };
         let active = client.flow_interface(self.routes, Some(path));
         if path.stream_viable(active, self.routes) && socket_cookie(fd) == Some(flow.cookie) {
-            self.flow[index].stream_scope = client.scope;
+            self.flow[index].assigned_scope = client.scope;
             self.flow[index].path = path;
             self.flow[index].updated = true;
             self.flow_updates = true;
@@ -5860,6 +5919,7 @@ fn necp_socket_path(fd: c_int, check: SocketCheck) -> bool {
                 path = NecpSocketPath::default(); // the rejected connect is undone below
             }
             if state.flow[index].path != path {
+                state.flow[index].assigned_scope = client.scope;
                 state.flow[index].path = path;
                 state.flow[index].updated = true;
                 state.flow_updates = true;
@@ -6312,7 +6372,7 @@ fn necp_socket_result(flow: NecpFlow, active: u32, routes: NecpRoutes) -> [u8; N
         at += 5 + value.len();
     };
     put(16, &flow.id);
-    let viable = if flow.stream { path.stream_viable(active, routes) } else { path.viable(active, routes) };
+    let viable = flow.viable(active, routes);
     let flags: u32 = 0x40 | if viable { 0x80 } else { 0 }; // ASSIGNED, VIABLE
     put(7, &flags.to_ne_bytes());
     let mut interface = [0u8; 8];
@@ -6685,6 +6745,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn necp_stream_assigns_ipv4_mapped_ipv6_socket() {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream = std::net::TcpStream::connect((Ipv6Addr::from([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1]), port)).unwrap();
+        let path = NecpSocketPath::sample(stream.as_raw_fd(), NecpRoutes::default(), None).unwrap();
+        assert_eq!(path.interface, bsd_if::IFINDEX_LO);
+        assert_eq!(path.local, u32::from_ne_bytes([127, 0, 0, 1]));
+        assert_eq!(path.remote, u32::from_ne_bytes([127, 0, 0, 1]));
+        assert_eq!(path.remote_port, port.to_be());
+    }
+
+    #[test]
     fn socket_vector_snapshot_survives_rewrites_and_checks_every_entry() {
         with_guest_page(|page| unsafe {
             let vectors = page.cast::<iovec>();
@@ -6921,6 +6994,106 @@ mod tests {
 
     fn necp_scope(parameters: &[u8]) -> NecpScope {
         necp_policy(parameters).0
+    }
+
+    #[test]
+    fn necp_wifi_scoped_flows_follow_tunnel_routes_without_looping_the_provider() {
+        let routes = NecpRoutes {
+            primary: INTERFACE_INDEX,
+            wifi_addr: u32::from_ne_bytes([192, 168, 1, 5]),
+            tunnel_families: (1, 0),
+            ..Default::default()
+        };
+        let client = NecpClient {
+            id: [0; 16],
+            read: false,
+            scope: NecpScope::Wifi,
+            socket_wifi: true,
+            socket_cell: false,
+            pid: 0,
+        };
+        let remote = u32::from_ne_bytes([203, 0, 113, 1]);
+        let tunnel = utun::IFINDEX_BASE;
+        let lookup = |ip| {
+            assert_eq!(ip, IpAddr::from([203, 0, 113, 1]));
+            Some(tunnel)
+        };
+        assert_eq!(client.routed_interface_with(routes, Some(remote), lookup, || false), tunnel);
+        assert_eq!(client.routed_interface_with(routes, Some(remote), lookup, || true), INTERFACE_INDEX);
+        assert_eq!(client.routed_interface_with(routes, Some(remote), |_| None, || false), INTERFACE_INDEX);
+        assert_eq!(client.routed_interface_with(routes, None, |_| panic!("no destination"), || false), INTERFACE_INDEX);
+        let explicit = NecpClient { scope: NecpScope::Tunnel(tunnel), socket_wifi: false, ..client };
+        assert_eq!(
+            explicit.routed_interface_with(routes, Some(remote), |_| panic!("explicit tunnel"), || false),
+            tunnel
+        );
+    }
+
+    #[test]
+    fn necp_wifi_flows_report_tunnel_removal_with_unchanged_uplink() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        utun::install_test_split_tunnel();
+        let (tunnel_families, tunnel_route_generation, tunnel_ipv4) = utun::necp_routes();
+        let wifi = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: 1, ..Default::default() };
+        let routes = NecpRoutes { tunnel_families, tunnel_route_generation, tunnel_ipv4, ..wifi };
+        let fd = necp_open();
+        assert_eq!(fd.err, 0);
+        let fd = fd.v0 as c_int;
+        // SAFETY: the isolated child owns the NECP descriptor and its shared mapping.
+        unsafe {
+            let guard = lock::Hold::new(&G_NECP_LOCK);
+            let state = &mut (*necp_descriptor(fd).unwrap().state.0).inner;
+            let id = [0x10; 16];
+            state.client[0] = NecpClient {
+                id,
+                scope: NecpScope::Wifi,
+                socket_wifi: true,
+                socket_cell: false,
+                read: true,
+                pid: getpid(),
+            };
+            state.nclients.store(1, Ordering::SeqCst);
+            state.routes = routes;
+            // Read UDP first. Consuming the client result must not hide the
+            // second datagram or either TCP stream from COPY_UPDATED_RESULT.
+            let ids = [[0x11; 16], [0x13; 16], [0x15; 16], [0x17; 16]];
+            for (i, flow_id) in ids.into_iter().enumerate() {
+                let mut flow = NecpFlow::new(flow_id, id, false);
+                flow.stream = i >= 2;
+                flow.assigned_scope = NecpScope::Wifi;
+                flow.cookie = i as u64 + 1;
+                flow.path = NecpSocketPath {
+                    interface: utun::IFINDEX_BASE,
+                    local: tunnel_ipv4[0],
+                    remote: u32::from_ne_bytes([10, 1, 0, 1]),
+                    ..Default::default()
+                };
+                assert!(flow.viable(state.client[0].flow_interface(routes, Some(flow.path)), routes));
+                state.flow[i] = flow;
+            }
+            state.nflows = ids.len();
+            utun::init(); // replace the isolated tunnel registry with an empty one
+            assert!(state.install_routes(wifi, 0));
+            assert!(!state.client[0].read);
+            for flow_id in ids {
+                let size = NECP_BASE_RESULT_LEN + NECP_SOCKET_FLOW_LEN;
+                assert_eq!(
+                    necp_copy_result(state, &[], 16, flow_id, size, |bytes| {
+                        assert_eq!(bytes[NECP_BASE_RESULT_LEN + 31], 0x40);
+                        true
+                    }),
+                    Sys::ok(size as u64)
+                );
+            }
+            assert!(!state.flow_updates);
+            assert!(!state.install_routes(wifi, 0));
+            assert_eq!(necp_copy_result(state, &[], 16, ids[1], 0, |_| panic!("duplicate update")), Sys::ok(0));
+            drop(guard);
+            net_fd_closed(fd);
+            close(fd);
+        }
     }
 
     #[test]
@@ -9004,7 +9177,7 @@ mod tests {
                 let mut f = NecpFlow::new(id, client_id, false);
                 f.stream = true;
                 f.cookie = i as u64 + 1;
-                f.stream_scope = NecpScope::Primary;
+                f.assigned_scope = NecpScope::Primary;
                 f.path = NecpSocketPath {
                     interface: INTERFACE_INDEX,
                     local: 1,

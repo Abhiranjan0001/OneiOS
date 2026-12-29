@@ -467,6 +467,10 @@ pub const IKERNEL_ISLAND: &str = "usr/local/lib/liboneios-ultra-island.dylib";
 pub const IKERNEL_VPN_AUTH: &str = "usr/local/lib/liboneios-vpn-auth.dylib";
 /// Staged when supplied by the runtime. Only iKernel decides whether to load it in SpringBoard.
 pub const IKERNEL_BOOT_GUARD: &str = "usr/local/lib/liboneios-boot-guard.dylib";
+/// Experimental software passcode. Included only when supplied in the native guest build.
+pub const IKERNEL_PASSCODE: &str = "usr/local/lib/liboneios-passcode.dylib";
+pub const IKERNEL_FACE_ID: &str = "usr/local/lib/liboneios-faceid.dylib";
+pub const IKERNEL_FACE_UNLOCK: &str = "usr/libexec/oneios-faceunlockd";
 pub const IKERNEL_STATUS_BAR: &str = "usr/libexec/idroid-status-bar.dylib";
 /// Camera.app zoom stops shim, automatically prepared only for verified SM-S948 models.
 pub const IKERNEL_CAMERA_ZOOM: &str = "usr/local/lib/liboneios-camera-zoom.dylib";
@@ -508,6 +512,9 @@ pub fn ikernel_guest_files_in(dir: &Path) -> impl Iterator<Item = (&'static str,
         .chain(present(IKERNEL_ISLAND).then_some((IKERNEL_ISLAND, 0o755)))
         .chain(present(IKERNEL_VPN_AUTH).then_some((IKERNEL_VPN_AUTH, 0o755)))
         .chain(present(IKERNEL_BOOT_GUARD).then_some((IKERNEL_BOOT_GUARD, 0o755)))
+        .chain(present(IKERNEL_PASSCODE).then_some((IKERNEL_PASSCODE, 0o755)))
+        .chain(present(IKERNEL_FACE_ID).then_some((IKERNEL_FACE_ID, 0o755)))
+        .chain(present(IKERNEL_FACE_UNLOCK).then_some((IKERNEL_FACE_UNLOCK, 0o755)))
         .chain(present(IKERNEL_STATUS_BAR).then_some((IKERNEL_STATUS_BAR, 0o755)))
         .chain(present(IKERNEL_CAMERA_ZOOM).then_some((IKERNEL_CAMERA_ZOOM, 0o755)))
         .chain(present(IKERNEL_INSTALLER).then_some((IKERNEL_INSTALLER, 0o755)))
@@ -525,6 +532,12 @@ pub fn check_ikernel_guest_destination(dir: &Path) -> Result<()> {
 }
 
 fn check_guest_layout(dir: &Path, name: fn(&'static str) -> &'static str) -> Result<()> {
+    let present = |path: &'static str| dir.join(name(path)).is_file();
+    if present(IKERNEL_FACE_ID) || present(IKERNEL_FACE_UNLOCK) {
+        if !(present(IKERNEL_FACE_ID) && present(IKERNEL_FACE_UNLOCK) && present(IKERNEL_PASSCODE)) {
+            return refused("Face ID requires the UI library, face daemon and software passcode library".to_owned());
+        }
+    }
     for (member, _) in ikernel_guest_files_in(dir) {
         let relative = name(member);
         let path = dir.join(relative);
@@ -537,6 +550,12 @@ fn check_guest_layout(dir: &Path, name: fn(&'static str) -> &'static str) -> Res
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.StatusBar")))?;
         } else if relative == IKERNEL_BOOT_GUARD {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.BootGuard")))?;
+        } else if relative == IKERNEL_PASSCODE {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.Passcode")))?;
+        } else if relative == IKERNEL_FACE_ID {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.FaceID")))?;
+        } else if relative == IKERNEL_FACE_UNLOCK {
+            own_guest_code(dir, relative, Some((MH_EXECUTE, "org.oneios.FaceUnlock")))?;
         } else if relative == IKERNEL_ISLAND {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.UltraIsland")))?;
         } else if relative == IKERNEL_CAMERA_ZOOM {

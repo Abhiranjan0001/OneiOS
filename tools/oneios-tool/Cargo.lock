@@ -1611,6 +1611,7 @@ dependencies = [
  "oneios-log",
  "oneios-package",
  "oneios-switches",
+ "oneios-testkit",
  "oneios-tweaks",
  "regex",
  "serde_json",

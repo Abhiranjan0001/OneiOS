@@ -351,6 +351,13 @@ impl<'a> SapdBuild<'a> {
         if ios.host != "Darwin" {
             cargo.env("SDKROOT", &ios.sdk);
         }
+        // rustc links aarch64-apple-ios (no version suffix) at the 10.0 default,
+        // where libSystem.tbd hides ___chkstk_darwin; name the deployment min so
+        // the linker resolves it (Unicorn's large-frame helpers reference it).
+        let min = std::env::var("UNICORN_IOS_MIN").unwrap_or_else(|_| "16.5".into());
+        cargo
+            .env("IPHONEOS_DEPLOYMENT_TARGET", &min)
+            .env("RUSTFLAGS", format!("-C link-arg=-miphoneos-version-min={min}"));
         checked(&mut cargo, "build iOS sapd")?;
         let built = self.root.join("tools/sapd/target/aarch64-apple-ios/release/sapd");
         if let Some(ldid) = find_ldid(&ios) {

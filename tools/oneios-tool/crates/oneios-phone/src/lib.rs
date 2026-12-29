@@ -23,6 +23,8 @@ pub mod local;
 pub mod log;
 mod media_sample;
 mod media_wait;
+mod oneinstaller;
+mod passcode;
 pub mod phone;
 pub mod procs;
 mod prune;
@@ -59,6 +61,22 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Recover the native iKernel software screen passcode
+    Passcode {
+        #[command(subcommand)]
+        command: passcode::Command,
+    },
+    /// Install or remove apps through OneInstaller on the running iOS guest
+    Oneinstaller {
+        #[command(subcommand)]
+        command: oneinstaller::CommandArgs,
+    },
+    /// Open an SSH shell on the running iOS guest
+    Shell {
+        /// Optional command and arguments to run instead of an interactive shell
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// iDroid's ikernel beside One UI (native runtime bring-up): stage, prepare-root, run, boot, stop, diff, status, log
     Ikernel {
         #[command(subcommand)]
@@ -789,6 +807,12 @@ pub fn main(cli: Cli) -> i32 {
     let Cli { serial: named, command } = cli;
     let serial = named.as_deref();
     let command = match command {
+        Command::Oneinstaller { command } => {
+            return guest_result(serial, oneinstaller::Request::Oneinstaller(command));
+        }
+        Command::Shell { command } => {
+            return guest_result(serial, oneinstaller::Request::Shell(command));
+        }
         Command::Ikernel { command } => {
             return match ikernel::main(serial, command) {
                 Ok(status) => status,
@@ -810,6 +834,7 @@ pub fn main(cli: Cli) -> i32 {
         other => other,
     };
     let result = match command {
+        Command::Passcode { command } => Adb::connect(serial).and_then(|adb| passcode::run(&adb, command)),
         Command::InstallIpa { ipa, ios_udid } => {
             if serial.is_some() {
                 Err(anyhow::anyhow!("install-ipa does not use --serial; choose the paired iOS target with --ios-udid"))
@@ -1014,10 +1039,22 @@ pub fn main(cli: Cli) -> i32 {
                 log::catch_stop();
                 pull::pull_data(&adb, &out, &pull::Options { chunk, retries, backoff, stall, verify, restart, ioslog })
             }),
-        Command::Ikernel { .. } | Command::Gsi { .. } => unreachable!("phone ikernel/gsi is dispatched above"),
+        Command::Ikernel { .. } | Command::Gsi { .. } | Command::Oneinstaller { .. } | Command::Shell { .. } => {
+            unreachable!("command is dispatched above")
+        }
     };
     match result {
         Ok(()) => 0,
+        Err(e) => {
+            eprintln!("oneios-tool phone: {e:#}");
+            1
+        }
+    }
+}
+
+fn guest_result(serial: Option<&str>, request: oneinstaller::Request) -> i32 {
+    match oneinstaller::run(serial, request) {
+        Ok(status) => status,
         Err(e) => {
             eprintln!("oneios-tool phone: {e:#}");
             1
@@ -1137,6 +1174,20 @@ mod cli_tests {
     struct TestPhoneCli {
         #[command(flatten)]
         cli: Cli,
+    }
+
+    #[test]
+    fn guest_shell_and_oneinstaller_commands_parse() {
+        let parsed = TestPhoneCli::try_parse_from(["phone", "shell"]).unwrap();
+        assert!(matches!(parsed.cli.command, Command::Shell { command } if command.is_empty()));
+        let parsed = TestPhoneCli::try_parse_from(["phone", "shell", "printf", "%s", "-n"]).unwrap();
+        assert!(matches!(parsed.cli.command, Command::Shell { command } if command == ["printf", "%s", "-n"]));
+        let parsed = TestPhoneCli::try_parse_from(["phone", "oneinstaller", "install", "App.ipa", "--force"]).unwrap();
+        assert!(matches!(
+            parsed.cli.command,
+            Command::Oneinstaller { command: oneinstaller::CommandArgs::Install { force: true, .. } }
+        ));
+        assert!(TestPhoneCli::try_parse_from(["phone", "oneinstaller", "remove", "com.example.app"]).is_ok());
     }
 
     #[test]

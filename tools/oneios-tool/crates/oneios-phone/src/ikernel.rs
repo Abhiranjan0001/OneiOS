@@ -24,6 +24,7 @@
 //! - `diff PROGRAM [ARGS]`: `run` with the reference, then with the port; their logs compared on this computer.
 //! - `status`: what is staged, the root, the running processes.
 //! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
+//! - `update --passcode`, `--face-id` and `--face-unlock` update the V54 kit and the stopped guest together.
 //! - `bench --hz 120 --step 36`: drag on the live runtime's touch axes. Use `--allow-treble` on a GSI.
 //! - `repair-setup-seed`: restore the install seed only for a stopped, migrated sentinel-only guest.
 //! - `companion`: locate the native app, optionally pin its icon or restore a saved layout while stopped.
@@ -41,6 +42,7 @@ use crate::log;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use oneios_fwprep::data::{airplay_clock_default, replaykit_codec_default, AIRPLAY_PREFS, REPLAYKIT_PREFS};
 pub use oneios_fwprep::launchd::DNS_UDP_MARKER;
+use oneios_package::pack;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -446,6 +448,15 @@ pub enum Command {
         /// Stage the signed guest VPN authentication helper.
         #[arg(long, value_name = "FILE")]
         vpn_auth: Option<PathBuf>,
+        /// Install the signed software passcode helper in the runtime and stopped guest.
+        #[arg(long, value_name = "FILE")]
+        passcode: Option<PathBuf>,
+        /// Install the signed Face ID UI library with the daemon and passcode helper.
+        #[arg(long, value_name = "FILE")]
+        face_id: Option<PathBuf>,
+        /// Install the signed Face ID daemon with the UI library and passcode helper.
+        #[arg(long, value_name = "FILE")]
+        face_unlock: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -790,7 +801,7 @@ fn install_guest_app(adb: &Adb, app: &Path) -> Result<()> {
     let remote = "/data/local/tmp/oneios-guest-app.tgz";
     adb.push(tarball.to_str().context("tarball path is not UTF-8")?, remote)?;
     let script = format!(
-        "set -eu\nR=/data/local/tmp/oneios/ikernel-root/private/var/jb/Applications\ncd \"$R\"\n[ -d \"$R\" ] || {{ echo 'ikernel root has no /var/jb/Applications'; exit 1; }}\nrm -rf '{name}'\n[ '{name}' = 'OneInstaller.app' ] && rm -rf TrollStoreLite.app\ntar -xzf '{remote}'\n[ -f '{name}/Info.plist' ] || {{ echo 'extraction incomplete'; exit 1; }}\necho 'installed {name} into /var/jb/Applications (registered by the uicache job on the next boot)'\n",
+        "set -eu\nR=/data/local/tmp/oneios/ikernel-root/private/var/jb/Applications\ncd \"$R\"\n[ -d \"$R\" ] || {{ echo 'ikernel root has no /var/jb/Applications'; exit 1; }}\nrm -rf '{name}'\n[ '{name}' = 'OneInstaller.app' ] && rm -rf TrollStoreLite.app\ntar -xzf '{remote}'\n[ -f '{name}/Info.plist' ] || {{ echo 'extraction incomplete'; exit 1; }}\nif [ '{name}' = 'OneInstaller.app' ]; then\n  [ -x \"$R/OneInstaller.app/trollstorehelper\" ] || {{ echo 'OneInstaller helper missing'; exit 1; }}\n  B=\"$R/../bin\"\n  mkdir -p \"$B\"\n  if [ -e \"$B/oneinstaller\" ] || [ -L \"$B/oneinstaller\" ]; then\n    [ \"$(readlink \"$B/oneinstaller\")\" = '../Applications/OneInstaller.app/trollstorehelper' ] || {{ echo 'refusing to replace existing oneinstaller'; exit 1; }}\n  fi\n  ln -sfn ../Applications/OneInstaller.app/trollstorehelper \"$B/oneinstaller\"\nfi\necho 'installed {name} into /var/jb/Applications (registered by the uicache job on the next boot)'\n",
     );
     print!("{}", adb.root_ok(&script, "installing guest app")?);
     Ok(())
@@ -1960,6 +1971,8 @@ fn valid_rel_path(rel: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
+const AUTH_HELPERS: [&str; 3] = [pack::IKERNEL_PASSCODE, pack::IKERNEL_FACE_ID, pack::IKERNEL_FACE_UNLOCK];
+
 pub fn collect_update_items(
     gpuhost: Option<&Path>,
     ikernel: Option<&Path>,
@@ -1970,10 +1983,40 @@ pub fn collect_update_items(
     ultra_island: Option<&Path>,
     vpn_auth: Option<&Path>,
 ) -> Result<Vec<UpdateItem>> {
-    let mut items = Vec::new();
+    let mut items: Vec<UpdateItem> = Vec::new();
     let mut push_rt = |rel: &str, local: &Path| -> Result<()> {
         valid_rel_path(rel, "runtime file")?;
-        use oneios_package::pack;
+        // The dedicated flags and --runtime-file share one path. prepare-v54
+        // reconciles the root from the runtime, so a root-only copy would vanish.
+        if let Some(guest) =
+            rel.strip_prefix(pack::IKERNEL_GUEST).and_then(|p| p.strip_prefix('/')).filter(|p| AUTH_HELPERS.contains(p))
+        {
+            let bytes = fs::read(local).with_context(|| local.display().to_string())?;
+            let (option, identifier) = match guest {
+                pack::IKERNEL_PASSCODE => ("--passcode", "org.oneios.Passcode"),
+                pack::IKERNEL_FACE_ID => ("--face-id", "org.oneios.FaceID"),
+                _ => ("--face-unlock", "org.oneios.FaceUnlock"),
+            };
+            if guest == pack::IKERNEL_FACE_UNLOCK {
+                validate_oneios_app_header(&bytes).context("--face-unlock requires an arm64e Mach-O executable")?;
+            } else {
+                validate_island_header(&bytes).with_context(|| format!("{option} requires an arm64e Mach-O dylib"))?;
+            }
+            let slices = oneios_tweaks::macho::describe(&bytes).map_err(|e| anyhow!("{option} signature: {e}"))?;
+            ensure!(
+                matches!(slices.as_slice(), [s] if s.identifier == identifier),
+                "{option} requires the signed helper {identifier}"
+            );
+            let sha256 = format!("{:x}", Sha256::digest(&bytes));
+            if let Some(existing) = items.iter().find(|i| !i.in_root && i.rel == rel) {
+                ensure!(existing.sha256 == sha256, "conflicting updates for {rel}");
+                return Ok(());
+            }
+            let runtime = UpdateItem { local: local.to_owned(), rel: rel.into(), sha256, mode: "0755", in_root: false };
+            items.push(UpdateItem { rel: guest.into(), in_root: true, ..runtime.clone() });
+            items.push(runtime);
+            return Ok(());
+        }
         let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
             path == Path::new(pack::IKERNEL_ISLAND)
                 || path == Path::new(pack::IKERNEL_BOOT_GUARD)
@@ -2060,7 +2103,7 @@ pub fn collect_update_items(
     }
     if items.is_empty() {
         bail!(
-            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island or --vpn-auth"
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island, --vpn-auth, --passcode, --face-id or --face-unlock"
         );
     }
     Ok(items)
@@ -2117,6 +2160,23 @@ fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> S
     }
     if items.iter().any(|i| !i.in_root) {
         s += "[ -d runtime ] && [ -f runtime.sha256 ] && [ -f runtime.ids ] || { echo '@@REFUSED no staged runtime in /data/local/tmp/oneios'; exit 1; }\n";
+    }
+    // A first Face ID install needs all three helpers. For a partial update
+    // validate the untouched members against the staged manifest before copying.
+    let replacing = |path: &str| items.iter().any(|item| item.in_root && item.rel == path);
+    if replacing(pack::IKERNEL_FACE_ID) || replacing(pack::IKERNEL_FACE_UNLOCK) {
+        for path in AUTH_HELPERS {
+            if replacing(path) {
+                continue;
+            }
+            let rel = format!("{}/{path}", pack::IKERNEL_GUEST);
+            s += &format!(
+                r#"f="$S/runtime/{rel}"
+expected=$(awk -v p='{rel}' '$2 == p {{print $1}}' runtime.sha256)
+[ -f "$f" ] && [ ! -L "$f" ] && [ -n "$expected" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$expected" ] || {{ echo '@@REFUSED supply --passcode, --face-id and --face-unlock together for a complete Face ID kit'; exit 1; }}
+"#
+            );
+        }
     }
     for (idx, item) in items.iter().enumerate() {
         let src = format!("$P/f{idx}");
@@ -2784,6 +2844,43 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
 
 // ---------------------------------------------------------------- the command
 
+fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
+    let Command::Update {
+        gpuhost,
+        ikernel,
+        xnuhost,
+        runtime_files,
+        registry,
+        bundle,
+        ultra_island,
+        vpn_auth,
+        passcode,
+        face_id,
+        face_unlock,
+    } = command
+    else {
+        return Ok(Vec::new());
+    };
+    let mut files = runtime_files.clone();
+    for (path, rel) in
+        [(passcode, pack::IKERNEL_PASSCODE), (face_id, pack::IKERNEL_FACE_ID), (face_unlock, pack::IKERNEL_FACE_UNLOCK)]
+    {
+        if let Some(path) = path {
+            let path = path.to_str().context("guest helper path is not UTF-8")?;
+            files.push(format!("{}/{rel}={path}", pack::IKERNEL_GUEST));
+        }
+    }
+    collect_update_items(
+        gpuhost.as_deref(),
+        ikernel.as_deref(),
+        xnuhost.as_deref(),
+        &files,
+        registry.as_deref(),
+        bundle.as_deref(),
+        ultra_island.as_deref(),
+        vpn_auth.as_deref(),
+    )
+}
 pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
     if let Command::InstallJailbreak { local: true, .. } = &command {
         ensure!(serial.is_none(), "choose --local or --serial");
@@ -2865,23 +2962,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
     }
-    let update_items =
-        if let Command::Update { gpuhost, ikernel, xnuhost, runtime_files, registry, bundle, ultra_island, vpn_auth } =
-            &command
-        {
-            Some(collect_update_items(
-                gpuhost.as_deref(),
-                ikernel.as_deref(),
-                xnuhost.as_deref(),
-                runtime_files,
-                registry.as_deref(),
-                bundle.as_deref(),
-                ultra_island.as_deref(),
-                vpn_auth.as_deref(),
-            )?)
-        } else {
-            None
-        };
+    let update_items = planned_update(&command)?;
     let allow_treble = matches!(
         &command,
         Command::Stage { allow_treble: true, .. }
@@ -2991,7 +3072,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
                 island_model(&adb)?;
                 originals.push((ISLAND_LIB.trim_start_matches('/').to_owned(), island_sha(&adb)?));
             }
-            update_staged(&adb, update_items.as_deref().unwrap(), &originals).map(|_| 0)
+            update_staged(&adb, &update_items, &originals).map(|_| 0)
         }
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
         Command::Transitions(opts) => transitions::run(&adb, opts).map(|_| 0),
@@ -5339,6 +5420,83 @@ mod tests {
         // Stage --allow-treble parses cleanly.
         let stage_parsed = Cli::try_parse_from(["ikernel", "stage", "--allow-treble", "out/ikernel"]).unwrap();
         assert!(matches!(stage_parsed.cmd, Command::Stage { allow_treble: true, .. }));
+    }
+
+    #[test]
+    fn auth_helpers_update_both_copies_and_reject_incomplete_first_installs() {
+        use clap::Parser;
+        use oneios_testkit::fixture::signed_macho;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let dir = std::env::temp_dir().join(format!("oneios-guest-auth-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let _cleanup = oneios_common::job::temp(&dir);
+        let mut args = vec!["ikernel".to_owned(), "update".to_owned()];
+        for (flag, id, kind) in [
+            ("--passcode", "org.oneios.Passcode", 6),
+            ("--face-id", "org.oneios.FaceID", 6),
+            ("--face-unlock", "org.oneios.FaceUnlock", 2),
+        ] {
+            let src = dir.join(id);
+            fs::write(&src, signed_macho(id, kind, true, b"fixture").0).unwrap();
+            args.extend([flag.to_owned(), src.display().to_string()]);
+        }
+        let plan = |args: &[String]| planned_update(&Cli::try_parse_from(args).unwrap().cmd);
+        let passcode = plan(&args[..4]).unwrap();
+        assert_eq!(passcode.len(), 2);
+        let partial = plan(&[&args[..2], &args[4..6]].concat()).unwrap();
+        let rel = format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_PASSCODE);
+        args.extend(["--runtime-file".into(), format!("{rel}={}", args[3])]);
+        let items = plan(&args).unwrap();
+        assert_eq!(items.len(), 6);
+        for name in AUTH_HELPERS {
+            let root = items.iter().find(|i| i.in_root && i.rel == name).unwrap();
+            let kit = items.iter().find(|i| !i.in_root && i.rel == format!("{}/{name}", pack::IKERNEL_GUEST)).unwrap();
+            assert_eq!((&root.sha256, root.mode), (&kit.sha256, "0755"));
+            assert_eq!(kit.mode, "0755");
+        }
+        let other = dir.join("other");
+        fs::write(&other, signed_macho("org.oneios.Passcode", 6, true, b"other").0).unwrap();
+        *args.last_mut().unwrap() = format!("{rel}={}", other.display());
+        assert!(plan(&args).unwrap_err().to_string().contains("conflicting updates"));
+
+        // The on-device script uses Android/Linux stat -c.
+        if cfg!(target_os = "linux") {
+            fs::create_dir(dir.join("runtime")).unwrap();
+            fs::create_dir(dir.join("ikernel-root")).unwrap();
+            fs::write(dir.join("runtime.sha256"), "").unwrap();
+            fs::write(dir.join("runtime.ids"), "").unwrap();
+            let run = |entries: &[UpdateItem]| {
+                let stage = dir.join("staged");
+                fs::create_dir_all(&stage).unwrap();
+                for (idx, item) in entries.iter().enumerate() {
+                    fs::copy(&item.local, stage.join(format!("f{idx}"))).unwrap();
+                }
+                let script = update_script(entries, &[])
+                    .replace("S=/data/local/tmp/oneios\n", &format!("S={}\n", dir.display()))
+                    .replace(&format!("P={PUSH}-upd\n"), &format!("P={}\n", stage.display()));
+                std::process::Command::new("sh")
+                    .args(["-c", &format!("pidof() {{ return 1; }}\nchown() {{ :; }}\nsync() {{ :; }}\n{script}")])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            };
+            assert!(!run(&partial));
+            assert!(!dir.join("ikernel-root").join(pack::IKERNEL_FACE_ID).exists());
+            assert!(run(&items));
+            assert!(run(&partial));
+            let sums = fs::read_to_string(dir.join("runtime.sha256")).unwrap();
+            let ids = fs::read_to_string(dir.join("runtime.ids")).unwrap();
+            for item in items.iter().filter(|i| !i.in_root) {
+                assert!(sums.contains(&format!("{}  {}\n", item.sha256, item.rel)));
+                assert!(ids.contains(&format!(" {}\n", item.rel)));
+            }
+        }
     }
 
     #[test]

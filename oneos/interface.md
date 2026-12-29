@@ -570,7 +570,11 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    host ports on Samsung `sec-battery`) and logs the full gadget state when the cable changes or every 30 s when
    different. The watcher reads single-line kernel attributes with shell builtins and shares each full sample
    with that tick's repair checks. Unplugging immediately suspends writes. It takes two consecutive online
-   samples to resume, so a single-sample VBUS bounce never triggers writes or resets the re-arm budget. Online,
+   samples to resume, so a single-sample VBUS bounce never triggers writes or resets the re-arm budget. On a
+   debounced reconnect, the watcher cycles the gadget and stops `adbd` so init creates fresh FunctionFS endpoints.
+   It also detects a configured UDC losing its host while VBUS remains online. The existing repair opt-out applies.
+   A configured UDC or USB `present` also counts as a connection when the charging supply reports offline.
+   Online,
    at most one repair every 21 s. During Android takeover, an `accessory` function in the saved configuration selects
    `adb` alone for the session. If `sys.usb.config` or `sys.usb.state` reports `accessory`, the watcher re-arms the
    gadget through `none` and the session config. This takes Android Auto's Android Open Accessory function out of

@@ -1,10 +1,11 @@
 # OneiOS: dropbear DROPBEAR_2022.83 for the guest (userland/helpers/build-dropbear.sh): the login shell is
-# /private/var/oneios/bin/zsh and the only authorized_keys is /private/var/root/.ssh/authorized_keys (its permissions
+# the bootstrap zsh when available, otherwise /private/var/oneios/bin/zsh.
+# The only authorized_keys is /private/var/root/.ssh/authorized_keys (its permissions
 # checked alone: no home folder to check). Applied with fuzz 0: a moved pin fails here, not quietly.
 diff -ru a/common-session.c b/common-session.c
 --- a/common-session.c
 +++ b/common-session.c
-@@ -610,11 +610,8 @@
+@@ -610,11 +610,12 @@
  
  const char* get_user_shell() {
  	/* an empty shell should be interpreted as "/bin/sh" */
@@ -14,6 +15,10 @@ diff -ru a/common-session.c b/common-session.c
 -		return ses.authstate.pw_shell;
 -	}
 +	(void)ses.authstate.pw_shell;
++	if (access("/var/jb/usr/bin/zsh", X_OK) == 0 &&
++	    access("/var/jb/usr/share/terminfo", R_OK) == 0) {
++		return "/var/jb/usr/bin/zsh";
++	}
 +	return "/private/var/oneios/bin/zsh";
  }
  void fill_passwd(const char* username) {

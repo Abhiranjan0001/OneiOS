@@ -299,6 +299,7 @@ struct Port {
     kind: Kind,
     kobj: Kobj,
     kobj_data: u64,
+    bank: *mut BankVoucher,     // immutable shared snapshot, owned only by a voucher port
     thread_voucher: u64,        // a thread's adopted send right, held independently of its guest name
     interest_wake: u64,         // tagged wake port for both interests and matching iterators
     interest_service: u32,      // retained provider port for kIoInterest
@@ -2099,6 +2100,9 @@ fn kill_port(id: u32, wake_self: bool) {
     let p_gen = unsafe {
         (*p).alive = false;
         (*p).recv_task = -1;
+        if !(*p).bank.is_null() {
+            shm::free(core::mem::replace(&mut (*p).bank, ptr::null_mut()).cast());
+        }
         if (*p).thread_voucher != 0 {
             let old = core::mem::take(&mut (*p).thread_voucher);
             drop_send(port_for_key(old));
@@ -2612,6 +2616,45 @@ enum Sender<'a> {
     Task(&'a mut DeallocList),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BankVoucher {
+    pub originator: proc::BankIdentity,
+    pub proximate: proc::BankIdentity,
+    pub persona: u32,
+}
+
+impl BankVoucher {
+    pub(crate) fn own() -> Self {
+        let task = proc::bank_identity();
+        Self { originator: task, proximate: task, persona: task.persona }
+    }
+}
+
+// Caller holds the IPC lock. The voucher can outlive both tasks.
+fn new_voucher(bank: BankVoucher) -> u32 {
+    let data = (u64::from(bank.originator.pid as u32) << 32) | u64::from(bank.persona);
+    let id = new_kobject(Kobj::kVoucher, data);
+    let snapshot = shm::make::<BankVoucher>(1);
+    // SAFETY: both allocations are fresh, and kill_port releases the snapshot.
+    unsafe {
+        snapshot.write(bank);
+        (*port_ptr(id)).bank = snapshot;
+    }
+    id
+}
+
+pub(crate) fn voucher_port(bank: BankVoucher) -> u32 {
+    let _h = IpcHold::new();
+    insert_new_kobject(new_voucher(bank), Kobj::kVoucher)
+}
+
+pub(crate) fn voucher_bank(name: u32) -> Option<BankVoucher> {
+    let _h = IpcHold::new();
+    let id = voucher_id(name)?;
+    // SAFETY: the IPC lock pins the voucher until the copy is complete.
+    unsafe { (*port_ptr(id)).bank.as_ref().copied() }
+}
+
 // A voucher is either absent or a live send right to a voucher object.
 // Validate before consuming the destination right, under the same IPC lock.
 fn voucher_id(name: u32) -> Option<u32> {
@@ -2634,7 +2677,7 @@ fn valid_voucher(a: &MsgArgs) -> bool {
     }
 }
 
-fn copyin_msg(a: &MsgArgs, out: &mut *mut Msg, mut sender: Sender<'_>) -> u64 {
+fn copyin_msg(a: &MsgArgs, out: &mut *mut Msg, mut sender: Sender<'_>, bank_sender: Option<proc::BankIdentity>) -> u64 {
     let MsgArgs { bits, send_size: size, local, id, .. } = *a;
     let buf = a.buf as *const u8;
     let mut wire = WireDescs::default();
@@ -2670,6 +2713,15 @@ fn copyin_msg(a: &MsgArgs, out: &mut *mut Msg, mut sender: Sender<'_>) -> u64 {
             if !copyin(a.voucher, voucher_disp, &mut voucher, &mut right) {
                 destroy_msg(m);
                 return MACH_SEND_INVALID_VOUCHER as u64;
+            }
+            // Forwarding updates the proximate task only in the in-flight
+            // copy. A retained send right still describes the previous hop.
+            if let (Some(sender), Some(bank)) = (bank_sender, (*port_ptr(voucher)).bank.as_ref().copied()) {
+                if bank.proximate != sender {
+                    let replacement = new_voucher(BankVoucher { proximate: sender, ..bank });
+                    drop_send(voucher);
+                    voucher = replacement;
+                }
             }
             (*m).voucher_key = port_key(voucher);
         }
@@ -2894,7 +2946,7 @@ pub fn test_register_interest(key: u64) -> u32 {
 
 // Phase 1 of copyout (under g->lock): transfer carried port rights into this task's space
 // and snapshot port metadata. Repurposes d.port / d.ports[k] to hold receiver names.
-fn prepare_copyout_msg(m: *mut Msg, dest_id: u32, options: u64) -> CopyoutMeta {
+fn prepare_copyout_msg(m: *mut Msg, dest_id: u32, options: u64, receiver_persona: Option<u32>) -> CopyoutMeta {
     let mut meta = CopyoutMeta { size: msg_size(m), ..CopyoutMeta::default() };
     // SAFETY: caller holds g->lock and owns m.
     unsafe {
@@ -2913,9 +2965,25 @@ fn prepare_copyout_msg(m: *mut Msg, dest_id: u32, options: u64) -> CopyoutMeta {
         meta.reply_name = meta.rights.insert(right_for_key((*m).reply_key), (*m).reply_right);
         (*m).reply_key = 0;
         if (*m).voucher_key != 0 {
-            let id = port_for_key((*m).voucher_key);
+            let mut id = port_for_key((*m).voucher_key);
             (*m).voucher_key = 0;
             if options & MACH_RCV_VOUCHER != 0 {
+                if id != 0 && (*port_ptr(id)).kind == Kind::kKobj && (*port_ptr(id)).kobj == Kobj::kVoucher {
+                    let data = (*port_ptr(id)).kobj_data;
+                    if let Some(persona) = receiver_persona {
+                        if !bsd_misc::persona_can_adopt(persona, data as u32) {
+                            // XNU auto-redeems the bank account on receive. A
+                            // task unable to adopt the sender's persona gets
+                            // its own persona while retaining the holder.
+                            let replacement = match (*port_ptr(id)).bank.as_ref() {
+                                Some(bank) => new_voucher(BankVoucher { persona, ..*bank }),
+                                None => new_kobject(Kobj::kVoucher, (data & !0xffff_ffff) | u64::from(persona)),
+                            };
+                            drop_send(id);
+                            id = replacement;
+                        }
+                    }
+                }
                 meta.voucher_name = meta.rights.insert(id, R_SEND);
             } else {
                 drop_send(id);
@@ -3179,6 +3247,7 @@ fn receive_of(
     mut out_more: Option<&mut bool>,
     stack_top: Option<&mut u64>,
 ) -> u64 {
+    let receiver_persona = (options & MACH_RCV_VOUCHER != 0).then(|| proc::persona_of_pid(proc::self_pid()));
     if let Some(m) = out_more.as_deref_mut() {
         *m = false;
     }
@@ -3269,7 +3338,7 @@ fn receive_of(
                         return MACH_RCV_TOO_LARGE as u64;
                     }
                     let m = dequeue(id);
-                    meta = prepare_copyout_msg(m, id, options);
+                    meta = prepare_copyout_msg(m, id, options, receiver_persona);
                     if let Some(more) = out_more.as_deref_mut() {
                         let mut bad2 = false;
                         *more = ready_port(name, key, &mut bad2) != 0;
@@ -6026,7 +6095,7 @@ pub fn kernel_send(dest_name: u32, dest_disposition: u32, msg: &[u8], reply_noti
         id,
         ..Default::default()
     };
-    let r = copyin_msg(&args, &mut m, Sender::Kernel);
+    let r = copyin_msg(&args, &mut m, Sender::Kernel, None);
     if r != 0 {
         if right == R_SEND {
             drop_send(dest_id);
@@ -6173,6 +6242,10 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
         }
         let mut kind = Kobj::kNone;
         let mut kdata = 0u64;
+        let mut bank = None;
+        // Take the process lock before entering IPC, and only for messages
+        // carrying a voucher send right.
+        let bank_sender = (a.voucher != 0 && matches!((a.bits >> 16) & 0x1f, 17 | 19)).then(proc::bank_identity);
         let mut send_err = MACH_MSG_SUCCESS as u64;
         let mut deallocs = DeallocList::new();
         {
@@ -6207,6 +6280,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                     let p = port_ptr((*re).port);
                     kind = (*p).kobj;
                     kdata = (*p).kobj_data;
+                    bank = (*p).bank.as_ref().copied();
                 }
                 // A MOVE_SEND to a kernel object consumes the voucher too,
                 // even though there is no intermediate message queue.
@@ -6240,7 +6314,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                     send_err = MACH_SEND_INVALID_DEST as u64;
                 } else {
                     let mut m: *mut Msg = ptr::null_mut();
-                    send_err = copyin_msg(a, &mut m, Sender::Task(&mut deallocs));
+                    send_err = copyin_msg(a, &mut m, Sender::Task(&mut deallocs), bank_sender);
                     if send_err == 0 {
                         // SAFETY: hold g->lock; m is valid.
                         unsafe {
@@ -6268,6 +6342,7 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                 id: a.id,
                 body: buf.wrapping_add(24),
                 kobj_data: kdata,
+                bank,
                 ..mig::Request::default()
             };
             if !mig::parse(&mut rq) {
@@ -7456,6 +7531,75 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_voucher_reports_reaped_originator_and_immediate_sender() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let forwarder = cur_task();
+        let receiver = task_create_for_spawn(2, forwarder);
+        assert!(receiver >= 0);
+        become_task(receiver);
+        let dest = port_allocate(1);
+        let remote = {
+            let _h = IpcHold::new();
+            let mut id = 0;
+            let mut right = R_NONE;
+            assert!(copyin(dest, 20, &mut id, &mut right));
+            insert_in(forwarder, id, right)
+        };
+        become_task(forwarder);
+        // The first sender has already been reaped. Only its bank snapshot remains.
+        let first = proc::BankIdentity { pid: 594, persona: 1000, euid: 501, egid: 501, uuid: [0xab; 16] };
+        let original = voucher_port(BankVoucher { originator: first, proximate: first, persona: first.persona });
+        let bytes = [0u8; 24];
+        let send = MsgArgs {
+            options: 1,
+            remote,
+            bits: 19 | (19 << 16),
+            voucher: original,
+            buf: bytes.as_ptr() as u64,
+            send_size: 24,
+            ..Default::default()
+        };
+        let mut c = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        assert_eq!(mach_msg(&mut c, &send), 0);
+        assert_eq!(voucher_bank(original).unwrap().proximate, first);
+        assert_eq!(port_deallocate(original), 0);
+        become_task(receiver);
+        let mut out = [0u32; 16];
+        assert_eq!(receive_into(dest, MACH_RCV_VOUCHER, out.as_mut_ptr() as u64, 64, &mut 0), 0);
+        let received = out[4];
+        let reply = port_allocate(1);
+        let mut query = |command| {
+            let words = [0u32, 0, 0, 0, 0, 0, 0, 1, 3, command, 0, 96];
+            let args = MsgArgs {
+                options: 1,
+                remote: received,
+                local: reply,
+                bits: 19 | (21 << 8),
+                id: crate::gen::MIG_mach_voucher_attr_command,
+                buf: words.as_ptr() as u64,
+                send_size: 48,
+                ..Default::default()
+            };
+            assert_eq!(mach_msg(&mut c, &args), 0);
+            let mut response = [0u32; 48];
+            assert_eq!(receive_into(reply, 0, response.as_mut_ptr() as u64, 192, &mut 0), 0);
+            assert_eq!(response[8], 0);
+            response
+        };
+        assert_eq!(&query(5)[9..12], &[8, 594, 1]);
+        let token = query(2);
+        assert_eq!((token[9], token[12], token[24]), (96, 594, 1));
+        assert_eq!(&token[15..18], &[1000, 501, 501]);
+        assert_eq!(&token[18..22], &[0xabababab; 4]);
+        assert_eq!(port_deallocate(received), 0);
+        become_task(forwarder);
+        task_destroy(receiver, 2);
+    }
+
+    #[test]
     fn vouchers_follow_send_rights_and_require_a_receive_opt_in() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
@@ -7463,7 +7607,9 @@ mod tests {
         proc::init_first(1);
         let dest = port_allocate(1);
         assert_eq!(port_insert_right(dest, dest, 20), 0);
-        let voucher = kobject_port(Kobj::kVoucher, 1001);
+        let own_persona = proc::persona_of_pid(proc::self_pid());
+        let own_data = (u64::from(proc::self_pid() as u32) << 32) | u64::from(own_persona);
+        let voucher = kobject_port(Kobj::kVoucher, own_data);
         let send = |remote, disp: u32, vdisp: u32, name| {
             let bytes = [0u8; 24];
             let args = MsgArgs {
@@ -7520,10 +7666,20 @@ mod tests {
         check_refs(moved, 1);
         let mut data = 0;
         assert_eq!(kobject_of(moved, Some(&mut data)), Kobj::kVoucher);
-        assert_eq!(data, 1001);
+        assert_eq!(data, own_data);
         assert_eq!(send(dest, 19, 17, moved), 0);
         assert_eq!(receive_voucher(0), (0, 0));
         assert!(!live(key));
+
+        // A default-persona task cannot adopt a different persona from an
+        // incoming bank account, but the original holder remains intact.
+        let foreign = kobject_port(Kobj::kVoucher, (594u64 << 32) | 1000);
+        assert_eq!(send(dest, 19, 17, foreign), 0);
+        let (_, received) = receive_voucher(MACH_RCV_VOUCHER);
+        let mut redeemed = 0;
+        assert_eq!(kobject_of(received, Some(&mut redeemed)), Kobj::kVoucher);
+        assert_eq!(redeemed, (594u64 << 32) | u64::from(own_persona));
+        port_deallocate(received);
 
         let kernel = kobject_port(Kobj::kVoucher, 1002);
         let key = object_key(kernel);

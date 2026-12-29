@@ -35,6 +35,8 @@ tar -xzf "$tarball" -C "$WORK"
 patch -s -F 0 -p1 -d "$src" < "$HERE/dropbear-oneios.patch"
 # iKernel's openpty returns the slave path even when Darwin ttyname cannot resolve devpts.
 patch -s -F 0 -p1 -d "$src" < "$HERE/dropbear-pty.patch"
+# Supply terminfo and repair dumb terminal types for interactive SSH clients.
+patch -s -F 0 -p1 -d "$src" < "$HERE/dropbear-tty-env.patch"
 
 cat >"$src/localoptions.h" <<'H'
 #define DROPBEAR_SVR_PASSWORD_AUTH 0

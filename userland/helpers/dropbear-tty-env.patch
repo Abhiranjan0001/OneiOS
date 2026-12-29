@@ -1,0 +1,15 @@
+--- a/svr-chansession.c
++++ b/svr-chansession.c
+@@ -1024,5 +1024,11 @@
+ 	if (chansess->term != NULL) {
+-		addnewvar("TERM", chansess->term);
++		/* Supply the bootstrap database before the login shell starts. */
++		if (access("/var/jb/usr/share/terminfo", R_OK) == 0) {
++			addnewvar("TERMINFO", "/var/jb/usr/share/terminfo");
++		}
++		if (chansess->term[0] == '\0' || strcmp(chansess->term, "dumb") == 0) {
++			addnewvar("TERM", "xterm-256color");
++		} else addnewvar("TERM", chansess->term);
+ 	}
+ 
+ 	if (chansess->tty) {

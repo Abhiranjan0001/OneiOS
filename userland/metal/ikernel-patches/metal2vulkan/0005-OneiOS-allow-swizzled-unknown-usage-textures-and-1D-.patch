@@ -17,6 +17,14 @@ Rebased onto iDroid 225b97ce: view_type_check holds the 1D array rule upstream a
 swizzle_check refuses shader writes alone, and sampled_view_tests::swizzled_render_target...
 checks that MTLTextureUsageUnknown narrows to SHADER_READ | PIXEL_FORMAT_VIEW while explicit
 shader-write usages stay refused.
+---
+ .../src/tests/cube_views.rs                   |  41 +++++
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../src/tests/sampled_view.rs                 |   6 +-
+ .../src/tests/swizzle_usage.rs                |  52 +++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 146 ++++++++++++------
+ 5 files changed, 200 insertions(+), 46 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/tests/cube_views.rs b/crates/metal2vulkan-runtime/src/tests/cube_views.rs
 index 2a0458cc6e492d3f10a9394eb38f02fbee7d6373..4ff2777cd65913e57da6d4110b41924a4c7c67c4 100644
@@ -166,7 +174,7 @@ index b534e057bd405270426a8e804d459135d5982b3c..e940ea2fb4ef328bca1d315b2b7a2acb
 @@ -5103,13 +5103,32 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
      }
  }
-
+ 
 -/// The checks a texture's own descriptor takes: [`checked`]'s, and no shader-write usage with a
 -/// swizzle (render targets store unswizzled through identity attachment views).
 -fn own_checks(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
@@ -199,7 +207,7 @@ index b534e057bd405270426a8e804d459135d5982b3c..e940ea2fb4ef328bca1d315b2b7a2acb
 +    swizzle_check(d, usage)?;
      Ok((shape, usage))
  }
-
+ 
 @@ -9139,41 +9158,19 @@ impl Texture {
          }
          let own_format_only =
@@ -262,7 +270,7 @@ index b534e057bd405270426a8e804d459135d5982b3c..e940ea2fb4ef328bca1d315b2b7a2acb
 +        let usage = own_usage(p);
          (self.device).texel_texture(&d, usage, Reach::Index(index), &bytes, at, heaps)
      }
-
+ 
 @@ -11041,10 +11038,15 @@ pub(crate) trait TextureObject {
      /// that declares the alias reaches: its pixel format, which [`Gap::StorageElement`] names.
      /// Never a multisampled texture, which no shader writes (`multisampled`).
@@ -281,7 +289,7 @@ index b534e057bd405270426a8e804d459135d5982b3c..e940ea2fb4ef328bca1d315b2b7a2acb
 +        let written = usage.contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
 +        (written && !inner.stores()).then_some(d.pixel_format)
      }
-
+ 
      /// Its storage alias, where it is written through one ([`Plan`]'s `alias`): a function's
 @@ -11215,7 +11217,12 @@ pub(crate) trait TextureObject {
      /// texels unswizzled (the runtime's known gap of swizzles), where Metal answers such a view's
@@ -295,7 +303,7 @@ index b534e057bd405270426a8e804d459135d5982b3c..e940ea2fb4ef328bca1d315b2b7a2acb
 +            usage_taken(&inner.descriptor)
 +        }
      }
-
+ 
      /// The uses a function's slot may make of it ([`metal_usage`](Self::metal_usage)), a read
 @@ -12682,7 +12689,7 @@ fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
              max: 1,

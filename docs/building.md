@@ -590,6 +590,7 @@ oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
 oneios-tool build ikernel jailbreak
 oneios-tool phone ikernel install-jailbreak # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
+oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode # experimental signed iOS passcode library
 oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac,native-metal]
 oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS or Linux cross-compile with MACOS_SDK) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
@@ -688,6 +689,27 @@ helper and [OneiOS companion](../userland/OneiOSApp/README.md) in
 kit from source. Older kits may omit the layout helper or the companion. Release
 checks require both. A partial app bundle or an invalid identity stops packaging.
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
+
+Build iKernel and the experimental [native iPhone passcode](native-runtime.md#native-iphone-passcode-state)
+with `oneios-tool build ikernel rust guest --guest-parts passcode --out out/ikernel-passcode`.
+The signed library is at `out/ikernel-passcode/guest/usr/local/lib/liboneios-passcode.dylib`.
+With iOS stopped, install the rebuilt iKernel and signed helper using
+`oneios-tool phone ikernel update --ikernel out/ikernel-passcode/bin/ikernel --passcode out/ikernel-passcode/guest/usr/local/lib/liboneios-passcode.dylib`.
+The helper flags update the stopped guest and the staged V54 runtime, including
+`runtime.sha256` and `runtime.ids`, so the next `prepare-v54` keeps the updated files.
+With the iOS session stopped, `oneios-tool phone passcode reset` clears the
+software verifier in the default iKernel guest root. It refuses an active session.
+For a complete local runtime package, use `oneios-tool build all --with-ikernel --with-ikernel-passcode`.
+That option shares the native build cache and keeps its output in a separate directory. A complete
+native kit supplied with `IKERNEL_DIR` can carry the library as an optional guest file. The default
+guest selection and the default `build all --with-ikernel` build omit the passcode component.
+Build the experimental camera-based Face ID components with
+`oneios-tool build ikernel rust guest --guest-parts passcode,face-id`. To include them
+in a complete local runtime package, add `--with-ikernel-face-id` alongside
+`--with-ikernel --with-ikernel-passcode` to `build all`.
+With the guest stopped, install all three helpers together on first use.
+Run `oneios-tool phone ikernel update --ikernel out/ikernel-faceid/bin/ikernel --passcode out/ikernel-faceid/guest/usr/local/lib/liboneios-passcode.dylib --face-id out/ikernel-faceid/guest/usr/local/lib/liboneios-faceid.dylib --face-unlock out/ikernel-faceid/guest/usr/libexec/oneios-faceunlockd`.
+Later Face ID updates can omit helpers already verified in the staged runtime.
 
 With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`, `dns-mac` and `mac-input`.
 On Linux, put the complete SDK directory under `out/macos-sdk/` (for example
@@ -2021,6 +2043,41 @@ change signing or install system apps. If only `adb devices` can see the phone, 
 install target for this command yet. Verify the requested UDID: another paired device is a valid
 destination if explicitly selected.
 
+### OneInstaller and SSH on the running guest
+
+With iOS running and its SSH service listening on guest port 2222, use the
+Android ADB connection to reach it. App operations require OneInstaller and
+its root helper at `/var/jb/bin/oneinstaller` on the guest.
+
+```sh
+oneios-tool phone oneinstaller install ./MyApp.ipa
+oneios-tool phone oneinstaller install ./MyApp.ipa --force
+oneios-tool phone oneinstaller uninstall com.example.app
+oneios-tool phone shell
+oneios-tool phone shell id
+```
+
+Install and uninstall use OneInstaller's default custom method. Pass
+`--installd` to either operation to select its system method. The IPA is
+streamed over SSH to a temporary guest directory, checked for its expected
+size, and removed after the operation. Only OneInstaller-managed apps can be
+uninstalled. The shell opens an interactive SSH terminal when stdin is a
+terminal and also supports piped input or a command with arguments.
+Interactive sessions request a PTY. The guest's patched Dropbear selects
+the bootstrap zsh when its terminfo database is available and sets
+`TERMINFO=/var/jb/usr/share/terminfo`. It substitutes `xterm-256color`
+for an empty or dumb terminal type.
+
+The tool asks ADB for a free ephemeral local port with `--no-rebind` and
+removes the forward when the SSH session ends, including on Ctrl-C. It uses
+OpenSSH's host-key verification. The shell automatically accepts a new key
+on first use and rejects changed keys. App operations retain OpenSSH's
+configured first-use behavior. The default host-key alias is stable
+per ADB serial; set `ONEIOS_SSH_HOST_KEY_ALIAS` to reuse an already verified
+alias in your SSH configuration. Verify the guest key on first connection.
+Use `--serial` to select a phone when multiple ADB devices are attached.
+`ADB` and `SSH` can name alternate executables.
+
 ### System apps after an iOS upgrade
 
 With One UI running, stage the new image and a kernel built with hosted patch 0123. Before the first
@@ -2997,6 +3054,11 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+Use UTF-8 for paths in build environment variables. On startup, `oneios-tool`
+drops variables with invalid UTF-8 names and replaces invalid bytes in values
+with the Unicode replacement character (U+FFFD). Build subprocesses inherit
+these changes. The invoking shell keeps its original environment.
+
 `oneios-tool devices --json` includes [galaxy-s22](s22.md) for SCG13 and
 [redmagic-11-pro-plus](redmagic.md) for NX809J. Install the updated OneOS app
 and stage the matching runtime with its switch scripts. The image picker
@@ -3028,6 +3090,8 @@ The normal iOS guest set and both release builders include it.
 Run `oneios-tool build ikernel guest --guest-parts boot-guard` to build and sign the arm64e
 [S25 FE startup guard](native-runtime.md#s25-fe-springboard-startup) on its own. The full guest
 and release builds include it automatically. `oneinstaller` remains a separate opt-in guest part.
+Installing its `OneInstaller.app` with `phone ikernel install-guest-app` also links
+the helper as `/var/jb/bin/oneinstaller`. See [Jailbreak support](jailbreak.md).
 
 For a Gunyah build without Docker, use `oneios-tool build gunyah host --no-docker`,
 `oneios-tool build all --profile 24C69 --with-gunyah-guest-kit --no-docker` or

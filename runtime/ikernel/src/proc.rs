@@ -119,6 +119,7 @@ pub const kAuthIdNone: u32 = u32::MAX - 100; // Darwin KAUTH_UID_NONE / KAUTH_GI
 /// for every caller, persona(2) and the task's bank voucher alike.
 pub const kNoPersona: u32 = 0xffffffff;
 pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
+pub const kMobilePersona: u32 = 1000;
 
 /// Process metadata for KERN_PROC_PID and proc_info, read in one table lookup.
 /// An exited one stays in the table until its parent reaps it.
@@ -347,6 +348,8 @@ struct Proc {
     host_pid: i32,
     host_pgid: i32,
     task: i32,
+    dyld_info: (u64, u64), // address and size of this task's dyld image info
+    dyld_info_final: bool,
     status: i32,
     kill_request: KillRequest, // pending until waitid confirms SIGKILL, cleared with the slot
     suspend_count: AtomicI32,  // > 0: held before entering guest code
@@ -654,6 +657,8 @@ fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
             (*s).args = args;
             set_comm(s, path);
             (*s).uuid = uuid;
+            (*s).dyld_info = (0, 0);
+            (*s).dyld_info_final = false;
             (*s).memorystatus_entitled = entitled;
             // XNU's exec_handle_sugid: every exec clears the taint. No image here is run set-ID, so none sets it again.
             (*s).cred.sugid = false;
@@ -853,11 +858,17 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
 const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
 const kBootGuardPath: &CStr = c"/usr/local/lib/liboneios-boot-guard.dylib";
+const kPasscodeDylibPath: &CStr = c"/usr/local/lib/liboneios-passcode.dylib";
+const kFaceIdDylibPath: &CStr = c"/usr/local/lib/liboneios-faceid.dylib";
 const STATUS_BAR_PATH: &CStr = c"/usr/libexec/idroid-status-bar.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
+// SpringBoard can load Ultra Island, the startup guard and the passcode shim together.
+const kServiceDylibSlots: usize = 4;
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
+static HAVE_PASSCODE: AtomicBool = AtomicBool::new(false);
+static HAVE_FACE_ID: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
@@ -964,7 +975,7 @@ fn classify_service_dylibs(
     sapd_on: bool,
     compat_on: bool,
     avail: CompatAvail,
-    out: &mut [&'static [u8]; 2],
+    out: &mut [&'static [u8]; kServiceDylibSlots],
 ) -> usize {
     let mut n = 0usize;
     if sapd_on && is_system_guest_binary(path) {
@@ -1057,7 +1068,7 @@ fn classify_service_dylibs(
     0
 }
 
-fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
+fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots]) -> usize {
     let path = program.to_bytes();
     let sapd_on = NATIVE_SAPD.load(Ordering::Relaxed);
     let compat_on = APPLEID_COMPAT.load(Ordering::Relaxed);
@@ -1099,6 +1110,15 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
     n
 }
 
+fn wants_passcode_dylib(path: &[u8], installed: bool) -> Option<&'static [u8]> {
+    (installed
+        && matches!(
+            strip_cryptex_prefix(path),
+            crate::home_cores::kSpringBoard | b"/Applications/Preferences.app/Preferences"
+        ))
+    .then_some(kPasscodeDylibPath.to_bytes())
+}
+
 fn claim_springboard_guard(ticket: &AtomicU32, program: &[u8], build: &CStr) -> bool {
     program == crate::home_cores::kSpringBoard
         && build == c"24C69"
@@ -1113,21 +1133,36 @@ fn status_bar_selected(path: &[u8], notch: bool, scale: u32, explicit: bool) -> 
     path == crate::home_cores::kSpringBoard && notch && scale == 2 && !explicit
 }
 
-fn image_dylibs(program: &CStr, env: &[CString], added: &[*const c_char], out: &mut [&'static [u8]; 2]) -> usize {
-    let n = service_dylibs(program, out);
-    // The existing profile-specific SpringBoard helpers take precedence.
-    if n != 0 || program.to_bytes() != crate::home_cores::kSpringBoard {
-        return n;
+fn image_dylibs(
+    program: &CStr,
+    env: &[CString],
+    added: &[*const c_char],
+    out: &mut [&'static [u8]; kServiceDylibSlots],
+) -> usize {
+    let path = program.to_bytes();
+    let mut n = service_dylibs(program, out);
+    // Resolve the profile before appending optional UI libraries.
+    if n == 0 && path == crate::home_cores::kSpringBoard {
+        let explicit =
+            env_has_key(added, kDyldInsertPrefix) || env.iter().any(|s| s.to_bytes().starts_with(kDyldInsertPrefix));
+        if status_bar_selected(path, crate::iokit::phone_notch(), identity::display_scale(), explicit)
+            && guest_regular_file_exists(STATUS_BAR_PATH)
+        {
+            out[0] = STATUS_BAR_PATH.to_bytes();
+            n = 1;
+        }
     }
-    let explicit =
-        env_has_key(added, kDyldInsertPrefix) || env.iter().any(|s| s.to_bytes().starts_with(kDyldInsertPrefix));
-    if status_bar_selected(program.to_bytes(), crate::iokit::phone_notch(), identity::display_scale(), explicit)
-        && guest_regular_file_exists(STATUS_BAR_PATH)
-    {
-        out[0] = STATUS_BAR_PATH.to_bytes();
-        return 1;
+    if n < out.len() {
+        if let Some(shim) = wants_passcode_dylib(path, HAVE_PASSCODE.load(Ordering::Relaxed)) {
+            out[n] = shim;
+            n += 1;
+            if n < out.len() && HAVE_FACE_ID.load(Ordering::Relaxed) {
+                out[n] = kFaceIdDylibPath.to_bytes();
+                n += 1;
+            }
+        }
     }
-    0
+    n
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -1374,6 +1409,20 @@ pub fn init_first(pid: i32) {
         HAVE_LOCATION.store(guest_regular_file_exists(kLocationDylibPath), Ordering::Relaxed);
         HAVE_FAIRPLAY.store(guest_regular_file_exists(kFairPlayDylibPath), Ordering::Relaxed);
     }
+    // The opt-in guest component is staged before launchd and uses the iPhone iOS 27 UI ABI.
+    HAVE_PASSCODE.store(
+        pid == 1
+            && identity::phone()
+            && identity::get().os_version().to_bytes().starts_with(b"27.")
+            && guest_regular_file_exists(kPasscodeDylibPath),
+        Ordering::Relaxed,
+    );
+    HAVE_FACE_ID.store(
+        HAVE_PASSCODE.load(Ordering::Relaxed)
+            && guest_regular_file_exists(kFaceIdDylibPath)
+            && guest_regular_file_exists(c"/usr/libexec/oneios-faceunlockd"),
+        Ordering::Relaxed,
+    );
     crate::bsd_fs::revision::init();
     let guard = pid == 1
         && std::env::var("ONEIOS_S25_FE_BOOT_GUARD").as_deref() == Ok("1")
@@ -1519,6 +1568,49 @@ pub fn task_of_pid(pid: i32) -> c_int {
             (*p).task
         } else {
             -1
+        }
+    }
+}
+
+/// Publish the dyld anchor for this process after mapping the dynamic linker.
+fn set_dyld_info(info: (u64, u64)) {
+    let t = table_ptr();
+    // SAFETY: the table lock protects the live process slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        (*self_ptr()).dyld_info = info;
+    }
+}
+
+/// dyld may replace the disk image's anchor with the in-cache anchor once.
+pub fn register_dyld_info(addr: u64, size: u64) -> bool {
+    if addr == 0 || addr.checked_add(size).is_none() {
+        return false;
+    }
+    let t = table_ptr();
+    // SAFETY: the table lock protects the live process slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = self_ptr();
+        if (*p).dyld_info_final {
+            return false;
+        }
+        (*p).dyld_info_final = (*p).dyld_info != (0, 0);
+        (*p).dyld_info = (addr, size);
+        true
+    }
+}
+
+pub fn dyld_info_of_pid(pid: i32) -> Option<(u64, u64)> {
+    let t = table_ptr();
+    // SAFETY: the table lock protects the process slot and its lifetime.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited {
+            None
+        } else {
+            Some((*p).dyld_info)
         }
     }
 }
@@ -2164,6 +2256,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     if de != 0 {
         fatal!("cannot load dyld: errno %d", de);
     }
+    set_dyld_info(dyld.all_image_info);
     crate::home_cores::on_exec(path_cstr.to_bytes());
 
     // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
@@ -2953,13 +3046,13 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
+    let mut dylib_slots = [b"".as_slice(); kServiceDylibSlots];
     let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
     drop(env);
-    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if inserts.contains(&kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3417,6 +3510,8 @@ pub fn fork() -> Sys {
         (*p).container = (*s).container;
         (*p).container_from_env = (*s).container_from_env;
         (*p).task = slot;
+        (*p).dyld_info = (*s).dyld_info;
+        (*p).dyld_info_final = (*s).dyld_info_final;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).args = (*s).args;
         (*p).comm = (*s).comm;
@@ -3495,13 +3590,13 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
+    let mut dylib_slots = [b"".as_slice(); kServiceDylibSlots];
     let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: added contains live host strings.
     let envp = unsafe { copy_env_strings(&env, &added[..nadded], inserts) };
     drop(env);
-    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    if inserts.contains(&kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3792,17 +3887,48 @@ pub fn container_of_pid(pid: i32, out: &mut [u8]) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BankIdentity {
+    pub pid: i32,
+    pub persona: u32,
+    pub euid: u32,
+    pub egid: u32,
+    pub uuid: [u8; 16],
+}
+
+/// Snapshot the current bank task without a PID scan or a nested IPC lock.
+pub(crate) fn bank_identity() -> BankIdentity {
+    // SAFETY: the current process is live, and the table lock protects its credentials and executable identity.
+    let mut task = unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        let p = &*self_ptr();
+        BankIdentity { pid: p.pid, persona: p.persona, euid: p.cred.euid, egid: p.cred.egid, uuid: p.uuid }
+    };
+    task.persona = effective_persona(task.persona, task.euid);
+    task
+}
+
 pub fn persona_of_pid(pid: i32) -> u32 {
     let t = table_ptr();
     // SAFETY: lock guards procs.
-    let persona = unsafe {
+    let (persona, uid) = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
         if p.is_null() {
             return kNoPersona;
         }
-        (*p).persona
+        ((*p).persona, (*p).cred.euid)
     };
+    effective_persona(persona, uid)
+}
+
+fn effective_persona(persona: u32, uid: u32) -> u32 {
+    // Mobile applications need a bank persona when XPC sends their identity to
+    // containermanagerd. launchd can spawn them with uid 501 without explicit
+    // persona attributes; an absent bank persona makes group lookups fail.
+    if persona == kNoPersona && uid == 501 {
+        return kMobilePersona;
+    }
     if persona == kNoPersona && identity::watch() {
         return kSystemPersona;
     }
@@ -5542,7 +5668,7 @@ pub(crate) mod tests {
             camera_zoom: false,
             ultra_island: false,
         };
-        let mut slots: [&'static [u8]; 2] = [b"", b""];
+        let mut slots = [b"".as_slice(); kServiceDylibSlots];
 
         // Store + Apple ID daemons get colon-joined Mescal + AppleID shims, and the opt-in store-download env.
         for path in [
@@ -5793,6 +5919,90 @@ pub(crate) mod tests {
         assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", false), None);
         assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nesessionmanager", true), None);
         assert_eq!(wants_vpn_auth_dylib(b"/tmp/nehelper", true), None);
+    }
+
+    #[test]
+    fn passcode_shim_targets_only_the_stock_phone_ui() {
+        let shim = Some(kPasscodeDylibPath.to_bytes());
+        for path in [
+            crate::home_cores::kSpringBoard,
+            b"/Applications/Preferences.app/Preferences",
+            b"/private/preboot/Cryptexes/OS/Applications/Preferences.app/Preferences",
+            b"/System/Cryptexes/OS/Applications/Preferences.app/Preferences",
+        ] {
+            assert_eq!(wants_passcode_dylib(path, true), shim);
+            assert_eq!(wants_passcode_dylib(path, false), None);
+        }
+        for path in [
+            b"/System/Library/CoreServices/SpringBoard.app/SpringBoardHelper".as_slice(),
+            b"/private/var/containers/Bundle/Application/UUID/Preferences.app/Preferences",
+            b"/Applications/Other.app/Preferences",
+            b"/usr/sbin/securityd",
+        ] {
+            assert_eq!(wants_passcode_dylib(path, true), None);
+        }
+    }
+
+    #[test]
+    fn passcode_shim_preserves_other_springboard_and_settings_inserts() {
+        if !isolated_guest_root("proc::tests::passcode_shim_preserves_other_springboard_and_settings_inserts") {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("oneios-passcode-test-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("usr/local/lib")).unwrap();
+        std::fs::create_dir_all(base.join("System/Library/Caches/idroid")).unwrap();
+        std::fs::write(
+            base.join("System/Library/Caches/idroid/identity"),
+            b"machine=iPhone18,2\nos_build=24C69\nos_version=27.3\n",
+        )
+        .unwrap();
+        for lib in [kPasscodeDylibPath, kUltraIslandDylibPath] {
+            std::fs::write(base.join(lib.to_str().unwrap().trim_start_matches('/')), b"fixture").unwrap();
+        }
+        path::set_root(&CString::new(base.to_str().unwrap()).unwrap());
+        shm::init();
+        init_first(1);
+        // SAFETY: init_first installed the table in this isolated test process.
+        unsafe { (*table_ptr()).springboard_guard.store(1, Ordering::Relaxed) };
+        let mut slots = [b"".as_slice(); kServiceDylibSlots];
+        let springboard = c"/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+        assert_eq!(image_dylibs(springboard, &[], &[], &mut slots), 3);
+        assert_eq!(&slots[..3], &[kUltraIslandDylibPath, kBootGuardPath, kPasscodeDylibPath].map(CStr::to_bytes));
+
+        std::fs::remove_file(base.join(kUltraIslandDylibPath.to_str().unwrap().trim_start_matches('/'))).unwrap();
+        std::fs::create_dir_all(base.join("usr/libexec")).unwrap();
+        std::fs::write(base.join(STATUS_BAR_PATH.to_str().unwrap().trim_start_matches('/')), b"fixture").unwrap();
+        // SAFETY: the isolated test owns the guest identity and has no other guest threads.
+        assert!(unsafe { identity::configure_display(c"720x1560@2") });
+        crate::iokit::set_phone_notch(true);
+        HAVE_FACE_ID.store(true, Ordering::Relaxed);
+        assert_eq!(image_dylibs(springboard, &[], &[], &mut slots), 3);
+        assert_eq!(&slots[..3], &[STATUS_BAR_PATH, kPasscodeDylibPath, kFaceIdDylibPath].map(CStr::to_bytes));
+        let explicit = [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfixture.dylib".to_owned()];
+        assert_eq!(image_dylibs(springboard, &explicit, &[], &mut slots), 2);
+        assert_eq!(&slots[..2], &[kPasscodeDylibPath, kFaceIdDylibPath].map(CStr::to_bytes));
+        HAVE_FACE_ID.store(false, Ordering::Relaxed);
+
+        NATIVE_SAPD.store(true, Ordering::Relaxed);
+        APPLEID_COMPAT.store(true, Ordering::Relaxed);
+        HAVE_APPLEID.store(true, Ordering::Relaxed);
+        let count = image_dylibs(c"/Applications/Preferences.app/Preferences", &[], &[], &mut slots);
+        assert_eq!(&slots[..count], &[kAppleIdDylibPath.to_bytes(), kPasscodeDylibPath.to_bytes()]);
+        // SAFETY: the snapshot and slots stay live through the copy, and envp is freed once.
+        unsafe {
+            let envp = copy_env_strings(
+                &[c"DYLD_INSERT_LIBRARIES=/usr/lib/libfixture.dylib".to_owned()],
+                &[],
+                &slots[..count],
+            );
+            let value = CStr::from_ptr(find_env_value(envp, kDyldInsertPrefix).unwrap());
+            assert_eq!(
+                value.to_bytes().split(|&b| b == b':').collect::<Vec<_>>(),
+                [b"/usr/lib/libfixture.dylib".as_slice(), kAppleIdDylibPath.to_bytes(), kPasscodeDylibPath.to_bytes()]
+            );
+            free_strings(envp);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

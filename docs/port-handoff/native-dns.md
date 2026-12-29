@@ -42,3 +42,9 @@ On a Wi-Fi-only takeover, check for `primary=none` with `dns=[]` before associat
 a lookup works after the lease. With the updated SAPD kit, check `/private/var/tmp/oneios-sapd.log`
 for `sapd: signer ready`. The lease and signer messages alone cannot verify which servers were
 queried. Use a controlled network to confirm that timeouts reach only the selected servers.
+## NECP notifications
+
+The DNS lease publisher uses a 64 KiB buffer for NECP result notifications.
+VPN and interface agents can make a result larger than 128 bytes. If a copy
+still fails, the helper cancels the notification source and continues its
+periodic lease refresh so a readable descriptor cannot spin the service.

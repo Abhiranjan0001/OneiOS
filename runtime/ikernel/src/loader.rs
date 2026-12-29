@@ -72,12 +72,49 @@ pub struct Image {
     pub uuid: [u8; 16],   // LC_UUID of the selected Mach-O slice, zero if absent
     pub cdhash: [u8; 20], // LC_CODE_SIGNATURE SHA-256 cdhash (first 20 bytes)
     pub has_cdhash: bool,
+    pub all_image_info: (u64, u64), // dyld's __all_image_info address and size
 }
 
 impl Default for Image {
     fn default() -> Self {
-        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2, uuid: [0; 16], cdhash: [0; 20], has_cdhash: false }
+        Self {
+            mh: 0,
+            entry: 0,
+            dev: 0,
+            ino: 0,
+            platform: 2,
+            uuid: [0; 16],
+            cdhash: [0; 20],
+            has_cdhash: false,
+            all_image_info: (0, 0),
+        }
     }
+}
+
+/// Find the dyld anchor in a bounded LC_SEGMENT_64 command, as XNU's mach_loader does.
+fn dyld_image_info(command: &[u8], slide: u64) -> Option<(u64, u64)> {
+    if command.len() < 72 || !(command[8..24].starts_with(b"__DATA\0") || command[8..24].starts_with(b"__DATA_DIRTY\0"))
+    {
+        return None;
+    }
+    let count = rd_u32(&command[64..]) as usize;
+    if count > (command.len() - 72) / 80 {
+        return None;
+    }
+    let start = rd_u64(&command[24..]);
+    let end = start.checked_add(rd_u64(&command[32..]))?;
+    for section in command[72..].chunks_exact(80).take(count) {
+        if &section[..16] != b"__all_image_info" {
+            continue;
+        }
+        let addr = rd_u64(&section[32..]);
+        let size = rd_u64(&section[40..]);
+        if size == 0 || addr < start || addr.checked_add(size)? > end {
+            return None;
+        }
+        return Some((addr.checked_add(slide)?, size));
+    }
+    None
 }
 
 impl Image {
@@ -2256,6 +2293,11 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                 // sizeof(segment_command_64)
                 return 8;
             }
+            if filetype == 7 {
+                if let Some(info) = dyld_image_info(c, slide) {
+                    image.all_image_info = info;
+                }
+            }
             let mut name = [0u8; 17];
             name[..16].copy_from_slice(&c[8..24]);
             let vmaddr = rd_u64(&c[24..]).wrapping_add(slide);
@@ -2667,6 +2709,23 @@ pub fn build_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dyld_anchor_uses_section_address_and_slide() {
+        let mut segment = [0u8; 152];
+        segment[8..20].copy_from_slice(b"__DATA_DIRTY");
+        segment[24..32].copy_from_slice(&0xc8000u64.to_le_bytes());
+        segment[32..40].copy_from_slice(&0x4000u64.to_le_bytes());
+        segment[64..68].copy_from_slice(&1u32.to_le_bytes());
+        segment[72..88].copy_from_slice(b"__all_image_info");
+        segment[104..112].copy_from_slice(&0xc8000u64.to_le_bytes());
+        segment[112..120].copy_from_slice(&0x170u64.to_le_bytes());
+        assert_eq!(dyld_image_info(&segment, 0x104000000), Some((0x1040c8000, 0x170)));
+        assert_eq!(dyld_image_info(&segment[..151], 0), None);
+        assert_eq!(dyld_image_info(&segment, u64::MAX), None);
+        segment[112..120].copy_from_slice(&0x5000u64.to_le_bytes());
+        assert_eq!(dyld_image_info(&segment, 0), None);
+    }
 
     #[test]
     fn h4_callback_checks_the_selected_slice_and_preserves_a_live_callback() {

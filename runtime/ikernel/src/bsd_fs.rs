@@ -5,7 +5,7 @@
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::{size_of, size_of_val, zeroed};
 use core::ptr::{null, null_mut, read_unaligned};
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use crate::darwin as d;
 use crate::features::{self, Feature};
@@ -1189,35 +1189,58 @@ fn metadata_name(
     Ok(follow)
 }
 
-const INO_CACHE_SIZE: usize = 512;
+const INO_CACHE_SIZE: usize = 2048;
+const INO_PATH_SIZE: usize = 512;
 
 struct InoCacheSlot {
     seq: AtomicU32,
-    key: AtomicU64,
-    path: [AtomicU8; 256],
+    fsid: AtomicU32,
+    ino: AtomicU64,
+    path: [AtomicU8; INO_PATH_SIZE],
 }
 
-static INO_CACHE: [InoCacheSlot; INO_CACHE_SIZE] = [const {
-    InoCacheSlot { seq: AtomicU32::new(0), key: AtomicU64::new(0), path: [const { AtomicU8::new(0) }; 256] }
+// Guest processes exchange file-reference URLs. Their inode paths must be
+// visible across forks, including when a different process opens the URL.
+static SHARED_INO_CACHE: AtomicPtr<InoCacheSlot> = AtomicPtr::new(null_mut());
+// Filesystem unit tests can run without starting the guest runtime.
+static LOCAL_INO_CACHE: [InoCacheSlot; INO_CACHE_SIZE] = [const {
+    InoCacheSlot {
+        seq: AtomicU32::new(0),
+        fsid: AtomicU32::new(0),
+        ino: AtomicU64::new(0),
+        path: [const { AtomicU8::new(0) }; INO_PATH_SIZE],
+    }
 }; INO_CACHE_SIZE];
 
-fn ino_key(fsid: i32, ino: u64) -> u64 {
-    (u64::from(fsid as u32) << 48) ^ ino
+pub fn init_inode_cache() {
+    // Called once before the first guest fork. The arena allocation is zeroed.
+    SHARED_INO_CACHE.store(shm::make::<InoCacheSlot>(INO_CACHE_SIZE), Release);
+}
+
+fn inode_slot(fsid: i32, ino: u64) -> &'static InoCacheSlot {
+    let index = (ino ^ u64::from(fsid as u32).wrapping_mul(0x9e3779b9)) as usize % INO_CACHE_SIZE;
+    let shared = SHARED_INO_CACHE.load(Acquire);
+    if shared.is_null() {
+        &LOCAL_INO_CACHE[index]
+    } else {
+        // SAFETY: the boot-long arena allocation contains INO_CACHE_SIZE slots.
+        unsafe { &*shared.add(index) }
+    }
 }
 
 fn record_inode_path(fsid: i32, ino: u64, guest: &CStr) {
     let bytes = guest.to_bytes_with_nul();
-    if ino <= 2 || bytes[0] != b'/' || bytes.len() > 256 {
+    if ino <= 2 || bytes[0] != b'/' || bytes.len() > INO_PATH_SIZE {
         return;
     }
-    let key = ino_key(fsid, ino);
-    let slot = &INO_CACHE[key as usize % INO_CACHE_SIZE];
+    let slot = inode_slot(fsid, ino);
     let seq = slot.seq.load(Relaxed);
     if seq & 1 != 0 || slot.seq.compare_exchange(seq, seq.wrapping_add(1), Acquire, Relaxed).is_err() {
         return;
     }
     fence(Release);
-    slot.key.store(key, Relaxed);
+    slot.fsid.store(fsid as u32, Relaxed);
+    slot.ino.store(ino, Relaxed);
     for (dst, &byte) in slot.path.iter().zip(bytes) {
         dst.store(byte, Relaxed);
     }
@@ -1249,18 +1272,17 @@ fn lookup_inode_exact(fsid: i32, ino: u64, out: &mut [u8]) -> bool {
     if ino <= 2 {
         return false;
     }
-    let key = ino_key(fsid, ino);
-    let slot = &INO_CACHE[key as usize % INO_CACHE_SIZE];
+    let slot = inode_slot(fsid, ino);
     let seq = slot.seq.load(Acquire);
-    if seq & 1 != 0 || slot.key.load(Relaxed) != key {
+    if seq & 1 != 0 || slot.fsid.load(Relaxed) != fsid as u32 || slot.ino.load(Relaxed) != ino {
         return false;
     }
-    let mut tmp = [0; 256];
+    let mut tmp = [0; INO_PATH_SIZE];
     for (dst, src) in tmp.iter_mut().zip(&slot.path) {
         *dst = src.load(Relaxed);
     }
     fence(Acquire);
-    let len = tmp[..255].iter().position(|&b| b == 0).unwrap_or(255);
+    let len = tmp.iter().position(|&b| b == 0).unwrap_or(INO_PATH_SIZE);
     if slot.seq.load(Relaxed) != seq || len == 0 || len >= out.len() {
         return false;
     }
@@ -2653,6 +2675,32 @@ mod tests {
         assert_eq!(cbuf(&buf), c"/private/var/mobile/test");
         let mut tiny = [0u8; 4];
         assert!(!lookup_inode_path(DATA.fsid, 4242, &mut tiny));
+    }
+
+    #[test]
+    fn file_reference_paths_are_shared_between_guest_processes() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        init_inode_cache();
+        let mut path = [0u8; INO_PATH_SIZE];
+        let ino = 0x1234_5678_9abc_def0;
+        assert!(!lookup_inode_path(DATA.fsid, ino, &mut path));
+        // SAFETY: the child only accesses the shared atomic cache and exits.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            record_inode_path(DATA.fsid, ino, c"/private/var/mobile/Containers/Shared/AppGroup/example.png");
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0);
+        assert!(lookup_inode_path(DATA.fsid, ino, &mut path));
+        assert_eq!(cbuf(&path), c"/private/var/mobile/Containers/Shared/AppGroup/example.png");
+        assert!(!lookup_inode_path(DATA.fsid + 1, ino, &mut path));
+        assert!(!lookup_inode_path(DATA.fsid, ino ^ (1 << 48), &mut path));
     }
 
     #[test]

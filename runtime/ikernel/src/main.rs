@@ -754,6 +754,7 @@ mod main_cpp {
             crate::features::init();
             shm::init();
             path::init_cache_epoch();
+            bsd_fs::init_inode_cache();
             crate::bsd_net::utun::init();
             bsd::sandbox::init();
             bsd_fs::init_volumes();

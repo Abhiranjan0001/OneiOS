@@ -141,7 +141,11 @@ fn inflate_zlib(data: &[u8]) -> crate::Result<Vec<u8>> {
 /// immediately precedes the AOSKit cpio entry (XAR Payload @ 0x3FC574 + bzip2
 /// block @ 0x32D8587A).
 const AOSKIT_RANGE_START: u64 = 0x3FC574 + 0x32D8587A;
-const AOSKIT_RANGE_LEN: u64 = 12 * 1024 * 1024;
+// The bzip2 block holding the AOSKit cpio entry is larger than the old 12 MiB
+// window, which cut the block short and made the decoder fail on a truncated
+// Huffman stream before the entry completed. Read a generous span; the decoder
+// stops at the block's natural end.
+const AOSKIT_RANGE_LEN: u64 = 64 * 1024 * 1024;
 const AOSKIT_CPIO_TARGET: &[u8] = b"./System/Library/PrivateFrameworks/AOSKit.framework/Versions/A/AOSKit";
 const MAX_DECOMP: usize = 128 * 1024 * 1024;
 
@@ -194,13 +198,23 @@ fn download_aoskit() -> crate::Result<Vec<u8>> {
     let mut decomp = Vec::new();
     let mut buf = [0u8; 65536];
     loop {
-        let n = decoder.read(&mut buf).map_err(|e| anyhow::anyhow!("decompress AOSKit payload: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        decomp.extend_from_slice(&buf[..n]);
-        if decomp.len() > MAX_DECOMP {
-            bail!("AOSKit payload decompressed past {MAX_DECOMP} bytes");
+        match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                decomp.extend_from_slice(&buf[..n]);
+                if decomp.len() > MAX_DECOMP {
+                    bail!("AOSKit payload decompressed past {MAX_DECOMP} bytes");
+                }
+            }
+            // The ranged slice ends mid-block: the decoder reports a truncated
+            // Huffman stream. The AOSKit cpio entry is complete well before the
+            // block's end, so extract from what decoded and stop here.
+            Err(e) => {
+                if extract_aoskit_cpio(&decomp).is_err() {
+                    return Err(anyhow::anyhow!("decompress AOSKit payload: {e}"));
+                }
+                break;
+            }
         }
     }
 
