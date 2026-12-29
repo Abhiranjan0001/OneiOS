@@ -51,6 +51,13 @@ The native GSI scanout window reserves eight callback slots after the standard
 The host layout test checks the callback offset and total size. An OEM loader
 calling these slots still needs validation on that device.
 
+`phone screenshot` requests one GPU readback from the native Reims SDR compositor.
+It works with compressed scanout buffers because Reims draws into a separate readback target.
+The CLI converts the returned BGRA8 pixels to an opaque sRGB PNG. The capture precedes
+DRM panel calibration and runs only when requested. See the [GPU host protocol](../runtime/ikernel-gpuhost/PROTOCOL.md#one-shot-screen-snapshot).
+On the Galaxy S24 Ultra (SM-S928B) with iOS 27.2.1, a 1440x3120 capture showed
+the blue Apple Account accent. The optimized host CLI saved the PNG in 1.44 seconds.
+
 ## Hosted XNU graphics
 **Hosted XNU default Metal runtime: `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, 2026-12-20).**
 `oneios-tool build guest metal`, `build all`, and `release` now default to

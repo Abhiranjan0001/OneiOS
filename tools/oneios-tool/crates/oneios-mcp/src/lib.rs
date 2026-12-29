@@ -551,7 +551,7 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "screenshot",
-            "description": "The phone's screen as a PNG image (native takeover: the guest's standard iOS screenshot)",
+            "description": "The native iKernel display as a PNG image without saving to iOS Photos",
             "inputSchema": { "type": "object", "properties": {}, "required": [] },
         }),
         json!({
