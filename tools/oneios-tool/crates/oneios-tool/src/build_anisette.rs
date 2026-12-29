@@ -270,13 +270,7 @@ fn ensure_static_deps(root: &Path, ios: &IosEnv, cache: &Path, patch: &Path, job
     let mbed_inc = cache.join("mbed-include");
     let aa_inc = cache.join("aa-include");
     let stamp = cache.join("stamp.txt");
-    let want = format!(
-        "{}:{}:{}:{}\n",
-        ios.target,
-        APPLE_AUTH_COMMIT,
-        MBEDTLS_SHA256,
-        oneios_common::sha256_hex(&fs::read(patch)?)
-    );
+    let want = deps_stamp(&ios.target, &fs::read(patch)?, APPLE_AUTH_CORE_SOURCES);
     let ready = mbed_lib.is_file()
         && aa_lib.is_file()
         && mbed_inc.join("mbedtls/md.h").is_file()
@@ -547,9 +541,20 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+fn deps_stamp(ios_target: &str, patch: &[u8], sources: &[&str]) -> String {
+    format!(
+        "{}:{}:{}:{}:{}\n",
+        ios_target,
+        APPLE_AUTH_COMMIT,
+        MBEDTLS_SHA256,
+        oneios_common::sha256_hex(patch),
+        oneios_common::sha256_hex(sources.join("\n").as_bytes())
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::APPLE_AUTH_CORE_SOURCES;
+    use super::{deps_stamp, APPLE_AUTH_CORE_SOURCES};
 
     #[test]
     fn apple_auth_core_sources_include_every_platform() {
@@ -565,5 +570,14 @@ mod tests {
         ] {
             assert!(APPLE_AUTH_CORE_SOURCES.contains(&required), "missing apple-auth source {required}");
         }
+    }
+
+    #[test]
+    fn deps_stamp_changes_with_source_list() {
+        // A cached libapple_auth_adi.a from an older source list must be rebuilt.
+        let base = deps_stamp("arm64e-apple-ios27.0", b"patch", APPLE_AUTH_CORE_SOURCES);
+        let without_ios: Vec<&str> =
+            APPLE_AUTH_CORE_SOURCES.iter().copied().filter(|s| *s != "src/adi/ios.cpp").collect();
+        assert_ne!(base, deps_stamp("arm64e-apple-ios27.0", b"patch", &without_ios));
     }
 }
