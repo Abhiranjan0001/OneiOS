@@ -13,6 +13,13 @@ The runtime ships the updated OneiOS app and signed `usr/libexec/idroid-installd
 Installing the APK alone leaves the guest unchanged. The Android setup and recovery changes
 adapt [#631](https://github.com/akshaynexus/OneiOS/pull/631) in the existing app.
 
+## v0.1.126
+
+[OneiOS 0.1.126](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.126) · [Android app 0.5.271](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.126/OneiOS-0.5.271-debug.apk)
+
+This [Android-only release](changelogs/v0.1.126.md) updates the [app](https://github.com/akshaynexus/OneOS/commit/88a2a6779d94af0ceab11839ccba689bd189ba59)
+to version code 400. The runtime and SAPD kit stay at 0.1.125.
+
 ## v0.1.125
 
 [OneiOS 0.1.125](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.125) · [Android app 0.5.270](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.125/OneiOS-0.5.270-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.125)
@@ -1040,16 +1047,13 @@ OneiOS-<versionName>-debug.apk.sha256              one sha256sum line
 
 A tag push releases both. A dispatch can release the runtime only or the APK only; a release without the runtime is
 never marked latest, because the app's runtime download reads `releases/latest` and refuses a release that has no
-`oneios-runtime-*-arm64.tar.zst` (the fork's `OneiosReleases.parse`). The APK's names match none of the app's
-runtime patterns, so the app ignores them. A local OneiOS release has
-only a changelog in its notes: every commit since the last `v` tag, each linked, plus the full-diff link. A line is
-added only when the release is unusual: no runtime, no APK, no Metal plug-in, or the legacy `624bab3` Metal runtime.
-The asset descriptions, CDHashes and the APK's SHA-256 and signing key are no longer repeated there: GitHub lists
-the assets beside their `.sha256` files, and `runtime.json` holds the rest. After publishing, the commit list is
-rewritten by hand into a categorised changelog that says for each item whether it was phone-booted (and on which
-phone) or host-tested only (CLAUDE.md). A release made by CI still writes the older, longer notes.
+`oneios-runtime-*-arm64.tar.zst` (the fork's `OneiosReleases.parse`). The updater checks the APK separately
+using the app version in the [public release notes](building.md#public-release-notes). Both local releases
+and CI use `oneios-tool` to add that version line when an APK is present.
 
 OneOS checks the OneiOS releases for app and runtime updates and shows release notes in What's New.
+Starting with Android app 0.5.271, when both updates are available, the combined update prompt
+offers the app first. Automatic runtime updates wait for the app update or your choice of **Later**.
 In OneOS, open the iOS screen and choose Hardware options for supported switches and device defaults.
 The iKernel selection verifies both the kernel and GPU host against the staged artifact hashes.
 Starting in 0.1.85 the [first native switch](building.md#first-ikernel-switch-on-iphone182-24b156)

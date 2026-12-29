@@ -28,7 +28,9 @@ Anything below that the booter, release-kernel or image-build cannot meet: chang
   the head of `oneios` by the same run (from 2026-11-15; `docs/releases.md`). Their names match no runtime pattern,
   so the app's runtime download ignores them. A release built "apk only" has no runtime and is never marked latest:
   the latest release always has the runtime asset. The notes name the fork commit and the APK's versionName and
-  versionCode.
+  versionCode. From app 0.5.271 the Systems banner and iOS page prioritize an available APK.
+  Automatic runtime updates wait for the check and resume after installation or **Later**.
+  A failed check without an APK offer still allows a previously discovered runtime update.
 - zstd frame, window at most 2^27 (`zstd -19 --long=27` is fine), at most 512 MiB packed, 2 GiB unpacked.
 - Plain ustar/pax/GNU tar, regular files and directories only (no links, no devices), relative paths without
   `..`, either at the top level or under one top folder. Paths match `[A-Za-z0-9_][A-Za-z0-9._+-]*` per segment.
