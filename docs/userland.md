@@ -815,9 +815,17 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   exchange: ...` and `note: store sign-in: ...`): `HTTP <n> bytes=<n> reason=<code> nac=<code> keys=[...] codes=[...]
   error=<domain/code < ...>`. Only the names of the body's keys and its error codes are written
   (`oneios_answer_code_is_loggable_c`), never another value.
-- **Keychain downgrade roster.** The `akpu`->`cku` keychain downgrade (4c, the passcode-free guest) now also covers
-  `cdpd`, `cloudd` and `apsd` (keychain-only role, no store/bag/FairPlay work), matching the vendored
-  `rw_proc_needs_kc_compat` roster.
+- **Keychain and Store on-demand activation.** Beyond the explicit core daemon roster (`akd`, `adid`, `accountsd`,
+  `cdpd`, `cloudd`, `apsd`, `com.apple.sbd`, `ProtectedCloudKeySyncing`, `TrustedPeersHelper`, `bird`, `cloudphotod`,
+  `photolibraryd`, `dataaccessd`, `calaccessd`, `ckdiscretionaryd`, `fileproviderd`, `identityservicesd`, `Passwords`,
+  `appleaccountd`, `Preferences`, `searchpartyd`, `audioaccessoryd`, `cloudpaird`, `appstored`, `itunesstored`,
+  `itunescloudd`, `AppStore`, `Music`, `amsaccountsd`, `amsengagementd`, `storekitd`), native `ikernel` (`proc.rs`)
+  inspects the Mach-O `LC_LOAD_*DYLIB` commands of system binaries at launch (excluding core boot/media/radio daemons
+  and user-installed third-party apps) and injects `libhakios-mescal.dylib` / `liboneios-appleid.dylib` automatically
+  when a binary links Apple Store, Media, Account, iCloud, Find My, or AirPods frameworks (covering Podcasts, AppleTV,
+  Books, News, Fitness, Maps, Freeform, Journal, Mail, Health, Notes, Reminders, Home, and system view services).
+  Inside `OneiOSAppleID.mm`, hooks activate on demand through `_dyld_register_func_for_add_image` only when those
+  Objective-C framework classes are loaded.
 
 Host-tested only, not phone-booted: `tools/sapd/compat/tests/test_compat_policy.c` and `test_compat_logic.c`
 (`gcc -Wall -Wextra -Werror`, also ASan/UBSan; run by `kernel/tests/host.sh`); `OneiOSAppleID.mm`,
@@ -878,9 +886,11 @@ method's return type, since it does not change the calling convention: iOS 27.3 
   `AKNativeAnisetteService _isProcessExemptedFromVMBAA` → YES, `AKBAAAttestationData`
   `updateFromAnisetteData:`/`encodeWithCoder:`/`allHeaders` (filled from the provider), and the
   `refreshBAADeviceTokenWithCompletion:` no-ops on `AKAnisetteProvisioningService`/`Controller`.
-- **cdpd repair-loop prevention** — `CDPDClientHandler` `handleCloudDataProtectionState…`/`repairCloudDataProtectionState…`/`repairPDPState…`
-  short-circuit when interactive, `shouldPerform{,Authenticated,SilentEscrowRecord}Repair…` → NO,
-  `CDPDStateMachine shouldAllowCDPEnrollment` → NO.
+- **cdpd repair-loop prevention (opt-in rollback: `ONEIOS_APPLEID_SKIP_CDP=1`)** — off by default so real CoreCDP
+  Octagon / iCloud E2EE enrollment (Settings > Resume Data Sync, trusted-device passcode / recovery key) runs instead
+  of leaving CKKS stuck in `waitfortrust`. Setting `ONEIOS_APPLEID_SKIP_CDP=1` re-enables the `CDPDClientHandler`
+  short-circuits (`handleCloudDataProtectionState…`/`repairCloudDataProtectionState…`/`repairPDPState…` -> success,
+  `shouldPerform{,Authenticated,SilentEscrowRecord}Repair…` -> NO) and `CDPDStateMachine shouldAllowCDPEnrollment` -> NO.
 - **APNs stall kill** — `IDSSignInController signInTimeout` capped at ≤5 s, and the two `signInUsername:…waitUntilRegistered:…`
   entry points forced to `waitUntilRegistered=NO`.
 - **Find-My veto override** — `ACDAccountNotifier canRemoveAccount:inStore:error:` turns a Find-My
@@ -1743,6 +1753,14 @@ The migration reads the firmware's original launchd cache, retains local job edi
 leaves Watch and macOS policy unchanged. The fresh and migrated
 job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
 `org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.
+
+**Version 34 (`p1-2-v34`, 2026-12-30).** Restores `com.apple.findmy.findmylocated`,
+`com.apple.icloud.findmydeviced`, `com.apple.icloud.searchpartyd` (AirTags / Find My items), and
+`com.apple.cloudpaird` (`audioaccessoryd`, hosting `com.apple.BTServer.cloudpairing`,
+`com.apple.AudioAccessoryServices`, and `com.apple.HearingModeService` for AirPods MagicPairing and LE proximity)
+strictly on demand via `RESTORE_ONCE` (no `RunAtLoad`, `KeepAlive`, or `LaunchEvents`; kept disabled on Watch OS,
+while `com.apple.accessibility.heard` stays disabled). Existing iPhone roots migrate automatically on
+`fwprep job` or `sync_ikernel_daemons`. Host-tested in `oneios-fwprep` (`54 passed`); phone boot pending.
 
 ### Chrono startup on V54
 

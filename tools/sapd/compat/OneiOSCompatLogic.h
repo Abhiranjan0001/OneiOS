@@ -42,18 +42,28 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
     // akd fail. It carries only the keychain role (it is not a store daemon).
     if (!strcmp(progname, "akd") || !strcmp(progname, "adid"))
         return kOneiOSAppleIDRoleKeychain;
-    // cdpd (Core Device Protection / iCloud Keychain escrow), cloudd (CloudKit) and apsd (APNs push)
-    // all write device-local keychain items that hit the same passcode-bound (akpu /
-    // kSecAttrAccessControl) path akd fails on, with no store/bag/FairPlay work: keychain-only
-    // downgrade, matching the vendored rw_proc_needs_kc_compat roster (compat_policy.h).
-    if (!strcmp(progname, "cdpd") || !strcmp(progname, "cloudd") || !strcmp(progname, "apsd"))
+    // cdpd (Core Device Protection / iCloud Keychain escrow), cloudd (CloudKit), apsd (APNs push),
+    // and the Octagon / iCloud / Find My / AirPods MagicPairing daemons write device-local keychain
+    // items that hit the same passcode-bound (akpu / kSecAttrAccessControl) path akd fails on:
+    // keychain-only downgrade, matching the injected-compat roster in proc.rs.
+    if (!strcmp(progname, "cdpd") || !strcmp(progname, "cloudd") || !strcmp(progname, "apsd") ||
+        !strcmp(progname, "com.apple.sbd") || !strcmp(progname, "ProtectedCloudKeySyncing") ||
+        !strcmp(progname, "TrustedPeersHelper") || !strcmp(progname, "bird") ||
+        !strcmp(progname, "cloudphotod") || !strcmp(progname, "photolibraryd") ||
+        !strcmp(progname, "dataaccessd") || !strcmp(progname, "calaccessd") ||
+        !strcmp(progname, "ckdiscretionaryd") || !strcmp(progname, "fileproviderd") ||
+        !strcmp(progname, "identityservicesd") || !strcmp(progname, "Passwords") ||
+        !strcmp(progname, "appleaccountd") || !strcmp(progname, "Preferences") ||
+        !strcmp(progname, "searchpartyd") || !strcmp(progname, "audioaccessoryd") ||
+        !strcmp(progname, "cloudpaird"))
         return kOneiOSAppleIDRoleKeychain;
     // redfin's libmescal also injects into accountsd: the SSV signing and storefront
     // normalization run there alongside the keychain downgrade.
     if (!strcmp(progname, "accountsd"))
         return kOneiOSAppleIDRoleKeychain | kOneiOSAppleIDRoleStore;
     if (!strcmp(progname, "appstored") || !strcmp(progname, "itunesstored") || !strcmp(progname, "AppStore") ||
-        !strcmp(progname, "amsaccountsd"))
+        !strcmp(progname, "amsaccountsd") || !strcmp(progname, "itunescloudd") || !strcmp(progname, "Music") ||
+        !strcmp(progname, "amsengagementd") || !strcmp(progname, "storekitd"))
         return kOneiOSAppleIDRoleBagShim | kOneiOSAppleIDRoleFairPlay | kOneiOSAppleIDRoleStore;
     // installd gets only the offline FairPlay signature-verification fallback for binaries just
     // decrypted by oneios-fairplayd. It is class-gated on MICodeSigningVerifier.
@@ -110,6 +120,53 @@ static inline int oneios_store_is_auth_native_c(const char *method, const char *
 static inline int oneios_store_is_account_wizard_c(const char *path)
 {
     return path && (strstr(path, "convertWizard") || strstr(path, "signupWizard") || strstr(path, "signUpWizard"));
+}
+
+static inline int oneios_host_has_dot_suffix_c(const char *host, const char *suffix)
+{
+    if (!host || !suffix)
+        return 0;
+    const size_t hlen = strlen(host);
+    const size_t slen = strlen(suffix);
+    return hlen > slen && host[hlen - slen - 1] == '.' && !strcasecmp(host + hlen - slen, suffix);
+}
+
+/*
+ * Whether an HTTPS request should carry the Configurator User-Agent bound to the store passwordToken (X-Token).
+ * Explicit store/buy/auth endpoints always match; any other *.apple.com host matches dynamically when the
+ * request carries X-Token (e.g., Apple Music / iTunesCloud / subscription entitlements / AMS engagement),
+ * while loopback, GSA, iCloud, non-Apple hosts, and account wizards are left untouched.
+ */
+static inline int oneios_store_request_needs_session_ua_c(const char *host, const char *path, int has_x_token)
+{
+    if (!host || host[0] == '\0')
+        return 0;
+    if (!strcasecmp(host, "127.0.0.1") || !strcasecmp(host, "localhost") || !strcmp(host, "::1"))
+        return 0;
+    if (oneios_is_gsa_host_c(host))
+        return 0;
+    if (!strcasecmp(host, "icloud.com") || oneios_host_has_dot_suffix_c(host, "icloud.com"))
+        return 0;
+    if (oneios_store_is_account_wizard_c(path))
+        return 0;
+
+    const int is_apple = oneios_host_has_dot_suffix_c(host, "apple.com");
+    if (!is_apple)
+        return 0;
+
+    const size_t hlen = strlen(host);
+    static const char kBuySuffix[] = "-buy.itunes.apple.com";
+    const int is_buy_host = !strcasecmp(host, "buy.itunes.apple.com") ||
+                            (hlen > sizeof(kBuySuffix) - 1 &&
+                             !strcasecmp(host + hlen - (sizeof(kBuySuffix) - 1), kBuySuffix));
+    if (is_buy_host || !strcasecmp(host, "pd.itunes.apple.com") ||
+        !strcasecmp(host, "entitlements.itunes.apple.com") || !strcasecmp(host, "ts.itunes.apple.com"))
+        return 1;
+    if (!strcasecmp(host, "auth.itunes.apple.com") && path && !strncmp(path, "/auth/v1/native", 15))
+        return 1;
+    if (path && (strstr(path, "buyProduct") || strstr(path, "volumeStoreDownloadProduct")))
+        return 1;
+    return has_x_token ? 1 : 0;
 }
 
 /*

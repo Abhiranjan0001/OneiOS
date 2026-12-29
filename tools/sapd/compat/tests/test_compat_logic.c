@@ -55,14 +55,57 @@ static void test_appleid_roles(void)
     assert(oneios_appleid_roles_for_process_c("itunesstored") == store_roles);
     assert(oneios_appleid_roles_for_process_c("AppStore") == store_roles);
     assert(oneios_appleid_roles_for_process_c("amsaccountsd") == store_roles);
+    assert(oneios_appleid_roles_for_process_c("itunescloudd") == store_roles);
+    assert(oneios_appleid_roles_for_process_c("Music") == store_roles);
+    assert(oneios_appleid_roles_for_process_c("amsengagementd") == store_roles);
+    assert(oneios_appleid_roles_for_process_c("storekitd") == store_roles);
 
-    // cdpd/cloudd/apsd get keychain-only downgrade (no store/bag/FairPlay), matching the vendored
-    // rw_proc_needs_kc_compat roster used by the injected-compat port.
-    assert(oneios_appleid_roles_for_process_c("cdpd") == kOneiOSAppleIDRoleKeychain);
-    assert(oneios_appleid_roles_for_process_c("cloudd") == kOneiOSAppleIDRoleKeychain);
-    assert(oneios_appleid_roles_for_process_c("apsd") == kOneiOSAppleIDRoleKeychain);
+    // iCloud / Octagon / Find My / AirPods MagicPairing daemons get keychain-only downgrade.
+    const char *kc_procs[] = {
+        "cdpd",          "cloudd",           "apsd",          "com.apple.sbd",     "ProtectedCloudKeySyncing",
+        "TrustedPeersHelper", "bird",        "cloudphotod",   "photolibraryd",     "dataaccessd",
+        "calaccessd",    "ckdiscretionaryd", "fileproviderd", "identityservicesd", "Passwords",
+        "appleaccountd", "Preferences",      "searchpartyd",  "audioaccessoryd",   "cloudpaird",
+    };
+    for (size_t i = 0; i < sizeof(kc_procs) / sizeof(*kc_procs); ++i)
+        assert(oneios_appleid_roles_for_process_c(kc_procs[i]) == kOneiOSAppleIDRoleKeychain);
     // installd gets only the offline FairPlay signature-verification role.
     assert(oneios_appleid_roles_for_process_c("installd") == kOneiOSAppleIDRoleInstall);
+}
+
+static void test_store_session_ua_alignment(void)
+{
+    /* Explicit store endpoints match even without X-Token. */
+    assert(oneios_store_request_needs_session_ua_c("buy.itunes.apple.com", "/WebObjects/MZBuy.woa/wa/buyProduct", 0));
+    assert(oneios_store_request_needs_session_ua_c("p42-buy.itunes.apple.com", "/WebObjects/MZBuy.woa/wa/buyProduct", 0));
+    assert(oneios_store_request_needs_session_ua_c("pd.itunes.apple.com", "/WebObjects/MZPurchaseDaap.woa/purchase/", 0));
+    assert(oneios_store_request_needs_session_ua_c("entitlements.itunes.apple.com", "/v1/entitlements", 0));
+    assert(oneios_store_request_needs_session_ua_c("ts.itunes.apple.com", "/v1/ts", 0));
+    assert(oneios_store_request_needs_session_ua_c("auth.itunes.apple.com", "/auth/v1/native", 0));
+
+    /* Apple Music / iTunesCloud / AMS engagement endpoints match dynamically only when carrying X-Token. */
+    assert(!oneios_store_request_needs_session_ua_c("play.itunes.apple.com", "/WebObjects/MZPlay.woa/wa/sub", 0));
+    assert(oneios_store_request_needs_session_ua_c("play.itunes.apple.com", "/WebObjects/MZPlay.woa/wa/sub", 1));
+    assert(!oneios_store_request_needs_session_ua_c("amp-api.music.apple.com", "/v1/me/account", 0));
+    assert(oneios_store_request_needs_session_ua_c("amp-api.music.apple.com", "/v1/me/account", 1));
+    assert(!oneios_store_request_needs_session_ua_c("amp-api.media.apple.com", "/v1/engagement/in", 0));
+    assert(oneios_store_request_needs_session_ua_c("amp-api.media.apple.com", "/v1/engagement/in", 1));
+    assert(!oneios_store_request_needs_session_ua_c("sf-api-token-service.itunes.apple.com", "/api/v1/token", 0));
+    assert(oneios_store_request_needs_session_ua_c("sf-api-token-service.itunes.apple.com", "/api/v1/token", 1));
+    assert(!oneios_store_request_needs_session_ua_c("bag.itunes.apple.com", "/bag.xml", 0));
+
+    /* GSA, iCloud, account wizards, loopback, and non-Apple hosts are never rewritten even with X-Token. */
+    assert(!oneios_store_request_needs_session_ua_c("gsa.apple.com", "/grandslam/GsService2", 1));
+    assert(!oneios_store_request_needs_session_ua_c("idmsa.apple.com", "/appleauth/auth", 1));
+    assert(!oneios_store_request_needs_session_ua_c("setup.icloud.com", "/setup/authenticate", 1));
+    assert(!oneios_store_request_needs_session_ua_c("p185-escrowproxy.icloud.com", "/escrowproxy/api", 1));
+    assert(!oneios_store_request_needs_session_ua_c("buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/signupWizard",
+                                                    1));
+    assert(!oneios_store_request_needs_session_ua_c("127.0.0.1", "/sign", 1));
+    assert(!oneios_store_request_needs_session_ua_c("localhost", "/sign", 1));
+    assert(!oneios_store_request_needs_session_ua_c("evilapple.com", "/x", 1));
+    assert(!oneios_store_request_needs_session_ua_c("play.itunes.apple.com.evil.net", "/x", 1));
+    assert(!oneios_store_request_needs_session_ua_c(NULL, "/x", 1));
 }
 
 static void test_fairplay_helpers(void)
@@ -594,6 +637,7 @@ static void test_fp_auto_enroll_gate(void)
 int main(void)
 {
     test_appleid_roles();
+    test_store_session_ua_alignment();
     test_fairplay_helpers();
     test_fp_auto_enroll_gate();
     test_anisette_provider_procs();

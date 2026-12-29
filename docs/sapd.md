@@ -658,10 +658,15 @@ the remaining hooks of the same activator from being installed, and the activato
     `-[AMSURLSession shouldEnableReversePushForTask:]` reads as "disabled by caller". The 0 it answered before means "not
     said". The `reversePushSamplingPercentageForTask:` hook is only installed where that method returns a number.
     Phone-booted on the same phone; proof line in iOS's log: `Reverse push disabled by caller`.
-  - In the same processes `+[AMSDevice deviceGUID]` and `uniqueDeviceId` answer the provider's store GUID, 12 hex digits
-    as on a Mac, instead of this phone's identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's
-    body names it, and the purchases after it have to name the same one. Without a provisioned machine iOS's own answer
-    stays. Proof line: `OneiOSStoreGuid: the store GUID is the provisioned machine's`.
+  - In the same processes (`appstored`, `itunesstored`, `AppStore`, `amsaccountsd`, `itunescloudd`, `Music`,
+    `amsengagementd`, `storekitd`, and `accountsd`), `+[AMSDevice deviceGUID]`, `+[AMSDevice uniqueDeviceId]`, and
+    `-[ICDeviceInfo deviceGUID]` answer the provider's store GUID, 12 hex digits as on a Mac, instead of this phone's
+    identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's body names it, and signed-in Store,
+    Music (`iTunesCloud`), and subscription requests after it carry the same GUID and Configurator `User-Agent`
+    whenever `X-Token` is sent to an Apple host (`oneios_store_request_needs_session_ua_c` across both `AMSURLSession`
+    and `NSURLSession`, leaving GSA, iCloud, bags, logged-out catalog requests, and account wizards untouched). Without
+    a provisioned machine iOS's own answer stays. Proof line: `OneiOSStoreGuid: the store GUID is the provisioned
+    machine's`.
     Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): `store GUID 1` in the sign-in's proof line.
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`); when 0118 is present, `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` is kept native
