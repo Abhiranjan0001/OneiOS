@@ -1096,6 +1096,99 @@ grep -F 'sys.powerctl reboot,oneios-inplace-failsafe' "$FIXTURE/setprop.log" >/d
 cleanup
 echo 'return clocks-restore test: pass (verified readback avoids false failsafe; still-capped and unreadable still trigger failsafe)'
 
+# A throttle or a boost of the moment in the baseline must not become One UI's limit after the return (the SM-S918B's
+# values, through the switch's own save and tops): floors are always released, ceilings with clocks-top=hardware.
+return_after_throttled_switch() { # <hardware|oneui>
+    new_fixture 350 300
+    mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
+    cpu="$FIXTURE/sys/devices/system/cpu"
+    gpu="$FIXTURE/sys/kernel/gpu"
+    kgsl="$FIXTURE/sys/class/kgsl/kgsl-3d0"
+    mkdir -p "$cpu/cpufreq/policy7" "$cpu/cpufreq_limit" "$gpu" "$kgsl"
+    for spec in '0 307200 2016000 1555200' '7 595200 3360000 1593600'; do
+        set -- "$1" $spec
+        echo "$3" > "$cpu/cpufreq/policy$2/cpuinfo_min_freq"
+        echo "$4" > "$cpu/cpufreq/policy$2/cpuinfo_max_freq"
+        echo "$5" > "$cpu/cpufreq/policy$2/scaling_min_freq"
+        echo "$5" > "$cpu/cpufreq/policy$2/scaling_max_freq"
+    done
+    echo 1593600 > "$cpu/cpufreq_limit/cpufreq_max_limit"
+    echo 3360000 > "$cpu/cpufreq_limit/cpufreq_min_limit"
+    echo 295 > "$gpu/gpu_max_clock"
+    echo '719 680 295 220' > "$gpu/gpu_freq_table"
+    echo 295000000 > "$kgsl/max_gpuclk"
+    echo '719000000 680000000 295000000 220000000' > "$kgsl/gpu_available_frequencies"
+    for step in --clocks-save --clocks-tops; do
+        ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP="$1" "$TEST_SH" "$SWITCH" "$step" \
+            > "$FIXTURE/throttled.log" 2>&1 || fail "$step ($1) failed on a throttled baseline"
+    done
+    # Simulate an active session cap and floor drift so clocks_restore must write every node rather than leaving
+    # clocks_tops's values untouched.
+    echo 1209600 > "$cpu/cpufreq/policy0/scaling_max_freq"
+    echo 2016000 > "$cpu/cpufreq/policy7/scaling_max_freq"
+    echo 960000 > "$cpu/cpufreq/policy0/scaling_min_freq"
+    echo 1190400 > "$cpu/cpufreq/policy7/scaling_min_freq"
+    echo 1843200 > "$cpu/cpufreq_limit/cpufreq_max_limit"
+    echo 1190400 > "$cpu/cpufreq_limit/cpufreq_min_limit"
+    echo 420 > "$gpu/gpu_max_clock"
+    echo 420000000 > "$kgsl/max_gpuclk"
+    OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1) ||
+        fail "return clocks_restore ($1) failed on a throttled baseline"
+    equals_file "$cpu/cpufreq/policy0/scaling_min_freq" 307200
+    equals_file "$cpu/cpufreq/policy7/scaling_min_freq" 595200
+    equals_file "$cpu/cpufreq_limit/cpufreq_min_limit" -1
+}
+return_after_throttled_switch hardware
+equals_file "$cpu/cpufreq/policy0/scaling_max_freq" 2016000
+equals_file "$cpu/cpufreq/policy7/scaling_max_freq" 3360000
+equals_file "$cpu/cpufreq_limit/cpufreq_max_limit" -1
+equals_file "$gpu/gpu_max_clock" 719
+equals_file "$kgsl/max_gpuclk" 719000000
+contains "policy7/scaling_max_freq 2016000 -> 3360000 (released; One UI's read 1593600)"
+# Switching to clocks-top=oneui in the same stage clears the stale clocks-release marker.
+ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=oneui "$TEST_SH" "$SWITCH" --clocks-save \
+    > "$FIXTURE/throttled-oneui-clear.log" 2>&1 || fail '--clocks-save (oneui) failed after hardware'
+[ ! -e "$stage/control/base/clocks-release" ] || fail 'clocks_save (oneui) left stale clocks-release marker'
+cleanup
+return_after_throttled_switch oneui
+equals_file "$cpu/cpufreq/policy0/scaling_max_freq" 1555200
+equals_file "$cpu/cpufreq/policy7/scaling_max_freq" 1593600
+equals_file "$cpu/cpufreq_limit/cpufreq_max_limit" 1593600
+equals_file "$gpu/gpu_max_clock" 295
+equals_file "$kgsl/max_gpuclk" 295000000
+cleanup
+
+# Under clocks-release, a denied scaling_max_freq write during takeover must verify against the released target
+# (column 3), not a throttled One UI baseline reading (column 2): a leftover 60% cap above the old reading still
+# fires failsafe, while a readback already at the released target passes without false failsafe.
+new_return_clocks_fixture 1593600 2016000
+printf '1\n' > "$stage/control/base/clocks-release"
+printf '/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 1593600 -1\n' > "$stage/control/base/clocks"
+printf '/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 1593600 3360000\n' >> "$stage/control/base/clocks"
+chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1); then
+    fail 'return clocks_restore (clocks-release) missed leftover takeover cap above throttled baseline'
+fi
+contains 'could not be written back to 3360000'
+contains "FAILSAFE: the Android takeover's CPU cap is still in force"
+grep -F 'sys.powerctl reboot,oneios-inplace-failsafe' "$FIXTURE/setprop.log" >/dev/null ||
+    fail 'return clocks_restore (clocks-release) did not request failsafe reboot on leftover cap'
+cleanup
+
+new_return_clocks_fixture 1593600 3360000
+printf '1\n' > "$stage/control/base/clocks-release"
+printf '/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 1593600 -1\n' > "$stage/control/base/clocks"
+printf '/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 1593600 3360000\n' >> "$stage/control/base/clocks"
+chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1) ||
+    fail 'return clocks_restore (clocks-release) triggered false failsafe when readback matched released target'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" -1
+[ ! -e "$stage/return.outcome" ] || fail 'return clocks_restore (clocks-release) wrote failsafe outcome despite matching target'
+[ ! -e "$FIXTURE/setprop.log" ] || fail 'return clocks_restore (clocks-release) triggered reboot despite matching target'
+contains 'could not be written back to 3360000, but reads 3360000 (>= target 3360000; no takeover cap remains)'
+cleanup
+echo 'return clocks-release test: pass (a throttled baseline is not kept as a limit; clocks-top=oneui keeps its ceilings; clocks-release retry verifies against target)'
+
 # Misleading "old runtime" error on bad xnuhost.conf key (#425 bug #2):
 new_fixture 350 300
 mkdir -p "$stage/config"
