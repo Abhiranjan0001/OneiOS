@@ -48,6 +48,7 @@ const APPLE_AUTH_CORE_SOURCES: &[&str] = &[
     "src/adi/otp.cpp",
     "src/adi/mac.cpp",
     "src/adi/android.cpp",
+    "src/adi/ios.cpp",
     "src/adi/parameters.cpp",
     "src/adi/provisioning.cpp",
     "src/adi/provisioning/mixer.cpp",
@@ -544,4 +545,25 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::APPLE_AUTH_CORE_SOURCES;
+
+    #[test]
+    fn apple_auth_core_sources_include_every_platform() {
+        // src/adi/core.cpp dispatches to each platform's generate_*_otp and
+        // decode_*_device_key; dropping one leaves undefined symbols at link time.
+        for required in [
+            "src/adi/core.cpp",
+            "src/adi/otp.cpp",
+            "src/adi/mac.cpp",
+            "src/adi/android.cpp",
+            "src/adi/ios.cpp",
+            "src/store/core.cpp",
+        ] {
+            assert!(APPLE_AUTH_CORE_SOURCES.contains(&required), "missing apple-auth source {required}");
+        }
+    }
 }
