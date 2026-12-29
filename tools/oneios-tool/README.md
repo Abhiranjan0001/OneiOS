@@ -3374,6 +3374,8 @@ oneios-tool phone inject seq [--file PATH] [STEP...]                 # scripted 
 oneios-tool phone screenshot --out NEW.png    # fast private PNG from the awake iKernel SDR compositor
 oneios-tool phone screenshot --photos --out NEW.png  # guest gesture screenshot, retained in Photos
 oneios-tool phone pull-log DIR --native --apple-account [--since UTC]  # export only Apple Account logs and reports
+oneios-tool phone benchmark apple-account run NEW_DIR  # one incorrect-password test on the S24 Ultra
+oneios-tool phone benchmark apple-account collect DIR  # logs from the test's UTC start time
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)

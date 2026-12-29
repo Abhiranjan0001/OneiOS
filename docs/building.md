@@ -2181,6 +2181,8 @@ $T phone inject text                  # hidden prompt; printable text only, no R
 $T phone inject text --enter          # hidden prompt; send Return after the text
 $T phone screenshot --out out/private/shot.png  # private PNG from an awake, upright SDR iKernel session
 $T phone screenshot --photos --out out/private/shot.png  # guest gesture capture, original stays in iOS Photos
+$T phone benchmark apple-account run out/private/account-check  # one test from the focused manual sign-in form on the S24 Ultra
+$T phone benchmark apple-account collect out/private/account-check  # scoped logs after Settings responds
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config

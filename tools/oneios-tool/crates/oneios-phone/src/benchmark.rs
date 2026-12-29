@@ -5,6 +5,8 @@
 //! `display: 10 s: KMS ...` lines), and the Galaxy S25 Ultra (SM-S938), whose frames go through the display helper
 //! (the `frame: 10 s`, `display: 10 s: ... frames copied by the helper` and `gpu: 10 s level` lines). `report` reads
 //! both, from a `run` output folder's `xnuhost.log` or a `phone log --save` copy.
+
+mod apple_account;
 use crate::{
     adb::{Adb, STAGE},
     log, phone, session,
@@ -25,6 +27,11 @@ const DEFAULT_APP_DWELL_MS: u64 = 4_000;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Run one Apple Account rejection check and collect its iKernel logs.
+    AppleAccount {
+        #[command(subcommand)]
+        command: apple_account::Command,
+    },
     /// Summarize a saved host log; optionally label non-overlapping monotonic time windows.
     Report {
         log: PathBuf,
@@ -960,6 +967,7 @@ fn run(
 
 pub fn execute(serial: Option<&str>, cmd: Command) -> Result<()> {
     match cmd {
+        Command::AppleAccount { command } => apple_account::execute(serial, command),
         Command::Report { log, windows: args } => {
             let raw = fs::read(&log).context("reading the saved host log")?;
             print!("{}", report(&String::from_utf8_lossy(&raw), &windows(&args)?)?);

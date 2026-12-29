@@ -29,6 +29,21 @@ pub(super) fn send_text(serial: Option<&str>, text: &str) -> Result<()> {
     run_with_input(serial, false, false, false, Some(Zeroizing::new(text.as_bytes().to_vec())))
 }
 
+/// Read a test account name without putting it in command arguments or logs.
+pub(super) fn test_account_email() -> Result<Zeroizing<Vec<u8>>> {
+    let text = prompt::read_labeled(b"\x1b[?2004hApple Account test email (hidden): ")?;
+    let address = std::str::from_utf8(&text)?;
+    let valid = address
+        .split_once('@')
+        .is_some_and(|(name, domain)| !name.is_empty() && !domain.contains('@') && domain.contains('.'));
+    ensure!(valid && !text.contains(&b' '), "enter a test email address");
+    Ok(text)
+}
+
+pub(super) fn submit_text(serial: &str, text: Zeroizing<Vec<u8>>) -> Result<()> {
+    run_with_input(Some(serial), false, true, false, Some(text))
+}
+
 fn run_with_input(
     serial: Option<&str>,
     check: bool,
