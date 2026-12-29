@@ -1806,6 +1806,8 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
     if (response.statusCode != 200 || ![decoded isKindOfClass:NSDictionary.class])
         return decoded;
     NSDictionary *dictionary = static_cast<NSDictionary *>(decoded);
+    if (oneios_store_song_list_valid(dictionary))
+        oneios_fairplay_cache_song_list(dictionary);
 
     NSDictionary *context = objc_getAssociatedObject(task, &oneios_store_context_key);
     if (!context && currentRequest) {
@@ -1865,6 +1867,7 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
             if (oneios_store_resolve_compatible_download(context, volumeDictionary, volumeData, &compatDictionary,
                                                          &compatData))
                 finalDictionary = compatDictionary;
+            oneios_fairplay_cache_song_list(finalDictionary);
             os_log(OS_LOG_DEFAULT,
                    "OneiOSAppleID: STDQ auto-download injected songList (count=%lu) adamId=%{public}@",
                    static_cast<unsigned long>([finalDictionary[@"songList"] isKindOfClass:NSArray.class]
@@ -1883,8 +1886,10 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
         NSDictionary *compatDictionary = nil;
         NSData *compatData = nil;
         if (oneios_store_resolve_compatible_download(context, dictionary, originalData, &compatDictionary,
-                                                     &compatData))
+                                                     &compatData)) {
+            oneios_fairplay_cache_song_list(compatDictionary);
             return compatDictionary;
+        }
     }
 
     /* Case C: volumeStoreDownloadProduct transient failureType=5002 -> bounded retry with
@@ -1912,6 +1917,7 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
                 if (oneios_store_resolve_compatible_download(context, retry, retryData, &compatDictionary,
                                                              &compatData))
                     finalDictionary = compatDictionary;
+                oneios_fairplay_cache_song_list(finalDictionary);
                 return finalDictionary;
             }
             if (failureType &&

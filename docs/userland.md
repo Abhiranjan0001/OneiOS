@@ -834,7 +834,11 @@ imports an `IPATFPA1` `.fpauth` or a 16-byte credential, injects SINF, decrypts 
 (`docs/sapd.md`, "Offline FairPlay decryption"). `OneiOSFairPlayCompat.mm` (GPL-3.0-or-later, separate from the
 BSD shim) hooks `appstored`'s `AppInstallDownloadTask`/`AppInstallInstallTask` to point the download at that
 asset and `installd`'s `+[MICodeSigningVerifier _validateSignatureAndCopyInfoForURL:withOptions:error:]` to accept
-a daemon-verified binary whose own signature check failed. `installd` now has its own role
+a daemon-verified binary whose own signature check failed. `OneiOSAppleID.mm` (`oneios_store_finish_answer`) caches
+the `songList` `sinfs` from `buyProduct` / `volumeStoreDownloadProduct` via `oneios_fairplay_cache_song_list` (sorted
+by numeric `id` to match `SC_Info/Manifest.plist`'s `SinfPaths`) so `AppInstallDownloadTask` hands them to
+`oneios-fairplayd` even when iOS 27.3 `appstored` omits `sinf` from `_package._propertyValues` (which previously
+logged `sinfs=0` and failed with `decrypt: SINF manifest source is missing`). `installd` now has its own role
 (`kOneiOSAppleIDRoleInstall`); without an imported key the hooks leave the old path unchanged. `fpdec`'s kernel
 device path is now `/dev/oneios_fp` (matching the hosted pager patch); the native iKernel emulates that device and
 decrypts registered `cryptid=1` pages in the loader, and answers `FairPlayIOKit` selector 40 with a stable

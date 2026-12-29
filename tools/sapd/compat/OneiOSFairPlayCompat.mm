@@ -178,8 +178,27 @@ NSData *load_sinf(unsigned long long itemId, NSString *bid) {
 
 NSArray<NSData *> *extract_sinfs_array(id sinfsObj) {
   if (![sinfsObj isKindOfClass:[NSArray class]]) return nil;
+  NSArray *arr = (NSArray *)sinfsObj;
+  BOOL allDictsWithId = arr.count > 1;
+  if (allDictsWithId) {
+    for (id entry in arr) {
+      if (![entry isKindOfClass:[NSDictionary class]] || entry[@"id"] == nil) {
+        allDictsWithId = NO;
+        break;
+      }
+    }
+  }
+  NSArray *ordered = allDictsWithId
+                         ? [arr sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+                             unsigned long long ia = parse_u64_obj(a[@"id"]);
+                             unsigned long long ib = parse_u64_obj(b[@"id"]);
+                             if (ia < ib) return NSOrderedAscending;
+                             if (ia > ib) return NSOrderedDescending;
+                             return NSOrderedSame;
+                           }]
+                         : arr;
   NSMutableArray<NSData *> *out = [NSMutableArray array];
-  for (id entry in (NSArray *)sinfsObj) {
+  for (id entry in ordered) {
     if ([entry isKindOfClass:[NSData class]] && [(NSData *)entry length] > 0) {
       [out addObject:entry];
     } else if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"sinf"] isKindOfClass:[NSData class]]) {
@@ -213,6 +232,31 @@ NSArray<NSData *> *load_sinfs(unsigned long long itemId, NSString *bid) {
   }
   pthread_mutex_unlock(&g_fp_mu);
   return found.count > 0 ? found : nil;
+}
+
+extern "C" void oneios_fairplay_cache_song_list(NSDictionary *responseDict) {
+  if (![responseDict isKindOfClass:[NSDictionary class]]) return;
+  id list = responseDict[@"songList"];
+  if (![list isKindOfClass:[NSArray class]]) return;
+  for (id entry in (NSArray *)list) {
+    if (![entry isKindOfClass:[NSDictionary class]]) continue;
+    NSDictionary *song = (NSDictionary *)entry;
+    NSDictionary *meta =
+        [song[@"metadata"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)song[@"metadata"] : nil;
+    unsigned long long itemId = parse_u64_obj(song[@"songId"] ?: song[@"itemId"] ?: meta[@"itemId"]);
+    NSString *bid = nil;
+    id rawBid = meta[@"softwareVersionBundleId"] ?: meta[@"bundleId"] ?: song[@"bundleId"];
+    if ([rawBid isKindOfClass:[NSString class]] && [(NSString *)rawBid length] > 0) bid = (NSString *)rawBid;
+    NSArray<NSData *> *sinfs = extract_sinfs_array(song[@"sinfs"]);
+    if (sinfs.count == 0 && [song[@"sinf"] isKindOfClass:[NSData class]] && [(NSData *)song[@"sinf"] length] > 0)
+      sinfs = @[ (NSData *)song[@"sinf"] ];
+    if (sinfs.count == 0 || (itemId == 0 && bid.length == 0)) continue;
+    cache_sinfs(itemId, bid, sinfs);
+    cache_sinf(itemId, bid, sinfs[0]);
+    oneios_fairplay_note([NSString stringWithFormat:@"FairPlay cached songList SINF item=%llu bundle=%@ count=%lu bytes=%lu",
+                                                    itemId, bid ?: @"nil", static_cast<unsigned long>(sinfs.count),
+                                                    static_cast<unsigned long>(sinfs[0].length)]);
+  }
 }
 
 void fairplay_remove_asset_id(NSString *assetId) {
@@ -501,9 +545,11 @@ void hook_app_dl_main(id self, SEL _cmd, id handler) {
         const char *hostC = host.UTF8String;
         if (parsed && oneios_fairplay_source_url_eligible_c(schemeC, hostC) && fairplay_available()) {
           NSData *sinf = [pdict[@"sinf"] isKindOfClass:[NSData class]] ? (NSData *)pdict[@"sinf"] : nil;
-          NSArray<NSData *> *listedSinfs = [pdict[@"sinf"] isKindOfClass:[NSArray class]]
-                                               ? extract_sinfs_array(pdict[@"sinf"])
-                                               : nil;
+          NSArray<NSData *> *listedSinfs = [pdict[@"sinfs"] isKindOfClass:[NSArray class]]
+                                               ? extract_sinfs_array(pdict[@"sinfs"])
+                                               : ([pdict[@"sinf"] isKindOfClass:[NSArray class]]
+                                                      ? extract_sinfs_array(pdict[@"sinf"])
+                                                      : nil);
           if (sinf.length == 0 && listedSinfs.count > 0) sinf = listedSinfs[0];
           NSArray<NSData *> *sinfsToSend = nil;
           NSArray<NSData *> *cached = load_sinfs(itemId, bid);
