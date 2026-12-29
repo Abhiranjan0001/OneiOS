@@ -3455,6 +3455,11 @@ The Android report form uses `vulkan_frame` from `oneios-tool log summary <LOG> 
 `serve` command `log-summary`. True means the latest boot queued a direct Vulkan frame.
 False means the marker was absent. A GPU self-test or the hosted profile alone cannot establish rendering.
 
+For a native boot stuck at “Loading kernel”, run `oneios-tool log summary xnuhost-session.log`
+on the session from the report ZIP. The `the kernel starts` row tracks the iKernel process start.
+An `iKernel lock wait` line shows the first recorded wait in the selected window and whether
+the boot reached a first frame. A normal exit after a manual stop can still follow a stalled boot.
+
 For iKernel, `log summary` and the report ZIP's `summary.txt` count processes shed under memory
 pressure as jetsam kills. The GPU row includes `gpu-host:` output and the supervisor's exit message.
 The summary also shows the first GPU host allocation failure even if an earlier pipeline error

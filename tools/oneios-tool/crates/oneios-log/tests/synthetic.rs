@@ -859,6 +859,27 @@ fn summary_of_ikernel_gpu_abort_under_pressure() {
 }
 
 #[test]
+fn summary_places_native_lock_wait_relative_to_first_frame() {
+    let f = Fixture::new("native-lock");
+    let session = concat!(
+        "[10.000] xnuhost I xnuhost: session ABI 1\n",
+        "[11.000] xnuhost I ikernel: started, pid 123\n",
+        "[12.000] guest ikernel: kernel lock 0x123 held > 5 s (waiter tid 111)\n",
+        "[17.000] xnuhost I ikernel: kernel lock 0xabc held > 5 s (waiter tid 123)\n",
+    );
+    let path =
+        f.log("stalled.log", &format!("{session}[90.000] xnuhost I ikernel: end: 3 process(es) killed, exit 0\n"));
+    let out = f.run(&["summary", &path]);
+    assert!(out.lines().any(|l| l.starts_with("  the kernel starts ") && l.contains("+1.0 s")), "{out}");
+    assert!(out.contains("iKernel lock wait at +7.0 s (line 4, no first frame logged): ikernel: kernel lock 0xabc held > 5 s (waiter tid 123)"), "{out}");
+    assert!(!f.run(&["summary", &path, "--last", "10"]).contains("iKernel lock wait"));
+
+    let path = f.log("ready.log", &format!("{session}[20.000] xnuhost I guest ready: first frame\n[28.000] xnuhost I ikernel: kernel lock 0xdef held > 5 s (waiter tid 321)\n"));
+    assert!(f.run(&["summary", &path]).contains("line 4, first frame followed"));
+    assert!(f.run(&["summary", &path, "--since", "+15"]).contains("line 6, after first frame"));
+}
+
+#[test]
 fn summary_of_a_boot() {
     let f = Fixture::new("summary");
     let path = f.log("s.log", &summary_log());

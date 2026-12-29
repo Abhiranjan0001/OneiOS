@@ -2736,6 +2736,12 @@ and its first problem. Then the crashes and kills (panics, `sheng-exc` exception
 that died on their own, jetsam kills, virtio queues that held chains), the gestures and how many had no guest frame,
 and the `xnuhost E` lines with the first one. Which line each part writes: docs/booter.md 2.9b.
 
+For iKernel, `the kernel starts` uses the supervisor's `ikernel: started, pid` line.
+The text summary flags the first `ikernel: kernel lock` timeout in the selected window
+with the time, source line, lock address and waiting thread ID. It compares the wait
+with the whole boot's first frame, including when no frame was logged. A long wait
+alone does not establish a deadlock.
+
 For iKernel, the memory row includes `ikernel: jetsam:` messages. Both the summary and report
 telemetry count each `shed at memory level` record once. Guest termination requests and processes
 cleaned up at session end are excluded. The GPU row includes `gpu-host:` messages and supervisor

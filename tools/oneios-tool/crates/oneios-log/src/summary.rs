@@ -512,7 +512,11 @@ pub fn stages(recs: &[Rec]) -> Vec<Stage<'_>> {
     let list: [(&'static str, Test); 14] = [
         ("xnuhost starts", |r| host(r, "xnuhost: session ABI")),
         ("RAM held and locked", |r| host(r, "memory: the guest's RAM is held:")),
-        ("the kernel starts", |r| host(r, "cpu0: entering the kernel") || guest(r, "Darwin Kernel Version")),
+        ("the kernel starts", |r| {
+            host(r, "cpu0: entering the kernel")
+                || guest(r, "Darwin Kernel Version")
+                || host(r, "ikernel: started, pid ")
+        }),
         ("BSD root mounted", |r| guest(r, "BSD root: ")),
         ("launchd loaded", |r| guest(r, "load_init_program: attempting to load /sbin/launchd")),
         ("launchd's first line", |r| guest(r, "com.apple.xpc.launchd|")),
@@ -622,6 +626,7 @@ struct BootTally<'a> {
     errors: usize,
     first_error: Option<&'a Rec>,
     first_gpu_oom: Option<&'a Rec>,
+    first_lock_wait: Option<&'a Rec>,
     native: [(usize, Option<&'a Rec>); 3],
     panics: usize,
     exceptions: usize,
@@ -640,6 +645,7 @@ impl<'a> Default for BootTally<'a> {
             errors: 0,
             first_error: None,
             first_gpu_oom: None,
+            first_lock_wait: None,
             native: [(0, None); 3],
             panics: 0,
             exceptions: 0,
@@ -681,6 +687,13 @@ impl<'a> BootTally<'a> {
                 }
                 Src::Host(_) if ikernel_jetsam(t) => acc.jetsam += 1,
                 Src::Host(_) if acc.first_gpu_oom.is_none() && gpu_host_oom(t) => acc.first_gpu_oom = Some(r),
+                Src::Host(_)
+                    if t.starts_with("ikernel: kernel lock ")
+                        && t.contains(" held > ")
+                        && t.contains(" s (waiter tid ") =>
+                {
+                    acc.first_lock_wait.get_or_insert(r);
+                }
                 Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" trap kind ") => acc.traps += 1,
                 Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" died on its own") => acc.died += 1,
                 Src::Host(_) if t.starts_with("virtio ") && t.contains(" none returned in ") => acc.held += 1,
@@ -721,6 +734,7 @@ impl<'a> BootTally<'a> {
         }
         self.errors += other.errors;
         self.first_gpu_oom = self.first_gpu_oom.or(other.first_gpu_oom);
+        self.first_lock_wait = self.first_lock_wait.or(other.first_lock_wait);
         for ((count, first), (n, next)) in self.native.iter_mut().zip(other.native) {
             *count += n;
             *first = first.or(next);
@@ -840,8 +854,9 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
                 short(why, 70)
             );
         }
-        let stage_time = |name: &str| stages.iter().find(|s| s.name == name).and_then(|s| s.rec).and_then(|r| r.time);
-        if let (Some(first), Some(ready)) = (stage_time("the guest's first frame"), stage_time("guest ready")) {
+        let stage = |name: &str| stages.iter().find(|s| s.name == name).and_then(|s| s.rec);
+        let frame = stage("the guest's first frame");
+        if let (Some(first), Some(ready)) = (frame.and_then(|r| r.time), stage("guest ready").and_then(|r| r.time)) {
             if ready - first >= 10.0 {
                 let _ = writeln!(out, "  NOTE: ready came {:.1} s after the guest's first frame (ready-content-wait: the frames read as black)", ready - first);
             }
@@ -862,6 +877,20 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
         let (panics, exceptions, traps, died, jetsam, held) =
             (tally.panics, tally.exceptions, tally.traps, tally.died, tally.jetsam, tally.held);
         let (gestures, no_frame) = (tally.gestures, tally.no_frame);
+        if let Some(r) = tally.first_lock_wait {
+            let progress = match frame {
+                None => "no first frame logged",
+                Some(f) if f.line > r.line => "first frame followed",
+                Some(_) => "after first frame",
+            };
+            let _ = writeln!(
+                out,
+                "iKernel lock wait at {} (line {}, {progress}): {}",
+                at(r.time),
+                r.line,
+                short(&r.text, 120)
+            );
+        }
         let _ = writeln!(out, "parts (lines, problems, the last line, the first problem):");
         for (p, s) in stats.iter().enumerate() {
             let name = PARTS[p].name;
