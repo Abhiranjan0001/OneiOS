@@ -29,6 +29,7 @@ impl Log {
                                           // a moving finger's samples a second and how they were spaced
     pub const kMach: Log = Log(1 << 8); // Mach message tracing
     pub const kLaunch: Log = Log(1 << 9); // process image entry and spawn tracing
+    pub const kMemorystatus: Log = Log(1 << 10); // memory status requests and confirmed jetsam exits
 }
 
 // Silent by default (pass --log missing,trap,... to enable): unbuffered kMissing writes
@@ -53,8 +54,14 @@ pub fn log_program(base: &CStr) {
     if g_full.load(Ordering::Relaxed) == 0 {
         g_full.store(g_log_mask.load(Ordering::Relaxed), Ordering::Relaxed);
     }
-    const kDetail: u32 =
-        Log::kTrap.0 | Log::kEnter.0 | Log::kVm.0 | Log::kPath.0 | Log::kCaller.0 | Log::kMach.0 | Log::kLaunch.0;
+    const kDetail: u32 = Log::kTrap.0
+        | Log::kEnter.0
+        | Log::kVm.0
+        | Log::kPath.0
+        | Log::kCaller.0
+        | Log::kMach.0
+        | Log::kLaunch.0
+        | Log::kMemorystatus.0;
     let base = base.to_bytes();
     let only = cbuf(only).to_bytes();
     let mut matched = false;

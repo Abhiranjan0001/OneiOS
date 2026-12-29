@@ -2994,7 +2994,7 @@ process exits. Explicit personas retain their assigned value.
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
-| `ikernel-log` | empty | ikernel's own `--log` mask; `mach` and `launch` enable Mach IPC and process-launch traces |
+| `ikernel-log` | empty | ikernel's own `--log` mask; `mach`, `launch` and `memorystatus` enable Mach IPC, process-launch and guest memory-status traces |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
 | `ikernel-os` | `auto` | `auto\|ios\|macos`: guest OS selection for `ikernel-root` (`auto` checks `SystemVersion.plist` for `macOS` or `Caches/idroid/identity` for `machine=Mac`; see [macos-ikernel.md](macos-ikernel.md), host-tested only) |
 | `ikernel-panel` | `auto` | optional guest desktop resolution override `WxH` (`320..=7680` x `240..=4320`, or `auto`); on macOS over portrait S24 Ultra `1440x3120`, `auto` rotates 270 degrees to `2560x1182@416` |
@@ -3013,6 +3013,8 @@ from the same runtime. Host-tested only, phone not booted.
 Set `ikernel-log=mach,launch` in the session configuration to enable both traces on the next boot.
 `mach` records Mach messages and port ownership with a shared limit of 24,000 entries. `launch` records
 image entry and process spawn. Both are off by default and respect `--only` when supplied.
+The `memorystatus` category records memory-status command results and confirmed JETSAM exits for
+[guest priority-query diagnosis](../runtime/ikernel/PORTING.md#guest-memory-priority-queries).
 
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
 S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu | --gpu-engine nativemetal] [--log M] /sbin/launchd`; no RAM size, CPU set

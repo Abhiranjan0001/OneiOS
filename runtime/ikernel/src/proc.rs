@@ -30,7 +30,9 @@ use crate::{
 mod memory;
 mod retention;
 mod spawn;
-pub(crate) use memory::{control as memorystatus_control, dirty_control};
+pub(crate) use memory::{
+    control as memorystatus_control, dirty_control, GET_PRIORITY_LIST as MEMORYSTATUS_GET_PRIORITY_LIST,
+};
 
 const kMaxProcs: usize = 512;
 
@@ -1443,6 +1445,9 @@ pub fn init_first(pid: i32) {
         (*p).used = true;
         (*p).started_us = start_time_us();
         (*p).pid = pid;
+        if pid != 1 {
+            (*p).memstat.begin_priority_band();
+        }
         (*p).ppid = 0;
         (*p).pgid = pid;
         (*p).sid = pid;
@@ -2850,6 +2855,17 @@ pub fn poll_children() -> bool {
                 (take_task(p), pid, path_copy, (*p).kill_request, Wakes::of(p, self_ptr()))
             };
             if code == libc::CLD_KILLED && st == libc::SIGKILL && request.sender != 0 {
+                if request.namespace == 1 {
+                    ilog!(
+                        kMemorystatus,
+                        "ikernel: jetsam exit pid %d sender %d namespace %u code %#llx level %d",
+                        pid,
+                        request.sender,
+                        request.namespace,
+                        request.code,
+                        memorystatus_level()
+                    );
+                }
                 // The pressure path already logged the victim and available memory.
                 if request.sender > 0 {
                     logf!(
@@ -3165,6 +3181,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             ptr::write_bytes(p, 0, 1);
             (*p).used = true;
             (*p).pid = new_pid;
+            (*p).memstat.begin_priority_band();
             (*p).memstat.apply_spawn(&args, (*p).dirty, steady_now_ns());
             (*p).started_us = start_time_us();
             (*p).ppid = (*s).pid;
@@ -3494,6 +3511,7 @@ pub fn fork() -> Sys {
         ptr::write_bytes(p, 0, 1);
         (*p).used = true;
         (*p).pid = pid;
+        (*p).memstat.begin_priority_band();
         (*p).ppid = (*s).pid;
         (*p).started_us = start_time_us();
         (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
