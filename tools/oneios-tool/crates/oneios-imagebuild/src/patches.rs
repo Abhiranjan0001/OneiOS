@@ -646,16 +646,57 @@ enum NativeSapd {
     Kit(PathBuf),
 }
 
+/// Capabilities carried by a boot add-on for Apple ID / iCloud: `(oneios-anisetted, oneios-fairplayd, NAC slice)`.
+fn addon_appleid_caps(play: &InPlay) -> (bool, bool, bool) {
+    let anisette = play.member("addons/oneios-anisetted").is_some()
+        || play.member(&format!("oneios/sapd/{}", oneios_sapd::ANISETTE_DAEMON)).is_some();
+    let fairplayd = play.member("addons/oneios-fairplayd").is_some()
+        || play.member(&format!("oneios/sapd/{}", oneios_sapd::FAIRPLAYD_DAEMON)).is_some();
+    let nac = [oneios_sapd::AOSKIT_REL, oneios_sapd::AOSKIT_ZLIB_REL, oneios_sapd::APPLE_ACCOUNT_REL]
+        .iter()
+        .any(|rel| play.member(&format!("oneios/sapd/{rel}")).is_some());
+    (anisette, fairplayd, nac)
+}
+
+fn overlay_appleid_caps(dir: &Path) -> (bool, bool, bool) {
+    let anisette = file_nonempty(&dir.join(format!("oneios/sapd/{}", oneios_sapd::ANISETTE_DAEMON)));
+    let fairplayd = file_nonempty(&dir.join(format!("oneios/sapd/{}", oneios_sapd::FAIRPLAYD_DAEMON)));
+    let nac = [oneios_sapd::AOSKIT_REL, oneios_sapd::AOSKIT_ZLIB_REL, oneios_sapd::APPLE_ACCOUNT_REL]
+        .iter()
+        .any(|rel| file_nonempty(&dir.join(format!("oneios/sapd/{rel}"))));
+    (anisette, fairplayd, nac)
+}
+
+fn kit_appleid_caps(dir: &Path) -> (bool, bool, bool) {
+    let anisette = file_nonempty(&dir.join(oneios_sapd::ANISETTE_DAEMON));
+    let fairplayd = file_nonempty(&dir.join(oneios_sapd::FAIRPLAYD_DAEMON));
+    let nac = [oneios_sapd::AOSKIT_REL, oneios_sapd::AOSKIT_ZLIB_REL, oneios_sapd::APPLE_ACCOUNT_REL]
+        .iter()
+        .any(|rel| file_nonempty(&dir.join(rel)));
+    (anisette, fairplayd, nac)
+}
+
+fn kit_improves_caps(kit: (bool, bool, bool), base: (bool, bool, bool)) -> bool {
+    (kit.0 && !base.0) || (kit.1 && !base.1) || (kit.2 && !base.2)
+}
+
 fn native_sapd_source(stage: &Path, play: &InPlay) -> Option<NativeSapd> {
+    let kit = stage.join("sapd-kit");
+    let kit_ready = kit.join(oneios_sapd::SAPD_DAEMON).is_file();
     if addon_has_sapd(play) {
+        if kit_ready && kit_improves_caps(kit_appleid_caps(&kit), addon_appleid_caps(play)) {
+            return Some(NativeSapd::Kit(kit));
+        }
         return None;
     }
     let overlay = stage.join("image/overlay/userland/sapd");
     if overlay.join("oneios/enabled/sapd").is_file() {
+        if kit_ready && kit_improves_caps(kit_appleid_caps(&kit), overlay_appleid_caps(&overlay)) {
+            return Some(NativeSapd::Kit(kit));
+        }
         return Some(NativeSapd::Overlay(overlay));
     }
-    let kit = stage.join("sapd-kit");
-    if kit.join(oneios_sapd::SAPD_DAEMON).is_file() {
+    if kit_ready {
         return Some(NativeSapd::Kit(kit));
     }
     None
@@ -678,17 +719,24 @@ fn native_sapd_items(source: &NativeSapd) -> [Item; 3] {
                     absent.push(rel);
                 }
             }
-            let service = if absent.is_empty() {
-                Item::new(
-                    "sapd-service",
-                    State::Applied,
-                    "image/overlay/userland/sapd carries the enabled sapd service",
-                )
-            } else {
+            let (has_anisette, has_fairplayd, has_nac) = overlay_appleid_caps(dir);
+            let service = if !absent.is_empty() {
                 Item::new(
                     "sapd-service",
                     State::Missing,
                     format!("not in image/overlay/userland/sapd: {}", absent.join(", ")),
+                )
+            } else if !has_anisette || !has_fairplayd || !has_nac {
+                Item::new(
+                    "sapd-service",
+                    State::Missing,
+                    "image/overlay/userland/sapd is missing oneios-anisetted, oneios-fairplayd or AOSKit_x86_64 (refresh the SAPD kit for Apple ID)",
+                )
+            } else {
+                Item::new(
+                    "sapd-service",
+                    State::Applied,
+                    "image/overlay/userland/sapd carries the enabled sapd service",
                 )
             };
             let mescal_rel = format!("oneios/sapd/{}", oneios_sapd::MESCAL_DYLIB);
@@ -833,14 +881,24 @@ pub fn scan(stage: &Path) -> Result<Vec<Item>, String> {
             InPlay::Some(addon) => {
                 let absent: Vec<&str> =
                     service.iter().map(|p| p.as_str()).filter(|p| !service_member(&play, p)).collect();
-                if absent.is_empty() {
+                let (has_anisette, has_fairplayd, has_nac) = addon_appleid_caps(&play);
+                if !absent.is_empty() {
+                    Item::new("sapd-service", State::Missing, format!("not in {}: {}", addon.at, absent.join(", ")))
+                } else if !has_anisette || !has_fairplayd || !has_nac {
+                    Item::new(
+                        "sapd-service",
+                        State::Missing,
+                        format!(
+                            "{} is missing oneios-anisetted, oneios-fairplayd or AOSKit_x86_64 (refresh the SAPD kit for Apple ID)",
+                            addon.at
+                        ),
+                    )
+                } else {
                     Item::new(
                         "sapd-service",
                         State::Applied,
                         format!("{} carries the four sapd service files", addon.at),
                     )
-                } else {
-                    Item::new("sapd-service", State::Missing, format!("not in {}: {}", addon.at, absent.join(", ")))
                 }
             }
         });

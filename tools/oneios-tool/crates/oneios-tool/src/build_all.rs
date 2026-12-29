@@ -754,8 +754,18 @@ fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
         Path::new("out/sapd/lib/libhakios-store.dylib").to_path_buf(),
         Path::new("out/sapd/lib/liboneios-fairplay.dylib").to_path_buf(),
         Path::new("out/sapd/lib/liboneios-appleid.dylib").to_path_buf(),
+        Path::new("out/sapd/lib/liboneios-activation.dylib").to_path_buf(),
+        Path::new("out/sapd/lib/liboneios-location.dylib").to_path_buf(),
         plan.profile.clone(),
     ];
+    if !plan.options.no_sapd {
+        for rel in [oneios_sapd::AOSKIT_REL, oneios_sapd::AOSKIT_ZLIB_REL, oneios_sapd::APPLE_ACCOUNT_REL] {
+            let path = root.join("out/sapd").join(rel);
+            if path.is_file() {
+                files.push(path);
+            }
+        }
+    }
     if !plan.options.no_anisette && !plan.options.no_sapd {
         for daemon in [oneios_sapd::ANISETTE_DAEMON, oneios_sapd::FAIRPLAYD_DAEMON] {
             let path = root.join("out/sapd").join(daemon);

@@ -32,21 +32,29 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    prefers the second one; when it cannot be fetched the command says so and keeps the kit with AOSKit alone.
    and `oneios-tool sapd native --runtime` stages it alongside CoreFP. If an existing phone's staged `sapd-kit` or
    image add-on predates `oneios-anisetted` (or has no `sapd-kit` yet, unless explicitly disabled),
-   `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted` and compat shims
-   from the staged runtime's `gpuaddon` so Apple ID works on the first boot after a runtime update without
-   rebuilding the image, while `oneios-tool image patches` flags any stale `sapd-kit` lacking `oneios-anisetted`
-   or `AOSKit_x86_64` as `missing` so the OneOS app atomically refreshes it via `sapd-kit <dir> replace`.
+   `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted`,
+   `oneios-fairplayd` and compat shims from the staged runtime's `gpuaddon` so Apple ID works on the
+   first boot after a runtime update without rebuilding the image, and prefers `/data/sapd-kit` over an
+   older image add-on or overlay whenever the kit supplies `oneios-anisetted`, `oneios-fairplayd` or
+   NAC slices (`AOSKit_x86_64` / `AppleAccount_26A434`) that the image lacks. `oneios-tool image patches`
+   flags any stale `sapd-kit`, `image/kernel.kc.gpuaddon` or `image/overlay/userland/sapd` lacking
+   `oneios-anisetted`, `oneios-fairplayd` or a NAC slice as `missing` so the OneOS app automatically
+   refreshes it via `sapd-kit <dir> replace` (and recognizes `sapd-kit` once staged).
    Native `ikernel` injects `liboneios-appleid.dylib` across the full hosted `0124` + `0136` auth, iCloud,
    StoreKit, and `installd` daemon allowlist (host-tested only, #574).
-2. After verifying the selected kit, sidecar or overlay, the tool takes `liboneios-appleid.dylib`
-   from the matching installed runtime even when the source already has every optional file.
+2. After verifying the selected kit, sidecar or overlay, the tool refreshes all runtime-shipped
+   compatibility shims (`liboneios-appleid.dylib`, `liboneios-activation.dylib`,
+   `liboneios-location.dylib`, `liboneios-fairplay.dylib`) and daemons (`oneios-anisetted`,
+   `oneios-fairplayd`) from the matching installed runtime even when the source already has every
+   optional file.
    It uses the native root's `ProductBuildVersion` (the image manifest build if absent), preferring
    `kernel/<build>/gpuaddon` over `kernel/gpuaddon`. The default must identify the build through
-   its kernel profile or a bundle `oneios-target` to replace a library. Any conflicting target leaves
+   its kernel profile or a bundle `oneios-target` to replace a binary. Any conflicting target leaves
    the source in place. The runtime archive must match its SHA-256
-   in `runtime.json` to replace a library, and the replacement must be a signed arm64 or arm64e
-   iOS Mach-O dylib. Invalid inputs fail preparation. Older runtimes without the member keep the
-   checked source copy. Existing companion libraries, daemons and owner assets stay with the source.
+   in `runtime.json` to replace a binary, and each replacement must be a signed arm64 or arm64e
+   iOS Mach-O executable or dylib as expected. Invalid inputs fail preparation. Older runtimes without
+   a member keep the checked source copy. Owner assets (`sapd-ios`, Mescal, CoreFP and NAC slices) stay
+   with the selected source.
    The tool writes the session payload and a copy of the current launchd cache under
    `<ikernel-scratch>/native-sapd`. Only those mounts are presented read-only to the guest at
    `/private/var/oneios/native-sapd` and `/System/Library/xpc/launchd.plist`.
