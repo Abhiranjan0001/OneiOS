@@ -132,10 +132,23 @@ static inline int oneios_host_has_dot_suffix_c(const char *host, const char *suf
 }
 
 /*
+ * Apple Media Platform API hosts (amp-api.media.apple.com, amp-api.music.apple.com, amp-api-edge.apps.apple.com,
+ * etc.). These Daiquiri endpoints validate iOS platform=iphone and Bearer media tokens and return HTTP 403 when
+ * rewritten to a macOS Configurator User-Agent.
+ */
+static inline int oneios_is_amp_api_host_c(const char *host)
+{
+    if (!host || !oneios_host_has_dot_suffix_c(host, "apple.com"))
+        return 0;
+    return !strncasecmp(host, "amp-api.", 8) || !strncasecmp(host, "amp-api-", 8);
+}
+
+/*
  * Whether an HTTPS request should carry the Configurator User-Agent bound to the store passwordToken (X-Token).
  * Explicit store/buy/auth endpoints always match; any other *.apple.com host matches dynamically when the
- * request carries X-Token (e.g., Apple Music / iTunesCloud / subscription entitlements / AMS engagement),
- * while loopback, GSA, iCloud, non-Apple hosts, and account wizards are left untouched.
+ * request carries X-Token (e.g., Apple Music / iTunesCloud / subscription entitlements / sf-api-token-service),
+ * while loopback, GSA, iCloud, AMP API hosts (amp-api*.apple.com), non-Apple hosts, and account wizards keep
+ * iOS's native User-Agent.
  */
 static inline int oneios_store_request_needs_session_ua_c(const char *host, const char *path, int has_x_token)
 {
@@ -146,6 +159,8 @@ static inline int oneios_store_request_needs_session_ua_c(const char *host, cons
     if (oneios_is_gsa_host_c(host))
         return 0;
     if (!strcasecmp(host, "icloud.com") || oneios_host_has_dot_suffix_c(host, "icloud.com"))
+        return 0;
+    if (oneios_is_amp_api_host_c(host))
         return 0;
     if (oneios_store_is_account_wizard_c(path))
         return 0;
@@ -167,6 +182,44 @@ static inline int oneios_store_request_needs_session_ua_c(const char *host, cons
     if (path && (strstr(path, "buyProduct") || strstr(path, "volumeStoreDownloadProduct")))
         return 1;
     return has_x_token ? 1 : 0;
+}
+
+/*
+ * Whether an HTTPS store request needs device-machine AMD headers (X-Apple-AMD / X-Apple-AMD-M) supplied from
+ * oneios-anisetted because the client's native path cannot generate them:
+ *   - musicstatus.itunes.apple.com: iTunesCloud calls local FairPlay/ADI instead of AMSAnisette, failing with
+ *     ICFairPlayError -45061 before /v1/status answers reason=InvalidToken.
+ *   - entitlements.itunes.apple.com (personalized with X-Token): appstored skips AMSAnisette on subsEntitlements.
+ * Never overwrites existing X-Apple-AMD headers and never touches non-store, GSA, iCloud, or AMP API hosts.
+ */
+static inline int oneios_store_request_needs_amd_headers_c(const char *host, const char *path, int has_x_token,
+                                                           int has_amd)
+{
+    if (!host || host[0] == '\0' || has_amd)
+        return 0;
+    if (oneios_store_is_account_wizard_c(path))
+        return 0;
+    if (!strcasecmp(host, "musicstatus.itunes.apple.com"))
+        return 1;
+    if (!strcasecmp(host, "entitlements.itunes.apple.com") && has_x_token)
+        return 1;
+    return 0;
+}
+
+/*
+ * akd -[AKAppleIDPushHelperService _publicAPSToken] fast-nil decision (ported from MIT AppleAuthStoreCompat.mm).
+ * When _pushServiceQueue and _apsConnection ivars are present and [_apsConnection publicToken] is nil, return
+ * fast-nil (1) so akd does not block _apsTokenSemaphore for 30 s per AuthKit request (APSTokenPopulate).
+ * Passes through (0) whenever APNs has a real token, ivars are absent, or inside a re-entrant probe.
+ */
+static inline int oneios_akd_aps_token_should_fast_nil_c(int in_probe, int has_ivars, int has_queue, int has_conn,
+                                                         int has_token)
+{
+    if (in_probe || !has_ivars || !has_queue)
+        return 0;
+    if (has_conn && has_token)
+        return 0;
+    return 1;
 }
 
 /*
@@ -213,6 +266,34 @@ static inline void oneios_store_signin_accepted_c(oneios_store_signin_budget_t *
     budget->next = (budget->next + 1) % ONEIOS_STORE_SIGNIN_BURST;
     if (budget->count < ONEIOS_STORE_SIGNIN_BURST)
         ++budget->count;
+}
+
+/*
+ * Short deduplication window for identical (account, credential) store sign-in bursts (e.g. appstored
+ * verifying several subscription segments at once). Replaying the accepted HTTP 200 status=0 result avoids
+ * hammering Apple with duplicate auth/v1/native calls (which causes Apple to return failureType on the 4th
+ * call in ~10 s) and avoids refusing foreground PET verification with NSURLErrorResourceUnavailable (-1008),
+ * which causes AMSAuthenticateTask in App Store and Music to wipe the stored PET and pop up a password prompt.
+ */
+#define ONEIOS_STORE_SIGNIN_COALESCE_WINDOW 30
+
+static inline int oneios_store_signin_cache_eligible_c(long http_status, int plist_status_is_zero,
+                                                       int has_failure_type, size_t data_len)
+{
+    return http_status == 200 && plist_status_is_zero && !has_failure_type && data_len > 0;
+}
+
+static inline int oneios_store_signin_can_replay_cache_c(int has_cached, int same_account, int same_credential,
+                                                         int budget_allowed, long long cached_at, long long now)
+{
+    if (!has_cached || !same_account || now < cached_at)
+        return 0;
+    const long long age = now - cached_at;
+    if (same_credential && age < ONEIOS_STORE_SIGNIN_COALESCE_WINDOW)
+        return 1;
+    if (!budget_allowed && age < ONEIOS_STORE_SIGNIN_WINDOW)
+        return 1;
+    return 0;
 }
 
 /*

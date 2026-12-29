@@ -599,7 +599,12 @@ the remaining hooks of the same activator from being installed, and the activato
   `libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib` when `sapd` is also active):
   - In `akd` and `accountsd`: interposes `SecItemAdd` / `SecItemUpdate` and hooks `ACDKeychain` /
     `ACDKeychainManager` to downgrade passcode-bound (`akpu` / `kSecAttrAccessControl`) writes to
-    `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (`cku`) and clear `requiresTouchID`.
+    `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (`cku`) and clear `requiresTouchID`. In `akd`, also hooks
+    `-[AKAppleIDPushHelperService _publicAPSToken]` (ported from MIT `AppleAuthStoreCompat.mm`,
+    `oneios_akd_aps_token_should_fast_nil_c`) to return `nil` immediately when `_apsConnection.publicToken` is `nil`
+    instead of blocking `_apsTokenSemaphore` for 30 s per `APSTokenPopulate` (passing through unchanged whenever APNs
+    yields a real token; host-tested, not yet phone-booted). Proof line in `ioslog.txt`:
+    `OneiOSAppleID: AKAppleIDPushHelperService _publicAPSToken fast-nil`.
   - In `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore`: hooks `ISAMSBagShim` (`arrayForKey:` and
     `_bagValueForKey:valueType:`) to return a frozen `AMSBagValue` with the 11 `absinthe-requests` rules from
     `tools/sapd/compat/AbsintheBag.h` whenever the key is missing or an `AMSFailingBagValue`.
@@ -619,10 +624,14 @@ the remaining hooks of the same activator from being installed, and the activato
     as the clients that work do (`OneiOSStoreSignIn.mm`). Proof line: `store sign-in: sent again in 30 s`.
   - iOS signs in again for each store request that is answered with 401. When the store did not take the session, that was
     29 accepted sign-ins in 80 s (same phone and day), then HTTP 429. After four accepted sign-ins in
-    120 s `accountsd` sends no more (`oneios_store_signin_allowed_c`); the next one gets
-    `NSURLErrorResourceUnavailable`. The limit was phone-booted while it still counted sign-ins that Apple's front door had
-    dropped, and then held one back right after a purchase; that it counts accepted ones only is host-tested. Proof line
-    in sapd's log: `store sign-in: not sent, 4 accepted in the last 120 s already`.
+    120 s `accountsd` sends no more (`oneios_store_signin_allowed_c`). Identical `(appleId, credential)` bursts within
+    30 s (`ONEIOS_STORE_SIGNIN_COALESCE_WINDOW`) and same-account verifications when the 4-per-120 s budget is full
+    replay the most recent accepted `HTTP 200 status=0` result (`oneios_store_signin_can_replay_cache_c`, invalidated
+    on any `failureType` or 4xx/5xx error) instead of returning `NSURLErrorResourceUnavailable` (-1008), which
+    previously caused `AMSAuthenticateTask` in App Store and Music to wipe the stored PET and show a password prompt
+    (host-tested, not yet phone-booted). Proof lines in sapd's log: `store sign-in: coalesced duplicate within 30 s`,
+    `store sign-in: replayed recent accepted session (budget full)`, or `store sign-in: not sent, 4 accepted in the
+    last 120 s already` when no cached session applies.
   - What uses the session names the same client as the sign-in: purchases, `pd`, `entitlements` and `ts.itunes.apple.com`.
     When the sign-in was Configurator's and the purchase the Mac App Store's, `buyProduct` answered
     `MZCommerce.ASN.MissingPasswordToken` (2070) and `pd` 401 (same phone and day). An app's purchase also goes to
@@ -664,9 +673,15 @@ the remaining hooks of the same activator from being installed, and the activato
     identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's body names it, and signed-in Store,
     Music (`iTunesCloud`), and subscription requests after it carry the same GUID and Configurator `User-Agent`
     whenever `X-Token` is sent to an Apple host (`oneios_store_request_needs_session_ua_c` across both `AMSURLSession`
-    and `NSURLSession`, leaving GSA, iCloud, bags, logged-out catalog requests, and account wizards untouched). Without
-    a provisioned machine iOS's own answer stays. Proof line: `OneiOSStoreGuid: the store GUID is the provisioned
-    machine's`.
+    and `NSURLSession`, leaving GSA, iCloud, AMP API `amp-api*.apple.com` endpoints, bags, logged-out catalog requests,
+    and account wizards with iOS's native `User-Agent`). `iTunesCloud` FairPlay SAP signing
+    (`ICSAPSession` / `ICFPSAPContext`) is routed to loopback `sapd` alongside `SSVFairPlaySAPSession`
+    (`oneios_appleid_activate_ic_signing`), and `X-Apple-AMD` / `X-Apple-AMD-M` headers from `oneios-anisetted` are
+    attached when absent on `musicstatus.itunes.apple.com` (where `ICStoreURLRequest` hits `ICFairPlayError -45061`)
+    and personalized `entitlements.itunes.apple.com` requests (`oneios_store_request_needs_amd_headers_c`; host-tested,
+    not yet phone-booted). Without a provisioned machine iOS's own answer stays. Proof lines:
+    `OneiOSStoreGuid: the store GUID is the provisioned machine's` and
+    `OneiOSAppleID: ICSAPSession signData ... -> sapd ...`.
     Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): `store GUID 1` in the sign-in's proof line.
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`); when 0118 is present, `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` is kept native
