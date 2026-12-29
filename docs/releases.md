@@ -13,6 +13,12 @@ The runtime ships the updated OneiOS app and signed `usr/libexec/idroid-installd
 Installing the APK alone leaves the guest unchanged. The Android setup and recovery changes
 adapt [#631](https://github.com/akshaynexus/OneiOS/pull/631) in the existing app.
 
+## v0.1.127
+
+[OneiOS 0.1.127](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.127) · [Android app 0.5.272](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.127/OneiOS-0.5.272-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.127)
+
+The [main changelog](changelogs/v0.1.127.md) covers Android update prompts, the FairPlay and Apple ID stack, native iKernel identity and VPN updates, and video and camera fixes. The [kit changelog](changelogs/sapd-kit-0.1.127.md) covers Anisette and FairPlay. Android revision [`a0415b96`](https://github.com/akshaynexus/OneOS/commit/a0415b96) has version code 401.
+
 ## v0.1.126
 
 [OneiOS 0.1.126](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.126) · [Android app 0.5.271](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.126/OneiOS-0.5.271-debug.apk)
