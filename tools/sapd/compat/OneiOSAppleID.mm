@@ -2751,22 +2751,107 @@ static void oneios_web_sign(id self, SEL cmd, NSMutableURLRequest *request, Onei
 
 /* --- AuthKit provider hooks. All completion-based; the relay runs off the main thread. --- */
 
+static int64_t oneios_ani_reprov_last_ms = 0;
+static uint32_t oneios_ani_reprov_log_cnt = 0;
+
+/* Trigger /reprovision on oneios-anisetted when AuthKit asks to erase/reset Anisette (e.g. HTTP 433).
+ * Rate-limited to once every 15 s so a repeated erase/reset burst cannot spin against Apple GSA. */
+static BOOL oneios_trigger_anisette_reprovision(const char *reason)
+{
+    int64_t now_ms = oneios_monotonic_ms();
+    int64_t last_ms = __atomic_load_n(&oneios_ani_reprov_last_ms, __ATOMIC_ACQUIRE);
+    if (!oneios_anisette_reprov_cooldown_allow(now_ms, last_ms, 15000LL))
+        return oneios_fetch_anisette_headers() != nil;
+    if (!__atomic_compare_exchange_n(&oneios_ani_reprov_last_ms, &last_ms, now_ms, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_RELAXED))
+        return oneios_fetch_anisette_headers() != nil;
+
+    long status = 0;
+    NSDictionary *answer = oneios_signin_provider_request(@"GET", @"/reprovision", nil, &status);
+    BOOL ok = (status == 200 && answer != nil);
+    if (ok) {
+        os_unfair_lock_lock(&oneios_web_identity_lock);
+        oneios_web_identity_until = 0;
+        os_unfair_lock_unlock(&oneios_web_identity_lock);
+        pthread_mutex_lock(&oneios_ani_cb_mu);
+        oneios_backoff_record_result(&oneios_ani_cb, ONEIOS_PROVIDER_ACCOUNT, 200, oneios_monotonic_ms());
+        pthread_mutex_unlock(&oneios_ani_cb_mu);
+        if (oneios_active_signin_compat)
+            oneios_remember_web_identity(answer);
+    }
+    if (__atomic_fetch_add(&oneios_ani_reprov_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+        os_log(OS_LOG_DEFAULT, "OneiOSAppleID: Anisette /reprovision (%{public}s) -> status=%ld ok=%d",
+               reason ? reason : "erase", status, ok ? 1 : 0);
+    }
+    return ok || (oneios_fetch_anisette_headers() != nil);
+}
+
 static IMP oneios_orig_svc_att_req;
 static IMP oneios_orig_svc_iatt_req;
 static IMP oneios_orig_svc_att_dev;
 static IMP oneios_orig_svc_fetch_ctx;
+static IMP oneios_orig_svc_prov_ctx;
+static IMP oneios_orig_svc_sync_ctx;
+static IMP oneios_orig_svc_erase_ctx;
+static IMP oneios_orig_svc_fetch_dev;
+static IMP oneios_orig_svc_prov_dev;
+static IMP oneios_orig_svc_sync_dev;
+static IMP oneios_orig_svc_erase_dev;
+static IMP oneios_orig_svc_reset_id;
+static IMP oneios_orig_svc_legacy_dev;
+static IMP oneios_orig_svc_legacy_ctx;
 static IMP oneios_orig_nat_fetch;
+static IMP oneios_orig_nat_prov;
+static IMP oneios_orig_nat_sync;
+static IMP oneios_orig_nat_erase;
+static IMP oneios_orig_nat_legacy;
 static IMP oneios_orig_nat_att_req;
+static IMP oneios_orig_apc_data_err;
 static IMP oneios_orig_apc_data_comp;
+static IMP oneios_orig_apc_req_err;
 static IMP oneios_orig_apc_req_comp;
+static IMP oneios_orig_apc_fetch_err;
+static IMP oneios_orig_apc_fetch_comp;
+static IMP oneios_orig_apc_ifetch_err;
+static IMP oneios_orig_apc_ifetch_comp;
+static IMP oneios_orig_apc_legacy_comp;
+static IMP oneios_orig_apc_prov_comp;
+static IMP oneios_orig_apc_sync_comp;
+static IMP oneios_orig_apc_erase_comp;
+static IMP oneios_orig_apc_reset_id;
 static BOOL oneios_svc_att_req_hooked;
 static BOOL oneios_svc_iatt_req_hooked;
 static BOOL oneios_svc_att_dev_hooked;
 static BOOL oneios_svc_fetch_ctx_hooked;
+static BOOL oneios_svc_prov_ctx_hooked;
+static BOOL oneios_svc_sync_ctx_hooked;
+static BOOL oneios_svc_erase_ctx_hooked;
+static BOOL oneios_svc_fetch_dev_hooked;
+static BOOL oneios_svc_prov_dev_hooked;
+static BOOL oneios_svc_sync_dev_hooked;
+static BOOL oneios_svc_erase_dev_hooked;
+static BOOL oneios_svc_reset_id_hooked;
+static BOOL oneios_svc_legacy_dev_hooked;
+static BOOL oneios_svc_legacy_ctx_hooked;
 static BOOL oneios_nat_fetch_hooked;
+static BOOL oneios_nat_prov_hooked;
+static BOOL oneios_nat_sync_hooked;
+static BOOL oneios_nat_erase_hooked;
+static BOOL oneios_nat_legacy_hooked;
 static BOOL oneios_nat_att_req_hooked;
+static BOOL oneios_apc_data_err_hooked;
 static BOOL oneios_apc_data_comp_hooked;
+static BOOL oneios_apc_req_err_hooked;
 static BOOL oneios_apc_req_comp_hooked;
+static BOOL oneios_apc_fetch_err_hooked;
+static BOOL oneios_apc_fetch_comp_hooked;
+static BOOL oneios_apc_ifetch_err_hooked;
+static BOOL oneios_apc_ifetch_comp_hooked;
+static BOOL oneios_apc_legacy_comp_hooked;
+static BOOL oneios_apc_prov_comp_hooked;
+static BOOL oneios_apc_sync_comp_hooked;
+static BOOL oneios_apc_erase_comp_hooked;
+static BOOL oneios_apc_reset_id_hooked;
 
 /* AKAnisetteProvisioningService attestationDataForRequestData:completion: -> AKBAAAttestationData */
 static void oneios_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
@@ -2869,6 +2954,250 @@ static void oneios_svc_fetch_ctx(id self, SEL _cmd, id ctx, BOOL prov, void (^co
         original(self, _cmd, ctx, prov, completion);
 }
 
+/* AKAnisetteProvisioningService provisionAnisetteForContext:withCompletion: */
+static void oneios_svc_prov_ctx(id self, SEL _cmd, id ctx, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(BOOL, NSError *))>(oneios_orig_svc_prov_ctx);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_fetch_anisette_headers() != nil) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, ctx, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, ctx, completion);
+}
+
+/* AKAnisetteProvisioningService syncAnisetteForContext:withSIMData:completion: */
+static void oneios_svc_sync_ctx(id self, SEL _cmd, id ctx, id simData, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, id, void (^)(BOOL, NSError *))>(oneios_orig_svc_sync_ctx);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_fetch_anisette_headers() != nil) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, ctx, simData, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, ctx, simData, completion);
+}
+
+/* AKAnisetteProvisioningService eraseAnisetteForContext:withCompletion: */
+static void oneios_svc_erase_ctx(id self, SEL _cmd, id ctx, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(BOOL, NSError *))>(oneios_orig_svc_erase_ctx);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_trigger_anisette_reprovision("svc_erase_ctx")) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, ctx, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, ctx, completion);
+}
+
+/* AKAnisetteProvisioningService fetchAnisetteDataAndProvisionIfNecessary:device:completion: */
+static void oneios_svc_fetch_dev(id self, SEL _cmd, BOOL prov, id device, void (^completion)(id, NSError *))
+{
+    auto original =
+        reinterpret_cast<void (*)(id, SEL, BOOL, id, void (^)(id, NSError *))>(oneios_orig_svc_fetch_dev);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, prov, device, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, prov, device, completion);
+}
+
+/* AKAnisetteProvisioningService provisionAnisetteForDevice:completion: */
+static void oneios_svc_prov_dev(id self, SEL _cmd, id device, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(BOOL, NSError *))>(oneios_orig_svc_prov_dev);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_fetch_anisette_headers() != nil) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, device, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, device, completion);
+}
+
+/* AKAnisetteProvisioningService syncAnisetteWithSIMData:device:completion: */
+static void oneios_svc_sync_dev(id self, SEL _cmd, id simData, id device, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, id, void (^)(BOOL, NSError *))>(oneios_orig_svc_sync_dev);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_fetch_anisette_headers() != nil) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, simData, device, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, simData, device, completion);
+}
+
+/* AKAnisetteProvisioningService eraseAnisetteForDevice:completion: */
+static void oneios_svc_erase_dev(id self, SEL _cmd, id device, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(BOOL, NSError *))>(oneios_orig_svc_erase_dev);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_trigger_anisette_reprovision("svc_erase_dev")) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, device, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, device, completion);
+}
+
+/* AKAnisetteProvisioningService resetDeviceIdentityWithCompletion: */
+static void oneios_svc_reset_id(id self, SEL _cmd, void (^completion)(NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, void (^)(NSError *))>(oneios_orig_svc_reset_id);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_trigger_anisette_reprovision("svc_reset_id")) {
+                    cb(nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, cb);
+                else
+                    cb(nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, completion);
+}
+
+/* AKAnisetteProvisioningService legacyAnisetteDataForDSID:device:completion: */
+static void oneios_svc_legacy_dev(id self, SEL _cmd, id dsid, id device, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, id, void (^)(id, NSError *))>(oneios_orig_svc_legacy_dev);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, dsid, device, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, dsid, device, completion);
+}
+
+/* AKAnisetteProvisioningService legacyAnisetteDataForContext:DSID:withCompletion: */
+static void oneios_svc_legacy_ctx(id self, SEL _cmd, id ctx, id dsid, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, id, void (^)(id, NSError *))>(oneios_orig_svc_legacy_ctx);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, ctx, dsid, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, ctx, dsid, completion);
+}
+
 /* AKNativeAnisetteService fetchAnisetteDataAndProvisionIfNecessary:withCompletion: */
 static void oneios_nat_fetch(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError *))
 {
@@ -2892,6 +3221,103 @@ static void oneios_nat_fetch(id self, SEL _cmd, BOOL prov, void (^completion)(id
     }
     if (original != NULL)
         original(self, _cmd, prov, completion);
+}
+
+/* AKNativeAnisetteService provisionAnisetteWithCompletion: */
+static void oneios_nat_prov(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, void (^)(BOOL, NSError *))>(oneios_orig_nat_prov);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_fetch_anisette_headers() != nil) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, completion);
+}
+
+/* AKNativeAnisetteService syncAnisetteWithSIMData:completion: */
+static void oneios_nat_sync(id self, SEL _cmd, id simData, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(BOOL, NSError *))>(oneios_orig_nat_sync);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_fetch_anisette_headers() != nil) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, simData, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, simData, completion);
+}
+
+/* AKNativeAnisetteService eraseAnisetteWithCompletion: */
+static void oneios_nat_erase(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, void (^)(BOOL, NSError *))>(oneios_orig_nat_erase);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_trigger_anisette_reprovision("nat_erase")) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, completion);
+}
+
+/* AKNativeAnisetteService legacyAnisetteDataForDSID:withCompletion: */
+static void oneios_nat_legacy(id self, SEL _cmd, id dsid, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(id, NSError *))>(oneios_orig_nat_legacy);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, dsid, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, dsid, completion);
 }
 
 /* AKNativeAnisetteService fetchAttestationDataForRequestData:completion: */
@@ -2919,6 +3345,21 @@ static void oneios_nat_att_req(id self, SEL _cmd, id reqData, void (^completion)
         original(self, _cmd, reqData, completion);
 }
 
+/* AKAnisetteProvisioningController anisetteDataWithError: */
+static id oneios_apc_data_err(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL, NSError *__autoreleasing *)>(oneios_orig_apc_data_err);
+    if (oneios_anisette_base_url() != nil) {
+        id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+        if (akd != nil) {
+            if (error != NULL)
+                *error = nil;
+            return akd;
+        }
+    }
+    return original != NULL ? original(self, _cmd, error) : nil;
+}
+
 /* AKAnisetteProvisioningController anisetteDataWithCompletion: (client-side AuthKit) */
 static void oneios_apc_data_comp(id self, SEL _cmd, void (^completion)(id, NSError *))
 {
@@ -2942,6 +3383,21 @@ static void oneios_apc_data_comp(id self, SEL _cmd, void (^completion)(id, NSErr
     }
     if (original != NULL)
         original(self, _cmd, completion);
+}
+
+/* AKAnisetteProvisioningController anisetteDataForURLRequest:error: */
+static id oneios_apc_req_err(id self, SEL _cmd, id req, NSError *__autoreleasing *error)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL, id, NSError *__autoreleasing *)>(oneios_orig_apc_req_err);
+    if (oneios_anisette_base_url() != nil) {
+        id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+        if (akd != nil) {
+            if (error != NULL)
+                *error = nil;
+            return akd;
+        }
+    }
+    return original != NULL ? original(self, _cmd, req, error) : nil;
 }
 
 /* AKAnisetteProvisioningController anisetteDataForURLRequest:completion: */
@@ -2969,16 +3425,221 @@ static void oneios_apc_req_comp(id self, SEL _cmd, id req, void (^completion)(id
         original(self, _cmd, req, completion);
 }
 
+/* AKAnisetteProvisioningController fetchAnisetteDataAndProvisionIfNecessary:error: */
+static id oneios_apc_fetch_err(id self, SEL _cmd, BOOL prov, NSError *__autoreleasing *error)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL, BOOL, NSError *__autoreleasing *)>(oneios_orig_apc_fetch_err);
+    if (oneios_anisette_base_url() != nil) {
+        id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+        if (akd != nil) {
+            if (error != NULL)
+                *error = nil;
+            return akd;
+        }
+    }
+    return original != NULL ? original(self, _cmd, prov, error) : nil;
+}
+
+/* AKAnisetteProvisioningController fetchAnisetteDataAndProvisionIfNecessary:withCompletion: */
+static void oneios_apc_fetch_comp(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, BOOL, void (^)(id, NSError *))>(oneios_orig_apc_fetch_comp);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, prov, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, prov, completion);
+}
+
+/* AKAnisetteProvisioningController _fetchAnisetteDataAndProvisionIfNecessary:error: */
+static id oneios_apc_ifetch_err(id self, SEL _cmd, BOOL prov, NSError *__autoreleasing *error)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL, BOOL, NSError *__autoreleasing *)>(oneios_orig_apc_ifetch_err);
+    if (oneios_anisette_base_url() != nil) {
+        id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+        if (akd != nil) {
+            if (error != NULL)
+                *error = nil;
+            return akd;
+        }
+    }
+    return original != NULL ? original(self, _cmd, prov, error) : nil;
+}
+
+/* AKAnisetteProvisioningController _fetchAnisetteDataAndProvisionIfNecessary:withCompletion: */
+static void oneios_apc_ifetch_comp(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, BOOL, void (^)(id, NSError *))>(oneios_orig_apc_ifetch_comp);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, prov, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, prov, completion);
+}
+
+/* AKAnisetteProvisioningController legacyAnisetteDataForDSID:withCompletion: */
+static void oneios_apc_legacy_comp(id self, SEL _cmd, id dsid, void (^completion)(id, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(id, NSError *))>(oneios_orig_apc_legacy_comp);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(id, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id akd = oneios_build_ak_anisette_data(oneios_fetch_anisette_headers());
+                if (akd != nil) {
+                    cb(akd, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, dsid, cb);
+                else
+                    cb(nil, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, dsid, completion);
+}
+
+/* AKAnisetteProvisioningController provisionWithCompletion: */
+static void oneios_apc_prov_comp(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, void (^)(BOOL, NSError *))>(oneios_orig_apc_prov_comp);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_fetch_anisette_headers() != nil) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, completion);
+}
+
+/* AKAnisetteProvisioningController syncWithSIMData:completion: */
+static void oneios_apc_sync_comp(id self, SEL _cmd, id simData, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(BOOL, NSError *))>(oneios_orig_apc_sync_comp);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_fetch_anisette_headers() != nil) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, simData, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, simData, completion);
+}
+
+/* AKAnisetteProvisioningController eraseWithCompletion: */
+static void oneios_apc_erase_comp(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, void (^)(BOOL, NSError *))>(oneios_orig_apc_erase_comp);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(BOOL, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_trigger_anisette_reprovision("apc_erase")) {
+                    cb(YES, nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, cb);
+                else
+                    cb(NO, nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, completion);
+}
+
+/* AKAnisetteProvisioningController resetDeviceIdentityWithCompletion: */
+static void oneios_apc_reset_id(id self, SEL _cmd, void (^completion)(NSError *))
+{
+    auto original = reinterpret_cast<void (*)(id, SEL, void (^)(NSError *))>(oneios_orig_apc_reset_id);
+    if (completion != nil && oneios_anisette_base_url() != nil) {
+        void (^cb)(NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                if (oneios_trigger_anisette_reprovision("apc_reset_id")) {
+                    cb(nil);
+                    return;
+                }
+                if (original != NULL)
+                    original(self, _cmd, cb);
+                else
+                    cb(nil);
+            }
+        });
+        return;
+    }
+    if (original != NULL)
+        original(self, _cmd, completion);
+}
+
 static BOOL oneios_appleid_activate_anisette(NSError **error)
 {
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
     NSError *first = nil;
-    static const char *const kComp1[] = {"@", ":", "@"};             /* data/req + completion block */
+    static const char *const kComp1[] = {"@", ":", "@"};             /* completion block */
     static const char *const kComp2[] = {"@", ":", "@", "@"};        /* obj + completion block */
+    static const char *const kErr1[] = {"@", ":", "^@"};             /* NSError ** */
+    static const char *const kErr2[] = {"@", ":", "@", "^@"};        /* obj + NSError ** */
     static const char *const kFetchBool[] = {"@", ":", "BOOL", "@"}; /* BOOL + completion block */
+    static const char *const kFetchBoolErr[] = {"@", ":", "BOOL", "^@"};
+    static const char *const kFetchBoolDev[] = {"@", ":", "BOOL", "@", "@"};
     static const char *const kFetchCtx[] = {"@", ":", "@", "BOOL", "@"};
-    static const char *const kAttDev[] = {"@", ":", "@", "@", "@"}; /* device + request + completion block */
+    static const char *const kAttDev[] = {"@", ":", "@", "@", "@"}; /* obj + obj + completion block */
 
     Class delegate = oneios_active_signin_compat ? objc_getClass("AKAppleIDServerResourceLoadDelegate") : Nil;
     if (delegate) {
@@ -3008,6 +3669,47 @@ static BOOL oneios_appleid_activate_anisette(NSError **error)
             sizeof(kFetchCtx) / sizeof(kFetchCtx[0]), reinterpret_cast<IMP>(oneios_svc_fetch_ctx),
             &oneios_orig_svc_fetch_ctx, &oneios_svc_fetch_ctx_hooked,
             @"-[AKAnisetteProvisioningService fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:]");
+        oneios_try_hook(&ok, &first, svc, "provisionAnisetteForContext:withCompletion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_svc_prov_ctx),
+                        &oneios_orig_svc_prov_ctx, &oneios_svc_prov_ctx_hooked,
+                        @"-[AKAnisetteProvisioningService provisionAnisetteForContext:withCompletion:]");
+        oneios_try_hook(&ok, &first, svc, "syncAnisetteForContext:withSIMData:completion:", "v", kAttDev,
+                        sizeof(kAttDev) / sizeof(kAttDev[0]), reinterpret_cast<IMP>(oneios_svc_sync_ctx),
+                        &oneios_orig_svc_sync_ctx, &oneios_svc_sync_ctx_hooked,
+                        @"-[AKAnisetteProvisioningService syncAnisetteForContext:withSIMData:completion:]");
+        oneios_try_hook(&ok, &first, svc, "eraseAnisetteForContext:withCompletion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_svc_erase_ctx),
+                        &oneios_orig_svc_erase_ctx, &oneios_svc_erase_ctx_hooked,
+                        @"-[AKAnisetteProvisioningService eraseAnisetteForContext:withCompletion:]");
+        oneios_try_hook(
+            &ok, &first, svc, "fetchAnisetteDataAndProvisionIfNecessary:device:completion:", "v", kFetchBoolDev,
+            sizeof(kFetchBoolDev) / sizeof(kFetchBoolDev[0]), reinterpret_cast<IMP>(oneios_svc_fetch_dev),
+            &oneios_orig_svc_fetch_dev, &oneios_svc_fetch_dev_hooked,
+            @"-[AKAnisetteProvisioningService fetchAnisetteDataAndProvisionIfNecessary:device:completion:]");
+        oneios_try_hook(&ok, &first, svc, "provisionAnisetteForDevice:completion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_svc_prov_dev),
+                        &oneios_orig_svc_prov_dev, &oneios_svc_prov_dev_hooked,
+                        @"-[AKAnisetteProvisioningService provisionAnisetteForDevice:completion:]");
+        oneios_try_hook(&ok, &first, svc, "syncAnisetteWithSIMData:device:completion:", "v", kAttDev,
+                        sizeof(kAttDev) / sizeof(kAttDev[0]), reinterpret_cast<IMP>(oneios_svc_sync_dev),
+                        &oneios_orig_svc_sync_dev, &oneios_svc_sync_dev_hooked,
+                        @"-[AKAnisetteProvisioningService syncAnisetteWithSIMData:device:completion:]");
+        oneios_try_hook(&ok, &first, svc, "eraseAnisetteForDevice:completion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_svc_erase_dev),
+                        &oneios_orig_svc_erase_dev, &oneios_svc_erase_dev_hooked,
+                        @"-[AKAnisetteProvisioningService eraseAnisetteForDevice:completion:]");
+        oneios_try_hook(&ok, &first, svc, "resetDeviceIdentityWithCompletion:", "v", kComp1,
+                        sizeof(kComp1) / sizeof(kComp1[0]), reinterpret_cast<IMP>(oneios_svc_reset_id),
+                        &oneios_orig_svc_reset_id, &oneios_svc_reset_id_hooked,
+                        @"-[AKAnisetteProvisioningService resetDeviceIdentityWithCompletion:]");
+        oneios_try_hook(&ok, &first, svc, "legacyAnisetteDataForDSID:device:completion:", "v", kAttDev,
+                        sizeof(kAttDev) / sizeof(kAttDev[0]), reinterpret_cast<IMP>(oneios_svc_legacy_dev),
+                        &oneios_orig_svc_legacy_dev, &oneios_svc_legacy_dev_hooked,
+                        @"-[AKAnisetteProvisioningService legacyAnisetteDataForDSID:device:completion:]");
+        oneios_try_hook(&ok, &first, svc, "legacyAnisetteDataForContext:DSID:withCompletion:", "v", kAttDev,
+                        sizeof(kAttDev) / sizeof(kAttDev[0]), reinterpret_cast<IMP>(oneios_svc_legacy_ctx),
+                        &oneios_orig_svc_legacy_ctx, &oneios_svc_legacy_ctx_hooked,
+                        @"-[AKAnisetteProvisioningService legacyAnisetteDataForContext:DSID:withCompletion:]");
     }
 
     Class nat = objc_getClass("AKNativeAnisetteService");
@@ -3016,6 +3718,22 @@ static BOOL oneios_appleid_activate_anisette(NSError **error)
                         sizeof(kFetchBool) / sizeof(kFetchBool[0]), reinterpret_cast<IMP>(oneios_nat_fetch),
                         &oneios_orig_nat_fetch, &oneios_nat_fetch_hooked,
                         @"-[AKNativeAnisetteService fetchAnisetteDataAndProvisionIfNecessary:withCompletion:]");
+        oneios_try_hook(&ok, &first, nat, "provisionAnisetteWithCompletion:", "v", kComp1,
+                        sizeof(kComp1) / sizeof(kComp1[0]), reinterpret_cast<IMP>(oneios_nat_prov),
+                        &oneios_orig_nat_prov, &oneios_nat_prov_hooked,
+                        @"-[AKNativeAnisetteService provisionAnisetteWithCompletion:]");
+        oneios_try_hook(&ok, &first, nat, "syncAnisetteWithSIMData:completion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_nat_sync),
+                        &oneios_orig_nat_sync, &oneios_nat_sync_hooked,
+                        @"-[AKNativeAnisetteService syncAnisetteWithSIMData:completion:]");
+        oneios_try_hook(&ok, &first, nat, "eraseAnisetteWithCompletion:", "v", kComp1,
+                        sizeof(kComp1) / sizeof(kComp1[0]), reinterpret_cast<IMP>(oneios_nat_erase),
+                        &oneios_orig_nat_erase, &oneios_nat_erase_hooked,
+                        @"-[AKNativeAnisetteService eraseAnisetteWithCompletion:]");
+        oneios_try_hook(&ok, &first, nat, "legacyAnisetteDataForDSID:withCompletion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_nat_legacy),
+                        &oneios_orig_nat_legacy, &oneios_nat_legacy_hooked,
+                        @"-[AKNativeAnisetteService legacyAnisetteDataForDSID:withCompletion:]");
         oneios_try_hook(&ok, &first, nat, "fetchAttestationDataForRequestData:completion:", "v", kComp2,
                         sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_nat_att_req),
                         &oneios_orig_nat_att_req, &oneios_nat_att_req_hooked,
@@ -3024,14 +3742,58 @@ static BOOL oneios_appleid_activate_anisette(NSError **error)
 
     Class apc = objc_getClass("AKAnisetteProvisioningController");
     if (apc) {
+        oneios_try_hook(&ok, &first, apc, "anisetteDataWithError:", "@", kErr1,
+                        sizeof(kErr1) / sizeof(kErr1[0]), reinterpret_cast<IMP>(oneios_apc_data_err),
+                        &oneios_orig_apc_data_err, &oneios_apc_data_err_hooked,
+                        @"-[AKAnisetteProvisioningController anisetteDataWithError:]");
         oneios_try_hook(&ok, &first, apc, "anisetteDataWithCompletion:", "v", kComp1,
                         sizeof(kComp1) / sizeof(kComp1[0]), reinterpret_cast<IMP>(oneios_apc_data_comp),
                         &oneios_orig_apc_data_comp, &oneios_apc_data_comp_hooked,
                         @"-[AKAnisetteProvisioningController anisetteDataWithCompletion:]");
+        oneios_try_hook(&ok, &first, apc, "anisetteDataForURLRequest:error:", "@", kErr2,
+                        sizeof(kErr2) / sizeof(kErr2[0]), reinterpret_cast<IMP>(oneios_apc_req_err),
+                        &oneios_orig_apc_req_err, &oneios_apc_req_err_hooked,
+                        @"-[AKAnisetteProvisioningController anisetteDataForURLRequest:error:]");
         oneios_try_hook(&ok, &first, apc, "anisetteDataForURLRequest:completion:", "v", kComp2,
                         sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_apc_req_comp),
                         &oneios_orig_apc_req_comp, &oneios_apc_req_comp_hooked,
                         @"-[AKAnisetteProvisioningController anisetteDataForURLRequest:completion:]");
+        oneios_try_hook(&ok, &first, apc, "fetchAnisetteDataAndProvisionIfNecessary:error:", "@", kFetchBoolErr,
+                        sizeof(kFetchBoolErr) / sizeof(kFetchBoolErr[0]), reinterpret_cast<IMP>(oneios_apc_fetch_err),
+                        &oneios_orig_apc_fetch_err, &oneios_apc_fetch_err_hooked,
+                        @"-[AKAnisetteProvisioningController fetchAnisetteDataAndProvisionIfNecessary:error:]");
+        oneios_try_hook(&ok, &first, apc, "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", "v", kFetchBool,
+                        sizeof(kFetchBool) / sizeof(kFetchBool[0]), reinterpret_cast<IMP>(oneios_apc_fetch_comp),
+                        &oneios_orig_apc_fetch_comp, &oneios_apc_fetch_comp_hooked,
+                        @"-[AKAnisetteProvisioningController fetchAnisetteDataAndProvisionIfNecessary:withCompletion:]");
+        oneios_try_hook(&ok, &first, apc, "_fetchAnisetteDataAndProvisionIfNecessary:error:", "@", kFetchBoolErr,
+                        sizeof(kFetchBoolErr) / sizeof(kFetchBoolErr[0]), reinterpret_cast<IMP>(oneios_apc_ifetch_err),
+                        &oneios_orig_apc_ifetch_err, &oneios_apc_ifetch_err_hooked,
+                        @"-[AKAnisetteProvisioningController _fetchAnisetteDataAndProvisionIfNecessary:error:]");
+        oneios_try_hook(&ok, &first, apc, "_fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", "v", kFetchBool,
+                        sizeof(kFetchBool) / sizeof(kFetchBool[0]), reinterpret_cast<IMP>(oneios_apc_ifetch_comp),
+                        &oneios_orig_apc_ifetch_comp, &oneios_apc_ifetch_comp_hooked,
+                        @"-[AKAnisetteProvisioningController _fetchAnisetteDataAndProvisionIfNecessary:withCompletion:]");
+        oneios_try_hook(&ok, &first, apc, "legacyAnisetteDataForDSID:withCompletion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_apc_legacy_comp),
+                        &oneios_orig_apc_legacy_comp, &oneios_apc_legacy_comp_hooked,
+                        @"-[AKAnisetteProvisioningController legacyAnisetteDataForDSID:withCompletion:]");
+        oneios_try_hook(&ok, &first, apc, "provisionWithCompletion:", "v", kComp1,
+                        sizeof(kComp1) / sizeof(kComp1[0]), reinterpret_cast<IMP>(oneios_apc_prov_comp),
+                        &oneios_orig_apc_prov_comp, &oneios_apc_prov_comp_hooked,
+                        @"-[AKAnisetteProvisioningController provisionWithCompletion:]");
+        oneios_try_hook(&ok, &first, apc, "syncWithSIMData:completion:", "v", kComp2,
+                        sizeof(kComp2) / sizeof(kComp2[0]), reinterpret_cast<IMP>(oneios_apc_sync_comp),
+                        &oneios_orig_apc_sync_comp, &oneios_apc_sync_comp_hooked,
+                        @"-[AKAnisetteProvisioningController syncWithSIMData:completion:]");
+        oneios_try_hook(&ok, &first, apc, "eraseWithCompletion:", "v", kComp1,
+                        sizeof(kComp1) / sizeof(kComp1[0]), reinterpret_cast<IMP>(oneios_apc_erase_comp),
+                        &oneios_orig_apc_erase_comp, &oneios_apc_erase_comp_hooked,
+                        @"-[AKAnisetteProvisioningController eraseWithCompletion:]");
+        oneios_try_hook(&ok, &first, apc, "resetDeviceIdentityWithCompletion:", "v", kComp1,
+                        sizeof(kComp1) / sizeof(kComp1[0]), reinterpret_cast<IMP>(oneios_apc_reset_id),
+                        &oneios_orig_apc_reset_id, &oneios_apc_reset_id_hooked,
+                        @"-[AKAnisetteProvisioningController resetDeviceIdentityWithCompletion:]");
     }
     os_unfair_lock_unlock(&oneios_appleid_lock);
     if (!ok && error)

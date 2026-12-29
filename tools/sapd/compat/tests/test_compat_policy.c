@@ -653,6 +653,17 @@ test_signin_loopback(void)
 		close(listener);
 }
 
+static void
+test_reprov_cooldown(void)
+{
+	assert(oneios_anisette_reprov_cooldown_allow(1000LL, 0LL, 15000LL));
+	assert(oneios_anisette_reprov_cooldown_allow(1000LL, 5000LL, 15000LL));
+	assert(oneios_anisette_reprov_cooldown_allow(1000LL, 900LL, 0LL));
+	assert(!oneios_anisette_reprov_cooldown_allow(15999LL, 1000LL, 15000LL));
+	assert(oneios_anisette_reprov_cooldown_allow(16000LL, 1000LL, 15000LL));
+	assert(oneios_anisette_reprov_cooldown_allow(25000LL, 1000LL, 15000LL));
+}
+
 int
 main(void)
 {
@@ -664,6 +675,7 @@ main(void)
 	test_appstore_sandbox_token_and_main_thread_policies();
 	test_account_provider_transport();
 	test_signin_loopback();
+	test_reprov_cooldown();
 	puts("PASS: test_compat_policy");
 	return 0;
 }

@@ -674,13 +674,25 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   `-[AKAnisetteProvisioningService attestationDataForRequestData:completion:]` and the iOS 27 internal
   `_attestationDataForRequestData:completion:` (both return an `AKBAAAttestationData` built from the provider's
   `X-Apple-I-MD`/`-M`/`-RINFO`), plus `attestationDataForDevice:withRequest:completion:`,
-  `fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:`, the `AKNativeAnisetteService`
-  `fetchAnisetteDataAndProvisionIfNecessary:withCompletion:` / `fetchAttestationDataForRequestData:completion:`, and the
-  client-side `AKAnisetteProvisioningController` `anisetteDataWithCompletion:` / `anisetteDataForURLRequest:completion:`.
+  `fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:`,
+  `fetchAnisetteDataAndProvisionIfNecessary:device:completion:`,
+  the `AKNativeAnisetteService` `fetchAnisetteDataAndProvisionIfNecessary:withCompletion:` /
+  `fetchAttestationDataForRequestData:completion:`, and the client-side `AKAnisetteProvisioningController` sync and
+  async getters (`anisetteDataWithError:`, `anisetteDataForURLRequest:error:`,
+  `fetchAnisetteDataAndProvisionIfNecessary:error:`, `_fetchAnisetteDataAndProvisionIfNecessary:error:`,
+  `anisetteDataWithCompletion:`, `anisetteDataForURLRequest:completion:`,
+  `fetchAnisetteDataAndProvisionIfNecessary:withCompletion:`,
+  `_fetchAnisetteDataAndProvisionIfNecessary:withCompletion:`). It also relays provision, sync, erase, reset and
+  legacy-DSID methods across `AKAnisetteProvisioningService`, `AKNativeAnisetteService` and
+  `AKAnisetteProvisioningController` so when GSA returns `433` (Anisette reprovisioning required), AuthKit's
+  erase/reset triggers `oneios-anisetted`'s `GET /reprovision` (rate-limited to once per 15 s via
+  `oneios_anisette_reprov_cooldown_allow` in `oneios_anisette_http.h`, resetting the account backoff and refreshing
+  cached web identity) instead of falling through to `adid` (`AKUnderlyingADIErrors -45062` / `AKAnisetteError -8004`).
   Every hook goes through OneiOS's ABI check (`oneios_replace_method`): a method whose encoding does not match is
   refused once with its encoding logged, never force-patched. Config: `ONEIOS_ANISETTE_URL` (default
   `http://127.0.0.1:6969`); Type-2 store AMD (`X-Apple-AMD`/`-M`, injected into `+[AMSAnisette
   _headersForRequest:account:type:]` for `type == 2`) from `ONEIOS_AMD_URL` (default `<base>/store`).
+  Proof line on reprovision: `OneiOSAppleID: Anisette /reprovision (<reason>) -> status=200 ok=1`.
 - **iCloud web sign-in.** The [AppleAuthStore callback fix](https://github.com/UniXNU/AppleAuthStore/pull/10)
   applies to `AKAppleIDServerResourceLoadDelegate signRequest:withCompletionHandler:`. The delegate receives
   a block taking `BOOL` and `NSError *`. The shim forwards both values on the original queue and leaves a
@@ -738,15 +750,27 @@ UniXNU/AppleAuthStore@ceacc01 (`compat/AppleAuthStoreCompat.mm`, SPDX MIT); the 
   tri-state, so a transient IOKit miss at `fairplayd` startup no longer sends it into the fast-fail loop (it passes
   through with the 15 s exit-fallback armed) and a genuinely absent kext still fast-fails.
 - **One machine per sign-in request (`OneiOSGsaIdentity.mm`).** The one-time password belongs to the machine the provider
-  provisioned (its client info, device id and local user hash, returned as `X-Redwood-GSA-*` and `X-Apple-I-MD-LU`).
-  Without this, AuthKit sent that password beside the iPhone's own description, which Apple's server can refuse with
-  `ec -22410` (`AKAuthenticationServerError`, shown in Settings as an unknown error). The hooks on
-  `-[AIASSession requestWithURL:data:clientInfo:...]` (the SRP requests: headers and the body's `cpd`) and on
-  `-[NSMutableURLRequest ak_add...]` (the sign-in web pages) replace the description, only for `gsa.apple.com`,
-  `gsas.apple.com` and `idmsa.apple.com` (`oneios_is_gsa_host_c`); App Store requests keep iOS's own headers. Proof line,
-  from akd: `OneiOSGsaIdentity: sign-in request uses the provider's machine (cpd=1)`. Adapted from
-  `UniXNU/AppleAuthStore`. A provider that does not return `X-Redwood-GSA-*` leaves the requests unchanged. On an
-  SM-S928B (native iKernel, iOS 27.3 `24C69`, 2026-12-26) the password and the two-factor code were accepted.
+  provisioned (its client info, device id, local user hash, serial number and OTP triplet, returned as `X-Redwood-GSA-*`,
+  `X-Apple-I-MD*` and `X-Apple-I-SRL-NO`). Without this, AuthKit sent that password beside the iPhone's own description
+  or `sapd`'s differently hashed NAC serial, which Apple's server can refuse with `ec -22410` or `433`
+  (`AKAuthenticationServerError`, shown in Settings as an unknown error). The hooks on
+  `-[AIASSession requestWithURL:data:clientInfo:...]` (the SRP requests: headers and the body's `cpd`, requiring
+  `X-Apple-I-MD`, `X-Apple-I-MD-M` and `X-Apple-I-MD-RINFO` as well as client info/device id/local user hash), on
+  `-[NSMutableURLRequest ak_add...]` (the sign-in web pages) and on
+  `-[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]` replace the description
+  for `gsa.apple.com`, `gsas.apple.com` and `idmsa.apple.com` (`oneios_is_gsa_host_c`); App Store requests keep iOS's own
+  headers, and GSA requests prefer `oneios-anisetted`'s `X-Apple-I-SRL-NO` while iCloud token-exchange requests keep
+  `sapd`'s NAC serial. `-[AKAuthenticationServerResponse initWithSRPContext:]` and `initWithServerRepresentation:` also
+  emit a zero-PII numeric status line via `oneios_signin_note` (`OneiOSSignIn: GSA srp: ec=... sub=... reprov=...
+  retry=...`) so GSA error codes are visible without `<private>` redaction. Proof lines from akd:
+  `OneiOSGsaIdentity: sign-in request uses the provider's machine (op=init cpd=1)` and
+  `OneiOSSignIn: GSA srp: ec=...`. Adapted from `UniXNU/AppleAuthStore`. A provider that does not return
+  `X-Redwood-GSA-*` leaves the requests unchanged. On an SM-S928B (native iKernel, iOS 27.3 `24C69`, 2026-12-26) the
+  password and the two-factor code were accepted; on the same phone (2026-12-29), a stale Mac ADI profile
+  auto-reprovisioned on GSA `433` (`OneiOSAppleID: Anisette /reprovision (apc_erase) -> status=200 ok=1`), auth mode
+  fetch succeeded (`Fetched auth mode 1`), and SRP reached Apple's genuine account verdict
+  (`OneiOSSignIn: GSA srp: ec=-20209(1) sub=0(1) reprov=0 retry=0`, Settings displayed "Apple Account Locked" instead of
+  "Verification Failed -- An unknown error occurred.").
 - **The iCloud token exchange (`OneiOSICloudSignIn.mm`).** After the code, AppleAccount trades the sign-in token for an
   iCloud one at `setup.icloud.com/setup/signin/v2/login`. In the same session that request got HTTP 400, twice, and
   Settings showed "could not communicate with the server": it described the iPhone although the token belongs to the
