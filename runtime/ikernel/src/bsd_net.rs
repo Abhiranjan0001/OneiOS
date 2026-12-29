@@ -22,6 +22,7 @@ use crate::{bsd_if, kevent, lock, path, shm, vm};
 
 mod delegation;
 pub(crate) mod netagent;
+pub(crate) mod netsrc;
 pub(crate) mod policy_session;
 mod socket_attrs;
 mod unix_peer;
@@ -86,7 +87,7 @@ const LINUX_IPV6_TCLASS: c_int = 67;
 const FD_RECV_PKTINFO: u8 = 1 << 0;
 const FD_RECV_IF: u8 = 1 << 1;
 const FD_RECV_DSTADDR: u8 = 1 << 2;
-const INERT_BITS: c_int = 1024;
+const INERT_BITS: c_int = FD_CACHE_BITS;
 const FD_CACHE_BITS: c_int = 4096;
 const UDP_DEFAULT_BUF_BYTES: c_int = 1024 * 1024;
 const DNS_TIMEOUT_MS: u64 = 1200;
@@ -178,7 +179,11 @@ fn is_inert_ctl(fd: c_int) -> bool {
 
 pub(crate) fn control_send(fd: c_int, vectors: &[iovec]) -> Option<Sys> {
     if is_inert_ctl(fd) {
-        netagent::send_vectors(fd, vectors)
+        if netsrc::is_fd(fd) {
+            Some(netsrc::send_vectors(fd, vectors))
+        } else {
+            netagent::send_vectors(fd, vectors)
+        }
     } else {
         None
     }
@@ -630,7 +635,7 @@ fn loopback(ss: &sockaddr_storage) -> bool {
 }
 
 pub fn net_route_fd(fd: c_int) -> bool {
-    if !HAS_ROUTES.load(Ordering::SeqCst) {
+    if !HAS_ROUTES.load(Ordering::SeqCst) || is_inert_ctl(fd) {
         return false;
     }
     unsafe {
@@ -1021,7 +1026,7 @@ pub fn necp_to_fileport(fd: c_int, key: u64) -> bool {
 }
 
 pub fn necp_from_fileport(key: u64, fd: c_int) {
-    if netagent::is_fd(fd) {
+    if netagent::is_fd(fd) || netsrc::is_fd(fd) {
         set_inert_ctl(fd, true);
     }
     if !G_HAS_NECP.load(Ordering::SeqCst) {
@@ -2124,6 +2129,11 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                         *out = Sys::fail(d::EFAULT_);
                     } else if ctl[1] != 32 {
                         *out = Sys::fail(e);
+                    } else if len >= 8
+                        && u32::from_ne_bytes(ctl[4..8].try_into().unwrap()) == netsrc::CONTROL_ID
+                        && !is_bind
+                    {
+                        *out = netsrc::connect_control(fd, &ctl[..len]);
                     } else if len >= 8
                         && u32::from_ne_bytes(ctl[4..8].try_into().unwrap()) == utun::CONTROL_ID
                         && is_bind
@@ -3385,7 +3395,7 @@ fn socket_message_inner(fd: c_int, addr: u64, flags: c_int, receive: bool, h: &m
             return Sys::fail(d::EFAULT_);
         }
         for received_fd in rights {
-            set_inert_ctl(received_fd, netagent::is_fd(received_fd));
+            set_inert_ctl(received_fd, netagent::is_fd(received_fd) || netsrc::is_fd(received_fd));
             clear_fd_type_cache(received_fd);
             clear_fd_net_opts(received_fd);
             crate::fsevents::fd_received(received_fd);
@@ -7405,6 +7415,46 @@ mod tests {
             test(page.cast());
             munmap(page, vm::kPage as usize);
         }
+    }
+
+    #[test]
+    fn netsrc_libinfo_query_queues_the_selected_source() {
+        use crate::bsd::bsd;
+        use crate::trap::Ctx;
+        use std::os::fd::FromRawFd;
+
+        with_guest_page(|page| unsafe {
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let sock = open_socket(32, SOCK_DGRAM, 2);
+            assert_eq!(sock.err, 0);
+            let fd = sock.v0;
+            let _socket = std::os::fd::OwnedFd::from_raw_fd(fd as c_int);
+            let p = page as u64;
+            assert!(write_guest(p + 4, b"com.apple.netsrc\0"));
+            assert_eq!(bsd(&mut ctx, B_ioctl, &[fd, 0xc0644e03, p]), Sys::ok(0));
+            let id = read_guest::<u32>(p).unwrap();
+            assert!(write_guest(p, &[32u8, 32, 2, 0]));
+            assert!(write_guest(p + 4, &id));
+            assert!(write_guest(p + 8, &[0u8; 24]));
+            let mut out = Sys::default();
+            assert!(net_call(B_connect, &[fd, p, 32], &mut out));
+            assert_eq!(out, Sys::ok(0));
+
+            // libinfo uses send/recv on the connected control socket for each candidate.
+            let mut req = [0u8; 36];
+            req[0] = 2;
+            req[8..10].copy_from_slice(&[16, 2]);
+            req[12..16].copy_from_slice(&[127, 0, 0, 1]);
+            assert!(write_guest(p, &req));
+            assert!(net_call(B_sendto, &[fd, p, 36, 0, 0, 0], &mut out));
+            assert_eq!(out, Sys::ok(36));
+            assert!(net_call(B_recvfrom, &[fd, p, 64, 0x80, 0, 0], &mut out));
+            assert_eq!(out, Sys::ok(56));
+            let rep = read_guest::<[u8; 56]>(p).unwrap();
+            assert_eq!(&rep[..8], &[16, 2, 0, 0, 127, 0, 0, 1]);
+            assert_eq!(&rep[40..], &[0x60, 0, 0, 0, 4, 0, 35, 0, 4, 0, 35, 0, 1, 0, 0, 0]);
+            net_fd_closed(fd as c_int);
+        });
     }
 
     #[test]

@@ -1833,6 +1833,57 @@ fn route_answer(ip: std::net::IpAddr, scope: u32, ifaces: &NetInterfaces) -> Opt
     Some(RouteAnswer { index, prefix, destination, source, gateway, name, iftype })
 }
 
+/// Source, Darwin interface and directness for libinfo's destination comparison.
+/// Reuse one physical snapshot for a burst of address comparisons. Guest tunnel
+/// routes are looked up on every request, including scoped requests.
+pub(crate) fn netsrc_source(ip: std::net::IpAddr, scope: u32) -> Option<(std::net::IpAddr, u32, bool)> {
+    use std::cell::RefCell;
+    use std::net::{IpAddr, Ipv6Addr, UdpSocket};
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static SNAPSHOT: RefCell<Option<(Instant, NetInterfaces)>> = const { RefCell::new(None) };
+    }
+    if ip.is_loopback() {
+        let route = route_answer(ip, scope, &NetInterfaces::default())?;
+        return Some((route.source, route.index, true));
+    }
+    SNAPSHOT.with(|slot| {
+        let mut snapshot = slot.borrow_mut();
+        if snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(20)) {
+            *snapshot = Some((Instant::now(), interface_snapshot(true)));
+        }
+        let (_, ifaces) = snapshot.as_ref()?;
+        if let Some(route) = route_answer(ip, scope, ifaces) {
+            let direct = route.iftype == IFT_ETHER && route.gateway.is_none() && route.prefix != 0;
+            return Some((route.source, route.index, direct));
+        }
+        let IpAddr::V6(v6) = ip else { return None };
+        if v6.is_unicast_link_local() {
+            let (addr, _) = match scope {
+                IFINDEX_AWDL => ifaces.awdl?.ipv6_ll?,
+                IFINDEX_WIFI => ifaces.wifi.wifi_link_local()?,
+                _ => return None,
+            };
+            return Some((IpAddr::from(addr), scope, true));
+        }
+        // The guest route table doesn't publish an IPv6 default. Ask Linux
+        // which source it would use without sending a packet. Only accept an
+        // address actually exposed on the requested guest interface.
+        if !matches!(scope, 0 | IFINDEX_WIFI)
+            || ifaces.wifi_unicast.is_empty()
+            || crate::bsd_net::utun::lookup_guest_route(ip, scope).is_some()
+        {
+            return None;
+        }
+        let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+        socket.connect((v6, 443)).ok()?;
+        let IpAddr::V6(source) = socket.local_addr().ok()?.ip() else { return None };
+        let (_, mask) = ifaces.wifi_unicast.iter().find(|(address, _)| *address == source.octets())?;
+        let direct = (u128::from(source) ^ u128::from(v6)) & u128::from_be_bytes(*mask) == 0;
+        Some((IpAddr::V6(source), IFINDEX_WIFI, direct))
+    })
+}
+
 fn route_sockaddr(ip: std::net::IpAddr) -> Vec<u8> {
     match ip {
         std::net::IpAddr::V4(ip) => {
