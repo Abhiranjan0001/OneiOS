@@ -2680,6 +2680,9 @@ plug-ins occupy `kernel/` and `lib/guest/`; 24A446 occupies their `24A446/` subd
 not skip the package checks. The stricter local SAPD preflight rejects incomplete kits; see
 [the SAPD build notes](sapd.md) for which files are checked.
 
+For an Android-only update, `oneios-tool release VERSION --skip-tests --apk-only --no-kit` publishes the
+APK and checksum while keeping the previous runtime release marked latest on GitHub.
+
 `oneios-tool release VERSION --skip-tests [--build-only]` builds the release on the build machine and runs
 package and signing checks. It accepts only the full `com.akshaynexus.oneios` package and writes
 `OneiOS-<app-version>-debug.apk` with its SHA-256 checksum. The old manager and probe IDs fail validation.

@@ -133,6 +133,9 @@ for the optional guest seed. Omit `--build-only` to
 [publish from a build machine](../../docs/releases.md#releasing-from-a-build-machine).
 The terminal shows live per-lane progress. Each lane also writes a log.
 
+Use `oneios-tool release VERSION --skip-tests --apk-only --no-kit` to publish just the Android app
+and checksum. Publishing the draft preserves the latest runtime release for existing clients.
+
 ### Preview release notes
 
 `oneios-tool release-notes` prints Markdown to stdout without building or publishing. The first command

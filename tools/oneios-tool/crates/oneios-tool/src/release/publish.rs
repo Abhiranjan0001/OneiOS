@@ -81,8 +81,15 @@ fn draft(lane: &mut Lane, tag: &str, title: &str, notes: &Path, assets: &Assets,
     verify_remote(lane, tag, assets)
 }
 
-fn promote(lane: &mut Lane, tag: &str, assets: &Assets) -> Result<(), String> {
-    let mut edit = lane.exec("gh", &["release", "edit", tag, "--repo", REPO, "--draft=false"]);
+fn promotion_args<'a>(tag: &'a str, flags: &[&'a str]) -> Vec<&'a str> {
+    // GitHub decides which release is latest at publication, even if the draft set --latest=false.
+    let mut args = vec!["release", "edit", tag, "--repo", REPO, "--draft=false"];
+    args.extend_from_slice(flags);
+    args
+}
+
+fn promote(lane: &mut Lane, tag: &str, assets: &Assets, flags: &[&str]) -> Result<(), String> {
+    let mut edit = lane.exec("gh", &promotion_args(tag, flags));
     lane.run(&mut edit)?;
     verify_remote(lane, tag, assets)?;
     let remote_ref = format!("refs/tags/{tag}");
@@ -214,9 +221,9 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
     }
 
     lane.phase("Publishing verified releases");
-    promote(lane, &tag, &assets)?;
+    promote(lane, &tag, &assets, &flags)?;
     if !kit.is_empty() {
-        promote(lane, &kit_tag, &kit)?;
+        promote(lane, &kit_tag, &kit, &["--prerelease"])?;
     }
     Ok(())
 }
@@ -224,6 +231,18 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_publication_keeps_the_latest_runtime_for_apk_only_releases() {
+        let apk = promotion_args("v0.1.126", &["--latest=false"]);
+        assert!(apk.ends_with(&["--draft=false", "--latest=false"]));
+        assert!(promotion_args("v0.1.125", &[]).ends_with(&["--draft=false"]));
+        assert!(promotion_args("v0.1.127-rc", &["--prerelease", "--latest=false"]).ends_with(&[
+            "--draft=false",
+            "--prerelease",
+            "--latest=false"
+        ]));
+    }
 
     #[test]
     fn local_checks_require_the_paired_digest_and_filename() -> Result<(), std::io::Error> {

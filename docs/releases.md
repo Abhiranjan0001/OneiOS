@@ -2230,8 +2230,9 @@ is there: the Metal bridge's build runs `cargo +1.98.0`, which only rustup's pro
 `/usr/bin/cargo` came first (v0.1.24's first run: "error: no such command: `+1.98.0`" in the runtime lane).
 
 Options:
-- `--runtime-only` and `--apk-only` are CI's "runtime only" and "apk only"; an APK-only release is not marked
-  latest.
+- Use `--apk-only --no-kit` for just the Android app and its checksum. The CLI passes `--latest=false`
+  when creating **and publishing** the draft so `releases/latest` keeps serving the runtime.
+  Use `--runtime-only` to omit the APK.
 - `--skip-tests` skips the host tests lane and Gradle unit tests. Package contents and APK signing checks still run.
 - By default the runtime lane builds the hosted Metal plug-in on `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`,
   `NativeAdrenoMetal.runtime = nativemetal`, zero `metal2vulkan`/Turnip linkage; see
