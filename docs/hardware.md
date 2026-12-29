@@ -6403,6 +6403,14 @@ header after the delimiter when the next sample lacks a header.
 The `galaxy-s25-ultra` profile selects `decoder-av1-seq=1` before either engine starts.
 Explicit settings win. No image change is needed.
 
+### Native iKernel VP9/AV1 WebM and `vtpv` capability alignment (2026-12-30)
+
+`runtime/ikernel/src/codec.rs` now accepts WebM `vp09` (no `vpcC` atom), `vpcC` v0 (8-byte), WebM `av01`
+(no `av1C` atom), and in-band `avc3` streams in `decodable_format` / `accept_format` / `handle_dsta`,
+includes `VTDecoderCapabilities` in `handle_decs` and `,ver = 6` + `VTIsHDRAllowedOnDevice` in `handle_dcap`,
+and logs refused `dsta` opens via `ikernel: codec: decode refused (...)`. Host `ikernel` `codec::` unit tests
+passed; phone verification pending.
+
 From `runtime/`, `cargo test --locked -p xnuhost --lib s25_ultra_av1` checks the profile and
 rollback. `cargo test --locked -p oneencoder` checks the helper input and restart order.
 In a separate host replay, FFmpeg matched all 144 frame comparisons to the clean AV1 clips.
