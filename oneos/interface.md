@@ -395,8 +395,11 @@ root-owned iOS installation, its APFS disk, matching runtime tools and GPU host.
 The switch requires `phone ikernel update-v54 --local STAGE --check` to confirm
 `24B156` or `24C69`, then checks the loader with
 `phone ikernel prepare-v54 --local STAGE --check`. It reports `format ikernel-ios`
-with the installed version. A real switch may refresh storage or guest files
-before repeating preflight. First installation still requires a complete image.
+with the installed version. A real switch may refresh storage, guest files or
+Android SELinux labels before repeating preflight. Only the switch's initial
+check (`ONEIOS_NATIVE_PREPARED=0`) asks for pending label work. A failed label
+pass cannot block the second preflight or change the app's repair result.
+First installation still requires a complete image.
 Host-tested with both builds. Phone takeover and return remain unverified.
 
 - **Automatic takeover mode:** `engine=ikernel` automatically drives the panel via DRM takeover at its native mode

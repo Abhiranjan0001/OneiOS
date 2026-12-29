@@ -1385,7 +1385,13 @@ cat > "$stage/runtime/bin/oneios-tool" <<'CHECK_V54'
 [ "$*" = "phone ikernel $3 --local $ONEIOS_TEST_ROOT/data/local/tmp/oneios --check" ] || exit 3
 echo 'WARNING: linker: diagnostic from linker64' >&2
 case "$3" in
-    update-v54|prepare-v54) cat "$ONEIOS_TEST_ROOT/$3" && [ ! -e "$ONEIOS_TEST_ROOT/$3-fail" ] ;;
+    prepare-v54)
+        if [ -e "$ONEIOS_TEST_ROOT/pending-labels" ] && [ "${ONEIOS_NATIVE_PREPARED:-}" = 0 ]; then
+            echo 'iKernel root needs preparation before takeover (refresh Android labels)'
+        else
+            cat "$ONEIOS_TEST_ROOT/$3" && [ ! -e "$ONEIOS_TEST_ROOT/$3-fail" ]
+        fi ;;
+    update-v54) cat "$ONEIOS_TEST_ROOT/$3" && [ ! -e "$ONEIOS_TEST_ROOT/$3-fail" ] ;;
     *) exit 3 ;;
 esac
 CHECK_V54
@@ -1418,6 +1424,12 @@ ios_refuses 'default iKernel root'
 printf 'ikernel-os=macos\n' > "$stage/config/xnuhost.conf"
 ios_refuses 'select iOS or prepare the macOS root'
 printf 'engine=ikernel\nikernel-root=/data/ikernel-root\n' > "$stage/config/xnuhost.conf"
+touch "$FIXTURE/pending-labels"
+OUTPUT=$(ios_stage --check) || fail "$OUTPUT"
+contains 'before takeover (refresh Android labels)'
+OUTPUT=$(ONEIOS_NATIVE_PREPARED=1 ios_stage --check) || fail "$OUTPUT"
+contains 'image 27.3 24C69 format ikernel-ios'
+rm "$FIXTURE/pending-labels"
 for status in 'V54 guest update' 'refresh iOS storage'; do
     echo "iKernel root needs preparation before takeover ($status)" > "$FIXTURE/prepare-v54"
     OUTPUT=$(ios_stage --check) || fail "$OUTPUT"

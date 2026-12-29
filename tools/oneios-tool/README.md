@@ -2987,6 +2987,15 @@ internal `--local STAGE` form runs on the phone without adb. It never replaces a
 nonempty root or prepares a custom path. Allow 24 GiB free and internet access if the
 signed device tree is absent from the image build cache. See [first switch](../../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
 
+On Android, `prepare-v54` lets the system cache a digest of the SELinux rules for the
+verified default root. Android can then [skip the guest tree at boot](../../docs/building.md#android-boot-after-ikernel-installation).
+After updating the runtime, switch once or run `prepare-v54` with iOS stopped.
+The host CLI streams preparation output as the phone checks pending roots.
+Fresh installs, guest updates, firmware staging and selection also cover verified
+V54 copies in private slots. The first pass can take several minutes. Each root
+gets one automatic retry on failure. Use `--repair` to retry before the next
+guest or Android update. `--check` remains read-only.
+
 With iOS stopped, `oneios-tool phone --serial SERIAL ikernel prepare-v54 --repair`
 can restore missing `/sbin/launchd` or the OS cryptex from the matching verified
 `24C69` or `24B156` system image in a standard default installation. If the entire

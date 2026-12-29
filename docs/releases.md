@@ -1546,7 +1546,10 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   self-hosted ARC scale set (`vars.ONEIOS_LINUX_IOS_RUNNER`, `ONEIOS_ARC_CAPACITY`, default `8`) so neither pool sits
   idle while the other builds a backlog (owner `reims` uses ARC for instant 30s `xcode-27` -> Linux `clang-23`/`ld64`
   fallback; `ONEIOS_PREFER_ARC=true` routes all owner pools except Docker-requiring `gunyah-host` to ARC; external/fork
-  PRs always stay 100% on `ubuntu-24.04`). For a pull
+  PRs always stay 100% on `ubuntu-24.04`). If the ARC scale set appears unresponsive (queued ARC jobs waiting at least
+  `ARC_STALE_QUEUE_SECONDS`, default `300`, with zero running ARC jobs, or recent ARC jobs cancelled unstarted after
+  waiting that long with no newer ARC pickup within `ARC_COOLDOWN_SECONDS`, default `1800`), all Linux jobs including
+  `reims` fall back to `ubuntu-24.04` until ARC picks up jobs again or the cooldown elapses. For a pull
   request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
   changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be

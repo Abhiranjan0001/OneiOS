@@ -11,6 +11,7 @@
 #   oneios_switch.sh            the session (preflight, stop, start xnuhost)
 #   oneios_switch.sh --check    the preflight only; changes nothing
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
+# Pending Android label checks get one attempt before the switch repeats preflight.
 # --check only validates an installed root or the inputs for that preparation.
 # An installed 24B156 or 24C69 iKernel root can run after hosted image removal.
 # macOS roots under /data are checked inside the stage that replaces /data at takeover.
@@ -963,7 +964,10 @@ native_v54_status() { # <command> <step>
     native_tool="$STAGE/runtime/bin/oneios-tool"
     [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
         refuse "iKernel needs the matching runtime's bin/oneios-tool"
-    native_result=$("$native_tool" phone ikernel "$1" --local "$STAGE" --check </dev/null 2>&1) ||
+    # Only the switch's first preflight (0) asks about optional label work.
+    # The post-preparation check (1) must still verify the guest after a failed attempt.
+    native_result=$(ONEIOS_NATIVE_PREPARED=${ONEIOS_NATIVE_PREPARED:-0} \
+        "$native_tool" phone ikernel "$1" --local "$STAGE" --check </dev/null 2>&1) ||
         native_root_failure "$?" "$2"
     native_result=$(printf '%s\n' "$native_result" | awk '
         !/^WARNING: linker: / { count++; result = $0 }
@@ -1079,6 +1083,7 @@ native_root_check() {
                 # Only refreshes reached after the installed root's loader check.
                 case "$native_result" in
                     'iKernel root needs preparation before takeover (V54 guest update)'|\
+                    'iKernel root needs preparation before takeover (refresh Android labels)'|\
                     'iKernel root needs preparation before takeover (refresh iOS storage)') ;;
                     *) refuse "without a hosted image, iKernel requires an existing, verified iOS root" ;;
                 esac
@@ -1090,7 +1095,7 @@ native_root_check() {
             # Stream preparation progress to switch.log. Collect stderr for
             # the same single-line refusal as --check and retain it in full.
             {
-                native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
+                native_result=$(ONEIOS_NATIVE_PREPARED=0 "$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
                 native_status=$?
             } 3>&1
             [ -z "$native_result" ] || printf '%s\n' "$native_result" >&2
