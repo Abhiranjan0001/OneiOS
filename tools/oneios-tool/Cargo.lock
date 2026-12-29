@@ -81,8 +81,8 @@ dependencies = [
 
 [[package]]
 name = "akcode-progress"
-version = "0.2.0"
-source = "git+https://github.com/akshaynexus/akcode-progress#0e674783c2d2c00e35fc7cb063b237ce7fd646ef"
+version = "0.3.2"
+source = "git+https://github.com/akshaynexus/akcode-progress#5385d54e9c0c254259044b744e0156fbebd73038"
 
 [[package]]
 name = "android_system_properties"

@@ -3,7 +3,7 @@
 //!
 //! Wraps [`akcode_progress`] with environment auto-detection and dual visibility:
 //! - **Human UI (AK Code & OSC 9;4 terminals):** drives `akcode_progress::Progress` via
-//!   loopback HTTP (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL`) and/or OSC 9;4 on
+//!   HTTP to AK Code's verified listener (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL`) or OSC 9;4 on
 //!   interactive terminals, with RAII cleanup on `Drop` so interrupted or failed runs
 //!   never leave stuck bars.
 //! - **Coding agents (non-TTY stderr or `T3CODE_THREAD_ID` set):** emits throttled,

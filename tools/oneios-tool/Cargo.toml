@@ -22,7 +22,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 libc = "0.2"
-akcode-progress = { git = "https://github.com/akshaynexus/akcode-progress" }
+akcode-progress = { version = "0.3.2", git = "https://github.com/akshaynexus/akcode-progress" }
 # A pure Rust zstd decoder: the phone's `sapd kit-fetch` unpacks the kit's .tar.zst with it, so it needs no `zstd`
 # program on the phone (the tool has no zstd library of its own; the host paths still use the program).
 ruzstd = "0.8"

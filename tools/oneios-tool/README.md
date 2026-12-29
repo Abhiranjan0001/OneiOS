@@ -66,9 +66,12 @@ Long-running build, release, fetch, GSI, image, fwprep, and phone commands also 
 and ETA through `akcode-progress` (`oneios-common/src/progress.rs`):
 - In AK Code (`T3CODE_PROGRESS_URL` / `AKCODE_PROGRESS_URL` / `T3CODE_THREAD_ID`) and interactive OSC 9;4
   terminals, every pipeline, task, and parallel orchestrator (`build all`, `release`) streams `akcode-progress`
-  v0.2 `BuildReporter` / `LaneHandle` updates via loopback HTTP and/or OSC 9;4 (per-stage or parallel-lane
+  v0.3.2 `BuildReporter` / `LaneHandle` updates via HTTP or OSC 9;4 (per-stage or parallel-lane
   progress, EWMA ETAs, child PIDs, and live process-tree CPU/RAM/Disk I/O telemetry) with RAII cleanup on
   drop or failure.
+- For a local AK Code server bound to a specific network interface, keep the thread's environment intact.
+  The reporter verifies that the local listener matches `T3CODE_HOST`, `T3CODE_PORT` and the progress URL
+  before sending the session token. Loopback listeners continue to work without a host override.
 - When `stderr` is non-interactive or `T3CODE_THREAD_ID` is set, throttled plain-text single-line milestones
   go to `stderr` only on stage transitions, every >=10% step or >=15s elapsed, and on done/error
   (`[oneios progress] 42% | Stage 2/4: ... | ... | ETA ...`), keeping `stdout` clean and forwarding child
