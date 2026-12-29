@@ -1547,6 +1547,38 @@ runtime and open, background and reopen Settings. Check for `bt: sk init ok` and
 Verify Bluetooth discovery, no repeating `guest-cmds 25` disconnects, no Preferences
 `WatchdogEvent: process-exit` and a working return to One UI.
 
+### Native BLE duplicate-filter bypass in `APPLE_VIRTUAL` mode
+
+In `ikernel` sessions, `bluetoothd` sees `kern.hv_vmm_present -> 1` and selects the
+`APPLE_VIRTUAL` profile (`chipset 6000`) with an empty vendor-specific command table.
+Hardware scan-filter offload calls (`addScanFilterByUUID` for `0xFE25`/`0xFEAA`,
+`Failed to add rule`, `ADV Buffers: NO (0 buffers)`) return unsupported locally inside
+`bluetoothd` without sending HCI VSCs, and `bluetoothd` falls back to unfiltered passive
+LE scanning with software filtering.
+
+Because `APPLE_VIRTUAL` has no Broadcom VSCs, `bluetoothd` never sends `0xfce2` sub-op
+`0x1e` (`_BCM_OlympicAdvDuplicateFilterBypassConfig`) or per-RPA duplicate-cache eviction
+VSCs, so `HciShim::dup_bypass` stayed false and `LE Set [Extended] Scan Enable`
+(`0x200c`/`0x2042`) always forwarded `Filter_Duplicates = 1` to WCN785x. Strict
+Bluetooth 5.x controllers deduplicate strictly by `(BD_ADDR, AdvEventType)` without
+checking AD payload changes: once a nearby Apple device's `NearbyInfo`/`AirPlayTarget`
+beacon was cached on an RPA, subsequent Continuity AirDrop (`0x05`) wake beacons on that
+same RPA were dropped by the controller, causing `sharingd` to drop `AirDrop Bonjour Server`
+with `Lost BLE device`, and Find My (`0x004C` type `0x12`) updates were similarly suppressed.
+
+`runtime/ikernel/src/bt.rs` now clears `Filter_Duplicates` on `0x200c`/`0x2042` scan-enable
+commands whenever `vsc_empty` (BTVC/VM mode) or legacy `dup_bypass` is active, letting
+`bluetoothd` handle payload-aware deduplication in software. Both `runtime/ikernel/src/bt.rs`
+(`SkShared::push_rx`) and `runtime/xnuhost/src/ikernel_host/bt_link.rs` (`push_rx_bounded`)
+also drop LE advertising reports (`0x3e` subevents `0x02`/`0x0b`/`0x0d`) first when their
+512-frame RX queues fill so advertising bursts cannot evict HCI command completions,
+connection events, or ACL frames.
+
+Host-tested only (`bt` and `bt_link` unit tests), not yet booted on the phone. Stage updated
+`ikernel` and `xnuhost`, verify `bluetoothd` receives continuous AirDrop (`0x05`) and Find My
+(`0x12`) advertisements across scan restarts without `Lost BLE device`, and verify AirDrop
+discovery under Contacts Only and Everyone alongside `awdl0`.
+
 ### The phone [F]
 
 - Controller: Qualcomm WCN785x, SoC name `hamilton`; DT node `bt_kiwi`, `compatible = "qcom,kiwi"` with reset and
@@ -6403,13 +6435,16 @@ header after the delimiter when the next sample lacks a header.
 The `galaxy-s25-ultra` profile selects `decoder-av1-seq=1` before either engine starts.
 Explicit settings win. No image change is needed.
 
-### Native iKernel VP9/AV1 WebM and `vtpv` capability alignment (2026-12-30)
+### Native iKernel VP9/AV1 WebM, odd display dimensions, and `vtpv` capability alignment (2026-12-30)
 
-`runtime/ikernel/src/codec.rs` now accepts WebM `vp09` (no `vpcC` atom), `vpcC` v0 (8-byte), WebM `av01`
+`runtime/ikernel/src/codec.rs` accepts WebM `vp09` (no `vpcC` atom), `vpcC` v0 (8-byte), WebM `av01`
 (no `av1C` atom), and in-band `avc3` streams in `decodable_format` / `accept_format` / `handle_dsta`,
 includes `VTDecoderCapabilities` in `handle_decs` and `,ver = 6` + `VTIsHDRAllowedOnDevice` in `handle_dcap`,
-and logs refused `dsta` opens via `ikernel: codec: decode refused (...)`. Host `ikernel` `codec::` unit tests
-passed; phone verification pending.
+and logs refused `dsta` opens via `ikernel: codec: decode refused (...)`. `handle_dsta` also accepts odd
+display dimensions within `96..=4096` (e.g. Find My `hvc1 1125x1100` at 3x scale), aligning the host
+MediaCodec open up to even coded dimensions (`(dim + 1) & !1`, e.g. `1126x1100`) while preserving the
+requested display dimensions in `Dpba` and `Session` and copying full `ceil(width / 2) * 2` NV12 chroma
+rows in `copy_nv12_to_surface`. Verified by host `ikernel` `codec::` unit tests; not booted on phone yet.
 
 From `runtime/`, `cargo test --locked -p xnuhost --lib s25_ultra_av1` checks the profile and
 rollback. `cargo test --locked -p oneencoder` checks the helper input and restart order.
