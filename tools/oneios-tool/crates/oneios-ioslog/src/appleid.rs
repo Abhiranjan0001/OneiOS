@@ -39,7 +39,7 @@ use crate::How;
 mod tests;
 
 /// The programs of the Apple ID chain (iOS's process names; the kernel's lines cut them at 16 bytes).
-const ACCOUNT_PROGRAMS: &[&str] = &[
+pub const ACCOUNT_PROGRAMS: &[&str] = &[
     "akd",
     "adid",
     "accountsd",

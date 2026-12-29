@@ -412,6 +412,12 @@ pub enum Command {
         /// Use the matching local dyld_shared_cache_arm64e and its siblings to recover missing strings
         #[arg(long, requires = "native", value_name = "MAIN")]
         dyld_cache: Option<std::path::PathBuf>,
+        /// Export native Apple Account logs and the sign-in report only
+        #[arg(long, requires = "native")]
+        apple_account: bool,
+        /// Earliest UTC timestamp to include in the Apple Account export
+        #[arg(long, requires = "apple_account", value_name = "UTC")]
+        since: Option<String>,
     },
     /// stdin to OUT with zero runs as holes (no phone needed)
     SparseWrite {
@@ -1036,6 +1042,11 @@ pub fn main(cli: Cli) -> i32 {
                 (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
             })
         }
+        Command::PullLog { out_dir, native: true, apple_account: true, since, stopped, keep, dyld_cache, .. } => {
+            Adb::connect(serial).and_then(|adb| {
+                pulllog::pull_apple_account(&adb, &out_dir, since.as_deref(), stopped, keep, dyld_cache.as_deref())
+            })
+        }
         Command::PullLog { out_dir, native: true, stopped, keep, dyld_cache, .. } => {
             pulllog::pull_native(serial, std::path::Path::new(&out_dir), keep, dyld_cache.as_deref(), stopped)
         }
@@ -1293,7 +1304,7 @@ mod cli_tests {
 
         let pull_live = TestPhoneCli::try_parse_from(["phone", "pull-log", "out/live", "--live", "--keep"]).unwrap();
         match pull_live.cli.command {
-            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache, stopped } => {
+            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache, stopped, .. } => {
                 assert!(!stopped);
                 assert_eq!(out_dir, "out/live");
                 assert!(!native && dyld_cache.is_none());

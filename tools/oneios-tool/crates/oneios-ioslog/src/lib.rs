@@ -434,7 +434,7 @@ fn cmd_boots(from: From) -> Result<()> {
 }
 
 /// `--since` / `--until`: RFC 3339, or date and time with a space, taken as UTC. Nanoseconds since 1970.
-fn parse_time(text: &str) -> Result<f64> {
+pub fn parse_time(text: &str) -> Result<f64> {
     if let Ok(t) = DateTime::parse_from_rfc3339(text) {
         return Ok(t.with_timezone(&Utc).timestamp_nanos_opt().unwrap_or(0) as f64);
     }
