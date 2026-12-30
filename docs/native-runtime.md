@@ -1395,10 +1395,16 @@ guest PID, sampled filter, last identifier and flags in `xnuhost.log` as
 the most common sampled filter. This diagnostic does not establish that a
 high rate is erroneous.
 
-## IPv4-mapped Network.framework streams
+## IPv4-mapped Network.framework connections
 
-NECP stream assignment accepts IPv4 addresses returned on dual-stack IPv6
-sockets. Both endpoints are normalized to IPv4 before checking the selected
-interface and publishing the flow. Native IPv6 addresses remain outside this
-IPv4 flow representation. The host regression test connects an IPv6 socket to
-an IPv4 loopback listener and verifies the assigned tuple.
+Network.framework can set `SO_NECP_CLIENTUUID` before `connectx` on both
+IPv4 and IPv6 TCP and UDP sockets. The registration records socket ownership.
+Assignment still requires a connected socket. iKernel normalizes IPv4-mapped
+endpoints before checking the selected interface and publishing the flow.
+Native IPv6 addresses remain outside this IPv4 flow representation.
+
+Run `bash runtime/ikernel/test-host.sh necp_` on Linux. The dual-stack tests
+register the socket, connect to an IPv4 loopback peer and read back the
+assigned endpoints. Before the fix, registration failed with Darwin error 42.
+The tests also cover refused connections, recycled descriptors, fileports
+and pending updates after a short read.
