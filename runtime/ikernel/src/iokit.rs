@@ -452,10 +452,12 @@ fn prepare_registry() {
             }
         }
     }
-    // Older V54AP registries carry a 270 degree camera rotation. Force MobileGestalt to
-    // refresh once after sanitize_camera_orientation strips it from the in-memory tree.
-    const NEEDLE: &[u8] = b"front-cam-rotation-isp";
-    if !buf.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+    // Older V54AP registries carry a 270 degree camera rotation and advertise 4-mic
+    // spatial audio capture that is disabled in V54/AVCaptureSession.plist because
+    // /dev/idroid-mic-pcm is a single 48 kHz input. Force MobileGestalt to refresh
+    // once after sanitize_camera_orientation / sanitize_audio_capture strip them.
+    const NEEDLES: &[&[u8]] = &[b"front-cam-rotation-isp", b"supports-spatial-audio-capture"];
+    if !NEEDLES.iter().any(|needle| buf.windows(needle.len()).any(|w| w == *needle)) {
         return;
     }
     let mut cache_hp = [0u8; path::kMax];
@@ -468,7 +470,7 @@ fn prepare_registry() {
     );
     // SAFETY: NUL-terminated host path inside the guest root.
     if unsafe { libc::unlink(cache_hp.as_ptr().cast()) } == 0 {
-        logf!("ikernel: camera: cleared MobileGestalt cache for stripped /product/front-cam-rotation-isp");
+        logf!("ikernel: audio/camera: cleared MobileGestalt cache for stripped /product capture keys");
     }
 }
 
@@ -2220,6 +2222,28 @@ fn sanitize_camera_orientation() {
     }
 }
 
+// V54AP DeviceTrees set `/product/supports-spatial-audio-capture` for the 4-mic iPhone array,
+// making MobileGestalt report `DeviceSupportsSpatialAudioCapture = YES`. `oneios-fwprep`
+// disables `cinematicAudioCaptureSupported` in `V54/AVCaptureSession.plist` because
+// `/dev/idroid-mic-pcm` carries a single 48 kHz input duplicated to stereo and the 4-mic
+// BNNS Audio Remix graph crashes `cameracaptured`. Leaving `/product/supports-spatial-audio-capture`
+// set makes Voice Memos enter `CaptureSessionRecorder` and immediately fail with
+// `CaptureSessionRecorderError Code=5` (`multichannelAudioModeNotSupported`) when
+// `-[AVCaptureDeviceInput isMultichannelAudioModeSupported:FirstOrderAmbisonics]` returns NO.
+// Strip it at load time so MobileGestalt stays consistent with `V54/AVCaptureSession.plist`
+// (does not affect Spatial Audio / Dolby Atmos playback on speakers or AirPods).
+fn sanitize_audio_capture() {
+    let mut stripped = 0usize;
+    for n in building_nodes().iter_mut() {
+        if n.name == b"product" && del_prop(&mut n.props, b"supports-spatial-audio-capture") {
+            stripped += 1;
+        }
+    }
+    if stripped != 0 {
+        ilog!(kLoad, "audio: stripped /product/supports-spatial-audio-capture from %zu node(s)", stripped);
+    }
+}
+
 fn load() {
     load_registry_once(build_registry);
 }
@@ -2337,6 +2361,7 @@ fn build_registry() {
     }
     sanitize_display_services(identity::get().machine().to_bytes());
     sanitize_camera_orientation();
+    sanitize_audio_capture();
     sync_display_timing();
     prune_unbacked_display_subsystems();
     if identity::mac() {
@@ -7464,6 +7489,35 @@ fn num_of(d: &Value, key: &[u8]) -> u64 {
     }
 }
 
+// Plane extended-pixel counts are non-negative 32-bit values; reject negative or out-of-range
+// numbers before narrowing so upper bits are never silently truncated.
+fn ext_pixels_of(d: &Value, key: &[u8], out: &mut u32) -> bool {
+    let Some(v) = d.get(key) else { return true };
+    if v.t != T::kNumber {
+        return true;
+    }
+    if v.is_float() {
+        let r = v.real();
+        if !r.is_finite() || r < 0.0 || r > i32::MAX as f64 {
+            return false;
+        }
+        *out = r as u32;
+        return true;
+    }
+    if v.num > i32::MAX as u64 {
+        return false;
+    }
+    *out = v.num as u32;
+    true
+}
+
+fn extended_pixels(d: &Value, plane: &mut iosurface::Plane) -> bool {
+    ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnLeft", &mut plane.ext_left)
+        && ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnRight", &mut plane.ext_right)
+        && ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnTop", &mut plane.ext_top)
+        && ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnBottom", &mut plane.ext_bottom)
+}
+
 fn surface_props(ser: &[u8], p: &mut iosurface::Props) -> bool {
     let mut d = Value::default();
     if !parse_matching(ser, &mut d) || d.t != T::kDict {
@@ -7491,19 +7545,22 @@ fn surface_props(ser: &[u8], p: &mut iosurface::Props) -> bool {
                 o.width = num_of(pl, b"IOSurfacePlaneWidth");
                 o.height = num_of(pl, b"IOSurfacePlaneHeight");
                 o.base = pl.get(b"IOSurfacePlaneBase").filter(|v| v.t == T::kNumber).map(Value::integer);
-                o.offset = pl
-                    .get(b"IOSurfacePlaneOffset")
-                    .filter(|v| v.t == T::kNumber)
-                    .map_or(o.base.unwrap_or(0), Value::integer);
+                if let Some(ov) = pl.get(b"IOSurfacePlaneOffset").filter(|v| v.t == T::kNumber) {
+                    o.offset = ov.integer();
+                    o.has_offset = true;
+                }
                 o.bytes_per_row = num_of(pl, b"IOSurfacePlaneBytesPerRow");
                 o.size = num_of(pl, b"IOSurfacePlaneSize");
                 o.bytes_per_element = num_of(pl, b"IOSurfacePlaneBytesPerElement") as u16;
                 o.element_width = num_of(pl, b"IOSurfacePlaneElementWidth") as u8;
                 o.element_height = num_of(pl, b"IOSurfacePlaneElementHeight") as u8;
+                if !extended_pixels(pl, o) {
+                    return false;
+                }
             }
         }
     }
-    true
+    p.plane_count != 0 || extended_pixels(&d, &mut p.planes[0])
 }
 
 fn nul_terminated(s: &[u8]) -> Vec<u8> {
@@ -10628,16 +10685,89 @@ mod tests {
         let mut explicit_zero = Value { t: T::kDict, ..Default::default() };
         set_prop(&mut explicit_zero, b"IOSurfacePlaneBase", make_num(0, 32));
         set_prop(&mut explicit_zero, b"IOSurfacePlaneOffset", make_num(256, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnLeft", make_num(2, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnRight", make_num(6, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnTop", make_num(1, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnBottom", make_num(6, 32));
         let mut default_origin = Value { t: T::kDict, ..Default::default() };
         set_prop(&mut default_origin, b"IOSurfacePlaneBase", make_num(1024, 32));
+        set_prop(&mut default_origin, b"IOSurfacePlaneExtendedPixelsOnBottom", make_num(3, 32));
         set_prop(
             &mut d,
             b"IOSurfacePlaneInfo",
             Value { t: T::kArray, arr: vec![explicit_zero, default_origin], ..Default::default() },
         );
         assert!(surface_props(&serialize(&d), &mut props));
-        assert_eq!((props.planes[0].base, props.planes[0].offset), (Some(0), 256));
-        assert_eq!((props.planes[1].base, props.planes[1].offset), (Some(1024), 1024));
+        assert_eq!((props.planes[0].base, props.planes[0].offset, props.planes[0].has_offset), (Some(0), 256, true));
+        assert_eq!(
+            (props.planes[0].ext_left, props.planes[0].ext_right, props.planes[0].ext_top, props.planes[0].ext_bottom),
+            (2, 6, 1, 6)
+        );
+        assert_eq!((props.planes[1].base, props.planes[1].offset, props.planes[1].has_offset), (Some(1024), 0, false));
+        assert_eq!(
+            (props.planes[1].ext_left, props.planes[1].ext_right, props.planes[1].ext_top, props.planes[1].ext_bottom),
+            (0, 0, 0, 3)
+        );
+
+        // Explicit IOSurfacePlaneOffset = 0 sets has_offset = true.
+        let mut zero_off = Value { t: T::kDict, ..Default::default() };
+        let mut zero_plane = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut zero_plane, b"IOSurfacePlaneOffset", make_num(0, 32));
+        set_prop(&mut zero_plane, b"IOSurfacePlaneExtendedPixelsOnTop", make_num(1, 32));
+        set_prop(
+            &mut zero_off,
+            b"IOSurfacePlaneInfo",
+            Value { t: T::kArray, arr: vec![zero_plane], ..Default::default() },
+        );
+        assert!(surface_props(&serialize(&zero_off), &mut props));
+        assert!(props.planes[0].has_offset);
+        assert_eq!(props.planes[0].offset, 0);
+        assert_eq!(props.planes[0].ext_top, 1);
+
+        // Non-planar top-level extended pixels are stored in planes[0] with plane_count == 0.
+        let mut flat = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut flat, b"IOSurfaceWidth", make_num(124, 32));
+        set_prop(&mut flat, b"IOSurfaceHeight", make_num(156, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnLeft", make_num(2, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnRight", make_num(34, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnTop", make_num(1, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnBottom", make_num(3, 32));
+        assert!(surface_props(&serialize(&flat), &mut props));
+        assert_eq!(props.plane_count, 0);
+        assert_eq!(
+            (props.planes[0].ext_left, props.planes[0].ext_right, props.planes[0].ext_top, props.planes[0].ext_bottom),
+            (2, 34, 1, 3)
+        );
+
+        // Negative, NaN, and > i32::MAX extended pixel counts are rejected on both planes and top-level dicts.
+        for key in [
+            &b"IOSurfacePlaneExtendedPixelsOnLeft"[..],
+            b"IOSurfacePlaneExtendedPixelsOnRight",
+            b"IOSurfacePlaneExtendedPixelsOnTop",
+            b"IOSurfacePlaneExtendedPixelsOnBottom",
+        ] {
+            for bad_val in [
+                make_num((-1i64) as u64, 64),
+                make_num(i32::MAX as u64 + 1, 64),
+                Value { t: T::kNumber, num: (-1.0_f64).to_bits(), bits: 63, ..Default::default() },
+                Value { t: T::kNumber, num: f64::NAN.to_bits(), bits: 63, ..Default::default() },
+                Value { t: T::kNumber, num: ((i32::MAX as f64) + 1.0).to_bits(), bits: 63, ..Default::default() },
+            ] {
+                let mut top_bad = Value { t: T::kDict, ..Default::default() };
+                set_prop(&mut top_bad, key, bad_val.clone());
+                assert!(!surface_props(&serialize(&top_bad), &mut props));
+
+                let mut pl_bad = Value { t: T::kDict, ..Default::default() };
+                set_prop(&mut pl_bad, key, bad_val);
+                let mut wrap_bad = Value { t: T::kDict, ..Default::default() };
+                set_prop(
+                    &mut wrap_bad,
+                    b"IOSurfacePlaneInfo",
+                    Value { t: T::kArray, arr: vec![pl_bad], ..Default::default() },
+                );
+                assert!(!surface_props(&serialize(&wrap_bad), &mut props));
+            }
+        }
     }
 
     #[test]
@@ -11616,6 +11746,26 @@ mod tests {
         check(1, b"oled-display", 1);
         check(2, b"aot-mode", 9);
         assert!(g_nodes()[3].props.dict.is_empty());
+        building_registry().g_nodes = saved_nodes;
+        building_registry().g_dt_root = saved_root;
+    }
+
+    #[test]
+    fn sanitize_audio_capture_strips_spatial_capture_from_product_only() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_root = reg().g_dt_root;
+        let mut product = Node::default();
+        product.name = b"product".to_vec();
+        set_prop(&mut product.props, b"supports-spatial-audio-capture", vbytes(&1u32.to_le_bytes()));
+        set_prop(&mut product.props, b"oled-display", vbytes(&1u32.to_le_bytes()));
+        let mut other = Node::default();
+        other.name = b"audio".to_vec();
+        set_prop(&mut other.props, b"supports-spatial-audio-capture", vbytes(&1u32.to_le_bytes()));
+        let saved_nodes = std::mem::replace(&mut building_registry().g_nodes, vec![product, other]);
+        sanitize_audio_capture();
+        assert!(g_nodes()[0].props.get(b"supports-spatial-audio-capture").is_none());
+        assert!(g_nodes()[0].props.get(b"oled-display").is_some());
+        assert!(g_nodes()[1].props.get(b"supports-spatial-audio-capture").is_some());
         building_registry().g_nodes = saved_nodes;
         building_registry().g_dt_root = saved_root;
     }

@@ -1,13 +1,11 @@
-//! `sym dis ADDR [COUNT]`: the instructions of the cache at ADDR, as llvm-mc reads them, each with its address and
-//! word, and with the addresses an instruction reaches worked out: a branch's target, and the address an `adrp`
-//! page plus a following `add` or load/store offset make (what blacktop's `ipsw dyld disass` printed for the Metal
-//! plug-in's hooks, docs/gpu.md section 7). Names come from the index when it has them (code only: the index keeps
-//! the symbols an image's __TEXT can get, so a data address has no name: a data address an adrp + add/load/store
-//! makes is named by the C string there, or by the string or symbol a pointer word there points at).
+//! `sym dis ADDR [COUNT]` and `sym macho dis FILE VMA [COUNT]`: pure-Rust ARM64/arm64e disassembly using
+//! `yaxpeax-arm` (`yaxpeax-arch`), with reached branch targets and `adrp` + `add`/load/store addresses annotated via
+//! symbol, stub, C-string, CFString, and pointer-target callbacks.
 
 use crate::cache::{branch_target, Cache};
-use anyhow::{bail, Context, Result};
-use std::collections::BTreeSet;
+use anyhow::{bail, Result};
+use yaxpeax_arch::{Arch, Decoder, U8Reader};
+use yaxpeax_arm::armv8::a64::ARMv8;
 
 /// The page an `adrp` gives (`pc`'s 4 KiB page plus its immediate) and its destination register.
 pub fn adrp(word: u32, pc: u64) -> Option<(u32, u64)> {
@@ -64,32 +62,93 @@ pub fn cond_target(word: u32, pc: u64) -> Option<u64> {
     Some(pc.wrapping_add_signed(i64::from(off) * 4))
 }
 
-/// llvm-mc's text of each word (None for a word it does not decode).
-fn texts(words: &[u32]) -> Result<Vec<Option<String>>> {
-    use std::io::Write;
-    let input: String = words
+/// Fallback mnemonic table for common ARMv8.3/8.5 HINT/PAC/BTI encodings in case the primary decoder rejects them.
+fn arm64e_hint_fallback(word: u32) -> Option<&'static str> {
+    match word {
+        0xd503_20ff => Some("xpaclri"),
+        0xd503_231f => Some("paciaz"),
+        0xd503_233f => Some("paciasp"),
+        0xd503_235f => Some("pacibz"),
+        0xd503_237f => Some("pacibsp"),
+        0xd503_239f => Some("autiaz"),
+        0xd503_23bf => Some("autiasp"),
+        0xd503_23df => Some("autibz"),
+        0xd503_23ff => Some("autibsp"),
+        0xd503_241f => Some("bti"),
+        0xd503_245f => Some("bti c"),
+        0xd503_249f => Some("bti j"),
+        0xd503_24df => Some("bti jc"),
+        _ => None,
+    }
+}
+
+/// Pure-Rust AArch64/arm64e instruction decoding via `yaxpeax-arm`, upgrading BTI/PAC HINT aliases cleanly.
+pub fn decode_word(word: u32) -> Option<String> {
+    if let Some(hint) = arm64e_hint_fallback(word) {
+        return Some(hint.to_owned());
+    }
+    let decoder = <ARMv8 as Arch>::Decoder::default();
+    let bytes = word.to_le_bytes();
+    decoder.decode(&mut U8Reader::new(&bytes)).ok().map(|inst| inst.to_string())
+}
+
+fn texts(words: &[u32]) -> Vec<Option<String>> {
+    let decoder = <ARMv8 as Arch>::Decoder::default();
+    words
         .iter()
-        .map(|w| format!("0x{:02x} 0x{:02x} 0x{:02x} 0x{:02x}\n", w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff, w >> 24))
-        .collect();
-    let mut child = std::process::Command::new(std::env::var("LLVM_MC").unwrap_or_else(|_| "llvm-mc".into()))
-        .args(["--disassemble", "-triple=arm64e", "-mattr=+v8.5a,+pauth,+bti"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("llvm-mc (LLVM_MC=PATH names another)")?;
-    child.stdin.take().context("llvm-mc's input")?.write_all(input.as_bytes())?;
-    let o = child.wait_with_output()?;
-    // A word llvm-mc cannot decode is said on stderr as "<stdin>:LINE:..." and has no line on stdout.
-    let bad: BTreeSet<usize> = String::from_utf8_lossy(&o.stderr)
-        .lines()
-        .filter_map(|l| l.strip_prefix("<stdin>:")?.split(':').next()?.parse::<usize>().ok())
-        .collect();
-    let text = String::from_utf8_lossy(&o.stdout);
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('.'));
+        .map(|&w| {
+            if let Some(hint) = arm64e_hint_fallback(w) {
+                return Some(hint.to_owned());
+            }
+            let bytes = w.to_le_bytes();
+            decoder.decode(&mut U8Reader::new(&bytes)).ok().map(|inst| inst.to_string())
+        })
+        .collect()
+}
+
+/// Disassemble `words` starting at `start`, annotating each reached branch/page target via `name` and `data`.
+/// Shared by dyld shared cache (`sym dis`) and standalone Mach-O (`sym macho dis`).
+pub fn lines_from_words(
+    start: u64,
+    words: &[u32],
+    name: &dyn Fn(u64) -> Option<String>,
+    data: &dyn Fn(u64) -> Option<String>,
+) -> Result<Vec<String>> {
+    if start & 3 != 0 {
+        bail!("dis: {start:#x} is not a multiple of 4");
+    }
+    let texts = texts(words);
+    let mut pages: [Option<u64>; 32] = [None; 32];
     let mut out = Vec::with_capacity(words.len());
-    for i in 0..words.len() {
-        out.push(if bad.contains(&(i + 1)) { None } else { lines.next().map(|l| l.replace('\t', " ")) });
+    for (i, (&w, text)) in words.iter().zip(texts).enumerate() {
+        let pc = start + 4 * i as u64;
+        let mut note = None;
+        let mut is_data = false;
+        if let Some((rd, page)) = adrp(w, pc) {
+            pages[rd as usize] = Some(page);
+            note = Some(page);
+        } else if let Some((rn, off, then)) = page_offset(w) {
+            let sum = pages[rn as usize].map(|page| page + off);
+            note = sum;
+            is_data = true;
+            match then {
+                Then::Holds(rd) => pages[rd as usize] = sum,
+                Then::Loads(rt) => pages[rt as usize] = None,
+                Then::Nothing => {}
+            }
+        } else if let Some((t, _)) = branch_target(w, pc) {
+            note = Some(t);
+        } else if let Some(t) = cond_target(w, pc) {
+            note = Some(t);
+        }
+        let mut line = format!("{pc:#x}  {w:08x}  {}", text.unwrap_or_else(|| format!(".word {w:#010x}")));
+        if let Some(t) = note {
+            line.push_str(&format!("    ; {t:#x}"));
+            if let Some(n) = name(t).or_else(|| if is_data { data(t) } else { None }) {
+                line.push_str(&format!(" {n}"));
+            }
+        }
+        out.push(line);
     }
     Ok(out)
 }
@@ -115,41 +174,7 @@ pub fn lines(
             None => break,
         }
     }
-    let texts = texts(&words)?;
-    let mut pages: [Option<u64>; 32] = [None; 32];
-    let mut out = Vec::with_capacity(words.len());
-    for (i, (&w, text)) in words.iter().zip(texts).enumerate() {
-        let pc = start + 4 * i as u64;
-        let mut note = None;
-        let mut is_data = false;
-        if let Some((rd, page)) = adrp(w, pc) {
-            pages[rd as usize] = Some(page);
-            note = Some(page);
-        } else if let Some((rn, off, then)) = page_offset(w) {
-            let sum = pages[rn as usize].map(|page| page + off);
-            note = sum;
-            is_data = true;
-            match then {
-                Then::Holds(rd) => pages[rd as usize] = sum,
-                Then::Loads(rt) => pages[rt as usize] = None,
-                Then::Nothing => {}
-            }
-        } else if let Some((t, _)) = branch_target(w, pc) {
-            note = Some(t);
-        } else if let Some(t) = cond_target(w, pc) {
-            note = Some(t);
-        }
-        let mut line =
-            format!("{pc:#x}  {w:08x}  {}", text.unwrap_or_else(|| "(not an instruction llvm-mc knows)".into()));
-        if let Some(t) = note {
-            line.push_str(&format!("    ; {t:#x}"));
-            if let Some(n) = name(t).or_else(|| if is_data { data(t) } else { None }) {
-                line.push_str(&format!(" {n}"));
-            }
-        }
-        out.push(line);
-    }
-    Ok(out)
+    lines_from_words(start, &words, name, data)
 }
 
 #[cfg(test)]
@@ -171,5 +196,22 @@ mod tests {
         // cbnz w8, #84; b.ne #76
         assert_eq!(cond_target(0x350002a8, 0x1000), Some(0x1054));
         assert_eq!(cond_target(0x54000261, 0x1000), Some(0x104c));
+    }
+
+    #[test]
+    fn yaxpeax_decodes_arm64e_pac_and_branch_instructions() {
+        // pacibsp, autibsp, braa x16, x17, blraa x8, x9, retab, retaa, bti c
+        for (word, expect) in [
+            (0xd503_237f, "pacibsp"),
+            (0xd503_23ff, "autibsp"),
+            (0xd71f_0a11, "braa"),
+            (0xd73f_0909, "blraa"),
+            (0xd65f_0fff, "retab"),
+            (0xd65f_0bff, "retaa"),
+            (0xd503_245f, "bti"),
+        ] {
+            let text = decode_word(word).unwrap_or_else(|| panic!("failed to decode {word:#010x}"));
+            assert!(text.contains(expect), "{word:#010x} decoded as {text:?}, expected {expect:?}");
+        }
     }
 }

@@ -39,7 +39,7 @@ mod s24_reclaim;
 mod sapd;
 pub mod scanout_link;
 pub mod sensors;
-pub mod strips;
+pub use xh_core::strips;
 pub mod supervisor;
 pub mod thermal_link;
 pub mod touch;

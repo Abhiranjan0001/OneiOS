@@ -1791,19 +1791,23 @@ The snapshot includes `clocksyncd` and the TCP queue sizes and timers for
 Each requests a guest stack dump in the private host log. Collect the frames with
 `$T phone log --save out/private/playback.log` after the dump completes.
 
+When the app handles its own downloads, use `$T phone media-waits --client YouTube`
+or `$T phone media-waits --client Music`. The extra row includes the app's TCP
+queues and total UDP queue sizes. These are instantaneous queue readings.
+Check the player's buffer and frame counters separately.
+
 To exercise Safari's direct URL cache without a receiver, run `$T phone media-sample`
 and open the printed loopback URL in Safari. The command serves a generated 40-second
 stereo WAV through a temporary adb reverse mapping, checks coverage across byte ranges
 and removes its mapping. `contiguous_bytes=7680044` confirms delivery to the socket.
 Verify [buffering, playback and replay](port-handoff/boot45-playback.md) separately.
 
-For an intended [iOS screenshot](port-handoff/native-screenshot.md), outside performance measurements,
-use `$T phone screenshot --out out/private/current.png` once on an unlocked, non-sensitive screen.
-It sends Power + Volume Up and requires exactly one new SDR PNG in DCIM within 12 seconds.
-Capture requires a live takeover with a ready guest and the display fully on.
-It has no separate temperature threshold. Session thermal controls remain active.
-**The original stays in guest Photos.** Full-Screen Previews may need an explicit save. If no PNG
-appears, inspect the preview before considering a second shot. The helper leaves it untouched.
+Use `$T phone screenshot --out out/private/current.png` to capture the awake native iKernel
+compositor in upright SDR. The updated runtime supplies one frame, and the host writes a private
+sRGB PNG with the red and blue channels in display order. Capture happens before panel color
+calibration and brightness. For a screenshot saved by iOS in Photos, use the
+[`--photos` option](port-handoff/native-screenshot.md) on an unlocked, non-sensitive screen.
+Take both types of captures outside performance measurements.
 
 ### Native phone validation
 
@@ -2177,6 +2181,8 @@ $T phone log --gpu --tail 200      # named filters: --panic --markers --display 
 $T phone log --follow --save-auto  # also into out/session-logs/DATE/live-HHMMSS.log; --analyze: timeline and stacks at the end
 $T phone log --list                # the logs by name: xnuhost, ioslog (live iOS os_log stream), treble-init, switch, return, outcome, display, bootui, watchdog, usb, logs/xnuhost-<epoch>.log
 $T phone ioslog --follow           # live iOS os_log stream (from guest oneios-oslog -> /dev/oneios-oslog -> session/ioslog.log) without returning to Android
+$T phone pull-log out/private/account --native --apple-account --since 2026-12-30T01:00:00Z
+                                   # Apple Account entries from this boot at or after UTC, plus text and JSON reports
 $T phone log --file usb            # the session's USB watcher: the gadget and adbd, its repairs (oneos/interface.md 6a)
 $T phone log --file bootui         # the OneOS boot-screen renderer (control/bootui/renderer.log)
 $T phone log --grep 'xnuhost I usb: ' # xnuhost's own "usb: state ..., config ..., UDC ..." lines (docs/booter.md 2.9a)
@@ -2203,7 +2209,10 @@ $T phone inject power                 # one power key press during a live takeov
 $T phone inject text --check          # check the awake native iOS or macOS iKernel panel without typing
 $T phone inject text                  # hidden prompt; printable text only, no Return key
 $T phone inject text --enter          # hidden prompt; send Return after the text
-$T phone screenshot --out out/private/shot.png  # one new PNG in takeover, original stays in guest Photos (validates args/paths before ADB)
+$T phone screenshot --out out/private/shot.png  # private PNG from an awake, upright SDR iKernel session
+$T phone screenshot --photos --out out/private/shot.png  # guest gesture capture, original stays in iOS Photos
+$T phone benchmark apple-account run out/private/account-check  # one test from the focused manual sign-in form on the S24 Ultra
+$T phone benchmark apple-account collect out/private/account-check  # scoped logs after Settings responds
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
@@ -3233,7 +3242,10 @@ cargo test --locked --offline --manifest-path tools/oneios-tool/Cargo.toml \
 ```
 
 To run just the phone benchmarks and [pairing tests](port-handoff/kb-fixtures.md),
-use `cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- --test-threads=8 benchmark::tests kb::tests`.
+use `cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- --test-threads=8 benchmark:: kb::tests`.
+This includes the offline Voice Memos and Siri microphone classifiers (`phone benchmark voice-memos`,
+`phone benchmark siri`, and `phone benchmark mic-suite`, each supporting `--analyze DIR` for offline log
+verification and live phone runs with screenshots and log capture; host-tested, not booted on a phone).
 The tests use temporary matcher files. For actual packages, run
 `scripts/setup/get-references.sh XnuPrelink` to fetch both the engine and
 the 26C5035r fixture used by the two iOS builds.
@@ -3595,6 +3607,18 @@ ONEIOS_DSC_DIR=out/ios27-cache oneios-tool sym dis 0x2ad2b51e4 0x10             
 ONEIOS_DSC_DIR=out/dsc-24B156 oneios-tool sym imm --image CMCapture 1395           # the movs that load an assert's line (BWGraph.m:1395) (2026-12-06)
 ONEIOS_DSC_DIR=out/dsc-24B156 oneios-tool sym imm --image CMCapture 0x62786338     # a FourCC ('bxc8'), built by movz + movk
 ONEIOS_DSC_DIR=out/dsc-24B156 oneios-tool sym stub _resolveFormats:                 # the objc_msgSend$ stub of a selector, for `callers`
+```
+
+Standalone arm64/arm64e Mach-O binaries (such as daemons, frameworks, and dylibs outside the shared cache) can be
+inspected directly with `oneios-tool sym macho` (`tools/oneios-tool/README.md` "sym macho"):
+
+```sh
+oneios-tool sym macho sections FILE                    # segments and sections with VMA, size, and file offset
+oneios-tool sym macho strings FILE --grep PAT          # __cstring / __oslogstring / C-string literals with CFString VMAs
+oneios-tool sym macho imports FILE --grep PAT          # __auth_stubs / __stubs VMA -> imported symbol name
+oneios-tool sym macho xref FILE TARGET [--limit N]     # single-pass __text xref scan (VMA, symbol, or string + CFString)
+oneios-tool sym macho dis FILE VMA [COUNT]             # bounded pure-Rust disassembly (yaxpeax-arm, default 40 instructions)
+oneios-tool sym macho read FILE VMA [COUNT] --width 8  # dump u32/u64 words with PAC/chained-pointer and vtable annotations
 ```
 
 A kernel panic of a session (`panic(cpu N caller 0x...)`, also when the console lost its first letters: `anic(cpu 0 caller 0x...)`, the fault's pc and lr, the `frame 0x...` lines), named in

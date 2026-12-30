@@ -294,7 +294,7 @@ fn supplement_from_runtime(runtime: &Path, build: Option<&str>, payload: &mut BT
             return Ok(false);
         };
         ensure!(size <= BIN_LIMIT, "{name} too large");
-        Ok((manifest.is_some() && rel == APPLEID_DYLIB) || !payload.contains_key(rel))
+        Ok(manifest.is_some() || !payload.contains_key(rel))
     })? {
         if name.ends_with(".bundle/oneios-target") {
             if let Some(build) = build {
@@ -303,10 +303,12 @@ fn supplement_from_runtime(runtime: &Path, build: Option<&str>, payload: &mut BT
                 }
                 matched = true;
             }
-        } else if let Some(rel) = optional_compat_rel(&name) {
-            // Prefer the release's canonical Apple ID entry over a service-tree alias.
-            // All other members keep the original first-match, fill-only behavior.
-            if name == APPLEID_ADDON_PATH {
+        } else if let Some((rel, addon_rel)) = OPTIONAL_COMPAT
+            .into_iter()
+            .find(|(rel, addon_rel)| name == *addon_rel || name.strip_prefix("oneios/sapd/") == Some(*rel))
+        {
+            // Prefer the release's canonical `addons/...` entry over a service-tree alias.
+            if name == addon_rel {
                 members.insert(rel, data);
             } else {
                 members.entry(rel).or_insert(data);
@@ -314,7 +316,7 @@ fn supplement_from_runtime(runtime: &Path, build: Option<&str>, payload: &mut BT
         }
     }
     for (rel, data) in members {
-        let refresh = rel == APPLEID_DYLIB && matched && manifest.is_some();
+        let refresh = matched && manifest.is_some();
         if !refresh && payload.contains_key(rel) {
             continue;
         }
@@ -383,13 +385,28 @@ fn prepare_with_runtime(
     let kit_ready = kit_dir.is_some_and(|dir| dir.join(SAPD_DAEMON).is_file());
     let sidecar_has_anisette = sidecar
         && (files.contains_key(ANISETTE_ADDON_PATH) || files.contains_key(&format!("oneios/sapd/{ANISETTE_DAEMON}")));
+    let sidecar_has_fairplayd = sidecar
+        && (files.contains_key(FAIRPLAYD_ADDON_PATH) || files.contains_key(&format!("oneios/sapd/{FAIRPLAYD_DAEMON}")));
+    let sidecar_has_nac =
+        sidecar && OPTIONAL_NAC_ASSETS.iter().any(|rel| files.contains_key(&format!("oneios/sapd/{rel}")));
     let overlay_has_anisette =
         overlay_enabled && overlay.join(format!("oneios/sapd/{ANISETTE_DAEMON}")).try_exists()?;
+    let overlay_has_fairplayd =
+        overlay_enabled && overlay.join(format!("oneios/sapd/{FAIRPLAYD_DAEMON}")).try_exists()?;
+    let overlay_has_nac =
+        overlay_enabled && OPTIONAL_NAC_ASSETS.iter().any(|rel| overlay.join(format!("oneios/sapd/{rel}")).is_file());
     let kit_has_anisette = kit_dir.is_some_and(|dir| dir.join(ANISETTE_DAEMON).is_file());
+    let kit_has_fairplayd = kit_dir.is_some_and(|dir| dir.join(FAIRPLAYD_DAEMON).is_file());
+    let kit_has_nac = kit_dir.is_some_and(|dir| OPTIONAL_NAC_ASSETS.iter().any(|rel| dir.join(rel).is_file()));
+    let image_has_anisette = sidecar_has_anisette || overlay_has_anisette;
+    let image_has_fairplayd = sidecar_has_fairplayd || overlay_has_fairplayd;
+    let image_has_nac = sidecar_has_nac || overlay_has_nac;
+    let kit_improves_image = (kit_has_anisette && !image_has_anisette)
+        || (kit_has_fairplayd && !image_has_fairplayd)
+        || (kit_has_nac && !image_has_nac);
     // Use the staged /data/sapd-kit when the image carries no SAPD payload, OR when the staged kit provides
-    // oneios-anisetted (and updated Apple ID compat shims) that an older image add-on/overlay lacks (issue #563).
-    let use_kit = kit_ready
-        && ((!sidecar && !overlay_enabled) || (kit_has_anisette && !sidecar_has_anisette && !overlay_has_anisette));
+    // oneios-anisetted, oneios-fairplayd, or NAC slices (AOSKit/AppleAccount) that an older image lacks.
+    let use_kit = kit_ready && ((!sidecar && !overlay_enabled) || kit_improves_image);
     let version = document(&root.join("System/Library/CoreServices/SystemVersion.plist"))?;
     if version.get("ProductName").and_then(P::as_str) != Some("iPhone OS") {
         return Ok("off (unsupported root or existing job policy)");
@@ -690,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_refreshes_only_appleid_in_complete_kit_sidecar_and_overlay() {
+    fn runtime_refreshes_compat_and_daemons_in_complete_kit_sidecar_and_overlay() {
         for source in ["staged kit", "image add-on", "image overlay"] {
             let (dir, files) = service_fixture(source, true);
             let sidecar = dir.join("kernel.kc.gpuaddon");
@@ -719,6 +736,8 @@ mod tests {
             let old = &files[3].2;
             let mut new = old.clone();
             *new.last_mut().unwrap() ^= 1; // Distinct CodeDirectory and CDHash.
+            let mut new_daemon = files[2].2.clone();
+            *new_daemon.last_mut().unwrap() ^= 1;
             let runtime = dir.join("runtime");
             let run = || prepare_with_runtime(&dir, &dir, &out, kit_dir, Some(&runtime), &[ASSET]);
             assert_eq!(run().unwrap(), format!("ready ({source})"));
@@ -727,8 +746,7 @@ mod tests {
                 .iter()
                 .map(|&(rel, name)| {
                     let is_daemon = rel == ANISETTE_DAEMON || rel == FAIRPLAYD_DAEMON;
-                    let mut bytes = if is_daemon { files[2].2.clone() } else { old.clone() };
-                    *bytes.last_mut().unwrap() ^= 1;
+                    let bytes = if is_daemon { new_daemon.clone() } else { new.clone() };
                     (name.into(), 0o755, bytes)
                 })
                 .collect();
@@ -740,12 +758,12 @@ mod tests {
                 ],
             );
             assert_eq!(run().unwrap(), format!("ready ({source})"));
-            assert_eq!(fs::read(scratch.join(APPLEID_DYLIB)).unwrap(), new);
-            for rel in [ACTIVATION_DYLIB, LOCATION_DYLIB, FAIRPLAY_DYLIB, MESCAL_DYLIB] {
-                assert_eq!(fs::read(scratch.join(rel)).unwrap(), *old);
+            for rel in [APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB, FAIRPLAY_DYLIB] {
+                assert_eq!(fs::read(scratch.join(rel)).unwrap(), new, "{source}: {rel}");
             }
-            assert_eq!(fs::read(scratch.join(ANISETTE_DAEMON)).unwrap(), files[2].2);
-            assert_eq!(fs::read(scratch.join(FAIRPLAYD_DAEMON)).unwrap(), files[2].2);
+            assert_eq!(fs::read(scratch.join(MESCAL_DYLIB)).unwrap(), *old);
+            assert_eq!(fs::read(scratch.join(ANISETTE_DAEMON)).unwrap(), new_daemon);
+            assert_eq!(fs::read(scratch.join(FAIRPLAYD_DAEMON)).unwrap(), new_daemon);
             assert_eq!(fs::read(scratch.join(SAPD_ASSETS_DIR).join("sample")).unwrap(), b"abc");
             assert_eq!(fs::read(kit_dir.unwrap_or(&overlay).join(APPLEID_DYLIB)).unwrap(), *old);
             if sidecar.exists() {
@@ -753,6 +771,27 @@ mod tests {
             }
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn staged_kit_with_nac_supersedes_older_sidecar_lacking_nac() {
+        let (dir, files) = service_fixture("kit-nac-supersedes", true);
+        let sidecar = dir.join("kernel.kc.gpuaddon");
+        fs::write(&sidecar, addon::pack(&files).unwrap()).unwrap();
+        let kit = dir.join("sapd-kit");
+        fs::rename(dir.join(OVERLAY).join("oneios/sapd"), &kit).unwrap();
+        fs::remove_dir_all(dir.join(OVERLAY)).unwrap();
+        // Stage a valid compressed AOSKit NAC slice in sapd-kit while the image sidecar has none.
+        let nac = kit.join(AOSKIT_REL);
+        fs::create_dir_all(nac.parent().unwrap()).unwrap();
+        // Without a NAC slice in sapd-kit, the complete image sidecar wins.
+        let out = dir.join("out");
+        assert_eq!(prepare(&dir, &dir, &out, Some(&kit), &[ASSET]).unwrap(), "ready (image add-on)");
+        // Add a dummy NAC file in sapd-kit: use_kit now selects sapd-kit (and verifies the NAC SHA-256).
+        fs::write(&nac, b"not-real-aoskit").unwrap();
+        let err = prepare(&dir, &dir, &out, Some(&kit), &[ASSET]).unwrap_err().to_string();
+        assert!(err.contains("SHA-256 mismatch"), "expected sapd-kit NAC selection & verification, got: {err}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

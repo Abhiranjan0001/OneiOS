@@ -36,6 +36,9 @@ NSString *oneios_fairplay_anisette_base(void);
 void oneios_fairplay_auto_enroll_on_request(NSURLRequest *request);
 /* Implemented in OneiOSFairPlayCompat.mm (GPL): record that the daemon accepted (dsid) or 409. */
 void oneios_fairplay_auto_enroll_done(unsigned long long dsid);
+/* Implemented in OneiOSFairPlayCompat.mm (GPL): cache songList SINFs from buyProduct /
+ * volumeStoreDownloadProduct so AppInstallDownloadTask passes them to oneios-fairplayd. */
+void oneios_fairplay_cache_song_list(NSDictionary *responseDict);
 
 #ifdef __cplusplus
 }

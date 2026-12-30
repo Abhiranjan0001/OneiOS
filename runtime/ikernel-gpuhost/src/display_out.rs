@@ -826,6 +826,14 @@ impl DisplayOut {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn direct_scanout_snapshot_ready(&self) -> bool {
+        let Backend::Scanout { scanout, direct_window, .. } = &self.backend else { return false };
+        direct_window.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(ScanoutWindow::has_queued_frame)
+            && !self.hidden.load(Ordering::Acquire)
+            && scanout.showing()
+    }
+
     /// Replaces the active `ScanoutWindow` with a linear-modifier window when KMS rejects a non-linear modifier.
     /// Runs on a helper thread spawned by `Scanout` so `scanout-link` stays unblocked to deliver `RELEASED` packets.
     fn replace_direct_window_linear(&self) {

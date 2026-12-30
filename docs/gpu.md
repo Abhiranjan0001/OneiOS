@@ -51,6 +51,13 @@ The native GSI scanout window reserves eight callback slots after the standard
 The host layout test checks the callback offset and total size. An OEM loader
 calling these slots still needs validation on that device.
 
+`phone screenshot` requests one GPU readback from the native Reims SDR compositor.
+It works with compressed scanout buffers because Reims draws into a separate readback target.
+The CLI converts the returned BGRA8 pixels to an opaque sRGB PNG. The capture precedes
+DRM panel calibration and runs only when requested. See the [GPU host protocol](../runtime/ikernel-gpuhost/PROTOCOL.md#one-shot-screen-snapshot).
+On the Galaxy S24 Ultra (SM-S928B) with iOS 27.2.1, a 1440x3120 capture showed
+the blue Apple Account accent. The optimized host CLI saved the PNG in 1.44 seconds.
+
 ## Hosted XNU graphics
 **Hosted XNU default Metal runtime: `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, 2026-12-20).**
 `oneios-tool build guest metal`, `build all`, and `release` now default to
@@ -104,7 +111,12 @@ describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.
 For a [bulk-only surface](../runtime/ikernel/PORTING.md#iosurface-attachment-publication),
 QuartzCore can copy an empty attachment dictionary before the first keyed
-write. The Rust IOSurface and IOKit host suites passed. Not booted.
+write. Native iKernel also parses, validates and returns
+`IOSurfacePlaneExtendedPixelsOn{Left,Right,Top,Bottom}` for planar and
+non-planar surfaces in the create and lookup replies (`+0x88..+0x94` per plane
+record, matching iDroid #2732 and #2838) so `videocodecd` and `ImageIO` keep
+the 8-pixel-aligned HEIC tile border padding across cross-process `IOSurface`
+lookup. The Rust IOSurface and IOKit host suites passed. Not booted.
 
 When Camera exports [panorama frames](https://github.com/tiann/iDroid/commit/27741987)
 under one write lock, each Mach port handoff advances the GPU host's generation

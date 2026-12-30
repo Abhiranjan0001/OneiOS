@@ -60,8 +60,10 @@ still overriding.
 - ADI platform: `apple-auth` v0.1.6 provisions a GrandSlam profile for the iPhone platform
   (`ProfilePlatform::iphone`, client info `<iPhone18,2> <iPhone OS;27.0.1;24A446> ...`) by default,
   or the Mac platform when `/private/var/oneios/adi_platform.txt` says `mac`; `GET /reprovision?platform=iphone|mac`
-  (or `platform=ios`) overrides it for that reset. `profile.bin`/`store_profile.bin` use the shared
-  `apple-auth-store-v1-md.patch` (v0.1.6: per-DSID Store provisioning and the platform fix).
+  (or `platform=ios`) overrides it for that reset. For `ProfilePlatform::iphone`, `local_user_hash`
+  (`X-Apple-I-MD-LU`) is initialized as `base64(device_id)` on fresh state creation as well as during
+  reprovisioning (and legacy 64-char hex values are normalized automatically). `profile.bin`/`store_profile.bin`
+  use the shared `apple-auth-store-v1-md.patch` (v0.1.6: per-DSID Store provisioning and the platform fix).
 - `GET /`, `GET /v1/headers`, `GET /anisette` → Type 1 GrandSlam Anisette JSON
   (`X-Apple-I-MD`, `-MD-M`, `-MD-RINFO`, `-MD-LU`, `-SRL-NO`, `-Client-Time`,
   `-TimeZone`, `X-Apple-Locale`, `X-Mme-Device-Id`).

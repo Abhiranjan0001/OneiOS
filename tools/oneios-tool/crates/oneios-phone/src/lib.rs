@@ -35,6 +35,7 @@ mod refresh_addons;
 pub mod screenshot;
 pub mod session;
 pub mod sim;
+mod snapshot;
 pub mod sparse;
 pub mod speed;
 pub mod standby;
@@ -209,6 +210,9 @@ pub enum Command {
     },
     /// One snapshot of native media daemons, their I/O counters and grouped thread waits
     MediaWaits {
+        /// Include one guest media client by its exact process name, with private TCP and UDP queue counters
+        #[arg(long, value_name = "NAME", value_parser = media_wait::client_name)]
+        client: Option<String>,
         /// Also request mediaplaybackd guest stacks in the private xnuhost log
         #[arg(long)]
         stacks: bool,
@@ -252,11 +256,17 @@ pub enum Command {
         #[command(subcommand)]
         command: InjectCommand,
     },
-    /// Take the guest's standard iOS screenshot in native takeover and save the new PNG.
+    /// Capture the native iKernel display into a PNG on this computer.
     Screenshot {
         /// A new PNG output path on this computer.
-        #[arg(long)]
-        out: std::path::PathBuf,
+        #[arg(long, required_unless_present = "local", conflicts_with = "local")]
+        out: Option<std::path::PathBuf>,
+        /// Use the guest's screenshot gesture and save the original in iOS Photos.
+        #[arg(long, conflicts_with = "local")]
+        photos: bool,
+        /// Stream the raw GPU snapshot on Android.
+        #[arg(long, hide = true)]
+        local: bool,
     },
     /// List the installed camctl's advertised sensor modes and controls while One UI is active.
     CameraModes {
@@ -405,6 +415,12 @@ pub enum Command {
         /// Use the matching local dyld_shared_cache_arm64e and its siblings to recover missing strings
         #[arg(long, requires = "native", value_name = "MAIN")]
         dyld_cache: Option<std::path::PathBuf>,
+        /// Export native Apple Account logs and the sign-in report only
+        #[arg(long, requires = "native")]
+        apple_account: bool,
+        /// Earliest UTC timestamp to include in the Apple Account export
+        #[arg(long, requires = "apple_account", value_name = "UTC")]
+        since: Option<String>,
     },
     /// stdin to OUT with zero runs as holes (no phone needed)
     SparseWrite {
@@ -923,7 +939,9 @@ pub fn main(cli: Cli) -> i32 {
         Command::Qrtr { sensors, binary, save } => {
             Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save))
         }
-        Command::MediaWaits { stacks, clock_stacks } => media_wait::run(serial, stacks, clock_stacks),
+        Command::MediaWaits { stacks, clock_stacks, client } => {
+            media_wait::run(serial, stacks, clock_stacks, client.as_deref())
+        }
         Command::MediaSample => media_sample::run(serial),
         Command::Procs { seconds, top, threads: Some(pid), sample, .. } => {
             Adb::connect(serial).and_then(|adb| procs::threads(&adb, pid, seconds, top, sample))
@@ -957,9 +975,11 @@ pub fn main(cli: Cli) -> i32 {
             };
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
-        Command::Screenshot { out } => screenshot::validate_out(&out)
+        Command::Screenshot { local: true, .. } => snapshot::local(),
+        Command::Screenshot { out: Some(out), photos, .. } => screenshot::validate_out(&out)
             .and_then(|()| Adb::connect(serial))
-            .and_then(|adb| screenshot::run(&adb, &out)),
+            .and_then(|adb| if photos { screenshot::run(&adb, &out) } else { snapshot::run(&adb, &out) }),
+        Command::Screenshot { out: None, .. } => unreachable!("clap requires --out on the host"),
         Command::CameraModes { backend } => Adb::connect(serial).and_then(|adb| {
             let script = camera_modes_script(&backend)?;
             let report = adb.root_ok(&script, "reading the staged camera modes")?;
@@ -1025,6 +1045,11 @@ pub fn main(cli: Cli) -> i32 {
                 (false, Some(dir), _) => phone::addon_backup(&adb, &dir),
                 (false, None, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),
                 (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
+            })
+        }
+        Command::PullLog { out_dir, native: true, apple_account: true, since, stopped, keep, dyld_cache, .. } => {
+            Adb::connect(serial).and_then(|adb| {
+                pulllog::pull_apple_account(&adb, &out_dir, since.as_deref(), stopped, keep, dyld_cache.as_deref())
             })
         }
         Command::PullLog { out_dir, native: true, stopped, keep, dyld_cache, .. } => {
@@ -1217,9 +1242,13 @@ mod cli_tests {
     #[test]
     fn media_waits_is_one_snapshot_without_raw_output() {
         let cli = TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "media-waits"]).unwrap();
-        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: false, clock_stacks: false }));
+        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: false, clock_stacks: false, client: None }));
         let cli = TestPhoneCli::try_parse_from(["phone", "media-waits", "--stacks"]).unwrap();
-        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: true, clock_stacks: false }));
+        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: true, clock_stacks: false, client: None }));
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--client", "YouTube"]).is_ok());
+        for invalid in ["", "mediaplaybackd", "com.apple.WebKi", "too-long-for-comm", "a b", "a;id", "*", "a/b", "a'"] {
+            assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--client", invalid]).is_err());
+        }
         assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--clock-stacks"]).is_ok());
         assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--stacks", "--clock-stacks"]).is_err());
         assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--raw"]).is_err());
@@ -1284,7 +1313,7 @@ mod cli_tests {
 
         let pull_live = TestPhoneCli::try_parse_from(["phone", "pull-log", "out/live", "--live", "--keep"]).unwrap();
         match pull_live.cli.command {
-            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache, stopped } => {
+            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache, stopped, .. } => {
                 assert!(!stopped);
                 assert_eq!(out_dir, "out/live");
                 assert!(!native && dyld_cache.is_none());

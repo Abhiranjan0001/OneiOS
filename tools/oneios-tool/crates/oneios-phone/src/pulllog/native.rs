@@ -259,6 +259,50 @@ pub fn pull(serial: Option<&str>, out: &Path, keep: bool, cache: Option<&Path>, 
 }
 
 pub(super) fn pull_rooted(adb: &Adb, out: &Path, keep: bool, cache: Option<&Path>, stopped: bool) -> Result<()> {
+    pull_with(adb, out, keep, cache, stopped, Decode::EntireBoot)
+}
+
+pub fn pull_apple_account(
+    adb: &Adb,
+    out_dir: &str,
+    since: Option<&str>,
+    stopped: bool,
+    keep: bool,
+    cache: Option<&Path>,
+) -> Result<()> {
+    if let Some(since) = since {
+        oneios_ioslog::parse_time(since).context("invalid --since timestamp")?;
+    }
+    adb.need_root().map_err(|_| anyhow::anyhow!("native log pull requires root"))?;
+    pull_with(adb, Path::new(out_dir), keep, cache, stopped, Decode::AppleAccount { since })
+}
+
+#[derive(Clone, Copy)]
+enum Decode<'a> {
+    EntireBoot,
+    AppleAccount { since: Option<&'a str> },
+}
+
+impl Decode<'_> {
+    fn add_filters(self, show: &mut Command) {
+        if let Self::AppleAccount { since } = self {
+            if let Some(since) = since {
+                show.arg("--since").arg(since);
+            }
+            for process in oneios_ioslog::appleid::ACCOUNT_PROGRAMS.iter().copied().chain([
+                "launchd",
+                "amsengagementd",
+                "storekitd",
+                "oneios-anisetted",
+                "oneios-fairplayd",
+            ]) {
+                show.arg("--proc").arg(process);
+            }
+        }
+    }
+}
+
+fn pull_with(adb: &Adb, out: &Path, keep: bool, cache: Option<&Path>, stopped: bool, decode: Decode<'_>) -> Result<()> {
     if let Some(path) = cache {
         ensure!(path.is_file(), "--dyld-cache requires a readable local main cache");
     }
@@ -283,29 +327,40 @@ pub(super) fn pull_rooted(adb: &Adb, out: &Path, keep: bool, cache: Option<&Path
     if let Some(main) = cache {
         show.arg("--dyld-cache").arg(main);
     }
+    decode.add_filters(&mut show);
     let text = out.join(TEXT_FILE);
     let file = private_file(&text).context("use a fresh output directory for each native pull")?;
     let status = show.stdin(Stdio::null()).stdout(file).stderr(Stdio::null()).status()?;
     if !status.success() || text.metadata()?.len() == 0 {
         fs::remove_file(&text)?;
+        if status.success() && matches!(decode, Decode::AppleAccount { .. }) {
+            bail!("no Apple Account log entries in that window; check --since or allow the guest log to flush");
+        }
         bail!("native ioslog decode failed or produced no entries; check the cache and retry with --keep");
     }
     drop(archive);
     let source = text.to_str().context("non-UTF8 output path")?;
-    for (table, name) in [
-        (oneios_ioslog::health::KINDS, HEALTH_FILE),
-        (oneios_ioslog::keyboard::KEYBOARD, KEYBOARD_FILE),
-        (oneios_ioslog::haptics::HAPTICS, HAPTICS_FILE),
-    ] {
-        let report = oneios_ioslog::health::read_with(table, source, &Default::default(), "last", 3)
-            .map_err(|_| anyhow::anyhow!("could not read native log for {name}"))?;
-        private_file(&out.join(name))?.write_all(report.text(oneios_ioslog::health::TOP, true).as_bytes())?;
+    if matches!(decode, Decode::EntireBoot) {
+        for (table, name) in [
+            (oneios_ioslog::health::KINDS, HEALTH_FILE),
+            (oneios_ioslog::keyboard::KEYBOARD, KEYBOARD_FILE),
+            (oneios_ioslog::haptics::HAPTICS, HAPTICS_FILE),
+        ] {
+            let report = oneios_ioslog::health::read_with(table, source, &Default::default(), "last", 3)
+                .map_err(|_| anyhow::anyhow!("could not read native log for {name}"))?;
+            private_file(&out.join(name))?.write_all(report.text(oneios_ioslog::health::TOP, true).as_bytes())?;
+        }
     }
     let (appleid, json) = oneios_ioslog::appleid::report(&[source.to_string()])
         .map_err(|_| anyhow::anyhow!("could not read native log for {APPLEID_FILE}"))?;
     private_file(&out.join(APPLEID_FILE))?.write_all(appleid.as_bytes())?;
     private_file(&out.join(APPLEID_JSON))?.write_all((serde_json::to_string_pretty(&json)? + "\n").as_bytes())?;
-    println!("pull-log: private ioslog.txt and health, keyboard, haptics and Apple ID reports written");
+    match decode {
+        Decode::EntireBoot => {
+            println!("pull-log: private ioslog.txt and health, keyboard, haptics and Apple ID reports written");
+        }
+        Decode::AppleAccount { .. } => println!("pull-log: private Apple Account log and text/JSON reports written"),
+    }
     println!("pull-log: {}", oneios_ioslog::appleid::stopped_line(&appleid));
     Ok(())
 }
@@ -322,6 +377,30 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oneios-native-{tag}-{}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&dir).unwrap();
         Archive { dir, keep: false }
+    }
+
+    #[test]
+    fn apple_account_decode_applies_time_and_process_filters_only_when_requested() {
+        let since = "2026-12-29T18:32:01.123Z";
+        let mut show = Command::new("oneios-tool");
+        Decode::EntireBoot.add_filters(&mut show);
+        assert_eq!(show.get_args().count(), 0);
+        Decode::AppleAccount { since: Some(since) }.add_filters(&mut show);
+        let args = show.get_args().map(|arg| arg.to_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(&args[..2], &["--since", since]);
+        let processes: Vec<_> = args[2..]
+            .chunks_exact(2)
+            .map(|pair| {
+                assert_eq!(pair[0], "--proc");
+                pair[1]
+            })
+            .collect();
+        for required in ["akd", "adid", "appleaccountd", "Preferences", "launchd"] {
+            assert!(processes.contains(&required));
+        }
+        let mut show = Command::new("oneios-tool");
+        Decode::AppleAccount { since: None }.add_filters(&mut show);
+        assert_ne!(show.get_args().next(), Some(std::ffi::OsStr::new("--since")));
     }
 
     #[test]

@@ -5,10 +5,13 @@
 //! `display: 10 s: KMS ...` lines), and the Galaxy S25 Ultra (SM-S938), whose frames go through the display helper
 //! (the `frame: 10 s`, `display: 10 s: ... frames copied by the helper` and `gpu: 10 s level` lines). `report` reads
 //! both, from a `run` output folder's `xnuhost.log` or a `phone log --save` copy.
+
+mod apple_account;
 use crate::{
     adb::{Adb, STAGE},
     log, phone, session,
 };
+pub mod mic;
 use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
 use std::{
@@ -25,6 +28,11 @@ const DEFAULT_APP_DWELL_MS: u64 = 4_000;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Run one Apple Account rejection check and collect its iKernel logs.
+    AppleAccount {
+        #[command(subcommand)]
+        command: apple_account::Command,
+    },
     /// Summarize a saved host log; optionally label non-overlapping monotonic time windows.
     Report {
         log: PathBuf,
@@ -45,6 +53,12 @@ pub enum Command {
         #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1_500..=10_000))]
         app_dwell_ms: Option<u64>,
     },
+    /// Automated Voice Memos microphone test/benchmark (live phone run or offline `--analyze DIR`).
+    VoiceMemos(mic::VoiceMemosArgs),
+    /// Automated Siri microphone test/benchmark (live phone run or offline `--analyze DIR`).
+    Siri(mic::SiriArgs),
+    /// Run or analyze both Voice Memos and Siri microphone benchmarks.
+    MicSuite(mic::MicSuiteArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -960,6 +974,7 @@ fn run(
 
 pub fn execute(serial: Option<&str>, cmd: Command) -> Result<()> {
     match cmd {
+        Command::AppleAccount { command } => apple_account::execute(serial, command),
         Command::Report { log, windows: args } => {
             let raw = fs::read(&log).context("reading the saved host log")?;
             print!("{}", report(&String::from_utf8_lossy(&raw), &windows(&args)?)?);
@@ -968,6 +983,9 @@ pub fn execute(serial: Option<&str>, cmd: Command) -> Result<()> {
         Command::Run { out, phase, coordinates, boot, app_dwell_ms } => {
             run(serial, &out, phase, &coordinates, boot, app_dwell_ms)
         }
+        Command::VoiceMemos(args) => mic::execute_voice_memos(serial, args),
+        Command::Siri(args) => mic::execute_siri(serial, args),
+        Command::MicSuite(args) => mic::execute_mic_suite(serial, args),
     }
 }
 

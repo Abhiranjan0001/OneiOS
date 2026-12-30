@@ -31,6 +31,7 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
@@ -178,8 +179,27 @@ NSData *load_sinf(unsigned long long itemId, NSString *bid) {
 
 NSArray<NSData *> *extract_sinfs_array(id sinfsObj) {
   if (![sinfsObj isKindOfClass:[NSArray class]]) return nil;
+  NSArray *arr = (NSArray *)sinfsObj;
+  BOOL allDictsWithId = arr.count > 1;
+  if (allDictsWithId) {
+    for (id entry in arr) {
+      if (![entry isKindOfClass:[NSDictionary class]] || entry[@"id"] == nil) {
+        allDictsWithId = NO;
+        break;
+      }
+    }
+  }
+  NSArray *ordered = allDictsWithId
+                         ? [arr sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+                             unsigned long long ia = parse_u64_obj(a[@"id"]);
+                             unsigned long long ib = parse_u64_obj(b[@"id"]);
+                             if (ia < ib) return NSOrderedAscending;
+                             if (ia > ib) return NSOrderedDescending;
+                             return NSOrderedSame;
+                           }]
+                         : arr;
   NSMutableArray<NSData *> *out = [NSMutableArray array];
-  for (id entry in (NSArray *)sinfsObj) {
+  for (id entry in ordered) {
     if ([entry isKindOfClass:[NSData class]] && [(NSData *)entry length] > 0) {
       [out addObject:entry];
     } else if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"sinf"] isKindOfClass:[NSData class]]) {
@@ -213,6 +233,31 @@ NSArray<NSData *> *load_sinfs(unsigned long long itemId, NSString *bid) {
   }
   pthread_mutex_unlock(&g_fp_mu);
   return found.count > 0 ? found : nil;
+}
+
+extern "C" void oneios_fairplay_cache_song_list(NSDictionary *responseDict) {
+  if (![responseDict isKindOfClass:[NSDictionary class]]) return;
+  id list = responseDict[@"songList"];
+  if (![list isKindOfClass:[NSArray class]]) return;
+  for (id entry in (NSArray *)list) {
+    if (![entry isKindOfClass:[NSDictionary class]]) continue;
+    NSDictionary *song = (NSDictionary *)entry;
+    NSDictionary *meta =
+        [song[@"metadata"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)song[@"metadata"] : nil;
+    unsigned long long itemId = parse_u64_obj(song[@"songId"] ?: song[@"itemId"] ?: meta[@"itemId"]);
+    NSString *bid = nil;
+    id rawBid = meta[@"softwareVersionBundleId"] ?: meta[@"bundleId"] ?: song[@"bundleId"];
+    if ([rawBid isKindOfClass:[NSString class]] && [(NSString *)rawBid length] > 0) bid = (NSString *)rawBid;
+    NSArray<NSData *> *sinfs = extract_sinfs_array(song[@"sinfs"]);
+    if (sinfs.count == 0 && [song[@"sinf"] isKindOfClass:[NSData class]] && [(NSData *)song[@"sinf"] length] > 0)
+      sinfs = @[ (NSData *)song[@"sinf"] ];
+    if (sinfs.count == 0 || (itemId == 0 && bid.length == 0)) continue;
+    cache_sinfs(itemId, bid, sinfs);
+    cache_sinf(itemId, bid, sinfs[0]);
+    oneios_fairplay_note([NSString stringWithFormat:@"FairPlay cached songList SINF item=%llu bundle=%@ count=%lu bytes=%lu",
+                                                    itemId, bid ?: @"nil", static_cast<unsigned long>(sinfs.count),
+                                                    static_cast<unsigned long>(sinfs[0].length)]);
+  }
 }
 
 void fairplay_remove_asset_id(NSString *assetId) {
@@ -501,9 +546,11 @@ void hook_app_dl_main(id self, SEL _cmd, id handler) {
         const char *hostC = host.UTF8String;
         if (parsed && oneios_fairplay_source_url_eligible_c(schemeC, hostC) && fairplay_available()) {
           NSData *sinf = [pdict[@"sinf"] isKindOfClass:[NSData class]] ? (NSData *)pdict[@"sinf"] : nil;
-          NSArray<NSData *> *listedSinfs = [pdict[@"sinf"] isKindOfClass:[NSArray class]]
-                                               ? extract_sinfs_array(pdict[@"sinf"])
-                                               : nil;
+          NSArray<NSData *> *listedSinfs = [pdict[@"sinfs"] isKindOfClass:[NSArray class]]
+                                               ? extract_sinfs_array(pdict[@"sinfs"])
+                                               : ([pdict[@"sinf"] isKindOfClass:[NSArray class]]
+                                                      ? extract_sinfs_array(pdict[@"sinf"])
+                                                      : nil);
           if (sinf.length == 0 && listedSinfs.count > 0) sinf = listedSinfs[0];
           NSArray<NSData *> *sinfsToSend = nil;
           NSArray<NSData *> *cached = load_sinfs(itemId, bid);
@@ -912,15 +959,22 @@ id hook_mi_validate_sig(id self, SEL _cmd, NSURL *url, NSDictionary *options, NS
   return nil;
 }
 
-// --- store role: AMSKeybag kbsync + importKeybag fallback (AppleAuthStore PR #12) -----------------
+// --- store role: AMSKeybag & SSAccount kbsync + importKeybag fallback (AppleAuthStore PR #12) -----
 __thread int t_in_kb_sync = 0;
 __thread int t_in_kb_import = 0;
+__thread int t_in_ss_kb_sync = 0;
 IMP g_orig_kb_sync_acct = nullptr;
 IMP g_orig_kb_sync_legacy = nullptr;
+IMP g_orig_kb_sync_swift = nullptr;
 BOOL g_h_kb_sync_acct = NO;
 BOOL g_h_kb_sync_legacy = NO;
+BOOL g_h_kb_sync_swift = NO;
 IMP g_orig_kb_import = nullptr;
+IMP g_orig_kb_import_with_data = nullptr;
 BOOL g_h_kb_import = NO;
+BOOL g_h_kb_import_with_data = NO;
+IMP g_orig_ss_kb_sync = nullptr;
+BOOL g_h_ss_kb_sync = NO;
 
 unsigned long long extract_dsid(id accountID) {
   if ([accountID isKindOfClass:[NSNumber class]]) return [(NSNumber *)accountID unsignedLongLongValue];
@@ -929,6 +983,32 @@ unsigned long long extract_dsid(id accountID) {
     return s ? strtoull(s, nullptr, 10) : 0ULL;
   }
   return 0ULL;
+}
+
+unsigned long long extract_account_dsid(id account) {
+  if (!account) return 0ULL;
+  SEL uidSel = sel_registerName("uniqueIdentifier");
+  if ([account respondsToSelector:uidSel]) {
+    id uid = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(account, uidSel);
+    const unsigned long long dsid = extract_dsid(uid);
+    if (dsid > 0ULL) return dsid;
+  }
+  SEL amsSel = sel_registerName("ams_DSID");
+  if ([account respondsToSelector:amsSel]) {
+    id uid = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(account, amsSel);
+    return extract_dsid(uid);
+  }
+  return 0ULL;
+}
+
+BOOL ss_block_takes_data_and_error(id block) {
+  if (!block) return NO;
+  static const char *(*signature_of)(void *) =
+      reinterpret_cast<const char *(*)(void *)>(dlsym(RTLD_DEFAULT, "_Block_signature"));
+  const char *types = signature_of ? signature_of((__bridge void *)block) : NULL;
+  NSMethodSignature *signature = types ? [NSMethodSignature signatureWithObjCTypes:types] : nil;
+  return signature.numberOfArguments == 3 && signature.methodReturnType[0] == 'v' &&
+         [signature getArgumentTypeAtIndex:1][0] == '@' && [signature getArgumentTypeAtIndex:2][0] == '@';
 }
 
 NSData *fetch_local_kbsync(unsigned long long dsid) {
@@ -967,7 +1047,7 @@ id hook_kb_sync_acct(id self, SEL _cmd, id accountID, unsigned int txType, NSErr
 
 id hook_kb_sync_legacy(id self, SEL _cmd, id accountID, unsigned int txType, NSError *__autoreleasing *error) {
   auto orig = reinterpret_cast<id (*)(id, SEL, id, unsigned int, NSError *__autoreleasing *)>(g_orig_kb_sync_legacy);
-  if (!orig || g_h_kb_sync_acct) return orig ? orig(self, _cmd, accountID, txType, error) : nil;
+  if (!orig || t_in_kb_sync > 0) return orig ? orig(self, _cmd, accountID, txType, error) : nil;
   NSError *origErr = nil;
   t_in_kb_sync++;
   id res = orig(self, _cmd, accountID, txType, &origErr);
@@ -978,6 +1058,8 @@ id hook_kb_sync_legacy(id self, SEL _cmd, id accountID, unsigned int txType, NSE
   }
   NSData *pkt = fetch_local_kbsync(extract_dsid(accountID));
   if (pkt.length > 0) {
+    oneios_fairplay_note([NSString stringWithFormat:@"AMSKeybag kbsync(legacy) fallback dsid=%llu tx=%u bytes=%lu",
+                                                    extract_dsid(accountID), txType, (unsigned long)pkt.length]);
     if (error) *error = nil;
     return pkt;
   }
@@ -985,8 +1067,30 @@ id hook_kb_sync_legacy(id self, SEL _cmd, id accountID, unsigned int txType, NSE
   return res;
 }
 
-BOOL hook_kb_import(id self, SEL _cmd, id data, NSError *__autoreleasing *error) {
-  auto orig = reinterpret_cast<BOOL (*)(id, SEL, id, NSError *__autoreleasing *)>(g_orig_kb_import);
+id hook_kb_sync_swift(id self, SEL _cmd, id accountID, unsigned int txType, NSError *__autoreleasing *error) {
+  auto orig = reinterpret_cast<id (*)(id, SEL, id, unsigned int, NSError *__autoreleasing *)>(g_orig_kb_sync_swift);
+  if (!orig || t_in_kb_sync > 0) return orig ? orig(self, _cmd, accountID, txType, error) : nil;
+  NSError *origErr = nil;
+  t_in_kb_sync++;
+  id res = orig(self, _cmd, accountID, txType, &origErr);
+  t_in_kb_sync--;
+  if ([res isKindOfClass:[NSData class]] && [(NSData *)res length] > 0) {
+    if (error) *error = origErr;
+    return res;
+  }
+  NSData *pkt = fetch_local_kbsync(extract_dsid(accountID));
+  if (pkt.length > 0) {
+    oneios_fairplay_note([NSString stringWithFormat:@"AMSKeybag kbsync(swift) fallback dsid=%llu tx=%u bytes=%lu",
+                                                    extract_dsid(accountID), txType, (unsigned long)pkt.length]);
+    if (error) *error = nil;
+    return pkt;
+  }
+  if (error) *error = origErr;
+  return res;
+}
+
+BOOL hook_kb_import_common(IMP origImp, id self, SEL _cmd, id data, NSError *__autoreleasing *error) {
+  auto orig = reinterpret_cast<BOOL (*)(id, SEL, id, NSError *__autoreleasing *)>(origImp);
   if (!orig || t_in_kb_import > 0) return orig ? orig(self, _cmd, data, error) : NO;
   NSError *origErr = nil;
   t_in_kb_import++;
@@ -1006,24 +1110,87 @@ BOOL hook_kb_import(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
   return NO;
 }
 
+BOOL hook_kb_import(id self, SEL _cmd, id data, NSError *__autoreleasing *error) {
+  return hook_kb_import_common(g_orig_kb_import, self, _cmd, data, error);
+}
+
+BOOL hook_kb_import_with_data(id self, SEL _cmd, id data, NSError *__autoreleasing *error) {
+  return hook_kb_import_common(g_orig_kb_import_with_data, self, _cmd, data, error);
+}
+
+void hook_ss_account_kbsync(id self, SEL _cmd, long long type, id completionHandler) {
+  auto orig = reinterpret_cast<void (*)(id, SEL, long long, id)>(g_orig_ss_kb_sync);
+  if (!orig) return;
+  if (t_in_ss_kb_sync > 0 || !ss_block_takes_data_and_error(completionHandler)) {
+    orig(self, _cmd, type, completionHandler);
+    return;
+  }
+  const unsigned long long dsid = extract_account_dsid(self);
+  void (^origDone)(id, id) = [completionHandler copy];
+  void (^wrapped)(id, id) = ^(id data, id err) {
+    if ([data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {
+      origDone(data, err);
+      return;
+    }
+    if (dsid > 0ULL) {
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+          NSData *pkt = fetch_local_kbsync(dsid);
+          if (pkt.length > 0) {
+            oneios_fairplay_note([NSString stringWithFormat:@"SSAccount kbsync fallback dsid=%llu type=%lld bytes=%lu",
+                                                            dsid, type, (unsigned long)pkt.length]);
+            origDone(pkt, nil);
+          } else {
+            origDone(data, err);
+          }
+        }
+      });
+      return;
+    }
+    origDone(data, err);
+  };
+  t_in_ss_kb_sync++;
+  orig(self, _cmd, type, wrapped);
+  t_in_ss_kb_sync--;
+}
+
 void activate_keybag_hooks(NSError **first) {
-  Class keybag = objc_getClass("AMSKeybag");
-  if (!keybag) return;
   static const char *const kSyncArgs[] = {"@", ":", "@", "INT", "^@"};
   static const char *const kImportArgs[] = {"@", ":", "@", "^@"};
-  if (class_getInstanceMethod(keybag, sel_registerName("keybagSyncDataWithAccountID:transactionType:error:"))) {
-    (void)register_hook(keybag, "keybagSyncDataWithAccountID:transactionType:error:", "@", kSyncArgs, 5,
-                        reinterpret_cast<IMP>(hook_kb_sync_acct), &g_orig_kb_sync_acct, &g_h_kb_sync_acct,
-                        @"-[AMSKeybag keybagSyncDataWithAccountID:transactionType:error:]", first);
-  } else if (class_getInstanceMethod(keybag, sel_registerName("keybagSyncData:transactionType:outError:"))) {
-    (void)register_hook(keybag, "keybagSyncData:transactionType:outError:", "@", kSyncArgs, 5,
-                        reinterpret_cast<IMP>(hook_kb_sync_legacy), &g_orig_kb_sync_legacy, &g_h_kb_sync_legacy,
-                        @"-[AMSKeybag keybagSyncData:transactionType:outError:]", first);
+  static const char *const kSSSyncArgs[] = {"@", ":", "INT", "@"};
+  if (Class keybag = objc_getClass("AMSKeybag")) {
+    if (class_getInstanceMethod(keybag, sel_registerName("keybagSyncDataWithAccountID:transactionType:error:"))) {
+      (void)register_hook(keybag, "keybagSyncDataWithAccountID:transactionType:error:", "@", kSyncArgs, 5,
+                          reinterpret_cast<IMP>(hook_kb_sync_acct), &g_orig_kb_sync_acct, &g_h_kb_sync_acct,
+                          @"-[AMSKeybag keybagSyncDataWithAccountID:transactionType:error:]", first);
+    }
+    if (class_getInstanceMethod(keybag, sel_registerName("keybagSyncData:transactionType:outError:"))) {
+      (void)register_hook(keybag, "keybagSyncData:transactionType:outError:", "@", kSyncArgs, 5,
+                          reinterpret_cast<IMP>(hook_kb_sync_legacy), &g_orig_kb_sync_legacy, &g_h_kb_sync_legacy,
+                          @"-[AMSKeybag keybagSyncData:transactionType:outError:]", first);
+    }
+    if (class_getInstanceMethod(keybag, sel_registerName("keybagSyncDataWithAccountID:transactionType:errorForSwift:"))) {
+      (void)register_hook(keybag, "keybagSyncDataWithAccountID:transactionType:errorForSwift:", "@", kSyncArgs, 5,
+                          reinterpret_cast<IMP>(hook_kb_sync_swift), &g_orig_kb_sync_swift, &g_h_kb_sync_swift,
+                          @"-[AMSKeybag keybagSyncDataWithAccountID:transactionType:errorForSwift:]", first);
+    }
+    if (class_getInstanceMethod(keybag, sel_registerName("importKeybagData:outError:"))) {
+      (void)register_hook(keybag, "importKeybagData:outError:", "BOOL", kImportArgs, 4,
+                          reinterpret_cast<IMP>(hook_kb_import), &g_orig_kb_import, &g_h_kb_import,
+                          @"-[AMSKeybag importKeybagData:outError:]", first);
+    }
+    if (class_getInstanceMethod(keybag, sel_registerName("importKeybagWithData:error:"))) {
+      (void)register_hook(keybag, "importKeybagWithData:error:", "BOOL", kImportArgs, 4,
+                          reinterpret_cast<IMP>(hook_kb_import_with_data), &g_orig_kb_import_with_data,
+                          &g_h_kb_import_with_data, @"-[AMSKeybag importKeybagWithData:error:]", first);
+    }
   }
-  if (class_getInstanceMethod(keybag, sel_registerName("importKeybagData:outError:"))) {
-    (void)register_hook(keybag, "importKeybagData:outError:", "BOOL", kImportArgs, 4,
-                        reinterpret_cast<IMP>(hook_kb_import), &g_orig_kb_import, &g_h_kb_import,
-                        @"-[AMSKeybag importKeybagData:outError:]", first);
+  if (Class ssAccount = objc_getClass("SSAccount")) {
+    if (class_getInstanceMethod(ssAccount, sel_registerName("getKeybagSyncDataWithType:completionHandler:"))) {
+      (void)register_hook(ssAccount, "getKeybagSyncDataWithType:completionHandler:", "v", kSSSyncArgs, 4,
+                          reinterpret_cast<IMP>(hook_ss_account_kbsync), &g_orig_ss_kb_sync, &g_h_ss_kb_sync,
+                          @"-[SSAccount getKeybagSyncDataWithType:completionHandler:]", first);
+    }
   }
 }
 

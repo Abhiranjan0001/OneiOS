@@ -1529,6 +1529,8 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                         } else {
                             return Sys::fail(d::ENOENT_);
                         }
+                    } else if &name[..nul] == bsd_net::netsrc::NAME {
+                        guest_put!(arg, bsd_net::netsrc::CONTROL_ID);
                     } else if let Some(id) =
                         bsd_net::netagent::control_id(&name[..nul]).or_else(|| bsd_net::utun::control_id(&name[..nul]))
                     {

@@ -42,18 +42,28 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
     // akd fail. It carries only the keychain role (it is not a store daemon).
     if (!strcmp(progname, "akd") || !strcmp(progname, "adid"))
         return kOneiOSAppleIDRoleKeychain;
-    // cdpd (Core Device Protection / iCloud Keychain escrow), cloudd (CloudKit) and apsd (APNs push)
-    // all write device-local keychain items that hit the same passcode-bound (akpu /
-    // kSecAttrAccessControl) path akd fails on, with no store/bag/FairPlay work: keychain-only
-    // downgrade, matching the vendored rw_proc_needs_kc_compat roster (compat_policy.h).
-    if (!strcmp(progname, "cdpd") || !strcmp(progname, "cloudd") || !strcmp(progname, "apsd"))
+    // cdpd (Core Device Protection / iCloud Keychain escrow), cloudd (CloudKit), apsd (APNs push),
+    // and the Octagon / iCloud / Find My / AirPods MagicPairing daemons write device-local keychain
+    // items that hit the same passcode-bound (akpu / kSecAttrAccessControl) path akd fails on:
+    // keychain-only downgrade, matching the injected-compat roster in proc.rs.
+    if (!strcmp(progname, "cdpd") || !strcmp(progname, "cloudd") || !strcmp(progname, "apsd") ||
+        !strcmp(progname, "com.apple.sbd") || !strcmp(progname, "ProtectedCloudKeySyncing") ||
+        !strcmp(progname, "TrustedPeersHelper") || !strcmp(progname, "bird") ||
+        !strcmp(progname, "cloudphotod") || !strcmp(progname, "photolibraryd") ||
+        !strcmp(progname, "dataaccessd") || !strcmp(progname, "calaccessd") ||
+        !strcmp(progname, "ckdiscretionaryd") || !strcmp(progname, "fileproviderd") ||
+        !strcmp(progname, "identityservicesd") || !strcmp(progname, "Passwords") ||
+        !strcmp(progname, "appleaccountd") || !strcmp(progname, "Preferences") ||
+        !strcmp(progname, "searchpartyd") || !strcmp(progname, "audioaccessoryd") ||
+        !strcmp(progname, "cloudpaird"))
         return kOneiOSAppleIDRoleKeychain;
     // redfin's libmescal also injects into accountsd: the SSV signing and storefront
     // normalization run there alongside the keychain downgrade.
     if (!strcmp(progname, "accountsd"))
         return kOneiOSAppleIDRoleKeychain | kOneiOSAppleIDRoleStore;
     if (!strcmp(progname, "appstored") || !strcmp(progname, "itunesstored") || !strcmp(progname, "AppStore") ||
-        !strcmp(progname, "amsaccountsd"))
+        !strcmp(progname, "amsaccountsd") || !strcmp(progname, "itunescloudd") || !strcmp(progname, "Music") ||
+        !strcmp(progname, "amsengagementd") || !strcmp(progname, "storekitd"))
         return kOneiOSAppleIDRoleBagShim | kOneiOSAppleIDRoleFairPlay | kOneiOSAppleIDRoleStore;
     // installd gets only the offline FairPlay signature-verification fallback for binaries just
     // decrypted by oneios-fairplayd. It is class-gated on MICodeSigningVerifier.
@@ -112,6 +122,242 @@ static inline int oneios_store_is_account_wizard_c(const char *path)
     return path && (strstr(path, "convertWizard") || strstr(path, "signupWizard") || strstr(path, "signUpWizard"));
 }
 
+static inline int oneios_host_has_dot_suffix_c(const char *host, const char *suffix)
+{
+    if (!host || !suffix)
+        return 0;
+    const size_t hlen = strlen(host);
+    const size_t slen = strlen(suffix);
+    return hlen > slen && host[hlen - slen - 1] == '.' && !strcasecmp(host + hlen - slen, suffix);
+}
+
+/*
+ * Match exact host `service` or a partitioned dash-prefixed host (`p42-buy.itunes.apple.com` for
+ * `buy.itunes.apple.com`). Rejects bare leading `-service` and unseparated prefixes (`notbuy...`).
+ */
+static inline int oneios_host_is_or_dash_suffix_c(const char *host, const char *service)
+{
+    if (!host || !service)
+        return 0;
+    if (!strcasecmp(host, service))
+        return 1;
+    const size_t hlen = strlen(host);
+    const size_t slen = strlen(service);
+    return hlen > slen + 1 && host[hlen - slen - 1] == '-' && !strcasecmp(host + hlen - slen, service);
+}
+
+/*
+ * True when an HTTP Cookie header carries an iTunes/Apple Music store auth cookie (`mz_at0-<dsid>=...`
+ * or `mz_at_ssl-<dsid>=...`). Silent PET re-auth (`auth/v1/native`, ~3475 B) grants `clearToken`
+ * without `passwordToken`, so iTunesCloud authenticates with `Cookie` + `X-Dsid` rather than `X-Token`.
+ */
+static inline int oneios_cookie_has_store_session_c(const char *cookie_hdr)
+{
+    if (!cookie_hdr || cookie_hdr[0] == '\0')
+        return 0;
+    static const char *const kPrefixes[] = {"mz_at0-", "mz_at_ssl-"};
+    for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
+        const char *prefix = kPrefixes[i];
+        const size_t plen = strlen(prefix);
+        for (const char *at = strstr(cookie_hdr, prefix); at; at = strstr(at + 1, prefix)) {
+            if (at != cookie_hdr && at[-1] != ' ' && at[-1] != ';' && at[-1] != '\t')
+                continue;
+            const char next = at[plen];
+            if (next != '\0' && next != '=' && next != ';')
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Fast-path check for a non-empty `guid=` query parameter (case-insensitive name) in a URL query string.
+ */
+static inline int oneios_query_has_guid_param_c(const char *query)
+{
+    if (!query || query[0] == '\0')
+        return 0;
+    const char *p = query;
+    while (*p) {
+        if ((p == query || p[-1] == '&') && !strncasecmp(p, "guid=", 5)) {
+            if (p[5] != '\0' && p[5] != '&')
+                return 1;
+        }
+        const char *amp = strchr(p, '&');
+        if (!amp)
+            break;
+        p = amp + 1;
+    }
+    return 0;
+}
+
+/*
+ * Apple Media Platform API hosts (amp-api.media.apple.com, amp-api.music.apple.com, amp-api-edge.apps.apple.com,
+ * etc.). These Daiquiri endpoints validate iOS platform=iphone and Bearer media tokens and return HTTP 403 when
+ * rewritten to a macOS User-Agent.
+ */
+static inline int oneios_is_amp_api_host_c(const char *host)
+{
+    if (!host || !oneios_host_has_dot_suffix_c(host, "apple.com"))
+        return 0;
+    return !strncasecmp(host, "amp-api.", 8) || !strncasecmp(host, "amp-api-", 8);
+}
+
+/*
+ * Store bag/init hosts that must always keep iOS's native User-Agent so Apple returns the iOS bag
+ * rather than a macOS bag missing iOS keys.
+ */
+static inline int oneios_is_store_bag_host_c(const char *host)
+{
+    if (!host)
+        return 0;
+    return !strcasecmp(host, "bag.itunes.apple.com") || !strcasecmp(host, "init.itunes.apple.com");
+}
+
+/*
+ * Whether an HTTPS request should carry the macOS store session User-Agent instead of iOS's native UA.
+ * Explicit store/buy/auth and Apple Music/iTunesCloud endpoints match even when `X-Token` is absent
+ * (e.g. cookie-only `mz_at0-` / `mz_at_ssl-` sessions after a silent PET refresh without `passwordToken`).
+ * Any other non-excluded `*.apple.com` host matches dynamically when `has_store_auth` is set (`X-Token`,
+ * `X-Dsid`, or store session cookie). Loopback, GSA, iCloud, AMP API (`amp-api*.apple.com`), bag/init
+ * hosts (`bag.itunes.apple.com`, `init.itunes.apple.com`), non-Apple hosts, and account wizards always
+ * keep iOS's native User-Agent.
+ */
+static inline int oneios_store_request_needs_session_ua_c(const char *host, const char *path, int has_store_auth)
+{
+    if (!host || host[0] == '\0')
+        return 0;
+    if (!strcasecmp(host, "127.0.0.1") || !strcasecmp(host, "localhost") || !strcmp(host, "::1") ||
+        !strcmp(host, "[::1]"))
+        return 0;
+    if (oneios_is_gsa_host_c(host))
+        return 0;
+    if (!strcasecmp(host, "icloud.com") || oneios_host_has_dot_suffix_c(host, "icloud.com"))
+        return 0;
+    if (oneios_is_amp_api_host_c(host))
+        return 0;
+    if (oneios_is_store_bag_host_c(host))
+        return 0;
+    if (oneios_store_is_account_wizard_c(path))
+        return 0;
+
+    const int is_apple = oneios_host_has_dot_suffix_c(host, "apple.com");
+    if (!is_apple)
+        return 0;
+
+    if (oneios_host_is_or_dash_suffix_c(host, "buy.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "pd.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "entitlements.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "ts.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "musicstatus.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "radio.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "downloaddispatch.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "mzstorekit.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "sync.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "se2.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "play.itunes.apple.com"))
+        return 1;
+    if (!strcasecmp(host, "auth.itunes.apple.com") && path && !strncmp(path, "/auth/v1/native", 15))
+        return 1;
+    if (path && (strstr(path, "buyProduct") || strstr(path, "volumeStoreDownloadProduct")))
+        return 1;
+    return has_store_auth ? 1 : 0;
+}
+
+/*
+ * Which User-Agent profile to use for an HTTPS request:
+ *   - KeepNative (0): keep iOS's native User-Agent (bag/init, GSA, iCloud, AMP API, wizards, non-Apple).
+ *   - iTunes (1): reserved for `iTunes/12.13 (Macintosh; OS X 14.5)` if explicitly selected.
+ *   - Configurator (2): `Configurator/2.21` for `POST auth.itunes.apple.com/auth/v1/native` and store
+ *     session/purchase requests (phone-tested on 24C69: `iTunes/12.13` returned HTTP 500/204 empty
+ *     responses on `auth/v1/native`, whereas `Configurator/2.21` returns HTTP 200 with `passwordToken`).
+ */
+enum {
+    kOneiOSStoreUAKeepNative = 0,
+    kOneiOSStoreUAiTunes = 1,
+    kOneiOSStoreUAConfigurator = 2,
+};
+
+static inline int oneios_store_request_ua_mode_c(const char *host, const char *path, int has_store_auth)
+{
+    if (!oneios_store_request_needs_session_ua_c(host, path, has_store_auth))
+        return kOneiOSStoreUAKeepNative;
+    return kOneiOSStoreUAConfigurator;
+}
+
+/*
+ * Non-sensitive summary of Set-Cookie headers returned by a sign-in response (total count, expired count,
+ * and whether live non-expired `mz_at0-<dsid>` / `mz_at_ssl-<dsid>` cookies were set). Never records
+ * cookie values or account DSIDs.
+ */
+typedef struct {
+    unsigned total;
+    unsigned expired;
+    int has_mz_at0;
+    int has_mz_at_ssl;
+} oneios_signin_cookie_summary_t;
+
+static inline void oneios_signin_cookie_summary_add_c(oneios_signin_cookie_summary_t *summary, const char *name,
+                                                      int is_expired)
+{
+    if (!summary || !name || name[0] == '\0')
+        return;
+    ++summary->total;
+    if (is_expired) {
+        ++summary->expired;
+        return;
+    }
+    if (!strncmp(name, "mz_at0-", 7) && name[7] != '\0')
+        summary->has_mz_at0 = 1;
+    else if (!strncmp(name, "mz_at_ssl-", 10) && name[10] != '\0')
+        summary->has_mz_at_ssl = 1;
+}
+
+/*
+ * Whether an HTTPS store request needs Type-2 device-machine AMD headers (`X-Apple-AMD`, `X-Apple-AMD-M`)
+ * supplied from oneios-anisetted because the client's native FairPlay/ADI path cannot generate them
+ * (`ICFairPlayError -45061`) or AMS skips them on cookie/PET sessions.
+ * Covers Apple Music / iTunesCloud endpoints (`musicstatus`, `downloaddispatch`, `radio`, `play`,
+ * `sync`, `se2`, `mzstorekit`) and `entitlements.itunes.apple.com` regardless of whether `X-Token`
+ * is present. Never overwrites existing `X-Apple-AMD` headers and never touches bag/init, GSA,
+ * iCloud, AMP API, or account wizard requests.
+ */
+static inline int oneios_store_request_needs_amd_headers_c(const char *host, const char *path, int has_store_auth,
+                                                           int has_amd)
+{
+    (void)has_store_auth;
+    if (!host || host[0] == '\0' || has_amd)
+        return 0;
+    if (oneios_store_is_account_wizard_c(path))
+        return 0;
+    if (oneios_host_is_or_dash_suffix_c(host, "musicstatus.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "entitlements.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "downloaddispatch.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "radio.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "play.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "sync.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "se2.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "mzstorekit.itunes.apple.com"))
+        return 1;
+    return 0;
+}
+
+/*
+ * akd -[AKAppleIDPushHelperService _publicAPSToken] fast-nil decision (ported from MIT AppleAuthStoreCompat.mm).
+ * When _pushServiceQueue and _apsConnection ivars are present and [_apsConnection publicToken] is nil, return
+ * fast-nil (1) so akd does not block _apsTokenSemaphore for 30 s per AuthKit request (APSTokenPopulate).
+ * Passes through (0) whenever APNs has a real token, ivars are absent, or inside a re-entrant probe.
+ */
+static inline int oneios_akd_aps_token_should_fast_nil_c(int in_probe, int has_ivars, int has_queue, int has_conn,
+                                                         int has_token)
+{
+    if (in_probe || !has_ivars || !has_queue)
+        return 0;
+    if (has_conn && has_token)
+        return 0;
+    return 1;
+}
+
 /*
  * Seconds to wait before the store sign-in is sent again, or -1 for never. repeats is how many times this sign-in was
  * sent again already. Only answers that Apple's front door gives without looking at the account count (empty,
@@ -156,6 +402,67 @@ static inline void oneios_store_signin_accepted_c(oneios_store_signin_budget_t *
     budget->next = (budget->next + 1) % ONEIOS_STORE_SIGNIN_BURST;
     if (budget->count < ONEIOS_STORE_SIGNIN_BURST)
         ++budget->count;
+}
+
+/*
+ * Short deduplication window for identical (account, credential) store sign-in bursts (e.g. appstored
+ * verifying several subscription segments at once). Replaying the accepted HTTP 200 status=0 result avoids
+ * hammering Apple with duplicate auth/v1/native calls (which causes Apple to return failureType on the 4th
+ * call in ~10 s) and avoids refusing foreground PET verification with NSURLErrorResourceUnavailable (-1008),
+ * which causes AMSAuthenticateTask in App Store and Music to wipe the stored PET and pop up a password prompt.
+ */
+#define ONEIOS_STORE_SIGNIN_COALESCE_WINDOW 30
+
+static inline int oneios_store_signin_cache_eligible_c(long http_status, int plist_status_is_zero,
+                                                       int has_failure_type, size_t data_len)
+{
+    return http_status == 200 && plist_status_is_zero && !has_failure_type && data_len > 0;
+}
+
+static inline int oneios_store_signin_can_replay_cache_c(int has_cached, int same_account, int same_credential,
+                                                         int budget_allowed, long long cached_at, long long now)
+{
+    if (!has_cached || !same_account || now < cached_at)
+        return 0;
+    const long long age = now - cached_at;
+    if (same_credential && age < ONEIOS_STORE_SIGNIN_COALESCE_WINDOW)
+        return 1;
+    if (!budget_allowed && age < ONEIOS_STORE_SIGNIN_WINDOW)
+        return 1;
+    return 0;
+}
+
+/*
+ * Extended replay/cache-replacement policy that tracks whether the cached `auth/v1/native` answer carried
+ * a `passwordToken` (versus a ~3475 B silent PET refresh that carries `clearToken` only).
+ * - Identical `(account, credential)` bursts within 30 s still coalesce regardless of `passwordToken`.
+ * - Budget-exhausted fallback across a different credential only replays when the cached answer carries
+ *   `passwordToken`, so a token-less refresh never masks an interactive/password-token request.
+ * - A still-fresh cached answer that has `passwordToken` is never overwritten by one that lacks it.
+ */
+static inline int oneios_store_signin_can_replay_cache_ex_c(int has_cached, int same_account, int same_credential,
+                                                            int budget_allowed, int cached_has_password_token,
+                                                            long long cached_at, long long now)
+{
+    if (!has_cached || !same_account || now < cached_at)
+        return 0;
+    const long long age = now - cached_at;
+    if (same_credential && age < ONEIOS_STORE_SIGNIN_COALESCE_WINDOW)
+        return 1;
+    if (!budget_allowed && age < ONEIOS_STORE_SIGNIN_WINDOW && (same_credential || cached_has_password_token))
+        return 1;
+    return 0;
+}
+
+static inline int oneios_store_signin_should_replace_cache_c(int has_cached, int same_account,
+                                                             int cached_has_password_token, int new_has_password_token,
+                                                             long long cached_at, long long now)
+{
+    if (!has_cached || !same_account || now < cached_at || now - cached_at >= ONEIOS_STORE_SIGNIN_WINDOW)
+        return 1;
+    if (cached_has_password_token && !new_has_password_token)
+        return 0;
+    return 1;
 }
 
 /*
@@ -229,6 +536,45 @@ static inline int oneios_appleid_should_bypass_fairplay_agent_c(int kernel_has_f
             return 0;
     }
     return kernel_has_fairplay_bridge ? 0 : 1;
+}
+
+/*
+ * Require an effectively enabled fairplayd LaunchDaemon plist even when the kernel FairPlayIOKit
+ * bridge is present (on native iKernel, `fairplay.rs` publishes `com_apple_driver_FairPlayIOKit`
+ * while `launchd.rs` disables `com.apple.fairplayd.H2` in `disabled.plist`).
+ */
+static inline int oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(int kernel_has_fairplay_bridge,
+                                                                             int daemon_plists_present,
+                                                                             const char *env_override)
+{
+    if (env_override) {
+        if (!strcmp(env_override, "1"))
+            return 1;
+        if (!strcmp(env_override, "0"))
+            return 0;
+    }
+    return (kernel_has_fairplay_bridge && daemon_plists_present) ? 0 : 1;
+}
+
+/*
+ * Pure decision for `oneios_fp_native_daemon_available()` (dead-XPC guard): returns 1 only when a
+ * native fairplayd can actually answer. `hw_probe_absent` is 1 when IOKit confirms no SEP/FairPlay
+ * hardware; `env_dead_xpc` ("1"/"0") explicitly forces the guard on (return 0) or off (return 1).
+ */
+static inline int oneios_fp_daemon_effectively_available_c(int kernel_has_bridge, int hw_probe_absent,
+                                                           int daemon_plists_present, const char *env_dead_xpc)
+{
+    if (env_dead_xpc) {
+        if (!strcmp(env_dead_xpc, "1"))
+            return 0;
+        if (!strcmp(env_dead_xpc, "0"))
+            return 1;
+    }
+    if (!daemon_plists_present)
+        return 0;
+    if (kernel_has_bridge)
+        return 1;
+    return hw_probe_absent ? 0 : 1;
 }
 
 static inline int oneios_appleid_keychain_action_c(int has_access_control, int accessible_is_akpu)

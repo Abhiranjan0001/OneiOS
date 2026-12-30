@@ -32,21 +32,29 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    prefers the second one; when it cannot be fetched the command says so and keeps the kit with AOSKit alone.
    and `oneios-tool sapd native --runtime` stages it alongside CoreFP. If an existing phone's staged `sapd-kit` or
    image add-on predates `oneios-anisetted` (or has no `sapd-kit` yet, unless explicitly disabled),
-   `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted` and compat shims
-   from the staged runtime's `gpuaddon` so Apple ID works on the first boot after a runtime update without
-   rebuilding the image, while `oneios-tool image patches` flags any stale `sapd-kit` lacking `oneios-anisetted`
-   or `AOSKit_x86_64` as `missing` so the OneOS app atomically refreshes it via `sapd-kit <dir> replace`.
+   `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted`,
+   `oneios-fairplayd` and compat shims from the staged runtime's `gpuaddon` so Apple ID works on the
+   first boot after a runtime update without rebuilding the image, and prefers `/data/sapd-kit` over an
+   older image add-on or overlay whenever the kit supplies `oneios-anisetted`, `oneios-fairplayd` or
+   NAC slices (`AOSKit_x86_64` / `AppleAccount_26A434`) that the image lacks. `oneios-tool image patches`
+   flags any stale `sapd-kit`, `image/kernel.kc.gpuaddon` or `image/overlay/userland/sapd` lacking
+   `oneios-anisetted`, `oneios-fairplayd` or a NAC slice as `missing` so the OneOS app automatically
+   refreshes it via `sapd-kit <dir> replace` (and recognizes `sapd-kit` once staged).
    Native `ikernel` injects `liboneios-appleid.dylib` across the full hosted `0124` + `0136` auth, iCloud,
    StoreKit, and `installd` daemon allowlist (host-tested only, #574).
-2. After verifying the selected kit, sidecar or overlay, the tool takes `liboneios-appleid.dylib`
-   from the matching installed runtime even when the source already has every optional file.
+2. After verifying the selected kit, sidecar or overlay, the tool refreshes all runtime-shipped
+   compatibility shims (`liboneios-appleid.dylib`, `liboneios-activation.dylib`,
+   `liboneios-location.dylib`, `liboneios-fairplay.dylib`) and daemons (`oneios-anisetted`,
+   `oneios-fairplayd`) from the matching installed runtime even when the source already has every
+   optional file.
    It uses the native root's `ProductBuildVersion` (the image manifest build if absent), preferring
    `kernel/<build>/gpuaddon` over `kernel/gpuaddon`. The default must identify the build through
-   its kernel profile or a bundle `oneios-target` to replace a library. Any conflicting target leaves
+   its kernel profile or a bundle `oneios-target` to replace a binary. Any conflicting target leaves
    the source in place. The runtime archive must match its SHA-256
-   in `runtime.json` to replace a library, and the replacement must be a signed arm64 or arm64e
-   iOS Mach-O dylib. Invalid inputs fail preparation. Older runtimes without the member keep the
-   checked source copy. Existing companion libraries, daemons and owner assets stay with the source.
+   in `runtime.json` to replace a binary, and each replacement must be a signed arm64 or arm64e
+   iOS Mach-O executable or dylib as expected. Invalid inputs fail preparation. Older runtimes without
+   a member keep the checked source copy. Owner assets (`sapd-ios`, Mescal, CoreFP and NAC slices) stay
+   with the selected source.
    The tool writes the session payload and a copy of the current launchd cache under
    `<ikernel-scratch>/native-sapd`. Only those mounts are presented read-only to the guest at
    `/private/var/oneios/native-sapd` and `/System/Library/xpc/launchd.plist`.
@@ -591,7 +599,12 @@ the remaining hooks of the same activator from being installed, and the activato
   `libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib` when `sapd` is also active):
   - In `akd` and `accountsd`: interposes `SecItemAdd` / `SecItemUpdate` and hooks `ACDKeychain` /
     `ACDKeychainManager` to downgrade passcode-bound (`akpu` / `kSecAttrAccessControl`) writes to
-    `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (`cku`) and clear `requiresTouchID`.
+    `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (`cku`) and clear `requiresTouchID`. In `akd`, also hooks
+    `-[AKAppleIDPushHelperService _publicAPSToken]` (ported from MIT `AppleAuthStoreCompat.mm`,
+    `oneios_akd_aps_token_should_fast_nil_c`) to return `nil` immediately when `_apsConnection.publicToken` is `nil`
+    instead of blocking `_apsTokenSemaphore` for 30 s per `APSTokenPopulate` (passing through unchanged whenever APNs
+    yields a real token; host-tested, not yet phone-booted). Proof line in `ioslog.txt`:
+    `OneiOSAppleID: AKAppleIDPushHelperService _publicAPSToken fast-nil`.
   - In `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore`: hooks `ISAMSBagShim` (`arrayForKey:` and
     `_bagValueForKey:valueType:`) to return a frozen `AMSBagValue` with the 11 `absinthe-requests` rules from
     `tools/sapd/compat/AbsintheBag.h` whenever the key is missing or an `AMSFailingBagValue`.
@@ -599,7 +612,8 @@ the remaining hooks of the same activator from being installed, and the activato
     as Apple Configurator 2.21 with the store machine's headers, as `ipatool` 2.8.3 signs in (its issue 642). Phone-proven
     on SM-S928B, iOS 27.3 `24C69`, 2026-12-26: the account was signed in to the App Store. Proof lines in sapd's log:
     `store sign-in: sent as Configurator (store machine 1, store GUID 1)`, then `store sign-in: HTTP 200` with `bytes`
-    above 0 and `passwordToken` among the names. `ONEIOS_STORE_UA` overrides the user agent. The hook is on
+    above 0, non-sensitive cookie counts (`ck=... exp=... mz_at0=... mz_at_ssl=...`), and `passwordToken` among the
+    names. `ONEIOS_STORE_UA` overrides the user agent. The hook is on
     `-[AMSURLSession createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:
     requestCompletionHandler:]`, which every task of 27.3 goes through; the `dataTaskWithRequest:...` methods only wrap it.
     An earlier way, `/auth/v1/native/fast/` as the Mac App Store, was dropped by Apple's front door on the same phone
@@ -611,10 +625,17 @@ the remaining hooks of the same activator from being installed, and the activato
     as the clients that work do (`OneiOSStoreSignIn.mm`). Proof line: `store sign-in: sent again in 30 s`.
   - iOS signs in again for each store request that is answered with 401. When the store did not take the session, that was
     29 accepted sign-ins in 80 s (same phone and day), then HTTP 429. After four accepted sign-ins in
-    120 s `accountsd` sends no more (`oneios_store_signin_allowed_c`); the next one gets
-    `NSURLErrorResourceUnavailable`. The limit was phone-booted while it still counted sign-ins that Apple's front door had
-    dropped, and then held one back right after a purchase; that it counts accepted ones only is host-tested. Proof line
-    in sapd's log: `store sign-in: not sent, 4 accepted in the last 120 s already`.
+    120 s `accountsd` sends no more (`oneios_store_signin_allowed_c`). Identical `(appleId, credential)` bursts within
+    30 s (`ONEIOS_STORE_SIGNIN_COALESCE_WINDOW`) and same-account verifications when the 4-per-120 s budget is full
+    replay the most recent accepted `HTTP 200 status=0` result (`oneios_store_signin_can_replay_cache_ex_c`,
+    invalidated on any `failureType` or 4xx/5xx error) instead of returning `NSURLErrorResourceUnavailable` (-1008),
+    which previously caused `AMSAuthenticateTask` in App Store and Music to wipe the stored PET and show a password
+    prompt. A fresh cached response carrying `passwordToken` is never overwritten by a token-less silent PET refresh
+    (`~3475 B`, `clearToken` only; `oneios_store_signin_should_replace_cache_c`), and a token-less refresh is never
+    replayed across a different credential when the budget is full (host-tested, not yet phone-booted). Proof lines in
+    sapd's log: `store sign-in: coalesced duplicate within 30 s`,
+    `store sign-in: replayed recent accepted session (budget full)`, or `store sign-in: not sent, 4 accepted in the
+    last 120 s already` when no cached session applies.
   - What uses the session names the same client as the sign-in: purchases, `pd`, `entitlements` and `ts.itunes.apple.com`.
     When the sign-in was Configurator's and the purchase the Mac App Store's, `buyProduct` answered
     `MZCommerce.ASN.MissingPasswordToken` (2070) and `pd` 401 (same phone and day). An app's purchase also goes to
@@ -650,14 +671,51 @@ the remaining hooks of the same activator from being installed, and the activato
     `-[AMSURLSession shouldEnableReversePushForTask:]` reads as "disabled by caller". The 0 it answered before means "not
     said". The `reversePushSamplingPercentageForTask:` hook is only installed where that method returns a number.
     Phone-booted on the same phone; proof line in iOS's log: `Reverse push disabled by caller`.
-  - In the same processes `+[AMSDevice deviceGUID]` and `uniqueDeviceId` answer the provider's store GUID, 12 hex digits
-    as on a Mac, instead of this phone's identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's
-    body names it, and the purchases after it have to name the same one. Without a provisioned machine iOS's own answer
-    stays. Proof line: `OneiOSStoreGuid: the store GUID is the provisioned machine's`.
+  - In the same processes (`appstored`, `itunesstored`, `AppStore`, `amsaccountsd`, `itunescloudd`, `Music`,
+    `amsengagementd`, `storekitd`, and `accountsd`), `+[AMSDevice deviceGUID]`, `+[AMSDevice uniqueDeviceId]`, and
+    `-[ICDeviceInfo deviceGUID]` answer the provider's store GUID, 12 hex digits as on a Mac, instead of this phone's
+    identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's body names it, and signed-in Store,
+    Music (`iTunesCloud`), and subscription requests after it carry the same GUID (aligning both `X-Guid` headers and
+    `?guid=` URL query parameters) and Configurator `User-Agent` across `AMSURLSession` and `NSURLSession`
+    (`dataTaskWithRequest:*`, `uploadTaskWithRequest:*`, and `downloadTaskWithRequest:*`). Session UA alignment covers
+    explicit Store/Music endpoints (`buy`, `pd`, `entitlements`, `ts`, `musicstatus`, `radio`, `downloaddispatch`,
+    `mzstorekit`, `sync`, `se2`, and `play.itunes.apple.com`, including `pNN-` partitions) even on cookie-only
+    sessions (`X-Dsid` or `Cookie: mz_at0-`/`mz_at_ssl-` when `X-Token` is absent), plus any other non-excluded
+    `*.apple.com` request carrying store auth (`oneios_store_request_needs_session_ua_c`, leaving `bag.itunes.apple.com`,
+    `init.itunes.apple.com`, GSA, iCloud, AMP API `amp-api*.apple.com` endpoints, logged-out catalog requests, and
+    account wizards with iOS's native `User-Agent`). `iTunesCloud` FairPlay SAP signing (`ICSAPSession` /
+    `ICFPSAPContext`) is routed to loopback `sapd` alongside `SSVFairPlaySAPSession`
+    (`oneios_appleid_activate_ic_signing`), Type-2 `X-Apple-AMD` / `X-Apple-AMD-M` headers (without
+    `X-Apple-AMD-RINFO`, matching stock iOS `AMSAnisette` type 2) from
+    `oneios-anisetted` are attached when absent on `musicstatus`, `entitlements`, `downloaddispatch`, `radio`, `play`,
+    `sync`, `se2`, and `mzstorekit.itunes.apple.com` (`oneios_store_request_needs_amd_headers_c`), `iTunesCloud`
+    machine-data actions (`X-Apple-Action: SP|SM|RP` via `ICMachineDataActionHandler` and
+    `ICMachineData{Provision,Sync,Erase}Operation` in `OneiOSStoreMachine.mm`) route through `oneios-anisetted`
+    `/store?reprovision=1` instead of failing with `ICFairPlayError -43004`, and `AMSKeybag` + `SSAccount` kbsync/import
+    fallbacks in `OneiOSFairPlayCompat.mm` cover all ObjC and Swift selectors
+    (`keybagSyncDataWithAccountID:transactionType:error:`, `keybagSyncData:transactionType:outError:`,
+    `keybagSyncDataWithAccountID:transactionType:errorForSwift:`, `importKeybagWithData:error:`,
+    `importKeybagData:outError:`, and `-[SSAccount getKeybagSyncDataWithType:completionHandler:]`; all host-tested,
+    not yet phone-booted). Without a
+    provisioned machine iOS's own answer stays. Proof lines:
+    `OneiOSStoreGuid: the store GUID is the provisioned machine's`,
+    `OneiOSAppleID: ICSAPSession signData ... -> sapd ...`,
+    `OneiOSAppleID: aligned session host=... ua=... guid=... amd=... auth=... xtok=... dsid=... ck=...`,
+    `OneiOSFairPlay: SSAccount kbsync fallback dsid=...`, and
+    `store machine (iTunesCloud): action SP -> provider 200`.
     Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): `store GUID 1` in the sign-in's proof line.
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
-    `AvpFairPlayDriver`); when 0118 is present, `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` is kept native
-    so real `fairplayd.H2` flows are untouched (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0`).
+    `AvpFairPlayDriver`) **and** checks that at least one `com.apple.fairplayd*` LaunchDaemon plist is effectively
+    enabled and registered with `launchd` (`bootstrap_look_up` probe in `oneios_fp_daemon_plists_effectively_present()`
+    / `oneios_fp_daemon_effectively_available_c` / `oneios_appleid_should_bypass_fairplay_agent_with_daemons_c`): only
+    when both the bridge and an active daemon service are present is `-[AMSUserAgent _sharedComponentFairPlayDeviceType]`
+    kept native and the dead-XPC guard kept off. On native iKernel (where `fairplay.rs` publishes
+    `com_apple_driver_FairPlayIOKit` while `launchd.rs` removes `com.apple.fairplayd.H2`), `AMSUserAgent` takes the
+    fallback path and the dead-XPC guard arms automatically (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0` and
+    `ONEIOS_FP_DEAD_XPC=1|0`). Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-30):
+    `OneiOSAppleID: FairPlay dead-XPC guard armed` in `appstored` and `itunescloudd`,
+    `OneiOSAppleID: aligned session host=musicstatus.itunes.apple.com ua=1 guid=0 amd=1 auth=1`, and zero
+    `AMSErrorDomain Code=505` errors.
 - `/System/Library/Extensions/liboneios-activation.dylib` (`tools/sapd/compat/OneiOSActivation.mm`) ->
   `mobileactivationd`: interposes `MGCopyAnswer` strictly inside `mobileactivationd` to answer dev-fuse values
   (`CertificateProductionStatus=0`, `EffectiveProductionStatusAp=0`, `CertificateSecurityMode=1`,

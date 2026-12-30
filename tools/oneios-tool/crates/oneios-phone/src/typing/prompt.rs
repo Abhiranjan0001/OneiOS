@@ -11,8 +11,12 @@ const PROMPT: &[u8] =
 const END: &[u8] = b"\x1b[?2004l\r\n";
 
 pub(super) fn read() -> Result<Zeroizing<Vec<u8>>> {
+    read_labeled(PROMPT)
+}
+
+pub(super) fn read_labeled(label: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let tty = OpenOptions::new().read(true).write(true).open("/dev/tty").context("typing requires a terminal")?;
-    prompt(&tty)
+    prompt(&tty, label)
 }
 
 struct Terminal<'a> {
@@ -45,7 +49,7 @@ fn set_mode(tty: &File, mode: &libc::termios) -> io::Result<()> {
     Ok(())
 }
 
-fn prompt(mut tty: &File) -> Result<Zeroizing<Vec<u8>>> {
+fn prompt(mut tty: &File, label: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let mut saved = std::mem::MaybeUninit::uninit();
     // SAFETY: tcgetattr initializes the output on success. Raw mode makes Ctrl-C
     // an input byte so cancellation follows the same cleanup path as other errors.
@@ -59,7 +63,7 @@ fn prompt(mut tty: &File) -> Result<Zeroizing<Vec<u8>>> {
         set_mode(tty, &raw)?;
         Terminal { tty, saved: Some(saved) }
     };
-    tty.write_all(PROMPT)?;
+    tty.write_all(label)?;
     let result = line(tty);
     guard.restore().context("restoring terminal input")?;
     result
@@ -135,7 +139,7 @@ mod tests {
             let original = flags(&slave);
             // Keep the slave open until the master has read the final terminal output.
             let _slave_guard = slave.try_clone().unwrap();
-            let worker = std::thread::spawn(move || (prompt(&slave), flags(&slave)));
+            let worker = std::thread::spawn(move || (prompt(&slave, PROMPT), flags(&slave)));
             let mut shown = [0u8; PROMPT.len()];
             master.read_exact(&mut shown).unwrap();
             assert_eq!(shown, PROMPT);

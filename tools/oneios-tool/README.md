@@ -104,7 +104,7 @@ only to the other phone commands. After a timeout, check the focused field befor
 
 | Tool | Runs | Notes |
 |---|---|---|
-| `screenshot` | `phone screenshot --out FILE` | the PNG comes back as MCP image content and the path as text |
+| `screenshot` | `phone screenshot --out FILE` | captures the native iKernel SDR compositor and returns a PNG plus its local path |
 | `tap(x, y)` | `phone inject tap X Y` | percent of the screen, 0 to 100 |
 | `type(text)` | native keyboard link | one line of printable US ASCII (1 to 128 characters) into the focused field; never sends Return |
 | `power_button` | `phone inject power` | the guest's power key, once |
@@ -2501,6 +2501,27 @@ The index: built in 26.4 s (1068.8 MiB; 4,696 images, 11,365,799 symbols kept). 
 (18 of 18 on sets from four real logs; `dsc.py` 0.03-53 s, `sym` 3-170 ms) is in [todo_rust.md](todo_rust.md).
 Not compared on Linux: address sets from real phone logs (none on the box).
 
+## sym macho
+
+`oneios-tool sym macho` inspects standalone 64-bit arm64/arm64e Mach-O binaries (including fat/universal archives,
+selecting the arm64e slice first, then arm64) without invoking external `llvm-objdump` or `llvm-mc` processes. It
+uses `object` for Mach-O/fat/segment/section/symbol/indirect-symbol parsing and `yaxpeax-arm` (`yaxpeax-arch`) for
+pure-Rust AArch64/arm64e disassembly (including PAC instructions such as `pacibsp`, `autibsp`, `blraa`, `braa`, and
+`retab`), layered with Apple-specific arm64e dyld chained-fixup, `__objc_stubs`, and `__cfstring` resolution.
+
+```sh
+oneios-tool sym macho sections FILE                    # segments and sections with VMA, size, file offset, protections
+oneios-tool sym macho strings FILE [--grep PAT] [--limit N]   # __cstring, __oslogstring, and C-string literal sections with CFString links
+oneios-tool sym macho imports FILE [--grep PAT] [--all]       # __auth_stubs / __stubs VMA -> imported symbol (--all adds __objc_stubs and GOT)
+oneios-tool sym macho xref FILE TARGET [--limit N]     # single-pass __text scan (adrp+add/ldr/str, adr, b/bl, cond branches, __cfstring)
+oneios-tool sym macho dis FILE VMA [COUNT]             # bounded pure-Rust disassembly (default 40, max 4096) with stub/symbol/string notes
+oneios-tool sym macho read FILE VMA [COUNT] [--width 4|8]     # dump u32/u64 words with PAC/chained-pointer decoding and vtable/CFString notes
+```
+
+`xref` accepts a hex VMA (`0x...`), a symbol/stub name, or a string substring, automatically expanding any matched C
+string to its `__cfstring` entry and reporting xrefs to both. `sym dis` also uses `yaxpeax-arm` directly with no
+external `llvm-mc` dependency. Host-tested via synthetic arm64e/fat Mach-O fixtures in `crates/oneios-sym/src/macho.rs`.
+
 ## sym kernel
 
 `oneios-tool sym kernel` names the kernel addresses of an xnuhost panic: the member and segment of the kernel
@@ -3250,21 +3271,22 @@ Existing icon placements, folders and widgets stay in their original slots.
 - **Playback.** Use [`phone media-waits`](../../docs/port-handoff/media-waits.md) during
   native takeover. Compare two snapshots only when session and process start times
   agree. The snapshot includes AirPlay TCP queue sizes and timers without
-  addresses. Counters and wait states cannot establish audible playback.
+  addresses. Add `--client NAME` to include one exact guest process name
+  (1–14 ASCII letters, digits, dots, hyphens or underscores) and its TCP
+  and UDP queues. Counters and wait states cannot establish audible playback.
   Add `--stacks` for the playback daemon or `--clock-stacks` for the clock
   daemon. Each writes guest stacks asynchronously to the private host log.
   Run [`phone media-sample`](../../docs/port-handoff/boot45-playback.md) and open its
   printed URL in Safari on the test phone. It serves a 40-second, 48 kHz stereo WAV
   locally and removes its temporary adb reverse mapping. Check the final contiguous
   byte count, then confirm playback and a seek after the server exits.
-- **Capture.** Use `phone pull-log DIR --native` before returning to One UI. For an intended
-  [screenshot](../../docs/port-handoff/native-screenshot.md) use
-  `oneios-tool phone screenshot --out out/private/current.png` on an unlocked, non-sensitive screen
-  outside benchmarks. Power + Volume Up is sent once. Exactly one new SDR PNG must appear within
-  12 seconds. Full-Screen Previews may require manual saving. The command leaves the original
-  in iOS Photos and creates a new 0600 host file. Native sessions read DCIM under `ikernel-root`.
-  Hosted takeover uses APFS. Both modes require a ready session and the display fully on.
-  Screenshots have no temperature cutoff of their own. Session thermal controls still apply.
+- **Capture.** Use `phone pull-log DIR --native` before returning to One UI. Use
+  `oneios-tool phone screenshot --out out/private/current.png` on an awake, upright SDR iKernel
+  session with the updated runtime. The host writes a new mode-0600 sRGB PNG from the compositor
+  before panel color calibration and brightness. Add `--photos` for the
+  [guest's Power + Volume Up screenshot](../../docs/port-handoff/native-screenshot.md). It leaves
+  the original in iOS Photos and works in hosted or native takeover. Full-Screen Previews may
+  require manual saving. Take screenshots outside benchmarks.
 
 [Boot 40 on the S24 Ultra](../../docs/building.md#native-phone-validation)
 ([PR 275](https://github.com/akshaynexus/OneiOS/pull/275)) verified 16 backup files, ran paired
@@ -3321,6 +3343,7 @@ oneios-tool phone ikernel aiocheck [--from DIR] # asynchronous file I/O with iOS
 oneios-tool phone ikernel ipccheck [--from DIR] # semaphore permits and Mach rights with iOS stopped
 oneios-tool phone ikernel backportcheck [--from DIR] # signed native regression suite with iOS stopped
 oneios-tool phone media-waits                  # one live native media process snapshot
+oneios-tool phone media-waits --client YouTube # also check the player's own network queues
 oneios-tool phone media-waits --stacks         # also request mediaplaybackd stacks in xnuhost.log
 oneios-tool phone media-waits --clock-stacks   # request clocksyncd stacks instead
 oneios-tool phone media-sample                 # local direct URL playback fixture
@@ -3385,7 +3408,18 @@ oneios-tool phone inject text --enter         # send Return after the hidden tex
 oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
 oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
 oneios-tool phone inject seq [--file PATH] [STEP...]                 # scripted touch/wait benchmark sequence (e.g. bench/*.seq)
-oneios-tool phone screenshot --out NEW.png    # normal guest screenshot during takeover, retained in Photos
+oneios-tool phone screenshot --out NEW.png    # fast private PNG from the awake iKernel SDR compositor
+oneios-tool phone screenshot --photos --out NEW.png  # guest gesture screenshot, retained in Photos
+oneios-tool phone pull-log DIR --native --apple-account [--since UTC]  # export only Apple Account logs and reports
+oneios-tool phone benchmark apple-account run NEW_DIR  # one incorrect-password test on the S24 Ultra
+oneios-tool phone benchmark apple-account collect DIR  # logs from the test's UTC start time
+oneios-tool phone benchmark voice-memos OUT_DIR [--record-secs 4] [--open-via spotlight|coords] [--app-xy X,Y] [--record-xy X,Y] [--stop-xy X,Y] [--no-screenshots] [--json]
+                                              # live Voice Memos mic capture test: opens app, records, captures screenshots + logs, classifies PASS/FAIL
+oneios-tool phone benchmark voice-memos --analyze DIR [--json]       # offline Voice Memos PASS/FAIL check on saved DIR (xnuhost.log + ioslog.txt)
+oneios-tool phone benchmark siri OUT_DIR [--listen-secs 4] [--trigger spotlight|side-button|coords] [--siri-xy X,Y] [--no-screenshots] [--json]
+                                              # live Siri mic test: triggers Siri, listens, captures screenshots + logs, classifies PASS/FAIL
+oneios-tool phone benchmark siri --analyze DIR [--json]              # offline Siri PASS/FAIL check on saved DIR (xnuhost.log + ioslog.txt)
+oneios-tool phone benchmark mic-suite OUT_DIR [--no-screenshots] [--json]   # run both voice-memos and siri (or `--analyze DIR` offline)
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)

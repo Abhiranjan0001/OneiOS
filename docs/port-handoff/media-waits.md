@@ -76,6 +76,20 @@ In the snapshot output only the selected names, numeric identities, counters, fi
 and status labels leave the phone. No command lines, memory, media contents,
 receiver details or raw wait channels are included.
 
+### App downloads
+
+For a player that fetches its own media, include its exact process name with
+`oneios-tool phone media-waits --client YouTube` or `--client Music`. Names
+at the 15-byte Linux truncation boundary are ambiguous and are refused.
+The option adds the matching guest processes to the usual snapshot. It cannot
+redirect a stack request to the app.
+
+The client row includes TCP details as below and a count of the app's UDP
+sockets with total `udp_tx_bytes` and `udp_rx_bytes`. These measure Linux
+queue memory at the instant sampled. Empty queues can mean that an app
+has already read the packets. No addresses, ports or packet contents
+are exported. Unreadable tables are marked `inaccessible`.
+
 ### AirPlay TCP queues
 
 The default command also samples TCP queues for each verified `airplayd`.

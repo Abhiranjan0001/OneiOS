@@ -464,6 +464,29 @@ hosted XNU continues to use its virtio input adapter.
 
 ## `xnuhost --mode ikernel`: supervisor, driver bridge, and zero-copy scanout
 
+### Ordering DNS answers
+
+When libinfo compares destination addresses, iKernel answers
+[`com.apple.netsrc` queries](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/netsrc.c)
+on the connected Darwin control socket. The reply includes the selected source,
+interface and address preference. Version 2 reports an unreachable candidate
+with its routable flag clear. Version 1 returns `EHOSTUNREACH`. Physical
+interface information is reused for up to 20 ms per thread during a burst of
+comparisons. Guest tunnel routes are checked for each destination.
+
+Run `bash runtime/ikernel/test-host.sh netsrc` on Linux. The socket test
+reproduces the former error 57 on the first send after a successful connect.
+On the S24 Ultra running 24C69, the affected YouTube launch logged
+`si_destination_compare` with `send failed: Socket is not connected` 32 times.
+On the same phone after the update, the decoded YouTube launch had no such
+errors. The player initially showed 0 KB of activity and 0.00 seconds buffered.
+All 29 early `FigVideoQueueGMStats` entries reported zero frames enqueued.
+After about seven minutes the hardware decoder opened AV1 at 1280×720.
+The first attempt ended with an error. On retry the active queue displayed
+360 frames in six seconds with zero drops, then YouTube set the playback
+rate to zero at 65.110 seconds and showed an error again. Neither the long
+startup nor the interruption has an established cause.
+
 ### Network Extension tunnel support
 
 iKernel implements the Darwin netagent control socket and NECP policy-session
@@ -1110,6 +1133,11 @@ It converts the visible area to video-range NV12 on the existing parallel worker
 surface only when the worker needs pixels. A host H.264 round trip verifies the NV12 input and
 guest reply. AirPlay mirroring still needs a compatible receiver test.
 
+On decode, iKernel copies the luma and chroma planes into the guest IOSurface
+in a single dispatch to its persistent workers. Each tightly packed strip
+uses a bulk copy. Padded rows retain their original stride. The host tests
+cover odd heights, gaps between planes and rejection of overlapping planes.
+
 ### iDroid backports
 
 The [second pass](port-handoff/idroid-next.md) covers kqueue teardown, socket
@@ -1401,10 +1429,16 @@ guest PID, sampled filter, last identifier and flags in `xnuhost.log` as
 the most common sampled filter. This diagnostic does not establish that a
 high rate is erroneous.
 
-## IPv4-mapped Network.framework streams
+## IPv4-mapped Network.framework connections
 
-NECP stream assignment accepts IPv4 addresses returned on dual-stack IPv6
-sockets. Both endpoints are normalized to IPv4 before checking the selected
-interface and publishing the flow. Native IPv6 addresses remain outside this
-IPv4 flow representation. The host regression test connects an IPv6 socket to
-an IPv4 loopback listener and verifies the assigned tuple.
+Network.framework can set `SO_NECP_CLIENTUUID` before `connectx` on both
+IPv4 and IPv6 TCP and UDP sockets. The registration records socket ownership.
+Assignment still requires a connected socket. iKernel normalizes IPv4-mapped
+endpoints before checking the selected interface and publishing the flow.
+Native IPv6 addresses remain outside this IPv4 flow representation.
+
+Run `bash runtime/ikernel/test-host.sh necp_` on Linux. The dual-stack tests
+register the socket, connect to an IPv4 loopback peer and read back the
+assigned endpoints. Before the fix, registration failed with Darwin error 42.
+The tests also cover refused connections, recycled descriptors, fileports
+and pending updates after a short read.

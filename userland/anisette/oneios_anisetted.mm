@@ -923,10 +923,23 @@ struct AnisetteState {
     void ensure_identity_locked(void) {
         if (device_id.empty() || local_user_hash.empty()) {
             arc4random_buf(hw.data(), hw.size());
-            uint8_t lu_raw[32];
-            arc4random_buf(lu_raw, sizeof(lu_raw));
-            local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
             device_id = [[[NSUUID UUID] UUIDString] UTF8String];
+            fuxi_ani_platform_t plat = configured_platform();
+            if (plat == FUXI_ANI_PLAT_IPHONE) {
+                NSData *didBytes = [NSData dataWithBytes:device_id.data() length:device_id.size()];
+                NSString *b64 = [didBytes base64EncodedStringWithOptions:0];
+                if (b64.length > 0) {
+                    local_user_hash = b64.UTF8String;
+                } else {
+                    uint8_t lu_raw[32];
+                    arc4random_buf(lu_raw, sizeof(lu_raw));
+                    local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
+                }
+            } else {
+                uint8_t lu_raw[32];
+                arc4random_buf(lu_raw, sizeof(lu_raw));
+                local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
+            }
             routing_info = FUXI_ANI_DEFAULT_RINFO;
         }
         if (!fuxi_ani_serial_is_valid(serial_number.c_str(), serial_number.size())) {
@@ -1092,7 +1105,8 @@ struct AnisetteState {
         if (plat_override == FUXI_ANI_PLAT_MAC || plat_override == FUXI_ANI_PLAT_IPHONE) {
             target_plat = (fuxi_ani_platform_t)plat_override;
         }
-        if (force_reset && target_plat == FUXI_ANI_PLAT_IPHONE && !device_id.empty()) {
+        if ((force_reset || local_user_hash.size() == 64u) && target_plat == FUXI_ANI_PLAT_IPHONE &&
+            !device_id.empty()) {
             NSData *didBytes = [NSData dataWithBytes:device_id.data() length:device_id.size()];
             NSString *b64 = [didBytes base64EncodedStringWithOptions:0];
             if (b64.length > 0) local_user_hash = b64.UTF8String;

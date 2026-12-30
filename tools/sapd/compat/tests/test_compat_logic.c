@@ -55,14 +55,183 @@ static void test_appleid_roles(void)
     assert(oneios_appleid_roles_for_process_c("itunesstored") == store_roles);
     assert(oneios_appleid_roles_for_process_c("AppStore") == store_roles);
     assert(oneios_appleid_roles_for_process_c("amsaccountsd") == store_roles);
+    assert(oneios_appleid_roles_for_process_c("itunescloudd") == store_roles);
+    assert(oneios_appleid_roles_for_process_c("Music") == store_roles);
+    assert(oneios_appleid_roles_for_process_c("amsengagementd") == store_roles);
+    assert(oneios_appleid_roles_for_process_c("storekitd") == store_roles);
 
-    // cdpd/cloudd/apsd get keychain-only downgrade (no store/bag/FairPlay), matching the vendored
-    // rw_proc_needs_kc_compat roster used by the injected-compat port.
-    assert(oneios_appleid_roles_for_process_c("cdpd") == kOneiOSAppleIDRoleKeychain);
-    assert(oneios_appleid_roles_for_process_c("cloudd") == kOneiOSAppleIDRoleKeychain);
-    assert(oneios_appleid_roles_for_process_c("apsd") == kOneiOSAppleIDRoleKeychain);
+    // iCloud / Octagon / Find My / AirPods MagicPairing daemons get keychain-only downgrade.
+    const char *kc_procs[] = {
+        "cdpd",          "cloudd",           "apsd",          "com.apple.sbd",     "ProtectedCloudKeySyncing",
+        "TrustedPeersHelper", "bird",        "cloudphotod",   "photolibraryd",     "dataaccessd",
+        "calaccessd",    "ckdiscretionaryd", "fileproviderd", "identityservicesd", "Passwords",
+        "appleaccountd", "Preferences",      "searchpartyd",  "audioaccessoryd",   "cloudpaird",
+    };
+    for (size_t i = 0; i < sizeof(kc_procs) / sizeof(*kc_procs); ++i)
+        assert(oneios_appleid_roles_for_process_c(kc_procs[i]) == kOneiOSAppleIDRoleKeychain);
     // installd gets only the offline FairPlay signature-verification role.
     assert(oneios_appleid_roles_for_process_c("installd") == kOneiOSAppleIDRoleInstall);
+}
+
+static void test_store_session_ua_alignment(void)
+{
+    /* Cookie-based store session detection (silent PET refresh without passwordToken). */
+    assert(oneios_cookie_has_store_session_c("mz_at0-12345678=abc"));
+    assert(oneios_cookie_has_store_session_c("itspod=55; mz_at_ssl-12345678=xyz"));
+    assert(oneios_cookie_has_store_session_c("foo=1;mz_at0-99=val"));
+    assert(oneios_cookie_has_store_session_c("a=1;\tmz_at_ssl-1=v"));
+    assert(!oneios_cookie_has_store_session_c("xmz_at0-12345678=abc"));
+    assert(!oneios_cookie_has_store_session_c("mz_at0-=abc"));
+    assert(!oneios_cookie_has_store_session_c("mz_at0-"));
+    assert(!oneios_cookie_has_store_session_c("itspod=55; s_vi=abc"));
+    assert(!oneios_cookie_has_store_session_c(""));
+    assert(!oneios_cookie_has_store_session_c(NULL));
+
+    /* URL query guid= fast-path check and partitioned host suffix helper. */
+    assert(oneios_query_has_guid_param_c("guid=0F1B5EA46D9A"));
+    assert(oneios_query_has_guid_param_c("a=1&GUID=0F1B5EA46D9A&b=2"));
+    assert(!oneios_query_has_guid_param_c("myguid=0F1B5EA46D9A"));
+    assert(!oneios_query_has_guid_param_c("guid=&b=2"));
+    assert(!oneios_query_has_guid_param_c(""));
+    assert(!oneios_query_has_guid_param_c(NULL));
+    assert(oneios_host_is_or_dash_suffix_c("buy.itunes.apple.com", "buy.itunes.apple.com"));
+    assert(oneios_host_is_or_dash_suffix_c("p42-buy.itunes.apple.com", "buy.itunes.apple.com"));
+    assert(!oneios_host_is_or_dash_suffix_c("-buy.itunes.apple.com", "buy.itunes.apple.com"));
+    assert(!oneios_host_is_or_dash_suffix_c("notbuy.itunes.apple.com", "buy.itunes.apple.com"));
+    assert(!oneios_host_is_or_dash_suffix_c(NULL, "buy.itunes.apple.com"));
+
+    /* Explicit store and Apple Music / iTunesCloud endpoints match even without X-Token (cookie-only sessions). */
+    assert(oneios_store_request_needs_session_ua_c("buy.itunes.apple.com", "/WebObjects/MZBuy.woa/wa/buyProduct", 0));
+    assert(oneios_store_request_needs_session_ua_c("p42-buy.itunes.apple.com", "/WebObjects/MZBuy.woa/wa/buyProduct", 0));
+    assert(oneios_store_request_needs_session_ua_c("pd.itunes.apple.com", "/WebObjects/MZPurchaseDaap.woa/purchase/", 0));
+    assert(oneios_store_request_needs_session_ua_c("entitlements.itunes.apple.com", "/v1/entitlements", 0));
+    assert(oneios_store_request_needs_session_ua_c("ts.itunes.apple.com", "/v1/ts", 0));
+    assert(oneios_store_request_needs_session_ua_c("auth.itunes.apple.com", "/auth/v1/native", 0));
+    assert(oneios_store_request_needs_session_ua_c("musicstatus.itunes.apple.com", "/v1/status", 0));
+    assert(oneios_store_request_needs_session_ua_c("musicstatus.itunes.apple.com", "/v1/status", 1));
+    assert(oneios_store_request_needs_session_ua_c("radio.itunes.apple.com", "/WebObjects/MZStorePlatform.woa", 0));
+    assert(oneios_store_request_needs_session_ua_c("downloaddispatch.itunes.apple.com", "/r/redownload", 0));
+    assert(oneios_store_request_needs_session_ua_c("mzstorekit.itunes.apple.com", "/inApps/v1/history", 0));
+    assert(oneios_store_request_needs_session_ua_c("sync.itunes.apple.com", "/WebObjects/MZDaap.woa/daap", 0));
+    assert(oneios_store_request_needs_session_ua_c("p55-sync.itunes.apple.com", "/WebObjects/MZDaap.woa/daap", 0));
+    assert(oneios_store_request_needs_session_ua_c("se2.itunes.apple.com", "/WebObjects/MZStoreElements.woa", 0));
+    assert(oneios_store_request_needs_session_ua_c("play.itunes.apple.com", "/WebObjects/MZPlay.woa/wa/sub", 0));
+    assert(oneios_store_request_needs_session_ua_c("p42-play.itunes.apple.com", "/WebObjects/MZPlay.woa/wa/sub", 0));
+
+    /* Other *.apple.com store services match dynamically when carrying store auth (X-Token, X-Dsid, or cookie). */
+    assert(!oneios_store_request_needs_session_ua_c("sf-api-token-service.itunes.apple.com", "/api/v1/token", 0));
+    assert(oneios_store_request_needs_session_ua_c("sf-api-token-service.itunes.apple.com", "/api/v1/token", 1));
+
+    /* Bag/init endpoints always keep iOS's native User-Agent even when X-Dsid or store cookies are present. */
+    assert(!oneios_store_request_needs_session_ua_c("bag.itunes.apple.com", "/bag.xml", 0));
+    assert(!oneios_store_request_needs_session_ua_c("bag.itunes.apple.com", "/bag.xml", 1));
+    assert(!oneios_store_request_needs_session_ua_c("init.itunes.apple.com", "/bag.xml", 0));
+    assert(!oneios_store_request_needs_session_ua_c("init.itunes.apple.com", "/bag.xml", 1));
+
+    /* AMP API Daiquiri hosts (amp-api*.apple.com) enforce iOS platform=iphone and return HTTP 403 under a
+     * macOS Configurator User-Agent, so they always keep iOS's native User-Agent even with store auth. */
+    assert(oneios_is_amp_api_host_c("amp-api.media.apple.com"));
+    assert(oneios_is_amp_api_host_c("AMP-API.MUSIC.APPLE.COM"));
+    assert(oneios_is_amp_api_host_c("amp-api-edge.apps.apple.com"));
+    assert(!oneios_is_amp_api_host_c("amp-api.evil.example"));
+    assert(!oneios_is_amp_api_host_c("not-amp-api.music.apple.com"));
+    assert(!oneios_is_amp_api_host_c(NULL));
+    assert(!oneios_store_request_needs_session_ua_c("amp-api.music.apple.com", "/v1/me/social/profile", 0));
+    assert(!oneios_store_request_needs_session_ua_c("amp-api.music.apple.com", "/v1/me/social/profile", 1));
+    assert(!oneios_store_request_needs_session_ua_c("amp-api.media.apple.com", "/v1/engagement/in/engagement-data", 0));
+    assert(!oneios_store_request_needs_session_ua_c("amp-api.media.apple.com", "/v1/engagement/in/engagement-data", 1));
+    assert(!oneios_store_request_needs_session_ua_c("amp-api-edge.apps.apple.com", "/v1/editorial/in/groupings/1", 1));
+
+    /* UA profile selection: Configurator/2.21 for auth/v1/native and store session/purchase endpoints,
+     * native iOS UA for excluded hosts. */
+    assert(oneios_store_request_ua_mode_c("auth.itunes.apple.com", "/auth/v1/native", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("musicstatus.itunes.apple.com", "/v1/status", 0) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("radio.itunes.apple.com", "/libraryauth/token", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("sync.itunes.apple.com", "/BDSync/sync", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("se2.itunes.apple.com", "/WebObjects/MZStoreElements2.woa", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("entitlements.itunes.apple.com", "/inApps/v1/subsEntitlements", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("mzstorekit.itunes.apple.com", "/inApps/v2/history", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("downloaddispatch.itunes.apple.com", "/r/redownload", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/commerce/account/subscription/offers/device",
+                                          1) == kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com",
+                                          "/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/buyProduct", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/WebObjects/MZBuy.woa/wa/buyProduct", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("bag.itunes.apple.com", "/bag.xml", 1) == kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("amp-api.music.apple.com", "/v1/me/social/profile", 1) ==
+           kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/signupWizard", 1) ==
+           kOneiOSStoreUAKeepNative);
+
+    /* Sign-in response Set-Cookie summary (non-sensitive counts and live mz_at0/mz_at_ssl flags). */
+    oneios_signin_cookie_summary_t ck = {0u, 0u, 0, 0};
+    oneios_signin_cookie_summary_add_c(&ck, NULL, 0);
+    oneios_signin_cookie_summary_add_c(&ck, "", 0);
+    assert(ck.total == 0u && ck.expired == 0u && ck.has_mz_at0 == 0 && ck.has_mz_at_ssl == 0);
+    oneios_signin_cookie_summary_add_c(&ck, "itspod", 0);
+    oneios_signin_cookie_summary_add_c(&ck, "mz_at0-", 0); /* bare prefix without DSID */
+    oneios_signin_cookie_summary_add_c(&ck, "mz_at_ssl-", 0);
+    assert(ck.total == 3u && ck.expired == 0u && ck.has_mz_at0 == 0 && ck.has_mz_at_ssl == 0);
+    oneios_signin_cookie_summary_add_c(&ck, "mz_at_ssl-1168781276", 1); /* expired does not set live flag */
+    assert(ck.total == 4u && ck.expired == 1u && ck.has_mz_at0 == 0 && ck.has_mz_at_ssl == 0);
+    oneios_signin_cookie_summary_add_c(&ck, "mz_at0-1168781276", 0);
+    oneios_signin_cookie_summary_add_c(&ck, "mz_at_ssl-1168781276", 0);
+    assert(ck.total == 6u && ck.expired == 1u && ck.has_mz_at0 == 1 && ck.has_mz_at_ssl == 1);
+
+    /* Device-machine AMD headers (X-Apple-AMD / X-Apple-AMD-M) fallback when native
+     * FairPlay/ADI fails (-45061) or AMS skips them on cookie/PET sessions. */
+    assert(oneios_store_request_needs_amd_headers_c("musicstatus.itunes.apple.com", "/v1/status", 0, 0));
+    assert(oneios_store_request_needs_amd_headers_c("musicstatus.itunes.apple.com", "/v1/status", 1, 0));
+    assert(!oneios_store_request_needs_amd_headers_c("musicstatus.itunes.apple.com", "/v1/status", 1, 1));
+    assert(oneios_store_request_needs_amd_headers_c("entitlements.itunes.apple.com", "/inApps/v1/subsEntitlements", 0,
+                                                    0));
+    assert(oneios_store_request_needs_amd_headers_c("entitlements.itunes.apple.com", "/inApps/v1/subsEntitlements", 1,
+                                                    0));
+    assert(!oneios_store_request_needs_amd_headers_c("entitlements.itunes.apple.com", "/inApps/v1/subsEntitlements", 1,
+                                                     1));
+    assert(oneios_store_request_needs_amd_headers_c("downloaddispatch.itunes.apple.com", "/r/redownload", 0, 0));
+    assert(!oneios_store_request_needs_amd_headers_c("downloaddispatch.itunes.apple.com", "/r/redownload", 1, 1));
+    assert(oneios_store_request_needs_amd_headers_c("radio.itunes.apple.com", "/WebObjects/MZStorePlatform.woa", 0, 0));
+    assert(oneios_store_request_needs_amd_headers_c("play.itunes.apple.com", "/WebObjects/MZPlay.woa/wa/sub", 0, 0));
+    assert(oneios_store_request_needs_amd_headers_c("sync.itunes.apple.com", "/WebObjects/MZDaap.woa/daap", 0, 0));
+    assert(oneios_store_request_needs_amd_headers_c("p55-sync.itunes.apple.com", "/WebObjects/MZDaap.woa/daap", 0, 0));
+    assert(oneios_store_request_needs_amd_headers_c("se2.itunes.apple.com", "/WebObjects/MZStoreElements.woa", 0, 0));
+    assert(oneios_store_request_needs_amd_headers_c("mzstorekit.itunes.apple.com", "/inApps/v1/history", 0, 0));
+    assert(!oneios_store_request_needs_amd_headers_c("bag.itunes.apple.com", "/bag.xml", 1, 0));
+    assert(!oneios_store_request_needs_amd_headers_c("init.itunes.apple.com", "/bag.xml", 1, 0));
+    assert(!oneios_store_request_needs_amd_headers_c("pd.itunes.apple.com", "/WebObjects/MZPurchaseDaap.woa", 1, 0));
+    assert(!oneios_store_request_needs_amd_headers_c("amp-api.media.apple.com", "/v1/engagement/in", 1, 0));
+    assert(!oneios_store_request_needs_amd_headers_c("gsa.apple.com", "/grandslam/GsService2", 1, 0));
+    assert(!oneios_store_request_needs_amd_headers_c("downloaddispatch.itunes.apple.com",
+                                                     "/WebObjects/MZFinance.woa/wa/signupWizard", 1, 0));
+    assert(!oneios_store_request_needs_amd_headers_c(NULL, "/v1/status", 1, 0));
+
+    /* GSA, iCloud, account wizards, loopback, and non-Apple hosts are never rewritten even with store auth. */
+    assert(!oneios_store_request_needs_session_ua_c("gsa.apple.com", "/grandslam/GsService2", 1));
+    assert(!oneios_store_request_needs_session_ua_c("idmsa.apple.com", "/appleauth/auth", 1));
+    assert(!oneios_store_request_needs_session_ua_c("setup.icloud.com", "/setup/authenticate", 1));
+    assert(!oneios_store_request_needs_session_ua_c("p185-escrowproxy.icloud.com", "/escrowproxy/api", 1));
+    assert(!oneios_store_request_needs_session_ua_c("buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/signupWizard",
+                                                    1));
+    assert(!oneios_store_request_needs_session_ua_c("127.0.0.1", "/sign", 1));
+    assert(!oneios_store_request_needs_session_ua_c("localhost", "/sign", 1));
+    assert(!oneios_store_request_needs_session_ua_c("::1", "/sign", 1));
+    assert(!oneios_store_request_needs_session_ua_c("[::1]", "/sign", 1));
+    assert(!oneios_store_request_needs_session_ua_c("evilapple.com", "/x", 1));
+    assert(!oneios_store_request_needs_session_ua_c("play.itunes.apple.com.evil.net", "/x", 1));
+    assert(!oneios_store_request_needs_session_ua_c(NULL, "/x", 1));
 }
 
 static void test_fairplay_helpers(void)
@@ -251,6 +420,58 @@ static void test_store_signin_budget(void)
         assert(oneios_store_signin_allowed_c(&person, at));
         oneios_store_signin_accepted_c(&person, at);
     }
+
+    // Store sign-in cache eligibility: only HTTP 200 + status=0 + no failureType + non-empty body.
+    assert(oneios_store_signin_cache_eligible_c(200, 1, 0, 3475) == 1);
+    assert(oneios_store_signin_cache_eligible_c(200, 0, 0, 3475) == 0);
+    assert(oneios_store_signin_cache_eligible_c(200, 1, 1, 326) == 0);
+    assert(oneios_store_signin_cache_eligible_c(200, 1, 0, 0) == 0);
+    assert(oneios_store_signin_cache_eligible_c(204, 1, 0, 3475) == 0);
+    assert(oneios_store_signin_cache_eligible_c(429, 1, 0, 3475) == 0);
+
+    // Coalesce identical (account, credential) bursts within 30 s, never mask a new credential while under budget,
+    // and replay the same account's recent accepted session when the 4-per-120 s budget is exhausted instead of
+    // returning -1008 (which wipes the stored PET).
+    assert(oneios_store_signin_can_replay_cache_c(1, 1, 1, 1, 100, 105) == 1);
+    assert(oneios_store_signin_can_replay_cache_c(1, 1, 1, 1, 100, 129) == 1);
+    assert(oneios_store_signin_can_replay_cache_c(1, 1, 1, 1, 100, 130) == 0);
+    assert(oneios_store_signin_can_replay_cache_c(1, 1, 0, 1, 100, 105) == 0);
+    assert(oneios_store_signin_can_replay_cache_c(1, 0, 1, 1, 100, 105) == 0);
+    assert(oneios_store_signin_can_replay_cache_c(0, 1, 1, 1, 100, 105) == 0);
+    assert(oneios_store_signin_can_replay_cache_c(1, 1, 0, 0, 100, 219) == 1);
+    assert(oneios_store_signin_can_replay_cache_c(1, 1, 1, 0, 100, 220) == 0);
+    assert(oneios_store_signin_can_replay_cache_c(1, 0, 0, 0, 100, 105) == 0);
+    assert(oneios_store_signin_can_replay_cache_c(1, 1, 1, 0, 200, 100) == 0);
+
+    // Extended replay / cache-replacement policy for token-less (~3475 B) silent PET refreshes:
+    // - Same (account, credential) coalesces within 30 s even without passwordToken.
+    assert(oneios_store_signin_can_replay_cache_ex_c(1, 1, 1, 1, 0, 100, 110) == 1);
+    assert(oneios_store_signin_can_replay_cache_ex_c(1, 1, 1, 0, 0, 100, 150) == 1);
+    // - Under budget exhaustion, a token-less response never masks a DIFFERENT credential request,
+    //   whereas a cached passwordToken response may still be replayed within the 120 s window.
+    assert(oneios_store_signin_can_replay_cache_ex_c(1, 1, 0, 0, 0, 100, 150) == 0);
+    assert(oneios_store_signin_can_replay_cache_ex_c(1, 1, 0, 0, 1, 100, 150) == 1);
+    // - Never overwrite a fresh cached passwordToken response with a token-less (~3475 B) response.
+    assert(oneios_store_signin_should_replace_cache_c(1, 1, 1, 0, 100, 150) == 0);
+    assert(oneios_store_signin_should_replace_cache_c(1, 1, 1, 1, 100, 150) == 1);
+    assert(oneios_store_signin_should_replace_cache_c(1, 1, 0, 0, 100, 150) == 1);
+    assert(oneios_store_signin_should_replace_cache_c(1, 1, 0, 1, 100, 150) == 1);
+    assert(oneios_store_signin_should_replace_cache_c(1, 1, 1, 0, 100, 220) == 1);
+    assert(oneios_store_signin_should_replace_cache_c(1, 0, 1, 0, 100, 150) == 1);
+    assert(oneios_store_signin_should_replace_cache_c(0, 1, 1, 0, 100, 150) == 1);
+}
+
+static void test_akd_aps_token_fast_nil(void)
+{
+    /* Missing token with valid ivars/queue -> fast-nil (skip 30 s APSTokenPopulate wait). */
+    assert(oneios_akd_aps_token_should_fast_nil_c(0, 1, 1, 1, 0) == 1);
+    assert(oneios_akd_aps_token_should_fast_nil_c(0, 1, 1, 0, 0) == 1);
+    /* Real APNs token present -> pass through 100% to native implementation. */
+    assert(oneios_akd_aps_token_should_fast_nil_c(0, 1, 1, 1, 1) == 0);
+    /* Re-entrant probe or missing ivars/queue -> pass through safely. */
+    assert(oneios_akd_aps_token_should_fast_nil_c(1, 1, 1, 1, 0) == 0);
+    assert(oneios_akd_aps_token_should_fast_nil_c(0, 0, 1, 1, 0) == 0);
+    assert(oneios_akd_aps_token_should_fast_nil_c(0, 1, 0, 1, 0) == 0);
 }
 
 static void test_gzip_body(void)
@@ -293,6 +514,27 @@ static void test_fairplay_agent_guard(void)
     assert(oneios_appleid_should_bypass_fairplay_agent_c(0, "0") == 0);
     assert(oneios_appleid_should_bypass_fairplay_agent_c(1, "0") == 0);
     assert(oneios_appleid_should_bypass_fairplay_agent_c(0, "1") == 1);
+
+    // Effective daemon-plist gating: native iKernel publishes FairPlayIOKit (kernel_bridge=1) while
+    // disabling com.apple.fairplayd.H2 in disabled.plist (daemon_plists=0). Both AMSUserAgent bypass
+    // and the dead-XPC guard must treat kernel_bridge=1, daemon_plists=0 as FairPlay-unavailable.
+    assert(oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(1, 0, NULL) == 1);
+    assert(oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(1, 0, "") == 1);
+    assert(oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(1, 1, NULL) == 0);
+    assert(oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(0, 1, NULL) == 1);
+    assert(oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(0, 0, NULL) == 1);
+    assert(oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(1, 0, "0") == 0);
+    assert(oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(1, 1, "1") == 1);
+
+    assert(oneios_fp_daemon_effectively_available_c(1, 0, 0, NULL) == 0);
+    assert(oneios_fp_daemon_effectively_available_c(1, 1, 0, NULL) == 0);
+    assert(oneios_fp_daemon_effectively_available_c(1, 0, 1, NULL) == 1);
+    assert(oneios_fp_daemon_effectively_available_c(1, 1, 1, NULL) == 1);
+    assert(oneios_fp_daemon_effectively_available_c(0, 1, 1, NULL) == 0);
+    assert(oneios_fp_daemon_effectively_available_c(0, 0, 1, NULL) == 1);
+    assert(oneios_fp_daemon_effectively_available_c(0, 0, 0, NULL) == 0);
+    assert(oneios_fp_daemon_effectively_available_c(1, 0, 0, "0") == 1);
+    assert(oneios_fp_daemon_effectively_available_c(1, 0, 1, "1") == 0);
 }
 
 static void test_keychain_downgrade_actions(void)
@@ -594,6 +836,7 @@ static void test_fp_auto_enroll_gate(void)
 int main(void)
 {
     test_appleid_roles();
+    test_store_session_ua_alignment();
     test_fairplay_helpers();
     test_fp_auto_enroll_gate();
     test_anisette_provider_procs();
@@ -605,6 +848,7 @@ int main(void)
     test_store_account_wizard();
     test_store_signin_repeat();
     test_store_signin_budget();
+    test_akd_aps_token_fast_nil();
     test_gzip_body();
     test_signin_answer_privacy();
     test_fairplay_agent_guard();

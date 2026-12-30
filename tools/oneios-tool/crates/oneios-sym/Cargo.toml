@@ -8,5 +8,8 @@ license.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 memmap2.workspace = true
+object = { version = "0.37", default-features = false, features = ["read", "std"] }
 rayon.workspace = true
+yaxpeax-arch = { version = "0.3", default-features = false, features = ["std"] }
+yaxpeax-arm = { version = "0.5", default-features = false, features = ["std", "fmt"] }
 oneios-common.workspace = true
