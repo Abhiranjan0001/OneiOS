@@ -142,7 +142,55 @@ static void test_store_session_ua_alignment(void)
     assert(!oneios_store_request_needs_session_ua_c("amp-api.media.apple.com", "/v1/engagement/in/engagement-data", 1));
     assert(!oneios_store_request_needs_session_ua_c("amp-api-edge.apps.apple.com", "/v1/editorial/in/groupings/1", 1));
 
-    /* Device-machine AMD headers (X-Apple-AMD / X-Apple-AMD-M / X-Apple-AMD-RINFO) fallback when native
+    /* UA profile selection: Configurator/2.21 for auth/v1/native and store session/purchase endpoints,
+     * native iOS UA for excluded hosts. */
+    assert(oneios_store_request_ua_mode_c("auth.itunes.apple.com", "/auth/v1/native", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("musicstatus.itunes.apple.com", "/v1/status", 0) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("radio.itunes.apple.com", "/libraryauth/token", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("sync.itunes.apple.com", "/BDSync/sync", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("se2.itunes.apple.com", "/WebObjects/MZStoreElements2.woa", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("entitlements.itunes.apple.com", "/inApps/v1/subsEntitlements", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("mzstorekit.itunes.apple.com", "/inApps/v2/history", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("downloaddispatch.itunes.apple.com", "/r/redownload", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/commerce/account/subscription/offers/device",
+                                          1) == kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com",
+                                          "/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/buyProduct", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/WebObjects/MZBuy.woa/wa/buyProduct", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_c("bag.itunes.apple.com", "/bag.xml", 1) == kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("amp-api.music.apple.com", "/v1/me/social/profile", 1) ==
+           kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/signupWizard", 1) ==
+           kOneiOSStoreUAKeepNative);
+
+    /* Sign-in response Set-Cookie summary (non-sensitive counts and live mz_at0/mz_at_ssl flags). */
+    oneios_signin_cookie_summary_t ck = {0u, 0u, 0, 0};
+    oneios_signin_cookie_summary_add_c(&ck, NULL, 0);
+    oneios_signin_cookie_summary_add_c(&ck, "", 0);
+    assert(ck.total == 0u && ck.expired == 0u && ck.has_mz_at0 == 0 && ck.has_mz_at_ssl == 0);
+    oneios_signin_cookie_summary_add_c(&ck, "itspod", 0);
+    oneios_signin_cookie_summary_add_c(&ck, "mz_at0-", 0); /* bare prefix without DSID */
+    oneios_signin_cookie_summary_add_c(&ck, "mz_at_ssl-", 0);
+    assert(ck.total == 3u && ck.expired == 0u && ck.has_mz_at0 == 0 && ck.has_mz_at_ssl == 0);
+    oneios_signin_cookie_summary_add_c(&ck, "mz_at_ssl-1168781276", 1); /* expired does not set live flag */
+    assert(ck.total == 4u && ck.expired == 1u && ck.has_mz_at0 == 0 && ck.has_mz_at_ssl == 0);
+    oneios_signin_cookie_summary_add_c(&ck, "mz_at0-1168781276", 0);
+    oneios_signin_cookie_summary_add_c(&ck, "mz_at_ssl-1168781276", 0);
+    assert(ck.total == 6u && ck.expired == 1u && ck.has_mz_at0 == 1 && ck.has_mz_at_ssl == 1);
+
+    /* Device-machine AMD headers (X-Apple-AMD / X-Apple-AMD-M) fallback when native
      * FairPlay/ADI fails (-45061) or AMS skips them on cookie/PET sessions. */
     assert(oneios_store_request_needs_amd_headers_c("musicstatus.itunes.apple.com", "/v1/status", 0, 0));
     assert(oneios_store_request_needs_amd_headers_c("musicstatus.itunes.apple.com", "/v1/status", 1, 0));

@@ -194,7 +194,7 @@ static inline int oneios_query_has_guid_param_c(const char *query)
 /*
  * Apple Media Platform API hosts (amp-api.media.apple.com, amp-api.music.apple.com, amp-api-edge.apps.apple.com,
  * etc.). These Daiquiri endpoints validate iOS platform=iphone and Bearer media tokens and return HTTP 403 when
- * rewritten to a macOS Configurator User-Agent.
+ * rewritten to a macOS User-Agent.
  */
 static inline int oneios_is_amp_api_host_c(const char *host)
 {
@@ -205,7 +205,7 @@ static inline int oneios_is_amp_api_host_c(const char *host)
 
 /*
  * Store bag/init hosts that must always keep iOS's native User-Agent so Apple returns the iOS bag
- * rather than a macOS Configurator bag missing iOS keys.
+ * rather than a macOS bag missing iOS keys.
  */
 static inline int oneios_is_store_bag_host_c(const char *host)
 {
@@ -215,7 +215,7 @@ static inline int oneios_is_store_bag_host_c(const char *host)
 }
 
 /*
- * Whether an HTTPS request should carry the Configurator User-Agent bound to the store session.
+ * Whether an HTTPS request should carry the macOS store session User-Agent instead of iOS's native UA.
  * Explicit store/buy/auth and Apple Music/iTunesCloud endpoints match even when `X-Token` is absent
  * (e.g. cookie-only `mz_at0-` / `mz_at_ssl-` sessions after a silent PET refresh without `passwordToken`).
  * Any other non-excluded `*.apple.com` host matches dynamically when `has_store_auth` is set (`X-Token`,
@@ -265,9 +265,58 @@ static inline int oneios_store_request_needs_session_ua_c(const char *host, cons
 }
 
 /*
- * Whether an HTTPS store request needs device-machine AMD headers (X-Apple-AMD / X-Apple-AMD-M /
- * X-Apple-AMD-RINFO) supplied from oneios-anisetted because the client's native FairPlay/ADI path
- * cannot generate them (`ICFairPlayError -45061`) or AMS skips them on cookie/PET sessions.
+ * Which User-Agent profile to use for an HTTPS request:
+ *   - KeepNative (0): keep iOS's native User-Agent (bag/init, GSA, iCloud, AMP API, wizards, non-Apple).
+ *   - iTunes (1): reserved for `iTunes/12.13 (Macintosh; OS X 14.5)` if explicitly selected.
+ *   - Configurator (2): `Configurator/2.21` for `POST auth.itunes.apple.com/auth/v1/native` and store
+ *     session/purchase requests (phone-tested on 24C69: `iTunes/12.13` returned HTTP 500/204 empty
+ *     responses on `auth/v1/native`, whereas `Configurator/2.21` returns HTTP 200 with `passwordToken`).
+ */
+enum {
+    kOneiOSStoreUAKeepNative = 0,
+    kOneiOSStoreUAiTunes = 1,
+    kOneiOSStoreUAConfigurator = 2,
+};
+
+static inline int oneios_store_request_ua_mode_c(const char *host, const char *path, int has_store_auth)
+{
+    if (!oneios_store_request_needs_session_ua_c(host, path, has_store_auth))
+        return kOneiOSStoreUAKeepNative;
+    return kOneiOSStoreUAConfigurator;
+}
+
+/*
+ * Non-sensitive summary of Set-Cookie headers returned by a sign-in response (total count, expired count,
+ * and whether live non-expired `mz_at0-<dsid>` / `mz_at_ssl-<dsid>` cookies were set). Never records
+ * cookie values or account DSIDs.
+ */
+typedef struct {
+    unsigned total;
+    unsigned expired;
+    int has_mz_at0;
+    int has_mz_at_ssl;
+} oneios_signin_cookie_summary_t;
+
+static inline void oneios_signin_cookie_summary_add_c(oneios_signin_cookie_summary_t *summary, const char *name,
+                                                      int is_expired)
+{
+    if (!summary || !name || name[0] == '\0')
+        return;
+    ++summary->total;
+    if (is_expired) {
+        ++summary->expired;
+        return;
+    }
+    if (!strncmp(name, "mz_at0-", 7) && name[7] != '\0')
+        summary->has_mz_at0 = 1;
+    else if (!strncmp(name, "mz_at_ssl-", 10) && name[10] != '\0')
+        summary->has_mz_at_ssl = 1;
+}
+
+/*
+ * Whether an HTTPS store request needs Type-2 device-machine AMD headers (`X-Apple-AMD`, `X-Apple-AMD-M`)
+ * supplied from oneios-anisetted because the client's native FairPlay/ADI path cannot generate them
+ * (`ICFairPlayError -45061`) or AMS skips them on cookie/PET sessions.
  * Covers Apple Music / iTunesCloud endpoints (`musicstatus`, `downloaddispatch`, `radio`, `play`,
  * `sync`, `se2`, `mzstorekit`) and `entitlements.itunes.apple.com` regardless of whether `X-Token`
  * is present. Never overwrites existing `X-Apple-AMD` headers and never touches bag/init, GSA,

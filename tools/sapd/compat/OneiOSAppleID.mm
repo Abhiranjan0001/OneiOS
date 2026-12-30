@@ -498,9 +498,11 @@ BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error)
  * wait uses pthread_cond_timedwait (never a dispatch semaphore on the main thread).
  */
 static NSString *const oneios_store_error_domain = @"org.oneios.compat.appleid.store";
-/* Apple Configurator, as in ipatool. The sign-in and everything that uses its session name the same client: with a
- * sign-in as Configurator and a purchase as the Mac App Store, Apple answered MissingPasswordToken. */
-static NSString *const oneios_store_default_user_agent =
+/* Consumer macOS iTunes client for POST auth.itunes.apple.com/auth/v1/native and Music/StoreKit/Store
+ * session requests (matches sapd flavor=macos while minting full consumer mz_at_ssl sessions; Configurator/2.21
+ * is reserved for volumeStoreDownloadProduct / MZFinance app purchases). */
+static NSString *const oneios_store_default_user_agent = @"iTunes/12.13 (Macintosh; OS X 14.5)";
+static NSString *const oneios_store_configurator_default_user_agent =
     @"Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) AppleWebKit/0625.2.5.11.6";
 
 static NSURL *oneios_sapd_url(void)
@@ -703,6 +705,27 @@ static NSString *oneios_store_user_agent(void)
     return agent;
 }
 
+static NSString *oneios_store_configurator_user_agent(void)
+{
+    static NSString *agent;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *env = getenv("ONEIOS_STORE_UA");
+        agent = (env && env[0] != '\0') ? [NSString stringWithUTF8String:env]
+                                        : oneios_store_configurator_default_user_agent;
+    });
+    return agent;
+}
+
+static NSString *oneios_store_user_agent_for_mode(int uaMode)
+{
+    if (uaMode == kOneiOSStoreUAConfigurator)
+        return oneios_store_configurator_user_agent();
+    if (uaMode == kOneiOSStoreUAiTunes)
+        return oneios_store_user_agent();
+    return nil;
+}
+
 static BOOL oneios_store_download_enabled(void)
 {
     const char *env = getenv("ONEIOS_STORE_DOWNLOAD");
@@ -844,7 +867,7 @@ static NSDictionary *oneios_store_context_for_request(NSURLRequest *request, NSD
         context[@"host"] = request.URL.host;
     context[@"query"] = request.URL.query.length ? [NSString stringWithFormat:@"?%@", request.URL.query] : @"";
     context[@"userAgent"] =
-        userAgent ?: [request valueForHTTPHeaderField:@"User-Agent"] ?: oneios_store_default_user_agent;
+        userAgent ?: [request valueForHTTPHeaderField:@"User-Agent"] ?: oneios_store_configurator_user_agent();
     if (request.allHTTPHeaderFields)
         context[@"headers"] = oneios_store_normalized_headers(request.allHTTPHeaderFields);
     context[@"isIAP"] = @(isIAP);
@@ -1219,7 +1242,7 @@ static NSDictionary *oneios_store_fetch_volume_download(NSDictionary *context, N
     NSString *guid = context[@"guid"];
     NSString *host = context[@"host"] ?: @"p11-buy.itunes.apple.com";
     NSString *query = context[@"query"] ?: @"";
-    NSString *userAgent = context[@"userAgent"] ?: oneios_store_default_user_agent;
+    NSString *userAgent = context[@"userAgent"] ?: oneios_store_configurator_user_agent();
     NSDictionary *headers = context[@"headers"];
 
     if (adamId.length == 0 || guid.length == 0)
@@ -1637,17 +1660,20 @@ static void oneios_store_prepare_purchase(NSMutableURLRequest *request, NSDictio
     oneios_store_note_sent(@"store purchase", request, [body[@"guid"] description]);
 }
 
-/* --- One consistent store User-Agent, with the opt-in STDRDL download rewrite --- */
-static BOOL oneios_request_has_store_auth(NSURLRequest *request)
+/* --- Store User-Agent alignment (iTunes/12.13 for auth/session, Configurator/2.21 for purchases) --- */
+static BOOL oneios_inspect_store_auth(NSURLRequest *request, BOOL *hasXTokenOut, BOOL *hasDsidOut, BOOL *hasCookieOut)
 {
-    if ([request valueForHTTPHeaderField:@"X-Token"].length > 0)
-        return YES;
-    if ([request valueForHTTPHeaderField:@"X-Dsid"].length > 0)
-        return YES;
+    BOOL hasXToken = [request valueForHTTPHeaderField:@"X-Token"].length > 0;
+    BOOL hasDsid = [request valueForHTTPHeaderField:@"X-Dsid"].length > 0;
     NSString *cookie = [request valueForHTTPHeaderField:@"Cookie"];
-    if (cookie.length > 0 && oneios_cookie_has_store_session_c(cookie.UTF8String))
-        return YES;
-    return NO;
+    BOOL hasCookie = (cookie.length > 0 && oneios_cookie_has_store_session_c(cookie.UTF8String) != 0);
+    if (hasXTokenOut)
+        *hasXTokenOut = hasXToken;
+    if (hasDsidOut)
+        *hasDsidOut = hasDsid;
+    if (hasCookieOut)
+        *hasCookieOut = hasCookie;
+    return hasXToken || hasDsid || hasCookie;
 }
 
 #if !ONEIOS_APPLEID_TEST
@@ -1680,7 +1706,7 @@ static NSURL *oneios_url_with_aligned_guid(NSURL *url, NSString *storeGuid)
 }
 
 static void oneios_log_store_alignment(const char *source, NSString *host, BOOL setUA, BOOL setGuid, BOOL setAMD,
-                                       BOOL hasAuth)
+                                       BOOL hasAuth, BOOL hasXToken, BOOL hasDsid, BOOL hasCookie)
 {
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     static NSMutableDictionary<NSString *, NSNumber *> *counts;
@@ -1700,9 +1726,10 @@ static void oneios_log_store_alignment(const char *source, NSString *host, BOOL 
     os_unfair_lock_unlock(&lock);
     if (shouldLog) {
         os_log(OS_LOG_DEFAULT,
-               "OneiOSAppleID: aligned %{public}s host=%{public}@ ua=%d guid=%d amd=%d auth=%d (#%lu)",
+               "OneiOSAppleID: aligned %{public}s host=%{public}@ ua=%d guid=%d amd=%d auth=%d "
+               "xtok=%d dsid=%d ck=%d (#%lu)",
                source ? source : "?", key, setUA ? 1 : 0, setGuid ? 1 : 0, setAMD ? 1 : 0, hasAuth ? 1 : 0,
-               static_cast<unsigned long>(n));
+               hasXToken ? 1 : 0, hasDsid ? 1 : 0, hasCookie ? 1 : 0, static_cast<unsigned long>(n));
     }
 }
 #endif
@@ -1719,17 +1746,21 @@ static id oneios_maybe_rewrite_store_request(id request)
     if (host.length > 0 && oneios_fp_is_buy_host_c(host.UTF8String))
         oneios_fairplay_auto_enroll_on_request(originalRequest);
 
-    BOOL hasStoreAuth = oneios_request_has_store_auth(originalRequest);
+    BOOL hasXToken = NO;
+    BOOL hasDsid = NO;
+    BOOL hasStoreCookie = NO;
+    BOOL hasStoreAuth = oneios_inspect_store_auth(originalRequest, &hasXToken, &hasDsid, &hasStoreCookie);
     BOOL hasAMD = [originalRequest valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
-    BOOL wantsUserAgent =
-        oneios_store_request_needs_session_ua_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0) != 0;
+    int uaMode = oneios_store_request_ua_mode_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0);
+    BOOL wantsUserAgent = (uaMode != kOneiOSStoreUAKeepNative);
     BOOL wantsAMD = oneios_store_request_needs_amd_headers_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
                                                              hasAMD ? 1 : 0) != 0;
     BOOL isConfirmBuy = [host isEqualToString:@"buylite.itunes.apple.com"] &&
                         oneios_store_is_confirm_buy_c(path.UTF8String);
     if ((!wantsUserAgent && !wantsAMD && !isConfirmBuy) || oneios_store_is_account_wizard_c(path.UTF8String))
         return request;
-    NSString *userAgent = oneios_store_user_agent();
+    NSString *userAgent = oneios_store_user_agent_for_mode(uaMode);
+    NSString *purchaseUserAgent = oneios_store_configurator_user_agent();
 
     NSDictionary *body = oneios_store_request_body(originalRequest);
     NSString *adamId = body ? [body[@"salableAdamId"] description] : nil;
@@ -1771,8 +1802,9 @@ static id oneios_maybe_rewrite_store_request(id request)
             [rewritten setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
             [rewritten setValue:[NSString stringWithFormat:@"%lu", static_cast<unsigned long>(newBodyData.length)]
                   forHTTPHeaderField:@"Content-Length"];
-            [rewritten setValue:userAgent forHTTPHeaderField:@"User-Agent"];
-            NSMutableDictionary *context = [oneios_store_context_for_request(rewritten, body, userAgent) mutableCopy];
+            [rewritten setValue:purchaseUserAgent forHTTPHeaderField:@"User-Agent"];
+            NSMutableDictionary *context =
+                [oneios_store_context_for_request(rewritten, body, purchaseUserAgent) mutableCopy];
             context[@"guid"] = guid;
             objc_setAssociatedObject(rewritten, &oneios_store_context_key, [context copy],
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1793,7 +1825,7 @@ static id oneios_maybe_rewrite_store_request(id request)
     BOOL didUA = NO;
     BOOL didGuid = NO;
     BOOL didAMD = NO;
-    if (wantsUserAgent) {
+    if (wantsUserAgent && userAgent.length > 0) {
         if (![[rewritten valueForHTTPHeaderField:@"User-Agent"] isEqualToString:userAgent]) {
             [rewritten setValue:userAgent forHTTPHeaderField:@"User-Agent"];
             didUA = YES;
@@ -1830,7 +1862,8 @@ static id oneios_maybe_rewrite_store_request(id request)
         }
     }
     if (didUA || didGuid || didAMD)
-        oneios_log_store_alignment("ams", host, didUA, didGuid, didAMD, hasStoreAuth);
+        oneios_log_store_alignment("ams", host, didUA, didGuid, didAMD, hasStoreAuth, hasXToken, hasDsid,
+                                   hasStoreCookie);
 #else
     (void)didUA;
     (void)didGuid;
@@ -1838,7 +1871,9 @@ static id oneios_maybe_rewrite_store_request(id request)
 #endif
     if (oneios_store_is_auth_native_c(originalRequest.HTTPMethod.UTF8String, host.UTF8String, path.UTF8String)) {
         [rewritten setValue:nil forHTTPHeaderField:@"X-Apple-I-MD-LU"];
-        oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent as Configurator (store machine %d, store GUID %d)",
+        NSString *clientLabel = [userAgent hasPrefix:@"Configurator"] ? @"Configurator" : @"iTunes";
+        oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent as %@ (store machine %d, store GUID %d)",
+                                                      clientLabel,
                                                       [rewritten valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0,
                                                       oneios_store_guid_known()]);
     }
@@ -1847,7 +1882,7 @@ static id oneios_maybe_rewrite_store_request(id request)
     if (oneios_store_download_enabled() && body &&
         ([path containsString:@"buyProduct"] || [path containsString:@"volumeStoreDownloadProduct"])) {
         objc_setAssociatedObject(rewritten, &oneios_store_context_key,
-                                 oneios_store_context_for_request(rewritten, body, userAgent),
+                                 oneios_store_context_for_request(rewritten, body, purchaseUserAgent),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return rewritten;
@@ -1930,15 +1965,20 @@ static id oneios_align_session_request_headers(id request)
         return request;
     NSString *host = originalRequest.URL.host;
     NSString *path = originalRequest.URL.path;
-    BOOL hasStoreAuth = oneios_request_has_store_auth(originalRequest);
+    BOOL hasXToken = NO;
+    BOOL hasDsid = NO;
+    BOOL hasStoreCookie = NO;
+    BOOL hasStoreAuth = oneios_inspect_store_auth(originalRequest, &hasXToken, &hasDsid, &hasStoreCookie);
     BOOL hasAMD = [originalRequest valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
-    BOOL wantsUA = oneios_store_request_needs_session_ua_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0) != 0;
+    int uaMode = oneios_store_request_ua_mode_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0);
+    BOOL wantsUA = (uaMode != kOneiOSStoreUAKeepNative);
     BOOL wantsAMD = oneios_store_request_needs_amd_headers_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
                                                              hasAMD ? 1 : 0) != 0;
     if (!wantsUA && !wantsAMD)
         return request;
-    NSString *userAgent = oneios_store_user_agent();
-    BOOL needUA = wantsUA && ![[originalRequest valueForHTTPHeaderField:@"User-Agent"] isEqualToString:userAgent];
+    NSString *userAgent = oneios_store_user_agent_for_mode(uaMode);
+    BOOL needUA =
+        wantsUA && userAgent.length > 0 && ![[originalRequest valueForHTTPHeaderField:@"User-Agent"] isEqualToString:userAgent];
     NSString *existingGuid = [originalRequest valueForHTTPHeaderField:@"X-Guid"];
     NSString *storeGuid = nil;
     NSURL *alignedURL = nil;
@@ -1973,7 +2013,8 @@ static id oneios_align_session_request_headers(id request)
             [rewritten setValue:amdHeaders[key] forHTTPHeaderField:key];
     }
 #if !ONEIOS_APPLEID_TEST
-    oneios_log_store_alignment("session", host, needUA, needGuidHeader || needGuidQuery, needAMD, hasStoreAuth);
+    oneios_log_store_alignment("session", host, needUA, needGuidHeader || needGuidQuery, needAMD, hasStoreAuth,
+                               hasXToken, hasDsid, hasStoreCookie);
 #endif
     return rewritten;
 }
@@ -2146,7 +2187,7 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
     NSDictionary *context = objc_getAssociatedObject(task, &oneios_store_context_key);
     if (!context && currentRequest) {
         context = oneios_store_context_for_request(currentRequest, oneios_store_request_body(currentRequest),
-                                                   oneios_store_user_agent());
+                                                   oneios_store_configurator_user_agent());
     }
     if (!context)
         return decoded;
@@ -3103,7 +3144,7 @@ static NSDictionary *oneios_fetch_anisette_headers(void)
     return out;
 }
 
-/* Type-2 store AMD headers (X-Apple-AMD, X-Apple-AMD-M, optional X-Apple-AMD-RINFO) from ONEIOS_AMD_URL. */
+/* Type-2 store AMD headers (X-Apple-AMD, X-Apple-AMD-M only, matching stock iOS AMSAnisette type=2). */
 static NSDictionary *oneios_fetch_store_amd_headers(void)
 {
     NSString *amd = oneios_amd_url();
@@ -3117,15 +3158,7 @@ static NSDictionary *oneios_fetch_store_amd_headers(void)
     if (![otp isKindOfClass:[NSString class]] || [(NSString *)otp length] == 0 ||
         ![mid isKindOfClass:[NSString class]] || [(NSString *)mid length] == 0)
         return nil;
-    NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:3];
-    out[@"X-Apple-AMD"] = otp;
-    out[@"X-Apple-AMD-M"] = mid;
-    id rinfo = dict[@"X-Apple-AMD-RINFO"];
-    if ([rinfo isKindOfClass:[NSString class]] && [(NSString *)rinfo length] > 0)
-        out[@"X-Apple-AMD-RINFO"] = rinfo;
-    else if ([rinfo isKindOfClass:[NSNumber class]])
-        out[@"X-Apple-AMD-RINFO"] = [(NSNumber *)rinfo stringValue];
-    return out;
+    return @{@"X-Apple-AMD" : otp, @"X-Apple-AMD-M" : mid};
 }
 
 /*

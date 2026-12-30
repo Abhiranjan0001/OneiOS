@@ -612,7 +612,8 @@ the remaining hooks of the same activator from being installed, and the activato
     as Apple Configurator 2.21 with the store machine's headers, as `ipatool` 2.8.3 signs in (its issue 642). Phone-proven
     on SM-S928B, iOS 27.3 `24C69`, 2026-12-26: the account was signed in to the App Store. Proof lines in sapd's log:
     `store sign-in: sent as Configurator (store machine 1, store GUID 1)`, then `store sign-in: HTTP 200` with `bytes`
-    above 0 and `passwordToken` among the names. `ONEIOS_STORE_UA` overrides the user agent. The hook is on
+    above 0, non-sensitive cookie counts (`ck=... exp=... mz_at0=... mz_at_ssl=...`), and `passwordToken` among the
+    names. `ONEIOS_STORE_UA` overrides the user agent. The hook is on
     `-[AMSURLSession createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:
     requestCompletionHandler:]`, which every task of 27.3 goes through; the `dataTaskWithRequest:...` methods only wrap it.
     An earlier way, `/auth/v1/native/fast/` as the Mac App Store, was dropped by Apple's front door on the same phone
@@ -684,19 +685,23 @@ the remaining hooks of the same activator from being installed, and the activato
     `init.itunes.apple.com`, GSA, iCloud, AMP API `amp-api*.apple.com` endpoints, logged-out catalog requests, and
     account wizards with iOS's native `User-Agent`). `iTunesCloud` FairPlay SAP signing (`ICSAPSession` /
     `ICFPSAPContext`) is routed to loopback `sapd` alongside `SSVFairPlaySAPSession`
-    (`oneios_appleid_activate_ic_signing`), Type-2 `X-Apple-AMD` / `X-Apple-AMD-M` / `X-Apple-AMD-RINFO` headers from
+    (`oneios_appleid_activate_ic_signing`), Type-2 `X-Apple-AMD` / `X-Apple-AMD-M` headers (without
+    `X-Apple-AMD-RINFO`, matching stock iOS `AMSAnisette` type 2) from
     `oneios-anisetted` are attached when absent on `musicstatus`, `entitlements`, `downloaddispatch`, `radio`, `play`,
     `sync`, `se2`, and `mzstorekit.itunes.apple.com` (`oneios_store_request_needs_amd_headers_c`), `iTunesCloud`
     machine-data actions (`X-Apple-Action: SP|SM|RP` via `ICMachineDataActionHandler` and
     `ICMachineData{Provision,Sync,Erase}Operation` in `OneiOSStoreMachine.mm`) route through `oneios-anisetted`
-    `/store?reprovision=1` instead of failing with `ICFairPlayError -43004`, and `AMSKeybag` kbsync/import fallbacks
-    in `OneiOSFairPlayCompat.mm` cover all ObjC and Swift selectors (`keybagSyncDataWithAccountID:transactionType:error:`,
-    `keybagSyncData:transactionType:outError:`, `keybagSyncDataWithAccountID:transactionType:errorForSwift:`,
-    `importKeybagWithData:error:`, and `importKeybagData:outError:`; all host-tested, not yet phone-booted). Without a
+    `/store?reprovision=1` instead of failing with `ICFairPlayError -43004`, and `AMSKeybag` + `SSAccount` kbsync/import
+    fallbacks in `OneiOSFairPlayCompat.mm` cover all ObjC and Swift selectors
+    (`keybagSyncDataWithAccountID:transactionType:error:`, `keybagSyncData:transactionType:outError:`,
+    `keybagSyncDataWithAccountID:transactionType:errorForSwift:`, `importKeybagWithData:error:`,
+    `importKeybagData:outError:`, and `-[SSAccount getKeybagSyncDataWithType:completionHandler:]`; all host-tested,
+    not yet phone-booted). Without a
     provisioned machine iOS's own answer stays. Proof lines:
     `OneiOSStoreGuid: the store GUID is the provisioned machine's`,
     `OneiOSAppleID: ICSAPSession signData ... -> sapd ...`,
-    `OneiOSAppleID: aligned session host=... ua=... guid=... amd=... auth=...`, and
+    `OneiOSAppleID: aligned session host=... ua=... guid=... amd=... auth=... xtok=... dsid=... ck=...`,
+    `OneiOSFairPlay: SSAccount kbsync fallback dsid=...`, and
     `store machine (iTunesCloud): action SP -> provider 200`.
     Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): `store GUID 1` in the sign-in's proof line.
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
