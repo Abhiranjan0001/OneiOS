@@ -29,7 +29,7 @@ active subscription. Neither transport discovery nor a successful QMUX exchange
 proves carrier registration. The native guest's eUICC restrictions apply on
 both interfaces.
 
-## S25 Ultra, S26 Ultra and REDMAGIC 11 Pro+ session ownership
+## Native packet data session ownership
 
 The [native packet data worker](../../../docs/cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
 owns the WDS client and cleanup for the whole backend generation. It binds
@@ -37,9 +37,13 @@ only the selected SIM, or a single verified SIM when no slot is selected.
 Discovery has no PDN pointer. Guest interfaces borrow the session until their
 readers exit. The packet reader never changes link flags.
 
-The named and automatic NX809J profiles require explicit `native-cellular=1` and a
-matching physical board. They use the worker's modem DNS and bearer identity
-when Wi-Fi drops. `ONEIOS_S25_PDN=0` restores legacy link discovery.
+The S25 Ultra enables this path by default. The S26 Ultra uses `s26-cellular=1`.
+The S23 Ultra, [S24 Ultra](../../../docs/cellular.md#s24-ultra-packet-data-in-ikernel)
+and named or automatic NX809J profiles require explicit `native-cellular=1`.
+Each needs a matching physical board. The S24 Ultra check requires `SM-S928*`,
+`e3q` and `SM8650` together and has only been host-tested. These profiles use
+the worker's modem DNS and bearer identity when Wi-Fi drops.
+`ONEIOS_S25_PDN=0` restores legacy link discovery.
 
 The worker copies the optional `native-cellular-apn` at session creation. It is used
 only if the attach APN is unavailable. The host configuration parser checks the

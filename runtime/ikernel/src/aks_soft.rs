@@ -5,6 +5,15 @@
 //! configuration DER (31), bag UUID (23), and the symmetric `UXRK`/`UXRC` reference-key
 //! engine (selector 43). Pure functions over bytes; the IOKit glue is in `iokit.rs`.
 
+use p256::ecdsa::signature::hazmat::PrehashSigner;
+use p256::ecdsa::SigningKey as P256SigningKey;
+use p256::elliptic_curve::sec1::ToSec1Point as P256ToSec1Point;
+use p256::elliptic_curve::Generate as P256Generate;
+use p256::{PublicKey as P256PublicKey, SecretKey as P256SecretKey};
+use p384::ecdsa::SigningKey as P384SigningKey;
+use p384::elliptic_curve::sec1::ToSec1Point as P384ToSec1Point;
+use p384::elliptic_curve::Generate as P384Generate;
+use p384::{PublicKey as P384PublicKey, SecretKey as P384SecretKey};
 use sha2::{Digest, Sha256};
 
 use crate::fairplay_keys::{aes256_decrypt, aes256_encrypt};
@@ -565,7 +574,9 @@ fn check_acl(ed: Option<&Der>, op: Option<&str>) -> i32 {
         }
         op_entries += 1;
         let ks = std::str::from_utf8(k).unwrap_or("");
-        if !matches!(ks, "dacl" | "oe" | "od" | "odel") {
+        // AppleKeyStore ACLs carry operation names (not just symmetric ops): `ock`, `osgn`, `oa`,
+        // `okd`, `oke`, `ovk`, `oskc` are common CryptoTokenKit reference-key entries.
+        if !matches!(ks, "dacl" | "oe" | "od" | "odel" | "ock" | "osgn" | "oa" | "okd" | "oke" | "ovk" | "oskc") {
             unsupported_or_false = true;
             continue;
         }
@@ -624,7 +635,7 @@ fn compute_ref_key_tag(
 }
 
 fn build_ref_key_blob(key_class: i64, key_type: i64, ed: Option<Der>) -> Result<(Vec<u8>, [u8; REF_KEY_ID_SIZE]), i32> {
-    if key_type != 0 {
+    if !matches!(key_type, 0 | 4 | 5 | 7 | 8) {
         return Err(K_UNSUPPORTED);
     }
     let rc = check_key_class(key_class, K_BAD_ARG);
@@ -647,16 +658,35 @@ fn build_ref_key_blob(key_class: i64, key_type: i64, ed: Option<Der>) -> Result<
         (b"kv".to_vec(), Der::Int(1)),
         (b"id".to_vec(), Der::Octet(id_field)),
     ];
+    if key_type != 0 {
+        let private = match key_type {
+            4 | 5 => P256SecretKey::generate().to_bytes().to_vec(),
+            7 | 8 => P384SecretKey::generate().to_bytes().to_vec(),
+            _ => return Err(K_UNSUPPORTED),
+        };
+        let public = match key_type {
+            4 | 5 => {
+                let key = P256SecretKey::from_slice(&private).map_err(|_| K_ERROR)?;
+                key.public_key().to_sec1_point(false).as_bytes().to_vec()
+            }
+            7 | 8 => {
+                let key = P384SecretKey::from_slice(&private).map_err(|_| K_ERROR)?;
+                key.public_key().to_sec1_point(false).as_bytes().to_vec()
+            }
+            _ => return Err(K_UNSUPPORTED),
+        };
+        inner.push((b"kid".to_vec(), Der::Octet(key_id.to_vec())));
+        inner.push((b"pub".to_vec(), Der::Octet(public)));
+        inner.push((b"pd".to_vec(), Der::Octet(seal_payload_env(key_class, &key_id, &private)?)));
+    }
     let mut outer = vec![(b"rk".to_vec(), Der::Set(inner))];
     if let Some(ed) = ed {
         outer.push((b"ed".to_vec(), ed));
     }
-    inner = Vec::new();
-    let _ = inner;
     Ok((encode_der(&Der::Set(outer)), key_id))
 }
 
-fn seal_payload(key_class: i64, key_id: &[u8; REF_KEY_ID_SIZE], plain: &[u8]) -> Result<Vec<u8>, i32> {
+fn seal_payload_env(key_class: i64, key_id: &[u8; REF_KEY_ID_SIZE], plain: &[u8]) -> Result<Vec<u8>, i32> {
     if plain.len() > MAX_PLAIN {
         return Err(K_NO_SPACE);
     }
@@ -668,7 +698,11 @@ fn seal_payload(key_class: i64, key_id: &[u8; REF_KEY_ID_SIZE], plain: &[u8]) ->
     env.extend_from_slice(key_id);
     env.extend_from_slice(&tag);
     env.extend_from_slice(&wrap_stream(&subkey, &tag, plain));
-    Ok(encode_tlv(0x04, &env))
+    Ok(env)
+}
+
+fn seal_payload(key_class: i64, key_id: &[u8; REF_KEY_ID_SIZE], plain: &[u8]) -> Result<Vec<u8>, i32> {
+    Ok(encode_tlv(0x04, &seal_payload_env(key_class, key_id, plain)?))
 }
 
 struct ParsedRefKey {
@@ -676,6 +710,8 @@ struct ParsedRefKey {
     key_type: i64,
     key_id: [u8; REF_KEY_ID_SIZE],
     ed: Option<Der>,
+    public: Vec<u8>,
+    private: Vec<u8>,
 }
 
 fn parse_ref_key_blob(blob: &Der) -> Result<ParsedRefKey, i32> {
@@ -693,7 +729,7 @@ fn parse_ref_key_blob(blob: &Der) -> Result<ParsedRefKey, i32> {
     let ed = find_external_data(dict)?;
     let mut key_id = [0u8; REF_KEY_ID_SIZE];
     key_id.copy_from_slice(&id[4..4 + REF_KEY_ID_SIZE]);
-    if key_type != 0 {
+    if !matches!(key_type, 0 | 4 | 5 | 7 | 8) {
         return Err(K_UNSUPPORTED);
     }
     let rc = check_key_class(key_class, K_DECODE_ERROR);
@@ -704,7 +740,62 @@ fn parse_ref_key_blob(blob: &Der) -> Result<ParsedRefKey, i32> {
     if expect[..] != id[4 + REF_KEY_ID_SIZE..] {
         return Err(K_DECODE_ERROR);
     }
-    Ok(ParsedRefKey { key_class, key_type, key_id, ed })
+    let (public, private) = if key_type == 0 {
+        (Vec::new(), Vec::new())
+    } else {
+        let kid = der_get(rk, "kid").and_then(der_octet).ok_or(K_DECODE_ERROR)?;
+        if kid != key_id {
+            return Err(K_DECODE_ERROR);
+        }
+        let public = der_get(rk, "pub").and_then(der_octet).ok_or(K_DECODE_ERROR)?.to_vec();
+        let pd = der_get(rk, "pd").ok_or(K_DECODE_ERROR)?;
+        let sealed = unseal_payload_raw(key_class, &key_id, pd)?;
+        let derived = match key_type {
+            4 | 5 => P256SecretKey::from_slice(&sealed)
+                .map_err(|_| K_DECODE_ERROR)?
+                .public_key()
+                .to_sec1_point(false)
+                .as_bytes()
+                .to_vec(),
+            7 | 8 => P384SecretKey::from_slice(&sealed)
+                .map_err(|_| K_DECODE_ERROR)?
+                .public_key()
+                .to_sec1_point(false)
+                .as_bytes()
+                .to_vec(),
+            _ => return Err(K_UNSUPPORTED),
+        };
+        if derived != public {
+            return Err(K_DECODE_ERROR);
+        }
+        (public, sealed)
+    };
+    Ok(ParsedRefKey { key_class, key_type, key_id, ed, public, private })
+}
+
+fn unseal_payload_raw(key_class: i64, key_id: &[u8; REF_KEY_ID_SIZE], cipher_der: &Der) -> Result<Vec<u8>, i32> {
+    let env = der_octet(cipher_der).ok_or(K_DECODE_ERROR)?;
+    if env.len() < REF_CIPHER_HEADER {
+        return Err(K_DECODE_ERROR);
+    }
+    if u32::from_le_bytes(env[0..4].try_into().unwrap()) != REF_CIPHER_MAGIC
+        || u32::from_le_bytes(env[4..8].try_into().unwrap()) != key_class as u32
+        || &env[8..8 + REF_KEY_ID_SIZE] != &key_id[..]
+    {
+        return Err(K_DECODE_ERROR);
+    }
+    let plain_len = env.len() - REF_CIPHER_HEADER;
+    if plain_len > MAX_PLAIN {
+        return Err(K_NO_SPACE);
+    }
+    let subkey = derive_ref_subkey(key_class as u32, key_id, b"UXRC-KEY");
+    let tag: [u8; REF_TAG_SIZE] = env[24..32].try_into().unwrap();
+    let cipher = &env[REF_CIPHER_HEADER..];
+    let plain = wrap_stream(&subkey, &tag, cipher);
+    if wrap_tag(&subkey, &plain) != tag {
+        return Err(K_DECODE_ERROR);
+    }
+    Ok(plain)
 }
 
 fn unseal_payload(rk: &ParsedRefKey, cipher_der: &Der) -> Result<Vec<u8>, i32> {
@@ -732,6 +823,206 @@ fn unseal_payload(rk: &ParsedRefKey, cipher_der: &Der) -> Result<Vec<u8>, i32> {
     Ok(encode_tlv(0x04, &plain))
 }
 
+fn asn1_wrap_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let mut bytes = Vec::new();
+        let mut tmp = len;
+        while tmp > 0 {
+            bytes.push((tmp & 0xff) as u8);
+            tmp >>= 8;
+        }
+        bytes.reverse();
+        out.push(0x80 | bytes.len() as u8);
+        out.extend_from_slice(&bytes);
+    }
+}
+
+fn der_ecdsa_sig(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x30];
+    asn1_wrap_len(&mut out, bytes.len());
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn asn1_read_len(v: &[u8], i: &mut usize) -> Option<usize> {
+    if *i >= v.len() {
+        return None;
+    }
+    let b = v[*i];
+    *i += 1;
+    if b & 0x80 == 0 {
+        Some(b as usize)
+    } else {
+        let n = (b & 0x7f) as usize;
+        if n == 0 || n > 4 || *i + n > v.len() {
+            return None;
+        }
+        let mut out = 0usize;
+        for _ in 0..n {
+            out = (out << 8) | v[*i] as usize;
+            *i += 1;
+        }
+        Some(out)
+    }
+}
+
+fn asn1_read_int(v: &[u8], i: &mut usize) -> Option<Vec<u8>> {
+    if *i >= v.len() || v[*i] != 0x02 {
+        return None;
+    }
+    *i += 1;
+    let n = asn1_read_len(v, i)?;
+    if *i + n > v.len() || n == 0 {
+        return None;
+    }
+    let b = &v[*i..*i + n];
+    *i += n;
+    Some(b.to_vec())
+}
+
+fn asn1_pad_scalar(v: &[u8], len: usize) -> Vec<u8> {
+    let mut b = v.to_vec();
+    if b.first().copied() == Some(0x00) && b.len() > len {
+        b.remove(0);
+    }
+    if b.len() < len {
+        let mut padded = vec![0u8; len - b.len()];
+        padded.extend_from_slice(&b);
+        padded
+    } else {
+        b
+    }
+}
+
+fn ecdsa_der_to_raw(sig: &[u8], n: usize) -> Option<Vec<u8>> {
+    if sig.len() < 2 || sig[0] != 0x30 {
+        return None;
+    }
+    let mut i = 1;
+    let seq = asn1_read_len(sig, &mut i)?;
+    if i + seq != sig.len() {
+        return None;
+    }
+    let r = asn1_read_int(sig, &mut i)?;
+    let s = asn1_read_int(sig, &mut i)?;
+    if i != sig.len() {
+        return None;
+    }
+    let mut out = asn1_pad_scalar(&r, n);
+    out.extend_from_slice(&asn1_pad_scalar(&s, n));
+    Some(out)
+}
+
+fn derive_system_scalar(label: &[u8], len: usize) -> Vec<u8> {
+    let mut seed = sha256(&[b"OneiOS AppleKeyStore system key v1", label, &device_key()]);
+    loop {
+        let scalar = match len {
+            32 => P256SecretKey::from_slice(&seed).map(|k| k.to_bytes().to_vec()).ok(),
+            48 => P384SecretKey::from_slice(&seed).map(|k| k.to_bytes().to_vec()).ok(),
+            _ => None,
+        };
+        if let Some(scalar) = scalar {
+            return scalar;
+        }
+        seed = sha256(&[b"OneiOS AppleKeyStore system key retry", &seed]);
+    }
+}
+
+fn system_public_key(req: &[(Vec<u8>, Der)]) -> Result<Vec<u8>, i32> {
+    let skg = der_get(req, "skg").and_then(der_int).unwrap_or(0);
+    let skt = der_get(req, "skt").and_then(der_int).unwrap_or(0);
+    match (skg, skt) {
+        // UIK is P-256 (65-byte point), SIK is P-384 (97-byte point). Derive each scalar
+        // deterministically from the device key so repeated lookups return the same key.
+        (2, 2) | (0, 2) => {
+            let scalar = derive_system_scalar(b"uik-p256", 32);
+            let key = P256SecretKey::from_slice(&scalar).map_err(|_| K_ERROR)?;
+            Ok(key.public_key().to_sec1_point(false).as_bytes().to_vec())
+        }
+        (1, 1) | (0, 1) => {
+            let scalar = derive_system_scalar(b"sik-p384", 48);
+            let key = P384SecretKey::from_slice(&scalar).map_err(|_| K_ERROR)?;
+            Ok(key.public_key().to_sec1_point(false).as_bytes().to_vec())
+        }
+        _ => Err(K_BAD_ARG),
+    }
+}
+
+fn ref_key_agree(rk: &ParsedRefKey, peer: &[u8]) -> Result<Vec<u8>, i32> {
+    match rk.key_type {
+        4 | 5 => {
+            let secret = P256SecretKey::from_slice(&rk.private).map_err(|_| K_DECODE_ERROR)?;
+            let peer_len = if peer.len() == 32 {
+                // Raw X coordinate: prepend the even Y marker; this matches Apple's devicecheck
+                // server key format, whose raw X is accepted by AppleKeyStore as an uncompressed point.
+                let mut encoded = vec![0x02];
+                encoded.extend_from_slice(peer);
+                encoded
+            } else {
+                peer.to_vec()
+            };
+            let public = P256PublicKey::from_sec1_bytes(&peer_len).map_err(|_| K_BAD_ARG)?;
+            let shared = secret.diffie_hellman(&public);
+            Ok(shared.raw_secret_bytes().to_vec())
+        }
+        7 | 8 => {
+            let secret = P384SecretKey::from_slice(&rk.private).map_err(|_| K_DECODE_ERROR)?;
+            let public = P384PublicKey::from_sec1_bytes(peer).map_err(|_| K_BAD_ARG)?;
+            let shared = secret.diffie_hellman(&public);
+            Ok(shared.raw_secret_bytes().to_vec())
+        }
+        _ => Err(K_UNSUPPORTED),
+    }
+}
+
+fn ref_key_sign(rk: &ParsedRefKey, digest: &[u8]) -> Result<Vec<u8>, i32> {
+    if digest.is_empty() || digest.len() > 128 {
+        return Err(K_BAD_ARG);
+    }
+    match rk.key_type {
+        4 | 5 => {
+            let signing = P256SigningKey::from_slice(&rk.private).map_err(|_| K_DECODE_ERROR)?;
+            let sig: p256::ecdsa::Signature = PrehashSigner::sign_prehash(&signing, digest).map_err(|_| K_ERROR)?;
+            Ok(sig.to_der().as_bytes().to_vec())
+        }
+        7 | 8 => {
+            let signing = P384SigningKey::from_slice(&rk.private).map_err(|_| K_DECODE_ERROR)?;
+            let sig: p384::ecdsa::Signature = PrehashSigner::sign_prehash(&signing, digest).map_err(|_| K_ERROR)?;
+            Ok(sig.to_der().as_bytes().to_vec())
+        }
+        _ => Err(K_UNSUPPORTED),
+    }
+}
+
+fn rebuild_ref_key_blob(
+    rk: &ParsedRefKey,
+    key_id: &[u8; REF_KEY_ID_SIZE],
+    tag: [u8; REF_TAG_SIZE],
+) -> Result<Vec<u8>, i32> {
+    let mut id_field = Vec::with_capacity(REF_KEY_ID_FIELD);
+    id_field.extend_from_slice(&REF_KEY_MAGIC.to_le_bytes());
+    id_field.extend_from_slice(key_id);
+    id_field.extend_from_slice(&tag);
+    let mut inner = vec![
+        (b"bc".to_vec(), Der::Int(rk.key_class)),
+        (b"kt".to_vec(), Der::Int(rk.key_type)),
+        (b"kv".to_vec(), Der::Int(1)),
+        (b"id".to_vec(), Der::Octet(id_field)),
+    ];
+    if rk.key_type != 0 {
+        inner.push((b"kid".to_vec(), Der::Octet(key_id.to_vec())));
+        inner.push((b"pub".to_vec(), Der::Octet(rk.public.clone())));
+        inner.push((b"pd".to_vec(), Der::Octet(seal_payload_env(rk.key_class, key_id, &rk.private)?)));
+    }
+    let mut outer = vec![(b"rk".to_vec(), Der::Set(inner))];
+    if let Some(ed) = &rk.ed {
+        outer.push((b"ed".to_vec(), ed.clone()));
+    }
+    Ok(encode_der(&Der::Set(outer)))
+}
+
 /// Selector 43: handle the DER request `input` and return the DER reply, or an IOReturn error.
 pub fn ref_key_method(input: &[u8]) -> Result<Vec<u8>, i32> {
     let req_der = parse_der(input).ok_or(K_BAD_ARG)?;
@@ -745,6 +1036,82 @@ pub fn ref_key_method(input: &[u8]) -> Result<Vec<u8>, i32> {
             let key_type = der_get(req, "kt").and_then(der_int).ok_or(K_BAD_ARG)?;
             let ed = lookup_ed()?;
             build_ref_key_blob(key_class, key_type, ed).map(|(blob, _)| blob)
+        }
+        "oskgp" => system_public_key(req),
+        "ock" => {
+            let rk_der = der_get(req, "rk").ok_or(K_BAD_ARG)?;
+            let peer = der_get(req, "pub").and_then(der_octet).ok_or(K_BAD_ARG)?;
+            let rk = parse_ref_key_blob(rk_der)?;
+            let rc = check_acl(rk.ed.as_ref(), Some("ock"));
+            if rc != K_SUCCESS {
+                return Err(rc);
+            }
+            let shared = ref_key_agree(&rk, peer)?;
+            Ok(encode_tlv(0x04, &shared))
+        }
+        "osgn" => {
+            let rk_der = der_get(req, "rk").ok_or(K_BAD_ARG)?;
+            let digest = der_get(req, "d").and_then(der_octet).ok_or(K_BAD_ARG)?;
+            let rk = parse_ref_key_blob(rk_der)?;
+            let rc = check_acl(rk.ed.as_ref(), Some("osgn"));
+            if rc != K_SUCCESS {
+                return Err(rc);
+            }
+            let sig = ref_key_sign(&rk, digest)?;
+            Ok(encode_tlv(0x04, &sig))
+        }
+        "ovk" => {
+            let rk_der = der_get(req, "rk").ok_or(K_BAD_ARG)?;
+            let rk = parse_ref_key_blob(rk_der)?;
+            let rc = check_acl(rk.ed.as_ref(), Some("ovk"));
+            if rc != K_SUCCESS {
+                return Err(rc);
+            }
+            Ok(Vec::new())
+        }
+        "oskc" => {
+            let rk_der = der_get(req, "rk").ok_or(K_BAD_ARG)?;
+            let new_class = der_get(req, "bc").and_then(der_int).ok_or(K_BAD_ARG)?;
+            let rk = parse_ref_key_blob(rk_der)?;
+            let rc = check_acl(rk.ed.as_ref(), Some("oskc"));
+            if rc != K_SUCCESS {
+                return Err(rc);
+            }
+            let rc = check_key_class(new_class, K_BAD_ARG);
+            if rc != K_SUCCESS {
+                return Err(rc);
+            }
+            let mut updated = rk;
+            updated.key_class = new_class;
+            let id = der_get(der_dict(rk_der).ok_or(K_DECODE_ERROR)?, "rk")
+                .and_then(der_dict)
+                .and_then(|inner| der_get(inner, "id"))
+                .and_then(der_octet)
+                .ok_or(K_DECODE_ERROR)?;
+            let mut key_id = [0u8; REF_KEY_ID_SIZE];
+            key_id.copy_from_slice(&id[4..4 + REF_KEY_ID_SIZE]);
+            let tag = compute_ref_key_tag(new_class, updated.key_type, &key_id, &updated.ed);
+            let blob = rebuild_ref_key_blob(&updated, &key_id, tag)?;
+            Ok(blob)
+        }
+        "oska" => {
+            let rk_der = der_get(req, "rk").ok_or(K_BAD_ARG)?;
+            let rk = parse_ref_key_blob(rk_der)?;
+            // A software attestation envelope with the RK public key so callers can continue;
+            // Apple's server-side BAA verification still depends on the enclosed key and chain.
+            let rk_dict = der_dict(rk_der).ok_or(K_DECODE_ERROR)?;
+            let rk_inner = der_get(rk_dict, "rk").and_then(der_dict).ok_or(K_DECODE_ERROR)?;
+            let pubkey = der_get(rk_inner, "pub").and_then(der_octet).ok_or(K_DECODE_ERROR)?;
+            Ok(encode_der(&Der::Seq(vec![
+                Der::Int(2),
+                Der::Seq(vec![
+                    Der::Octet([0xfe; 32].to_vec()),
+                    Der::Octet(pubkey.to_vec()),
+                    Der::Octet([0x00; 16].to_vec()),
+                    Der::Octet([0x00; 16].to_vec()),
+                    Der::Octet(pubkey.to_vec()),
+                ]),
+            ])))
         }
         "oe" | "ow" => {
             let rk_der = der_get(req, "rk").ok_or(K_BAD_ARG)?;
@@ -861,5 +1228,154 @@ mod tests {
         let parsed = parse_der(&opened).unwrap();
         assert_eq!(der_octet(&parsed).unwrap(), b"secret");
         assert_eq!(rk.key_class, 6);
+    }
+
+    #[test]
+    fn asymmetric_ref_keys_and_block_operations() {
+        let req = |op: &str, kt: i64, extra: Vec<(Vec<u8>, Der)>| {
+            let mut d = vec![
+                (b"o".to_vec(), Der::Utf8(op.as_bytes().to_vec())),
+                (b"bc".to_vec(), Der::Int(10)),
+                (b"kt".to_vec(), Der::Int(kt)),
+            ];
+            d.extend(extra);
+            encode_der(&Der::Set(d))
+        };
+        let acl = Der::Set(vec![(
+            b"acl".to_vec(),
+            Der::Set(vec![
+                (b"ock".to_vec(), Der::Bool(true)),
+                (b"odel".to_vec(), Der::Bool(true)),
+                (b"osgn".to_vec(), Der::Bool(true)),
+            ]),
+        )]);
+
+        for (kt, point_len, digest_len) in [(4, 65, 32), (7, 97, 48)] {
+            let blob = ref_key_method(&req("oc", kt, vec![(b"ed".to_vec(), acl.clone())])).unwrap();
+            let blob_der = parse_der(&blob).unwrap();
+            let rk = parse_ref_key_blob(&blob_der).unwrap();
+            assert_eq!(rk.public.len(), point_len);
+            assert!(!rk.private.is_empty());
+            assert_eq!(rk.key_type, kt);
+
+            // ECDH with a fresh peer key agrees in both directions.
+            let (peer, expected_shared) = match kt {
+                4 => {
+                    let sk = P256SecretKey::generate();
+                    let pk = P256PublicKey::from_sec1_bytes(&rk.public).unwrap();
+                    (
+                        sk.public_key().to_sec1_point(true).as_bytes().to_vec(),
+                        sk.diffie_hellman(&pk).raw_secret_bytes().to_vec(),
+                    )
+                }
+                7 => {
+                    let sk = P384SecretKey::generate();
+                    let pk = P384PublicKey::from_sec1_bytes(&rk.public).unwrap();
+                    (
+                        sk.public_key().to_sec1_point(true).as_bytes().to_vec(),
+                        sk.diffie_hellman(&pk).raw_secret_bytes().to_vec(),
+                    )
+                }
+                _ => unreachable!(),
+            };
+            let shared = ref_key_method(&req(
+                "ock",
+                kt,
+                vec![(b"rk".to_vec(), blob_der.clone()), (b"pub".to_vec(), Der::Octet(peer))],
+            ))
+            .unwrap();
+            let shared_parsed = parse_der(&shared).unwrap();
+            let shared_bytes = der_octet(&shared_parsed).unwrap();
+            assert_eq!(shared_bytes, expected_shared);
+
+            // Sign a digest and verify it with the public key.
+            let digest = vec![0x5au8; digest_len];
+            let sig_der = ref_key_method(&req(
+                "osgn",
+                kt,
+                vec![(b"rk".to_vec(), blob_der.clone()), (b"d".to_vec(), Der::Octet(digest.clone()))],
+            ))
+            .unwrap();
+            let sig = ecdsa_der_to_raw(der_octet(&parse_der(&sig_der).unwrap()).unwrap(), digest_len).unwrap();
+            match kt {
+                4 => {
+                    use p256::ecdsa::signature::hazmat::PrehashVerifier;
+                    let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&rk.public).unwrap();
+                    let s = p256::ecdsa::Signature::from_slice(&sig).unwrap();
+                    vk.verify_prehash(&digest, &s).unwrap();
+                }
+                7 => {
+                    use p384::ecdsa::signature::hazmat::PrehashVerifier;
+                    let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(&rk.public).unwrap();
+                    let s = p384::ecdsa::Signature::from_slice(&sig).unwrap();
+                    vk.verify_prehash(&digest, &s).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            // Tampering with the public key or the sealed private scalar is rejected.
+            let mut tampered_blob = blob_der.clone();
+            if let Der::Set(outer) = &mut tampered_blob {
+                if let Some((_, Der::Set(inner))) = outer.iter_mut().find(|(k, _)| k == b"rk") {
+                    if let Some((_, Der::Octet(public))) = inner.iter_mut().find(|(k, _)| k == b"pub") {
+                        public[1] ^= 1;
+                    }
+                }
+            }
+            assert_eq!(parse_ref_key_blob(&tampered_blob).err(), Some(K_DECODE_ERROR), "tampered public key must fail");
+            let mut tampered_pd = blob_der.clone();
+            if let Der::Set(outer) = &mut tampered_pd {
+                if let Some((_, Der::Set(inner))) = outer.iter_mut().find(|(k, _)| k == b"rk") {
+                    if let Some((_, Der::Octet(pd))) = inner.iter_mut().find(|(k, _)| k == b"pd") {
+                        let last = pd.len() - 1;
+                        pd[last] ^= 1;
+                    }
+                }
+            }
+            assert_eq!(
+                parse_ref_key_blob(&tampered_pd).err(),
+                Some(K_DECODE_ERROR),
+                "tampered sealed private scalar must fail"
+            );
+            let deleted = ref_key_method(&req("odel", kt, vec![(b"rk".to_vec(), blob_der)])).unwrap();
+            assert!(deleted.is_empty());
+        }
+    }
+
+    #[test]
+    fn system_public_keys_and_acl_rejection() {
+        let uik =
+            ref_key_method(&req("oskgp", 0, vec![(b"skg".to_vec(), Der::Int(2)), (b"skt".to_vec(), Der::Int(2))]))
+                .unwrap();
+        assert_eq!(uik.len(), 65);
+        let sik =
+            ref_key_method(&req("oskgp", 0, vec![(b"skg".to_vec(), Der::Int(1)), (b"skt".to_vec(), Der::Int(1))]))
+                .unwrap();
+        assert_eq!(sik.len(), 97);
+        assert_eq!(
+            uik,
+            ref_key_method(&req("oskgp", 0, vec![(b"skg".to_vec(), Der::Int(2)), (b"skt".to_vec(), Der::Int(2))]))
+                .unwrap(),
+            "UIK must be deterministic per device"
+        );
+        assert_eq!(
+            sik,
+            ref_key_method(&req("oskgp", 0, vec![(b"skg".to_vec(), Der::Int(1)), (b"skt".to_vec(), Der::Int(1))]))
+                .unwrap(),
+            "SIK must be deterministic per device"
+        );
+
+        let denied = Der::Set(vec![(b"acl".to_vec(), Der::Set(vec![(b"osgn".to_vec(), Der::Bool(true))]))]);
+        assert_eq!(check_acl(Some(&denied), Some("ock")), K_POLICY_ERROR);
+        assert_eq!(check_acl(Some(&denied), Some("osgn")), K_SUCCESS);
+    }
+
+    fn req(op: &str, kt: i64, extra: Vec<(Vec<u8>, Der)>) -> Vec<u8> {
+        let mut d = vec![
+            (b"o".to_vec(), Der::Utf8(op.as_bytes().to_vec())),
+            (b"bc".to_vec(), Der::Int(10)),
+            (b"kt".to_vec(), Der::Int(kt)),
+        ];
+        d.extend(extra);
+        encode_der(&Der::Set(d))
     }
 }

@@ -6739,6 +6739,15 @@ fn necp_copy_result(
 const NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST: u32 = 0x0200;
 const NECP_INTERFACE_FLAG_IPV6_ROUTABLE: u32 = 0x2000;
 
+fn necp_wifi_interface(mtu: u32, ipv6_routable: bool) -> NecpInterface {
+    // HAS_DNS | IPV4_ROUTABLE plus en0's multicast and optional IPv6 capability.
+    let mut flags = 0x1400 | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST;
+    if ipv6_routable {
+        flags |= NECP_INTERFACE_FLAG_IPV6_ROUTABLE;
+    }
+    necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, flags, mtu)
+}
+
 // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
 // type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
 #[repr(C)]
@@ -6795,12 +6804,8 @@ fn necp_action(a: &[u64]) -> Sys {
             }
             let Some(req_index) = read_guest::<u32>(a[2]) else { return Sys::fail(d::EFAULT_) };
             let iface = if req_index == INTERFACE_INDEX {
-                // Keep COPY_INTERFACE consistent with en0's IFF_MULTICAST and IPv6 routability.
-                let mut flags = 0x1400 | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST;
-                if bsd_if::net_necp_interfaces().wifi_ipv6_routable {
-                    flags |= NECP_INTERFACE_FLAG_IPV6_ROUTABLE;
-                }
-                necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, flags, bsd_if::net_if_mtu(INTERFACE_INDEX))
+                let (mtu, ipv6_routable) = bsd_if::necp_wifi_details();
+                necp_wifi_interface(mtu, ipv6_routable)
             } else if req_index == CELL_INTERFACE_INDEX {
                 // IFRTYPE_FUNCTIONAL_CELLULAR (5), EXPENSIVE | HAS_DNS | IPV4_ROUTABLE (0x1401)
                 necp_interface(
@@ -8844,7 +8849,8 @@ mod tests {
             let cell = details.read();
             net_fd_closed(necp.v0 as c_int);
             close(necp.v0 as c_int);
-            assert_eq!((wifi.index, wifi.ty, wifi.flags), (4, 3, 0x1600));
+            // The host may provide routable IPv6. Both exact flag sets are tested below.
+            assert_eq!((wifi.index, wifi.ty, wifi.flags & !NECP_INTERFACE_FLAG_IPV6_ROUTABLE), (4, 3, 0x1600));
             assert_eq!((cell.index, cell.ty, cell.flags), (5, 5, 0x1401));
 
             let udp = open_socket(2, SOCK_DGRAM, 0);
@@ -9750,9 +9756,11 @@ mod tests {
     fn necp_interface_layout_and_result_tlvs() {
         assert_eq!(size_of::<NecpInterface>(), 48);
         assert_eq!(offset_of!(NecpInterface, index), 24);
-        let iface = necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, 0x1600, 1500);
+        let iface = necp_wifi_interface(1500, false);
         assert_eq!(&iface.name[..4], b"en0\0");
-        assert_eq!((iface.index, iface.ty, iface.mtu), (4, 3, 1500));
+        assert_eq!((iface.index, iface.ty, iface.flags, iface.mtu), (4, 3, 0x1600, 1500));
+        let dual = necp_wifi_interface(1420, true);
+        assert_eq!((dual.index, dual.ty, dual.flags, dual.mtu), (4, 3, 0x3600, 1420));
 
         let cell_iface = necp_interface(b"pdp_ip0", CELL_INTERFACE_INDEX, 1, 5, 0, 0x1401, 1420);
         assert_eq!(&cell_iface.name[..8], b"pdp_ip0\0");

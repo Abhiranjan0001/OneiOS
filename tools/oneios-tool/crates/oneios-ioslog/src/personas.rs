@@ -24,7 +24,7 @@ fn expand(body: &[u8]) -> Option<Vec<u8>> {
     let new_start = u16::try_from(personas + expected).ok()?;
     let labels = table.get(header_len..)?;
     let mut names = Vec::with_capacity(count);
-    for item in table.get(..ENTRY * count)?.chunks_exact(ENTRY) {
+    for item in table.get(..ENTRY * count)?.as_chunks::<ENTRY>().0 {
         let offset = u32::from_le_bytes(item[8..12].try_into().ok()?) as usize;
         let rest = labels.get(offset..)?;
         let len = rest.iter().take(FIELD).position(|&c| c == 0)?;

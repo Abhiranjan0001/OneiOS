@@ -53,8 +53,8 @@ fn p64(d: &mut [u8], at: usize, v: u64) {
 
 pub fn fletcher64(block: &[u8]) -> u64 {
     let (mut a, mut b) = (0u64, 0u64);
-    for word in block[8..].chunks_exact(4) {
-        a = (a + u32::from_le_bytes(word.try_into().unwrap()) as u64) % 0xFFFF_FFFF;
+    for word in block[8..].as_chunks::<4>().0 {
+        a = (a + u32::from_le_bytes(*word) as u64) % 0xFFFF_FFFF;
         b = (b + a) % 0xFFFF_FFFF;
     }
     let low = 0xFFFF_FFFF - (a + b) % 0xFFFF_FFFF;
@@ -86,7 +86,7 @@ fn sha1(message: &[u8]) -> [u8; 20] {
         m.push(0);
     }
     m.extend_from_slice(&((message.len() as u64) * 8).to_be_bytes());
-    for chunk in m.chunks_exact(64) {
+    for chunk in m.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap());

@@ -1754,6 +1754,20 @@ leaves Watch and macOS policy unchanged. The fresh and migrated
 job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
 `org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.
 
+**Version 35 (`p1-2-v35`, 2026-12-30).** Keeps the stock
+`com.apple.fairplayd.H2` job in the native launchd cache on demand instead of
+deleting it on fresh roots and v24/v25 upgrades. The job registers
+`com.apple.fairplayd.versioned` and `.xpc`; the injected
+`liboneios-fairplay.dylib` companion already handles an early H2 exit and
+serves the Mach service. An explicit `disabled.plist` entry for
+`com.apple.fairplayd.H2` is preserved, and local H2 job replacements are left
+alone. `com.apple.lskdd` stays disabled because it exits 92 in a one-second
+loop without SEP. Host-tested only, no protected playback claim: the
+installed-app on-the-fly decryptor (`fpdec` and `oneios-anisetted`) decrypts
+Mach-O pages from SINF/SUPF through `/dev/oneios_fp`; it has no FairPlay
+Streaming/CKC key path, so this restores the Apple Music/AMS FairPlay service
+and device-identity reachability rather than streaming key decryption.
+
 **Version 34 (`p1-2-v34`, 2026-12-30).** Restores `com.apple.findmy.findmylocated`,
 `com.apple.icloud.findmydeviced`, `com.apple.icloud.searchpartyd` (AirTags / Find My items), and
 `com.apple.cloudpaird` (`audioaccessoryd`, hosting `com.apple.BTServer.cloudpairing`,
@@ -1761,6 +1775,29 @@ job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a ses
 strictly on demand via `RESTORE_ONCE` (no `RunAtLoad`, `KeepAlive`, or `LaunchEvents`; kept disabled on Watch OS,
 while `com.apple.accessibility.heard` stays disabled). Existing iPhone roots migrate automatically on
 `fwprep job` or `sync_ikernel_daemons`. Host-tested in `oneios-fwprep` (`54 passed`); phone boot pending.
+
+#### Apple Music subscription lookup on the S24 Ultra
+
+On 24C69 on 2026-12-30, separate sessions showed different failures. In an
+earlier session Music received HTTP 403 responses. A subsequent session
+reported no network route (`NSURLErrorDomain -1009`). Neither observation
+identifies a specific track or license request.
+
+In the last captured session, at 03:00:13 UTC, `itunescloudd` reported an
+expired token and declined a repeat silent sign-in after a recent attempt
+(`ICError -7402`). At 03:00:17 it could not determine cloud capabilities
+(`-7901`). At 03:01:20 and 03:02:25, subscription status failed with
+`ICError -7403` and underlying `AMSErrorDomain 100` (authentication failed).
+The same entries list two related errors. The account state did not allow
+password reuse (AMS 2), and authentication failed for an unspecified reason
+(AMS 0). At 03:01:20 `appstored` reported no cached subscriptions and
+returned zero entitlements after the error. That result cannot establish
+whether the account has a subscription.
+
+Run `oneios-tool ioslog appleid ioslog.txt xnuhost.log` on one capture at a
+time. The last capture has no Music process records. It establishes a failure
+during subscription lookup and leaves the cause of the rejected session open.
+It cannot confirm a missing request header or a FairPlay playback failure.
 
 ### Chrono startup on V54
 

@@ -142,26 +142,34 @@ static void test_store_session_ua_alignment(void)
     assert(!oneios_store_request_needs_session_ua_c("amp-api.media.apple.com", "/v1/engagement/in/engagement-data", 1));
     assert(!oneios_store_request_needs_session_ua_c("amp-api-edge.apps.apple.com", "/v1/editorial/in/groupings/1", 1));
 
-    /* UA profile selection: Configurator/2.21 for auth/v1/native and store session/purchase endpoints,
-     * native iOS UA for excluded hosts. */
+    /* UA profile selection: MacAppStore/3.0 (dt:1) for /auth/v1/native(/fast) and consumer store/music
+     * session endpoints, Configurator/2.21 strictly for volumeStoreDownloadProduct / buyProduct purchases
+     * (and as rollback when use_fast=0), native iOS UA for excluded hosts. */
     assert(oneios_store_request_ua_mode_c("auth.itunes.apple.com", "/auth/v1/native", 1) ==
-           kOneiOSStoreUAConfigurator);
+           kOneiOSStoreUAMacAppStore);
+    assert(oneios_store_request_ua_mode_c("auth.itunes.apple.com", "/auth/v1/native/fast", 1) ==
+           kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("musicstatus.itunes.apple.com", "/v1/status", 0) ==
-           kOneiOSStoreUAConfigurator);
+           kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("radio.itunes.apple.com", "/libraryauth/token", 1) ==
-           kOneiOSStoreUAConfigurator);
+           kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("sync.itunes.apple.com", "/BDSync/sync", 1) ==
-           kOneiOSStoreUAConfigurator);
+           kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("se2.itunes.apple.com", "/WebObjects/MZStoreElements2.woa", 1) ==
-           kOneiOSStoreUAConfigurator);
+           kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("entitlements.itunes.apple.com", "/inApps/v1/subsEntitlements", 1) ==
-           kOneiOSStoreUAConfigurator);
+           kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("mzstorekit.itunes.apple.com", "/inApps/v2/history", 1) ==
-           kOneiOSStoreUAConfigurator);
+           kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("downloaddispatch.itunes.apple.com", "/r/redownload", 1) ==
-           kOneiOSStoreUAConfigurator);
+           kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/commerce/account/subscription/offers/device",
-                                          1) == kOneiOSStoreUAConfigurator);
+                                          1) == kOneiOSStoreUAMacAppStore);
+    assert(oneios_store_request_ua_mode_c("sf-api-token-service.itunes.apple.com", "/apiToken", 1) ==
+           kOneiOSStoreUAMacAppStore);
+    assert(oneios_store_request_ua_mode_c("sf-api-token-service.itunes.apple.com", "/apiToken", 0) ==
+           kOneiOSStoreUAKeepNative);
+    /* Configurator/2.21 preserved strictly for iOS-only purchase / download endpoints. */
     assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com",
                                           "/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct", 1) ==
            kOneiOSStoreUAConfigurator);
@@ -169,6 +177,14 @@ static void test_store_session_ua_alignment(void)
            kOneiOSStoreUAConfigurator);
     assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/WebObjects/MZBuy.woa/wa/buyProduct", 1) ==
            kOneiOSStoreUAConfigurator);
+    /* Rollback (use_fast=0): auth and general store session endpoints revert to Configurator/2.21. */
+    assert(oneios_store_request_ua_mode_ex_c("auth.itunes.apple.com", "/auth/v1/native", 1, 0) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_ex_c("musicstatus.itunes.apple.com", "/v1/status", 0, 0) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_ex_c("entitlements.itunes.apple.com", "/inApps/v1/subsEntitlements", 1, 0) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_ex_c("bag.itunes.apple.com", "/bag.xml", 1, 0) == kOneiOSStoreUAKeepNative);
     assert(oneios_store_request_ua_mode_c("bag.itunes.apple.com", "/bag.xml", 1) == kOneiOSStoreUAKeepNative);
     assert(oneios_store_request_ua_mode_c("amp-api.music.apple.com", "/v1/me/social/profile", 1) ==
            kOneiOSStoreUAKeepNative);
@@ -368,6 +384,126 @@ static void test_store_auth_native(void)
     assert(!oneios_store_is_auth_native_c("GET", "auth.itunes.apple.com", "/auth/v1/native"));
     assert(!oneios_store_is_auth_native_c("POST", "buy.itunes.apple.com", "/auth/v1/native"));
     assert(!oneios_store_is_auth_native_c(NULL, NULL, NULL));
+
+    /* Endpoint matcher covers both /auth/v1/native and /auth/v1/native/fast (no trailing slash). */
+    assert(oneios_store_is_auth_native_endpoint_c("POST", "auth.itunes.apple.com", "/auth/v1/native"));
+    assert(oneios_store_is_auth_native_endpoint_c("POST", "auth.itunes.apple.com", "/auth/v1/native/fast"));
+    assert(!oneios_store_is_auth_native_endpoint_c("POST", "auth.itunes.apple.com", "/auth/v1/native/fast/"));
+    assert(!oneios_store_is_auth_native_endpoint_c("POST", "auth.itunes.apple.com", "/auth/v1/native/challenge"));
+    assert(!oneios_store_is_auth_native_endpoint_c("GET", "auth.itunes.apple.com", "/auth/v1/native/fast"));
+    assert(!oneios_store_is_auth_native_endpoint_c("POST", "buy.itunes.apple.com", "/auth/v1/native/fast"));
+
+    /* Fast mode default on, with clean rollback opt-out. */
+    assert(oneios_store_auth_use_fast_c(NULL, NULL) == 1);
+    assert(oneios_store_auth_use_fast_c("", "") == 1);
+    assert(oneios_store_auth_use_fast_c("fast", NULL) == 1);
+    assert(oneios_store_auth_use_fast_c("macappstore", "1") == 1);
+    assert(oneios_store_auth_use_fast_c(NULL, "0") == 0);
+    assert(oneios_store_auth_use_fast_c("configurator", NULL) == 0);
+    assert(oneios_store_auth_use_fast_c("CONFIGURATOR", NULL) == 0);
+    assert(oneios_store_auth_use_fast_c("native", NULL) == 0);
+
+    /* Path rewrite produces exact /auth/v1/native/fast (never trailing slash) and is idempotent. */
+    const char *rw = oneios_store_auth_rewrite_path_c(1, "POST", "https", "auth.itunes.apple.com", 0, "/auth/v1/native");
+    assert(rw && !strcmp(rw, "/auth/v1/native/fast"));
+    assert(oneios_store_auth_rewrite_path_c(1, "POST", "HTTPS", "AUTH.ITUNES.APPLE.COM", 443, "/auth/v1/native") != NULL);
+    assert(oneios_store_auth_rewrite_path_c(1, "POST", "https", "auth.itunes.apple.com", 443, "/auth/v1/native/fast") == NULL);
+    assert(oneios_store_auth_rewrite_path_c(1, "POST", "https", "auth.itunes.apple.com", 443, "/auth/v1/native/") == NULL);
+    assert(oneios_store_auth_rewrite_path_c(1, "POST", "https", "auth.itunes.apple.com", 8443, "/auth/v1/native") == NULL);
+    assert(oneios_store_auth_rewrite_path_c(1, "POST", "http", "auth.itunes.apple.com", 443, "/auth/v1/native") == NULL);
+    assert(oneios_store_auth_rewrite_path_c(1, "GET", "https", "auth.itunes.apple.com", 443, "/auth/v1/native") == NULL);
+    assert(oneios_store_auth_rewrite_path_c(0, "POST", "https", "auth.itunes.apple.com", 443, "/auth/v1/native") == NULL);
+
+    /* FairPlay device type aligns to dt:1 (SapPlatform::macos SAP-200). */
+    assert(!strcmp(oneios_fairplay_device_type_c(), "dt:1"));
+
+    /* MacAppStore/3.0 dt:1 fast sign-in keeps/fills X-Apple-I-MD-LU from the provider;
+     * rollback Configurator/2.21 keeps the historical strip behavior. */
+    assert(oneios_store_signin_should_strip_local_user_c(1) == 0);
+    assert(oneios_store_signin_should_strip_local_user_c(0) == 1);
+    assert(oneios_store_signin_needs_provider_local_user_c(1, 0) == 1);
+    assert(oneios_store_signin_needs_provider_local_user_c(1, 1) == 0);
+    assert(oneios_store_signin_needs_provider_local_user_c(0, 0) == 0);
+
+    /* Store GUID validation: exactly 12 hex digits (case-insensitive). */
+    assert(oneios_store_guid_is_valid_c("0F1B5EA46D9A") == 1);
+    assert(oneios_store_guid_is_valid_c("aabbccddeeff") == 1);
+    assert(oneios_store_guid_is_valid_c("0F1B5EA46D9") == 0);
+    assert(oneios_store_guid_is_valid_c("0F1B5EA46D9AA") == 0);
+    assert(oneios_store_guid_is_valid_c("0F1B5EA46D9G") == 0);
+    assert(oneios_store_guid_is_valid_c("") == 0);
+    assert(oneios_store_guid_is_valid_c(NULL) == 0);
+
+    /* Store machine AMD headers are ensured on both sign-in endpoints (and absent on non-auth paths). */
+    assert(oneios_store_request_needs_amd_headers_c("auth.itunes.apple.com", "/auth/v1/native", 0, 0) == 1);
+    assert(oneios_store_request_needs_amd_headers_c("auth.itunes.apple.com", "/auth/v1/native/fast", 0, 0) == 1);
+    assert(oneios_store_request_needs_amd_headers_c("auth.itunes.apple.com", "/auth/v1/native/fast", 1, 0) == 1);
+    assert(oneios_store_request_needs_amd_headers_c("auth.itunes.apple.com", "/auth/v1/native/fast", 1, 1) == 0);
+    assert(oneios_store_request_needs_amd_headers_c("auth.itunes.apple.com", "/auth/v1/native/challenge", 1, 0) == 0);
+    assert(oneios_store_request_needs_amd_headers_c("auth.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/signupWizard",
+                                                    1, 0) == 0);
+    assert(oneios_store_request_needs_amd_headers_c("buy.itunes.apple.com", "/auth/v1/native/fast", 0, 0) == 0);
+}
+
+static void test_media_token_jwt_capture(void)
+{
+    /* Storefront apiToken endpoint detection (Apple hosts only). */
+    assert(oneios_is_api_token_url_c("sf-api-token-service.itunes.apple.com", "/apiToken") == 1);
+    assert(oneios_is_api_token_url_c("sf-api-token-service.itunes.apple.com", "/api/v1/token") == 1);
+    assert(oneios_is_api_token_url_c("p42-sf-api-token-service.itunes.apple.com", "/api/v1/token") == 1);
+    assert(oneios_is_api_token_url_c("amp-api.music.apple.com", "/v1/apiToken") == 1);
+    assert(oneios_is_api_token_url_c("buy.itunes.apple.com", "/WebObjects/MZBuy.woa/wa/buyProduct") == 0);
+    assert(oneios_is_api_token_url_c("sf-api-token-service.itunes.apple.com.evil.net", "/apiToken") == 0);
+    assert(oneios_is_api_token_url_c("127.0.0.1", "/apiToken") == 0);
+    assert(oneios_is_api_token_url_c(NULL, "/apiToken") == 0);
+
+    /* Genuine 3-segment base64url JWT validation; reject fake/poisoned or malformed tokens. */
+    const char *good_jwt = "eyJhbGciOiJFUzI1NiIsImtpZCI6IjEyMzQ1NiJ9."
+                           "eyJpc3MiOiJhcHBsZSIsImV4cCI6MTkwMDAwMDAwMCwic3ViIjoic3RvcmVmcm9udCJ9."
+                           "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGh";
+    assert(oneios_media_token_is_valid_jwt_c(good_jwt, strlen(good_jwt)) == 1);
+    assert(oneios_media_token_is_poisoned_c("redwood-media-token", 19) == 1);
+    assert(oneios_media_token_is_poisoned_c(good_jwt, strlen(good_jwt)) == 0);
+    assert(oneios_media_token_is_valid_jwt_c("redwood-media-token", 19) == 0);
+    assert(oneios_media_token_is_valid_jwt_c("eyJshort.short.short", 20) == 0);
+    assert(oneios_media_token_is_valid_jwt_c("notJwt1234567890.payload1234567890.sig1234567890", 48) == 0);
+    assert(oneios_media_token_is_valid_jwt_c("eyJhbGciOiJFUzI1NiJ9.payload1234567890onlytwoparts", 50) == 0);
+    assert(oneios_media_token_is_valid_jwt_c("eyJhbGciOiJFUzI1NiJ9.payload1234567890.sig12345678.extra1234", 58) == 0);
+    assert(oneios_media_token_is_valid_jwt_c("eyJhbGc.payload12345678901234567890.sig1234567890", 49) == 0);
+    assert(oneios_media_token_is_valid_jwt_c("eyJhbGciOiJFUzI1NiJ9.pay+load1234567890.sig1234567890", 53) == 0);
+    assert(oneios_media_token_is_valid_jwt_c("eyJhbGciOiJFUzI1NiJ9.pay load1234567890.sig1234567890", 53) == 0);
+    assert(oneios_media_token_is_valid_jwt_c(NULL, 100) == 0);
+
+    /* JSON apiToken / token / mediaToken extraction (top-level & nested, never accepts poisoned fakes). */
+    char out[512];
+    char json[1024];
+    snprintf(json, sizeof(json), "{\"token\":\"%s\"}", good_jwt);
+    assert(oneios_extract_api_token_json_c(json, strlen(json), out, sizeof(out)) == 1);
+    assert(!strcmp(out, good_jwt));
+
+    snprintf(json, sizeof(json), "{\"mediaToken\": \"%s\"}", good_jwt);
+    assert(oneios_extract_api_token_json_c(json, strlen(json), out, sizeof(out)) == 1);
+    assert(!strcmp(out, good_jwt));
+
+    snprintf(json, sizeof(json), "{\"data\":{\"apiToken\":\"%s\"}}", good_jwt);
+    assert(oneios_extract_api_token_json_c(json, strlen(json), out, sizeof(out)) == 1);
+    assert(!strcmp(out, good_jwt));
+
+    /* Skips poisoned/invalid token and captures subsequent genuine mediaToken. */
+    snprintf(json, sizeof(json), "{\"token\":\"redwood-media-token\",\"results\":{\"mediaToken\":\"%s\"}}", good_jwt);
+    assert(oneios_extract_api_token_json_c(json, strlen(json), out, sizeof(out)) == 1);
+    assert(!strcmp(out, good_jwt));
+
+    /* Never matches a key embedded inside an escaped string literal value. */
+    snprintf(json, sizeof(json), "{\"note\":\"\\\"token\\\":\\\"%s\\\"\"}", good_jwt);
+    assert(oneios_extract_api_token_json_c(json, strlen(json), out, sizeof(out)) == 0);
+    assert(out[0] == '\0');
+
+    /* Rejects poisoned-only response and insufficient output buffer. */
+    const char *fake_json = "{\"token\":\"redwood-media-token\",\"expiresIn\":36000}";
+    assert(oneios_extract_api_token_json_c(fake_json, strlen(fake_json), out, sizeof(out)) == 0);
+    snprintf(json, sizeof(json), "{\"token\":\"%s\"}", good_jwt);
+    assert(oneios_extract_api_token_json_c(json, strlen(json), out, 48) == 0);
 }
 
 static void test_store_account_wizard(void)
@@ -845,6 +981,7 @@ int main(void)
     test_gsa_hosts();
     test_icloud_setup_hosts();
     test_store_auth_native();
+    test_media_token_jwt_capture();
     test_store_account_wizard();
     test_store_signin_repeat();
     test_store_signin_budget();

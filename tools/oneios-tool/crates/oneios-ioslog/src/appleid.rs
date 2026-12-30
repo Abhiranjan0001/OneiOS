@@ -9,9 +9,8 @@
 //! failed first, whose that step is (OneiOS's, Apple's server, or expected) and what to check next.
 //!
 //! `--json` writes the same report as one JSON object (`"schema": "oneios-appleid/1"`) for the OneOS app, the GUI
-//! and scripts. The examples in it are cut to 400 bytes and have e-mail addresses, phone numbers and long tokens
-//! replaced (`<email>`, `<phone>`, `<token>`); no password or token is ever in iOS's log lines that match here, but
-//! a description can quote an account name.
+//! and scripts. Examples are cut to 400 bytes and have e-mail addresses, phone numbers and long tokens
+//! replaced. Music service errors use fixed descriptions only, without copying request or account details.
 //!
 //! The steps, in order (docs/userland.md 4d has the evidence behind each):
 //! 1. `adid`: akd reaches adid's Mach service (failed: akd's `com.apple.adid` lookups fail; ADI -45017).
@@ -28,7 +27,7 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
@@ -66,6 +65,14 @@ pub const ACCOUNT_PROGRAMS: &[&str] = &[
 
 fn is_account_program(process: &str) -> bool {
     ACCOUNT_PROGRAMS.contains(&process)
+}
+
+fn music_process(process: &str) -> bool {
+    matches!(process, "Music" | "itunescloudd")
+}
+
+fn subscription_status(message: &str) -> bool {
+    message.contains("subscription status") || message.contains("ICMusicSubscriptionStatusRequest")
 }
 
 /// Error domains of the chain, kept from any process. Other domains (the keychain's OSStatus, the network's) are
@@ -142,9 +149,15 @@ fn meaning(domain: &str, code: i64) -> (&'static str, Whose) {
             ("the sign-in failed (on 24B156 always with Anisette -8001/-8004 and ADI -43004)", Whose::Ours)
         }
         ("AKAuthenticationError", -7003) => ("the sign-in was cancelled", Whose::Expected),
-        ("AMSErrorDomain", 2) => ("a request was encoded before the bag arrived (GUID parameter)", Whose::Unknown),
+        ("AKAuthenticationServerError", 401) => ("the server did not authorize this request", Whose::Apple),
+        ("ICError", -7402) => ("a recent attempt prevented another silent authentication", Whose::Unknown),
+        ("ICError", -7403) => ("iTunesCloud authentication failed", Whose::Unknown),
+        ("ICError", -7901) => ("cloud service capabilities unavailable", Whose::Unknown),
+        // AMS 2 appears during request encoding and account authentication. The code alone is ambiguous.
+        ("AMSErrorDomain", 2) => ("operation-specific Media Services error", Whose::Unknown),
         ("AMSErrorDomain", 7) => ("account not found", Whose::Unknown),
         ("AMSErrorDomain", 12) => ("hardware information unavailable (FairPlay device info)", Whose::Ours),
+        ("AMSErrorDomain", 100) => ("Media Services authentication failed", Whose::Unknown),
         ("AMSErrorDomain", 205) => ("no storefront or no network", Whose::Unknown),
         ("NSOSStatusErrorDomain", -26276) => {
             ("a keychain reference key could not be made (Secure Enclave key, seen with ACM -5)", Whose::Ours)
@@ -260,7 +273,7 @@ fn steps() -> Vec<Step> {
             name: "sign-in",
             what: "AuthKit's sign-in result",
             whose: Whose::Unknown,
-            next: "read the error chain under it: the first failed step above is the cause",
+            next: "check the process, time and underlying errors for the same request",
             ok: vec![],
             fail: vec![re(r"Error Domain=AKAuthenticationError\b"), re(r"\bAKAuthenticationError Code=")],
             fail_from: &[],
@@ -289,6 +302,8 @@ struct Seen {
 #[derive(Default)]
 struct ErrorRec {
     chain: Vec<(String, i64)>,
+    related_from: Option<usize>,
+    context: BTreeSet<&'static str>,
     count: usize,
     first: Option<f64>,
     last: Option<f64>,
@@ -362,16 +377,39 @@ impl Scan {
         out
     }
 
-    fn error(&mut self, chain: Vec<(String, i64)>, time: Option<f64>, process: &str, raw: &str) {
-        if chain.is_empty() {
-            return;
-        }
-        let key = chain.iter().map(|(d, c)| format!("{d} {c}")).collect::<Vec<_>>().join(" < ");
-        let example = if self.errors.contains_key(&key) { String::new() } else { self.clean(raw) };
+    fn error(
+        &mut self,
+        chain: Vec<(String, i64)>,
+        related_from: Option<usize>,
+        time: Option<f64>,
+        process: &str,
+        message: &str,
+        raw: &str,
+    ) {
+        // NSMultipleUnderlyingErrorsKey lists related errors. Its last item is not the cause of the others.
+        let codes: Vec<_> = chain.iter().map(|(d, c)| format!("{d} {c}")).collect();
+        let key = match related_from {
+            Some(i) => format!("{} < [{}]", codes[..i].join(" < "), codes[i..].join(", ")),
+            None => codes.join(" < "),
+        };
+        let media = music_process(process);
+        let example = if media || self.errors.contains_key(&key) { String::new() } else { self.clean(raw) };
         let rec = self.errors.entry(key).or_default();
         if rec.chain.is_empty() {
             rec.chain = chain;
             rec.example = example;
+            rec.related_from = related_from;
+        }
+        if media && subscription_status(message) {
+            rec.context.insert("Music subscription status");
+        }
+        if media && message.contains("expired token") {
+            rec.context.insert("expired token");
+        }
+        if message.contains("Password reuse not available for account")
+            && rec.chain.iter().any(|(domain, code)| domain == "AMSErrorDomain" && *code == 2)
+        {
+            rec.context.insert("account state does not support password reuse");
         }
         rec.count += 1;
         if let Some(t) = time {
@@ -384,20 +422,23 @@ impl Scan {
     /// One log entry: its time (None: no wall time), its process, its message (and the line as written).
     pub fn add(&mut self, time: Option<f64>, process: &str, message: &str, raw: &str) {
         self.entries += 1;
-        let mut process = process.to_string();
-        let mut hit = false;
-        if let Some(c) = self.kernel_line.captures(message) {
-            process = c[1].to_string();
+        // Most of a boot's entries are unrelated. Borrow the name until a record needs to retain it.
+        let kernel = self.kernel_line.captures(message);
+        let mut hit = kernel.is_some();
+        let process = if let Some(c) = &kernel {
             self.kernel.push(format!("{}[{}] {}", &c[1], &c[2], self.clean(&c[3])));
-            hit = true;
-        }
-        let account = is_account_program(&process);
+            &c[1]
+        } else {
+            process
+        };
+        let account = is_account_program(process);
+        let media = music_process(process);
         for (i, step) in self.steps.iter().enumerate() {
             if step.ok.iter().any(|r| r.is_match(message)) {
                 self.seen[i].ok += 1;
                 hit = true;
             }
-            let from_ok = step.fail_from.is_empty() || step.fail_from.contains(&process.as_str());
+            let from_ok = step.fail_from.is_empty() || step.fail_from.contains(&process);
             if from_ok && step.fail.iter().any(|r| r.is_match(message)) {
                 let s = &mut self.seen[i];
                 s.failed += 1;
@@ -405,7 +446,7 @@ impl Scan {
                     s.first_fail = Some(s.first_fail.map_or(t, |f| f.min(t)));
                     s.last_fail = Some(s.last_fail.map_or(t, |l| l.max(t)));
                 }
-                if s.example.is_none() {
+                if s.example.is_none() && !media {
                     let example = self.clean(raw);
                     self.seen[i].example = Some(example);
                 }
@@ -415,11 +456,25 @@ impl Scan {
         // The error chain: every `Error Domain=D Code=C` in the message, outermost first (NSUnderlyingError nests
         // the cause after its effect), then the bare `D Code=C` forms the line has besides.
         let mut chain: Vec<(String, i64)> = Vec::new();
+        // Keep Music's outer error and its network cause without treating every media request as a sign-in.
+        let mut related_from = None;
         for c in self.ns_error.captures_iter(message) {
-            let domain = c[1].to_string();
+            let domain = &c[1];
             if let Ok(code) = c[2].parse() {
-                if chain_domain(&domain) || account {
-                    chain.push((domain, code));
+                let music_error = media
+                    && match domain {
+                        "ICError" => true,
+                        "NSURLErrorDomain" => message.contains("ICError Code=") || subscription_status(message),
+                        _ => false,
+                    };
+                if chain_domain(domain) || account || music_error {
+                    if !chain.is_empty()
+                        && related_from.is_none()
+                        && message[..c.get(0).unwrap().start()].contains("NSMultipleUnderlyingErrorsKey")
+                    {
+                        related_from = Some(chain.len());
+                    }
+                    chain.push((domain.to_string(), code));
                 }
             }
         }
@@ -460,7 +515,7 @@ impl Scan {
         }
         if !chain.is_empty() {
             hit = true;
-            self.error(chain, time, &process, raw);
+            self.error(chain, related_from, time, process, message, raw);
         }
         if hit {
             self.chain_entries += 1;
@@ -529,12 +584,15 @@ impl Scan {
         }
         let errors = self.sorted_errors();
         if !errors.is_empty() {
-            out.push_str("errors (outermost first, then the cause under it):\n");
+            out.push_str("errors (outermost first, related errors grouped in brackets):\n");
             for (key, rec) in errors {
-                let (cause, whose) =
-                    rec.chain.last().map(|(d, c)| meaning(d, *c)).unwrap_or(("not mapped", Whose::Unknown));
+                let head = &rec.chain[..rec.related_from.unwrap_or(rec.chain.len())];
+                let (cause, whose) = head.last().map(|(d, c)| meaning(d, *c)).unwrap_or(("not mapped", Whose::Unknown));
                 let processes = rec.processes.iter().map(|(p, n)| format!("{p} {n}")).collect::<Vec<_>>().join(", ");
                 out.push_str(&format!("  {:>5}x {key}: {cause} [{}] ({processes})", rec.count, whose.word()));
+                for context in &rec.context {
+                    out.push_str(&format!(" | {context}"));
+                }
                 if rec.first.is_some() {
                     out.push_str(&format!("  first {}  last {}", when(rec.first), when(rec.last)));
                 }
@@ -606,6 +664,8 @@ impl Scan {
                     "last": rec.last.map(crate::time_text),
                     "processes": rec.processes,
                     "chain": chain,
+                    "related_from": rec.related_from,
+                    "context": rec.context,
                     "example": rec.example,
                 })
             })

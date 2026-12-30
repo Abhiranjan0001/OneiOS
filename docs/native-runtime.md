@@ -1435,7 +1435,11 @@ Network.framework can set `SO_NECP_CLIENTUUID` before `connectx` on both
 IPv4 and IPv6 TCP and UDP sockets. The registration records socket ownership.
 Assignment still requires a connected socket. iKernel normalizes IPv4-mapped
 endpoints before checking the selected interface and publishing the flow.
-Native IPv6 addresses remain outside this IPv4 flow representation.
+For native IPv6 flows, iKernel publishes 28-byte Darwin `sockaddr_in6`
+endpoints. On Wi-Fi, the local address must still belong to `en0` and have a
+routable IPv6 path. NECP's `COPY_INTERFACE` reads the Wi-Fi MTU and IPv6
+route from one interface snapshot. The host tests check the exact Wi-Fi flags
+both with and without an IPv6 route, so they also run on dual-stack hosts.
 
 Run `bash runtime/ikernel/test-host.sh necp_` on Linux. The dual-stack tests
 register the socket, connect to an IPv4 loopback peer and read back the

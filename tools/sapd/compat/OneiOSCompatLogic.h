@@ -113,6 +113,87 @@ static inline int oneios_store_is_auth_native_c(const char *method, const char *
            !strcmp(path, "/auth/v1/native");
 }
 
+/* Either the native store sign-in path (/auth/v1/native) or its rewritten fast route (/auth/v1/native/fast),
+ * so sign-in budget, coalescing, response logging, and front-door repeats track both identically while
+ * leaving sub-paths like /auth/v1/native/challenge untouched. */
+static inline int oneios_store_is_auth_native_endpoint_c(const char *method, const char *host, const char *path)
+{
+    if (!method || !host || !path || strcasecmp(method, "POST") != 0 ||
+        strcasecmp(host, "auth.itunes.apple.com") != 0)
+        return 0;
+    return !strcmp(path, "/auth/v1/native") || !strcmp(path, "/auth/v1/native/fast");
+}
+
+/*
+ * Whether store sign-in and session requests use the MacAppStore dt:1 /auth/v1/native/fast profile
+ * (default: 1, matching tiann/iauth & sapd flavor=macos SAP-200) or roll back to Configurator/2.21
+ * on /auth/v1/native (0). Opt out via ONEIOS_STORE_AUTH_FAST=0 or ONEIOS_STORE_AUTH_MODE=configurator|native.
+ */
+static inline int oneios_store_auth_use_fast_c(const char *env_auth_mode, const char *env_auth_fast)
+{
+    if (env_auth_fast && !strcmp(env_auth_fast, "0"))
+        return 0;
+    if (env_auth_mode && (!strcasecmp(env_auth_mode, "configurator") || !strcasecmp(env_auth_mode, "native")))
+        return 0;
+    return 1;
+}
+
+/*
+ * Local-user header (`X-Apple-I-MD-LU`) policy for the store sign-in. The MacAppStore/3.0 `dt:1`
+ * fast route preserves an existing `X-Apple-I-MD-LU` and fills a missing one from the on-device
+ * provider's GSA identity (matching tiann/iauth MacFast); rollback Configurator/2.21 keeps the
+ * historical strip behavior.
+ */
+static inline int oneios_store_signin_should_strip_local_user_c(int use_fast)
+{
+    return use_fast ? 0 : 1;
+}
+
+static inline int oneios_store_signin_needs_provider_local_user_c(int use_fast, int has_local_user)
+{
+    return use_fast && !has_local_user;
+}
+
+/* The provider's store GUID is a 12-hex digit Mac hardware6 string (case-insensitive). */
+static inline int oneios_store_guid_is_valid_c(const char *guid)
+{
+    if (!guid || strlen(guid) != 12u)
+        return 0;
+    for (size_t i = 0; i < 12u; ++i) {
+        const unsigned char c = (unsigned char)guid[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * Target path for POST https://auth.itunes.apple.com/auth/v1/native when fast mode is active, or NULL
+ * when no rewrite applies (fast mode disabled, already /auth/v1/native/fast, non-POST, non-https,
+ * non-443 port, or another host/path). Never appends a trailing slash.
+ */
+static inline const char *oneios_store_auth_rewrite_path_c(int use_fast, const char *method, const char *scheme,
+                                                           const char *host, long long port, const char *path)
+{
+    if (!use_fast || !scheme || strcasecmp(scheme, "https") != 0)
+        return NULL;
+    if (port != 0 && port != 443)
+        return NULL;
+    if (!oneios_store_is_auth_native_c(method, host, path))
+        return NULL;
+    return "/auth/v1/native/fast";
+}
+
+/*
+ * FairPlay device type component for -[AMSUserAgent _sharedComponentFairPlayDeviceType] and
+ * -[SSDevice _fairPlayDeviceTypeString]. Aligns session cookies/tokens (`mz_at0`, `X-Token`) with
+ * sapd's `SapPlatform::macos` SAP-200 (`dt:1`), avoiding `-42184` and `3027 MZCommerce.NoAuthorization`.
+ */
+static inline const char *oneios_fairplay_device_type_c(void)
+{
+    return "dt:1";
+}
+
 /*
  * The pages that complete an account in the store (MZFinance.woa/wa/...convertWizard, signupWizard). They keep iOS's
  * own user agent: a Mac's gets the Mac's page, which iOS's bag leaves out and the App Store then drops.
@@ -268,21 +349,174 @@ static inline int oneios_store_request_needs_session_ua_c(const char *host, cons
  * Which User-Agent profile to use for an HTTPS request:
  *   - KeepNative (0): keep iOS's native User-Agent (bag/init, GSA, iCloud, AMP API, wizards, non-Apple).
  *   - iTunes (1): reserved for `iTunes/12.13 (Macintosh; OS X 14.5)` if explicitly selected.
- *   - Configurator (2): `Configurator/2.21` for `POST auth.itunes.apple.com/auth/v1/native` and store
- *     session/purchase requests (phone-tested on 24C69: `iTunes/12.13` returned HTTP 500/204 empty
- *     responses on `auth/v1/native`, whereas `Configurator/2.21` returns HTTP 200 with `passwordToken`).
+ *   - Configurator (2): `Configurator/2.21` strictly for `volumeStoreDownloadProduct` / `buyProduct`
+ *     purchases (so iOS-only apps opted out of Mac App Store still purchase/download), or for all
+ *     store session requests when fast mode is disabled (`ONEIOS_STORE_AUTH_FAST=0` /
+ *     `ONEIOS_STORE_AUTH_MODE=configurator`).
+ *   - MacAppStore (3): `MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65)
+ *     AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)` for `POST /auth/v1/native/fast` and consumer Store /
+ *     Apple Music / entitlements session requests, aligning `mz_at0` / `X-Token` with `dt:1` SAP-200.
  */
 enum {
     kOneiOSStoreUAKeepNative = 0,
     kOneiOSStoreUAiTunes = 1,
     kOneiOSStoreUAConfigurator = 2,
+    kOneiOSStoreUAMacAppStore = 3,
 };
 
-static inline int oneios_store_request_ua_mode_c(const char *host, const char *path, int has_store_auth)
+static inline int oneios_store_is_purchase_path_c(const char *path)
+{
+    return path != NULL && (strstr(path, "volumeStoreDownloadProduct") != NULL || strstr(path, "buyProduct") != NULL);
+}
+
+static inline int oneios_store_request_ua_mode_ex_c(const char *host, const char *path, int has_store_auth,
+                                                    int use_fast)
 {
     if (!oneios_store_request_needs_session_ua_c(host, path, has_store_auth))
         return kOneiOSStoreUAKeepNative;
-    return kOneiOSStoreUAConfigurator;
+    if (!use_fast || oneios_store_is_purchase_path_c(path))
+        return kOneiOSStoreUAConfigurator;
+    return kOneiOSStoreUAMacAppStore;
+}
+
+static inline int oneios_store_request_ua_mode_c(const char *host, const char *path, int has_store_auth)
+{
+    return oneios_store_request_ua_mode_ex_c(host, path, has_store_auth, 1);
+}
+
+/*
+ * True when an HTTPS Apple URL is a storefront API / media token endpoint whose JSON response
+ * may carry a genuine storefront JWT (`token`, `mediaToken`, or `apiToken`).
+ * Matches `sf-api-token-service.itunes.apple.com` (including `pNN-` partitions) and any
+ * `*.apple.com` path containing `apiToken`. Rejects non-Apple hosts and loopback.
+ */
+static inline int oneios_is_api_token_url_c(const char *host, const char *path)
+{
+    if (!host || host[0] == '\0')
+        return 0;
+    if (!oneios_host_has_dot_suffix_c(host, "apple.com"))
+        return 0;
+    if (oneios_host_is_or_dash_suffix_c(host, "sf-api-token-service.itunes.apple.com"))
+        return 1;
+    return path != NULL && strstr(path, "apiToken") != NULL;
+}
+
+/* Reject the known poisoned placeholder token from older compatibility shims. */
+static inline int oneios_media_token_is_poisoned_c(const char *tok, size_t len)
+{
+    static const char kPoison[] = "redwood-media-token";
+    if (!tok)
+        return 0;
+    return len == (sizeof(kPoison) - 1u) && memcmp(tok, kPoison, sizeof(kPoison) - 1u) == 0;
+}
+
+/*
+ * Validate a genuine Apple storefront JWT (`header.payload.signature`):
+ *   - length in [40, 4095], never a poisoned placeholder
+ *   - starts with "eyJ" (base64url-encoded JSON header)
+ *   - exactly 3 base64url segments separated by 2 dots, each segment >= 8 chars
+ *   - strictly base64url characters ([A-Za-z0-9_-=])
+ */
+static inline int oneios_media_token_is_valid_jwt_c(const char *tok, size_t len)
+{
+    if (!tok || len < 40u || len >= 4096u)
+        return 0;
+    if (oneios_media_token_is_poisoned_c(tok, len))
+        return 0;
+    if (memcmp(tok, "eyJ", 3u) != 0)
+        return 0;
+    size_t dots = 0u;
+    size_t seg_start = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        const unsigned char c = (unsigned char)tok[i];
+        if (c == '.') {
+            if (i - seg_start < 8u || dots >= 2u)
+                return 0;
+            ++dots;
+            seg_start = i + 1u;
+            continue;
+        }
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+              c == '='))
+            return 0;
+    }
+    return (dots == 2u && (len - seg_start) >= 8u) ? 1 : 0;
+}
+
+/*
+ * Extract a genuine storefront JWT from an `apiToken` JSON response body (`token`, `mediaToken`, or
+ * `apiToken` at top level or inside nested objects such as `data` / `results`). Never fabricates or
+ * returns non-JWT values: every match is validated with `oneios_media_token_is_valid_jwt_c`.
+ */
+static inline int oneios_extract_api_token_json_c(const char *json, size_t json_len, char *out, size_t out_cap)
+{
+    if (out && out_cap > 0u)
+        out[0] = '\0';
+    if (!json || json_len < 44u || json_len > 65536u || !out || out_cap < 41u)
+        return 0;
+    size_t i = 0u;
+    while (i < json_len) {
+        if (json[i] != '"') {
+            ++i;
+            continue;
+        }
+        const size_t key_start = ++i;
+        int key_escaped = 0;
+        while (i < json_len && json[i] != '"') {
+            if (json[i] == '\\') {
+                key_escaped = 1;
+                i += 2u;
+                continue;
+            }
+            ++i;
+        }
+        if (i >= json_len)
+            break;
+        const size_t key_len = i - key_start;
+        ++i; /* consume closing '"' */
+
+        size_t j = i;
+        while (j < json_len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n'))
+            ++j;
+        if (j >= json_len || json[j] != ':')
+            continue;
+        const int key_matches =
+            !key_escaped &&
+            ((key_len == 5u && memcmp(json + key_start, "token", 5u) == 0) ||
+             (key_len == 8u && memcmp(json + key_start, "apiToken", 8u) == 0) ||
+             (key_len == 10u && memcmp(json + key_start, "mediaToken", 10u) == 0));
+        if (!key_matches) {
+            i = j + 1u;
+            continue;
+        }
+        ++j; /* consume ':' */
+        while (j < json_len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n'))
+            ++j;
+        if (j >= json_len || json[j] != '"') {
+            i = j;
+            continue;
+        }
+        const size_t val_start = ++j;
+        int val_escaped = 0;
+        while (j < json_len && json[j] != '"') {
+            if (json[j] == '\\') {
+                val_escaped = 1;
+                j += 2u;
+                continue;
+            }
+            ++j;
+        }
+        if (j >= json_len)
+            break;
+        const size_t val_len = j - val_start;
+        i = j + 1u;
+        if (!val_escaped && oneios_media_token_is_valid_jwt_c(json + val_start, val_len) && val_len + 1u <= out_cap) {
+            memcpy(out, json + val_start, val_len);
+            out[val_len] = '\0';
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /*
@@ -318,9 +552,10 @@ static inline void oneios_signin_cookie_summary_add_c(oneios_signin_cookie_summa
  * supplied from oneios-anisetted because the client's native FairPlay/ADI path cannot generate them
  * (`ICFairPlayError -45061`) or AMS skips them on cookie/PET sessions.
  * Covers Apple Music / iTunesCloud endpoints (`musicstatus`, `downloaddispatch`, `radio`, `play`,
- * `sync`, `se2`, `mzstorekit`) and `entitlements.itunes.apple.com` regardless of whether `X-Token`
- * is present. Never overwrites existing `X-Apple-AMD` headers and never touches bag/init, GSA,
- * iCloud, AMP API, or account wizard requests.
+ * `sync`, `se2`, `mzstorekit`), `entitlements.itunes.apple.com`, and the store sign-in endpoints
+ * (`auth.itunes.apple.com/auth/v1/native` and `/auth/v1/native/fast`) regardless of whether
+ * `X-Token` is present. Never overwrites existing `X-Apple-AMD` headers and never touches bag/init,
+ * GSA, iCloud, AMP API, or account wizard requests.
  */
 static inline int oneios_store_request_needs_amd_headers_c(const char *host, const char *path, int has_store_auth,
                                                            int has_amd)
@@ -330,6 +565,8 @@ static inline int oneios_store_request_needs_amd_headers_c(const char *host, con
         return 0;
     if (oneios_store_is_account_wizard_c(path))
         return 0;
+    if (oneios_store_is_auth_native_endpoint_c("POST", host, path))
+        return 1;
     if (oneios_host_is_or_dash_suffix_c(host, "musicstatus.itunes.apple.com") ||
         oneios_host_is_or_dash_suffix_c(host, "entitlements.itunes.apple.com") ||
         oneios_host_is_or_dash_suffix_c(host, "downloaddispatch.itunes.apple.com") ||

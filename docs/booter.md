@@ -3605,12 +3605,14 @@ profile's iKernel takeover and hardware Metal checks. Both advertise
 `engine=ikernel metal=required` in `--host-info`. Preflight rejects an
 incompatible engine or missing GPU host before stopping Android.
 
-For [S25 Ultra and S26 Ultra packet data](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra),
-xnuhost checks the live board and selected host profile before passing
-`ONEIOS_S25_PDN=1` to iKernel. Despite its name, the flag also covers the
-matched S26 Ultra and both named and automatic REDMAGIC NX809J sessions (NX809J, canoe, SM8850, QTI)
-with explicit `native-cellular=1` (issue #642). `ONEIOS_S25_PDN=0` disables this
-bearer. Other launches receive zero. The two guest proxies share
+For [native packet data](cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra),
+xnuhost checks the live Android properties and selected profile before passing
+`ONEIOS_S25_PDN=1` to iKernel. In addition to the matched S25 Ultra and S26 Ultra,
+the flag covers the S23 Ultra, [S24 Ultra](cellular.md#s24-ultra-packet-data-in-ikernel)
+and named or automatic REDMAGIC NX809J sessions with explicit `native-cellular=1`.
+The S24 Ultra requires the `galaxy-s24-ultra` profile and live `SM-S928*` / `e3q` /
+`SM8650` together. It stays off by default. `ONEIOS_S25_PDN=0` disables the fallback
+while keeping the modem bridge available. Other launches receive zero. The two guest proxies share
 the backend session's bearer. Data and radio requests use the same worker
 queue as channel operations. The baseband server joins the worker and
 releases the bearer before the network manager stops.

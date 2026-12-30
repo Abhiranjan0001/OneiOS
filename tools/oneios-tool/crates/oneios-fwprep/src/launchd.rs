@@ -14,9 +14,9 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 mod oneios_daemons;
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v34\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v33\n";
-const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v34-noapp\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v35\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v34\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v35-noapp\n";
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
@@ -498,6 +498,8 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                     LAUNCHD_PRUNE_VERSION
                         | LAUNCHD_PRUNE_NOAPP_VERSION
                         | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v34-noapp\n"
+                        | b"p1-2-v33\n"
                         | b"p1-2-v33-noapp\n"
                         | b"p1-2-v32\n"
                         | b"p1-2-v32-noapp\n"
@@ -699,11 +701,24 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
                 continue;
             }
             if label == FAIRPLAYD {
-                if let Some(existing) = jobs.get(&key).and_then(Value::as_dictionary) {
-                    if generated_h2_job(existing, spec) && !explicit_h2_enable(root)? {
-                        jobs.remove(&key);
-                        changed = true;
+                let h2_state = h2_disabled_state(root)?;
+                let explicit_enabled = h2_state == Some(false);
+                let explicit_disabled = h2_state == Some(true);
+                let stock_before = spec.clone();
+                if let Some(existing) = jobs.get_mut(&key).and_then(Value::as_dictionary_mut) {
+                    let generated = generated_h2_job(existing, spec) || *existing == stock_before;
+                    if generated && stock_h2_job(existing) && !explicit_enabled && !explicit_disabled {
+                        let before = existing.clone();
+                        make_on_demand(existing, false);
+                        if existing.get("_ExponentialThrottling").and_then(Value::as_boolean) == Some(true) {
+                            existing.remove("_ExponentialThrottling");
+                        }
+                        changed |= *existing != before;
                     }
+                } else if !jobs.contains_key(&key) && !explicit_disabled {
+                    make_on_demand(spec, false);
+                    jobs.insert(key, job);
+                    changed = true;
                 }
                 continue;
             }
@@ -773,9 +788,10 @@ fn make_on_demand(job: &mut Dictionary, watch: bool) {
     store_events::prune(job, watch);
 }
 
-// On native 24B156 the H2 program exits immediately, leaving clients waiting
-// for a Mach listener. Restore the pre-v24 policy only for our own two
-// generated configurations. Leave local replacements and overrides alone.
+// On native iKernel the H2 job must stay in the launchd cache so its Mach
+// services are registered for AMS/Music. The injected liboneios-fairplay.dylib
+// companion handles an early H2 exit; keep the job on demand. Local
+// replacements and an explicit disabled.plist disable are left alone.
 fn stock_h2_job(job: &Dictionary) -> bool {
     job.get("Label").and_then(Value::as_string) == Some(FAIRPLAYD)
         && job.get("Program").and_then(Value::as_string) == Some("/usr/sbin/fairplayd.H2")
@@ -800,15 +816,15 @@ fn generated_h2_job(current: &Dictionary, original: &mut Dictionary) -> bool {
     current == original
 }
 
-fn explicit_h2_enable(root: &Path) -> Result<bool> {
+fn h2_disabled_state(root: &Path) -> Result<Option<bool>> {
     let path = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
     let raw = match read_file(path) {
         Ok(raw) => raw,
-        Err(e) if e.is_not_exist() => return Ok(false),
+        Err(e) if e.is_not_exist() => return Ok(None),
         Err(e) => return Err(e),
     };
     let flags = unmarshal(&raw)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?;
-    Ok(flags.get(FAIRPLAYD).and_then(Value::as_boolean) == Some(false))
+    Ok(flags.get(FAIRPLAYD).and_then(Value::as_boolean))
 }
 
 // The native iPhone has a single Data volume. registry.rs deliberately omits
@@ -849,9 +865,7 @@ pub fn prune_launchd_doc_with(doc: &mut Dictionary, watch: bool, app_cryptex: bo
             {
                 continue;
             }
-            if disabled.contains(label)
-                || (!watch && stock_h2_job(job))
-                || (!watch && !app_cryptex && job_program(job).starts_with(APP_CRYPTEX_PREFIX))
+            if disabled.contains(label) || (!watch && !app_cryptex && job_program(job).starts_with(APP_CRYPTEX_PREFIX))
             {
                 remove.push(key.clone());
                 continue;
@@ -1471,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn only_generated_h2_jobs_are_removed_on_upgrade() {
+    fn fairplayd_h2_stays_on_demand_and_respects_explicit_disable() {
         const KEY: &str = "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist";
         const RETRY: &str = "_ExponentialThrottling";
         let v24 = dict([
@@ -1483,7 +1497,8 @@ mod tests {
         stock.as_dictionary_mut().unwrap().insert("KeepAlive".into(), b(true));
         let mut v25 = v24.clone();
         v25.as_dictionary_mut().unwrap().insert(RETRY.into(), b(true));
-        let expected = dict([("LaunchDaemons", dict([]))]);
+        let expected_job = v24.clone();
+        let expected = dict([("LaunchDaemons", dict([(KEY, expected_job.clone())]))]);
         let document = |job| dict([("LaunchDaemons", dict([(KEY, job)]))]);
         let original = document(stock);
         let mut fresh = original.as_dictionary().unwrap().clone();
@@ -1494,7 +1509,9 @@ mod tests {
         let dir = TempDir::new();
         let root = dir.path();
         let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
         fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
         let cache = xpc.join("launchd.plist");
         write_plist(xpc.join("launchd.plist.orig"), &original).unwrap();
         for (version, job) in [(24, &v24), (25, &v25)] {
@@ -1521,13 +1538,30 @@ mod tests {
             restore_pruned_jobs(root, true).unwrap();
             assert_eq!(fs::read(&cache).unwrap(), before, "changed custom {key}");
         }
-        let db = root.join("private/var/db/com.apple.xpc.launchd");
-        fs::create_dir_all(&db).unwrap();
-        write_plist(db.join("disabled.plist"), &dict([(FAIRPLAYD, b(false))])).unwrap();
+
         write_plist(&cache, &document(v25)).unwrap();
+        write_plist(db.join("disabled.plist"), &dict([(FAIRPLAYD, b(false))])).unwrap();
         let before = fs::read(&cache).unwrap();
         restore_pruned_jobs(root, false).unwrap();
-        assert_eq!(fs::read(&cache).unwrap(), before);
+        assert_eq!(fs::read(&cache).unwrap(), before, "explicitly enabled H2 must keep its shape");
+
+        write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
+        write_plist(db.join("disabled.plist"), &dict([(FAIRPLAYD, b(true))])).unwrap();
+        restore_pruned_jobs(root, false).unwrap();
+        assert_eq!(
+            parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap(),
+            dict([("LaunchDaemons", dict([]))]).as_dictionary().unwrap().clone(),
+            "explicitly disabled H2 must not be restored"
+        );
+
+        write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
+        write_plist(db.join("disabled.plist"), &dict([])).unwrap();
+        restore_pruned_jobs(root, false).unwrap();
+        assert_eq!(
+            parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap(),
+            expected.as_dictionary().unwrap().clone(),
+            "missing H2 is restored on demand"
+        );
     }
 
     #[test]

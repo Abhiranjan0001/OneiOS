@@ -155,7 +155,8 @@ void inspect_signin_answer_plist(id result, id data, int *statusIsZeroOut, int *
 BOOL is_signin(id request) {
   if (![request isKindOfClass:[NSURLRequest class]]) return NO;
   NSURLRequest *sent = request;
-  return oneios_store_is_auth_native_c(sent.HTTPMethod.UTF8String, sent.URL.host.UTF8String, sent.URL.path.UTF8String);
+  return oneios_store_is_auth_native_endpoint_c(sent.HTTPMethod.UTF8String, sent.URL.host.UTF8String,
+                                                sent.URL.path.UTF8String);
 }
 
 NSMutableURLRequest *repeat_of(NSURLRequest *request) {
@@ -175,24 +176,41 @@ long front_door_status(id response, id data, NSError *error) {
 
 IMP g_orig_session;
 BOOL g_h_session;
+IMP g_orig_session2;
+BOOL g_h_session2;
 
-id hook_session(id self, SEL _cmd, id configuration, id delegate, id queue) {
+id hook_session_common(id configuration) {
   static const SEL set = sel_registerName("set_allowsHTTP3:");
   id own = [configuration copy];
   if ([own respondsToSelector:set]) reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(own, set, NO);
+  return own;
+}
+
+id hook_session(id self, SEL _cmd, id configuration, id delegate, id queue) {
+  id own = hook_session_common(configuration);
   return reinterpret_cast<id (*)(id, SEL, id, id, id)>(g_orig_session)(self, _cmd, own, delegate, queue);
+}
+
+id hook_session2(id self, SEL _cmd, id configuration) {
+  id own = hook_session_common(configuration);
+  return reinterpret_cast<id (*)(id, SEL, id)>(g_orig_session2)(self, _cmd, own);
 }
 
 }  // namespace
 
 BOOL oneios_store_signin_activate(NSError **error) {
   static const char *const kArgs[] = {"@", ":", "@", "@", "@"};
+  static const char *const kArgs2[] = {"@", ":", "@"};
   const char *name = getprogname();
   if (!name || strcmp(name, "accountsd")) return YES;
-  return oneios_signin_replace_method(object_getClass([NSURLSession class]),
-                                      "sessionWithConfiguration:delegate:delegateQueue:", "@", kArgs, 5,
-                                      reinterpret_cast<IMP>(hook_session), &g_orig_session, &g_h_session,
-                                      @"+[NSURLSession sessionWithConfiguration:delegate:delegateQueue:]", error);
+  BOOL ok = oneios_signin_replace_method(object_getClass([NSURLSession class]),
+                                         "sessionWithConfiguration:delegate:delegateQueue:", "@", kArgs, 5,
+                                         reinterpret_cast<IMP>(hook_session), &g_orig_session, &g_h_session,
+                                         @"+[NSURLSession sessionWithConfiguration:delegate:delegateQueue:]", error);
+  ok &= oneios_signin_replace_method(object_getClass([NSURLSession class]), "sessionWithConfiguration:", "@", kArgs2,
+                                     3, reinterpret_cast<IMP>(hook_session2), &g_orig_session2, &g_h_session2,
+                                     @"+[NSURLSession sessionWithConfiguration:]", error);
+  return ok;
 }
 
 BOOL oneios_store_signin_refuse(id request, id completionHandler) {

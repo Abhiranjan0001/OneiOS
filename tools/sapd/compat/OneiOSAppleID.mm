@@ -81,6 +81,7 @@ static BOOL oneios_acd_mgr_set_hooked;
 static BOOL oneios_bag_array_hooked;
 static BOOL oneios_bag_value_hooked;
 static BOOL oneios_fairplay_agent_hooked;
+static BOOL oneios_ss_fairplay_device_type_hooked;
 
 /* Store hooks (ported from ios-redfin libmescal.m). */
 static IMP oneios_original_ssv_signature_with_data;
@@ -93,6 +94,10 @@ static IMP oneios_original_ams_data_task_signpost;
 static IMP oneios_original_ams_data_task_completion;
 static IMP oneios_original_ams_data_task;
 static IMP oneios_original_ams_create_data_task;
+static IMP oneios_original_ams_create_data_task4;
+static IMP oneios_original_media_token_fetch;
+static IMP oneios_original_media_token_cached;
+static IMP oneios_original_media_token_store_retrieve;
 static IMP oneios_original_ns_data_task[2];
 static IMP oneios_original_ns_data_task_comp[2];
 static IMP oneios_original_ns_upload_data[2];
@@ -119,6 +124,10 @@ static BOOL oneios_ams_data_task_signpost_hooked;
 static BOOL oneios_ams_data_task_completion_hooked;
 static BOOL oneios_ams_data_task_hooked;
 static BOOL oneios_ams_create_data_task_hooked;
+static BOOL oneios_ams_create_data_task4_hooked;
+static BOOL oneios_media_token_fetch_hooked;
+static BOOL oneios_media_token_cached_hooked;
+static BOOL oneios_media_token_store_retrieve_hooked;
 static BOOL oneios_ns_data_task_hooked[2];
 static BOOL oneios_ns_data_task_comp_hooked[2];
 static BOOL oneios_ns_upload_data_hooked[2];
@@ -140,6 +149,14 @@ static NSMutableSet<NSString *> *oneios_refused_hooks;
 static os_unfair_lock oneios_store_compat_cache_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, NSString *> *oneios_store_compat_cache;
 static char oneios_store_context_key;
+static char oneios_store_auth_noted_key;
+
+/* In-memory cache of genuine storefront JWTs captured from apiToken responses (never fabricated). */
+static pthread_mutex_t oneios_media_token_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t oneios_media_token_cv = PTHREAD_COND_INITIALIZER;
+static char oneios_media_token_jwt[4096] = "";
+static int64_t oneios_media_token_ts_ms = 0LL;
+static volatile int oneios_api_token_inflight = 0;
 
 #if !ONEIOS_APPLEID_TEST
 static unsigned oneios_active_roles;
@@ -317,7 +334,12 @@ static id oneios_fairplay_device_type(id self, SEL selector)
 {
     (void)self;
     (void)selector;
-    return nil;
+    static NSString *deviceType;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        deviceType = [NSString stringWithUTF8String:oneios_fairplay_device_type_c()];
+    });
+    return deviceType;
 }
 
 static BOOL oneios_is_own_method(Class cls, Method method, SEL selector)
@@ -490,6 +512,20 @@ BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error)
     return ok;
 }
 
+BOOL oneios_appleid_activate_ss_fairplay_device_type(Class ssDevice, NSError **error)
+{
+    if (!ssDevice)
+        return YES;
+    static const char *const kFairPlayArgs[] = {"@", ":"};
+    os_unfair_lock_lock(&oneios_appleid_lock);
+    BOOL ok = oneios_replace_method(
+        ssDevice, "_fairPlayDeviceTypeString", "@", kFairPlayArgs,
+        sizeof(kFairPlayArgs) / sizeof(kFairPlayArgs[0]), reinterpret_cast<IMP>(oneios_fairplay_device_type), NULL,
+        &oneios_ss_fairplay_device_type_hooked, @"-[SSDevice _fairPlayDeviceTypeString]", error);
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    return ok;
+}
+
 /*
  * Store sign-in and download hooks, ported from DenialOfGravity/ios-redfin
  * (phone/store/sapd/libmescal.m, MIT, Copyright (c) 2026 dipa-studio). Their logic is kept;
@@ -498,9 +534,12 @@ BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error)
  * wait uses pthread_cond_timedwait (never a dispatch semaphore on the main thread).
  */
 static NSString *const oneios_store_error_domain = @"org.oneios.compat.appleid.store";
-/* Consumer macOS iTunes client for POST auth.itunes.apple.com/auth/v1/native and Music/StoreKit/Store
- * session requests (matches sapd flavor=macos while minting full consumer mz_at_ssl sessions; Configurator/2.21
- * is reserved for volumeStoreDownloadProduct / MZFinance app purchases). */
+/* Consumer Mac App Store client (dt:1, matching sapd flavor=macos SAP-200) for
+ * POST auth.itunes.apple.com/auth/v1/native/fast and Music/StoreKit/Store session requests.
+ * Configurator/2.21 is kept strictly for volumeStoreDownloadProduct / buyProduct iOS-only
+ * purchases (or full rollback when ONEIOS_STORE_AUTH_FAST=0 / ONEIOS_STORE_AUTH_MODE=configurator). */
+static NSString *const oneios_store_macappstore_default_user_agent =
+    @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
 static NSString *const oneios_store_default_user_agent = @"iTunes/12.13 (Macintosh; OS X 14.5)";
 static NSString *const oneios_store_configurator_default_user_agent =
     @"Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) AppleWebKit/0625.2.5.11.6";
@@ -694,6 +733,23 @@ static NSData *oneios_store_http_sync(NSURLRequest *request, NSTimeInterval time
     return timedOut ? nil : result;
 }
 
+static BOOL oneios_store_auth_use_fast(void)
+{
+    return oneios_store_auth_use_fast_c(getenv("ONEIOS_STORE_AUTH_MODE"), getenv("ONEIOS_STORE_AUTH_FAST")) != 0;
+}
+
+static NSString *oneios_store_macappstore_user_agent(void)
+{
+    static NSString *agent;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *env = getenv("ONEIOS_STORE_UA");
+        agent = (env && env[0] != '\0') ? [NSString stringWithUTF8String:env]
+                                        : oneios_store_macappstore_default_user_agent;
+    });
+    return agent;
+}
+
 static NSString *oneios_store_user_agent(void)
 {
     static NSString *agent;
@@ -719,6 +775,8 @@ static NSString *oneios_store_configurator_user_agent(void)
 
 static NSString *oneios_store_user_agent_for_mode(int uaMode)
 {
+    if (uaMode == kOneiOSStoreUAMacAppStore)
+        return oneios_store_macappstore_user_agent();
     if (uaMode == kOneiOSStoreUAConfigurator)
         return oneios_store_configurator_user_agent();
     if (uaMode == kOneiOSStoreUAiTunes)
@@ -1660,7 +1718,344 @@ static void oneios_store_prepare_purchase(NSMutableURLRequest *request, NSDictio
     oneios_store_note_sent(@"store purchase", request, [body[@"guid"] description]);
 }
 
-/* --- Store User-Agent alignment (iTunes/12.13 for auth/session, Configurator/2.21 for purchases) --- */
+/* --- Storefront JWT apiToken capture & AMSMediaTokenService fallback (adapted from UniXNU/AppleAuthStore@b3d4005, MIT) --- */
+static void oneios_media_token_store_jwt_cstr(const char *tok, size_t len, const char *source)
+{
+    if (!oneios_media_token_is_valid_jwt_c(tok, len))
+        return;
+    const int64_t now_ms = oneios_monotonic_ms();
+    pthread_mutex_lock(&oneios_media_token_mu);
+    const BOOL changed = (strcmp(oneios_media_token_jwt, tok) != 0);
+    strlcpy(oneios_media_token_jwt, tok, sizeof(oneios_media_token_jwt));
+    oneios_media_token_ts_ms = now_ms;
+    pthread_cond_broadcast(&oneios_media_token_cv);
+    pthread_mutex_unlock(&oneios_media_token_mu);
+    if (changed) {
+        os_log(OS_LOG_DEFAULT, "OneiOSAppleID: captured genuine storefront media JWT (%zu chars, src=%{public}s)",
+               len, source ? source : "?");
+    }
+}
+
+static BOOL oneios_media_token_try_store_obj(id candidate, const char *source)
+{
+    if (![candidate isKindOfClass:NSString.class])
+        return NO;
+    const char *cs = static_cast<NSString *>(candidate).UTF8String;
+    if (!cs)
+        return NO;
+    const size_t len = strlen(cs);
+    if (!oneios_media_token_is_valid_jwt_c(cs, len))
+        return NO;
+    oneios_media_token_store_jwt_cstr(cs, len, source);
+    return YES;
+}
+
+static void oneios_media_token_capture_data(NSData *data, const char *source)
+{
+    if (![data isKindOfClass:NSData.class] || data.length < 40u || data.length > 65536u)
+        return;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if ([parsed isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = static_cast<NSDictionary *>(parsed);
+        if (oneios_media_token_try_store_obj(dict[@"token"], source) ||
+            oneios_media_token_try_store_obj(dict[@"mediaToken"], source) ||
+            oneios_media_token_try_store_obj(dict[@"apiToken"], source))
+            return;
+        for (NSString *subKey in @[ @"data", @"results" ]) {
+            id sub = dict[subKey];
+            if ([sub isKindOfClass:NSDictionary.class]) {
+                NSDictionary *subDict = static_cast<NSDictionary *>(sub);
+                if (oneios_media_token_try_store_obj(subDict[@"token"], source) ||
+                    oneios_media_token_try_store_obj(subDict[@"mediaToken"], source) ||
+                    oneios_media_token_try_store_obj(subDict[@"apiToken"], source))
+                    return;
+            }
+        }
+    }
+    char extracted[4096] = "";
+    if (oneios_extract_api_token_json_c(static_cast<const char *>(data.bytes), data.length, extracted,
+                                        sizeof(extracted))) {
+        oneios_media_token_store_jwt_cstr(extracted, strlen(extracted), source);
+    }
+}
+
+static BOOL oneios_media_token_obj_is_poisoned(id tokObj)
+{
+    if (!tokObj)
+        return NO;
+    SEL tokSel = sel_registerName("tokenString");
+    if (![tokObj respondsToSelector:tokSel])
+        return NO;
+    id ts = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(tokObj, tokSel);
+    if (![ts isKindOfClass:NSString.class])
+        return NO;
+    const char *cs = static_cast<NSString *>(ts).UTF8String;
+    return cs != NULL && oneios_media_token_is_poisoned_c(cs, strlen(cs)) != 0;
+}
+
+static id oneios_media_token_make_obj(void)
+{
+    Class tokCls = objc_getClass("AMSMediaToken");
+    if (!tokCls)
+        return nil;
+    SEL initSel = sel_registerName("initWithString:expirationDate:lifetime:valid:");
+    if (![tokCls instancesRespondToSelector:initSel])
+        return nil;
+    char buf[4096] = "";
+    int64_t ts_ms = 0LL;
+    pthread_mutex_lock(&oneios_media_token_mu);
+    strlcpy(buf, oneios_media_token_jwt, sizeof(buf));
+    ts_ms = oneios_media_token_ts_ms;
+    pthread_mutex_unlock(&oneios_media_token_mu);
+
+    const size_t blen = strlen(buf);
+    const int64_t now_ms = oneios_monotonic_ms();
+    /* Never fabricate a fake token; only build AMSMediaToken from a fresh genuine JWT. */
+    if (blen == 0u || !oneios_media_token_is_valid_jwt_c(buf, blen) || ts_ms <= 0LL || now_ms < ts_ms ||
+        (now_ms - ts_ms) >= 3600000LL)
+        return nil;
+    NSString *tokStr = [NSString stringWithUTF8String:buf];
+    if (!tokStr)
+        return nil;
+    NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:3600.0];
+    typedef id (*oneios_alloc_fn_t)(id, SEL) __attribute__((ns_returns_retained));
+    typedef id (*oneios_media_tok_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, double, BOOL)
+        __attribute__((ns_returns_retained));
+    id alloc = reinterpret_cast<oneios_alloc_fn_t>(objc_msgSend)(static_cast<id>(tokCls), sel_registerName("alloc"));
+    if (!alloc)
+        return nil;
+    return reinterpret_cast<oneios_media_tok_init_fn_t>(objc_msgSend)(alloc, initSel, tokStr, exp, 3600.0, YES);
+}
+
+static BOOL oneios_block_takes_void_obj_args(id block, NSUInteger objArgCount)
+{
+    if (!block)
+        return NO;
+    static const char *(*signature_of)(void *) =
+        reinterpret_cast<const char *(*)(void *)>(dlsym(RTLD_DEFAULT, "_Block_signature"));
+    const char *types = signature_of ? signature_of((__bridge void *)block) : NULL;
+    NSMethodSignature *signature = types ? [NSMethodSignature signatureWithObjCTypes:types] : nil;
+    if (!signature || signature.numberOfArguments != objArgCount + 1u || signature.methodReturnType[0] != 'v')
+        return NO;
+    for (NSUInteger i = 1u; i <= objArgCount; ++i) {
+        if ([signature getArgumentTypeAtIndex:i][0] != '@')
+            return NO;
+    }
+    return YES;
+}
+
+static BOOL oneios_request_is_api_token(id request)
+{
+    if (![request isKindOfClass:NSURLRequest.class])
+        return NO;
+    NSURL *url = static_cast<NSURLRequest *>(request).URL;
+    if (!url || !url.scheme || [url.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame)
+        return NO;
+    return oneios_is_api_token_url_c(url.host.UTF8String, url.path.UTF8String) != 0;
+}
+
+static id oneios_api_token_wrap_ams_completion(id request, id completionHandler)
+{
+    if (!completionHandler || !oneios_request_is_api_token(request) ||
+        !oneios_block_takes_void_obj_args(completionHandler, 2u))
+        return completionHandler;
+    pthread_mutex_lock(&oneios_media_token_mu);
+    __atomic_fetch_add(&oneios_api_token_inflight, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&oneios_media_token_mu);
+    void (^origDone)(id, id) = [completionHandler copy];
+    __block int32_t tokDone = 0;
+    return [^(id result, id error) {
+        if (!error && result) {
+            long httpStatus = 200L;
+            if ([result respondsToSelector:@selector(response)]) {
+                id r = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(result, @selector(response));
+                if ([r isKindOfClass:NSHTTPURLResponse.class])
+                    httpStatus = static_cast<long>(static_cast<NSHTTPURLResponse *>(r).statusCode);
+            }
+            if (httpStatus == 200L && [result respondsToSelector:sel_registerName("data")]) {
+                id d = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(result, sel_registerName("data"));
+                if ([d isKindOfClass:NSData.class])
+                    oneios_media_token_capture_data(static_cast<NSData *>(d), "ams-apiToken");
+            }
+        }
+        if (__atomic_exchange_n(&tokDone, 1, __ATOMIC_ACQ_REL) == 0) {
+            pthread_mutex_lock(&oneios_media_token_mu);
+            if (__atomic_fetch_sub(&oneios_api_token_inflight, 1, __ATOMIC_ACQ_REL) <= 1)
+                pthread_cond_broadcast(&oneios_media_token_cv);
+            pthread_mutex_unlock(&oneios_media_token_mu);
+        }
+        origDone(result, error);
+    } copy];
+}
+
+static id oneios_api_token_wrap_ns_completion(id request, id completionHandler)
+{
+    if (!completionHandler || !oneios_request_is_api_token(request) ||
+        !oneios_block_takes_void_obj_args(completionHandler, 3u))
+        return completionHandler;
+    pthread_mutex_lock(&oneios_media_token_mu);
+    __atomic_fetch_add(&oneios_api_token_inflight, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&oneios_media_token_mu);
+    void (^origDone)(id, id, id) = [completionHandler copy];
+    __block int32_t tokDone = 0;
+    return [^(id data, id response, id error) {
+        if (!error && [data isKindOfClass:NSData.class]) {
+            long httpStatus = 200L;
+            if ([response isKindOfClass:NSHTTPURLResponse.class])
+                httpStatus = static_cast<long>(static_cast<NSHTTPURLResponse *>(response).statusCode);
+            if (httpStatus == 200L)
+                oneios_media_token_capture_data(static_cast<NSData *>(data), "ns-apiToken");
+        }
+        if (__atomic_exchange_n(&tokDone, 1, __ATOMIC_ACQ_REL) == 0) {
+            pthread_mutex_lock(&oneios_media_token_mu);
+            if (__atomic_fetch_sub(&oneios_api_token_inflight, 1, __ATOMIC_ACQ_REL) <= 1)
+                pthread_cond_broadcast(&oneios_media_token_cv);
+            pthread_mutex_unlock(&oneios_media_token_mu);
+        }
+        origDone(data, response, error);
+    } copy];
+}
+
+static id oneios_media_token_fetch(id self, SEL selector)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL)>(oneios_original_media_token_fetch);
+    if (!original)
+        return nil;
+    id real = original(self, selector);
+    Class mutCls = objc_getClass("AMSMutablePromise");
+    id ours = mutCls ? [[mutCls alloc] init] : nil;
+    if (!ours || !real || ![real respondsToSelector:sel_registerName("addFinishBlock:")])
+        return real;
+    void (^finishWithErr)(id) = ^(id errObj) {
+        if (reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(ours, sel_registerName("isFinished")))
+            return;
+        if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
+            NSError *ferr = [errObj isKindOfClass:NSError.class]
+                                ? static_cast<NSError *>(errObj)
+                                : [NSError errorWithDomain:@"AMSErrorDomain"
+                                                      code:301
+                                                  userInfo:@{NSLocalizedDescriptionKey : @"media token unavailable"}];
+            reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(ours, sel_registerName("finishWithError:"), ferr);
+        }
+    };
+    void (^finishBlock)(id, id) = ^(id result, id error) {
+        if (reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(ours, sel_registerName("isFinished")))
+            return;
+        if (result) {
+            if (oneios_media_token_obj_is_poisoned(result)) {
+                os_log(OS_LOG_DEFAULT, "OneiOSAppleID: rejecting poisoned media token from native cache");
+                SEL invSel = sel_registerName("invalidateMediaToken");
+                if ([self respondsToSelector:invSel])
+                    reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(self, invSel);
+                finishWithErr(error);
+                return;
+            }
+            SEL tokSel = sel_registerName("tokenString");
+            if ([result respondsToSelector:tokSel]) {
+                id ts = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(result, tokSel);
+                (void)oneios_media_token_try_store_obj(ts, "ams-fetch");
+            }
+            reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
+            return;
+        }
+        id immediate = oneios_media_token_make_obj();
+        if (immediate) {
+            os_log(OS_LOG_DEFAULT,
+                   "OneiOSAppleID: AMSMediaTokenService fetchMediaToken -> fallback to captured genuine storefront JWT");
+            reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(ours, sel_registerName("finishWithResult:"),
+                                                                  immediate);
+            return;
+        }
+        if (__atomic_load_n(&oneios_api_token_inflight, __ATOMIC_ACQUIRE) <= 0) {
+            finishWithErr(error);
+            return;
+        }
+        /* Bounded <=2s wait off the caller/main thread only while an apiToken fetch is in flight. */
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            const int64_t end_ms = oneios_monotonic_ms() + 2000LL;
+            pthread_mutex_lock(&oneios_media_token_mu);
+            while (oneios_media_token_jwt[0] == '\0' &&
+                   __atomic_load_n(&oneios_api_token_inflight, __ATOMIC_ACQUIRE) > 0) {
+                const int64_t rem_ms = end_ms - oneios_monotonic_ms();
+                if (rem_ms <= 0LL)
+                    break;
+#ifdef __APPLE__
+                struct timespec rel;
+                rel.tv_sec = static_cast<time_t>(rem_ms / 1000LL);
+                rel.tv_nsec = static_cast<long>((rem_ms % 1000LL) * 1000000LL);
+                if (pthread_cond_timedwait_relative_np(&oneios_media_token_cv, &oneios_media_token_mu, &rel) != 0)
+                    break;
+#else
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_sec += static_cast<time_t>(rem_ms / 1000LL);
+                ts.tv_nsec += static_cast<long>((rem_ms % 1000LL) * 1000000LL);
+                if (ts.tv_nsec >= 1000000000L) {
+                    ++ts.tv_sec;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                if (pthread_cond_timedwait(&oneios_media_token_cv, &oneios_media_token_mu, &ts) != 0)
+                    break;
+#endif
+            }
+            pthread_mutex_unlock(&oneios_media_token_mu);
+            if (!reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(ours, sel_registerName("isFinished"))) {
+                id made = oneios_media_token_make_obj();
+                if (made) {
+                    os_log(OS_LOG_DEFAULT,
+                           "OneiOSAppleID: AMSMediaTokenService fetchMediaToken -> fallback to captured genuine "
+                           "storefront JWT (inflight)");
+                    reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(ours, sel_registerName("finishWithResult:"),
+                                                                          made);
+                } else {
+                    finishWithErr(error);
+                }
+            }
+        });
+    };
+    reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(real, sel_registerName("addFinishBlock:"), finishBlock);
+    return ours;
+}
+
+static id oneios_media_token_cached(id self, SEL selector)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL)>(oneios_original_media_token_cached);
+    id tok = original ? original(self, selector) : nil;
+    if (tok) {
+        if (oneios_media_token_obj_is_poisoned(tok))
+            return nil;
+        SEL tokSel = sel_registerName("tokenString");
+        if ([tok respondsToSelector:tokSel]) {
+            id ts = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(tok, tokSel);
+            (void)oneios_media_token_try_store_obj(ts, "ams-cached");
+        }
+        return tok;
+    }
+    return oneios_media_token_make_obj();
+}
+
+static id oneios_media_token_store_retrieve(id self, SEL selector)
+{
+    auto original = reinterpret_cast<id (*)(id, SEL)>(oneios_original_media_token_store_retrieve);
+    id tok = original ? original(self, selector) : nil;
+    if (tok) {
+        if (oneios_media_token_obj_is_poisoned(tok)) {
+            os_log(OS_LOG_DEFAULT, "OneiOSAppleID: purging poisoned cached media token");
+            SEL delSel = sel_registerName("deleteToken");
+            if ([self respondsToSelector:delSel])
+                (void)reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(self, delSel);
+            return nil;
+        }
+        SEL tokSel = sel_registerName("tokenString");
+        if ([tok respondsToSelector:tokSel]) {
+            id ts = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(tok, tokSel);
+            (void)oneios_media_token_try_store_obj(ts, "ams-store");
+        }
+    }
+    return tok;
+}
+
+/* --- Store User-Agent alignment (MacAppStore dt:1 for auth/session, Configurator/2.21 for purchases) --- */
 static BOOL oneios_inspect_store_auth(NSURLRequest *request, BOOL *hasXTokenOut, BOOL *hasDsidOut, BOOL *hasCookieOut)
 {
     BOOL hasXToken = [request valueForHTTPHeaderField:@"X-Token"].length > 0;
@@ -1751,7 +2146,9 @@ static id oneios_maybe_rewrite_store_request(id request)
     BOOL hasStoreCookie = NO;
     BOOL hasStoreAuth = oneios_inspect_store_auth(originalRequest, &hasXToken, &hasDsid, &hasStoreCookie);
     BOOL hasAMD = [originalRequest valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
-    int uaMode = oneios_store_request_ua_mode_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0);
+    BOOL useFast = oneios_store_auth_use_fast();
+    int uaMode = oneios_store_request_ua_mode_ex_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
+                                                   useFast ? 1 : 0);
     BOOL wantsUserAgent = (uaMode != kOneiOSStoreUAKeepNative);
     BOOL wantsAMD = oneios_store_request_needs_amd_headers_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
                                                              hasAMD ? 1 : 0) != 0;
@@ -1869,13 +2266,40 @@ static id oneios_maybe_rewrite_store_request(id request)
     (void)didGuid;
     (void)didAMD;
 #endif
-    if (oneios_store_is_auth_native_c(originalRequest.HTTPMethod.UTF8String, host.UTF8String, path.UTF8String)) {
-        [rewritten setValue:nil forHTTPHeaderField:@"X-Apple-I-MD-LU"];
-        NSString *clientLabel = [userAgent hasPrefix:@"Configurator"] ? @"Configurator" : @"iTunes";
-        oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent as %@ (store machine %d, store GUID %d)",
-                                                      clientLabel,
-                                                      [rewritten valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0,
-                                                      oneios_store_guid_known()]);
+    const long long urlPort = originalRequest.URL.port ? [originalRequest.URL.port longLongValue] : 0LL;
+    const char *fastPath = oneios_store_auth_rewrite_path_c(
+        useFast ? 1 : 0, originalRequest.HTTPMethod.UTF8String, originalRequest.URL.scheme.UTF8String, host.UTF8String,
+        urlPort, path.UTF8String);
+    if (fastPath != NULL) {
+        NSURLComponents *components = [NSURLComponents componentsWithURL:rewritten.URL resolvingAgainstBaseURL:NO];
+        if (components) {
+            components.path = [NSString stringWithUTF8String:fastPath];
+            if (components.URL)
+                rewritten.URL = components.URL;
+        }
+    }
+    if (oneios_store_is_auth_native_endpoint_c(rewritten.HTTPMethod.UTF8String, rewritten.URL.host.UTF8String,
+                                               rewritten.URL.path.UTF8String)) {
+        const int fast = useFast ? 1 : 0;
+        if (oneios_store_signin_should_strip_local_user_c(fast)) {
+            [rewritten setValue:nil forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+        } else if (oneios_store_signin_needs_provider_local_user_c(
+                       fast, [rewritten valueForHTTPHeaderField:@"X-Apple-I-MD-LU"].length > 0 ? 1 : 0)) {
+            id providerLocalUser = oneios_signin_provider_response()[@"X-Apple-I-MD-LU"];
+            if ([providerLocalUser isKindOfClass:NSString.class] && [(NSString *)providerLocalUser length] > 0) {
+                [rewritten setValue:static_cast<NSString *>(providerLocalUser) forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+            }
+        }
+        if (!objc_getAssociatedObject(rewritten, &oneios_store_auth_noted_key)) {
+            objc_setAssociatedObject(rewritten, &oneios_store_auth_noted_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            NSString *clientLabel = [userAgent hasPrefix:@"MacAppStore"]
+                                        ? @"MacAppStore(dt:1)"
+                                        : ([userAgent hasPrefix:@"Configurator"] ? @"Configurator" : @"custom");
+            oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent to %@ as %@ (store machine %d, store GUID %d)",
+                                                          rewritten.URL.path ?: @"/auth/v1/native", clientLabel,
+                                                          [rewritten valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0,
+                                                          oneios_store_guid_known()]);
+        }
     }
     if ([path containsString:@"buyProduct"])
         oneios_store_prepare_purchase(rewritten, body);
@@ -1930,6 +2354,8 @@ static id oneios_ams_data_task(id self, SEL selector, id request)
     return task;
 }
 
+static __thread int oneios_in_ams_create_task = 0;
+
 /* iOS 27.3 (24C69) makes every AMS task here: the three methods above end in this one, and the request promises, which
  * the store sign-in uses, call only this one. A request that was already rewritten above stays as it is. */
 static void oneios_ams_create_data_task(id self, SEL selector, id request, unsigned long long signpostID, id activity,
@@ -1937,6 +2363,10 @@ static void oneios_ams_create_data_task(id self, SEL selector, id request, unsig
 {
     auto original = reinterpret_cast<void (*)(id, SEL, id, unsigned long long, id, id, id)>(
         oneios_original_ams_create_data_task);
+    if (oneios_in_ams_create_task > 0) {
+        original(self, selector, request, signpostID, activity, creationHandler, completionHandler);
+        return;
+    }
     if (oneios_store_signin_refuse(request, completionHandler))
         return;
     id rewritten = oneios_maybe_rewrite_store_request(request);
@@ -1947,8 +2377,36 @@ static void oneios_ams_create_data_task(id self, SEL selector, id request, unsig
         if (created)
             created(task, rest);
     };
-    original(self, selector, rewritten, signpostID, activity, attach,
-             oneios_store_signin_completion(self, rewritten, completionHandler));
+    id wrappedCompletion = oneios_api_token_wrap_ams_completion(
+        rewritten, oneios_store_signin_completion(self, rewritten, completionHandler));
+    ++oneios_in_ams_create_task;
+    original(self, selector, rewritten, signpostID, activity, attach, wrappedCompletion);
+    --oneios_in_ams_create_task;
+}
+
+static void oneios_ams_create_data_task4(id self, SEL selector, id request, id activity, id creationHandler,
+                                         id completionHandler)
+{
+    auto original =
+        reinterpret_cast<void (*)(id, SEL, id, id, id, id)>(oneios_original_ams_create_data_task4);
+    if (oneios_in_ams_create_task > 0) {
+        original(self, selector, request, activity, creationHandler, completionHandler);
+        return;
+    }
+    if (oneios_store_signin_refuse(request, completionHandler))
+        return;
+    id rewritten = oneios_maybe_rewrite_store_request(request);
+    void (^created)(id, void *) = creationHandler;
+    void (^attach)(id, void *) = ^(id task, void *rest) {
+        oneios_store_attach_context(task, rewritten);
+        if (created)
+            created(task, rest);
+    };
+    id wrappedCompletion = oneios_api_token_wrap_ams_completion(
+        rewritten, oneios_store_signin_completion(self, rewritten, completionHandler));
+    ++oneios_in_ams_create_task;
+    original(self, selector, rewritten, activity, attach, wrappedCompletion);
+    --oneios_in_ams_create_task;
 }
 
 /* Header-only alignment for direct NSURLSession clients (iTunesCloud / Music / AMS engagement) that
@@ -1970,7 +2428,8 @@ static id oneios_align_session_request_headers(id request)
     BOOL hasStoreCookie = NO;
     BOOL hasStoreAuth = oneios_inspect_store_auth(originalRequest, &hasXToken, &hasDsid, &hasStoreCookie);
     BOOL hasAMD = [originalRequest valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
-    int uaMode = oneios_store_request_ua_mode_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0);
+    int uaMode = oneios_store_request_ua_mode_ex_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
+                                                   oneios_store_auth_use_fast() ? 1 : 0);
     BOOL wantsUA = (uaMode != kOneiOSStoreUAKeepNative);
     BOOL wantsAMD = oneios_store_request_needs_amd_headers_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
                                                              hasAMD ? 1 : 0) != 0;
@@ -2026,11 +2485,20 @@ static id oneios_ns_data_task(id self, SEL selector, id request)
     return original(self, selector, oneios_align_session_request_headers(request));
 }
 
+static __thread int oneios_in_ns_data_task_comp = 0;
+
 template <size_t Slot>
 static id oneios_ns_data_task_comp(id self, SEL selector, id request, id completionHandler)
 {
     auto original = reinterpret_cast<id (*)(id, SEL, id, id)>(oneios_original_ns_data_task_comp[Slot]);
-    return original(self, selector, oneios_align_session_request_headers(request), completionHandler);
+    id aligned = oneios_align_session_request_headers(request);
+    if (oneios_in_ns_data_task_comp > 0)
+        return original(self, selector, aligned, completionHandler);
+    id wrapped = oneios_api_token_wrap_ns_completion(aligned, completionHandler);
+    ++oneios_in_ns_data_task_comp;
+    id task = original(self, selector, aligned, wrapped);
+    --oneios_in_ns_data_task_comp;
+    return task;
 }
 
 template <size_t Slot>
@@ -2417,6 +2885,7 @@ BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **err
     static const char *const kDataTaskCompletionArgs[] = {"@", ":", "@", "@"};
     static const char *const kDataTaskSignpostArgs[] = {"@", ":", "@", "INT", "@"};
     static const char *const kCreateTaskArgs[] = {"@", ":", "@", "INT", "@", "@", "@"};
+    static const char *const kCreateTask4Args[] = {"@", ":", "@", "@", "@", "@"};
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
     NSError *first = nil;
@@ -2440,6 +2909,42 @@ BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **err
                     "v", kCreateTaskArgs, sizeof(kCreateTaskArgs) / sizeof(kCreateTaskArgs[0]),
                     reinterpret_cast<IMP>(oneios_ams_create_data_task), &oneios_original_ams_create_data_task,
                     &oneios_ams_create_data_task_hooked, @"-[AMSURLSession createDataTaskWithRequest:signpostID:...]");
+    oneios_try_hook(&ok, &first, amsURLSession,
+                    "createDataTaskWithRequest:activity:dataTaskCreationCompletionHandler:"
+                    "requestCompletionHandler:",
+                    "v", kCreateTask4Args, sizeof(kCreateTask4Args) / sizeof(kCreateTask4Args[0]),
+                    reinterpret_cast<IMP>(oneios_ams_create_data_task4), &oneios_original_ams_create_data_task4,
+                    &oneios_ams_create_data_task4_hooked, @"-[AMSURLSession createDataTaskWithRequest:activity:...]");
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    if (!ok && error)
+        *error = first;
+    return ok;
+}
+
+BOOL oneios_appleid_activate_media_token_service(Class mediaTokenService, Class mediaTokenStore, NSError **error)
+{
+    if (!mediaTokenService && !mediaTokenStore)
+        return YES;
+    static const char *const kNoArgs[] = {"@", ":"};
+    os_unfair_lock_lock(&oneios_appleid_lock);
+    BOOL ok = YES;
+    NSError *first = nil;
+    if (mediaTokenService) {
+        oneios_try_hook(&ok, &first, mediaTokenService, "fetchMediaToken", "@", kNoArgs,
+                        sizeof(kNoArgs) / sizeof(kNoArgs[0]), reinterpret_cast<IMP>(oneios_media_token_fetch),
+                        &oneios_original_media_token_fetch, &oneios_media_token_fetch_hooked,
+                        @"-[AMSMediaTokenService fetchMediaToken]");
+        oneios_try_hook(&ok, &first, mediaTokenService, "cachedMediaToken", "@", kNoArgs,
+                        sizeof(kNoArgs) / sizeof(kNoArgs[0]), reinterpret_cast<IMP>(oneios_media_token_cached),
+                        &oneios_original_media_token_cached, &oneios_media_token_cached_hooked,
+                        @"-[AMSMediaTokenService cachedMediaToken]");
+    }
+    if (mediaTokenStore) {
+        oneios_try_hook(&ok, &first, mediaTokenStore, "retrieveToken", "@", kNoArgs,
+                        sizeof(kNoArgs) / sizeof(kNoArgs[0]), reinterpret_cast<IMP>(oneios_media_token_store_retrieve),
+                        &oneios_original_media_token_store_retrieve, &oneios_media_token_store_retrieve_hooked,
+                        @"-[AMSMediaTokenServiceStore retrieveToken]");
+    }
     os_unfair_lock_unlock(&oneios_appleid_lock);
     if (!ok && error)
         *error = first;
@@ -2670,6 +3175,7 @@ void oneios_appleid_reset_for_test(void)
     oneios_bag_array_hooked = NO;
     oneios_bag_value_hooked = NO;
     oneios_fairplay_agent_hooked = NO;
+    oneios_ss_fairplay_device_type_hooked = NO;
     oneios_original_ssv_signature_with_data = NULL;
     oneios_original_ssv_sign_data_completion = NULL;
     oneios_original_ic_sap_sign_data = NULL;
@@ -2680,6 +3186,10 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_ams_data_task_completion = NULL;
     oneios_original_ams_data_task = NULL;
     oneios_original_ams_create_data_task = NULL;
+    oneios_original_ams_create_data_task4 = NULL;
+    oneios_original_media_token_fetch = NULL;
+    oneios_original_media_token_cached = NULL;
+    oneios_original_media_token_store_retrieve = NULL;
     for (size_t i = 0; i < 2; ++i) {
         oneios_original_ns_data_task[i] = NULL;
         oneios_original_ns_data_task_comp[i] = NULL;
@@ -2716,6 +3226,15 @@ void oneios_appleid_reset_for_test(void)
     oneios_ams_data_task_completion_hooked = NO;
     oneios_ams_data_task_hooked = NO;
     oneios_ams_create_data_task_hooked = NO;
+    oneios_ams_create_data_task4_hooked = NO;
+    oneios_media_token_fetch_hooked = NO;
+    oneios_media_token_cached_hooked = NO;
+    oneios_media_token_store_retrieve_hooked = NO;
+    pthread_mutex_lock(&oneios_media_token_mu);
+    oneios_media_token_jwt[0] = '\0';
+    oneios_media_token_ts_ms = 0LL;
+    __atomic_store_n(&oneios_api_token_inflight, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&oneios_media_token_mu);
     oneios_ac_set_storefront_hooked = NO;
     oneios_ac_set_storefront_media_type_hooked = NO;
     oneios_http_value_for_header_field_hooked = NO;
@@ -4765,7 +5284,8 @@ static void oneios_appleid_apply(void)
             unsigned discovered = kOneiOSAppleIDRoleNone;
             if (objc_getClass("AMSURLSession") || objc_getClass("AMSDevice") || objc_getClass("ICDeviceInfo") ||
                 objc_getClass("ICSAPSession") || objc_getClass("ICFPSAPContext") ||
-                objc_getClass("SSVFairPlaySAPSession") || objc_getClass("ISAMSBagShim")) {
+                objc_getClass("SSVFairPlaySAPSession") || objc_getClass("ISAMSBagShim") ||
+                objc_getClass("AMSMediaTokenService") || objc_getClass("SSDevice")) {
                 discovered |= kOneiOSAppleIDRoleStore | kOneiOSAppleIDRoleBagShim;
                 const char *envOverride = getenv("ONEIOS_APPLEID_BYPASS_FAIRPLAY");
                 if (oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(
@@ -4820,6 +5340,11 @@ static void oneios_appleid_apply(void)
             !oneios_appleid_activate_fairplay_agent(objc_getClass("AMSUserAgent"), &error)) {
             os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
         }
+        error = nil;
+        if ((roles & kOneiOSAppleIDRoleFairPlay) &&
+            !oneios_appleid_activate_ss_fairplay_device_type(objc_getClass("SSDevice"), &error)) {
+            os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(ss-fairplay): %{public}@", error);
+        }
         if (roles & kOneiOSAppleIDRoleStore) {
             /* 1. SSV and iTunesCloud FairPlay SAP signing -> loopback sapd. */
             error = nil;
@@ -4829,11 +5354,16 @@ static void oneios_appleid_apply(void)
             if (!oneios_appleid_activate_ic_signing(objc_getClass("ICSAPSession"), objc_getClass("ICFPSAPContext"),
                                                     &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(ic-signing): %{public}@", error);
-            /* 2. One consistent store User-Agent across MZAuth, pd.itunes, entitlements.itunes,
-             *    buyProduct, and signed-in X-Token requests on AMSURLSession and NSURLSession. */
+            /* 2. Store User-Agent alignment (MacAppStore dt:1 for auth/v1/native/fast and consumer
+             *    Store/Music sessions, Configurator/2.21 for volumeStoreDownloadProduct/buyProduct)
+             *    plus genuine storefront JWT capture & AMSMediaTokenService fallback. */
             error = nil;
             if (!oneios_appleid_activate_store_user_agent(objc_getClass("AMSURLSession"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
+            error = nil;
+            if (!oneios_appleid_activate_media_token_service(objc_getClass("AMSMediaTokenService"),
+                                                             objc_getClass("AMSMediaTokenServiceStore"), &error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(media-token): %{public}@", error);
             error = nil;
             if (!oneios_appleid_activate_session_headers(objc_getClass("NSURLSession"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(session-headers): %{public}@", error);
@@ -4901,12 +5431,14 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
         strcmp(name, "installd") && strcmp(name, "akd") && strcmp(name, "adid") && strcmp(name, "accountsd")) {
         oneios_active_on_demand = YES;
     }
-    if (roles & kOneiOSAppleIDRoleFairPlay) {
+    if (roles & (kOneiOSAppleIDRoleFairPlay | kOneiOSAppleIDRoleStore)) {
         BOOL hasBridge = oneios_kernel_has_fairplay_bridge();
         BOOL hasDaemons = oneios_fp_daemon_plists_effectively_present() ? YES : NO;
         const char *envOverride = getenv("ONEIOS_APPLEID_BYPASS_FAIRPLAY");
-        if (!oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(
+        if (oneios_appleid_should_bypass_fairplay_agent_with_daemons_c(
                 hasBridge ? 1 : 0, hasDaemons ? 1 : 0, envOverride)) {
+            roles |= kOneiOSAppleIDRoleFairPlay;
+        } else if (roles & kOneiOSAppleIDRoleFairPlay) {
             roles &= ~kOneiOSAppleIDRoleFairPlay;
             os_log(OS_LOG_DEFAULT,
                    "OneiOSAppleID: keeping native AMSUserAgent FairPlay device type in %{public}s "

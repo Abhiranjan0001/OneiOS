@@ -94,10 +94,14 @@ OneOS 0.5.243, runtime 0.1.121 and native iOS 27.3 (24C69) describes a working c
 and a failed sign-in. The session shows the staged kit mounted and injection requested for
 `akd` and `accountsd`. It contains no sign-in error chain. The cause on that phone is unconfirmed.
 
-For one day `accountsd` sent this sign-in to `/auth/v1/native/fast` (AppleAuthStore's route, host-tested only). On a
-Galaxy S24 Ultra (SM-S928B, iOS 27.3 `24C69`, 2026-12-26) Apple's front door dropped requests to that address with empty
-301, 204, 429 and 503 answers, and took the same account at iOS's own address, `/auth/v1/native`, from a request that
-names Apple Configurator. The Apple ID shim's list below has the details.
+On 2026-12-26 (SM-S928B, iOS 27.3 `24C69`), an earlier `/auth/v1/native/fast/` attempt (with a trailing slash and
+without `AMS/1 (dt:1)`) was dropped by Apple's front door with empty 301, 204, 429 and 503 answers, while
+`Configurator/2.21` on `/auth/v1/native` signed in to App Store but minted an MDM `,34` session rejected by Apple Music
+and entitlements (`apple-tk: false` / `3027`). The shim now rewrites `/auth/v1/native` to `/auth/v1/native/fast` (no
+trailing slash) with the consumer `MacAppStore/3.0 ... AMS/1 (dt:1)` user agent and `dt:1` FairPlay device type while
+keeping `Configurator/2.21` for `volumeStoreDownloadProduct` / `buyProduct` purchases (rollback via
+`ONEIOS_STORE_AUTH_FAST=0` or `ONEIOS_STORE_AUTH_MODE=configurator`; host-tested, S24 Ultra boot pending). The Apple ID
+shim's list below has the details.
 
 ### Account lookups after a Store request
 
@@ -608,16 +612,40 @@ the remaining hooks of the same activator from being installed, and the activato
   - In `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore`: hooks `ISAMSBagShim` (`arrayForKey:` and
     `_bagValueForKey:valueType:`) to return a frozen `AMSBagValue` with the 11 `absinthe-requests` rules from
     `tools/sapd/compat/AbsintheBag.h` whenever the key is missing or an `AMSFailingBagValue`.
-  - In those and `accountsd`: the store sign-in goes to iOS's own address, `POST auth.itunes.apple.com/auth/v1/native`,
-    as Apple Configurator 2.21 with the store machine's headers, as `ipatool` 2.8.3 signs in (its issue 642). Phone-proven
-    on SM-S928B, iOS 27.3 `24C69`, 2026-12-26: the account was signed in to the App Store. Proof lines in sapd's log:
-    `store sign-in: sent as Configurator (store machine 1, store GUID 1)`, then `store sign-in: HTTP 200` with `bytes`
-    above 0, non-sensitive cookie counts (`ck=... exp=... mz_at0=... mz_at_ssl=...`), and `passwordToken` among the
-    names. `ONEIOS_STORE_UA` overrides the user agent. The hook is on
-    `-[AMSURLSession createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:
-    requestCompletionHandler:]`, which every task of 27.3 goes through; the `dataTaskWithRequest:...` methods only wrap it.
-    An earlier way, `/auth/v1/native/fast/` as the Mac App Store, was dropped by Apple's front door on the same phone
-    (empty 301, 204, 429 and 503 answers) and is gone.
+  - In those and `accountsd`: `POST https://auth.itunes.apple.com/auth/v1/native` is rewritten to
+    `/auth/v1/native/fast` (no trailing slash) with the consumer Mac App Store `dt:1` user agent
+    (`MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)`) and the
+    store machine's headers so the issued `mz_at0` / `X-Token` session aligns with `sapd`'s `SapPlatform::macos`
+    SAP-200 (`dt:1`), while `Configurator/2.21` is preserved strictly for `volumeStoreDownloadProduct` / `buyProduct`
+    purchases so iOS-only apps still purchase and download (host-tested; S24 Ultra phone boot pending). An earlier
+    2026-12-26 attempt sent `/auth/v1/native/fast/` with a trailing slash and without `AMS/1 (dt:1)`, which Apple's
+    front door dropped with empty 301/204/429/503 answers; rolling back to `Configurator/2.21` on `/auth/v1/native`
+    signed in to App Store on SM-S928B (`24C69`) but minted an MDM `,34` session rejected by `musicstatus` /
+    `subsEntitlements` (`apple-tk: false` / `3027`). Rollback: set `ONEIOS_STORE_AUTH_FAST=0` or
+    `ONEIOS_STORE_AUTH_MODE=configurator` to restore `Configurator/2.21` on `/auth/v1/native`; `ONEIOS_STORE_UA`
+    overrides the user agent string. Proof lines in sapd's log:
+    `store sign-in: sent to /auth/v1/native/fast as MacAppStore(dt:1) (store machine 1, store GUID 1)`, then
+    `store sign-in: HTTP 200` with `bytes` above 0, non-sensitive cookie counts (`ck=... exp=... mz_at0=...
+    mz_at_ssl=...`), and `passwordToken` among the names. On the fast route an existing `X-Apple-I-MD-LU` is
+    preserved and a missing one is filled from `oneios-anisetted`'s GSA identity (matching tiann/iauth MacFast);
+    rollback Configurator/2.21 keeps the historical strip. Type-2 `X-Apple-AMD` / `X-Apple-AMD-M` headers are also
+    ensured when absent on both sign-in endpoints (`oneios_store_request_needs_amd_headers_c`). `store-guid` rejects
+    non-12-hex provider GUIDs and hooks `ICDeviceInfo deviceGUID` as either an instance or class method; `accountsd`
+    disables HTTP/3 on both `+[NSURLSession sessionWithConfiguration:delegate:delegateQueue:]` and
+    `+[NSURLSession sessionWithConfiguration:]`. Both the 5-argument (`signpostID:`) and 4-argument (`activity:`)
+    `-[AMSURLSession createDataTaskWithRequest:...]` forms are hooked with a re-entrancy guard. Host tests cover the
+    new helpers; S24 Ultra phone boot is still pending (`compat-v7` was built before this edit).
+  - Genuine storefront JWT `apiToken` capture & `AMSMediaTokenService` fallback (adapted from
+    `UniXNU/AppleAuthStore@b3d4005`, MIT; host-tested, pending S24 Ultra phone boot): `AMSURLSession` and
+    `NSURLSession` responses from Apple `apiToken` endpoints (`sf-api-token-service.itunes.apple.com` and
+    `*.apple.com/*apiToken*`) are inspected for genuine 3-segment base64url JWTs (`token` / `mediaToken` / `apiToken`,
+    never fabricating fake tokens and purging any stale `redwood-media-token` in `AMSMediaTokenServiceStore`).
+    `-[AMSMediaTokenService fetchMediaToken]` and `cachedMediaToken` fall back to the freshly captured genuine JWT
+    (with a bounded <= 2 s off-thread wait only while an `apiToken` fetch is in flight) when native FairPlay/Mescal
+    media-token minting fails (`-42184` / `3027`), unblocking Apple Music (`Music`, `itunescloudd`, `amsaccountsd`,
+    `AppStore`) storefront and catalog requests. Proof lines in `ioslog.txt`:
+    `OneiOSAppleID: captured genuine storefront media JWT (... chars, src=...)` and
+    `OneiOSAppleID: AMSMediaTokenService fetchMediaToken -> fallback to captured genuine storefront JWT`.
   - Apple's front door can drop a sign-in without looking at the account: an empty 200 or 204, a redirect, 403, 404, 429
     or 5xx, for which AppleMediaServices logs `Environment: (null)`. iOS then goes back to the choice of sign-in method
     without a message. Such an answer is followed by up to two more requests, each after 30 s, or 50 s for a 429
@@ -676,8 +704,11 @@ the remaining hooks of the same activator from being installed, and the activato
     `-[ICDeviceInfo deviceGUID]` answer the provider's store GUID, 12 hex digits as on a Mac, instead of this phone's
     identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's body names it, and signed-in Store,
     Music (`iTunesCloud`), and subscription requests after it carry the same GUID (aligning both `X-Guid` headers and
-    `?guid=` URL query parameters) and Configurator `User-Agent` across `AMSURLSession` and `NSURLSession`
-    (`dataTaskWithRequest:*`, `uploadTaskWithRequest:*`, and `downloadTaskWithRequest:*`). Session UA alignment covers
+    `?guid=` URL query parameters) and the matching `MacAppStore/3.0 ... AMS/1 (dt:1)` `User-Agent` across
+    `AMSURLSession` and `NSURLSession` (`dataTaskWithRequest:*`, `uploadTaskWithRequest:*`, and
+    `downloadTaskWithRequest:*`), reserving `Configurator/2.21` strictly for `volumeStoreDownloadProduct` and
+    `buyProduct` purchases (or full rollback via `ONEIOS_STORE_AUTH_FAST=0` / `ONEIOS_STORE_AUTH_MODE=configurator`).
+    Session UA alignment covers
     explicit Store/Music endpoints (`buy`, `pd`, `entitlements`, `ts`, `musicstatus`, `radio`, `downloaddispatch`,
     `mzstorekit`, `sync`, `se2`, and `play.itunes.apple.com`, including `pNN-` partitions) even on cookie-only
     sessions (`X-Dsid` or `Cookie: mz_at0-`/`mz_at_ssl-` when `X-Token` is absent), plus any other non-excluded
@@ -708,11 +739,14 @@ the remaining hooks of the same activator from being installed, and the activato
     `AvpFairPlayDriver`) **and** checks that at least one `com.apple.fairplayd*` LaunchDaemon plist is effectively
     enabled and registered with `launchd` (`bootstrap_look_up` probe in `oneios_fp_daemon_plists_effectively_present()`
     / `oneios_fp_daemon_effectively_available_c` / `oneios_appleid_should_bypass_fairplay_agent_with_daemons_c`): only
-    when both the bridge and an active daemon service are present is `-[AMSUserAgent _sharedComponentFairPlayDeviceType]`
-    kept native and the dead-XPC guard kept off. On native iKernel (where `fairplay.rs` publishes
-    `com_apple_driver_FairPlayIOKit` while `launchd.rs` removes `com.apple.fairplayd.H2`), `AMSUserAgent` takes the
-    fallback path and the dead-XPC guard arms automatically (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0` and
-    `ONEIOS_FP_DEAD_XPC=1|0`). Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-30):
+    when both the bridge and an active daemon service are present are
+    `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` and `-[SSDevice _fairPlayDeviceTypeString]` kept native and
+    the dead-XPC guard kept off. On native iKernel (`fairplay.rs` publishes `com_apple_driver_FairPlayIOKit` and
+    launchd policy `p1-2-v35` keeps `com.apple.fairplayd.H2` on demand), both FairPlay device-type hooks return `"dt:1"` (aligning
+    `AMSUserAgent` and `SSDevice` across Store daemons and `accountsd` with `SapPlatform::macos` SAP-200; host-tested,
+    pending S24 Ultra phone boot) and the dead-XPC guard arms automatically (override with
+    `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0` and `ONEIOS_FP_DEAD_XPC=1|0`). Phone-booted (SM-S928B, iOS 27.3 `24C69`,
+    2026-12-30):
     `OneiOSAppleID: FairPlay dead-XPC guard armed` in `appstored` and `itunescloudd`,
     `OneiOSAppleID: aligned session host=musicstatus.itunes.apple.com ua=1 guid=0 amd=1 auth=1`, and zero
     `AMSErrorDomain Code=505` errors.

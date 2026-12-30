@@ -481,18 +481,30 @@ fn native_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled:
                 && facts.device == "dm3q"
                 && facts.soc_model.eq_ignore_ascii_case("SM8550")
         }
+        // iKernel's opt-in covers the SM-S928 family. Hosted XNU's automatic
+        // radio path in session::native_cellular_host remains SM-S928B only.
+        "galaxy-s24-ultra" => {
+            facts.model.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("SM-S928"))
+                && facts.device == "e3q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8650")
+        }
         _ => false,
     }
 }
 
 fn pdn_profile(config: &Config) -> Option<&str> {
+    if config.wifi == crate::config::Wifi::Cell {
+        return None;
+    }
     let profile = config
         .host
         .map(|host| host.0.name)
         .or_else(|| (config.host_device.eq_ignore_ascii_case("auto") && config.require_metal).then_some("auto"))?;
     // A baseband environment override alone must not take over the data connection of the phones
     // that have native cellular off by default.
-    if matches!(profile, "auto" | "redmagic-11-pro-plus" | "galaxy-s23-ultra") && config.native_cellular != Some(true) {
+    if matches!(profile, "auto" | "redmagic-11-pro-plus" | "galaxy-s23-ultra" | "galaxy-s24-ultra")
+        && config.native_cellular != Some(true)
+    {
         return None;
     }
     Some(profile)
@@ -811,13 +823,12 @@ pub fn main(config: &Config) -> i32 {
         }
     }
     let baseband_sim = std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1");
-    // Recheck the physical phone. A forced profile, saved property dump or
-    // inherited environment variable cannot enable cellular changes on the S24.
+    // Recheck the physical phone. A forced profile or saved property dump
+    // alone cannot authorize a host-managed bearer.
     let s25_pdn = !is_macos
         && cfg!(target_os = "android")
         && baseband_enabled
         && !baseband_sim
-        && config.wifi != crate::config::Wifi::Cell
         && !std::env::var("ONEIOS_S25_PDN").is_ok_and(|v| v == "0")
         && pdn_profile(config).is_some_and(|profile| {
             host_read("", "")
@@ -1596,6 +1607,60 @@ mod tests {
             };
             assert!(!native_pdn_allowed(profile, &facts, true, false));
         }
+    }
+
+    #[test]
+    fn host_pdn_requires_matched_opted_in_s24_ultra() {
+        let mut config = Config::new();
+        config.set("engine", "ikernel").unwrap();
+        config.set("host-device", "galaxy-s24-ultra").unwrap();
+        config.set("ikernel-root", "/nonexistent/oneios-test/ikernel-root").unwrap();
+        config.finish_with(&|| false).unwrap();
+        assert_eq!(config.session_mode, SessionMode::Takeover);
+        assert!(!baseband_enabled(&config, false));
+        assert!(baseband_enabled(&config, true));
+        assert_eq!(pdn_profile(&config), None);
+        config.set("native-cellular", "0").unwrap();
+        assert!(!baseband_enabled(&config, true));
+        assert_eq!(pdn_profile(&config), None);
+        config.set("native-cellular", "1").unwrap();
+        let enabled = baseband_enabled(&config, false);
+        assert!(enabled);
+        let profile = pdn_profile(&config).unwrap();
+        assert_eq!(profile, "galaxy-s24-ultra");
+        for model in ["SM-S928B", "SM-S928U", "SM-S928U1", "SM-S928W", "SM-S928N", "SM-S9280"] {
+            let good = onebridges::hw::HostFacts {
+                model: model.into(),
+                device: "e3q".into(),
+                soc_model: "SM8650".into(),
+                ..Default::default()
+            };
+            assert_eq!(onebridges::hw::host_match(&good).unwrap().0.name, profile);
+            assert!(native_pdn_allowed(profile, &good, enabled, false));
+            assert!(!native_pdn_allowed(profile, &good, false, false));
+            assert!(!native_pdn_allowed(profile, &good, true, true));
+            assert!(!native_pdn_allowed("galaxy-s25-ultra", &good, true, false));
+        }
+        for (model, device, soc) in [
+            ("SM-S918B", "e3q", "SM8650"),
+            ("SM-S928B", "dm3q", "SM8650"),
+            ("SM-S928B", "e3q", "SM8550"),
+            ("", "e3q", "SM8650"),
+            ("SM-S928B", "", "SM8650"),
+            ("SM-S928B", "e3q", ""),
+        ] {
+            let facts = onebridges::hw::HostFacts {
+                model: model.into(),
+                device: device.into(),
+                soc_model: soc.into(),
+                ..Default::default()
+            };
+            assert!(!native_pdn_allowed(profile, &facts, true, false));
+        }
+        config.set("wifi", "cell").unwrap();
+        assert_eq!(pdn_profile(&config), None);
+        config.set("session-mode", "hosted").unwrap();
+        assert!(!baseband_enabled(&config, true));
     }
 
     #[test]

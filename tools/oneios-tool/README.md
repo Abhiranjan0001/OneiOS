@@ -1750,9 +1750,20 @@ AKUnderlyingADIErrors -43004`), with its count, first and last time, processes a
 (`--detail`: every code's meaning and one example line). adid's unsigned codes are shown as the OSStatus they are
 (`4294922244` is -45052). `--json` prints the same as one object, `"schema": "oneios-appleid/1"`: `stopped`,
 `steps[]` (`step`, `state`, `ok`, `failed`, `first_failed`, `last_failed`, `whose`, `example`), `errors[]` (`key`,
-`count`, `first`, `last`, `processes`, `chain[]` of `domain`, `code`, `meaning`, `whose`, and `example`) and
+`count`, `first`, `last`, `processes`, `chain[]` of `domain`, `code`, `meaning`, `whose`, plus `related_from`,
+`context` and `example`) and
 `kernel[]`. Examples are one line cut to 400 bytes, with e-mail addresses, phone numbers and long tokens replaced
 (`<email>`, `<phone>`, `<token>`).
+
+For `itunescloudd` and Music, the report keeps the outer `ICError` and associated
+network errors separate from the account sign-in steps. It omits raw Music
+examples. `context` lists fixed descriptions observed for that group of records.
+For example, AMS code 2 alone cannot explain why authentication failed. The
+report mentions password reuse only when the message identifies that condition.
+When iOS lists multiple underlying errors, brackets enclose the list and
+`related_from` gives its zero-based start in `chain`. It is `null` for a
+single chain. The summary uses the enclosing error for a list. Counts are
+log entries, which can include several reports of the same request.
 
 ```sh
 oneios-tool phone pull-log out/boot                                  # writes out/boot/ioslog-appleid.{txt,json}

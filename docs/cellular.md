@@ -142,7 +142,10 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   (PCI control), `kind=2 iface=4` or `5` (QMUX), `client #… opens qmux1` or `qmux2` and nonzero
   QMUX TX and RX. Network registration, the absence of the cellular warning, LTE bars and call
   audio each need separate device evidence.
-- The Rust iKernel modem bridge runs only in Takeover. A matched S25 Ultra (SM-S938, pa3q, SM8750) enables it by default. The S24 Ultra still requires opt-in. Guest refresh and upgrades reconcile the three cellular jobs without replacing unrelated launchd overrides. `native-cellular=1` on an S24 Ultra in iKernel Takeover has not been phone-booted yet ([#489](https://github.com/akshaynexus/OneiOS/issues/489)); a default change there needs the A/B boot rule.
+- The Rust iKernel modem bridge runs only in Takeover. A matched S25 Ultra (SM-S938, pa3q, SM8750) enables it by default.
+  The [S24 Ultra still requires opt-in](#s24-ultra-packet-data-in-ikernel)
+  ([#489](https://github.com/akshaynexus/OneiOS/issues/489)). Guest refresh and upgrades reconcile
+  the three cellular jobs without replacing unrelated launchd overrides.
   Both `native-cellular` and `s26-cellular` are exposed in the Switches catalog (`Cellular` group, `line: false`) so
   users can opt in from the OneOS Switches UI (`native-cellular=1` on S24 Ultra / S25 Ultra / S26, or
   `s26-cellular=1` on Galaxy S26 Ultra SM-S948B) and then re-run `sync-v54` / `prepare-v54` so `CommCenter` and
@@ -718,6 +721,26 @@ Boot 38 live check returned `guest_qmux=bidirectional` and `add_esim=blocked`.
 This run did not test carrier registration, calls, data or satellite messages.
 No profile was changed.
 
+### S24 Ultra packet data in iKernel
+
+With iOS stopped and the updated runtime staged, run
+`oneios-tool phone conf set native-cellular=1` followed by `oneios-tool phone ikernel prepare-v54`.
+Use iKernel Takeover and leave `wifi=auto`. To turn the modem bridge off, set
+`native-cellular=0` and repeat preparation. The S24 Ultra default stays off.
+
+The [host packet data fallback](#native-packet-data-on-s25-ultra-and-s26-ultra)
+requires the `galaxy-s24-ultra` profile and live Android properties matching
+`SM-S928*`, `e3q` and `SM8650` together. A forced profile, saved properties or
+`ONEIOS_IKERNEL_BASEBAND=1` alone cannot enable it. The worker waits for a verified
+SIM mapping before starting a data call. The [earlier SM-S928B boot](#native-preboot-across-ios-27-updates)
+passed modem health with both slots empty. The S24 Ultra packet data change is
+host-tested only, **not booted**.
+
+With an active SIM and Wi-Fi off, check for `pdn: PDN up on rmnet_data7`,
+`published primary=cellular nameservers=` with a nonzero count and a fresh
+Safari page load. After return, check for `pdn: host bearer released` and
+verify mobile data in One UI on the same SIM.
+
 ### Native packet data on S25 Ultra and S26 Ultra
 
 [PR #334](https://github.com/akshaynexus/OneiOS/pull/334) adds a host fallback
@@ -729,8 +752,9 @@ cellular data in Settings.
 The fallback requires iKernel Takeover, an enabled native modem bridge and a
 matching physical phone and profile. The named matches are SM-S938 / pa3q / SM8750
 for S25 Ultra and SM-S948B / m3q / SM8850 for S26 Ultra. On S26 Ultra, set
-`s26-cellular=1`; explicit `native-cellular=0` wins. SM-S918B / dm3q / SM8550
-(S23 Ultra) also matches, but only with `native-cellular=1` in the session's settings. Simulation, hosted XNU,
+`s26-cellular=1`. Explicit `native-cellular=0` wins. Both SM-S918B / dm3q / SM8550
+(S23 Ultra) and the [S24 Ultra](#s24-ultra-packet-data-in-ikernel) require
+`native-cellular=1` in the session settings. Simulation, hosted XNU,
 `wifi=cell`, other profiles and disabled native cellular leave the fallback
 off. `ONEIOS_S25_PDN=0` disables it without disabling the modem bridge.
 An environment override cannot opt another phone in. The host PDN path has

@@ -1552,6 +1552,13 @@ fn wifi_ipv6_is_routable(ifaces: &NetInterfaces) -> bool {
     probe_wifi_ipv6_source(GLOBAL_PROBE, &ifaces.wifi_unicast).is_some()
 }
 
+/// COPY_INTERFACE only needs en0. Read the MTU and route from one snapshot so
+/// a link change cannot pair the previous route with a new interface's MTU.
+pub fn necp_wifi_details() -> (u32, bool) {
+    let ifaces = net_interfaces();
+    (ifaces.wifi.mtu, wifi_ipv6_is_routable(&ifaces))
+}
+
 pub fn net_necp_interfaces() -> NecpRoutes {
     let ifaces = net_interfaces();
     let (tunnel_families, tunnel_route_generation, tunnel_ipv4) = crate::bsd_net::utun::necp_routes();

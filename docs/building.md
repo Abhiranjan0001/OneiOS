@@ -3459,6 +3459,12 @@ oneios-tool image apfs-check out/image/20F66/os.img [PATH] [-v]       # every co
 oneios-tool image udif-raw IN.dmg OUT [--sha256 HEX]               # a UDIF .dmg's Apple_APFS partition as raw APFS (iOS 16's OS image)
 ```
 
+`oneios-tool ioslog appleid ioslog.txt xnuhost.log` also reports Music
+subscription errors from `itunescloudd` and Music. Read the time and process
+alongside the account sign-in steps. Brackets group multiple underlying errors
+from one entry. The JSON report includes the group boundary and fixed context
+labels. See [the S24 Ultra example](userland.md#apple-music-subscription-lookup-on-the-s24-ultra).
+
 `ioslog health` gives the numbers that tell lag and heat apart, the same way for every session (the owner's request,
 2026-11-15): HangTracer's `Hang detected: N s` per process (count, total seconds, the longest, how many over 1 s),
 watchdog kills, XPC timeouts per client and service, the kernel's jetsam kills, crashes (the kernel's corpse lines),

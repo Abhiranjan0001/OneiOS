@@ -4460,17 +4460,6 @@ failure, nothing opened the speaker again (xnuhost sends its native START once).
   N, N in all)` at most every 10 s and once when packets are taken again. `audio link ended: ... rejected` is
   unchanged.
 - The microphone's linger (`ONEIOS_AUDIO_MIC_LINGER_S`) and its own open thread are unchanged.
-- **Voice Memos instant-stop (`CaptureSessionRecorderError Code=5`, 2026-12-30):** V54AP DeviceTrees carry
-  `/product/supports-spatial-audio-capture`, making MobileGestalt answer `DeviceSupportsSpatialAudioCapture = YES`,
-  while `oneios-fwprep` disables `cinematicAudioCaptureSupported` in `V54/AVCaptureSession.plist` (because
-  `/dev/idroid-mic-pcm` is a single 48 kHz input duplicated to stereo and the 4-mic BNNS Audio Remix graph crashes
-  `cameracaptured`). That mismatch made Voice Memos pick `CaptureSessionRecorder` and fail immediately when
-  `-[AVCaptureDeviceInput isMultichannelAudioModeSupported:FirstOrderAmbisonics]` returned `NO`. `runtime/ikernel/src/iokit.rs`
-  `sanitize_audio_capture()` strips `/product/supports-spatial-audio-capture` at registry load and invalidates
-  `com.apple.MobileGestalt.plist` (does not affect Spatial Audio or Dolby Atmos playback). Host test:
-  `sanitize_audio_capture_strips_spatial_capture_from_product_only`. Note: phone retest on Galaxy S24 Ultra (SM-S928B,
-  iOS 27.3 `24C69`, 2026-12-30) confirmed `VoiceMemos` still enters `CaptureSessionRecorder` and throws `Code=5` on
-  `iPhone18,2` (`isMultichannelAudioModeSupported:2` returns `NO`), so a follow-up fix is still needed.
 
 **Tested (host):** `cargo test --locked -p onebridges --lib audio::` (the new
 `a_blocked_speaker_open_keeps_the_loop_reading_and_retries_once_the_services_appear`,
@@ -4480,6 +4469,31 @@ and `cargo test --locked -p xnuhost --lib audio`. **Phone proof (not booted; sta
 `bin/xnuhost`):** on an affected takeover host, the `audio services:` line; with services missing, `waiting for the
 audio services` then `opening again` and `speaker open:` once they appear; `audio link ended` with few or no
 rejected frames. On the S24 Ultra the speaker's lines should be unchanged (its open returns within 500 ms).
+
+### iKernel Voice Memos stops immediately on 24C69
+
+On the Galaxy S24 Ultra (SM-S928B, 2026-12-30), Voice Memos still reported
+`CaptureSessionRecorderError Code=5` less than a second after the recording UI started.
+The V54 `DigitalMic` input duplicates one 48 kHz channel to stereo. It cannot provide
+the four microphones required for first-order ambisonics. Firmware preparation disables
+`cinematicAudioCaptureSupported` in `V54/AVCaptureSession.plist` to keep that audio
+graph from crashing `cameracaptured`. Removing `/product/supports-spatial-audio-capture`
+and invalidating the MobileGestalt cache alone left Voice Memos selecting spatial capture.
+
+For `/Applications/VoiceMemos.app/VoiceMemos` on `iPhone18,2` build `24C69` only, the
+[iKernel loader](../runtime/ikernel/src/loader.rs) makes both calls to
+`_RCSpatialAudioCaptureIsAvailable` report false so the app can use standard capture.
+It checks the SHA-256 of both five-instruction sequences at the preference and session
+setup calls (`0x8918c` and `0x89b58`) before changing either call in the private mapping.
+The installed executable, other apps and spatial playback stay unchanged.
+
+**Host-tested, not booted.** `runtime/ikernel/test-host.sh --bin ikernel -- voice_memos_spatial_capture sanitize_audio_capture`
+checks the app, model and build. It verifies that only the two calls change and that
+truncated, modified or already patched sequences stay untouched.
+The same tests passed with `ONEIOS_TEST_VOICEMEMOS_24C69` set to a local copy of the stock executable.
+Stage the updated `bin/ikernel` and look for `ikernel: audio: VoiceMemos spatial capture unavailable (24C69)`,
+`ikernel: mic: iOS started recording` and a positive `frames to iOS` count. Verify that a short
+memo saves and plays back audibly without `CaptureSessionRecorderError Code=5`.
 
 ### Missing, unknown
 
@@ -6906,7 +6920,9 @@ rules, addresses and link settings. The contributor reported Safari over cellula
 on an earlier S25 Ultra build; the revised cleanup and Android connectivity after
 return still need an S25 Ultra test. On S26 Ultra with iOS 27.3, the host bearer
 and DNS publication were observed across Wi-Fi transitions; Safari page loads,
-calls and SMS remain unverified. The S24 Ultra keeps its existing modem path.
+calls and SMS remain unverified. On the S24 Ultra (SM-S928* / e3q / SM8650),
+iKernel enables [the packet-data fallback](cellular.md#s24-ultra-packet-data-in-ikernel)
+only with `native-cellular=1`. The S24 Ultra change has passed host tests only.
 
 ### S26 Ultra baseband experiment
 

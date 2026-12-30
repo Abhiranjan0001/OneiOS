@@ -7299,12 +7299,34 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
 // User clients: services that accept io_connect_method without doing anything need a
 // class name here; the rest answer kIOReturnUnsupported.
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
+static g_aks_ref_key_fail_logs: AtomicU32 = AtomicU32::new(0);
+
+/// A selector 43 failure (bounded to avoid a noisy loop); successful calls log nothing.
+fn log_aks_ref_key_failure(result: i32, inband_len: usize, reply_len: usize, out_cap: usize) {
+    const MAX_LOGS: u32 = 8;
+    let n = g_aks_ref_key_fail_logs.fetch_add(1, Ordering::Relaxed);
+    if n < MAX_LOGS {
+        logf!(
+            "ikernel: AppleKeyStore selector %u failed: result=%#x in=%zu reply=%zu out=%zu",
+            kAksRefKeyOperation as c_uint,
+            result as c_uint,
+            inband_len,
+            reply_len,
+            out_cap
+        );
+    } else if n == MAX_LOGS {
+        logf!("ikernel: AppleKeyStore selector %u: further failure logs suppressed", kAksRefKeyOperation as c_uint);
+    }
+}
+
 /// Selector dispatch for AppleKeyStore (native iKernel, no SEP): returns (inband bytes, scalar outputs).
+/// `out_cap` is the reply capacity: the OOL output descriptor size when one was given
+/// (`structureOutputDescriptor`), else the inline structure output size.
 fn aks_selector(
     selector: u32,
     scalars: &[u64],
     inband: &[u8],
-    inband_out: usize,
+    out_cap: usize,
     scalar_out: usize,
 ) -> Result<(Vec<u8>, Vec<u64>, u64), i32> {
     use crate::aks_soft;
@@ -7323,7 +7345,9 @@ fn aks_selector(
             if scalars.len() > 1 || scalar_out != 0 || !inband.is_empty() {
                 return Err(kIOReturnBadArgument);
             }
-            if scalars.first().is_some_and(|&h| h != 0) {
+            // Hosted OneiOSKeyStore answers device state for handle 0, -1..-3 and -6
+            // (systemKeychain); per-user not-found stays off. Positive bag ids are not here.
+            if scalars.first().is_some_and(|&h| h != 0 && (h as i64) > 0) {
                 return Err(kIOReturnNotFound);
             }
             let state = guest_device_state(GUEST_LOCK_STATE)?;
@@ -7337,7 +7361,7 @@ fn aks_selector(
                 return Err(kIOReturnBadArgument);
             }
             let wrapped = aks_soft::wrap_key(&aks_soft::class_key(cls), key).ok_or(kIOReturnError)?;
-            if inband_out < wrapped.len() {
+            if out_cap < wrapped.len() {
                 return Err(kIOReturnNoSpace);
             }
             if scalar_out >= 1 {
@@ -7350,13 +7374,13 @@ fn aks_selector(
             let cls = scalars.get(1).copied().unwrap_or(0) as u32;
             if inband.len() > 8 && u32::from_le_bytes(inband[0..4].try_into().unwrap()) == kWrappedKeyMagic {
                 let env_cls = u32::from_le_bytes(inband[4..8].try_into().unwrap());
-                if env_cls != cls || inband_out < inband.len() - 8 {
+                if env_cls != cls || out_cap < inband.len() - 8 {
                     return Err(kIOReturnBadArgument);
                 }
                 return Ok((inband[8..].to_vec(), oscal, 0));
             }
             let key = aks_soft::unwrap_key(&aks_soft::class_key(cls), inband).ok_or(kIOReturnError)?;
-            if inband_out < key.len() {
+            if out_cap < key.len() {
                 return Err(kIOReturnNoSpace);
             }
             Ok((key, oscal, 0))
@@ -7370,7 +7394,7 @@ fn aks_selector(
                 return Err(kIOReturnNotFound);
             }
             let uuid = aks_soft::system_bag_uuid();
-            if inband_out < 16 {
+            if out_cap < 16 {
                 return Err(kIOReturnNoSpace);
             }
             Ok((uuid.to_vec(), oscal, 0))
@@ -7381,7 +7405,7 @@ fn aks_selector(
                 return Err(kIOReturnBadArgument);
             }
             let cfg = aks_soft::encode_config();
-            if inband_out < cfg.len() {
+            if out_cap < cfg.len() {
                 return Err(kIOReturnNoSpace);
             }
             Ok((cfg, oscal, 0))
@@ -7396,10 +7420,18 @@ fn aks_selector(
         43 if identity::phone() => {
             // aks_ref_key_*: scalar_in {bag}, DER request in, DER reply out, or an error code.
             if scalars.len() != 1 || scalar_out != 0 || inband.is_empty() {
+                log_aks_ref_key_failure(kIOReturnBadArgument, inband.len(), 0, out_cap);
                 return Err(kIOReturnBadArgument);
             }
-            let reply = aks_soft::ref_key_method(inband)?;
-            if inband_out < reply.len() {
+            let reply = match aks_soft::ref_key_method(inband) {
+                Ok(reply) => reply,
+                Err(err) => {
+                    log_aks_ref_key_failure(err, inband.len(), 0, out_cap);
+                    return Err(err);
+                }
+            };
+            if out_cap < reply.len() {
+                log_aks_ref_key_failure(kIOReturnNoSpace, inband.len(), reply.len(), out_cap);
                 return Err(kIOReturnNoSpace);
             }
             Ok((reply, oscal, 0))
@@ -9388,7 +9420,11 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 // lock state 4 (unlocked since boot), device state DER (17/35), RFC 5649 per-class wrap (10/11),
                 // v8 bag UUID (23), configuration DER (31), generation (40), symmetric ref keys (43), remote peer
                 // NotReady (57) and the handshake/bookkeeping selectors. No keybag and no SEP.
-                let result = aks_selector(selector, &scalars, &inband, inband_out as usize, scalar_out as usize);
+                // libaks passes structureOutputDescriptor (the MIG OOL output): its capacity, not
+                // the zero inline count, sizes the reply.
+                let aks_out_cap =
+                    if ool_out != 0 { ool_out.min(usize::MAX as u64) as usize } else { inband_out as usize };
+                let result = aks_selector(selector, &scalars, &inband, aks_out_cap, scalar_out as usize);
                 match result {
                     Err(err) => {
                         out.ret = err;
@@ -10977,6 +11013,12 @@ mod tests {
             assert_eq!(aks_query(&build_method_req(selector, &[], &[], size, 0)).payload, state.payload);
             assert_eq!(aks_query(&build_method_req(selector, &[], &[], size - 1, 0)).ret, kIOReturnNoSpace);
             assert_eq!(aks_query(&build_method_req(selector, &[1], &[], size, 0)).ret, kIOReturnNotFound);
+            // Session/device/systemKeychain handles all read the same unlocked device state.
+            for handle in [-1i64, -3, -6, -501] {
+                let r = aks_query(&build_method_req(selector, &[handle as u64], &[], size, 0));
+                assert_eq!(r.ret, 0);
+                assert_eq!(r.payload, state.payload);
+            }
             assert_eq!(aks_query(&build_method_req(selector, &[0, 0], &[], size, 0)).ret, kIOReturnBadArgument);
             assert_eq!(aks_query(&build_method_req(selector, &[], &[], size, 1)).ret, kIOReturnBadArgument);
             let mut indirect = build_method_req(selector, &[0], &[], 0, 0);
@@ -10990,6 +11032,26 @@ mod tests {
         let denied = aks_query(&build_method_req(kAksRefKeyOperation, &[0], &unknown_op, 64, 0));
         assert_eq!(denied.ret, kIOReturnUnsupported);
         assert!(denied.payload.is_empty());
+
+        // AppleKeyStore replies written through an OOL output descriptor use the descriptor's
+        // capacity even when the inline structureOutputSize is 0, as libaks's calls do.
+        let aks_page = vm::test_guest_page();
+        let ool_req = |selector: u32, inband: &[u8], ool_out: u64| {
+            let mut b = build_method_req(selector, &[0], inband, 0, 0);
+            let n = b.len();
+            b[n - 16..n - 8].copy_from_slice(&aks_page.to_ne_bytes());
+            b[n - 8..].copy_from_slice(&ool_out.to_ne_bytes());
+            aks_query(&b)
+        };
+        let ool = ool_req(31, &[], 8192);
+        assert_eq!(ool.ret, 0);
+        let ool_written = u64::from_ne_bytes(ool.payload[ool.payload.len() - 8..].try_into().unwrap());
+        assert_eq!(ool_written, crate::aks_soft::encode_config().len() as u64);
+        let mut der = vec![0u8; ool_written as usize];
+        assert!(crate::bsd_sysctl::copy_in(der.as_mut_ptr().cast(), aks_page, der.len()));
+        assert_eq!(der[0], 0x31);
+        assert_eq!(ool_req(31, &[], 8).ret, kIOReturnNoSpace);
+        assert_eq!(ool_req(23, &[], 0).ret, kIOReturnNoSpace); // no OOL capacity and no inline room
 
         // AppleKeyStore wrap (10) & unwrap (11): RFC 5649 under the per-class key (24 bytes for this 16-byte key).
         let key = b"0123456789abcdef";

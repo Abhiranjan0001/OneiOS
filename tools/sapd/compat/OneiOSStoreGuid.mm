@@ -10,6 +10,7 @@
 #import <os/lock.h>
 #import <os/log.h>
 
+#import "OneiOSCompatLogic.h"
 #import "OneiOSSignInCompat.h"
 
 namespace {
@@ -29,7 +30,10 @@ NSString *store_guid() {
   os_unfair_lock_unlock(&lock);
   if (!ask) return guid;
 
-  guid = oneios_signin_machine()[@"store_guid"];
+  id candidate = oneios_signin_machine()[@"store_guid"];
+  guid = [candidate isKindOfClass:NSString.class] && oneios_store_guid_is_valid_c(static_cast<NSString *>(candidate).UTF8String)
+             ? static_cast<NSString *>(candidate)
+             : nil;
   if (!guid) return nil;
   os_log(OS_LOG_DEFAULT, "OneiOSStoreGuid: the store GUID is the provisioned machine's");
   os_unfair_lock_lock(&lock);
@@ -73,11 +77,17 @@ BOOL oneios_store_guid_activate(NSError **error) {
     }
   }
   // iTunesCloud (itunescloudd / Music) reads the store GUID from ICDeviceInfo rather than AMSDevice.
+  // Support both the instance selector and a class-method variant; only install once.
   Class icDevice = objc_getClass("ICDeviceInfo");
   if (icDevice) {
     ok &= oneios_signin_replace_method(icDevice, "deviceGUID", "@", kNoArgs, 2,
                                        reinterpret_cast<IMP>(hook_ic_device_guid), &g_orig_ic_guid, &g_h_ic_guid,
                                        @"-[ICDeviceInfo deviceGUID]", error);
+    if (!g_h_ic_guid) {
+      ok &= oneios_signin_replace_method(object_getClass(icDevice), "deviceGUID", "@", kNoArgs, 2,
+                                         reinterpret_cast<IMP>(hook_ic_device_guid), &g_orig_ic_guid, &g_h_ic_guid,
+                                         @"+[ICDeviceInfo deviceGUID]", error);
+    }
   }
   return ok;
 }

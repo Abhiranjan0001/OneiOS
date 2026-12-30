@@ -74,6 +74,57 @@ fn errors_keep_their_whole_chain_and_meaning() {
 }
 
 #[test]
+fn music_subscription_errors_keep_the_wrapper_and_group_related_failures() {
+    let log = "\
+2026-12-30 03:01:20.610127Z itunescloudd[170] Error [test:cloud] Failed to load subscription status for private-example Error Domain=ICError Code=-7403 NSUnderlyingError={Error Domain=AMSErrorDomain Code=100 NSMultipleUnderlyingErrorsKey=(
+    Error Domain=AMSErrorDomain Code=2 Password reuse not available for account,
+    Error Domain=AMSErrorDomain Code=0)}
+2026-12-30 03:01:21.000000Z Music[201] Error [test:cloud] expired token Error Domain=ICError Code=-7402
+2026-12-30 03:01:22.000000Z unrelated[202] Error [test:cloud] Error Domain=ICError Code=-7402
+";
+    let mut scan = Scan::new();
+    crate::health::each_text_entry(log.as_bytes(), |t, p, m, r| scan.add(Some(t), p, m, r)).unwrap();
+    let json = scan.json(&[]);
+    assert!(json["stopped"].is_null());
+    assert_eq!(json["chain_entries"], 2);
+    let errors = json["errors"].as_array().unwrap();
+    let sub = errors.iter().find(|e| e["processes"]["itunescloudd"] == 1).unwrap();
+    assert_eq!(sub["key"], "ICError -7403 < AMSErrorDomain 100 < [AMSErrorDomain 2, AMSErrorDomain 0]");
+    assert_eq!(sub["related_from"], 2);
+    assert_eq!(sub["context"], json!(["Music subscription status", "account state does not support password reuse"]));
+    assert_eq!(sub["chain"][1]["meaning"], "Media Services authentication failed");
+    assert!(errors.iter().any(|e| e["context"] == json!(["expired token"]) && e["count"] == 1));
+    let text = scan.text("test", false);
+    assert!(text.contains("Media Services authentication failed"));
+    assert!(text.contains("account state does not support password reuse"));
+    assert!(!scan.text("test", true).contains("private-example"));
+    assert!(!json.to_string().contains("private-example"));
+    assert!(!json.to_string().contains("GUID"));
+}
+
+#[test]
+fn music_route_errors_do_not_change_the_account_sign_in_stage() {
+    let mut scan = Scan::new();
+    let network = "Error Domain=NSURLErrorDomain Code=-1009";
+    scan.add(None, "Music", network, network);
+    scan.add(
+        None,
+        "itunescloudd",
+        &format!("ICMusicSubscriptionStatusRequest Error Domain=ICError Code=-7100 {network}"),
+        "",
+    );
+    scan.add(None, "amsaccountsd", "Error Domain=AMSErrorDomain Code=2", "");
+    let json = scan.json(&[]);
+    assert_eq!(step(&json, "network")["state"], "not seen");
+    assert!(json["stopped"].is_null());
+    assert_eq!(json["chain_entries"], 2);
+    let text = scan.text("test", false);
+    assert!(text.contains("ICError -7100 < NSURLErrorDomain -1009: no internet connection"));
+    assert!(!text.contains("password reuse"));
+    assert!(!text.contains("GUID"));
+}
+
+#[test]
 fn examples_have_no_account_name() {
     let s = scan();
     let json = s.json(&["test".to_string()]);
