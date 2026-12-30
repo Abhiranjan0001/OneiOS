@@ -256,6 +256,21 @@ fn native_switch_build(status: &[String]) -> Result<&str> {
     }
 }
 
+/// Show the installed script's full check, including diagnostics omitted from the manager's status.
+pub fn preflight(adb: &Adb) -> Result<()> {
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    let result = adb.root(&format!(
+        "ONEIOS_APP=1 ONEIOS_ACK_EXPERIMENTAL=1 ONEIOS_CHECK_QUICK=0 /system/bin/sh {STAGE}/oneios_switch.sh --check 2>&1\n"
+    ))?;
+    print!("{}", result.out);
+    eprint!("{}", result.err);
+    if !result.ok() || !result.out.lines().any(|line| line.trim() == "PREFLIGHT OK") {
+        bail!("full switch preflight did not confirm readiness");
+    }
+    Ok(())
+}
+
 /// Start a session as the app does: the root script's preflight, then the switch, detached.
 pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
     adb.need_root()?;

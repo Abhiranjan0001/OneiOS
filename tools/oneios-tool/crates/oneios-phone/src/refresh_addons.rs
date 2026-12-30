@@ -52,7 +52,7 @@ engines=sapd-home/fp-engines
 if [ -d "sapd-kit/$engines" ] && [ ! -L "sapd-kit/$engines" ]; then
     [ "$(realpath "sapd-kit/$engines")" = "$stage/sapd-kit/$engines" ] || exit 1
     mkdir -p "$kit/$engines"
-    for f in AOSKit_x86_64 AOSKit_x86_64.zlib AppleAccount_26A434; do
+    for f in AOSKit_x86_64 AOSKit_x86_64.zlib AppleAccount_26A434 fairplayd_26A434 FairPlayIOKit_26A434; do
         src="sapd-kit/$engines/$f"
         if [ -f "$src" ] && [ ! -L "$src" ]; then
             cp "$src" "$kit/$engines/$f"

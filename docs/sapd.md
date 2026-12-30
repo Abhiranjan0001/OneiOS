@@ -25,18 +25,20 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    `127.0.0.1:6968`) alongside all four Apple ID / FairPlay compat shims.
    `oneios-tool sapd kit-fetch` also extracts and SHA-256 verifies Apple's `AOSKit_x86_64` NAC whitebox slice
    from the same `OSXUpd10.9.pkg` into `sapd-home/fp-engines/AOSKit_x86_64` for iCloud qualification (`/nac/sign`),
-   and `oneios-tool sapd native --runtime` stages it alongside CoreFP. The runtime can supply missing
-   compatibility libraries and start `oneios-anisetted` even before a kit is installed, unless disabled.
-   `oneios-tool image patches` flags a stale `sapd-kit` lacking `oneios-anisetted`
-   then the arm64 `AppleAccount_26A434` beside it (as `sapd nac-fetch` does, about 55 MB of ranged reads). sapd
-   prefers the second one; when it cannot be fetched the command says so and keeps the kit with AOSKit alone.
-   and `oneios-tool sapd native --runtime` stages it alongside CoreFP. If an existing phone's staged `sapd-kit` or
+   then the arm64 `AppleAccount_26A434` beside it (as `sapd nac-fetch` does, about 55 MB of ranged reads) and the
+   paired macOS 27.0.1 (`26A434`) `fairplayd_26A434` + `FairPlayIOKit_26A434` binaries (as `sapd fairplay-fetch`
+   does) into `sapd-home/fp-engines/`. sapd prefers `AppleAccount_26A434` for NAC and boots the paired FairPlay
+   Unicorn runtime in the background when both FairPlay files are staged; when optional assets cannot be fetched
+   the command warns and keeps the kit usable.
+   `oneios-tool sapd native --runtime` stages all verified `fp-engines` slices alongside CoreFP (up to 32 MiB per
+   asset) and prefers `/data/sapd-kit` over an older image add-on or overlay whenever the kit supplies
+   `oneios-anisetted`, `oneios-fairplayd`, NAC slices, or the paired FairPlay assets that the image lacks.
+   The runtime can supply missing compatibility libraries and start `oneios-anisetted` even before a kit is
+   installed, unless disabled. If an existing phone's staged `sapd-kit` or
    image add-on predates `oneios-anisetted` (or has no `sapd-kit` yet, unless explicitly disabled),
    `oneios-tool sapd native --runtime` automatically extracts and verifies `oneios-anisetted`,
    `oneios-fairplayd` and compat shims from the staged runtime's `gpuaddon` so Apple ID works on the
-   first boot after a runtime update without rebuilding the image, and prefers `/data/sapd-kit` over an
-   older image add-on or overlay whenever the kit supplies `oneios-anisetted`, `oneios-fairplayd` or
-   NAC slices (`AOSKit_x86_64` / `AppleAccount_26A434`) that the image lacks. `oneios-tool image patches`
+   first boot after a runtime update without rebuilding the image. `oneios-tool image patches`
    flags any stale `sapd-kit`, `image/kernel.kc.gpuaddon` or `image/overlay/userland/sapd` lacking
    `oneios-anisetted`, `oneios-fairplayd` or a NAC slice as `missing` so the OneOS app automatically
    refreshes it via `sapd-kit <dir> replace` (and recognizes `sapd-kit` once staged).
@@ -410,8 +412,46 @@ committed, CLAUDE.md). OneiOS implements both halves natively:
   assets are absent). `/health` reports the active SAP flavor in `"sap":{"flavor":"macos"|"android"}`.
   Host-tested offline only; phone-boot validation pending.
 
+- **Paired macOS FairPlay runtime (`tools/sapd/corefp/nac_arm64.{h,cpp}`, `src/fairplay_rt.rs`, `fairplay_fetch.rs`):**
+  runs the pinned macOS 27.0.1 (`26A434`) `FairPlayIOKit` kext (`0x700000000510`, kernel base `0xfffffe0007004000`,
+  with `DYLD_CHAINED_PTR_64_KERNEL_CACHE` relocation, selectors 21/22/23 (`_UeFdbi`, `_V2F1SYee`, `_QIWEiU`), and
+  software `IOAESAccelerator` AES-128-CBC including slots `0x899..0x89c`) paired with `fairplayd` (`0x600000000000`,
+  paused at `CFRunLoopRun`) under Unicorn ARM64 (design adapted from `londek/ipadecrypt` /
+  `brunostjohn/ios-on-switch-lmao`'s `ModernADI`).
+  `oneios-tool sapd fairplay-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]` extracts and verifies
+  `fairplayd_26A434` (`17,389,744` B, SHA-256 `1e58d37e…`) from the IPSW SystemOS APFS volume and exports
+  `FairPlayIOKit_26A434` from `kernelcache.release.mac13j` (`IM4P` -> LZFSE -> `MH_FILESET` -> standalone Mach-O
+  with resolved kernel symbols).
+  When both files are staged in `fp-engines/`, `sapd` boots the pair in the background, reports its state under
+  `"fairplay"` in `GET /health` and `GET /fairplay/readyz`, and serves:
+  - `POST /fairplay/mach`: accepts raw Mach messages or `"FPME"` complex OOL envelopes, rewriting non-session
+    `msgh_local_port` to Unicorn bootstrap port `1` so primary `172B id=1202` and session MIG (`1200..1204`) calls
+    dispatch cleanly.
+  - `POST /fairplay/xpc`: accepts `"FPXE"` XPC dictionaries from `com.apple.fairplayd.xpc`, forwards synthetic
+    caller metadata (`__oneios_fp_client`, `__oneios_fp_pid`, `__oneios_fp_euid`, and `__oneios_fp_ent_mask` for
+    `com.apple.private.fpsd.client`, `FairPlay-CoreML-Client`, and `FairPlay-Classic-Client`) into the guest
+    `SecTask` entitlement shim (returning a `CFNumber` client ID with 64-bit `CFNumberGetValue` support and
+    truthful boolean entitlements), bridges outbound client `_xpc_connection_send_message_with_reply_sync` calls on
+    Apple targets (using `-fblocks` in `tools/sapd/build.rs` and the ADI/FairPlay client entitlements in
+    `tools/sapd/sapd-ent.plist`, guarding against `com.apple.fairplayd.xpc` self-recursion), provides CF
+    boolean/Mach-O `__cfstring`, `IORegistryEntry*` (`IOMACAddress`, `IOBuiltin`, platform serial/UUID, `board-id`,
+    `unique-chip-id`, `model`), obfuscated MobileGestalt (`MGCopyAnswer`), `FPDI` dictionary/array, and iOS
+    FairPlay VFS/stat shims (including `/var/db/fpsd/SC Info` and `.sids`), and records compact per-RPC shim traces
+    (`oneios_fairplay_rt_last_trace`).
+  - `POST /fairplay/iokit`: IOKit selector dispatch plus optional selector-26 indirect buffer.
+  **Validation:** host-tested with live `26A434` IPSW extraction (`fairplay-fetch`) and `tools/sapd` `cargo test`
+  (63/63 passing against `out/fp-26a434`, including `"FPME"` MIG dispatch and `"FPXE"` XPC client-ID forwarding).
+  On the Galaxy S24 Ultra (`SM-S928B`, iKernel iOS 27.3 `24C69`), selectors 21–23, primary bootstrap port `1`
+  rewriting (`fairplay-mach` 100% `rc=0`), the `"FPXE"` `com.apple.fairplayd.xpc` bridge, caller `fairplay-client`
+  + boolean entitlement-mask forwarding, and outbound XPC client forwarding to `com.apple.adid` are phone-verified
+  (`Music` clears `ICError -7500`, `ICError -7501` / `ICFairPlayError -42003`, and `SonicKit.FairPlay.Error Code=10`,
+  reaches `SC Info.sidb/.sidn/.sids/.sido` lookups + `xpc_sync(com.apple.adid:data)->data` + `AVContentKeySession`
+  creation; remaining playback blockers are `ICFairPlayError -42018` on missing `SC Info` keybag / `adid` reply
+  handling and `lskdP7d` exiting with `exit(92)`).
+
 ```sh
-oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]  # extract & verify AppleAccount_26A434
+oneios-tool sapd nac-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]       # extract & verify AppleAccount_26A434
+oneios-tool sapd fairplay-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]  # extract & verify fairplayd + FairPlayIOKit
 sapd nac-image status [--state-dir DIR]   # is the arm64 AppleAccount available (cache or staged)? + the pins
 sapd nac-image fetch  [--state-dir DIR]   # cache -> staged -> oneios-tool sapd nac-fetch; verify
 ```
@@ -555,24 +595,33 @@ union-mounts them at `/System/Library/Extensions/` (where Apple's Sandbox and Sy
     flows). Because `24B156` `fairplayd.H2` returns from `main()` via `retab` into dyld -> `libSystem`'s `exit()`
     (bypassing `__DATA,__interpose` on `exit`/`_exit`, as proved in S24 Ultra boot12), the constructor arms an
     **`atexit()` handler + `__attribute__((destructor))`** alongside `__DATA,__interpose` on `bootstrap_check_in`,
-    `exit`, and `_exit`. If real `fairplayd.H2` exits prematurely within 15 s of startup, the fallback catches the
-    early exit, verifies any recorded Mach ports still hold a live `MACH_PORT_TYPE_RECEIVE` right (re-checking in
-    otherwise), and enters fast-fail MIG so Music / App Store / Weather never hang.
+    `exit`, and `_exit`. If real `fairplayd.H2` exits prematurely within 15 s of startup, the fallback
+    catches the exit (clean or not) and enters fast-fail MGI so Music / App Store / Weather never
+    hang: the 24C69 on-demand instances return from `main()` in 0-22 ms (launchd pushes the respawn
+    out by 10 seconds), and the instant `KERN_FAILURE` is also what lets the Apple ID shim's dt:1
+    fallback recover — without it the requests racing the exit are lost with no failure signal and
+    every Apple-auth flow stalls at loading.
     (`ONEIOS_FP_WATCH_ONLY=1` disables even the exit fallback; `ONEIOS_FP_FORCE_STUB=1` forces stub mode.)
-  - **Fast-fail MIG responder (automatic on older kernels without `com_apple_driver_FairPlayIOKit` /
-    `AvpFairPlayDriver`):** checks in to `com.apple.fairplayd` and `com.apple.fairplayd.versioned` on direct
-    per-port `mach_msg` worker threads (avoiding Protobox's Mach trap 20 denial), replies `KERN_FAILURE` while
-    calling `mach_msg_destroy()` to free complex OOL VM descriptors/vouchers on MIG `1200`/`1202` (preventing
-    per-RPC VM leaks), and rejects peers on `com.apple.fairplayd.xpc`. Static inspection of `24B156`
-    `fairplayd.H2` confirms its `com.apple.fairplayd.versioned` MIG subsystem defines only four routines
-    (`1200`–`1203`), where `1200` (`send=64`, complex 1 OOL -> `reply=212`, 2 descriptors) and `1202` (`send=84`,
-    complex 1 OOL -> complex OOL reply) are multiplexed FairPlay-obfuscated OOL RPCs; when stub fallback is
-    active, they stay honestly refused with `KERN_FAILURE`.
+  - **Sapd-backed MIG + XPC bridge + fast-fail fallback (automatic when `fairplayd.H2` exits prematurely or on
+    kernels without a working driver):** checks in to `com.apple.fairplayd` and `com.apple.fairplayd.versioned` on
+    direct per-port `mach_msg` worker threads (avoiding Protobox's Mach trap 20 denial). For each MIG request
+    (including complex OOL descriptors on `1200`/`1202`), it serializes an `"FPME"` envelope to `sapd`'s
+    `POST http://127.0.0.1:8099/fairplay/mach` and returns the emulated macOS `fairplayd` reply (including complex
+    OOL reply descriptors) to the caller. For `com.apple.fairplayd.xpc`, it runs an XPC Mach service listener that
+    extracts the caller's `audit_token_t` (`pid`, `euid`), `fairplay-client` entitlement (`CFNumber` or
+    `CFString`), and boolean FairPlay client entitlements (`com.apple.private.fpsd.client`,
+    `FairPlay-CoreML-Client`, `FairPlay-Classic-Client` via `SecTaskCopyValueForEntitlement`), serializes the
+    request dictionary plus synthetic caller metadata (`__oneios_fp_*`) into an `"FPXE"` envelope to
+    `POST http://127.0.0.1:8099/fairplay/xpc`, and deserializes the `"FPXE"` reply back into an `xpc_object_t`. If `sapd` is unavailable, warming up, returns non-200, or
+    `ONEIOS_FP_FORCE_FASTFAIL=1` is set (rollback switch), it falls back immediately to replying `KERN_FAILURE`
+    while calling `mach_msg_destroy()` to free complex OOL VM descriptors/vouchers (preventing per-RPC VM leaks),
+    and cancels peers on `com.apple.fairplayd.xpc`.
 
 The companion is also the kernel relay's handler (2026-12-10): it opens the FairPlay service with the type
-`0x4f4e45` and services `OneiOSFairPlayRelayUserClient` (0 register, 1 next, 2 answer), so every call the
-bridge does not implement in software is decided in user space
-(kernel/patches/oneios-hosted/fairplay/README.md, "The user-space relay").
+`0x4f4e45` and services `OneiOSFairPlayRelayUserClient` (0 register, 1 next, 2 answer), forwarding unhandled
+IOKit selectors to `POST http://127.0.0.1:8099/fairplay/iokit` when `sapd`'s FairPlay runtime is ready (and
+falling back to `kIOReturnNotReady` when unavailable or `ONEIOS_FP_FORCE_FASTFAIL=1`;
+kernel/patches/oneios-hosted/fairplay/README.md, "The user-space relay").
 
 The gate is `oneios-sapd-inject` (default on; `oneios-sapd-inject=0` is the opt-out) plus 0121's
 `/private/var/oneios/enabled/sapd` marker. On a store without sapd the marker is absent and the patch is
@@ -642,8 +691,9 @@ the remaining hooks of the same activator from being installed, and the activato
     never fabricating fake tokens and purging any stale `redwood-media-token` in `AMSMediaTokenServiceStore`).
     `-[AMSMediaTokenService fetchMediaToken]` and `cachedMediaToken` fall back to the freshly captured genuine JWT
     (with a bounded <= 2 s off-thread wait only while an `apiToken` fetch is in flight) when native FairPlay/Mescal
-    media-token minting fails (`-42184` / `3027`), unblocking Apple Music (`Music`, `itunescloudd`, `amsaccountsd`,
-    `AppStore`) storefront and catalog requests. Proof lines in `ioslog.txt`:
+    media-token minting fails (`-42184` / `3027`) in Store and Music clients (`AppStore`, `amsaccountsd`, `Music`,
+    `itunescloudd`).
+    Proof lines in `ioslog.txt`:
     `OneiOSAppleID: captured genuine storefront media JWT (... chars, src=...)` and
     `OneiOSAppleID: AMSMediaTokenService fetchMediaToken -> fallback to captured genuine storefront JWT`.
   - Apple's front door can drop a sign-in without looking at the account: an empty 200 or 204, a redirect, 403, 404, 429
@@ -699,12 +749,12 @@ the remaining hooks of the same activator from being installed, and the activato
     `-[AMSURLSession shouldEnableReversePushForTask:]` reads as "disabled by caller". The 0 it answered before means "not
     said". The `reversePushSamplingPercentageForTask:` hook is only installed where that method returns a number.
     Phone-booted on the same phone; proof line in iOS's log: `Reverse push disabled by caller`.
-  - In the same processes (`appstored`, `itunesstored`, `AppStore`, `amsaccountsd`, `itunescloudd`, `Music`,
+  - In the Store and Music processes (`appstored`, `itunesstored`, `AppStore`, `amsaccountsd`, `itunescloudd`, `Music`,
     `amsengagementd`, `storekitd`, and `accountsd`), `+[AMSDevice deviceGUID]`, `+[AMSDevice uniqueDeviceId]`, and
     `-[ICDeviceInfo deviceGUID]` answer the provider's store GUID, 12 hex digits as on a Mac, instead of this phone's
-    identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's body names it, and signed-in Store,
-    Music (`iTunesCloud`), and subscription requests after it carry the same GUID (aligning both `X-Guid` headers and
-    `?guid=` URL query parameters) and the matching `MacAppStore/3.0 ... AMS/1 (dt:1)` `User-Agent` across
+    identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`). Their sign-in and subsequent Store
+    requests carry the same GUID (aligning both `X-Guid` headers and
+    `?guid=` URL query parameters whenever UA or AMD alignment applies) and the matching `MacAppStore/3.0 ... AMS/1 (dt:1)` `User-Agent` across
     `AMSURLSession` and `NSURLSession` (`dataTaskWithRequest:*`, `uploadTaskWithRequest:*`, and
     `downloadTaskWithRequest:*`), reserving `Configurator/2.21` strictly for `volumeStoreDownloadProduct` and
     `buyProduct` purchases (or full rollback via `ONEIOS_STORE_AUTH_FAST=0` / `ONEIOS_STORE_AUTH_MODE=configurator`).
@@ -712,29 +762,48 @@ the remaining hooks of the same activator from being installed, and the activato
     explicit Store/Music endpoints (`buy`, `pd`, `entitlements`, `ts`, `musicstatus`, `radio`, `downloaddispatch`,
     `mzstorekit`, `sync`, `se2`, and `play.itunes.apple.com`, including `pNN-` partitions) even on cookie-only
     sessions (`X-Dsid` or `Cookie: mz_at0-`/`mz_at_ssl-` when `X-Token` is absent), plus any other non-excluded
-    `*.apple.com` request carrying store auth (`oneios_store_request_needs_session_ua_c`, leaving `bag.itunes.apple.com`,
-    `init.itunes.apple.com`, GSA, iCloud, AMP API `amp-api*.apple.com` endpoints, logged-out catalog requests, and
-    account wizards with iOS's native `User-Agent`). `iTunesCloud` FairPlay SAP signing (`ICSAPSession` /
+    `*.apple.com` request carrying store auth (`oneios_store_request_needs_session_ua_c`). The following always keep
+    iOS's native `User-Agent`: `bag.itunes.apple.com`, `init.itunes.apple.com`, GSA, iCloud, AMP API
+    `amp-api*.apple.com`, `buylite.itunes.apple.com` / `/buy/v1/confirmBuy` (so non-STDRDL iPhone-only purchases like
+    Strava do not fail with "This app is not compatible with your Mac"), `client-api.itunes.apple.com` (StorePlatform
+    Music lookups, which return HTTP 403 under `MacAppStore/3.0`), `buy.itunes.apple.com/commerce/...` (Apple Music
+    `subscriptionStatus` and `cloudLibrary/enable`, which return HTTP 500/400 under `MacAppStore/3.0` and HTTP 200
+    under native iOS UA carrying `dt:1` plus AMD headers and aligned GUID), `genius-*.itunes.apple.com` and
+    `librarydaap.itunes.apple.com` (Cloud Library Match/DAAP sync, where rewriting `genius-download` to
+    `MacAppStore/3.0` returned raw gzip without `Content-Encoding: gzip`, causing `medialibraryd`
+    `ML3SetCloudIDImportOperation` to roll back and stall Library sync at 25%), `xp.apple.com`, logged-out catalog
+    requests, and account wizards. `iTunesCloud` FairPlay SAP signing (`ICSAPSession` /
     `ICFPSAPContext`) is routed to loopback `sapd` alongside `SSVFairPlaySAPSession`
-    (`oneios_appleid_activate_ic_signing`), Type-2 `X-Apple-AMD` / `X-Apple-AMD-M` headers (without
-    `X-Apple-AMD-RINFO`, matching stock iOS `AMSAnisette` type 2) from
-    `oneios-anisetted` are attached when absent on `musicstatus`, `entitlements`, `downloaddispatch`, `radio`, `play`,
-    `sync`, `se2`, and `mzstorekit.itunes.apple.com` (`oneios_store_request_needs_amd_headers_c`), `iTunesCloud`
+    (`oneios_appleid_activate_ic_signing`), `+[ICADIUtilities generateMachineDataForAccountID:returningMachineIDData:otpData:error:]`
+    (with `ICMachineDataSession` / `ICStoreURLRequest` fallbacks in `OneiOSStoreMachine.mm`) and Type-2 `X-Apple-AMD` /
+    `X-Apple-AMD-M` headers (without `X-Apple-AMD-RINFO`, matching stock iOS `AMSAnisette` type 2) from
+    `oneios-anisetted` supply machine data when absent on `buy`, `musicstatus`, `entitlements`, `downloaddispatch`,
+    `radio`, `play`, `sync`, `se2`, and `mzstorekit.itunes.apple.com` (`oneios_store_request_needs_amd_headers_c`),
+    `-[ICDeviceInfo fairPlayDeviceType]` falls back to `1` (`dt:1`) when native `fairplayd.H2` returns `0`, `iTunesCloud`
     machine-data actions (`X-Apple-Action: SP|SM|RP` via `ICMachineDataActionHandler` and
     `ICMachineData{Provision,Sync,Erase}Operation` in `OneiOSStoreMachine.mm`) route through `oneios-anisetted`
     `/store?reprovision=1` instead of failing with `ICFairPlayError -43004`, and `AMSKeybag` + `SSAccount` kbsync/import
     fallbacks in `OneiOSFairPlayCompat.mm` cover all ObjC and Swift selectors
     (`keybagSyncDataWithAccountID:transactionType:error:`, `keybagSyncData:transactionType:outError:`,
     `keybagSyncDataWithAccountID:transactionType:errorForSwift:`, `importKeybagWithData:error:`,
-    `importKeybagData:outError:`, and `-[SSAccount getKeybagSyncDataWithType:completionHandler:]`; all host-tested,
-    not yet phone-booted). Without a
+    `importKeybagData:outError:`, and `-[SSAccount getKeybagSyncDataWithType:completionHandler:]`). Without a
     provisioned machine iOS's own answer stays. Proof lines:
     `OneiOSStoreGuid: the store GUID is the provisioned machine's`,
     `OneiOSAppleID: ICSAPSession signData ... -> sapd ...`,
+    `OneiOSAppleID: hooked -[ICDeviceInfo fairPlayDeviceType] (int)`,
+    `store machine (iTunesCloud): hooked +[ICADIUtilities generateMachineDataForAccountID:returningMachineIDData:otpData:error:]`,
     `OneiOSAppleID: aligned session host=... ua=... guid=... amd=... auth=... xtok=... dsid=... ck=...`,
     `OneiOSFairPlay: SSAccount kbsync fallback dsid=...`, and
     `store machine (iTunesCloud): action SP -> provider 200`.
-    Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): `store GUID 1` in the sign-in's proof line.
+    Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-30): Strava `confirmBuy` reached native App Store authorization
+    without "not compatible with your Mac"; Apple Music Home, New, Radio, Search, Cloud Library (`cloudEnabled=YES`),
+    Playlists (`Favourite Songs`, `Internet Songs`, `Purchased Music`), and 354+ Favourite Songs loaded with zero
+    `40300` / `ICFairPlayError` / HTTP 403 errors. FairPlay Streaming subscription playback (`subPlaybackDispatch`) and
+    Radio `getTracks` still fail with `ICError -7500` / `MPCEnginePlayerError Code=20` / `CoreMediaErrorDomain -19152`
+    in that boot: `fairplayd.H2` looked the FairPlay driver up as `AvpFairPlayDriver`, found no service (the native
+    iKernel published only `com_apple_driver_FairPlayIOKit`) and exited before opening a user client, so the
+    companion's fast-fail stub rejected every FairPlay XPC peer. `fairplay.rs` now publishes the `AvpFairPlayDriver`
+    spelling too (host-tested, not yet phone-booted; see docs/userland.md's Apple Music section for the log lines).
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
     `AvpFairPlayDriver`) **and** checks that at least one `com.apple.fairplayd*` LaunchDaemon plist is effectively
     enabled and registered with `launchd` (`bootstrap_look_up` probe in `oneios_fp_daemon_plists_effectively_present()`
@@ -742,7 +811,7 @@ the remaining hooks of the same activator from being installed, and the activato
     when both the bridge and an active daemon service are present are
     `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` and `-[SSDevice _fairPlayDeviceTypeString]` kept native and
     the dead-XPC guard kept off. On native iKernel (`fairplay.rs` publishes `com_apple_driver_FairPlayIOKit` and
-    launchd policy `p1-2-v35` keeps `com.apple.fairplayd.H2` on demand), both FairPlay device-type hooks return `"dt:1"` (aligning
+    `AvpFairPlayDriver`, and launchd policy `p1-2-v35` keeps `com.apple.fairplayd.H2` on demand), both FairPlay device-type hooks return `"dt:1"` (aligning
     `AMSUserAgent` and `SSDevice` across Store daemons and `accountsd` with `SapPlatform::macos` SAP-200; host-tested,
     pending S24 Ultra phone boot) and the dead-XPC guard arms automatically (override with
     `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0` and `ONEIOS_FP_DEAD_XPC=1|0`). Phone-booted (SM-S928B, iOS 27.3 `24C69`,

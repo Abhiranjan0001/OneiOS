@@ -17,7 +17,8 @@
 #   B  the stop loop is gone; One UI's boot counters are back; the display is
 #      One UI's again (the composer and surfaceflinger restarted and their
 #      services verified, the HIDL composer by a targeted lshal wait, the boot
-#      animation); audioserver and the rest of zygote's restart list; the
+#      animation); audioserver starts alongside SurfaceFlinger once the composer
+#      is ready, then the rest of zygote's restart list; the
 #      services One UI's framework waits for are registered; the USB gadget and
 #      adbd are One UI's again (control/base/usb); in the Android takeover each
 #      service it stopped (control/base/stopped) runs again; zygote starts.
@@ -1221,17 +1222,29 @@ else
     wait_hidl_composer && [ "$(getprop "init.svc.$COMPOSER_SVC")" = running ] ||
         failsafe "the display composer (HIDL) did not come back"
 fi
-# surfaceflinger was the old composer's client: it ends with it and init
-# starts it again. One that is still the old process after 5 s is restarted by
-# name; one that is not running is started.
-n=0; sf=""
-while [ $n -lt 10 ]; do
-    sf=$(pidof surfaceflinger 2>/dev/null)
-    [ -n "$sf" ] && [ "$sf" != "$SF_OLD" ] && break
+# Give an existing SurfaceFlinger 5 s to follow the composer restart. DRM
+# takeover can leave both stopped. There is then no old client to exit and
+# ctl.start is idempotent if init is already bringing up the new one.
+n=0; sf=$(pidof surfaceflinger 2>/dev/null)
+while [ -n "$SF_OLD" ] && { [ -z "$sf" ] || [ "$sf" = "$SF_OLD" ]; } && [ $n -lt 10 ]; do
     sleep 0.5; n=$((n + 1))
+    sf=$(pidof surfaceflinger 2>/dev/null)
 done
 if [ -z "$sf" ]; then setprop ctl.start surfaceflinger
 elif [ "$sf" = "$SF_OLD" ]; then setprop ctl.restart surfaceflinger; fi
+
+# Let init bring audio up while SurfaceFlinger registers. Only issue the
+# request here. The fresh PID and binder checks below still gate zygote.
+AUD_WAS=$(getprop init.svc.audioserver)
+AUD_OLD=""
+if [ "$AUD_WAS" = running ]; then
+    AUD_OLD=$(getprop init.svc_debug_pid.audioserver)
+    [ -n "$AUD_OLD" ] || AUD_OLD=$(pidof audioserver 2>/dev/null)
+    setprop ctl.restart audioserver
+    [ -n "$AUD_OLD" ] || sleep 1
+else
+    setprop ctl.start audioserver
+fi
 n=0
 while [ $n -lt 30 ]; do
     sf=$(pidof surfaceflinger 2>/dev/null)
@@ -1254,16 +1267,6 @@ say "display: composer $COMPOSER_SVC restarted (was ${C_OLD:-$C_STATE}), surface
 # ctl.restart (preserving HAL onrestart hooks) and verify a fresh running PID
 # before zygote; if media.audio_policy is not registered within 10 s while
 # audioserver is running, defer the binder registration check until Gate C.
-AUD_WAS=$(getprop init.svc.audioserver)
-AUD_OLD=""
-if [ "$AUD_WAS" = running ]; then
-    AUD_OLD=$(getprop init.svc_debug_pid.audioserver)
-    [ -n "$AUD_OLD" ] || AUD_OLD=$(pidof audioserver 2>/dev/null)
-    setprop ctl.restart audioserver
-    [ -n "$AUD_OLD" ] || sleep 1
-else
-    setprop ctl.start audioserver
-fi
 n=0; AUD_NOW=""
 while [ $n -lt 20 ]; do
     if [ "$(getprop init.svc.audioserver)" = running ]; then

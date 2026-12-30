@@ -18,6 +18,7 @@ pub mod hw;
 pub mod identity;
 pub mod ikernel;
 mod install_ipa;
+mod ios_volume;
 pub mod kb;
 pub mod local;
 pub mod log;
@@ -32,6 +33,7 @@ pub mod pull;
 pub mod pulllog;
 pub mod qrtr;
 mod refresh_addons;
+mod restart_ios;
 pub mod screenshot;
 pub mod session;
 pub mod sim;
@@ -121,11 +123,23 @@ pub enum Command {
     Log(LogArgs),
     /// Live iOS os_log stream (alias for `phone log --file ioslog`): print, filter, follow live, save (runs beside a session: read only)
     Ioslog(IoslogArgs),
+    /// Run the installed switch script's full read-only checks and show its shell diagnostics.
+    Preflight,
     /// Start a session: `oneios_root.sh switch <the app's versionCode> 1`
     Switch {
         /// Instead of the installed app's versionCode
         #[arg(long)]
         version_code: Option<u64>,
+    },
+    /// Read the stopped native iOS speaker media volume or set it to a percentage (0-100).
+    IosVolume {
+        #[arg(value_parser=clap::value_parser!(u8).range(0..=100))]
+        percent: Option<u8>,
+    },
+    /// Restart native iOS in place. Optional session-only ARM64 binaries named xnuhost, ikernel or ikernel-gpuhost.
+    RestartIos {
+        #[arg(long, value_name = "FILE")]
+        patch: Vec<String>,
     },
     /// End the session (session/return.request) and wait for One UI's restore line
     Return {
@@ -878,9 +892,12 @@ pub fn main(cli: Cli) -> i32 {
         }),
         Command::Log(args) => phone_log(serial, args),
         Command::Ioslog(args) => phone_ioslog(serial, args),
+        Command::Preflight => Adb::connect(serial).and_then(|adb| phone::preflight(&adb)),
         Command::Switch { version_code } => {
             Adb::connect(serial).and_then(|adb| phone::switch(&adb, version_code).map(|_| ()))
         }
+        Command::IosVolume { percent } => Adb::connect(serial).and_then(|adb| ios_volume::run(&adb, percent)),
+        Command::RestartIos { patch } => Adb::connect(serial).and_then(|adb| restart_ios::run(&adb, &patch)),
         Command::Return { timeout, note } => {
             Adb::connect(serial).and_then(|adb| phone::do_return(&adb, &note, timeout))
         }

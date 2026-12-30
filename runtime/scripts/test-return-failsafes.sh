@@ -73,6 +73,11 @@ FAKE_NOW
     cat > "$FIXTURE/bin/sleep" <<'FAKE_SLEEP'
 #!/bin/sh
 t=$ONEIOS_TEST_ROOT
+# The watchdog advances the same clock in 2 s steps. Record only the
+# display retry interval between composer readiness and ctl.start.
+if [ "$1" = 0.5 ] && [ -e "$t/state/composer_ready" ] && [ ! -e "$t/state/sf_started" ]; then
+    touch "$t/state/sf_retry"
+fi
 ds=$(cat "$t/state/clock_ds" 2>/dev/null || echo 1000)
 add=$(awk -v s="${1:-1}" 'BEGIN { v = int(s * 10 + 0.5); if (v < 1) v = 1; print v }')
 echo $((ds + add)) > "$t/state/clock_ds"
@@ -152,6 +157,7 @@ case "$k" in
                 fi
                 ;;
             surfaceflinger)
+                touch "$t/state/sf_started"
                 set_p init.svc.surfaceflinger running
                 echo 502 > "$t/state/pid.surfaceflinger"
                 ;;
@@ -196,6 +202,9 @@ FAKE_PIDOF
 #!/bin/sh
 # service check <name>
 [ "$1" = check ] || exit 1
+if [ "$2" = SurfaceFlinger ] && [ ! -e "$ONEIOS_TEST_ROOT/state/audio_at_sf" ]; then
+    cat "$ONEIOS_TEST_ROOT/state/pid.audioserver" > "$ONEIOS_TEST_ROOT/state/audio_at_sf"
+fi
 if [ -e "$ONEIOS_TEST_ROOT/state/svc.$2" ]; then
     echo "Service $2: found"
 else
@@ -273,6 +282,7 @@ hidl_fixture() {
 t=$ONEIOS_TEST_ROOT/state
 case "$*" in
     'wait android.hardware.graphics.composer@2.1::IComposer/default')
+        touch "$t/composer_ready"
         [ "$(getprop init.svc.vendor.qti.hardware.display.composer)" = running ] || exit 128
         [ ! -e "$t/composer_crash" ] || setprop ctl.stop vendor.qti.hardware.display.composer
         exit "$(cat "$t/wait_status")" ;;
@@ -467,6 +477,10 @@ run_return || { printf '%s\n' "$OUTPUT" >&2; fail "2d: HIDL wait failed"; }
 [ "$(cat "$FIXTURE/state/lshal.log")" = '10 lshal wait android.hardware.graphics.composer@2.1::IComposer/default' ] ||
     fail "2d: expected one bounded lookup of SurfaceFlinger's HIDL interface"
 contains "display: composer vendor.qti.hardware.display.composer restarted (was stopped)"
+[ -e "$FIXTURE/state/sf_started" ] && [ ! -e "$FIXTURE/state/sf_retry" ] ||
+    fail "2d: waited for an old SurfaceFlinger even though it was stopped"
+[ "$(cat "$FIXTURE/state/audio_at_sf")" = 202 ] ||
+    fail "2d: audioserver restart did not overlap SurfaceFlinger registration"
 contains "One UI restored in place"
 cleanup
 echo "return-failsafes test: pass (2d: S23 HIDL composer restored without listing unrelated HALs)"

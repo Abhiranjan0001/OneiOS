@@ -410,6 +410,11 @@ executed at runtime by `sapd`'s Unicorn ARM64 ELF64 engine).
 macOS 27.0.1 (`26A434`) arm64e `AppleAccount` (`AppleAccount_26A434`, `4,771,992` B) from Apple's official
 restore IPSW over HTTP Range (AEA1 HPKE -> APFS -> LZBITMAP -> split dyld shared cache v5 -> `__LINKEDIT`
 export) for `sapd`'s `Arm64NacEngine`.
+`oneios-tool sapd fairplay-fetch --out DIR [--ipsw URL|FILE] [--key-cache DIR]` extracts and verifies
+macOS 27.0.1 (`26A434`) arm64e `fairplayd` (`fairplayd_26A434`, `17,389,744` B, SHA-256 `1e58d37e…`) and
+exports `FairPlayIOKit` (`FairPlayIOKit_26A434`) from the IPSW's `kernelcache.release.mac13j` (`MH_FILESET`)
+for `sapd`'s paired FairPlay Unicorn runtime (`POST /fairplay/mach`, `POST /fairplay/iokit`); `sapd kit-fetch`
+and `sapd native` fetch and stage them automatically when available.
 Linux x86-64 uses the pinned Unicorn wheel. The macOS and iOS builds share a verified Unicorn 2.1.4
 source archive built with `-DUNICORN_ARCH=x86;aarch64`, with a separate extraction for each target. Supply a local archive via
 `--unicorn-tarball FILE` or `UNICORN_TARBALL`. Set `--unicorn-src DIR` or `UNICORN_SRC` to override
@@ -1740,9 +1745,9 @@ IOKit service an account daemon asked for and that the kernel does not have, and
 | `network` | `NSURLErrorDomain` in akd or the account daemons | not known |
 | `anisette-start` | Apple's provisioning start answers anything but 200 (503: a rate limit after a retry storm) | Apple's server |
 | `anisette-end` | `ADIProvisioningEnd failed` (-43004), `No Anisette for you today` | ours: the device side of ADI |
-| `keychain` | `ACMContextCreate failed`, `NSOSStatusErrorDomain` -26276 | ours: no Secure Enclave |
-| `sign-in` | `AKAuthenticationError` | read the chain under it |
-| `store-account` | `AMSErrorDomain` 7, "doesn't have a storefront" | not known |
+| `keychain` | An account process reports `ACMContextCreate failed` or `NSOSStatusErrorDomain` -26276 | ours: no Secure Enclave |
+| `sign-in` | `AKAuthenticationError` can include background requests | match the error time to the sign-in attempt |
+| `store-account` | `AMSErrorDomain` 7 or "doesn't have a storefront", excluding Simple Profile lookups | not known |
 
 The first step that failed and never succeeded is the `stopped at` line, with what to check next. Under it, every
 error is one line per code chain, outermost first (`AKAuthenticationError -7018 < AKAnisetteError -8004 <
@@ -1764,6 +1769,21 @@ When iOS lists multiple underlying errors, brackets enclose the list and
 `related_from` gives its zero-based start in `chain`. It is `null` for a
 single chain. The summary uses the enclosing error for a list. Counts are
 log entries, which can include several reports of the same request.
+
+Use a full `phone pull-log` for Music. The narrower `--apple-account` export
+omits Music and `itunescloudd`. Supply a matching local `--dyld-cache` when
+Home and HTTP messages lack their format strings. A zero count means that
+the decoded log contained no matching entries. The **Apple Music** section
+(`music` in JSON) shows the latest
+timestamped subscriber and Cloud Library flags from `itunescloudd`. A
+successful UI callback alone cannot confirm a sync. The report counts
+failed Home updates independently of retries and counts HTTP 403 status
+lines across the whole app. It also counts MusicKit profile rejections
+(40300), failed device registrations, Cloud Library authentication failures
+(2022), and requests to disable the library. Explicit AuthKit server throttle
+messages (-7120) cover all requests in the log. A second mention of the same
+error in a passwordless sign-in result stays in the error table. Missing
+`music` evidence or missing `last_flags` appears as `null` in JSON.
 
 ```sh
 oneios-tool phone pull-log out/boot                                  # writes out/boot/ioslog-appleid.{txt,json}
@@ -2990,6 +3010,24 @@ both kernel rollback files and verify them against the staged manifest.
 
 ## phone
 
+`phone preflight` runs the installed switch script's full read-only check in One UI,
+including shell errors that the manager's quick status check can omit. A switch
+refreshes the script from the staged runtime before repeating the checks.
+Incremental `phone ikernel update --runtime-file` installs of
+`scripts/oneios_switch.sh` and `scripts/oneios_return.sh` keep mode 0755.
+
+`phone ios-volume [PERCENT]` reads or sets the saved speaker media volume on a
+stopped native iOS root after returning to One UI. Use 0 to mute or 100 for
+maximum. The command verifies the original file before replacement and reads
+back the result. It does not change other audio routes or Android volume.
+
+Use `oneios-tool phone restart-ios` after native iOS reaches its first frame.
+Add `--patch PATH` once for each trusted Android ARM64 executable named
+`xnuhost`, `ikernel` or `ikernel-gpuhost`. The host verifies the transfer before
+requesting teardown. The replacement applies only to this session. Check the new
+first frame with `phone log --follow --grep 'guest ready'`. See the
+[restart procedure](../../docs/building.md#restart-native-ios-while-one-ui-stays-stopped).
+
 ### Native V54 update and rollback files
 
 OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
@@ -3424,6 +3462,10 @@ oneios-tool phone screenshot --photos --out NEW.png  # guest gesture screenshot,
 oneios-tool phone pull-log DIR --native --apple-account [--since UTC]  # export only Apple Account logs and reports
 oneios-tool phone benchmark apple-account run NEW_DIR  # one incorrect-password test on the S24 Ultra
 oneios-tool phone benchmark apple-account collect DIR  # logs from the test's UTC start time
+oneios-tool phone benchmark apple-music OUT_DIR [--mode radio|stream|observe] [--tap-xy X,Y] [--dismiss-alert] [--wait-secs 4] [--dyld-cache MAIN] [--no-screenshots] [--json]
+                                              # fast Apple Music Radio/stream check: batched preflight, direct GPU snapshot, cached uuidtext Persist+Special trace pull, PASS/FAIL verdict
+oneios-tool phone benchmark apple-music --analyze DIR [--mode radio|stream|observe] [--json]
+                                              # offline Apple Music classifier on a saved capture directory
 oneios-tool phone benchmark voice-memos OUT_DIR [--record-secs 4] [--open-via spotlight|coords] [--app-xy X,Y] [--record-xy X,Y] [--stop-xy X,Y] [--no-screenshots] [--json]
                                               # live Voice Memos mic capture test: opens app, records, captures screenshots + logs, classifies PASS/FAIL
 oneios-tool phone benchmark voice-memos --analyze DIR [--json]       # offline Voice Memos PASS/FAIL check on saved DIR (xnuhost.log + ioslog.txt)

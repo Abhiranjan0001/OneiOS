@@ -9,6 +9,13 @@ Expand for Live Activities in both Punch Dot and Off. The UIKit app signals the
 [SpringBoard tweak](../ultra-island/README.md) over a local datagram socket and via Darwin notification.
 Use the OneOS Android app to send a diagnostic bundle or share opted-in session history.
 
+In the UIKit companion, open **Logs** during an active iOS session. **Runtime**
+shows the latest host lines and skips stale backlog during busy boots. **iOS errors**
+shows up to 256 recent errors and faults from the local log archive, in UTC.
+If iOS denies access to the archive, the runtime view remains available.
+Pause updates to inspect a line or search within the selected source.
+Copy and Share use only entries matching the current filters.
+
 The native release kit includes this UIKit build. The matching phone tool installs
 it during V54 preparation and restores the two icon filenames declared in the
 app's Info.plist. A first installation updates compatible saved Home Screen
@@ -73,13 +80,13 @@ out/oneios-import-test out/ikernel/guest/Applications/OneiOS.app/OneiOS
   - Persists to `/private/var/mobile/Library/Preferences/com.oneios.island.plist` and posts Darwin notification `org.oneios.island.changed` for live SpringBoard reload.
   - Status readouts for 120 Hz VRR (LTPO), Always-On Display (AOD), and Double-Tap to Wake (DT2W).
 - **Logs & Debug**:
-  - Live tail merging `/private/var/run/oneios/telemetry.json` (`recentLogs`) and `/private/var/run/oneios/recent.log`.
+  - Live tail merging `/private/var/oneios/run/telemetry.json` (`recentLogs`) and `/private/var/oneios/run/recent.log`.
   - Search bar, category filter chips (`All`, `Thermal`, `Display`, `Wi-Fi`, `BT`, `Camera`, `Cellular`, `GPS`), auto-scroll toggle, copy-to-clipboard, and quick **Report** sheet button.
 - **Tracker Reports**:
   - Review the destination and shared fields before sending a report. AirDrop, Dynamic Island and Touch/S Pen start as Untested for manual verification.
   - Sends notes, selected settings and a live snapshot. In OneOS, diagnostic bundles and opt-in performance history have separate sharing controls.
 - **Standalone Fallback**:
-  - When `/private/var/run/oneios/telemetry.json` is absent, automatically falls back to live Mach `host_statistics64` (CPU and RAM), `ProcessInfo.processInfo.thermalState`, `UIDevice.current.batteryLevel`, and `CADisplayLink` measured FPS.
+  - When `/private/var/oneios/run/telemetry.json` is absent, automatically falls back to live Mach `host_statistics64` (CPU and RAM), `ProcessInfo.processInfo.thermalState`, `UIDevice.current.batteryLevel`, and `CADisplayLink` measured FPS.
 
 ## Project Layout
 
@@ -148,8 +155,8 @@ codesign --force --sign - \
 
 | Path | Direction | Purpose |
 |---|---|---|
-| `/private/var/run/oneios/telemetry.json` | Host -> App | Version 1 JSON telemetry snapshot written atomically by `control_link.rs`. |
-| `/private/var/run/oneios/recent.log` | Host -> App | Recent UTF-8 host/guest diagnostic log tail. |
+| `/private/var/oneios/run/telemetry.json` | Host -> App | Version 1 JSON telemetry snapshot written atomically by `control_link.rs`. |
+| `/private/var/oneios/run/recent.log` | Host -> App | Recent UTF-8 host/guest diagnostic log tail. |
 | `/private/var/run/oneios/control.sock` | App -> Host | `AF_UNIX` `SOCK_STREAM` newline-delimited JSON control socket (`return_to_android`, `attest`, `import_wifi`). |
 | `/private/var/run/oneios/return.request` | App -> Host | Atomic plain-text fallback trigger watched by the One UI return watcher. |
 | `/private/var/run/oneios/attest.request` | App -> Host | Atomic JSON fallback request for `oneios-tool` tracker challenge PoW attestation. |

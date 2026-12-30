@@ -40,6 +40,7 @@ pub mod android_sap;
 pub mod assets;
 pub mod cpio;
 pub mod engines;
+pub mod fairplay_rt;
 pub mod httpc;
 pub mod ipsw;
 pub mod machimage;

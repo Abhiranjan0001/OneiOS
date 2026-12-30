@@ -1196,6 +1196,33 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 
 ## 6. On the phone
 
+With One UI running, `oneios-tool phone preflight` runs the installed
+`oneios_switch.sh --check` and shows the shell diagnostics. It checks the full
+runtime and the normal image selection without switching. `phone status` uses
+the quick file identity check. The manager refreshes its installed copy of
+the switch script when staging a full runtime or starting a switch.
+`phone ikernel update --runtime-file scripts/oneios_switch.sh=PATH` and
+the corresponding return script update preserve executable mode.
+
+With One UI restored after a native iOS session, `oneios-tool phone ios-volume`
+reads the built-in speaker media level. Use `oneios-tool phone ios-volume 0` to
+mute it before the next boot. Values are percentages from 0 to 100. This leaves
+Bluetooth, AirPlay, ringer and Android settings alone. Check the live route and
+`ikernel: volume 0.00` in the session log before starting silent playback.
+
+### Restart native iOS while One UI stays stopped
+
+Start a session with the updated switch script and wait for the first frame.
+Use `oneios-tool phone restart-ios` for a clean guest restart or
+`oneios-tool phone restart-ios --patch out/ikernel/bin/ikernel` to try a local binary.
+Repeat `--patch` for additional executables named `ikernel-gpuhost` or `xnuhost`.
+Use trusted Android ARM64 builds only. The command acknowledges the request.
+Watch `oneios-tool phone log --follow --grep 'restarting native|session patch|guest ready'`
+for the relaunch and first frame. Returning to One UI discards the session mounts.
+Use normal staging for persistent changes, guest apps, scripts and add-ons.
+For live logs on the phone open OneiOS → Logs. Use `oneios-tool phone pull-log out/session-logs/live --native`
+to collect a native trace from the host while iOS runs.
+
 With iOS stopped, use **Jailbreak and hardware options** in the full Android app or run
 `oneios-tool phone ikernel install-jailbreak` after building the archive. If the app reports a missing
 `/data/adb/ksu/bin/busybox` followed by a SHA-256 mismatch, update the staged runtime and retry.
@@ -1230,6 +1257,9 @@ For an existing V54 installation, update the runtime and switch to iKernel once.
 Fresh installs include this step. Leave One UI running while Android checks the
 SELinux labels under `/data/local/tmp/oneios/ikernel-root` and any verified V54
 rollback copies. The guest stays in place. The first pass can take several minutes.
+The V54 update stamp tracks guest files, model, build, installer, camera tool and
+installation options. Changing only a host binary such as xnuhost or a GPU add-on
+no longer forces a guest update. The first use of the new stamp may require a full pass.
 `switch.log` shows a `CHECKING` step for each root. The switch continues even if
 the app's log viewer pauses.
 
@@ -2213,6 +2243,7 @@ $T phone screenshot --out out/private/shot.png  # private PNG from an awake, upr
 $T phone screenshot --photos --out out/private/shot.png  # guest gesture capture, original stays in iOS Photos
 $T phone benchmark apple-account run out/private/account-check  # one test from the focused manual sign-in form on the S24 Ultra
 $T phone benchmark apple-account collect out/private/account-check  # scoped logs after Settings responds
+$T phone benchmark apple-music out/bench-radio --mode radio --tap-xy 18,19 --wait-secs 6  # fast Radio/stream check (cached uuidtext, direct GPU snapshot)
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
@@ -3099,6 +3130,9 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+See [native restart and temporary patches](#restart-native-ios-while-one-ui-stays-stopped) for `phone restart-ios`.
+For stopped native speaker settings see [phone controls](#6-on-the-phone).
+
 Use UTF-8 for paths in build environment variables. On startup, `oneios-tool`
 drops variables with invalid UTF-8 names and replaces invalid bytes in values
 with the Unicode replacement character (U+FFFD). Build subprocesses inherit
@@ -3464,6 +3498,16 @@ subscription errors from `itunescloudd` and Music. Read the time and process
 alongside the account sign-in steps. Brackets group multiple underlying errors
 from one entry. The JSON report includes the group boundary and fixed context
 labels. See [the S24 Ultra example](userland.md#apple-music-subscription-lookup-on-the-s24-ultra).
+
+For a Music issue, use a full `oneios-tool phone pull-log out/boot` so both
+Music processes are included. Check the Apple Music section of
+`out/boot/ioslog-appleid.txt` or the `music` object in the JSON report.
+It separates Home failures and app-wide HTTP 403 counts from profile
+rejections and library registration errors. The latest `itunescloudd`
+flags show whether it recognized a subscriber and had Cloud Library on.
+AuthKit throttle counts include all requests. An unrelated background
+service failing to create a key no longer marks the account keychain step
+as failed.
 
 `ioslog health` gives the numbers that tell lag and heat apart, the same way for every session (the owner's request,
 2026-11-15): HangTracer's `Hang detected: N s` per process (count, total seconds, the longest, how many over 1 s),

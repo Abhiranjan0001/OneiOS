@@ -7,6 +7,7 @@
 //! both, from a `run` output folder's `xnuhost.log` or a `phone log --save` copy.
 
 mod apple_account;
+pub mod apple_music;
 use crate::{
     adb::{Adb, STAGE},
     log, phone, session,
@@ -59,6 +60,8 @@ pub enum Command {
     Siri(mic::SiriArgs),
     /// Run or analyze both Voice Memos and Siri microphone benchmarks.
     MicSuite(mic::MicSuiteArgs),
+    /// Fast Apple Music Radio / stream playback check (live phone run or offline `--analyze DIR`).
+    AppleMusic(apple_music::Args),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -986,6 +989,7 @@ pub fn execute(serial: Option<&str>, cmd: Command) -> Result<()> {
         Command::VoiceMemos(args) => mic::execute_voice_memos(serial, args),
         Command::Siri(args) => mic::execute_siri(serial, args),
         Command::MicSuite(args) => mic::execute_mic_suite(serial, args),
+        Command::AppleMusic(args) => apple_music::execute(serial, args),
     }
 }
 

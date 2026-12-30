@@ -1215,6 +1215,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-carplay"),
     key("ikernel-carplay-display-uuid", Kind::Text { max_len: 37 }),
     key("ikernel-log", Kind::Text { max_len: 129 }),
+    key("ikernel-log-only", Kind::Text { max_len: 129 }),
     path("runtime"),
     path("image"),
     path("data"),

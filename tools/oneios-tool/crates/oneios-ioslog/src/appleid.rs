@@ -16,7 +16,8 @@
 //! 1. `adid`: akd reaches adid's Mach service (failed: akd's `com.apple.adid` lookups fail; ADI -45017).
 //! 2. `containers`: the sandbox maps akd's and adid's system containers (failed: `no system container path`).
 //! 3. `fairplay`: adid and fairplayd find a FairPlay service (failed: `ikernel: appleid: ... found no service:
-//!    ...FairPlay...`; hosted: `FairPlayIOKit started in software`).
+//!    ...FairPlay...` or `...AvpFairPlay...`, fairplayd.H2's iOS 27.3 AVP lookup; ok: `FairPlayIOKit started
+//!    in software` and `AvpFairPlayDriver published`).
 //! 4. `network`: akd and the account daemons reach Apple (failed: `NSURLErrorDomain` in those processes).
 //! 5. `anisette-start`: Apple's server answers provisioning start (failed: an HTTP code other than 200).
 //! 6. `anisette-end`: CoreADI ends provisioning on the device (failed: `ADIProvisioningEnd failed`, -43004).
@@ -149,7 +150,11 @@ fn meaning(domain: &str, code: i64) -> (&'static str, Whose) {
             ("the sign-in failed (on 24B156 always with Anisette -8001/-8004 and ADI -43004)", Whose::Ours)
         }
         ("AKAuthenticationError", -7003) => ("the sign-in was cancelled", Whose::Expected),
+        ("AKAuthenticationError", -7120) => ("AuthKit reported a throttled request", Whose::Apple),
         ("AKAuthenticationServerError", 401) => ("the server did not authorize this request", Whose::Apple),
+        ("ICMusicKitServerError", 40300) => ("MusicKit rejected authentication", Whose::Apple),
+        ("ICCloudClientErrorDomain", 2022) => ("cloud library authentication failed", Whose::Unknown),
+        ("ICError", -7102) => ("iTunesCloud reported an invalid response", Whose::Unknown),
         ("ICError", -7402) => ("a recent attempt prevented another silent authentication", Whose::Unknown),
         ("ICError", -7403) => ("iTunesCloud authentication failed", Whose::Unknown),
         ("ICError", -7901) => ("cloud service capabilities unavailable", Whose::Unknown),
@@ -224,9 +229,13 @@ fn steps() -> Vec<Step> {
             name: "fairplay",
             what: "adid and fairplayd find a FairPlay service",
             whose: Whose::Ours,
-            next: "native iKernel has no FairPlayIOKit driver: adid's provisioning has no device side (hosted XNU has the 0118 software bridge)",
-            ok: vec![re(r"FairPlayIOKit started in software"), re(r"oneios-fairplay: selector 100 .*: 0x0\b")],
-            fail: vec![re(r"ikernel: appleid: \S+\[\d+\] IOKit lookup failed: no service: .*FairPlay")],
+            next: "the kernel's software FairPlayIOKit is missing or disabled: check the `ikernel: oneios-fairplay:` start line and `oneios-fairplay=0`; on iOS 27.3 fairplayd.H2 also needs the AvpFairPlayDriver spelling (it exits before opening a user client without it)",
+            ok: vec![
+                re(r"FairPlayIOKit started in software"),
+                re(r"AvpFairPlayDriver published"),
+                re(r"oneios-fairplay: selector 100 .*: 0x0\b"),
+            ],
+            fail: vec![re(r"ikernel: appleid: \S+\[\d+\] IOKit lookup failed: no service: .*(FairPlay|AvpFairPlay)")],
             fail_from: &[],
         },
         Step {
@@ -267,13 +276,14 @@ fn steps() -> Vec<Step> {
             next: "ctkd's ACM context needs the Secure Enclave; the hosted Apple ID shim downgrades akd's passcode-bound writes",
             ok: vec![],
             fail: vec![re(r"ACMContextCreate failed"), re(r"NSOSStatusErrorDomain Code=-26276\b")],
-            fail_from: &[],
+            // Other services such as transparencyd also create keys for unrelated requests.
+            fail_from: ACCOUNT_PROGRAMS,
         },
         Step {
             name: "sign-in",
-            what: "AuthKit's sign-in result",
+            what: "AuthKit request errors can include background checks",
             whose: Whose::Unknown,
-            next: "check the process, time and underlying errors for the same request",
+            next: "match the process, time and underlying errors to the sign-in attempt. These errors alone cannot establish whether the account is signed in",
             ok: vec![],
             fail: vec![re(r"Error Domain=AKAuthenticationError\b"), re(r"\bAKAuthenticationError Code=")],
             fail_from: &[],
@@ -311,11 +321,127 @@ struct ErrorRec {
     example: String,
 }
 
+/// A default reported by itunescloudd is a snapshot, not proof that the library synced.
+/// Unified log chunks can arrive out of order, including when several sources are combined.
+#[derive(Clone, Copy)]
+struct MusicFlags {
+    time: Option<f64>,
+    subscriber: bool,
+    library_on: bool,
+}
+
+#[derive(Default)]
+struct Music {
+    flags: Option<MusicFlags>,
+    home_update_failures: usize,
+    app_http_403: usize,
+    profile_rejections: usize,
+    registration_failures: usize,
+    library_auth_failures: usize,
+    library_disables: usize,
+    authkit_throttles: usize,
+}
+
+impl Music {
+    /// Count matching entries once, even when the error is repeated in its description.
+    /// Only the explicit server throttle line counts. The subsequent passwordless failure
+    /// also carries -7120 and is retained separately in the ordinary error table.
+    fn observe(&mut self, time: Option<f64>, process: &str, message: &str, chain: &[(String, i64)]) -> bool {
+        let has = |domain: &str, code| chain.iter().any(|(d, c)| d == domain && *c == code);
+        if process == "akd" && message.contains("Server throttled request") && has("AKAuthenticationError", -7120) {
+            self.authkit_throttles += 1;
+        } else if process == "Music" && message.contains("Update failed: IntentUpdate(intent: ListenNowPageIntent,") {
+            // Count the failed page update only once, independently of the fetcher's retries.
+            self.home_update_failures += 1;
+        } else if process == "Music" && message.contains("StatusCode: 403;") {
+            self.app_http_403 += 1;
+        } else if process != "itunescloudd" {
+            return false;
+        } else if let Some((subscriber @ ("0" | "1"), library @ ("0" | "1"))) = message
+            .split_once("isAppleMusicSubscriber=")
+            .and_then(|(_, flags)| flags.trim().split_once(", cloudLibraryIsOn="))
+        {
+            if self.flags.is_none_or(|last| time >= last.time) {
+                self.flags = Some(MusicFlags { time, subscriber: subscriber == "1", library_on: library == "1" });
+            }
+        } else if message.contains("ICDMusicUserSocialProfileProvider") && has("ICMusicKitServerError", 40300) {
+            self.profile_rejections += 1;
+        } else if message.contains("Failed to register device") {
+            self.registration_failures += 1;
+        } else if message.contains("Authentication finished for") && has("ICCloudClientErrorDomain", 2022) {
+            self.library_auth_failures += 1;
+        } else if message.contains("Starting to disable cloud library for reason=") {
+            self.library_disables += 1;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn seen(&self) -> bool {
+        self.flags.is_some()
+            || self.home_update_failures > 0
+            || self.app_http_403 > 0
+            || self.profile_rejections > 0
+            || self.registration_failures > 0
+            || self.library_auth_failures > 0
+            || self.library_disables > 0
+    }
+
+    fn text(&self, out: &mut String) {
+        if !self.seen() {
+            return;
+        }
+        out.push_str("Apple Music (matching log entries):\n");
+        if let Some(flags) = self.flags {
+            out.push_str(&format!(
+                "  last itunescloudd flags at {}  subscriber={}  cloudLibraryIsOn={}\n",
+                when(flags.time),
+                flags.subscriber,
+                flags.library_on
+            ));
+        }
+        for (label, count) in [
+            ("Home update failures", self.home_update_failures),
+            ("HTTP 403 status lines across the Music app", self.app_http_403),
+            ("MusicKit profile rejections (40300)", self.profile_rejections),
+            ("device registration failures", self.registration_failures),
+            ("Cloud Library authentication failures (2022)", self.library_auth_failures),
+            ("Cloud Library disable requests", self.library_disables),
+            ("AuthKit server throttles in these logs (-7120, all requests)", self.authkit_throttles),
+        ] {
+            if count > 0 {
+                out.push_str(&format!("  {count:>5}x {label}\n"));
+            }
+        }
+    }
+
+    fn json(&self) -> Option<Value> {
+        self.seen().then(|| {
+            json!({
+                "last_flags": self.flags.map(|flags| json!({
+                    "time": flags.time.map(crate::time_text),
+                    "subscriber": flags.subscriber,
+                    "cloud_library_on": flags.library_on,
+                })),
+                "home_update_failures": self.home_update_failures,
+                "app_http_403": self.app_http_403,
+                "profile_rejections": self.profile_rejections,
+                "registration_failures": self.registration_failures,
+                "library_auth_failures": self.library_auth_failures,
+                "library_disables": self.library_disables,
+                "authkit_throttles_all_requests": self.authkit_throttles,
+            })
+        })
+    }
+}
+
 /// The counter: one per report.
 pub struct Scan {
     steps: Vec<Step>,
     seen: Vec<Seen>,
     errors: BTreeMap<String, ErrorRec>,
+    music: Music,
     kernel: Vec<String>,
     entries: usize,
     chain_entries: usize,
@@ -341,6 +467,7 @@ impl Scan {
             seen: vec![Seen::default(); steps.len()],
             steps,
             errors: BTreeMap::new(),
+            music: Music::default(),
             kernel: Vec::new(),
             entries: 0,
             chain_entries: 0,
@@ -406,6 +533,12 @@ impl Scan {
         if media && message.contains("expired token") {
             rec.context.insert("expired token");
         }
+        if media && message.contains("Failed to register device") {
+            rec.context.insert("Music device registration");
+            if message.contains("status code 500") {
+                rec.context.insert("HTTP 500");
+            }
+        }
         if message.contains("Password reuse not available for account")
             && rec.chain.iter().any(|(domain, code)| domain == "AMSErrorDomain" && *code == 2)
         {
@@ -439,14 +572,18 @@ impl Scan {
                 hit = true;
             }
             let from_ok = step.fail_from.is_empty() || step.fail_from.contains(&process);
-            if from_ok && step.fail.iter().any(|r| r.is_match(message)) {
+            // A Simple Profile lookup can fail for an active store account with a storefront.
+            if from_ok && !media && step.fail.iter().any(|r| r.is_match(message)) {
+                if step.name == "store-account" && message.contains("Simple Profile") {
+                    continue;
+                }
                 let s = &mut self.seen[i];
                 s.failed += 1;
                 if let Some(t) = time {
                     s.first_fail = Some(s.first_fail.map_or(t, |f| f.min(t)));
                     s.last_fail = Some(s.last_fail.map_or(t, |l| l.max(t)));
                 }
-                if s.example.is_none() && !media {
+                if s.example.is_none() {
                     let example = self.clean(raw);
                     self.seen[i].example = Some(example);
                 }
@@ -463,7 +600,7 @@ impl Scan {
             if let Ok(code) = c[2].parse() {
                 let music_error = media
                     && match domain {
-                        "ICError" => true,
+                        "ICError" | "ICMusicKitServerError" | "ICCloudClientErrorDomain" => true,
                         "NSURLErrorDomain" => message.contains("ICError Code=") || subscription_status(message),
                         _ => false,
                     };
@@ -491,9 +628,11 @@ impl Scan {
                 chain.push(("ADI".to_string(), code));
             }
         }
-        if let Some(c) = self.acm.captures(message) {
-            if let Ok(code) = c[1].parse::<i64>() {
-                chain.push(("ACM".to_string(), code));
+        if account {
+            if let Some(c) = self.acm.captures(message) {
+                if let Ok(code) = c[1].parse::<i64>() {
+                    chain.push(("ACM".to_string(), code));
+                }
             }
         }
         if process == "adid" {
@@ -512,6 +651,9 @@ impl Scan {
                     chain.push(("HTTP".to_string(), code));
                 }
             }
+        }
+        if (media || process == "akd") && self.music.observe(time, process, message, &chain) {
+            hit = true;
         }
         if !chain.is_empty() {
             hit = true;
@@ -555,7 +697,7 @@ impl Scan {
             Some(i) => {
                 let step = &self.steps[i];
                 out.push_str(&format!(
-                    "stopped at: {} ({}): failed {} times [{}]\n",
+                    "stopped at: {} ({}): {} failure entries [{}]\n",
                     step.name,
                     step.what,
                     self.seen[i].failed,
@@ -566,8 +708,9 @@ impl Scan {
             None if self.chain_entries == 0 => out.push_str(
                 "stopped at: nothing of the Apple ID chain in these logs: sign in once (Settings > Sign in), then pull the log (oneios-tool phone pull-log)\n",
             ),
-            None => out.push_str("stopped at: no step failed in these logs\n"),
+            None => out.push_str("stopped at: no Apple ID sign-in step failed in these logs\n"),
         }
+        self.music.text(&mut out);
         out.push_str("steps:\n");
         for (i, step) in self.steps.iter().enumerate() {
             let s = &self.seen[i];
@@ -676,6 +819,7 @@ impl Scan {
             "entries": self.entries,
             "chain_entries": self.chain_entries,
             "stopped": stopped,
+            "music": self.music.json(),
             "steps": steps,
             "errors": errors,
             "kernel": self.kernel,

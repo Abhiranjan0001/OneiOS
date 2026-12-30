@@ -677,6 +677,11 @@ is missing, its digest was lost, the Android build fingerprint changed or the
 guest stamp changed. It skips roots already covered. After a failure each root
 gets one automatic retry.
 
+Each saved root uses its own guest stamp. The active root tracks the selected
+guest payload, camera tool and installer. An unrelated host runtime change no
+longer invalidates the guest installation. Full installation integrity checks
+still apply when replacing the payload.
+
 Host-tested only. The preparation log reports `security.sehash present`
 when the command succeeds and the directory has a 20-byte digest. The message
 alone cannot confirm a match. On failure the tool reports the command status

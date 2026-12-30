@@ -284,6 +284,8 @@ pub struct Settings {
     pub realtime: bool,
     /// ikernel-log=MASK: ikernel's own --log mask ("" none: it logs only its links and its faults)
     pub log: String,
+    /// ikernel-log-only=PROG,PROG: ikernel's --only list; the --log detail kinds apply to these programs alone
+    pub log_only: String,
     /// ikernel-vsync=1|0 (1): vsync pacing in `ikernel` (`0` sets `IKERNEL_VSYNC=0`)
     pub vsync: bool,
     /// ikernel-swap-release=1|0 (1): swap-release pacing in `ikernel` (`0` sets `IKERNEL_SWAP_RELEASE=0`)
@@ -335,6 +337,7 @@ const KEYS: &[&str] = &[
     "ikernel-ppi",
     "ikernel-realtime",
     "ikernel-log",
+    "ikernel-log-only",
     "ikernel-vsync",
     "ikernel-swap-release",
     "ikernel-features",
@@ -371,6 +374,7 @@ impl Default for Settings {
             ppi: DEFAULT_PPI,
             realtime: true,
             log: String::new(),
+            log_only: String::new(),
             vsync: true,
             swap_release: true,
             features: String::new(),
@@ -473,6 +477,12 @@ impl Settings {
                 }
                 self.log = value.to_owned();
             }
+            "ikernel-log-only" => {
+                if !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b',') || value.len() > 128 {
+                    return Err(KeyError::Bad);
+                }
+                self.log_only = value.to_owned();
+            }
             "ikernel-vsync" => self.vsync = parse_bool(value)?,
             "ikernel-swap-release" => self.swap_release = parse_bool(value)?,
             "ikernel-features" => {
@@ -552,6 +562,7 @@ impl Settings {
                 "ikernel-ppi" => self.ppi = lower.ppi,
                 "ikernel-realtime" => self.realtime = lower.realtime,
                 "ikernel-log" => self.log.clone_from(&lower.log),
+                "ikernel-log-only" => self.log_only.clone_from(&lower.log_only),
                 "ikernel-vsync" => self.vsync = lower.vsync,
                 "ikernel-swap-release" => self.swap_release = lower.swap_release,
                 "ikernel-features" => self.features.clone_from(&lower.features),
@@ -932,6 +943,10 @@ pub fn argv_for_guest_display_with_engine_and_balanced(
     if !s.log.is_empty() {
         a.push("--log".into());
         a.push(s.log.clone());
+    }
+    if !s.log_only.is_empty() {
+        a.push("--only".into());
+        a.push(s.log_only.clone());
     }
     // --panel sets physical pixels and PPI only. Pass --phone-display only when a scaled layout is required:
     // - Xiaomi Mi A3's native 2x iDroid layout (720x1560@2), or

@@ -63,6 +63,7 @@ const LEGACY_CELL_DATA: &str = "usr/libexec/ikernel-cell-data";
 pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
     stamp: String,
+    manifest_hash: String,
     camera_zoom: bool,
     cellular_host: CellularHost,
     pub(super) native_cellular: bool,
@@ -246,6 +247,40 @@ fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+// Updating an Android helper, runtime.json or a boot add-on does not change
+// the installed System tree. Keep the installer itself in the key because it
+// generates launchd, registry and preference updates, and camctl supplies the
+// lens inventory. The full manifest still guards changes during preparation.
+fn guest_stamp(
+    runtime: &Path,
+    files: &[(PathBuf, String, u32)],
+    sums: &str,
+    model: &str,
+    build: &str,
+) -> Result<String> {
+    let mut inputs = std::collections::BTreeSet::new();
+    for (source, _, _) in files {
+        inputs.insert(source.strip_prefix(runtime)?.to_str().context("guest file name")?);
+    }
+    let mut entries = Vec::new();
+    for line in sums.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(hash), Some(path), None) = (fields.next(), fields.next(), fields.next()) else {
+            // Keep the conservative whole-manifest behavior for nonstandard manifests.
+            return Ok(oneios_common::sha256_hex(sums.as_bytes()));
+        };
+        if inputs.contains(path) || matches!(path, "bin/oneios-tool" | "bin/camctl") {
+            entries.push((path, hash));
+        }
+    }
+    entries.sort_unstable();
+    let mut key = format!("v54\n{model}\n{build}\n");
+    for (path, hash) in entries {
+        key.push_str(&format!("{hash}  {path}\n"));
+    }
+    Ok(oneios_common::sha256_hex(key.as_bytes()))
+}
+
 impl Payload {
     pub(super) fn load(stage: &Path, config: &str, model: &str, os_build: &str) -> Result<Self> {
         Self::load_for_host(stage, config, model, os_build, current_cellular_host())
@@ -295,15 +330,17 @@ impl Payload {
             0o755,
         ));
         let sums = stage.join("runtime.sha256");
-        let (mut stamp, synthesized_sums) = if optional(&sums)?.is_some() {
+        let (manifest, synthesized_sums) = if optional(&sums)?.is_some() {
             regular(&sums)?;
-            (oneios_common::sha256_file(sums)?.1, false)
+            (fs::read_to_string(sums)?, false)
         } else {
             // Treble / GSI staging may omit stage/runtime.sha256; compute a deterministic
             // manifest over the staged runtime directory without modifying the stage.
             let computed = compute_runtime_sha256(&runtime)?;
-            (oneios_common::sha256_hex(computed.as_bytes()), true)
+            (computed, true)
         };
+        let manifest_hash = oneios_common::sha256_hex(manifest.as_bytes());
+        let mut stamp = guest_stamp(&runtime, &files, &manifest, model, os_build)?;
         // Regenerate V54 profiles that still advertise the iPhone recording array on the PCM bridge.
         stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam3-muted" } else { ":cam3" });
         if nativemetal {
@@ -322,7 +359,17 @@ impl Payload {
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
         let jailbreak = stamp_jailbreak(&mut stamp, &stage.join("ikernel-root"), config)?;
-        Ok(Self { files, stamp, camera_zoom, cellular_host, native_cellular, jailbreak, nativemetal, synthesized_sums })
+        Ok(Self {
+            files,
+            stamp,
+            manifest_hash,
+            camera_zoom,
+            cellular_host,
+            native_cellular,
+            jailbreak,
+            nativemetal,
+            synthesized_sums,
+        })
     }
 
     pub(super) fn sync_cellular_overrides(&self, root: &Path) -> Result<()> {
@@ -346,7 +393,7 @@ impl Payload {
             unreachable!()
         };
         ensure!(
-            self.stamp.split(':').next() == Some(oneios_common::sha256_hex(sums.as_bytes()).as_str()),
+            self.manifest_hash == oneios_common::sha256_hex(sums.as_bytes()),
             "runtime changed during iOS preparation. Try again"
         );
         Ok(sums)
@@ -959,6 +1006,7 @@ mod tests {
             native_cellular,
             jailbreak: false,
             nativemetal: false,
+            manifest_hash: String::new(),
             synthesized_sums: false,
         };
         member(&root, STAMP, disabled.as_bytes());
@@ -1405,6 +1453,7 @@ mod tests {
             native_cellular: false,
             jailbreak: false,
             nativemetal: false,
+            manifest_hash: String::new(),
             synthesized_sums: false,
         };
         member(&root, STAMP, payload.stamp.as_bytes());
@@ -1467,6 +1516,7 @@ mod tests {
             native_cellular: false,
             jailbreak: false,
             nativemetal: false,
+            manifest_hash: String::new(),
             synthesized_sums: false,
         };
         assert!(!payload.current(&root).unwrap());
@@ -1476,6 +1526,35 @@ mod tests {
         assert!(payload.current(&root).unwrap());
         payload.stamp = "upgrade".into();
         assert!(!payload.current(&root).unwrap());
+    }
+
+    #[test]
+    fn only_installed_guest_inputs_invalidate_the_guest_but_all_manifest_changes_abort_an_install() {
+        let (stage, _guard) = super::super::tests::fixture();
+        legacy_kit(&stage);
+        let runtime = stage.join("runtime");
+        let load = || {
+            write_runtime_sha256(&runtime, &stage.join("runtime.sha256")).unwrap();
+            Payload::load(&stage, "", "SM-S928B", "24C69").unwrap()
+        };
+        let original = load();
+        for path in ["runtime.json", "kernel/24C69/gpuaddon", "bin/xnuhost", "bin/ikernel"] {
+            member(&runtime, path, b"new");
+            assert_eq!(load().stamp, original.stamp);
+            assert!(original.runtime_sums(&stage).unwrap_err().to_string().contains("runtime changed"));
+        }
+        let mut before = original.stamp;
+        for path in [
+            "bin/oneios-tool",
+            "bin/camctl",
+            "lib/guest/reims-graphics.bundle/reims-graphics",
+            "lib/guest/24C69/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+        ] {
+            member(&runtime, path, b"new");
+            let after = load().stamp;
+            assert_ne!(before, after, "{path}");
+            before = after;
+        }
     }
 
     #[test]

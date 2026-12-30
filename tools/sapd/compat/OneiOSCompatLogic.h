@@ -295,14 +295,49 @@ static inline int oneios_is_store_bag_host_c(const char *host)
     return !strcasecmp(host, "bag.itunes.apple.com") || !strcasecmp(host, "init.itunes.apple.com");
 }
 
+/* Where iOS 27.3 first sends every purchase, and all of a download of an app that is already owned:
+ * buylite.itunes.apple.com/buy/v1/confirmBuy. */
+static inline int oneios_store_is_confirm_buy_c(const char *path)
+{
+    return path && !strcmp(path, "/buy/v1/confirmBuy");
+}
+
+/* iTunes / Apple Music /commerce/ endpoints on buy.itunes.apple.com (e.g.
+ * /commerce/music/subscriptionStatus, /commerce/music/cloudLibrary/enable,
+ * /commerce/account/subscription/offers/device) reject MacAppStore/3.0 UA with HTTP 500/400 and
+ * succeed with HTTP 200 under iOS's native User-Agent (carrying dt:1) plus AMD headers and GUID. */
+static inline int oneios_store_is_commerce_path_c(const char *path)
+{
+    return path && !strncmp(path, "/commerce/", 10);
+}
+
+/* Apple Music Cloud Library / Genius Match / DAAP sync hosts (genius-3, genius-upload,
+ * genius-download, librarydaap on itunes.apple.com) and Apple telemetry (xp.apple.com) must keep
+ * iOS's native User-Agent. Rewriting genius-download to MacAppStore/3.0 returns raw gzip without
+ * Content-Encoding: gzip, breaking medialibraryd ML3SetCloudIDImportOperation and stalling
+ * Cloud Library sync at 25%. */
+static inline int oneios_is_music_library_sync_host_c(const char *host)
+{
+    if (!host)
+        return 0;
+    if (oneios_host_is_or_dash_suffix_c(host, "librarydaap.itunes.apple.com"))
+        return 1;
+    if (!strncasecmp(host, "genius-", 7) && host[7] != '\0' && host[7] != '.' &&
+        oneios_host_has_dot_suffix_c(host, "itunes.apple.com"))
+        return 1;
+    return !strcasecmp(host, "xp.apple.com");
+}
+
 /*
  * Whether an HTTPS request should carry the macOS store session User-Agent instead of iOS's native UA.
  * Explicit store/buy/auth and Apple Music/iTunesCloud endpoints match even when `X-Token` is absent
  * (e.g. cookie-only `mz_at0-` / `mz_at_ssl-` sessions after a silent PET refresh without `passwordToken`).
  * Any other non-excluded `*.apple.com` host matches dynamically when `has_store_auth` is set (`X-Token`,
  * `X-Dsid`, or store session cookie). Loopback, GSA, iCloud, AMP API (`amp-api*.apple.com`), bag/init
- * hosts (`bag.itunes.apple.com`, `init.itunes.apple.com`), non-Apple hosts, and account wizards always
- * keep iOS's native User-Agent.
+ * hosts (`bag.itunes.apple.com`, `init.itunes.apple.com`), `client-api.itunes.apple.com` (StorePlatform
+ * Music lookups), `genius-*.itunes.apple.com` / `librarydaap.itunes.apple.com` (Cloud Library Match/DAAP),
+ * `xp.apple.com`, `buylite.itunes.apple.com` / `/buy/v1/confirmBuy`, `buy.itunes.apple.com/commerce/...`,
+ * non-Apple hosts, and account wizards always keep iOS's native User-Agent.
  */
 static inline int oneios_store_request_needs_session_ua_c(const char *host, const char *path, int has_store_auth)
 {
@@ -320,6 +355,23 @@ static inline int oneios_store_request_needs_session_ua_c(const char *host, cons
     if (oneios_is_store_bag_host_c(host))
         return 0;
     if (oneios_store_is_account_wizard_c(path))
+        return 0;
+    /* iOS 27.3 sends new app purchases and redownloads to buylite.itunes.apple.com/buy/v1/confirmBuy.
+     * STDRDL redownloads are rewritten to volumeStoreDownloadProduct with Configurator/2.21 in
+     * AMSURLSession; non-STDRDL purchases (e.g. iPhone-only apps like Strava) must keep iOS's native
+     * User-Agent so Apple does not reject them with "This app is not compatible with your Mac". */
+    if (oneios_host_is_or_dash_suffix_c(host, "buylite.itunes.apple.com") || oneios_store_is_confirm_buy_c(path))
+        return 0;
+    /* StorePlatform Music lookups (client-api.itunes.apple.com/WebObjects/MZStorePlatform.woa/wa/lookup)
+     * return HTTP 403 when rewritten to MacAppStore/3.0 UA, and HTTP 200 with native iOS UA. */
+    if (oneios_host_is_or_dash_suffix_c(host, "client-api.itunes.apple.com"))
+        return 0;
+    /* Apple Music Cloud Library / Genius Match / DAAP sync and telemetry keep native iOS UA. */
+    if (oneios_is_music_library_sync_host_c(host))
+        return 0;
+    /* Apple Music /commerce/ endpoints on buy.itunes.apple.com return HTTP 500/400 with MacAppStore UA
+     * and HTTP 200 with native iOS UA (carrying dt:1) + AMD headers + aligned GUID. */
+    if (oneios_host_is_or_dash_suffix_c(host, "buy.itunes.apple.com") && oneios_store_is_commerce_path_c(path))
         return 0;
 
     const int is_apple = oneios_host_has_dot_suffix_c(host, "apple.com");
@@ -567,7 +619,8 @@ static inline int oneios_store_request_needs_amd_headers_c(const char *host, con
         return 0;
     if (oneios_store_is_auth_native_endpoint_c("POST", host, path))
         return 1;
-    if (oneios_host_is_or_dash_suffix_c(host, "musicstatus.itunes.apple.com") ||
+    if (oneios_host_is_or_dash_suffix_c(host, "buy.itunes.apple.com") ||
+        oneios_host_is_or_dash_suffix_c(host, "musicstatus.itunes.apple.com") ||
         oneios_host_is_or_dash_suffix_c(host, "entitlements.itunes.apple.com") ||
         oneios_host_is_or_dash_suffix_c(host, "downloaddispatch.itunes.apple.com") ||
         oneios_host_is_or_dash_suffix_c(host, "radio.itunes.apple.com") ||
@@ -986,13 +1039,6 @@ static inline int oneios_os_version_is_compatible_c(const char *minimum_os_versi
 static inline int oneios_store_failure_type_is_transient_c(const char *failure_type)
 {
     return failure_type != NULL && strcmp(failure_type, "5002") == 0;
-}
-
-/* Where iOS 27.3 first sends every purchase, and all of a download of an app that is already owned:
- * buylite.itunes.apple.com/buy/v1/confirmBuy. */
-static inline int oneios_store_is_confirm_buy_c(const char *path)
-{
-    return path && !strcmp(path, "/buy/v1/confirmBuy");
 }
 
 /* The number of the account's store server ("itspod=55" in its cookies), or 0. */

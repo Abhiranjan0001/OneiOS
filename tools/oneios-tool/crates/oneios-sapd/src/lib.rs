@@ -37,6 +37,8 @@ pub const SAPD_ASSETS_DIR: &str = "sapd-home/Library/Caches/ipatool/sap/apple-as
 pub const AOSKIT_REL: &str = "sapd-home/fp-engines/AOSKit_x86_64";
 pub const AOSKIT_ZLIB_REL: &str = "sapd-home/fp-engines/AOSKit_x86_64.zlib";
 pub const APPLE_ACCOUNT_REL: &str = "sapd-home/fp-engines/AppleAccount_26A434";
+pub const FAIRPLAYD_REL: &str = "sapd-home/fp-engines/fairplayd_26A434";
+pub const FAIRPLAY_KEXT_REL: &str = "sapd-home/fp-engines/FairPlayIOKit_26A434";
 /// Exact pinned SHA-256 of the OS X 10.9 AOSKit x86-64 Mach-O slice (mirrors `tools/sapd/src/nac.rs`).
 pub const AOSKIT_SHA256: &str = "86c2474b9fedd54e5624afb5907d5cae3b2b51c2cd012eeed1503eac30788a94";
 pub const MESCAL_DYLIB: &str = "lib/libhakios-mescal.dylib";
@@ -305,8 +307,8 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabl
             &tree.join("oneios/sapd").join(SAPD_ASSETS_DIR).join(name),
         )?;
     }
-    // Stage Absinthe/NAC whitebox slices (iCloud qualify handshake) when present in sapd_dir.
-    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL] {
+    // Stage Absinthe/NAC and FairPlay Unicorn engine slices when present in sapd_dir.
+    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL] {
         let src = sapd_dir.join(rel);
         if src.is_file() {
             copy_file(&src, &tree.join("oneios/sapd").join(rel))?;
@@ -415,7 +417,7 @@ fn service_files(
             0o644,
         )?;
     }
-    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL] {
+    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL] {
         let src = sapd_dir.join(rel);
         if src.is_file() {
             push(&mut files, &src, format!("oneios/sapd/{rel}"), 0o644)?;
@@ -655,6 +657,8 @@ fn run(o: &Opts) -> Result<()> {
 #[cfg(test)]
 mod tests;
 
+/// `oneios-tool sapd fairplay-fetch`: extract the pinned macOS 27.0.1 (`26A434`) arm64e `fairplayd` and `FairPlayIOKit`.
+pub mod fairplay_fetch;
 /// `oneios-tool sapd kit-fetch`: the SAPD kit and Apple's four pinned SAP files into an empty folder on the phone
 /// (docs/releases.md, "The SAPD kit").
 pub mod kit;

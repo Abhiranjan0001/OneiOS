@@ -10,6 +10,7 @@
 #
 #   oneios_switch.sh            the session (preflight, stop, start xnuhost)
 #   oneios_switch.sh --check    the preflight only; changes nothing
+# Native iOS can restart after teardown, with optional session-only binaries from phone restart-ios.
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
 # Pending Android label checks get one attempt before the switch repeats preflight.
 # --check only validates an installed root or the inputs for that preparation.
@@ -595,25 +596,55 @@ check_list() {
         IDS="$STAGE/$kind.ids"
         [ -f "$IDS" ] && root_only "$IDS" || refuse "$kind.ids is missing or not root's: stage the $kind again"
     fi
-    while read -r sum name || [ -n "$sum" ]; do
-        f="$STAGE/$kind/$name"
-        [ -f "$f" ] && [ ! -L "$f" ] || refuse "$kind/$name is missing or a link: stage the $kind again"
-        root_only "$f" || refuse "$kind/$name is not root's or is writable by others"
-        hash=1
-        if [ "$how" != full ]; then
-            want=$(awk -v n="$name" '$2 == n { print $1 }' "$IDS")
-            [ -n "$want" ] && [ "$(file_id "$f")" = "$want" ] ||
-                refuse "$kind/$name changed since it was staged: stage the $kind again"
-            if [ "$how" = quick ]; then hash=0
-            # (awk, not the shell: Android's sh counts in 32 bits, and an image of several GB wraps.)
-            else [ "${ONEIOS_VERIFY_IMAGE:-0}" = 1 ] || awk -v b="$(stat -c %s "$f" 2>/dev/null)" 'BEGIN { exit !(b + 0 < 67108864) }' || hash=0
-            fi
-        fi
-        if [ $hash = 1 ]; then
-            [ "$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)" = "$sum" ] ||
-                refuse "$kind/$name does not match its SHA-256: stage the $kind again"
-        fi
-    done < "$SUMS"
+    # Validate names before passing them to xargs. Each batch stays below ARG_MAX.
+    # Compare by path and require complete output, including if a tool fails mid-batch.
+    # No file contents are read until the whole metadata pass succeeds.
+    error=$(
+        cd "$STAGE/$kind" || exit 1
+        names=$(awk '{print $2}' "$SUMS") || exit 1
+        metadata=$(printf '%s\n' "$names" | xargs -n 128 stat -c '%u %A %d:%i:%s:%Y %n' 2>/dev/null) ||
+            { echo "a listed file is missing or unreadable"; exit 1; }
+        selected=$(printf '%s\n' "$metadata" | awk -v owner="$OWNER" -v mode="$how" -v ids="${IDS:-}" \
+            -v all="${ONEIOS_VERIFY_IMAGE:-0}" -v sums="$SUMS" '
+            BEGIN {
+                while ((getline < sums) > 0) expected[$2]=1
+                if (mode != "full") while ((getline < ids) > 0) {
+                    if ($2 in id) id[$2]=""; else id[$2]=$1
+                }
+            }
+            function fail(msg) { print "!" msg; bad=1; exit 1 }
+            {
+                name=$4
+                if (NF!=4 || !(name in expected)) fail("unexpected stat result")
+                delete expected[name]
+                if (substr($2,1,1)!="-") fail(name " is missing or a link")
+                if ($1!=owner || substr($2,6,1)=="w" || substr($2,9,1)=="w")
+                    fail(name " has unsafe ownership or permissions")
+                if (mode!="full" && id[name]!=$3) fail(name " changed since it was staged")
+                split($3,parts,":")
+                if (mode=="full" || (mode!="quick" && (all==1 || parts[3]+0<67108864))) print name
+            }
+            END { if (!bad) for (name in expected) fail(name " is missing") }
+        ') || { printf '%s\n' "$selected" | sed -n 's/^!//p'; exit 1; }
+        [ -n "$selected" ] || exit 0
+        hashes=$(printf '%s\n' "$selected" | xargs -n 128 sha256sum) ||
+            { echo "could not hash staged files"; exit 1; }
+        # Android awk rejects literal newlines in -v values. Feed both lists
+        # through stdin. The validated paths above can never start with '-'.
+        printf '%s\n' "$selected" '--' "$hashes" | awk -v sums="$SUMS" '
+            BEGIN { while ((getline < sums) > 0) sha[$2]=$1 }
+            !reading_hashes && $0=="--" { reading_hashes=1; next }
+            !reading_hashes { need[$0]=1; next }
+            NF!=2 || !($2 in need) || ("x" $1)!=("x" sha[$2]) {
+                print $2 " does not match its SHA-256"; bad=1; exit 1
+            }
+            { delete need[$2] }
+            END {
+                if (!reading_hashes) { print "incomplete hash list"; exit 1 }
+                if (!bad) for (name in need) { print name " was not hashed"; exit 1 }
+            }
+        '
+    ) || refuse "$kind/${error:-cannot verify staged files}: stage the $kind again"
     # Nothing the list does not name (a leftover would be visible to xnuhost): one awk that reads the list once,
     # not one awk for each file.
     extra=$(cd "$STAGE/$kind" && find . ! -type d | sed 's|^\./||' |
@@ -2584,11 +2615,38 @@ case "$MODE" in
         # xnuhost, so the file holds xnuhost's own pid, as the switch, the watcher and the return expect. It runs in
         # the foreground: a shell without job control starts a background (&) command with SIGINT and SIGQUIT
         # ignored, and xnuhost takes SIGINT as a return and SIGQUIT as its dump.
-        AT="running /data/runtime/$R_XNUHOST"
-        echo "oneios inner: $(date '+%F %T') starting /data/runtime/$R_XNUHOST"
-        /system/bin/sh -c 'echo $$ > /data/session/xnuhost.pid || exit 70; exec "$@"' xnuhost "$@"
-        rc=$?
-        XP=$(cat /data/session/xnuhost.pid 2>/dev/null)
+        restarts=0
+        while :; do
+            AT="running /data/runtime/$R_XNUHOST"
+            echo "oneios inner: $(date '+%F %T') starting /data/runtime/$R_XNUHOST"
+            /system/bin/sh -c 'echo $$ > /data/session/xnuhost.pid || exit 70; exec "$@"' xnuhost "$@"
+            rc=$?
+            XP=$(cat /data/session/xnuhost.pid 2>/dev/null)
+            [ "$ENG" = ikernel ] && [ -f /data/session/ready ] || break
+            case "$XP" in ''|*[!0-9]*) break ;; esac
+            # Only an explicit guest restart (EXIT_RESTART), or a clean stop
+            # requested by the host for this PID. A return always wins.
+            request=/data/control/restart.$XP
+            [ "$rc" = 3 ] || { [ "$rc" = 0 ] && [ -f "$request/ready" ]; } || break
+            [ "$(cat /data/control/state)" = running ] && [ ! -e /data/session/return.request ] || break
+            [ "$restarts" -lt 16 ] || die_inner "restart limit reached"
+            restarts=$((restarts + 1))
+            rm -f /data/session/ready || die_inner "could not reset readiness"
+            if [ -f "$request/ready" ]; then
+                # The host verified and published these private files under the
+                # read-only control bind. Mount only in this session's namespace.
+                for binary in xnuhost ikernel ikernel-gpuhost; do
+                    [ -f "$request/$binary" ] || continue
+                    dest=/data/runtime/bin/$binary
+                    /data/control/busybox mount --bind "$request/$binary" "$dest" &&
+                        /data/control/busybox mount -o remount,bind,ro "$dest" "$dest" ||
+                        die_inner "could not mount session patch for $binary"
+                    echo "oneios inner: session patch applied to $binary"
+                done
+            fi
+            [ "$(cat /data/control/state)" = running ] && [ ! -e /data/session/return.request ] || break
+            echo "oneios inner: restarting native iOS after xnuhost $XP teardown"
+        done
         how=$(end_how "$rc")
         echo "oneios inner: $(date '+%F %T') xnuhost ${XP:-?} ended: $how"
         echo "pid ${XP:-?} $(end_record "$rc")" 2>/dev/null > /data/session/xnuhost.exit
@@ -3010,6 +3068,8 @@ case "$MODE" in
         esac
         pid=$(cat "$CTL/xnuhost.pid" 2>/dev/null)
         ns=$(cat "$CTL/mntns" 2>/dev/null)
+        inner=$(cat "$CTL/inner.pid" 2>/dev/null)
+        handoff=0
         t=0
         while :; do
             # A return someone else started (the app, adb, the key readers) is
@@ -3021,14 +3081,33 @@ case "$MODE" in
             esac
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
             if ! { [ -n "$pid" ] && [ "$(readlink "$P/$pid/ns/mnt" 2>/dev/null)" = "$ns" ]; }; then
+                # session/ is guest-writable. Only adopt the inner shell's own
+                # xnuhost child, in the original namespace. Keep checking returns
+                # and feeding the wakelock during the bounded handoff.
+                if [ -f "$CTL/restart-v1" ] && [ "$handoff" -lt 10 ] &&
+                    [ -n "$inner" ] && [ "$(readlink "$P/$inner/ns/mnt" 2>/dev/null)" = "$ns" ]; then
+                    handoff=$((handoff + 1))
+                    next=$(cat "$SESSION/xnuhost.pid" 2>/dev/null)
+                    case "$next" in ''|*[!0-9]*) next= ;; esac
+                    if [ -n "$next" ] && [ "$next" != "$pid" ] &&
+                        [ "$(readlink "$P/$next/ns/mnt" 2>/dev/null)" = "$ns" ] &&
+                        [ "$(awk '/^PPid:/ {print $2}' "$P/$next/status" 2>/dev/null)" = "$inner" ] &&
+                        [ "$(cat "$P/$next/comm" 2>/dev/null)" = xnuhost ]; then
+                        echo "$next" > "$CTL/xnuhost.pid.tmp" && mv -f "$CTL/xnuhost.pid.tmp" "$CTL/xnuhost.pid" ||
+                            go "cannot record new xnuhost"
+                        echo "watcher: native restart $pid -> $next"
+                        pid=$next handoff=0 t=0
+                    fi
+                else
                 # How it ended (the inner shell's record) and what the host saw of it, before anything else.
                 how=$(end_of "$pid")
                 death_notes "$pid"
                 SCREEN=$(why_ended)
                 [ "$SCREEN" != "xnuhost ended" ] || [ "$how" = "how is not recorded" ] || SCREEN="xnuhost ended: $how"
                 go "xnuhost $pid ended: $how (last log lines: $(tail -n 3 "$SESSION/xnuhost.log" 2>/dev/null | tr '\n' '|' | cut -c1-300))"
+                fi
             fi
-            if [ "$MAX" -gt 0 ] && [ ! -e "$SESSION/ready" ] && [ $t -ge "$MAX" ]; then
+            if [ "$handoff" = 0 ] && [ "$MAX" -gt 0 ] && [ ! -e "$SESSION/ready" ] && [ $t -ge "$MAX" ]; then
                 SCREEN="iOS did not come up within ${MAX} s"
                 go "the guest did not report ready within ${MAX}s"
             fi
@@ -3287,6 +3366,7 @@ if [ "$SMODE" = takeover ]; then
 fi
 if [ "$ENGINE" = ikernel ]; then
     echo ikernel > "$B/engine" || refuse "could not make $B/engine (the runtime engine)"
+    [ -n "$MACOS_IKERNEL_ROOT" ] || echo 1 > "$CTL/restart-v1"
     if [ "$AUTOMATIC" = 1 ]; then
         echo 1 > "$B/require-metal" || refuse "could not record the automatic profile's Metal requirement"
     fi

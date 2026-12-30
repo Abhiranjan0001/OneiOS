@@ -75,17 +75,17 @@ fn refresh_roots(
         Ok(meta.ino())
     };
     let active_inode = verified_inode(&active)?;
-    // Guest installation publishes its stamp before this pass, including on
-    // standalone installs. A change to its contents resets the retry budget.
-    let stamp = active.join(guest::STAMP);
-    let guest = if optional(&stamp)?.is_some() {
-        ensure!(regular(&stamp)? <= 4096, "invalid guest stamp");
-        oneios_common::sha256_file(&stamp)?.1
-    } else {
-        String::new()
-    };
     let mut pending = false;
     let mut apply = |root: &Path, inode: u64| -> Result<()> {
+        // Guest installation publishes its stamp before this pass, including on
+        // standalone installs. A change to its contents resets the retry budget.
+        let stamp = root.join(guest::STAMP);
+        let guest = if optional(&stamp)?.is_some() {
+            ensure!(regular(&stamp)? <= 4096, "invalid guest stamp");
+            oneios_common::sha256_file(&stamp)?.1
+        } else {
+            String::new()
+        };
         // The record stays beside this path even if selection swaps the roots.
         let key = format!("{build} {guest} {inode}");
         let record = root.parent().unwrap().join(RECORD);
@@ -356,6 +356,14 @@ mod tests {
         assert_eq!(run(&active), [active.clone(), copy.clone()]);
         assert_eq!(run(&active), std::slice::from_ref(&active));
         assert!(run(&active).is_empty());
+        // Updating only the live guest must not walk an unchanged rollback copy.
+        let stamp = active.join(guest::STAMP);
+        fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+        fs::write(&stamp, b"new active kit").unwrap();
+        assert_eq!(run(&copy), std::slice::from_ref(&active));
+        let saved = copy.join(guest::STAMP);
+        fs::write(&saved, b"new saved kit").unwrap();
+        assert_eq!(run(&active), std::slice::from_ref(&copy));
         fs::remove_file(slot.join(RECORD)).unwrap();
         assert_eq!(run(&copy), std::slice::from_ref(&copy));
         fs::write(tree, b"unverified").unwrap();

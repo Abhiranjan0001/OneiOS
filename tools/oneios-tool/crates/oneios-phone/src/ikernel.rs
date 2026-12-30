@@ -2054,7 +2054,12 @@ pub fn collect_update_items(
             rel,
             "lib/guest/reims-graphics.bundle/reims-graphics" | "lib/libreims_vgpu.so" | "lib/libvulkan_freedreno.so"
         );
-        let mode = if rel.starts_with("bin/") || gpu_executable || guest_executable { "0755" } else { "0644" };
+        let switch_script = matches!(rel, "scripts/oneios_switch.sh" | "scripts/oneios_return.sh");
+        let mode = if rel.starts_with("bin/") || gpu_executable || guest_executable || switch_script {
+            "0755"
+        } else {
+            "0644"
+        };
         items.push(UpdateItem {
             local: local.to_path_buf(),
             rel: rel.to_string(),
@@ -5613,6 +5618,10 @@ esac
         assert!(root_only.find("pidof xnuhost ikernel").unwrap() < root_only.find("cp ").unwrap());
         assert!(!root_only.contains("runtime.sha256"));
         assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None, None, None).is_err());
+        let files = ["scripts/oneios_switch.sh", "scripts/oneios_return.sh", "runtime.json"]
+            .map(|rel| format!("{rel}={}", gh.display()));
+        let update = collect_update_items(None, None, None, &files, None, None, None, None).unwrap();
+        assert_eq!(update.iter().map(|item| item.mode).collect::<Vec<_>>(), ["0755", "0755", "0644"]);
         let bundle = collect_update_items(
             None,
             None,

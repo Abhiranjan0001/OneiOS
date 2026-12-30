@@ -288,11 +288,9 @@ pub(crate) trait RandomAccess: Send + Sync {
     }
 }
 
-/// In-memory `RandomAccess` source (used by tests and standalone layers).
-#[cfg(test)]
+/// In-memory `RandomAccess` source (used by inline decmpfs files and tests).
 pub(crate) struct MemorySource(pub(crate) Vec<u8>);
 
-#[cfg(test)]
 impl RandomAccess for MemorySource {
     fn size(&self) -> u64 {
         self.0.len() as u64
@@ -306,6 +304,37 @@ impl RandomAccess for MemorySource {
         let n = buf.len().min(self.0.len() - start);
         buf[..n].copy_from_slice(&self.0[start..start + n]);
         Ok(n)
+    }
+}
+
+/// Windowed slice over a backing `RandomAccess` (e.g., an APFS partition inside a GPT disk image).
+pub(crate) struct OffsetSource {
+    inner: Arc<dyn RandomAccess>,
+    base: u64,
+    size: u64,
+}
+
+impl OffsetSource {
+    pub(crate) fn new(inner: Arc<dyn RandomAccess>, base: u64, size: u64) -> Result<Self> {
+        let end = base.checked_add(size).ok_or_else(|| anyhow!("offset source range overflow"))?;
+        if end > inner.size() {
+            bail!("offset source {base}+{size} exceeds backing size {}", inner.size());
+        }
+        Ok(Self { inner, base, size })
+    }
+}
+
+impl RandomAccess for OffsetSource {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() || offset >= self.size {
+            return Ok(0);
+        }
+        let n = buf.len().min((self.size - offset) as usize);
+        self.inner.read_at(self.base + offset, &mut buf[..n])
     }
 }
 
@@ -1115,6 +1144,30 @@ fn decode_fse_block(
         bail!("lzfse: bad LMD final state");
     }
     Ok(block_end)
+}
+
+/// Decode a single APFS decmpfs LZVN block (raw `0x06` prefix or LZVN stream).
+pub(crate) fn lzvn_decode_block(src: &[u8], expected: usize) -> Result<Vec<u8>> {
+    if src.first() == Some(&0x06) && src.len() == expected + 1 {
+        return Ok(src[1..].to_vec());
+    }
+    let mut out = vec![0u8; expected];
+    let res = lzvn_run_lzfse(src, &mut out, 0, expected);
+    let written = match res {
+        Ok((_, w)) => w,
+        Err(_) => {
+            // Some decmpfs LZVN encoders omit trailing zero padding after the `0x06` EOS opcode.
+            let mut padded = Vec::with_capacity(src.len() + 8);
+            padded.extend_from_slice(src);
+            padded.extend_from_slice(&[0u8; 8]);
+            out.fill(0);
+            lzvn_run_lzfse(&padded, &mut out, 0, expected)?.1
+        }
+    };
+    if written != expected {
+        bail!("invalid LZVN block length {written}, expected {expected}");
+    }
+    Ok(out)
 }
 
 fn lzvn_run_lzfse(src: &[u8], out: &mut [u8], mut pos: usize, end: usize) -> Result<(usize, usize)> {
@@ -1982,13 +2035,16 @@ const APFS_BTNODE_FIXED_KV: u16 = 0x0004;
 const APFS_BTNODE_NOHEADER: u16 = 0x0010;
 const APFS_NX_MAGIC: u32 = 0x4253_584e; // NXSB
 const APFS_APSB_MAGIC: u32 = 0x4253_5041; // APSB
+const APFS_J_TYPE_INODE: u8 = 3;
 const APFS_J_TYPE_XATTR: u8 = 4;
 const APFS_J_TYPE_FILE_EXTENT: u8 = 8;
 const APFS_J_TYPE_DIR_REC: u8 = 9;
 const APFS_ROOT_DIR: u64 = 2;
 const APFS_DT_DIR: u16 = 4;
 const APFS_XATTR_DATA_STREAM: u16 = 0x0001;
+const APFS_INO_EXT_TYPE_DSTREAM: u8 = 8;
 const DECMPFS_MAGIC: u32 = 0x636d_7066; // "cmpf" LE ("fpmc" on disk)
+const MAX_APFS_READ_FILE: u64 = 512 << 20;
 
 pub(crate) fn apfs_fletcher64(data: &[u8]) -> u64 {
     const MOD: u64 = 0xffff_ffff;
@@ -2354,8 +2410,64 @@ pub(crate) struct ApfsVolume {
     fext_tree_oid: u64,
 }
 
+/// If `reader` is a GPT-partitioned disk image rather than a raw APFS container,
+/// locate the first GPT partition starting with an `NXSB` container superblock
+/// and return a sliced `OffsetSource` rooted at that partition.
+fn unwrap_apfs_container(reader: Arc<dyn RandomAccess>) -> Result<Arc<dyn RandomAccess>> {
+    if reader.size() < 4096 {
+        bail!("APFS image is too small ({} bytes)", reader.size());
+    }
+    let head = reader.read_bytes_at(0, 36)?;
+    if &head[32..36] == b"NXSB" {
+        return Ok(reader);
+    }
+    for sector in [512u64, 4096u64] {
+        if sector + 92 > reader.size() {
+            continue;
+        }
+        let gpt = reader.read_bytes_at(sector, 92)?;
+        if &gpt[..8] != b"EFI PART" {
+            continue;
+        }
+        let entries_lba = u64_le(&gpt, 72).unwrap();
+        let count = (u32_le(&gpt, 80).unwrap() as u64).min(128);
+        let entry_size = u32_le(&gpt, 84).unwrap() as usize;
+        if entry_size < 56 || entry_size > 4096 {
+            continue;
+        }
+        let Some(table_off) = entries_lba.checked_mul(sector) else { continue };
+        for i in 0..count {
+            let Some(off) = table_off.checked_add(i * entry_size as u64) else { break };
+            if off + entry_size as u64 > reader.size() {
+                break;
+            }
+            let entry = reader.read_bytes_at(off, entry_size)?;
+            if entry[..16].iter().all(|&b| b == 0) {
+                continue;
+            }
+            let first_lba = u64_le(&entry, 32).unwrap();
+            let last_lba = u64_le(&entry, 40).unwrap();
+            let Some(part_off) = first_lba.checked_mul(sector) else { continue };
+            if part_off + 36 > reader.size() {
+                continue;
+            }
+            let probe = reader.read_bytes_at(part_off, 36)?;
+            if &probe[32..36] == b"NXSB" {
+                let part_size = if last_lba >= first_lba {
+                    (last_lba - first_lba + 1).saturating_mul(sector).min(reader.size() - part_off)
+                } else {
+                    reader.size() - part_off
+                };
+                return Ok(Arc::new(OffsetSource::new(reader, part_off, part_size)?));
+            }
+        }
+    }
+    bail!("no APFS container (NXSB) found in image")
+}
+
 impl ApfsVolume {
     pub(crate) fn open(reader: Arc<dyn RandomAccess>) -> Result<Self> {
+        let reader = unwrap_apfs_container(reader)?;
         let mut nxsb = {
             let block = reader.read_bytes_at(0, 4096)?;
             if !apfs_verify_object(&block) {
@@ -2565,42 +2677,169 @@ impl ApfsVolume {
         Ok(extents)
     }
 
-    /// Open a type-14 LZBITMAP-compressed file via its `com.apple.ResourceFork` data stream.
-    pub(crate) fn open_lzbitmap_file(&self, path: &str) -> Result<Arc<dyn RandomAccess>> {
-        let oid = self.resolve_oid(path)?;
-        let decmpfs_val = self
-            .lookup_xattr_raw(oid, "com.apple.decmpfs")?
-            .ok_or_else(|| anyhow!("{path} has no com.apple.decmpfs xattr"))?;
-        if decmpfs_val.len() < 4 {
-            bail!("{path}: decmpfs xattr truncated");
+    fn lookup_inode(&self, oid: u64) -> Result<(u64, u64)> {
+        let (root_node, ctx) = apfs_open_tree(
+            &*self.reader,
+            self.catalog_root,
+            self.block_size,
+            0,
+            0,
+            Some(self.vol_omap_root),
+            Some(self.sealed_tree_base),
+        )?;
+        let val = apfs_btree_lookup_node(&root_node, &ctx, &|k| Self::catalog_cmp(oid, APFS_J_TYPE_INODE, k), 0)?
+            .ok_or_else(|| anyhow!("APFS object {oid} has no inode record"))?;
+        if val.len() < 92 {
+            bail!("APFS inode record for {oid} is too short ({} bytes)", val.len());
         }
-        let flags = u16_le(&decmpfs_val, 0).unwrap();
-        let data_len = u16_le(&decmpfs_val, 2).unwrap() as usize;
-        if flags & APFS_XATTR_DATA_STREAM != 0 || 4 + data_len > decmpfs_val.len() || data_len < 16 {
-            bail!("{path}: unsupported com.apple.decmpfs layout");
+        let private_id = u64_le(&val, 8).unwrap();
+        let mut size = u64_le(&val, 84).unwrap();
+        if let Some(xf_count) = u16_le(&val, 92) {
+            let count = xf_count as usize;
+            let mut at = 96 + 4 * count;
+            for i in 0..count {
+                let desc = 96 + 4 * i;
+                if desc + 4 > val.len() {
+                    break;
+                }
+                let x_type = val[desc];
+                let x_len = u16_le(&val, desc + 2).unwrap() as usize;
+                if x_type == APFS_INO_EXT_TYPE_DSTREAM {
+                    if let Some(ds_size) = u64_le(&val, at) {
+                        size = ds_size;
+                    }
+                    break;
+                }
+                at = at.saturating_add((x_len + 7) & !7);
+            }
         }
-        let hdr = &decmpfs_val[4..4 + data_len];
-        if u32_le(hdr, 0) != Some(DECMPFS_MAGIC) {
-            bail!("{path}: invalid decmpfs magic");
-        }
-        let comp_type = u32_le(hdr, 4).unwrap();
-        let uncompressed_size = u64_le(hdr, 8).unwrap();
-        if comp_type != 14 {
-            bail!("{path} is not LZBITMAP compressed (type={comp_type})");
-        }
+        Ok((private_id, size))
+    }
 
+    fn lookup_xattr_bytes(&self, oid: u64, name: &str) -> Result<Option<Vec<u8>>> {
+        let Some(raw) = self.lookup_xattr_raw(oid, name)? else {
+            return Ok(None);
+        };
+        if raw.len() < 4 {
+            bail!("APFS xattr {name} truncated");
+        }
+        let flags = u16_le(&raw, 0).unwrap();
+        if (flags & APFS_XATTR_DATA_STREAM) != 0 {
+            if raw.len() < 4 + 16 {
+                bail!("APFS stream xattr {name} truncated");
+            }
+            let obj_id = u64_le(&raw, 4).unwrap();
+            let stream_size = u64_le(&raw, 12).unwrap();
+            if stream_size > MAX_APFS_READ_FILE {
+                bail!("APFS stream xattr {name} exceeds size limit ({stream_size} bytes)");
+            }
+            let extents = self.data_extents(obj_id)?;
+            let fork = ApfsForkReader::new(Arc::clone(&self.reader), self.block_size, &extents, stream_size)?;
+            Ok(Some(fork.read_bytes_at(0, stream_size as usize)?))
+        } else {
+            let data_len = u16_le(&raw, 2).unwrap() as usize;
+            if 4 + data_len > raw.len() {
+                bail!("APFS inline xattr {name} truncated");
+            }
+            Ok(Some(raw[4..4 + data_len].to_vec()))
+        }
+    }
+
+    fn open_resource_fork(&self, oid: u64, path: &str) -> Result<Arc<dyn RandomAccess>> {
         let rsrc_val = self
             .lookup_xattr_raw(oid, "com.apple.ResourceFork")?
             .ok_or_else(|| anyhow!("{path} has no com.apple.ResourceFork xattr"))?;
-        if rsrc_val.len() < 4 + 48 || (u16_le(&rsrc_val, 0).unwrap() & APFS_XATTR_DATA_STREAM) == 0 {
+        if rsrc_val.len() < 4 + 16 || (u16_le(&rsrc_val, 0).unwrap() & APFS_XATTR_DATA_STREAM) == 0 {
             bail!("{path}: com.apple.ResourceFork is not a data stream");
         }
         let obj_id = u64_le(&rsrc_val, 4).unwrap();
         let fork_size = u64_le(&rsrc_val, 12).unwrap();
         let extents = self.data_extents(obj_id)?;
-        let fork: Arc<dyn RandomAccess> =
-            Arc::new(ApfsForkReader::new(Arc::clone(&self.reader), self.block_size, &extents, fork_size)?);
-        Ok(Arc::new(LzBitmapForkReader::new(fork, uncompressed_size)?))
+        Ok(Arc::new(ApfsForkReader::new(Arc::clone(&self.reader), self.block_size, &extents, fork_size)?))
+    }
+
+    /// Open any APFS regular file as a `RandomAccess` stream, transparently handling
+    /// regular extents as well as `com.apple.decmpfs` (LZBITMAP type 14, LZVN type 8,
+    /// LZFSE type 12, and inline types 7 / 11 / 13).
+    pub(crate) fn open_file(&self, path: &str) -> Result<Arc<dyn RandomAccess>> {
+        let oid = self.resolve_oid(path)?;
+        if let Some(hdr) = self.lookup_xattr_bytes(oid, "com.apple.decmpfs")? {
+            if hdr.len() < 16 || u32_le(&hdr, 0) != Some(DECMPFS_MAGIC) {
+                bail!("{path}: invalid com.apple.decmpfs header");
+            }
+            let comp_type = u32_le(&hdr, 4).unwrap();
+            let uncompressed_size = u64_le(&hdr, 8).unwrap();
+            let payload = &hdr[16..];
+            match comp_type {
+                7 => {
+                    let expected = usize::try_from(uncompressed_size).map_err(|_| anyhow!("size overflow"))?;
+                    let data = lzvn_decode_block(payload, expected)
+                        .with_context(|| format!("{path}: decode inline LZVN decmpfs"))?;
+                    return Ok(Arc::new(MemorySource(data)));
+                }
+                11 => {
+                    let expected = usize::try_from(uncompressed_size).map_err(|_| anyhow!("size overflow"))?;
+                    let data = if payload.first() != Some(&b'b') && payload.len() == expected + 1 {
+                        payload[1..].to_vec()
+                    } else {
+                        lzfse_decode(payload, expected)
+                            .with_context(|| format!("{path}: decode inline LZFSE decmpfs"))?
+                    };
+                    if data.len() != expected {
+                        bail!("{path}: inline LZFSE decoded {} bytes, expected {expected}", data.len());
+                    }
+                    return Ok(Arc::new(MemorySource(data)));
+                }
+                13 => {
+                    let expected = usize::try_from(uncompressed_size).map_err(|_| anyhow!("size overflow"))?;
+                    let data = if payload.first() == Some(&0xff) && payload.len() == expected + 1 {
+                        payload[1..].to_vec()
+                    } else {
+                        lzbitmap_decompress(payload, expected)
+                            .with_context(|| format!("{path}: decode inline LZBITMAP decmpfs"))?
+                    };
+                    if data.len() != expected {
+                        bail!("{path}: inline LZBITMAP decoded {} bytes, expected {expected}", data.len());
+                    }
+                    return Ok(Arc::new(MemorySource(data)));
+                }
+                8 => {
+                    let fork = self.open_resource_fork(oid, path)?;
+                    return Ok(Arc::new(DecmpfsForkReader::new(fork, uncompressed_size, DecmpfsMethod::Lzvn)?));
+                }
+                12 => {
+                    let fork = self.open_resource_fork(oid, path)?;
+                    return Ok(Arc::new(DecmpfsForkReader::new(fork, uncompressed_size, DecmpfsMethod::Lzfse)?));
+                }
+                14 => {
+                    let fork = self.open_resource_fork(oid, path)?;
+                    return Ok(Arc::new(DecmpfsForkReader::new(fork, uncompressed_size, DecmpfsMethod::LzBitmap)?));
+                }
+                other => bail!("{path}: unsupported com.apple.decmpfs compression type {other}"),
+            }
+        }
+        let (private_id, file_size) = self.lookup_inode(oid)?;
+        if file_size == 0 {
+            return Ok(Arc::new(MemorySource(Vec::new())));
+        }
+        let extents = self.data_extents(private_id)?;
+        Ok(Arc::new(ApfsForkReader::new(Arc::clone(&self.reader), self.block_size, &extents, file_size)?))
+    }
+
+    /// Read an entire APFS file into memory (extents, LZBITMAP, LZVN, LZFSE, or inline decmpfs).
+    #[allow(dead_code)]
+    pub(crate) fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        let file = self.open_file(path)?;
+        let size = file.size();
+        if size > MAX_APFS_READ_FILE {
+            bail!("{path}: file size {size} exceeds read_file limit");
+        }
+        file.read_bytes_at(0, size as usize)
+    }
+
+    /// Open a compressed (or regular) APFS file as a random-access stream (used by dyld shared cache).
+    pub(crate) fn open_lzbitmap_file(&self, path: &str) -> Result<Arc<dyn RandomAccess>> {
+        self.open_file(path)
     }
 }
 
@@ -2701,22 +2940,34 @@ impl RandomAccess for ApfsForkReader {
     }
 }
 
-/// Random-access reader over an APFS type-14 LZBITMAP resource fork (64 KiB blocks, 128-block LRU).
-pub(crate) struct LzBitmapForkReader {
+/// Resource-fork compression algorithms sharing Apple's 64 KiB block offset table layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecmpfsMethod {
+    /// Type 8: LZVN resource fork.
+    Lzvn,
+    /// Type 12: LZFSE resource fork.
+    Lzfse,
+    /// Type 14: LZBITMAP resource fork.
+    LzBitmap,
+}
+
+/// Random-access reader over an APFS decmpfs resource fork (LZVN / LZFSE / LZBITMAP; 64 KiB blocks, 128-block LRU).
+pub(crate) struct DecmpfsForkReader {
     source: Arc<dyn RandomAccess>,
     size: u64,
+    method: DecmpfsMethod,
     offsets: Vec<u32>,
     cache: Mutex<(HashMap<usize, (Vec<u8>, u64)>, u64)>,
 }
 
-impl LzBitmapForkReader {
+impl DecmpfsForkReader {
     const BLOCK_SIZE: u64 = 65536;
     const MAX_CACHED_BLOCKS: usize = 128;
 
-    pub(crate) fn new(source: Arc<dyn RandomAccess>, output_size: u64) -> Result<Self> {
+    pub(crate) fn new(source: Arc<dyn RandomAccess>, output_size: u64, method: DecmpfsMethod) -> Result<Self> {
         let source_size = source.size();
         if source_size < 8 || output_size == 0 {
-            bail!("invalid LZBITMAP resource fork size");
+            bail!("invalid decmpfs resource fork size");
         }
         let first = source.read_bytes_at(0, 4)?;
         let table_size = u32_le(&first, 0).unwrap() as u64;
@@ -2724,9 +2975,9 @@ impl LzBitmapForkReader {
         let expected_table = block_count
             .checked_add(1)
             .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| anyhow!("LZBITMAP table overflow"))?;
+            .ok_or_else(|| anyhow!("decmpfs table overflow"))?;
         if table_size != expected_table || table_size > source_size {
-            bail!("LZBITMAP index has size {table_size}, expected {expected_table}");
+            bail!("decmpfs index has size {table_size}, expected {expected_table}");
         }
         let table = source.read_bytes_at(0, table_size as usize)?;
         let mut offsets = Vec::with_capacity((table_size / 4) as usize);
@@ -2737,17 +2988,17 @@ impl LzBitmapForkReader {
             let start = offsets[i] as u64;
             let end = offsets[i + 1] as u64;
             if start < table_size || end <= start || end > source_size || end - start > Self::BLOCK_SIZE + 1 {
-                bail!("LZBITMAP block {i} has invalid range {start}..{end}");
+                bail!("decmpfs block {i} has invalid range {start}..{end}");
             }
         }
         if (*offsets.last().unwrap() as u64) != source_size {
-            bail!("LZBITMAP index does not cover resource fork");
+            bail!("decmpfs index does not cover resource fork");
         }
-        Ok(Self { source, size: output_size, offsets, cache: Mutex::new((HashMap::new(), 0)) })
+        Ok(Self { source, size: output_size, method, offsets, cache: Mutex::new((HashMap::new(), 0)) })
     }
 }
 
-impl RandomAccess for LzBitmapForkReader {
+impl RandomAccess for DecmpfsForkReader {
     fn size(&self) -> u64 {
         self.size
     }
@@ -2769,14 +3020,28 @@ impl RandomAccess for LzBitmapForkReader {
                 let end = self.offsets[idx + 1] as u64;
                 let compressed = self.source.read_bytes_at(start, (end - start) as usize)?;
                 let expected = (self.size - (idx as u64) * Self::BLOCK_SIZE).min(Self::BLOCK_SIZE) as usize;
-                let plain = if compressed.first() == Some(&0xff) {
-                    compressed[1..].to_vec()
-                } else {
-                    lzbitmap_decompress(&compressed, expected)
-                        .with_context(|| format!("decode LZBITMAP block {idx}"))?
+                let plain = match self.method {
+                    DecmpfsMethod::LzBitmap => {
+                        if compressed.first() == Some(&0xff) {
+                            compressed[1..].to_vec()
+                        } else {
+                            lzbitmap_decompress(&compressed, expected)
+                                .with_context(|| format!("decode LZBITMAP block {idx}"))?
+                        }
+                    }
+                    DecmpfsMethod::Lzvn => {
+                        lzvn_decode_block(&compressed, expected).with_context(|| format!("decode LZVN block {idx}"))?
+                    }
+                    DecmpfsMethod::Lzfse => {
+                        if compressed.first() != Some(&b'b') && compressed.len() == expected + 1 {
+                            compressed[1..].to_vec()
+                        } else {
+                            lzfse_decode(&compressed, expected).with_context(|| format!("decode LZFSE block {idx}"))?
+                        }
+                    }
                 };
                 if plain.len() != expected {
-                    bail!("LZBITMAP block {idx} decoded {} bytes, expected {expected}", plain.len());
+                    bail!("decmpfs block {idx} decoded {} bytes, expected {expected}", plain.len());
                 }
                 if cache.len() >= Self::MAX_CACHED_BLOCKS {
                     let victim = cache.iter().min_by_key(|(_, (_, t))| *t).map(|(&k, _)| k);
@@ -2796,6 +3061,17 @@ impl RandomAccess for LzBitmapForkReader {
             written += count;
         }
         Ok(written)
+    }
+}
+
+/// Convenience wrapper for an APFS type-14 LZBITMAP resource fork reader.
+#[cfg(test)]
+pub(crate) struct LzBitmapForkReader;
+
+#[cfg(test)]
+impl LzBitmapForkReader {
+    pub(crate) fn new(source: Arc<dyn RandomAccess>, output_size: u64) -> Result<DecmpfsForkReader> {
+        DecmpfsForkReader::new(source, output_size, DecmpfsMethod::LzBitmap)
     }
 }
 

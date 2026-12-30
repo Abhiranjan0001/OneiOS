@@ -7,6 +7,12 @@
 //! device-identity crypto query) answers a stable per-device derived 32-byte value. Content-key and
 //! Apple hardware-DRM frames (such as `fairplayd.H2`'s 552-byte obfuscated RPC on selector `21`) are
 //! never faked and return `kIOReturnUnsupported` (`0xe00002c7`).
+//!
+//! Both Apple driver spellings are published: `com_apple_driver_FairPlayIOKit` and the
+//! virtual-platform `AvpFairPlayDriver` (its class chain still carries `FairPlayIOKit`, so both nodes
+//! share this selector surface and the same identity state). iOS 27.3 `fairplayd.H2` looks the
+//! service up as `AvpFairPlayDriver` and exits before opening a user client when it finds nothing,
+//! which took down every FairPlay client (`ICError -7500`) with it.
 
 use core::ffi::{c_char, c_int, c_uint};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -23,6 +29,8 @@ use crate::shm;
 const CLASS: &[u8] = b"com_apple_driver_FairPlayIOKit";
 const SHORT_CLASS: &[u8] = b"FairPlayIOKit";
 const USER_CLIENT_CLASS: &[u8] = b"com_apple_driver_FairPlayIOKitUserClient";
+const AVP_CLASS: &[u8] = b"AvpFairPlayDriver";
+const AVP_USER_CLIENT_CLASS: &[u8] = b"AvpFairPlayUserClient";
 
 const IDENTITY_MAGIC: u32 = 0x4f46_5031; // 'OFP1'
 const IDENTITY_VERSION: u32 = 1;
@@ -520,9 +528,38 @@ pub(super) fn publish(model: &[u8]) {
     nodes[parent].children.push(index);
     nodes.push(node);
 
+    // Apple's virtual-platform spelling (matched by fairplayd.H2, which on iOS 27.3 does the
+    // `IOProviderClass = AvpFairPlayDriver` lookup without `kern.hv_vmm_present` and exits when it
+    // finds nothing): publish it beside the main service exactly like the hosted 0118 bridge's
+    // AvpFairPlayDriver subclass. The chain still carries FairPlayIOKit, so handles() dispatches
+    // this node's opens and calls to the same selector surface and identity state.
+    let Some(avp_id) = nodes.iter().map(|n| n.id).max().and_then(|top| top.checked_add(1)) else { return };
+    let mut avp = Node {
+        name: AVP_CLASS.to_vec(),
+        cls: AVP_CLASS.to_vec(),
+        chain: chain(&[AVP_CLASS, SHORT_CLASS, b"IOService", b"IORegistryEntry", b"OSObject"]),
+        id: avp_id,
+        planes: 1,
+        parent: parent as c_int,
+        ..Default::default()
+    };
+    set_prop(&mut avp.props, b"IOClass", vstr(AVP_CLASS));
+    set_prop(&mut avp.props, b"CFBundleIdentifier", vstr(b"com.apple.driver.FairPlayIOKit"));
+    set_prop(&mut avp.props, b"IOMatchCategory", vstr(AVP_CLASS));
+    set_prop(&mut avp.props, b"IOProviderClass", vstr(b"IOResources"));
+    set_prop(&mut avp.props, b"IOUserClientClass", vstr(AVP_USER_CLIENT_CLASS));
+    set_prop(&mut avp.props, b"OneiOSFairPlayMode", vstr(b"software-device-identity"));
+    let avp_index = nodes.len() as c_int;
+    nodes[parent].children.push(avp_index);
+    nodes.push(avp);
+
     let root_kind = if store_keyed { c"device-identity root" } else { c"constant fallback root" };
     let model_ptr = if model_c[0] != 0 { model_c.as_ptr().cast::<c_char>() } else { c"unknown".as_ptr() };
     logf!("ikernel: oneios-fairplay: FairPlayIOKit started in software (%s, model=%s)", root_kind.as_ptr(), model_ptr);
+    logf!(
+        "ikernel: oneios-fairplay: AvpFairPlayDriver published (fairplayd.H2's AVP lookup, opens %s)",
+        c"AvpFairPlayUserClient".as_ptr()
+    );
 }
 
 pub(super) fn open(type_: u32) -> Result<(), i32> {
@@ -841,16 +878,38 @@ pub(super) fn call(rd: &Reader, type_: u32, out: &mut ReplySpec) -> Result<(), i
     }
     let len = rd.left();
     if !(FIXED_METHOD_BYTES..=FIXED_METHOD_BYTES + 4096 + 16 * 8).contains(&len) {
+        log_wire_gate(len, type_, kIOReturnBadArgument);
         return Err(kIOReturnBadArgument);
     }
     let mut raw = vec![0u8; len];
     if !crate::bsd_sysctl::copy_in(raw.as_mut_ptr().cast(), rd.p_ as u64, len) {
         return Err(kIOReturnBadArgument);
     }
-    if type_ == fairplay_relay::TYPE {
-        return respond_relay(&raw, out);
+    let result = if type_ == fairplay_relay::TYPE { respond_relay(&raw, out) } else { respond(&raw, out) };
+    if let Err(err) = &result {
+        log_wire_gate(len, type_, *err);
     }
-    respond(&raw, out)
+    result
+}
+
+/// A FairPlay user-client call that failed before or inside the wire parse (a shape this build does not
+/// take, or a dispatch error), logged a bounded number of times: the wire shapes above are 24B156's, and
+/// this line names what a newer fairplayd sends so the surface can be widened on evidence.
+static g_wire_logs: AtomicU32 = AtomicU32::new(0);
+fn log_wire_gate(len: usize, type_: u32, err: i32) {
+    const MAX_LOGS: u32 = 8;
+    let n = g_wire_logs.fetch_add(1, Ordering::Relaxed);
+    if n >= MAX_LOGS {
+        return;
+    }
+    let who = program_name();
+    logf!(
+        "ikernel: oneios-fairplay: call rejected at the wire: %u bytes, type %#x -> 0x%x (from %s)",
+        len as c_uint,
+        type_ as c_uint,
+        err as c_uint,
+        who.as_ptr().cast::<c_char>()
+    );
 }
 
 /// A relay connection (`0x4f4e45`): selector 0 register, 1 next, 2 answer; anything else bad argument.
@@ -1173,13 +1232,70 @@ mod tests {
             assert!(!REGISTRY_READY.load(Ordering::Acquire));
         });
         assert!(REGISTRY_READY.load(Ordering::Acquire));
-        assert_eq!(g_nodes().iter().filter(|n| handles(n)).count(), 1);
+        // com_apple_driver_FairPlayIOKit plus the AvpFairPlayDriver spelling fairplayd.H2 looks up.
+        assert_eq!(g_nodes().iter().filter(|n| handles(n)).count(), 2);
         // SAFETY: the only builder has finished in this isolated process.
         let state = unsafe { *STATE.get() };
         assert_eq!(state.root, sha256_bytes(&[b"OneiOSFairPlayDeviceRoot", b"volume\0", b"seed\0"]));
         assert_eq!(store_identity_bytes_for_aks(), Some((b"volume\0".to_vec(), b"seed\0".to_vec())));
         // SAFETY: cancel the isolated child's alarm.
         unsafe { libc::alarm(0) };
+    }
+
+    #[test]
+    fn avp_fairplay_driver_answers_fairplayd_h2s_startup_lookup() {
+        use crate::iokit::{building_registry, g_nodes, load_registry_once, matches, Value, REGISTRY_READY, T};
+
+        // Isolate the process-global tree; the builder runs once in this child only.
+        if !crate::proc::tests::isolated_guest_root(std::thread::current().name().unwrap()) {
+            return;
+        }
+        std::env::remove_var("ONEIOS_IKERNEL_FAIRPLAY");
+        std::env::set_var("ONEIOS_DATASTORE_UUID", "avp");
+        std::env::set_var("ONEIOS_DATASTORE_SHA256", "avp");
+        assert!(!REGISTRY_READY.load(Ordering::Acquire));
+        // SAFETY: only the isolated child receives the alarm.
+        unsafe { libc::alarm(8) };
+        load_registry_once(|| {
+            let tree = building_registry();
+            tree.g_dt_root = 0;
+            tree.g_nodes = vec![
+                Node { planes: 2, children: vec![1], ..Default::default() },
+                Node { name: b"arm-io".to_vec(), planes: 2, ..Default::default() },
+                Node { cls: b"IOResources".to_vec(), id: 20, ..Default::default() },
+            ];
+            publish(b"iPhone18,2");
+        });
+        assert!(REGISTRY_READY.load(Ordering::Acquire));
+        // SAFETY: cancel the isolated child's alarm.
+        unsafe { libc::alarm(0) };
+
+        let provider = |class: &[u8]| Value {
+            t: T::kDict,
+            dict: vec![(b"IOProviderClass".to_vec(), vstr(class))],
+            ..Value::default()
+        };
+        let nodes = g_nodes();
+        let main = nodes.iter().position(|n| n.cls == CLASS).expect("main service published");
+        let avp = nodes.iter().position(|n| n.cls == AVP_CLASS).expect("AvpFairPlayDriver published");
+
+        // iOS 27.3 fairplayd.H2's startup lookup: exactly the Avp node answers it.
+        assert!(matches(avp as i32, &provider(AVP_CLASS)));
+        assert!(!matches(main as i32, &provider(AVP_CLASS)));
+
+        // The com_apple spelling keeps matching only the main service, FairPlayIOKit both.
+        assert!(matches(main as i32, &provider(CLASS)));
+        assert!(!matches(avp as i32, &provider(CLASS)));
+        assert!(matches(main as i32, &provider(SHORT_CLASS)));
+        assert!(matches(avp as i32, &provider(SHORT_CLASS)));
+
+        // The Avp node shares the selector dispatch and the identity state, and names its user client.
+        assert!(handles(&nodes[avp]));
+        assert_eq!(nodes[avp].name, AVP_CLASS);
+        assert_eq!(nodes[avp].props.get(b"IOUserClientClass").map(|v| v.s.as_slice()), Some(AVP_USER_CLIENT_CLASS));
+        // SAFETY: the builder finished in this isolated process.
+        let state = unsafe { *STATE.get() };
+        assert!(state.self_tested);
     }
 
     #[test]

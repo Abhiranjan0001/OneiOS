@@ -651,7 +651,8 @@ storefront jobs" below) Apple's server accepts Anisette provisioning start (HTTP
 `ADIProvisioningEnd` then fails on the device with -43004, so AuthKit ends with `AKAuthenticationError` -7018 over
 `AKAnisetteError` -8004. Provisioning end is where the device's FairPlay part of ADI runs. On hosted XNU adid opens
 the 0118 software FairPlayIOKit bridge (selector 100). Native iKernel publishes its software `FairPlayIOKit`
-(`runtime/ikernel/src/iokit/fairplay.rs`, attached in `iokit.rs`); selector 40 (`fairplaydeviceidentityd`, 32-byte
+(`runtime/ikernel/src/iokit/fairplay.rs`, attached in `iokit.rs`, both Apple driver spellings:
+`com_apple_driver_FairPlayIOKit` and `AvpFairPlayDriver`); selector 40 (`fairplaydeviceidentityd`, 32-byte
 in/out) now answers a stable per-device derived value instead of `0xe00002c7`. The bridge's answers are self-signed: they are not the FairPlay key operations that
 Apple's provisioning answer is sealed for, so neither engine is expected to pass -43004 with them [U]. The keychain
 step (`ACMContextCreate failed: -5`, -26276) needs the Secure Enclave and fails after it. No change here supplies
@@ -1758,8 +1759,11 @@ job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a ses
 `com.apple.fairplayd.H2` job in the native launchd cache on demand instead of
 deleting it on fresh roots and v24/v25 upgrades. The job registers
 `com.apple.fairplayd.versioned` and `.xpc`; the injected
-`liboneios-fairplay.dylib` companion already handles an early H2 exit and
-serves the Mach service. An explicit `disabled.plist` entry for
+`liboneios-fairplay.dylib` companion handles an early H2 exit with the
+fast-fail MIG serve loop (the 24C69 on-demand instances return from `main()`
+in 0-22 ms and launchd pushes respawns out by 10 seconds, so without the
+fast-fail the requests racing the exit are lost and every Apple-auth flow
+stalls at loading). An explicit `disabled.plist` entry for
 `com.apple.fairplayd.H2` is preserved, and local H2 job replacements are left
 alone. `com.apple.lskdd` stays disabled because it exits 92 in a one-second
 loop without SEP. Host-tested only, no protected playback claim: the
@@ -1783,7 +1787,7 @@ earlier session Music received HTTP 403 responses. A subsequent session
 reported no network route (`NSURLErrorDomain -1009`). Neither observation
 identifies a specific track or license request.
 
-In the last captured session, at 03:00:13 UTC, `itunescloudd` reported an
+In the 03:00:13 UTC session, `itunescloudd` reported an
 expired token and declined a repeat silent sign-in after a recent attempt
 (`ICError -7402`). At 03:00:17 it could not determine cloud capabilities
 (`-7901`). At 03:01:20 and 03:02:25, subscription status failed with
@@ -1795,9 +1799,71 @@ returned zero entitlements after the error. That result cannot establish
 whether the account has a subscription.
 
 Run `oneios-tool ioslog appleid ioslog.txt xnuhost.log` on one capture at a
-time. The last capture has no Music process records. It establishes a failure
+time. The 03:00 capture has no Music process records. It establishes a failure
 during subscription lookup and leaves the cause of the rejected session open.
 It cannot confirm a missing request header or a FairPlay playback failure.
+
+At 07:13:41 UTC the same phone reported an enabled individual subscription after
+a library token change. Eight MusicKit responses returned HTTP 403 (40300).
+Device registration returned HTTP 500 twice. Each time the cloud library
+coordinator reported error 2022 and disabled sync with reason -3. These were
+separate requests. The first 403 preceded the first registration failure.
+The first change left URL session headers and media-token selection to iOS
+in Music and `itunescloudd`.
+
+The next 24C69 boot reached Music and Search. At 07:26:59 UTC AuthKit reported
+server throttling (`-7120`). At 07:27:01 device registration declined another
+silent authentication (`-7402`) and Cloud Library disabled sync. Six MusicKit
+requests still returned 40300. This change did not establish playback.
+
+In the 07:44 session, `phone pull-log --native --dyld-cache MAIN` recovered the
+MusicUI and iTunesCloud records for 24C69. Home's `ListenNowPageIntent` received
+HTTP 403 on the recommendations endpoint, while catalog suggestions got 200.
+At 07:52:02 UTC, enabling the library started device registration. The service
+returned HTTP 200 with a “Sign-In Required” dialog. After two retries, iOS
+declined another silent sign-in and disabled sync. At 07:52:18,
+`itunescloudd` reported `isAppleMusicSubscriber=1, cloudLibraryIsOn=0` even
+though Music logged “Successfully enabled Cloud Library”. Check the resulting
+library state before treating that message as success.
+
+The [Apple ID library](sapd.md) now runs its Store/Music role in `Music` and
+`itunescloudd` with native iOS User-Agent preserved for `buylite.itunes.apple.com` /
+`/buy/v1/confirmBuy`, `client-api.itunes.apple.com`, `buy.itunes.apple.com/commerce/...`,
+`genius-*.itunes.apple.com`, `librarydaap.itunes.apple.com`, and `xp.apple.com`,
+while aligning `-[ICDeviceInfo fairPlayDeviceType]` (`dt:1`), `+[ICADIUtilities]`
+Type-2 AMD headers, and store GUID.
+
+Verified on the S24 Ultra (`SM-S928B`, iOS 27.3 `24C69`, 2026-12-30):
+- **App Store:** Strava (`com.strava.stravaride`) Get -> Install reaches native
+  authorization without the "not compatible with your Mac" rejection.
+- **Apple Music browsing and Cloud Library:** Home, New, Radio, Search, Cloud
+  Library (`cloudEnabled=YES`, Saga DAAP sync complete, `MediaLibrary.sqlitedb`
+  populated to 4.43 MB), Playlists (`Favourite Songs`, `Internet Songs`,
+  `Purchased Music`), and Favourite Songs load cleanly with zero `40300`,
+  `ICFairPlayError`, or HTTP 403 errors.
+- **Apple Music protected playback (hardware FairPlay boundary):** Subscription
+  streaming (`subPlaybackDispatch`) and Radio `getTracks` fail with `ICError -7500`
+  (`MPCEnginePlayerError Code=20 "Lease prevention error"`,
+  `AVPersistableContentKeyRequest CoreMediaErrorDomain -19152`,
+  `SonicKit.FairPlay.Error Code=10`). One OneiOS-side cause was traced and fixed
+  from the 24C69 boots: `fairplayd.H2` looked the FairPlay driver up as
+  Apple's virtual-platform class (`IOProviderClass = AvpFairPlayDriver`), found
+  no service (the native iKernel published only
+  `com_apple_driver_FairPlayIOKit`) and exited before opening a user client —
+  `runtime/ikernel/src/iokit/fairplay.rs` now publishes the `AvpFairPlayDriver`
+  spelling beside the main service, matching the hosted 0118 bridge. Evidence
+  line: `appleid: fairplayd.H2[188] IOKit lookup failed: no service:
+  ...AvpFairPlayDriver...` (gone after the fix). The daemon still returns from
+  `main()` in 0-22 ms per on-demand spawn (launchd pushes respawns out by 10
+  seconds), so `liboneios-fairplay.dylib`'s early-exit fast-fail fallback stays
+  armed: releasing the ports on those exits loses the requests racing them
+  (every Apple-auth flow stalls at loading — App Store, Music, AirPlay), while
+  the instant `KERN_FAILURE` lets the Apple ID shim's dt:1 fallback recover.
+  Protected playback itself still needs a phone boot to verify against Apple's
+  servers. DRM-free Purchased Music
+  redownload (`downloaddispatch.itunes.apple.com/r/redownload`) asks to confirm
+  the Apple Account password (`MZCommerce.ASN.Redownload.BadPasswordToken_message`)
+  when the session only has a silent PET cookie without a cached `passwordToken`.
 
 ### Chrono startup on V54
 

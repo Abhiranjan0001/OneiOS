@@ -1,9 +1,9 @@
 //! Prepare the two read-only mounts used by one native iPhone session.
 //! The image set, the live launchd cache and its original backup are inputs only.
 use super::{
-    kit, nac_fetch, ACTIVATION_ADDON_PATH, ACTIVATION_DYLIB, AOSKIT_REL, AOSKIT_SHA256, AOSKIT_ZLIB_REL,
-    APPLEID_ADDON_PATH, APPLEID_DYLIB, APPLE_ACCOUNT_REL, FAIRPLAY_ADDON_PATH, FAIRPLAY_DYLIB, LOCATION_ADDON_PATH,
-    LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON,
+    fairplay_fetch, kit, nac_fetch, ACTIVATION_ADDON_PATH, ACTIVATION_DYLIB, AOSKIT_REL, AOSKIT_SHA256,
+    AOSKIT_ZLIB_REL, APPLEID_ADDON_PATH, APPLEID_DYLIB, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_ADDON_PATH,
+    FAIRPLAY_DYLIB, FAIRPLAY_KEXT_REL, LOCATION_ADDON_PATH, LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON,
 };
 use anyhow::{ensure, Context, Result};
 use oneios_common::{json, sha256_hex};
@@ -26,6 +26,7 @@ const OVERLAY: &str = "overlay/userland/sapd";
 const CACHE: &str = "System/Library/xpc/launchd.plist";
 const TRUST: &str = "overlay/userland/owner-trust.json";
 const BIN_LIMIT: u64 = 16 << 20;
+const ENGINE_ASSET_LIMIT: u64 = 32 << 20;
 
 // The on-device Anisette/ADI provider (Stream A), staged beside sapd-ios and started on 127.0.0.1:6969.
 const ANISETTE_DAEMON: &str = kit::ANISETTE_DAEMON;
@@ -53,7 +54,8 @@ const OPTIONAL_COMPAT: [(&str, &str); 6] = [
     (FAIRPLAYD_DAEMON, FAIRPLAYD_ADDON_PATH),
 ];
 
-const OPTIONAL_NAC_ASSETS: [&str; 3] = [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL];
+const OPTIONAL_NAC_ASSETS: [&str; 5] =
+    [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL];
 
 fn optional_compat_rel(name: &str) -> Option<&'static str> {
     OPTIONAL_COMPAT.into_iter().find_map(|(rel, addon_rel)| {
@@ -73,6 +75,10 @@ fn verify_nac_asset(rel: &str, data: &[u8]) -> Result<()> {
         ensure!(sha256_hex(&plain) == AOSKIT_SHA256, "{rel} inflated SHA-256 mismatch");
     } else if rel == APPLE_ACCOUNT_REL {
         let _ = nac_fetch::verify_appleaccount(data)?;
+    } else if rel == FAIRPLAYD_REL {
+        let _ = fairplay_fetch::verify_fairplayd(data)?;
+    } else if rel == FAIRPLAY_KEXT_REL {
+        let _ = fairplay_fetch::verify_exported_fairplay_kext(data)?;
     }
     Ok(())
 }
@@ -358,7 +364,7 @@ fn prepare_with_runtime(
             let limit = match name {
                 CONF | MARKER => 4096,
                 _ if optional_compat_rel(name).is_some() => BIN_LIMIT,
-                _ if is_optional_nac_addon_entry(name) => BIN_LIMIT,
+                _ if is_optional_nac_addon_entry(name) => ENGINE_ASSET_LIMIT,
                 _ => match name.strip_prefix("oneios/sapd/").and_then(|key| wanted.get(key)) {
                     Some(limit) => *limit,
                     None => return Ok(false),
@@ -389,21 +395,31 @@ fn prepare_with_runtime(
         && (files.contains_key(FAIRPLAYD_ADDON_PATH) || files.contains_key(&format!("oneios/sapd/{FAIRPLAYD_DAEMON}")));
     let sidecar_has_nac =
         sidecar && OPTIONAL_NAC_ASSETS.iter().any(|rel| files.contains_key(&format!("oneios/sapd/{rel}")));
+    let sidecar_has_fairplay_pair = sidecar
+        && files.contains_key(&format!("oneios/sapd/{FAIRPLAYD_REL}"))
+        && files.contains_key(&format!("oneios/sapd/{FAIRPLAY_KEXT_REL}"));
     let overlay_has_anisette =
         overlay_enabled && overlay.join(format!("oneios/sapd/{ANISETTE_DAEMON}")).try_exists()?;
     let overlay_has_fairplayd =
         overlay_enabled && overlay.join(format!("oneios/sapd/{FAIRPLAYD_DAEMON}")).try_exists()?;
     let overlay_has_nac =
         overlay_enabled && OPTIONAL_NAC_ASSETS.iter().any(|rel| overlay.join(format!("oneios/sapd/{rel}")).is_file());
+    let overlay_has_fairplay_pair = overlay_enabled
+        && overlay.join(format!("oneios/sapd/{FAIRPLAYD_REL}")).is_file()
+        && overlay.join(format!("oneios/sapd/{FAIRPLAY_KEXT_REL}")).is_file();
     let kit_has_anisette = kit_dir.is_some_and(|dir| dir.join(ANISETTE_DAEMON).is_file());
     let kit_has_fairplayd = kit_dir.is_some_and(|dir| dir.join(FAIRPLAYD_DAEMON).is_file());
     let kit_has_nac = kit_dir.is_some_and(|dir| OPTIONAL_NAC_ASSETS.iter().any(|rel| dir.join(rel).is_file()));
+    let kit_has_fairplay_pair =
+        kit_dir.is_some_and(|dir| dir.join(FAIRPLAYD_REL).is_file() && dir.join(FAIRPLAY_KEXT_REL).is_file());
     let image_has_anisette = sidecar_has_anisette || overlay_has_anisette;
     let image_has_fairplayd = sidecar_has_fairplayd || overlay_has_fairplayd;
     let image_has_nac = sidecar_has_nac || overlay_has_nac;
+    let image_has_fairplay_pair = sidecar_has_fairplay_pair || overlay_has_fairplay_pair;
     let kit_improves_image = (kit_has_anisette && !image_has_anisette)
         || (kit_has_fairplayd && !image_has_fairplayd)
-        || (kit_has_nac && !image_has_nac);
+        || (kit_has_nac && !image_has_nac)
+        || (kit_has_fairplay_pair && !image_has_fairplay_pair);
     // Use the staged /data/sapd-kit when the image carries no SAPD payload, OR when the staged kit provides
     // oneios-anisetted, oneios-fairplayd, or NAC slices (AOSKit/AppleAccount) that an older image lacks.
     let use_kit = kit_ready && ((!sidecar && !overlay_enabled) || kit_improves_image);
@@ -435,10 +451,10 @@ fn prepare_with_runtime(
                 payload.insert(rel.to_owned(), data);
             }
         }
-        // Absinthe/NAC whitebox slices (iCloud qualify handshake): staged and SHA-256 verified when present.
+        // Absinthe/NAC whitebox slices and paired macOS FairPlay runtime assets: staged and verified when present.
         for rel in OPTIONAL_NAC_ASSETS {
             if dir.join(rel).try_exists()? {
-                let data = read_under(dir, rel, BIN_LIMIT)?;
+                let data = read_under(dir, rel, ENGINE_ASSET_LIMIT)?;
                 verify_nac_asset(rel, &data)?;
                 payload.insert(rel.to_owned(), data);
             }
@@ -496,7 +512,7 @@ fn prepare_with_runtime(
             let opt_data = if sidecar {
                 files.remove(&sapd_rel)
             } else if overlay.join(&sapd_rel).try_exists()? {
-                let data = read(&overlay.join(&sapd_rel), BIN_LIMIT)?;
+                let data = read(&overlay.join(&sapd_rel), ENGINE_ASSET_LIMIT)?;
                 listed(&manifest, &format!("{OVERLAY}/{sapd_rel}"), &data)?;
                 Some(data)
             } else {

@@ -960,3 +960,14 @@ available; do not clear data automatically. After the command exits, run
 `iKernel root ready`. Repair never starts iOS.
 Preparation releases the stage lock on every return, so a follow-up check
 does not need a delay. Concurrent operations still fail with a busy message.
+
+## Native iOS restart and preflight
+
+The session owner advertises restart support with `control/restart-v1`.
+After readiness, exit 3 requests a native relaunch. A host-requested clean
+exit 0 requires a matching `control/restart.PID/ready`. Only the host writes
+this directory. The inner shell mounts replacements read-only in the private
+namespace. A missing child after the bounded handoff triggers normal recovery.
+Preflight batches metadata and SHA-256 checks and requires complete results.
+During return, a stopped SurfaceFlinger needs no old-process grace period.
+Audio startup can overlap display registration. Both readiness checks still apply.

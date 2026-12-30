@@ -163,8 +163,38 @@ static void test_store_session_ua_alignment(void)
            kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("downloaddispatch.itunes.apple.com", "/r/redownload", 1) ==
            kOneiOSStoreUAMacAppStore);
+    /* Apple Music /commerce/ endpoints on buy.itunes.apple.com keep native iOS UA (with dt:1) while
+     * still receiving AMD headers and aligned GUID (MacAppStore UA triggers HTTP 500/400). */
     assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/commerce/account/subscription/offers/device",
-                                          1) == kOneiOSStoreUAMacAppStore);
+                                          1) == kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/commerce/music/subscriptionStatus",
+                                          1) == kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", "/commerce/music/cloudLibrary/enable",
+                                          1) == kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_needs_amd_headers_c("p25-buy.itunes.apple.com", "/commerce/music/subscriptionStatus",
+                                                    1, 0) == 1);
+    assert(oneios_store_request_needs_amd_headers_c("p25-buy.itunes.apple.com", "/commerce/music/cloudLibrary/enable",
+                                                    1, 0) == 1);
+    /* StorePlatform Music lookups on client-api.itunes.apple.com keep native iOS UA (MacAppStore UA -> 403). */
+    assert(oneios_store_request_ua_mode_c("client-api.itunes.apple.com", "/WebObjects/MZStorePlatform.woa/wa/lookup",
+                                          1) == kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("p25-client-api.itunes.apple.com",
+                                          "/WebObjects/MZStorePlatform.woa/wa/lookup", 1) == kOneiOSStoreUAKeepNative);
+    /* Cloud Library / Genius Match / DAAP sync and telemetry keep native iOS UA. */
+    assert(oneios_store_request_ua_mode_c("genius-3.itunes.apple.com",
+                                          "/WebObjects/UCGovernor.woa/wa/requestCloudLibraryUpdate", 1) ==
+           kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("genius-upload.itunes.apple.com", "/updateLibrary/", 1) ==
+           kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("genius-download.itunes.apple.com", "/getLibraryUpdateResponse/", 1) ==
+           kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("librarydaap.itunes.apple.com", "/WebObjects/MZDaap.woa/daap", 1) ==
+           kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("p25-librarydaap.itunes.apple.com", "/WebObjects/MZDaap.woa/daap", 1) ==
+           kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("xp.apple.com", "/report/2/xp_amp_music", 1) == kOneiOSStoreUAKeepNative);
+    assert(!oneios_is_music_library_sync_host_c("genius-.itunes.apple.com"));
+    assert(!oneios_is_music_library_sync_host_c("genius-download.example.com"));
     assert(oneios_store_request_ua_mode_c("sf-api-token-service.itunes.apple.com", "/apiToken", 1) ==
            kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("sf-api-token-service.itunes.apple.com", "/apiToken", 0) ==
@@ -190,6 +220,15 @@ static void test_store_session_ua_alignment(void)
            kOneiOSStoreUAKeepNative);
     assert(oneios_store_request_ua_mode_c("buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/signupWizard", 1) ==
            kOneiOSStoreUAKeepNative);
+    /* buylite confirmBuy (iOS 27.3 app purchases such as iPhone-only Strava) must keep native iOS UA so
+     * NSURLSession does not rewrite it to MacAppStore and trigger "This app is not compatible with your Mac". */
+    assert(!oneios_store_request_needs_session_ua_c("buylite.itunes.apple.com", "/buy/v1/confirmBuy", 0));
+    assert(!oneios_store_request_needs_session_ua_c("buylite.itunes.apple.com", "/buy/v1/confirmBuy", 1));
+    assert(!oneios_store_request_needs_session_ua_c("p25-buylite.itunes.apple.com", "/buy/v1/confirmBuy", 1));
+    assert(oneios_store_request_ua_mode_c("buylite.itunes.apple.com", "/buy/v1/confirmBuy", 1) ==
+           kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_ex_c("buylite.itunes.apple.com", "/buy/v1/confirmBuy", 1, 0) ==
+           kOneiOSStoreUAKeepNative);
 
     /* Sign-in response Set-Cookie summary (non-sensitive counts and live mz_at0/mz_at_ssl flags). */
     oneios_signin_cookie_summary_t ck = {0u, 0u, 0, 0};
@@ -208,6 +247,14 @@ static void test_store_session_ua_alignment(void)
 
     /* Device-machine AMD headers (X-Apple-AMD / X-Apple-AMD-M) fallback when native
      * FairPlay/ADI fails (-45061) or AMS skips them on cookie/PET sessions. */
+    assert(oneios_store_request_needs_amd_headers_c("buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/sagaAddComputer",
+                                                    0, 0));
+    assert(oneios_store_request_needs_amd_headers_c("p25-buy.itunes.apple.com", "/commerce/music/subscriptionStatus", 1,
+                                                    0));
+    assert(!oneios_store_request_needs_amd_headers_c("buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/sagaAddComputer",
+                                                     1, 1));
+    assert(!oneios_store_request_needs_amd_headers_c("buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/signupWizard",
+                                                     1, 0));
     assert(oneios_store_request_needs_amd_headers_c("musicstatus.itunes.apple.com", "/v1/status", 0, 0));
     assert(oneios_store_request_needs_amd_headers_c("musicstatus.itunes.apple.com", "/v1/status", 1, 0));
     assert(!oneios_store_request_needs_amd_headers_c("musicstatus.itunes.apple.com", "/v1/status", 1, 1));
@@ -442,7 +489,7 @@ static void test_store_auth_native(void)
     assert(oneios_store_request_needs_amd_headers_c("auth.itunes.apple.com", "/auth/v1/native/challenge", 1, 0) == 0);
     assert(oneios_store_request_needs_amd_headers_c("auth.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/signupWizard",
                                                     1, 0) == 0);
-    assert(oneios_store_request_needs_amd_headers_c("buy.itunes.apple.com", "/auth/v1/native/fast", 0, 0) == 0);
+    assert(oneios_store_request_needs_amd_headers_c("pd.itunes.apple.com", "/auth/v1/native/fast", 0, 0) == 0);
 }
 
 static void test_media_token_jwt_capture(void)
