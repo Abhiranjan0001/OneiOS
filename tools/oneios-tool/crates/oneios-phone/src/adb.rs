@@ -137,6 +137,21 @@ impl Adb {
         Ok(r.out)
     }
 
+    /// Stream a trusted single-line root command while long phone operations are running.
+    pub(crate) fn root_stream(&self, cmd: &str, what: &str) -> Result<()> {
+        let mut shell = self.adb();
+        shell.args(["shell", "-T", &self.root_cmd(cmd)]).stdin(Stdio::null());
+        let progress = oneios_common::progress::TaskProgress::new(what);
+        let status = oneios_common::progress::run_command_with_progress(&mut shell, &progress, true)
+            .with_context(|| format!("running {} for {what}", self.program))?;
+        if !status.success() {
+            progress.fail(format!("{what} failed"));
+            bail!("{what} failed on the phone ({status})");
+        }
+        progress.finish();
+        Ok(())
+    }
+
     /// `adb exec-out CMD`: the command's raw output as a stream.
     pub fn exec_out(&self, cmd: &str) -> Result<Child> {
         let mut c = self.adb();
@@ -284,6 +299,39 @@ pub fn plain(word: &str, what: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_root_command_uses_the_selected_phone_and_propagates_failure() {
+        use std::fs;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("oneios-stream-adb-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let dir = oneios_common::job::temp(dir);
+        let program = dir.path().join("adb");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+[ "$#" = 5 ] && [ "$1 $2 $3 $4" = "-s test-phone shell -T" ] || exit 2
+case "$5" in
+    "su -c 'prepare-v54 --local'") exit 0 ;;
+    "prepare-v54 --local") exit 17 ;;
+    *) exit 3 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let adb = Adb {
+            program: program.to_str().unwrap().into(),
+            serial: "test-phone".into(),
+            direct_root: AtomicBool::new(false),
+        };
+        adb.root_stream("prepare-v54 --local", "preparing").unwrap();
+        adb.direct_root.store(true, Ordering::Relaxed);
+        let error = adb.root_stream("prepare-v54 --local", "preparing").unwrap_err();
+        assert!(error.to_string().contains("17"), "{error}");
+    }
 
     #[test]
     fn plain_rejects_tildes_in_root_shell_arguments() {

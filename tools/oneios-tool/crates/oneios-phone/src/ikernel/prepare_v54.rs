@@ -168,8 +168,9 @@ pub(super) fn staged_volume_pins(stage: &Path, spec: V54Build) -> Result<[(Strin
     Ok([out.remove(0), out.remove(0)])
 }
 
-pub(super) fn remote(adb: &Adb, check: bool, repair: bool) -> Result<()> {
+fn remote(adb: &Adb, build: Option<&str>, check: bool, repair: bool) -> Result<()> {
     adb.refuse_in_session()?;
+    let build = build.map(|b| format!(" --build {b}")).unwrap_or_default();
     let option = if check {
         " --check"
     } else if repair {
@@ -177,12 +178,12 @@ pub(super) fn remote(adb: &Adb, check: bool, repair: bool) -> Result<()> {
     } else {
         ""
     };
-    let text = adb.root_ok(
-        &format!("{STAGE}/runtime/bin/oneios-tool phone ikernel prepare-v54 --local {STAGE}{option}"),
-        "preparing the native iKernel root",
-    )?;
-    print!("{text}");
-    Ok(())
+    let command = format!("{STAGE}/runtime/bin/oneios-tool phone ikernel prepare-v54 --local {STAGE}{build}{option}");
+    if check {
+        print!("{}", adb.root_ok(&command, "checking the native iKernel root")?);
+        return Ok(());
+    }
+    adb.root_stream(&command, "preparing the native iKernel root")
 }
 
 pub(super) fn remote_with_options(
@@ -200,18 +201,8 @@ pub(super) fn remote_with_options(
     if let Some(build) = build {
         ensure!(!repair, "--repair cannot be combined with --build");
         upgrade::build_arg(build).map_err(anyhow::Error::msg)?;
-        adb.refuse_in_session()?;
-        let check_flag = if check { " --check" } else { "" };
-        let text = adb.root_ok(
-            &format!(
-                "{STAGE}/runtime/bin/oneios-tool phone ikernel prepare-v54 --local {STAGE} --build {build}{check_flag}"
-            ),
-            "preparing the native iKernel root",
-        )?;
-        print!("{text}");
-        return Ok(());
     }
-    remote(adb, check, repair)
+    remote(adb, build, check, repair)
 }
 
 fn verify_device_tree_file(path: &Path, spec: V54Build) -> Result<()> {
@@ -365,7 +356,7 @@ pub(in crate::ikernel) fn remote_from_firmware(
         "checking existing iKernel root",
     )?;
     if probe.trim() == "PRESENT" {
-        return remote(adb, check, false);
+        return remote(adb, None, check, false);
     }
 
     let mut transfers: Vec<(String, PathBuf, u64, String)> = Vec::new();
@@ -676,6 +667,45 @@ pub(super) fn icons(stage: &Path, restore: bool) -> Result<()> {
     repair::move_icons(stage, &root, restore)
 }
 
+// The staged-image and standalone firmware paths share the same refresh
+// decision once the loader and the default V54 root have been verified.
+fn prepare_guest(stage: &Path, root: &Path, config: &str, check: bool, repair: bool) -> Result<()> {
+    let model = guest::android_model()?;
+    let os_build = install::root_build(root).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let payload = guest::Payload::load(stage, config, &model, &os_build)?;
+    let update = !payload.current(root)?;
+    // The switch sets 0 for its initial check and preparation, then 1 for
+    // the mandatory recheck. App readiness and repair verification leave it unset.
+    let initial_switch = std::env::var("ONEIOS_NATIVE_PREPARED").as_deref() == Ok("0");
+    if check {
+        let reason = if update {
+            Some("V54 guest update")
+        } else if storage::stale(stage, root)? {
+            Some("refresh iOS storage")
+        } else if initial_switch && upgrade::labels_pending(stage) {
+            Some("refresh Android labels")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            println!("iKernel root needs preparation before takeover ({reason})");
+            return Ok(());
+        }
+    } else {
+        if update {
+            payload.install(stage, root, config)?;
+            println!("iKernel guest updated");
+        }
+        upgrade::refresh_labels(stage, repair);
+        // A label-only switch should not also walk the entire tree for storage.
+        if update || repair || !initial_switch || storage::stale(stage, root)? {
+            storage::prepare(root)?;
+        }
+    }
+    println!("iKernel root ready");
+    Ok(())
+}
+
 pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Result<()> {
     let stage = &stage.canonicalize().context("opening OneiOS stage")?;
     if repair {
@@ -709,28 +739,12 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 repair_firmware(stage, &lock.0, &kernel, &root, &problem)?;
             }
             if root == stage.join("ikernel-root") && guest::v54(stage, &root)? {
-                let model = guest::android_model()?;
-                let os_build = install::root_build(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
-                let payload = guest::Payload::load(stage, &config, &model, &os_build)?;
-                if !payload.current(&root)? {
-                    if check {
-                        println!("iKernel root needs preparation before takeover (V54 guest update)");
-                        return Ok(());
-                    }
-                    payload.install(stage, &root, &config)?;
-                    println!("iKernel guest updated");
+                prepare_guest(stage, &root, &config, check, repair)?;
+                // A reported or uncertain live session keeps its old trees.
+                if !check && matches!(repair::live(stage), Ok(false)) {
+                    oneios_fwprep::data::clear_set_aside(&root);
                 }
-                if check && storage::stale(stage, &root)? {
-                    println!("iKernel root needs preparation before takeover (refresh iOS storage)");
-                    return Ok(());
-                }
-                if !check {
-                    storage::prepare(&root)?;
-                    // A reported or uncertain live session keeps its old trees.
-                    if matches!(repair::live(stage), Ok(false)) {
-                        oneios_fwprep::data::clear_set_aside(&root);
-                    }
-                }
+                return Ok(());
             }
             println!("iKernel root ready");
             return Ok(());
@@ -804,6 +818,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
     disk_space(&lock.0, 2)?;
     storage::prepare(&tmp)?;
     publish(&work, &root)?;
+    upgrade::refresh_labels(stage, false);
     println!("iKernel root prepared");
     Ok(())
 }
@@ -889,24 +904,7 @@ fn local_from_firmware_locked(
         if fs::read_dir(&root)?.next().is_some() {
             verify_root(kernel, &root)?;
             if root == stage.join("ikernel-root") && guest::v54(stage, &root)? {
-                let model = guest::android_model()?;
-                let os_build = install::root_build(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
-                let payload = guest::Payload::load(stage, &config, &model, &os_build)?;
-                if !payload.current(&root)? {
-                    if check {
-                        println!("iKernel root needs preparation before takeover (V54 guest update)");
-                        return Ok(());
-                    }
-                    payload.install(stage, &root, &config)?;
-                    println!("iKernel guest updated");
-                }
-                if check && storage::stale(stage, &root)? {
-                    println!("iKernel root needs preparation before takeover (refresh iOS storage)");
-                    return Ok(());
-                }
-                if !check {
-                    storage::prepare(&root)?;
-                }
+                return prepare_guest(stage, &root, &config, check, false);
             }
             println!("iKernel root ready");
             return Ok(());
@@ -986,6 +984,7 @@ fn local_from_firmware_locked(
     disk_space(&lock.0, 2)?;
     storage::prepare(&tmp)?;
     publish(&work, &root)?;
+    upgrade::refresh_labels(stage, false);
     println!("iKernel root prepared");
     Ok(())
 }
