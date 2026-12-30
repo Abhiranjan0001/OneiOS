@@ -99,11 +99,29 @@ and a failed sign-in. The session shows the staged kit mounted and injection req
 On 2026-12-26 (SM-S928B, iOS 27.3 `24C69`), an earlier `/auth/v1/native/fast/` attempt (with a trailing slash and
 without `AMS/1 (dt:1)`) was dropped by Apple's front door with empty 301, 204, 429 and 503 answers, while
 `Configurator/2.21` on `/auth/v1/native` signed in to App Store but minted an MDM `,34` session rejected by Apple Music
-and entitlements (`apple-tk: false` / `3027`). The shim now rewrites `/auth/v1/native` to `/auth/v1/native/fast` (no
-trailing slash) with the consumer `MacAppStore/3.0 ... AMS/1 (dt:1)` user agent and `dt:1` FairPlay device type while
-keeping `Configurator/2.21` for `volumeStoreDownloadProduct` / `buyProduct` purchases (rollback via
-`ONEIOS_STORE_AUTH_FAST=0` or `ONEIOS_STORE_AUTH_MODE=configurator`; host-tested, S24 Ultra boot pending). The Apple ID
-shim's list below has the details.
+and entitlements (`apple-tk: false` / `3027`). 0.1.129 then sent every sign-in to `/auth/v1/native/fast` (no trailing
+slash) as `MacAppStore/3.0 ... AMS/1 (dt:1)` and only the purchases as `Configurator/2.21`. On SM-S918B (iOS 27.3
+`24C69`, 2026-12-31) that sign-in was accepted, but each `buyProduct` after it answered `failureType=2002`
+(`MZCommerce.BadPasswordToken`), and iOS asked to sign out and in again.
+
+The App Store is therefore Configurator throughout, and Music stays MacAppStore (`oneios_store_request_use_fast_c`):
+
+| Program | Client |
+|---|---|
+| `AppStore`, `appstored`, `itunesstored`, `amsaccountsd`, `StoreKitUIService` | `Configurator/2.21`, `/auth/v1/native` |
+| `accountsd`, a sign-in Music asked for (by its own user agent) | `MacAppStore/3.0 ... AMS/1 (dt:1)`, `/auth/v1/native/fast` |
+| `accountsd`, any other sign-in | `Configurator/2.21`, `/auth/v1/native` |
+| `Music`, `itunescloudd` and the others | `MacAppStore/3.0 ... AMS/1 (dt:1)`, purchases `Configurator/2.21` |
+
+Phone-booted on the same phone and day with `ONEIOS_STORE_AUTH_FAST=0` in `accountsd`, `appstored`, `itunesstored`,
+`amsaccountsd` and `AppStore`: sign-in `status=0`, `buyProduct` `status=0`, `volumeStoreDownloadProduct` with `songList`,
+and the app was installed. The choice by program, Music's sign-in and
+the account review page as Configurator (it was completed as MacAppStore, with a MacAppStore sign-in) are host-tested
+only; the proof line
+`store sign-in: sent to ... as ... for ...` ends with the program that asked. iOS keeps one store session
+for the account, so after Music signed in the App Store may ask for the password once more, and the other way round.
+`ONEIOS_STORE_AUTH_FAST=0` or `ONEIOS_STORE_AUTH_MODE=configurator` makes every program Configurator, `=1` or
+`=macappstore` every program MacAppStore. The Apple ID shim's list below has the details.
 
 ### Account lookups after a Store request
 
@@ -661,7 +679,8 @@ the remaining hooks of the same activator from being installed, and the activato
   - In `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore`: hooks `ISAMSBagShim` (`arrayForKey:` and
     `_bagValueForKey:valueType:`) to return a frozen `AMSBagValue` with the 11 `absinthe-requests` rules from
     `tools/sapd/compat/AbsintheBag.h` whenever the key is missing or an `AMSFailingBagValue`.
-  - In those and `accountsd`: `POST https://auth.itunes.apple.com/auth/v1/native` is rewritten to
+  - For Music's sign-in in `accountsd` (every sign-in up to 0.1.129; see
+    [Native App Store sign-in](#native-app-store-sign-in)): `POST https://auth.itunes.apple.com/auth/v1/native` is rewritten to
     `/auth/v1/native/fast` (no trailing slash) with the consumer Mac App Store `dt:1` user agent
     (`MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)`) and the
     store machine's headers so the issued `mz_at0` / `X-Token` session aligns with `sapd`'s `SapPlatform::macos`
@@ -740,10 +759,25 @@ the remaining hooks of the same activator from being installed, and the activato
   - The answer with HTTP 200 was `MZFinance.AccountConversion`: the account had never been used in the store, and "Review" opens
     `buy.itunes.apple.com/.../convertWizard`. The Mac user agent went out on that request too, so Apple sent the Mac's
     page (`finance-app.itunes.apple.com/account/convert`, which iOS's bag leaves out of `commerce-ui-urls`) and the Mac's
-    storefront (`,13`), and the App Store logged `Unhandled page url` and went back to Today. The account pages
-    (`convertWizard`, `signupWizard`) now keep iOS's own user agent (`oneios_store_is_account_wizard_c`), and a `,13`
-    storefront (and Configurator's `,34`) is turned back into iOS's `,29` as `,32` already was. Host-tested, not phone-booted. To reproduce the
-    fault: sign in to the App Store with an account never used in the store, and tap Review.
+    storefront (`,13`), and the App Store logged `Unhandled page url` and went back to Today. With iOS's own user agent
+    the store answered `MZFinance.ConvertAccountLoginRequired` instead, as the sign-in had gone out as a Mac. So
+    `convertWizard` goes out as the Mac again (`oneios_store_is_convert_wizard_c`), and only `signupWizard` keeps iOS's
+    user agent. Apple's page needs the `iTunes` object of iOS's older account viewer (`StoreKitUIService`), and that
+    viewer refused it with `Legacy web view not allowed`, for the same missing bag rule. `+[AMSOpenURL openStandardURL:]`
+    now sends the page to that viewer through the App Store's own `action=account` link, and `-[AMSURLParser typeForURL:]`
+    answers 1, the type the viewer accepts (`oneios_store_review_activate`). A `,13`
+    storefront (and Configurator's `,34`) is turned back into iOS's `,29` as `,32` already was. The change of client and
+    these two hooks are phone-booted (SM-S918B, iOS 27.3 `24C69`, 2026-12-31: the page opens). Next then failed with
+    "We've run into a problem": the page signs each step with `-[SUScriptFairPlayContext signData:]`, which had no
+    session, as the bag has no `account-flow-url-patterns` either. When iOS gives no signature, that method now returns
+    sapd's, and `-[SUScriptFairPlayContext isOpen]` answers YES, as iOS otherwise keeps the object from the page
+    (phone-booted the same day: Next goes on to the payment step). That step had empty rows for the billing name and
+    address: its form, `convertAccountFieldsSrv`, was asked for as a Mac and came in the Mac's layout. It now keeps
+    iOS's user agent (`oneios_store_is_review_form_c`; phone-booted the same day: the rows are there and the review
+    completes). All of that was with a MacAppStore sign-in; the page now goes out as Configurator, like the App Store's
+    sign-in (see [Native App Store sign-in](#native-app-store-sign-in)). Proof lines in iOS's log: `account page: opening the review page in the account viewer`,
+    `account page: the account viewer may show the review page`, then `account page: signed a step for the page`. To
+    reproduce the fault: sign in to the App Store with an account never used in the store, and tap Review.
   - In the same processes a purchase does not wait for a reverse push, which held each `buyProduct` back for 36 s
     (SM-S928B, iOS 27.3 `24C69`): `-[AMSURLRequestProperties reversePushType]` answers 1, which
     `-[AMSURLSession shouldEnableReversePushForTask:]` reads as "disabled by caller". The 0 it answered before means "not

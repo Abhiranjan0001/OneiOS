@@ -2,7 +2,8 @@
 //
 // How the store sign-in is sent, the few repeats it gets when Apple drops it with an empty body, and the limit on how
 // often iOS may sign in again. It goes to iOS's own address as Apple Configurator (ipatool signs in this way), like the
-// purchases after it. The clients that work use HTTP/2 or older, so the sign-in is kept off HTTP/3.
+// purchases after it, unless Music asked for it (oneios_store_request_use_fast_c). The clients that work use HTTP/2 or
+// older, so the sign-in is kept off HTTP/3.
 
 #if defined(__APPLE__) && defined(__OBJC__)
 
@@ -79,8 +80,8 @@ uint64_t fnv1a_utf8(NSString *value) {
   return hash ? hash : 1ULL;
 }
 
-// Extract normalized appleId (falling back to X-Dsid) and an in-memory credential fingerprint from the
-// sign-in body (handling AMS gzip compression and plist or JSON encoding). Neither value is ever logged.
+// Extract the client with the normalized appleId (falling back to X-Dsid) and an in-memory credential fingerprint from
+// the sign-in body (handling AMS gzip compression and plist or JSON encoding). Neither value is ever logged.
 void signin_request_identity(id request, NSString *__autoreleasing *accountOut, uint64_t *credHashOut) {
   if (accountOut) *accountOut = nil;
   if (credHashOut) *credHashOut = 0;
@@ -115,6 +116,13 @@ void signin_request_identity(id request, NSString *__autoreleasing *accountOut, 
   if (!accountKey) {
     NSString *dsid = [urlReq valueForHTTPHeaderField:@"X-Dsid"];
     if (dsid.length > 0) accountKey = [NSString stringWithFormat:@"dsid:%@", dsid];
+  }
+  // The answer to one client's sign-in is of no use to the other.
+  if (accountKey) {
+    const int fast = oneios_store_request_use_fast_c(getenv("ONEIOS_STORE_AUTH_MODE"), getenv("ONEIOS_STORE_AUTH_FAST"),
+                                                     getprogname(), urlReq.URL.path.UTF8String,
+                                                     [urlReq valueForHTTPHeaderField:@"User-Agent"].UTF8String);
+    accountKey = [(fast ? @"mac:" : @"configurator:") stringByAppendingString:accountKey];
   }
   if (accountOut) *accountOut = accountKey;
 }
@@ -213,6 +221,112 @@ BOOL oneios_store_signin_activate(NSError **error) {
   return ok;
 }
 
+@protocol OneiOSStorePromiseClass
++ (id)promiseWithResult:(id)result;
+@end
+
+static IMP g_orig_open_url;
+static BOOL g_h_open_url;
+static IMP g_orig_type_for_url;
+static BOOL g_h_type_for_url;
+
+static BOOL is_review_page(id url) {
+  if (![url isKindOfClass:[NSURL class]]) return NO;
+  NSURL *page = url;
+  return oneios_store_is_review_page_c(page.host.UTF8String, page.path.UTF8String) != 0;
+}
+
+// The App Store's own link to that viewer. The page's address goes in whole, so each of its separators is escaped.
+static NSURL *review_link(NSURL *page) {
+  NSURLComponents *parts = [NSURLComponents componentsWithURL:page resolvingAgainstBaseURL:YES];
+  parts.scheme = @"https";
+  NSCharacterSet *plain = [NSCharacterSet
+      characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._"];
+  NSString *address = [parts.string stringByAddingPercentEncodingWithAllowedCharacters:plain];
+  if (address.length == 0) return nil;
+  return [NSURL URLWithString:[@"itms-appss://apps.apple.com/?action=account&originalUrl="
+                                  stringByAppendingString:address]];
+}
+
+static BOOL hook_open_standard_url(id self, SEL _cmd, id url) {
+  id target = url;
+  if (is_review_page(url)) {
+    NSURL *link = review_link(url);
+    oneios_signin_note(link ? @"account page: opening the review page in the account viewer"
+                            : @"account page: the review page's address could not be passed on");
+    if (link) target = link;
+  }
+  return reinterpret_cast<BOOL (*)(id, SEL, id)>(__atomic_load_n(&g_orig_open_url, __ATOMIC_ACQUIRE))(self, _cmd,
+                                                                                                    target);
+}
+
+// 1 is the type the account viewer accepts.
+static id hook_type_for_url(id self, SEL _cmd, id url) {
+  if (is_review_page(url)) {
+    Class promise = objc_getClass("AMSPromise");
+    if ([promise respondsToSelector:@selector(promiseWithResult:)]) {
+      oneios_signin_note(@"account page: the account viewer may show the review page");
+      Class<OneiOSStorePromiseClass> maker = promise;
+      return [maker promiseWithResult:@1];
+    }
+    oneios_signin_note(@"account page: no AMSPromise, so iOS decides on the review page");
+  }
+  return reinterpret_cast<id (*)(id, SEL, id)>(__atomic_load_n(&g_orig_type_for_url, __ATOMIC_ACQUIRE))(self, _cmd,
+                                                                                                      url);
+}
+
+static IMP g_orig_script_sign;
+static BOOL g_h_script_sign;
+
+// What the account viewer's page calls to sign a step. iOS has no session to sign with when its bag lacks
+// `account-flow-url-patterns`, and the page then sends the step unsigned.
+static id hook_script_sign(id self, SEL _cmd, id text) {
+  id signature = reinterpret_cast<id (*)(id, SEL, id)>(__atomic_load_n(&g_orig_script_sign, __ATOMIC_ACQUIRE))(
+      self, _cmd, text);
+  if ([signature isKindOfClass:[NSString class]] && [signature length] > 0) return signature;
+  if (![text isKindOfClass:[NSString class]]) return signature;
+  NSData *ours = oneios_signin_sap_signature([text dataUsingEncoding:NSUTF8StringEncoding]);
+  oneios_signin_note(ours.length > 0 ? @"account page: signed a step for the page"
+                                     : @"account page: a step could not be signed");
+  return ours.length > 0 ? [ours base64EncodedStringWithOptions:0] : signature;
+}
+
+static IMP g_orig_script_open;
+static BOOL g_h_script_open;
+
+// iOS gives the page the object it signs with only while there is a session. hook_script_sign signs without one.
+static BOOL hook_script_open(id self, SEL _cmd) {
+  const BOOL open =
+      reinterpret_cast<BOOL (*)(id, SEL)>(__atomic_load_n(&g_orig_script_open, __ATOMIC_ACQUIRE))(self, _cmd);
+  if (!open) oneios_signin_note(@"account page: no signing session, so sapd signs for the page");
+  return YES;
+}
+
+BOOL oneios_store_review_activate(NSError **error) {
+  static const char *const kArgs[] = {"@", ":", "@"};
+  Class opener = objc_getClass("AMSOpenURL");
+  Class parser = objc_getClass("AMSURLParser");
+  BOOL ok = YES;
+  if (opener)
+    ok &= oneios_signin_replace_method(object_getClass(opener), "openStandardURL:", "B", kArgs, 3,
+                                       reinterpret_cast<IMP>(hook_open_standard_url), &g_orig_open_url, &g_h_open_url,
+                                       @"+[AMSOpenURL openStandardURL:]", error);
+  Class signer = objc_getClass("SUScriptFairPlayContext");
+  if (signer) {
+    ok &= oneios_signin_replace_method(signer, "isOpen", "B", kArgs, 2, reinterpret_cast<IMP>(hook_script_open),
+                                       &g_orig_script_open, &g_h_script_open, @"-[SUScriptFairPlayContext isOpen]",
+                                       error);
+    ok &= oneios_signin_replace_method(signer, "signData:", "@", kArgs, 3, reinterpret_cast<IMP>(hook_script_sign),
+                                       &g_orig_script_sign, &g_h_script_sign, @"-[SUScriptFairPlayContext signData:]",
+                                       error);
+  }
+  if (parser)
+    ok &= oneios_signin_replace_method(parser, "typeForURL:", "@", kArgs, 3,
+                                       reinterpret_cast<IMP>(hook_type_for_url), &g_orig_type_for_url,
+                                       &g_h_type_for_url, @"-[AMSURLParser typeForURL:]", error);
+  return ok;
+}
+
 BOOL oneios_store_signin_refuse(id request, id completionHandler) {
   if (!completionHandler || !is_signin(request) || !takes_result_and_error(completionHandler)) return NO;
   NSString *accountKey = nil;
@@ -251,7 +365,25 @@ BOOL oneios_store_signin_refuse(id request, id completionHandler) {
   return YES;
 }
 
+// The account page: what the store answered, and the page it led to (never the query, which names the account).
+static id account_page_completion(id completionHandler) {
+  void (^done)(id, id) = [completionHandler copy];
+  return [^(id result, id error) {
+    id response = property(result, @"response");
+    oneios_signin_note_answer(@"account page", response, property(result, @"data"), error);
+    if ([response isKindOfClass:[NSURLResponse class]]) {
+      NSURL *page = static_cast<NSURLResponse *>(response).URL;
+      oneios_signin_note([NSString stringWithFormat:@"account page: at %@%@", page.host, page.path]);
+    }
+    done(result, error);
+  } copy];
+}
+
 id oneios_store_signin_completion(id session, id request, id completionHandler) {
+  if (completionHandler && [request isKindOfClass:[NSURLRequest class]] &&
+      oneios_store_is_convert_wizard_c(static_cast<NSURLRequest *>(request).URL.path.UTF8String) &&
+      takes_result_and_error(completionHandler))
+    return account_page_completion(completionHandler);
   if (!completionHandler || !is_signin(request) || !takes_result_and_error(completionHandler)) return completionHandler;
   void (^done)(id, id) = [completionHandler copy];
   const BOOL may_repeat = [session respondsToSelector:@selector(dataTaskPromiseWithRequest:)];

@@ -680,8 +680,8 @@ BOOL oneios_appleid_activate_ic_fairplay_device_type(Class icDeviceInfo, NSError
 static NSString *const oneios_store_error_domain = @"org.oneios.compat.appleid.store";
 /* Consumer Mac App Store client (dt:1, matching sapd flavor=macos SAP-200) for
  * POST auth.itunes.apple.com/auth/v1/native/fast and Music/StoreKit/Store session requests.
- * Configurator/2.21 is kept strictly for volumeStoreDownloadProduct / buyProduct iOS-only
- * purchases (or full rollback when ONEIOS_STORE_AUTH_FAST=0 / ONEIOS_STORE_AUTH_MODE=configurator). */
+ * Configurator/2.21 is the App Store's client, for its sign-in and its purchases of iOS-only apps
+ * (oneios_store_request_use_fast_c), or everyone's with ONEIOS_STORE_AUTH_FAST=0. */
 static NSString *const oneios_store_macappstore_default_user_agent =
     @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
 static NSString *const oneios_store_default_user_agent = @"iTunes/12.13 (Macintosh; OS X 14.5)";
@@ -818,6 +818,11 @@ static NSData *oneios_sapd_sign_sync(NSData *data, NSError *__autoreleasing *err
     return signature;
 }
 
+NSData *oneios_signin_sap_signature(NSData *data)
+{
+    return data.length > 0 ? oneios_sapd_sign_sync(data, nil) : nil;
+}
+
 static NSURLSession *oneios_store_session(void)
 {
     static NSURLSession *session;
@@ -877,9 +882,11 @@ static NSData *oneios_store_http_sync(NSURLRequest *request, NSTimeInterval time
     return timedOut ? nil : result;
 }
 
-static BOOL oneios_store_auth_use_fast(void)
+static BOOL oneios_store_request_use_fast(NSURLRequest *request)
 {
-    return oneios_store_auth_use_fast_c(getenv("ONEIOS_STORE_AUTH_MODE"), getenv("ONEIOS_STORE_AUTH_FAST")) != 0;
+    return oneios_store_request_use_fast_c(getenv("ONEIOS_STORE_AUTH_MODE"), getenv("ONEIOS_STORE_AUTH_FAST"),
+                                           getprogname(), request.URL.path.UTF8String,
+                                           [request valueForHTTPHeaderField:@"User-Agent"].UTF8String) != 0;
 }
 
 static NSString *oneios_store_macappstore_user_agent(void)
@@ -2199,7 +2206,7 @@ static id oneios_media_token_store_retrieve(id self, SEL selector)
     return tok;
 }
 
-/* --- Store User-Agent alignment (MacAppStore dt:1 for auth/session, Configurator/2.21 for purchases) --- */
+/* --- Store User-Agent alignment (Configurator/2.21 for the App Store, MacAppStore dt:1 for the rest) --- */
 static BOOL oneios_inspect_store_auth(NSURLRequest *request, BOOL *hasXTokenOut, BOOL *hasDsidOut, BOOL *hasCookieOut)
 {
     BOOL hasXToken = [request valueForHTTPHeaderField:@"X-Token"].length > 0;
@@ -2290,7 +2297,10 @@ static id oneios_maybe_rewrite_store_request(id request)
     BOOL hasStoreCookie = NO;
     BOOL hasStoreAuth = oneios_inspect_store_auth(originalRequest, &hasXToken, &hasDsid, &hasStoreCookie);
     BOOL hasAMD = [originalRequest valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
-    BOOL useFast = oneios_store_auth_use_fast();
+    BOOL useFast = oneios_store_request_use_fast(originalRequest);
+    /* The program that asked, before its user agent is replaced below. */
+    NSString *requesterAgent = [originalRequest valueForHTTPHeaderField:@"User-Agent"];
+    NSString *requester = [requesterAgent componentsSeparatedByString:@"/"].firstObject;
     int uaMode = oneios_store_request_ua_mode_ex_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
                                                    useFast ? 1 : 0);
     BOOL wantsUserAgent = (uaMode != kOneiOSStoreUAKeepNative);
@@ -2298,7 +2308,8 @@ static id oneios_maybe_rewrite_store_request(id request)
                                                              hasAMD ? 1 : 0) != 0;
     BOOL isConfirmBuy = [host isEqualToString:@"buylite.itunes.apple.com"] &&
                         oneios_store_is_confirm_buy_c(path.UTF8String);
-    if ((!wantsUserAgent && !wantsAMD && !isConfirmBuy) || oneios_store_is_account_wizard_c(path.UTF8String))
+    if ((!wantsUserAgent && !wantsAMD && !isConfirmBuy) || (oneios_store_is_account_wizard_c(path.UTF8String) &&
+                                                            !oneios_store_is_convert_wizard_c(path.UTF8String)))
         return request;
     NSString *userAgent = oneios_store_user_agent_for_mode(uaMode);
     NSString *purchaseUserAgent = oneios_store_configurator_user_agent();
@@ -2439,10 +2450,11 @@ static id oneios_maybe_rewrite_store_request(id request)
             NSString *clientLabel = [userAgent hasPrefix:@"MacAppStore"]
                                         ? @"MacAppStore(dt:1)"
                                         : ([userAgent hasPrefix:@"Configurator"] ? @"Configurator" : @"custom");
-            oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent to %@ as %@ (store machine %d, store GUID %d)",
+            oneios_signin_note([NSString stringWithFormat:@"store sign-in: sent to %@ as %@ (store machine %d, "
+                                                          @"store GUID %d) for %@",
                                                           rewritten.URL.path ?: @"/auth/v1/native", clientLabel,
                                                           [rewritten valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0,
-                                                          oneios_store_guid_known()]);
+                                                          oneios_store_guid_known(), requester ?: @"(unknown)"]);
         }
     }
     if ([path containsString:@"buyProduct"])
@@ -2573,7 +2585,7 @@ static id oneios_align_session_request_headers(id request)
     BOOL hasStoreAuth = oneios_inspect_store_auth(originalRequest, &hasXToken, &hasDsid, &hasStoreCookie);
     BOOL hasAMD = [originalRequest valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
     int uaMode = oneios_store_request_ua_mode_ex_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
-                                                   oneios_store_auth_use_fast() ? 1 : 0);
+                                                   oneios_store_request_use_fast(originalRequest) ? 1 : 0);
     BOOL wantsUA = (uaMode != kOneiOSStoreUAKeepNative);
     BOOL wantsAMD = oneios_store_request_needs_amd_headers_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
                                                              hasAMD ? 1 : 0) != 0;
@@ -5528,6 +5540,9 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_store_signin_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-signin): %{public}@", error);
+            error = nil;
+            if (!oneios_store_review_activate(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-review): %{public}@", error);
             /* 3. Storefront normalization (,13, ,32 and ,34 -> ,29): kills the storefront ping-pong
              *    bag-invalidation loop after MZAuth. */
             error = nil;

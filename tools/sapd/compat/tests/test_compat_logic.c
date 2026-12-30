@@ -450,6 +450,37 @@ static void test_store_auth_native(void)
     assert(oneios_store_auth_use_fast_c("CONFIGURATOR", NULL) == 0);
     assert(oneios_store_auth_use_fast_c("native", NULL) == 0);
 
+    /* The App Store signs in and buys as one client (else buyProduct answers BadPasswordToken). */
+    const char *const signin = "/auth/v1/native";
+    const char *const store_programs[] = {"AppStore", "appstored", "itunesstored", "amsaccountsd",
+                                          "StoreKitUIService"};
+    for (size_t i = 0; i < sizeof(store_programs) / sizeof(store_programs[0]); ++i) {
+        assert(!oneios_store_request_use_fast_c(NULL, NULL, store_programs[i], "/x", "AppStore/3.0 iOS/27.3"));
+        assert(oneios_store_request_use_fast_c(NULL, "1", store_programs[i], "/x", NULL));
+        assert(oneios_store_request_use_fast_c("macappstore", NULL, store_programs[i], "/x", NULL));
+    }
+    const char *const other_programs[] = {"Music", "itunescloudd", "amsengagementd", "storekitd", "appstored2"};
+    for (size_t i = 0; i < sizeof(other_programs) / sizeof(other_programs[0]); ++i) {
+        assert(oneios_store_request_use_fast_c(NULL, NULL, other_programs[i], "/x", NULL));
+        assert(!oneios_store_request_use_fast_c(NULL, "0", other_programs[i], "/x", NULL));
+        assert(!oneios_store_request_use_fast_c("configurator", NULL, other_programs[i], "/x", NULL));
+    }
+    assert(oneios_store_request_use_fast_c(NULL, NULL, NULL, signin, NULL));
+    /* accountsd signs in for everyone: only Music's sign-in is MacAppStore's. */
+    assert(!oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, NULL));
+    assert(!oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, ""));
+    assert(!oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "AppStore/3.0 iOS/27.3"));
+    assert(!oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "MusicRecognition/1.0 iOS/27.3"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "Music/1.0 iOS/27.3"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "com.apple.music/1.0 iOS/27.3"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "itunescloudd"));
+    assert(!oneios_store_request_use_fast_c(NULL, "0", "accountsd", signin, "Music/1.0 iOS/27.3"));
+    /* A request that was rewritten keeps its client when it is seen again or sent again. */
+    assert(!oneios_store_request_use_fast_c(NULL, NULL, "accountsd", signin, "Configurator/2.21 (Macintosh)"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", "/auth/v1/native/fast", "MacAppStore/3.0 (dt:1)"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", "/auth/v1/native/fast", "custom"));
+    assert(oneios_store_request_use_fast_c(NULL, NULL, "accountsd", "/v1/status", "MacAppStore/3.0 (dt:1)"));
+
     /* Path rewrite produces exact /auth/v1/native/fast (never trailing slash) and is idempotent. */
     const char *rw = oneios_store_auth_rewrite_path_c(1, "POST", "https", "auth.itunes.apple.com", 0, "/auth/v1/native");
     assert(rw && !strcmp(rw, "/auth/v1/native/fast"));
@@ -561,6 +592,35 @@ static void test_store_account_wizard(void)
     // Purchases go on as the Mac store client.
     assert(!oneios_store_is_account_wizard_c("/WebObjects/MZBuy.woa/wa/buyProduct"));
     assert(!oneios_store_is_account_wizard_c(NULL));
+    // Review needs the session of the store sign-in, so it goes out as the same client. A new account has none.
+    const char *convert = "/WebObjects/MZFinance.woa/wa/com.apple.jingle.app.finance.DirectAction/convertWizard";
+    assert(oneios_store_is_convert_wizard_c(convert));
+    assert(!oneios_store_is_convert_wizard_c("/WebObjects/MZFinance.woa/wa/signupWizard"));
+    assert(!oneios_store_is_convert_wizard_c(NULL));
+    assert(oneios_store_request_ua_mode_c("buy.itunes.apple.com", convert, 0) == kOneiOSStoreUAMacAppStore);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", convert, 0) == kOneiOSStoreUAMacAppStore);
+    assert(oneios_store_request_ua_mode_c("example.com", convert, 1) == kOneiOSStoreUAKeepNative);
+    assert(oneios_answer_key_is_code_c("dialogId"));
+    // The form of the page keeps iOS's user agent, and still gets the machine's headers.
+    const char *form = "/WebObjects/MZFinance.woa/wa/convertAccountFieldsSrv";
+    assert(oneios_store_is_review_form_c(form));
+    assert(!oneios_store_is_review_form_c("/WebObjects/MZFinance.woa/wa/editAccountFieldsSrv"));
+    assert(!oneios_store_is_review_form_c("/WebObjects/MZFinance.woa/wa/convertAccountFieldsSrvX"));
+    assert(!oneios_store_is_review_form_c("Srv"));
+    assert(!oneios_store_is_review_form_c(NULL));
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", form, 0) == kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_c("p25-buy.itunes.apple.com", form, 1) == kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_ua_mode_ex_c("p25-buy.itunes.apple.com", form, 1, 0) == kOneiOSStoreUAKeepNative);
+    assert(oneios_store_request_needs_amd_headers_c("p25-buy.itunes.apple.com", form, 0, 0));
+    // The page Review ends on, and nothing else on that host or elsewhere.
+    assert(oneios_store_is_review_page_c("finance-app.itunes.apple.com", "/account/convert"));
+    assert(oneios_store_is_review_page_c("finance-app.itunes.apple.com", "/account/convert/billing-info"));
+    assert(!oneios_store_is_review_page_c("finance-app.itunes.apple.com", "/account/converted"));
+    assert(!oneios_store_is_review_page_c("finance-app.itunes.apple.com", "/purchases"));
+    assert(!oneios_store_is_review_page_c("finance-app.itunes.apple.com.example.com", "/account/convert"));
+    assert(!oneios_store_is_review_page_c("example.com", "/account/convert"));
+    assert(!oneios_store_is_review_page_c(NULL, "/account/convert"));
+    assert(!oneios_store_is_review_page_c("finance-app.itunes.apple.com", NULL));
 }
 
 static void test_store_signin_repeat(void)
