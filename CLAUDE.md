@@ -130,6 +130,12 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > display hot path. Compute it directly on the GPU (Vulkan/KGSL/Metal) whenever possible, or split it across
 > multithreaded CPU workers (e.g. `COPY_POOL` / parallel strips) when CPU work is unavoidable — never single-threaded.
 
+> **Always use the direct GPU screenshot tool, never the in-iOS Photos chord (2026-12-30).** When capturing the
+> live iOS display from the host or inside `oneios-phone` tools/benchmarks, always use the direct GPU framebuffer
+> snapshot (`oneios-tool phone screenshot --out PATH`, backed by `oneios_phone::snapshot::run`). Never pass `--photos`
+> or call `oneios_phone::screenshot::run` (which injects the in-iOS screenshot button chord, flashes the screen, and
+> saves copies into iOS Photos) unless explicitly testing iOS's own screenshot/Photos workflow.
+
 - **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
   diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or
   dereferencing any IOKit/XNU pointer (never pass `((IODataQueueInternal *) ...)->...` or `OSDynamicCast(...)` inside
@@ -243,6 +249,9 @@ runtime|runtime-asis|image`, `manifest DIR --stage`, `conf show|push|set|unset|c
 `display-restart`, `touch`, `pen`, `backlight`, `cpu`, `hw`, `procs`), `oneios-tool app` and `cycle`. Use adb only where the CLI has
 no command yet (say so, and add the command).
 
+- **Screenshots:** always use the direct GPU snapshot (`oneios-tool phone screenshot --out PATH`, i.e. `snapshot::run`
+  in Rust); never use `--photos` / `screenshot::run` (in-iOS button chord + Photos copy) unless specifically testing
+  iOS's screenshot UI.
 - **Logs:** `oneios-tool phone pull-log DIR` (iOS's log of a boot in seconds, beside an open session, with
   `ioslog health`, `ioslog keyboard` and `ioslog haptics`); `phone log --save FILE` for `xnuhost.log`; then `oneios-tool log summary`,
   `log stacks`, `log gpu|cpu|display|perf|pen`. `phone pull-data` (the whole store) only when the store itself is needed.

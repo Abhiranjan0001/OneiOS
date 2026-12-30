@@ -3238,7 +3238,10 @@ cargo test --locked --offline --manifest-path tools/oneios-tool/Cargo.toml \
 ```
 
 To run just the phone benchmarks and [pairing tests](port-handoff/kb-fixtures.md),
-use `cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- --test-threads=8 benchmark::tests kb::tests`.
+use `cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- --test-threads=8 benchmark:: kb::tests`.
+This includes the offline Voice Memos and Siri microphone classifiers (`phone benchmark voice-memos`,
+`phone benchmark siri`, and `phone benchmark mic-suite`, each supporting `--analyze DIR` for offline log
+verification and live phone runs with screenshots and log capture; host-tested, not booted on a phone).
 The tests use temporary matcher files. For actual packages, run
 `scripts/setup/get-references.sh XnuPrelink` to fetch both the engine and
 the 26C5035r fixture used by the two iOS builds.
@@ -3600,6 +3603,18 @@ ONEIOS_DSC_DIR=out/ios27-cache oneios-tool sym dis 0x2ad2b51e4 0x10             
 ONEIOS_DSC_DIR=out/dsc-24B156 oneios-tool sym imm --image CMCapture 1395           # the movs that load an assert's line (BWGraph.m:1395) (2026-12-06)
 ONEIOS_DSC_DIR=out/dsc-24B156 oneios-tool sym imm --image CMCapture 0x62786338     # a FourCC ('bxc8'), built by movz + movk
 ONEIOS_DSC_DIR=out/dsc-24B156 oneios-tool sym stub _resolveFormats:                 # the objc_msgSend$ stub of a selector, for `callers`
+```
+
+Standalone arm64/arm64e Mach-O binaries (such as daemons, frameworks, and dylibs outside the shared cache) can be
+inspected directly with `oneios-tool sym macho` (`tools/oneios-tool/README.md` "sym macho"):
+
+```sh
+oneios-tool sym macho sections FILE                    # segments and sections with VMA, size, and file offset
+oneios-tool sym macho strings FILE --grep PAT          # __cstring / __oslogstring / C-string literals with CFString VMAs
+oneios-tool sym macho imports FILE --grep PAT          # __auth_stubs / __stubs VMA -> imported symbol name
+oneios-tool sym macho xref FILE TARGET [--limit N]     # single-pass __text xref scan (VMA, symbol, or string + CFString)
+oneios-tool sym macho dis FILE VMA [COUNT]             # bounded pure-Rust disassembly (yaxpeax-arm, default 40 instructions)
+oneios-tool sym macho read FILE VMA [COUNT] --width 8  # dump u32/u64 words with PAC/chained-pointer and vtable annotations
 ```
 
 A kernel panic of a session (`panic(cpu N caller 0x...)`, also when the console lost its first letters: `anic(cpu 0 caller 0x...)`, the fault's pc and lr, the `frame 0x...` lines), named in

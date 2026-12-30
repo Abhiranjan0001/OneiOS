@@ -11,6 +11,7 @@ use crate::{
     adb::{Adb, STAGE},
     log, phone, session,
 };
+pub mod mic;
 use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
 use std::{
@@ -52,6 +53,12 @@ pub enum Command {
         #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1_500..=10_000))]
         app_dwell_ms: Option<u64>,
     },
+    /// Automated Voice Memos microphone test/benchmark (live phone run or offline `--analyze DIR`).
+    VoiceMemos(mic::VoiceMemosArgs),
+    /// Automated Siri microphone test/benchmark (live phone run or offline `--analyze DIR`).
+    Siri(mic::SiriArgs),
+    /// Run or analyze both Voice Memos and Siri microphone benchmarks.
+    MicSuite(mic::MicSuiteArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -976,6 +983,9 @@ pub fn execute(serial: Option<&str>, cmd: Command) -> Result<()> {
         Command::Run { out, phase, coordinates, boot, app_dwell_ms } => {
             run(serial, &out, phase, &coordinates, boot, app_dwell_ms)
         }
+        Command::VoiceMemos(args) => mic::execute_voice_memos(serial, args),
+        Command::Siri(args) => mic::execute_siri(serial, args),
+        Command::MicSuite(args) => mic::execute_mic_suite(serial, args),
     }
 }
 

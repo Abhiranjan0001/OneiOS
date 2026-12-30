@@ -8,6 +8,7 @@
 pub mod cache;
 pub mod dis;
 pub mod index;
+pub mod macho;
 
 pub use cache::Cache;
 pub use index::{Index, Name, Slide};
@@ -29,6 +30,7 @@ usage: oneios-tool sym [--slide HEX] [--stdin | -] [--dsc DIR] [--index DIR] [--
        oneios-tool sym ptrs [--slide HEX] ADDR...
        oneios-tool sym imm [--slide HEX] [--image NAME] VALUE...
        oneios-tool sym stub [--slide HEX] SELECTOR...
+       oneios-tool sym macho <sections|strings|imports|xref|dis|read> FILE ...
 
 Name user addresses of a boot log (the kernel's sheng-exc / sheng-ubt / oneios-ubt lines) in the image set's dyld
 shared cache: image + nearest symbol (local symbols from the .symbols file, else the image's own symbol table) for
@@ -50,7 +52,7 @@ ONEIOS_DSC_DIR the index built last is used.
                 (--no-index: read from the cache itself, data symbols too)
   callers ADDR  every b and bl in the cache whose target is ADDR (slid by --slide, else unslid), named; needs the
                 cache itself (ONEIOS_DSC_DIR), not only the index
-  dis ADDR      COUNT instructions (hex, default 0x40) from ADDR, as llvm-mc reads them (LLVM_MC=PATH), with the
+  dis ADDR      COUNT instructions (hex, default 0x40) from ADDR (pure-Rust yaxpeax-arm AArch64/arm64e), with the
                 address each branch, adrp and adrp+add/load/store reaches and its name where the index has one, else
                 the C string there or the string or symbol a pointer there points at; needs the cache itself
   refs ADDR     every adrp + add/ldr/str pair in the cache that forms ADDR (a string, a selector reference, a
@@ -64,7 +66,8 @@ ONEIOS_DSC_DIR the index built last is used.
   stub SEL      every objc_msgSend$SEL stub (iOS 27 keeps them past the images, where callers and refs do not
                 look): give one to `callers` for every send of SEL; `dis` names a stub it reaches; needs the cache
 
-Kernel addresses (a panic's caller, pc, lr and frame lines) are `oneios-tool sym kernel`'s: its own --help.";
+Kernel addresses (a panic's caller, pc, lr and frame lines) are `oneios-tool sym kernel`'s: its own --help.
+Standalone arm64/arm64e Mach-O binaries are `oneios-tool sym macho`'s: its own --help.";
 
 /// Where the cache and the indexes are.
 #[derive(Clone, Debug, Default)]
@@ -324,6 +327,9 @@ pub fn run(args: &[String]) -> i32 {
 
 /// `run` with its surroundings passed in (the tests).
 pub fn run_with(args: &[String], loc: Locate, input: &mut dyn Read, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if args.first().map(String::as_str) == Some("macho") {
+        return macho::run_with(&args[1..], out, err);
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         let _ = writeln!(out, "{USAGE}");
         return 0;

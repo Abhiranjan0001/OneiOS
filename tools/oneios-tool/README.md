@@ -2497,6 +2497,27 @@ The index: built in 26.4 s (1068.8 MiB; 4,696 images, 11,365,799 symbols kept). 
 (18 of 18 on sets from four real logs; `dsc.py` 0.03-53 s, `sym` 3-170 ms) is in [todo_rust.md](todo_rust.md).
 Not compared on Linux: address sets from real phone logs (none on the box).
 
+## sym macho
+
+`oneios-tool sym macho` inspects standalone 64-bit arm64/arm64e Mach-O binaries (including fat/universal archives,
+selecting the arm64e slice first, then arm64) without invoking external `llvm-objdump` or `llvm-mc` processes. It
+uses `object` for Mach-O/fat/segment/section/symbol/indirect-symbol parsing and `yaxpeax-arm` (`yaxpeax-arch`) for
+pure-Rust AArch64/arm64e disassembly (including PAC instructions such as `pacibsp`, `autibsp`, `blraa`, `braa`, and
+`retab`), layered with Apple-specific arm64e dyld chained-fixup, `__objc_stubs`, and `__cfstring` resolution.
+
+```sh
+oneios-tool sym macho sections FILE                    # segments and sections with VMA, size, file offset, protections
+oneios-tool sym macho strings FILE [--grep PAT] [--limit N]   # __cstring, __oslogstring, and C-string literal sections with CFString links
+oneios-tool sym macho imports FILE [--grep PAT] [--all]       # __auth_stubs / __stubs VMA -> imported symbol (--all adds __objc_stubs and GOT)
+oneios-tool sym macho xref FILE TARGET [--limit N]     # single-pass __text scan (adrp+add/ldr/str, adr, b/bl, cond branches, __cfstring)
+oneios-tool sym macho dis FILE VMA [COUNT]             # bounded pure-Rust disassembly (default 40, max 4096) with stub/symbol/string notes
+oneios-tool sym macho read FILE VMA [COUNT] [--width 4|8]     # dump u32/u64 words with PAC/chained-pointer decoding and vtable/CFString notes
+```
+
+`xref` accepts a hex VMA (`0x...`), a symbol/stub name, or a string substring, automatically expanding any matched C
+string to its `__cfstring` entry and reporting xrefs to both. `sym dis` also uses `yaxpeax-arm` directly with no
+external `llvm-mc` dependency. Host-tested via synthetic arm64e/fat Mach-O fixtures in `crates/oneios-sym/src/macho.rs`.
+
 ## sym kernel
 
 `oneios-tool sym kernel` names the kernel addresses of an xnuhost panic: the member and segment of the kernel
@@ -3388,6 +3409,13 @@ oneios-tool phone screenshot --photos --out NEW.png  # guest gesture screenshot,
 oneios-tool phone pull-log DIR --native --apple-account [--since UTC]  # export only Apple Account logs and reports
 oneios-tool phone benchmark apple-account run NEW_DIR  # one incorrect-password test on the S24 Ultra
 oneios-tool phone benchmark apple-account collect DIR  # logs from the test's UTC start time
+oneios-tool phone benchmark voice-memos OUT_DIR [--record-secs 4] [--open-via spotlight|coords] [--app-xy X,Y] [--record-xy X,Y] [--stop-xy X,Y] [--no-screenshots] [--json]
+                                              # live Voice Memos mic capture test: opens app, records, captures screenshots + logs, classifies PASS/FAIL
+oneios-tool phone benchmark voice-memos --analyze DIR [--json]       # offline Voice Memos PASS/FAIL check on saved DIR (xnuhost.log + ioslog.txt)
+oneios-tool phone benchmark siri OUT_DIR [--listen-secs 4] [--trigger spotlight|side-button|coords] [--siri-xy X,Y] [--no-screenshots] [--json]
+                                              # live Siri mic test: triggers Siri, listens, captures screenshots + logs, classifies PASS/FAIL
+oneios-tool phone benchmark siri --analyze DIR [--json]              # offline Siri PASS/FAIL check on saved DIR (xnuhost.log + ioslog.txt)
+oneios-tool phone benchmark mic-suite OUT_DIR [--no-screenshots] [--json]   # run both voice-memos and siri (or `--analyze DIR` offline)
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)

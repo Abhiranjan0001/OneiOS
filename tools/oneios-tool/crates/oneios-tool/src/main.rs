@@ -84,7 +84,8 @@ enum Tool {
         command: BuildCommand,
     },
     /// Name user addresses of a boot log in the image's dyld shared cache (scripts/debug/dsc.py); `sym kernel`
-    /// names the kernel addresses of a panic in kernel.kc and xnu.macho (`oneios-tool sym kernel --help`)
+    /// names the kernel addresses of a panic in kernel.kc and xnu.macho (`oneios-tool sym kernel --help`);
+    /// `sym macho` inspects standalone arm64/arm64e Mach-O binaries (`oneios-tool sym macho --help`)
     Sym(oneios_sym::Cli),
     /// Build, verify, and optionally publish a full OneiOS release
     Release(release::Args),
@@ -370,6 +371,10 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("sym") && args.get(2).map(String::as_str) == Some("kernel") {
         std::process::exit(oneios_ksym::run(&args[3..]));
     }
+    // `sym macho` has its own clap subcommands (sections, strings, imports, xref, dis, read).
+    if args.get(1).map(String::as_str) == Some("sym") && args.get(2).map(String::as_str) == Some("macho") {
+        std::process::exit(oneios_sym::macho::run(&args[3..]));
+    }
     // `image tweaks` (the root tweaks, oneios-tweaks) has its own command line, beside imagetool.py's commands
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("tweaks") {
         std::process::exit(oneios_tweaks::run(&args[3..]));
@@ -631,5 +636,29 @@ mod tests {
         ])
         .is_ok());
         assert!(Top::try_parse_from(["oneios-tool", "phone", "gsi", "standalone", "start"]).is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "phone", "benchmark", "voice-memos", "--analyze", "out/mic-vm",])
+            .is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "benchmark",
+            "siri",
+            "out/mic-siri",
+            "--listen-secs",
+            "5",
+            "--trigger",
+            "side-button",
+        ])
+        .is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "benchmark",
+            "mic-suite",
+            "--analyze",
+            "out/mic-suite",
+            "--json",
+        ])
+        .is_ok());
     }
 }
