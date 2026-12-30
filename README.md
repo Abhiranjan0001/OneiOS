@@ -1,9 +1,7 @@
 # OneiOS
 
 > [!WARNING]
-> **In progress (host-tested only, not yet phone-booted): Apple ID sign-in, App Store, and FairPlay.**
-> The on-device Anisette/ADI provider (`oneios-anisetted` with `fpdec`), mandatory SAP/Absinthe/NAC signer (`sapd`), iOS 27 sign-in/sign-out compat hooks, offline FairPlay IPA decryptor (`oneios-fairplayd` with `installd`/`appstored` install hooks), hosted XNU FairPlay pager (`0136`–`0139`), and native iKernel FairPlayIOKit bridge + registered-page decryptor are integrated in source and host-tested, but not yet validated on a phone boot. Signed-in Apple ID, App Store downloads, and FairPlay-protected apps are not yet proven on hardware.
-> **Please don't open issues for unbooted Apple ID or FairPlay flows yet.** Report unrelated bugs separately.
+> Apple ID Login and iCloud now work but fairplay services like Apple Music still dont work
 
 [![Join the OneiOS Discord](https://img.shields.io/badge/Discord-Join%20community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/wpWrNSDP7v)
 [![CI status on main](https://img.shields.io/github/actions/workflow/status/akshaynexus/OneiOS/release.yml?branch=main&event=push&label=CI&style=flat-square&logo=githubactions&logoColor=white)](https://github.com/akshaynexus/OneiOS/actions/workflows/release.yml?query=branch%3Amain+event%3Apush)
