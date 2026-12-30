@@ -62,6 +62,7 @@ mod mach;
 mod macho;
 mod memobj;
 mod mig;
+mod mlkem;
 mod nativemetal;
 mod pacga;
 mod path;

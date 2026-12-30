@@ -7302,15 +7302,19 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
 static g_aks_ref_key_fail_logs: AtomicU32 = AtomicU32::new(0);
 
 /// A selector 43 failure (bounded to avoid a noisy loop); successful calls log nothing.
-fn log_aks_ref_key_failure(result: i32, inband_len: usize, reply_len: usize, out_cap: usize) {
+fn log_aks_ref_key_failure(result: i32, inband: &[u8], reply_len: usize, out_cap: usize) {
     const MAX_LOGS: u32 = 8;
     let n = g_aks_ref_key_fail_logs.fetch_add(1, Ordering::Relaxed);
     if n < MAX_LOGS {
+        let (op, key_type) = crate::aks_soft::describe_ref_key_request(inband);
+        let op = std::ffi::CString::new(op).unwrap_or_default();
         logf!(
-            "ikernel: AppleKeyStore selector %u failed: result=%#x in=%zu reply=%zu out=%zu",
+            "ikernel: AppleKeyStore selector %u failed: result=%#x op=%s kt=%d in=%zu reply=%zu out=%zu",
             kAksRefKeyOperation as c_uint,
             result as c_uint,
-            inband_len,
+            op.as_ptr(),
+            key_type as c_int,
+            inband.len(),
             reply_len,
             out_cap
         );
@@ -7420,18 +7424,18 @@ fn aks_selector(
         43 if identity::phone() => {
             // aks_ref_key_*: scalar_in {bag}, DER request in, DER reply out, or an error code.
             if scalars.len() != 1 || scalar_out != 0 || inband.is_empty() {
-                log_aks_ref_key_failure(kIOReturnBadArgument, inband.len(), 0, out_cap);
+                log_aks_ref_key_failure(kIOReturnBadArgument, inband, 0, out_cap);
                 return Err(kIOReturnBadArgument);
             }
             let reply = match aks_soft::ref_key_method(inband) {
                 Ok(reply) => reply,
                 Err(err) => {
-                    log_aks_ref_key_failure(err, inband.len(), 0, out_cap);
+                    log_aks_ref_key_failure(err, inband, 0, out_cap);
                     return Err(err);
                 }
             };
             if out_cap < reply.len() {
-                log_aks_ref_key_failure(kIOReturnNoSpace, inband.len(), reply.len(), out_cap);
+                log_aks_ref_key_failure(kIOReturnNoSpace, inband, reply.len(), out_cap);
                 return Err(kIOReturnNoSpace);
             }
             Ok((reply, oscal, 0))

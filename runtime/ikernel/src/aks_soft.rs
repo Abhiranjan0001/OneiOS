@@ -17,6 +17,7 @@ use p384::{PublicKey as P384PublicKey, SecretKey as P384SecretKey};
 use sha2::{Digest, Sha256};
 
 use crate::fairplay_keys::{aes256_decrypt, aes256_encrypt};
+use crate::mlkem::{self, Kem};
 
 pub const K_ROOT: [u8; 32] = *b"OneiOS key store: not a secret.1";
 const ROOT_DEVICE_LABEL: &[u8] = b"OneiOS AppleKeyStore device id v1";
@@ -276,7 +277,11 @@ fn wrap_stream(key: &[u8; 32], tag: &[u8; REF_TAG_SIZE], input: &[u8]) -> Vec<u8
 }
 
 fn random_id() -> [u8; REF_KEY_ID_SIZE] {
-    let mut id = [0u8; REF_KEY_ID_SIZE];
+    random_bytes()
+}
+
+fn random_bytes<const L: usize>() -> [u8; L] {
+    let mut id = [0u8; L];
     let mut done = 0;
     while done < id.len() {
         // SAFETY: getrandom writes into the local buffer.
@@ -634,8 +639,19 @@ fn compute_ref_key_tag(
     wrap_tag(&auth, &[&header[..], &ed_digest[..]].concat())
 }
 
+/// 0: symmetric; 4, 5: P-256; 7, 8: P-384; 9, 10: Kyber 768, 1024; 13, 14: ML-KEM 768, 1024.
+fn supported_key_type(key_type: i64) -> bool {
+    matches!(key_type, 0 | 4 | 5 | 7 | 8) || Kem::of_key_type(key_type).is_some()
+}
+
+/// The scheme and private seed of a key encapsulation key.
+fn ref_key_kem(key_type: i64, private: &[u8]) -> Result<(Kem, &[u8; mlkem::SEED_SIZE]), i32> {
+    let kem = Kem::of_key_type(key_type).ok_or(K_UNSUPPORTED)?;
+    Ok((kem, private.try_into().map_err(|_| K_DECODE_ERROR)?))
+}
+
 fn build_ref_key_blob(key_class: i64, key_type: i64, ed: Option<Der>) -> Result<(Vec<u8>, [u8; REF_KEY_ID_SIZE]), i32> {
-    if !matches!(key_type, 0 | 4 | 5 | 7 | 8) {
+    if !supported_key_type(key_type) {
         return Err(K_UNSUPPORTED);
     }
     let rc = check_key_class(key_class, K_BAD_ARG);
@@ -662,7 +678,7 @@ fn build_ref_key_blob(key_class: i64, key_type: i64, ed: Option<Der>) -> Result<
         let private = match key_type {
             4 | 5 => P256SecretKey::generate().to_bytes().to_vec(),
             7 | 8 => P384SecretKey::generate().to_bytes().to_vec(),
-            _ => return Err(K_UNSUPPORTED),
+            _ => random_bytes::<{ mlkem::SEED_SIZE }>().to_vec(),
         };
         let public = match key_type {
             4 | 5 => {
@@ -673,7 +689,10 @@ fn build_ref_key_blob(key_class: i64, key_type: i64, ed: Option<Der>) -> Result<
                 let key = P384SecretKey::from_slice(&private).map_err(|_| K_ERROR)?;
                 key.public_key().to_sec1_point(false).as_bytes().to_vec()
             }
-            _ => return Err(K_UNSUPPORTED),
+            _ => {
+                let (kem, seed) = ref_key_kem(key_type, &private)?;
+                kem.public_key(seed)
+            }
         };
         inner.push((b"kid".to_vec(), Der::Octet(key_id.to_vec())));
         inner.push((b"pub".to_vec(), Der::Octet(public)));
@@ -729,7 +748,7 @@ fn parse_ref_key_blob(blob: &Der) -> Result<ParsedRefKey, i32> {
     let ed = find_external_data(dict)?;
     let mut key_id = [0u8; REF_KEY_ID_SIZE];
     key_id.copy_from_slice(&id[4..4 + REF_KEY_ID_SIZE]);
-    if !matches!(key_type, 0 | 4 | 5 | 7 | 8) {
+    if !supported_key_type(key_type) {
         return Err(K_UNSUPPORTED);
     }
     let rc = check_key_class(key_class, K_DECODE_ERROR);
@@ -763,7 +782,10 @@ fn parse_ref_key_blob(blob: &Der) -> Result<ParsedRefKey, i32> {
                 .to_sec1_point(false)
                 .as_bytes()
                 .to_vec(),
-            _ => return Err(K_UNSUPPORTED),
+            _ => {
+                let (kem, seed) = ref_key_kem(key_type, &sealed)?;
+                kem.public_key(seed)
+            }
         };
         if derived != public {
             return Err(K_DECODE_ERROR);
@@ -1023,6 +1045,16 @@ fn rebuild_ref_key_blob(
     Ok(encode_der(&Der::Set(outer)))
 }
 
+/// The operation and key type a selector 43 request names (its own, else its key's), for a failure log.
+pub fn describe_ref_key_request(input: &[u8]) -> (String, i64) {
+    let der = parse_der(input);
+    let Some(req) = der.as_ref().and_then(der_dict) else { return ("?".into(), -1) };
+    let op = der_get(req, "o").and_then(der_utf8).unwrap_or(b"?");
+    let op = op.iter().take(16).map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect();
+    let of_key = || der_get(der_get(der_get(req, "rk").and_then(der_dict)?, "rk").and_then(der_dict)?, "kt");
+    (op, der_get(req, "kt").or_else(of_key).and_then(der_int).unwrap_or(-1))
+}
+
 /// Selector 43: handle the DER request `input` and return the DER reply, or an IOReturn error.
 pub fn ref_key_method(input: &[u8]) -> Result<Vec<u8>, i32> {
     let req_der = parse_der(input).ok_or(K_BAD_ARG)?;
@@ -1048,6 +1080,35 @@ pub fn ref_key_method(input: &[u8]) -> Result<Vec<u8>, i32> {
             }
             let shared = ref_key_agree(&rk, peer)?;
             Ok(encode_tlv(0x04, &shared))
+        }
+        "oke" => {
+            // aks_ref_key_encapsulate: the peer's public key in, the ciphertext `d` and the secret `ock` out.
+            let rk_der = der_get(req, "rk").ok_or(K_BAD_ARG)?;
+            let peer = der_get(req, "pub").and_then(der_octet).ok_or(K_BAD_ARG)?;
+            let rk = parse_ref_key_blob(rk_der)?;
+            let rc = check_acl(rk.ed.as_ref(), Some("oke"));
+            if rc != K_SUCCESS {
+                return Err(rc);
+            }
+            let (kem, _) = ref_key_kem(rk.key_type, &rk.private)?;
+            let (ciphertext, secret) = kem.encapsulate(peer, &random_bytes()).ok_or(K_BAD_ARG)?;
+            Ok(encode_der(&Der::Set(vec![
+                (b"d".to_vec(), Der::Octet(ciphertext)),
+                (b"ock".to_vec(), Der::Octet(secret.to_vec())),
+            ])))
+        }
+        "okd" => {
+            // aks_ref_key_decapsulate: CryptoTokenKit hands the reply on as the secret itself. Unlike `ock`, whose
+            // reply it decodes first, there is no octet string around it.
+            let rk_der = der_get(req, "rk").ok_or(K_BAD_ARG)?;
+            let ciphertext = der_get(req, "d").and_then(der_octet).ok_or(K_BAD_ARG)?;
+            let rk = parse_ref_key_blob(rk_der)?;
+            let rc = check_acl(rk.ed.as_ref(), Some("okd"));
+            if rc != K_SUCCESS {
+                return Err(rc);
+            }
+            let (kem, seed) = ref_key_kem(rk.key_type, &rk.private)?;
+            Ok(kem.decapsulate(seed, ciphertext).ok_or(K_BAD_ARG)?.to_vec())
         }
         "osgn" => {
             let rk_der = der_get(req, "rk").ok_or(K_BAD_ARG)?;
@@ -1228,6 +1289,52 @@ mod tests {
         let parsed = parse_der(&opened).unwrap();
         assert_eq!(der_octet(&parsed).unwrap(), b"secret");
         assert_eq!(rk.key_class, 6);
+    }
+
+    #[test]
+    fn key_encapsulation_ref_keys() {
+        let text = |s: &str| Der::Utf8(s.as_bytes().to_vec());
+        let entry = |k: &str, v: Der| (k.as_bytes().to_vec(), v);
+        let acl = |op: &str| Der::Set(vec![entry("acl", Der::Set(vec![entry(op, Der::Bool(true))]))]);
+        for (kt, public_len, ct_len) in [(9, 1184, 1088), (10, 1568, 1568), (13, 1184, 1088), (14, 1568, 1568)] {
+            // As CryptoTokenKit asks for it: an ACL of `dacl` alone.
+            let create = |ed: Der| {
+                let req =
+                    vec![entry("o", text("oc")), entry("bc", Der::Int(11)), entry("kt", Der::Int(kt)), entry("ed", ed)];
+                parse_der(&ref_key_method(&encode_der(&Der::Set(req))).unwrap()).unwrap()
+            };
+            let key = create(acl("dacl"));
+            let rk = parse_ref_key_blob(&key).unwrap();
+            assert_eq!((rk.key_type, rk.public.len()), (kt, public_len));
+
+            let call = |op: &str, key: &Der, extra: (Vec<u8>, Der)| {
+                let req = encode_der(&Der::Set(vec![entry("o", text(op)), entry("rk", key.clone()), extra]));
+                assert_eq!(describe_ref_key_request(&req), (op.to_string(), kt));
+                assert!(req.len() <= 4096 - 256, "an inline structure input holds it with room for parameters");
+                ref_key_method(&req)
+            };
+            let reply = call("oke", &key, entry("pub", Der::Octet(rk.public.clone()))).unwrap();
+            let reply = parse_der(&reply).unwrap();
+            let reply = der_dict(&reply).unwrap();
+            let ct = der_get(reply, "d").and_then(der_octet).unwrap().to_vec();
+            let secret = der_get(reply, "ock").and_then(der_octet).unwrap();
+            assert_eq!((ct.len(), secret.len()), (ct_len, 32));
+            assert_eq!(call("okd", &key, entry("d", Der::Octet(ct.clone()))).unwrap(), secret);
+
+            // A changed key class keeps the key; other keys, sizes, operations and ACLs do not pass.
+            let moved = parse_der(&call("oskc", &key, entry("bc", Der::Int(7))).unwrap()).unwrap();
+            assert_eq!(call("okd", &moved, entry("d", Der::Octet(ct.clone()))).unwrap(), secret);
+            assert_ne!(call("okd", &create(acl("dacl")), entry("d", Der::Octet(ct.clone()))).unwrap(), secret);
+            assert_eq!(call("okd", &key, entry("d", Der::Octet(ct[1..].to_vec()))), Err(K_BAD_ARG));
+            assert_eq!(call("ock", &key, entry("pub", Der::Octet(rk.public.clone()))), Err(K_UNSUPPORTED));
+            assert_eq!(call("osgn", &key, entry("d", Der::Octet(vec![1; 32]))), Err(K_UNSUPPORTED));
+            assert_eq!(call("okd", &create(acl("osgn")), entry("d", Der::Octet(ct))), Err(K_POLICY_ERROR));
+        }
+        let p256 = parse_der(&build_ref_key_blob(11, 4, None).unwrap().0).unwrap();
+        let req = vec![entry("o", text("okd")), entry("rk", p256), entry("d", Der::Octet(vec![0; 1088]))];
+        assert_eq!(ref_key_method(&encode_der(&Der::Set(req))), Err(K_UNSUPPORTED));
+        assert_eq!(build_ref_key_blob(11, 11, None).unwrap_err(), K_UNSUPPORTED);
+        assert_eq!(describe_ref_key_request(b"\xff"), ("?".to_string(), -1));
     }
 
     #[test]
