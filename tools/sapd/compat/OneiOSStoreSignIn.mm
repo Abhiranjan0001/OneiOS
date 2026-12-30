@@ -62,6 +62,7 @@ oneios_store_signin_budget_t g_budget;
 id g_cached_result;
 NSString *g_cached_account;
 uint64_t g_cached_cred_hash;
+int g_cached_has_password_token;
 long long g_cached_at;
 
 long long now_seconds() { return static_cast<long long>(clock_gettime_nsec_np(CLOCK_MONOTONIC) / NSEC_PER_SEC); }
@@ -118,9 +119,11 @@ void signin_request_identity(id request, NSString *__autoreleasing *accountOut, 
   if (accountOut) *accountOut = accountKey;
 }
 
-void inspect_signin_answer_plist(id result, id data, int *statusIsZeroOut, int *hasFailureTypeOut) {
+void inspect_signin_answer_plist(id result, id data, int *statusIsZeroOut, int *hasFailureTypeOut,
+                                 int *hasPasswordTokenOut) {
   int statusIsZero = 0;
   int hasFailureType = 0;
+  int hasPasswordToken = 0;
   id obj = property(result, @"object");
   if (![obj isKindOfClass:[NSDictionary class]] && [data isKindOfClass:[NSData class]] &&
       static_cast<NSData *>(data).length > 0) {
@@ -139,9 +142,14 @@ void inspect_signin_answer_plist(id result, id data, int *statusIsZeroOut, int *
     } else if ([statusVal isKindOfClass:[NSString class]]) {
       statusIsZero = [static_cast<NSString *>(statusVal) isEqualToString:@"0"] ? 1 : 0;
     }
+    id passwordToken = dict[@"passwordToken"];
+    if ([passwordToken isKindOfClass:[NSString class]] && static_cast<NSString *>(passwordToken).length > 0) {
+      hasPasswordToken = 1;
+    }
   }
   if (statusIsZeroOut) *statusIsZeroOut = statusIsZero;
   if (hasFailureTypeOut) *hasFailureTypeOut = hasFailureType;
+  if (hasPasswordTokenOut) *hasPasswordTokenOut = hasPasswordToken;
 }
 
 BOOL is_signin(id request) {
@@ -204,7 +212,8 @@ BOOL oneios_store_signin_refuse(id request, id completionHandler) {
           ? 1
           : 0;
   const int sameCred = (sameAccount && credHash != 0 && credHash == g_cached_cred_hash) ? 1 : 0;
-  if (oneios_store_signin_can_replay_cache_c(hasCached, sameAccount, sameCred, allowed ? 1 : 0, g_cached_at, now)) {
+  if (oneios_store_signin_can_replay_cache_ex_c(hasCached, sameAccount, sameCred, allowed ? 1 : 0,
+                                                g_cached_has_password_token, g_cached_at, now)) {
     replay = g_cached_result;
   }
   os_unfair_lock_unlock(&g_budget_lock);
@@ -240,7 +249,8 @@ id oneios_store_signin_completion(id session, id request, id completionHandler) 
     const long status = front_door_status(response, data, error);
     int plistStatusIsZero = 0;
     int hasFailureType = 0;
-    inspect_signin_answer_plist(result, data, &plistStatusIsZero, &hasFailureType);
+    int hasPasswordToken = 0;
+    inspect_signin_answer_plist(result, data, &plistStatusIsZero, &hasFailureType, &hasPasswordToken);
     const size_t dataLen = [data isKindOfClass:[NSData class]] ? static_cast<NSData *>(data).length : 0;
     if (status == 200) {
       const long long now = now_seconds();
@@ -248,14 +258,22 @@ id oneios_store_signin_completion(id session, id request, id completionHandler) 
       oneios_store_signin_accepted_c(&g_budget, now);
       if (oneios_store_signin_cache_eligible_c(status, plistStatusIsZero, hasFailureType, dataLen) &&
           result != nil && accountKey.length > 0) {
-        g_cached_result = result;
-        g_cached_account = accountKey;
-        g_cached_cred_hash = credHash;
-        g_cached_at = now;
+        const int hasCached = g_cached_result != nil ? 1 : 0;
+        const int sameAccount =
+            (hasCached && g_cached_account.length > 0 && [accountKey isEqualToString:g_cached_account]) ? 1 : 0;
+        if (oneios_store_signin_should_replace_cache_c(hasCached, sameAccount, g_cached_has_password_token,
+                                                       hasPasswordToken, g_cached_at, now)) {
+          g_cached_result = result;
+          g_cached_account = accountKey;
+          g_cached_cred_hash = credHash;
+          g_cached_has_password_token = hasPasswordToken;
+          g_cached_at = now;
+        }
       } else if (hasFailureType) {
         g_cached_result = nil;
         g_cached_account = nil;
         g_cached_cred_hash = 0;
+        g_cached_has_password_token = 0;
         g_cached_at = 0;
       }
       os_unfair_lock_unlock(&g_budget_lock);
@@ -264,6 +282,7 @@ id oneios_store_signin_completion(id session, id request, id completionHandler) 
       g_cached_result = nil;
       g_cached_account = nil;
       g_cached_cred_hash = 0;
+      g_cached_has_password_token = 0;
       g_cached_at = 0;
       os_unfair_lock_unlock(&g_budget_lock);
     }

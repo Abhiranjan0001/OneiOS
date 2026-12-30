@@ -626,10 +626,13 @@ the remaining hooks of the same activator from being installed, and the activato
     29 accepted sign-ins in 80 s (same phone and day), then HTTP 429. After four accepted sign-ins in
     120 s `accountsd` sends no more (`oneios_store_signin_allowed_c`). Identical `(appleId, credential)` bursts within
     30 s (`ONEIOS_STORE_SIGNIN_COALESCE_WINDOW`) and same-account verifications when the 4-per-120 s budget is full
-    replay the most recent accepted `HTTP 200 status=0` result (`oneios_store_signin_can_replay_cache_c`, invalidated
-    on any `failureType` or 4xx/5xx error) instead of returning `NSURLErrorResourceUnavailable` (-1008), which
-    previously caused `AMSAuthenticateTask` in App Store and Music to wipe the stored PET and show a password prompt
-    (host-tested, not yet phone-booted). Proof lines in sapd's log: `store sign-in: coalesced duplicate within 30 s`,
+    replay the most recent accepted `HTTP 200 status=0` result (`oneios_store_signin_can_replay_cache_ex_c`,
+    invalidated on any `failureType` or 4xx/5xx error) instead of returning `NSURLErrorResourceUnavailable` (-1008),
+    which previously caused `AMSAuthenticateTask` in App Store and Music to wipe the stored PET and show a password
+    prompt. A fresh cached response carrying `passwordToken` is never overwritten by a token-less silent PET refresh
+    (`~3475 B`, `clearToken` only; `oneios_store_signin_should_replace_cache_c`), and a token-less refresh is never
+    replayed across a different credential when the budget is full (host-tested, not yet phone-booted). Proof lines in
+    sapd's log: `store sign-in: coalesced duplicate within 30 s`,
     `store sign-in: replayed recent accepted session (budget full)`, or `store sign-in: not sent, 4 accepted in the
     last 120 s already` when no cached session applies.
   - What uses the session names the same client as the sign-in: purchases, `pd`, `entitlements` and `ts.itunes.apple.com`.
@@ -671,21 +674,43 @@ the remaining hooks of the same activator from being installed, and the activato
     `amsengagementd`, `storekitd`, and `accountsd`), `+[AMSDevice deviceGUID]`, `+[AMSDevice uniqueDeviceId]`, and
     `-[ICDeviceInfo deviceGUID]` answer the provider's store GUID, 12 hex digits as on a Mac, instead of this phone's
     identifier (`OneiOSStoreGuid.mm`, from sapd's `GET /identity`): the sign-in's body names it, and signed-in Store,
-    Music (`iTunesCloud`), and subscription requests after it carry the same GUID and Configurator `User-Agent`
-    whenever `X-Token` is sent to an Apple host (`oneios_store_request_needs_session_ua_c` across both `AMSURLSession`
-    and `NSURLSession`, leaving GSA, iCloud, AMP API `amp-api*.apple.com` endpoints, bags, logged-out catalog requests,
-    and account wizards with iOS's native `User-Agent`). `iTunesCloud` FairPlay SAP signing
-    (`ICSAPSession` / `ICFPSAPContext`) is routed to loopback `sapd` alongside `SSVFairPlaySAPSession`
-    (`oneios_appleid_activate_ic_signing`), and `X-Apple-AMD` / `X-Apple-AMD-M` headers from `oneios-anisetted` are
-    attached when absent on `musicstatus.itunes.apple.com` (where `ICStoreURLRequest` hits `ICFairPlayError -45061`)
-    and personalized `entitlements.itunes.apple.com` requests (`oneios_store_request_needs_amd_headers_c`; host-tested,
-    not yet phone-booted). Without a provisioned machine iOS's own answer stays. Proof lines:
-    `OneiOSStoreGuid: the store GUID is the provisioned machine's` and
-    `OneiOSAppleID: ICSAPSession signData ... -> sapd ...`.
+    Music (`iTunesCloud`), and subscription requests after it carry the same GUID (aligning both `X-Guid` headers and
+    `?guid=` URL query parameters) and Configurator `User-Agent` across `AMSURLSession` and `NSURLSession`
+    (`dataTaskWithRequest:*`, `uploadTaskWithRequest:*`, and `downloadTaskWithRequest:*`). Session UA alignment covers
+    explicit Store/Music endpoints (`buy`, `pd`, `entitlements`, `ts`, `musicstatus`, `radio`, `downloaddispatch`,
+    `mzstorekit`, `sync`, `se2`, and `play.itunes.apple.com`, including `pNN-` partitions) even on cookie-only
+    sessions (`X-Dsid` or `Cookie: mz_at0-`/`mz_at_ssl-` when `X-Token` is absent), plus any other non-excluded
+    `*.apple.com` request carrying store auth (`oneios_store_request_needs_session_ua_c`, leaving `bag.itunes.apple.com`,
+    `init.itunes.apple.com`, GSA, iCloud, AMP API `amp-api*.apple.com` endpoints, logged-out catalog requests, and
+    account wizards with iOS's native `User-Agent`). `iTunesCloud` FairPlay SAP signing (`ICSAPSession` /
+    `ICFPSAPContext`) is routed to loopback `sapd` alongside `SSVFairPlaySAPSession`
+    (`oneios_appleid_activate_ic_signing`), Type-2 `X-Apple-AMD` / `X-Apple-AMD-M` / `X-Apple-AMD-RINFO` headers from
+    `oneios-anisetted` are attached when absent on `musicstatus`, `entitlements`, `downloaddispatch`, `radio`, `play`,
+    `sync`, `se2`, and `mzstorekit.itunes.apple.com` (`oneios_store_request_needs_amd_headers_c`), `iTunesCloud`
+    machine-data actions (`X-Apple-Action: SP|SM|RP` via `ICMachineDataActionHandler` and
+    `ICMachineData{Provision,Sync,Erase}Operation` in `OneiOSStoreMachine.mm`) route through `oneios-anisetted`
+    `/store?reprovision=1` instead of failing with `ICFairPlayError -43004`, and `AMSKeybag` kbsync/import fallbacks
+    in `OneiOSFairPlayCompat.mm` cover all ObjC and Swift selectors (`keybagSyncDataWithAccountID:transactionType:error:`,
+    `keybagSyncData:transactionType:outError:`, `keybagSyncDataWithAccountID:transactionType:errorForSwift:`,
+    `importKeybagWithData:error:`, and `importKeybagData:outError:`; all host-tested, not yet phone-booted). Without a
+    provisioned machine iOS's own answer stays. Proof lines:
+    `OneiOSStoreGuid: the store GUID is the provisioned machine's`,
+    `OneiOSAppleID: ICSAPSession signData ... -> sapd ...`,
+    `OneiOSAppleID: aligned session host=... ua=... guid=... amd=... auth=...`, and
+    `store machine (iTunesCloud): action SP -> provider 200`.
     Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-26): `store GUID 1` in the sign-in's proof line.
   - Probes IOKit for OneiOS's kernel `0118` FairPlay bridge (`com_apple_driver_FairPlayIOKit` /
-    `AvpFairPlayDriver`); when 0118 is present, `-[AMSUserAgent _sharedComponentFairPlayDeviceType]` is kept native
-    so real `fairplayd.H2` flows are untouched (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0`).
+    `AvpFairPlayDriver`) **and** checks that at least one `com.apple.fairplayd*` LaunchDaemon plist is effectively
+    enabled and registered with `launchd` (`bootstrap_look_up` probe in `oneios_fp_daemon_plists_effectively_present()`
+    / `oneios_fp_daemon_effectively_available_c` / `oneios_appleid_should_bypass_fairplay_agent_with_daemons_c`): only
+    when both the bridge and an active daemon service are present is `-[AMSUserAgent _sharedComponentFairPlayDeviceType]`
+    kept native and the dead-XPC guard kept off. On native iKernel (where `fairplay.rs` publishes
+    `com_apple_driver_FairPlayIOKit` while `launchd.rs` removes `com.apple.fairplayd.H2`), `AMSUserAgent` takes the
+    fallback path and the dead-XPC guard arms automatically (override with `ONEIOS_APPLEID_BYPASS_FAIRPLAY=1|0` and
+    `ONEIOS_FP_DEAD_XPC=1|0`). Phone-booted (SM-S928B, iOS 27.3 `24C69`, 2026-12-30):
+    `OneiOSAppleID: FairPlay dead-XPC guard armed` in `appstored` and `itunescloudd`,
+    `OneiOSAppleID: aligned session host=musicstatus.itunes.apple.com ua=1 guid=0 amd=1 auth=1`, and zero
+    `AMSErrorDomain Code=505` errors.
 - `/System/Library/Extensions/liboneios-activation.dylib` (`tools/sapd/compat/OneiOSActivation.mm`) ->
   `mobileactivationd`: interposes `MGCopyAnswer` strictly inside `mobileactivationd` to answer dev-fuse values
   (`CertificateProductionStatus=0`, `EffectiveProductionStatusAp=0`, `CertificateSecurityMode=1`,
