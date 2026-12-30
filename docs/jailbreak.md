@@ -41,6 +41,12 @@ Start the native iKernel iOS guest once and return to Android. In the full OneOS
 The app streams its bundled archive to the staged runtime. Installation creates the jailbreak marker
 and respects an explicit Off. Loading tweaks requires its own setting and a compatible installed loader.
 
+If setup reports `/data/adb/ksu/bin/busybox: inaccessible or not found` followed by a SHA-256
+mismatch, update the staged OneiOS runtime and retry. The app runs that runtime's `oneios-tool`.
+Both the app and computer installers try BusyBox from KernelSU, APatch and Magisk in that order,
+then Android's `/system/bin/toybox`. They report a failed checksum command separately from a
+mismatch and only extract the staged archive when its SHA-256 matches the original.
+
 Start iOS and open **OneiOS → Apps**. Use **+** to select a local IPA or an HTTPS download, then confirm.
 The tab shows user apps successfully installed from here. Use the Home Screen to delete them.
 Use only unencrypted apps you trust and have permission to install. The importer accepts a single app

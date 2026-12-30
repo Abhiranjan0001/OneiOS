@@ -188,7 +188,11 @@ oneios-tool build ikernel guest --guest-parts netbench
 `oneios-tool build all --with-jailbreak` also builds the Sileo setup archive. The phone installer
 defaults to `out/ikernel-cache/jailbreak/jb.tar.gz`. Use `--replace` only to back up and replace
 a managed root. The normal refresh preserves package state. Android uses `--local` with the APK
-asset on stdin. Build the Apps tab and its user-app installer together with
+asset on stdin. Both paths try BusyBox from KernelSU, APatch and Magisk in that order, then
+`/system/bin/toybox`. A failed SHA-256 command and a mismatched digest produce distinct errors.
+Either stops installation before extraction. See [setup and recovery](../../docs/jailbreak.md#install-from-android).
+
+Build the Apps tab and its user-app installer together with
 `oneios-tool build ikernel guest --guest-parts oneios-app,installer`. Check `xtool sdk status`
 and `swift sdk list` on a cross-build host. Standalone OneInstaller is optional.
 The shipped installer omits debug symbols so Linux cross-builds do not require `dsymutil`.

@@ -1197,7 +1197,9 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 ## 6. On the phone
 
 With iOS stopped, use **Jailbreak and hardware options** in the full Android app or run
-`oneios-tool phone ikernel install-jailbreak` after building the archive. See [setup and rollback](jailbreak.md).
+`oneios-tool phone ikernel install-jailbreak` after building the archive. If the app reports a missing
+`/data/adb/ksu/bin/busybox` followed by a SHA-256 mismatch, update the staged runtime and retry.
+See [setup and rollback](jailbreak.md).
 
 ### First iKernel switch on iPhone18,2 24B156
 
@@ -3101,7 +3103,9 @@ the named device and `engine=ikernel metal=required` before switching.
 Both profiles retain the untested-device warning.
 
 The `build ikernel jailbreak` target creates and validates the optional Sileo archive.
-`phone ikernel install-jailbreak` deploys it. Local APK releases include it unless
+`phone ikernel install-jailbreak` checks the staged archive's SHA-256 before extraction.
+It tries BusyBox from KernelSU, APatch and Magisk in that order, then Android's
+`/system/bin/toybox`. Local APK releases include the archive unless
 `ONEIOS_SKIP_JAILBREAK=1` is set. See [Android packaging](releases.md#built-in-setup).
 
 For [saved Wi-Fi selection](userland.md#import-a-saved-wi-fi-network), build

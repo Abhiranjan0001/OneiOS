@@ -10,6 +10,7 @@
 //! - `install-jailbreak [--archive PATH] [--replace]`: install the rootless bootstrap on a stopped guest.
 //!   Subsequent installs refresh the bundled apps and registration tools while keeping installed packages.
 //!   The Android app uses `install-jailbreak --local` as root with its bundled archive on stdin.
+//!   Both paths use the root manager's BusyBox or Android's Toybox to check and unpack the staged archive.
 //! - `prepare-root`: iDroid's firmware (iPhone14,7, iOS 27.2.1 24B156) made into a root ON THE PHONE: the three
 //!   IPSW members are downloaded there by the staged runtime's own `oneios-tool remotezip get` (no copy on this
 //!   computer), then `fwprep install` (iDroid's, Go) makes `ikernel/root`. Detached; its log is `prepare`.
@@ -905,18 +906,35 @@ pub fn validate_jailbreak_archive(archive: &Path) -> Result<()> {
 
 /// Stage on the same filesystem as /var/jb. A fresh install is one rename. On an update only
 /// the bundled apps and tools move, with their originals held until every rename succeeds.
-fn install_jailbreak_script(remote: &str, digest: &str, root: &str, busybox: &str, replace: bool) -> String {
+fn install_jailbreak_script(remote: &str, digest: &str, root: &str, replace: bool) -> String {
     let replace = u8::from(replace);
     format!(
         r#"set -eu
 umask 022
-archive='{remote}'; var='{root}/private/var'; busybox='{busybox}'; replace={replace}; digest='{digest}'
+archive='{remote}'; var='{root}/private/var'; replace={replace}; digest='{digest}'
 require_stopped() {{
     if pidof xnuhost ikernel >/dev/null 2>&1; then fail 'stop iOS before installing'; fi
     {busy}
 }}
+# Match OneOS's root manager order. Never search an inherited PATH for a root tool.
+select_tools() {{
+    for tools in {ksu} /data/adb/ap/bin/busybox /data/adb/magisk/busybox /system/bin/toybox; do
+        [ -x "$tools" ] || continue
+        case "$tools" in
+            */toybox) applets=$("$tools" 2>/dev/null) || continue ;;
+            *) applets=$("$tools" --list 2>/dev/null) || continue ;;
+        esac
+        applets=$(printf '%s' "$applets" | tr '\n' ' ')
+        for name in sha256sum tar chown; do
+            case " $applets " in *" $name "*) ;; *) continue 2 ;; esac
+        done
+        return 0
+    done
+    fail 'bootstrap needs BusyBox or Android Toybox with sha256sum, tar and chown'
+}}
 "#,
         busy = busy_check().trim_end(),
+        ksu = crate::adb::BUSYBOX,
     ) + r#"
 fail() { echo "$*" >&2; exit 1; }
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
@@ -954,12 +972,16 @@ if exists "$jb"; then
         fail 'refusing to change an unmanaged or linked /var/jb'
 fi
 regular "$archive" || fail 'bootstrap archive missing'
+select_tools
 cp "$archive" "$work/jb.tar.gz"
-got=$("$busybox" sha256sum "$work/jb.tar.gz" | cut -d' ' -f1)
+sum=$("$tools" sha256sum "$work/jb.tar.gz") || fail "$tools sha256sum failed for the bootstrap archive"
+got=${sum%% *}
+case "$got" in *[!0-9a-f]*) fail "$tools returned an invalid SHA-256 digest" ;; esac
+[ "${#got}" -eq 64 ] || fail "$tools returned an invalid SHA-256 digest"
 [ "$got" = "$digest" ] || fail 'bootstrap archive SHA-256 mismatch'
 mkdir -m 0755 "$tmp"
 # Preserve the archive's sticky tmp and mobile-writable Sileo lists inside the private staging area.
-(umask 000; "$busybox" tar -xopzf "$work/jb.tar.gz" -C "$tmp")
+(umask 000; "$tools" tar -xopzf "$work/jb.tar.gz" -C "$tmp")
 for dir in Applications Applications/Sileo.app usr usr/bin Library Library/dpkg; do
     directory "$tmp/$dir" || fail "missing or linked bootstrap directory $dir"
 done
@@ -984,9 +1006,9 @@ fi
 # Only this explicit command opts into the bootstrap. Never import an archive's tweak setting.
 rm -f "$tmp/.oneios_jb_enabled" "$tmp/.oneios_tweaks_enabled"
 printf '1\n' > "$tmp/.oneios_jb_enabled"
-"$busybox" chown -hR 0:0 "$tmp"
+"$tools" chown -hR 0:0 "$tmp"
 if directory "$tmp/var" && directory "$tmp/var/mobile"; then
-    "$busybox" chown -hR 501:501 "$tmp/var/mobile"
+    "$tools" chown -hR 501:501 "$tmp/var/mobile"
 fi
 require_stopped
 if [ -d "$jb" ] && [ "$replace" = 0 ]; then
@@ -1072,7 +1094,6 @@ fn install_jailbreak_local() -> Result<()> {
         upload.0.to_str().context("invalid upload path")?,
         &digest,
         root.to_str().context("invalid root path")?,
-        crate::adb::BUSYBOX,
         false,
     );
     let mut shell = std::process::Command::new("/system/bin/sh");
@@ -1099,7 +1120,7 @@ fn install_jailbreak(adb: &Adb, archive: &Path, replace: bool) -> Result<()> {
     let remote = format!("/data/local/tmp/oneios-jailbreak-{}.tar.gz", std::process::id());
     adb.push(archive.to_str().context("archive path is not UTF-8")?, &remote)?;
     let root = format!("{}/ikernel-root", crate::adb::STAGE);
-    let script = install_jailbreak_script(&remote, &digest, &root, crate::adb::BUSYBOX, replace);
+    let script = install_jailbreak_script(&remote, &digest, &root, replace);
     print!("{}", adb.root_ok(&script, "installing rootless bootstrap and apps")?);
     Ok(())
 }
@@ -4376,6 +4397,7 @@ mod tests {
         const LEGACY: &str = "Applications/TrollStoreLite.app";
         const STATUS: &str = "Library/dpkg/status";
         const TWEAKS: &str = ".oneios_tweaks_enabled";
+        const KSU: &str = "data/adb/ksu/bin/busybox";
 
         struct Fixture {
             top: PathBuf,
@@ -4426,9 +4448,20 @@ mod tests {
                 ]);
                 fs::write(src.join(INSTALLER).join("Info.plist"), marshal_binary(&info).unwrap()).unwrap();
                 // Exercise the actual shell script and tar. Only chown requires a root stand-in.
-                let busybox = top.join("busybox");
-                fs::write(&busybox, "#!/bin/sh\n[ \"$1\" = chown ] || exec \"$@\"\necho \"$@\" >> \"$0.log\"\n")
-                    .unwrap();
+                let busybox = top.join(KSU);
+                fs::create_dir_all(busybox.parent().unwrap()).unwrap();
+                fs::write(
+                    &busybox,
+                    r#"#!/bin/sh
+case "$1" in
+    --list) printf '%s\n' sha256sum tar chown ;;
+    '') echo 'chown sha256sum tar' ;;
+    chown) echo "$@" >> "$0.log" ;;
+    *) exec "$@" ;;
+esac
+"#,
+                )
+                .unwrap();
                 fs::set_permissions(&busybox, fs::Permissions::from_mode(0o755)).unwrap();
                 Self { top, src, jb }
             }
@@ -4446,9 +4479,10 @@ mod tests {
                     archive.to_str().unwrap(),
                     &oneios_common::sha256_file(&archive)?.1,
                     self.top.join("root").to_str().unwrap(),
-                    self.top.join("busybox").to_str().unwrap(),
                     replace,
-                );
+                )
+                .replace("/data/adb/", "./data/adb/")
+                .replace("/system/bin/toybox", "./system/bin/toybox");
                 let output = std::process::Command::new("sh")
                     .current_dir(&self.top)
                     .arg("-c")
@@ -4462,6 +4496,63 @@ mod tests {
             fn read(&self, rel: &str) -> String {
                 fs::read_to_string(self.jb.join(rel)).unwrap()
             }
+        }
+
+        #[test]
+        fn installs_without_kernelsu_using_the_other_root_managers_or_android() {
+            for (name, path) in [
+                ("apatch", "data/adb/ap/bin/busybox"),
+                ("magisk", "data/adb/magisk/busybox"),
+                ("android", "system/bin/toybox"),
+            ] {
+                let f = Fixture::new(name);
+                let tool = f.top.join(path);
+                fs::create_dir_all(tool.parent().unwrap()).unwrap();
+                fs::rename(f.top.join(KSU), &tool).unwrap();
+                assert!(f.run(false, "").unwrap().contains("Sileo and OneInstaller"));
+                assert_eq!(f.read(STATUS), "new");
+                assert!(fs::read_to_string(tool.with_extension("log")).unwrap().contains("chown -hR 501:501"));
+            }
+        }
+
+        #[test]
+        fn incomplete_busybox_falls_back_or_reports_missing_tools() {
+            let f = Fixture::new("incomplete");
+            let ksu = f.top.join(KSU);
+            let toybox = f.top.join("system/bin/toybox");
+            fs::create_dir_all(toybox.parent().unwrap()).unwrap();
+            fs::rename(&ksu, &toybox).unwrap();
+            fs::write(&ksu, "#!/bin/sh\nprintf '%s\\n' sha256sum start chown\n").unwrap();
+            fs::set_permissions(&ksu, fs::Permissions::from_mode(0o755)).unwrap();
+            // 'start' is not 'tar'. Skip this BusyBox before trying to unpack anything.
+            f.run(false, "").unwrap();
+            fs::remove_file(toybox).unwrap();
+            fs::write(f.jb.join(STATUS), "old").unwrap();
+            let error = f.run(true, "").unwrap_err().to_string();
+            assert!(error.contains("needs BusyBox or Android Toybox"), "{error}");
+            assert_eq!(f.read(STATUS), "old");
+            assert!(!f.jb.parent().unwrap().join(".jb-bootstrap-new").exists());
+        }
+
+        #[test]
+        fn failed_sha256sum_stops_extraction_even_with_a_matching_digest() {
+            let f = Fixture::new("failed-hash");
+            fs::write(
+                f.top.join(KSU),
+                r#"#!/bin/sh
+case "$1" in
+    --list) printf '%s\n' sha256sum tar chown ;;
+    sha256sum) sha256sum "$2"; exit 1 ;;
+    *) touch unexpected; exit 1 ;;
+esac
+"#,
+            )
+            .unwrap();
+            let error = f.run(false, "").unwrap_err().to_string();
+            assert!(error.contains("sha256sum failed"), "{error}");
+            assert!(!f.top.join("unexpected").exists());
+            assert!(!f.jb.exists());
+            assert!(!f.jb.parent().unwrap().join(".jb-bootstrap-new").exists());
         }
 
         #[test]
@@ -4515,7 +4606,7 @@ mod tests {
             assert!(!work.exists());
             let staging = work.join("new");
             assert_eq!(
-                fs::read_to_string(f.top.join("busybox.log")).unwrap(),
+                fs::read_to_string(f.top.join(KSU).with_extension("log")).unwrap(),
                 format!("chown -hR 0:0 {0}\nchown -hR 501:501 {0}/var/mobile\n", staging.display())
             );
         }
