@@ -476,6 +476,11 @@ fn native_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled:
         "auto" | "redmagic-11-pro-plus" => {
             onebridges::hw::host_match(facts).is_some_and(|(host, _)| host.name == "redmagic-11-pro-plus")
         }
+        "galaxy-s23-ultra" => {
+            facts.model.eq_ignore_ascii_case("SM-S918B")
+                && facts.device == "dm3q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8550")
+        }
         _ => false,
     }
 }
@@ -485,8 +490,9 @@ fn pdn_profile(config: &Config) -> Option<&str> {
         .host
         .map(|host| host.0.name)
         .or_else(|| (config.host_device.eq_ignore_ascii_case("auto") && config.require_metal).then_some("auto"))?;
-    // A baseband environment override alone must not take over the NX809J data connection.
-    if matches!(profile, "auto" | "redmagic-11-pro-plus") && config.native_cellular != Some(true) {
+    // A baseband environment override alone must not take over the data connection of the phones
+    // that have native cellular off by default.
+    if matches!(profile, "auto" | "redmagic-11-pro-plus" | "galaxy-s23-ultra") && config.native_cellular != Some(true) {
         return None;
     }
     Some(profile)
@@ -1556,6 +1562,40 @@ mod tests {
         assert_eq!(pdn_profile(&config), None);
         config.native_cellular = Some(false);
         assert_eq!(pdn_profile(&config), None);
+    }
+
+    #[test]
+    fn host_pdn_requires_matched_opted_in_s23_ultra() {
+        let mut config = Config::default();
+        config.host = onebridges::hw::host_find("galaxy-s23-ultra").map(crate::config::Host);
+        config.session_mode = crate::config::SessionMode::Takeover;
+        assert_eq!(pdn_profile(&config), None);
+        config.native_cellular = Some(false);
+        assert_eq!(pdn_profile(&config), None);
+        config.native_cellular = Some(true);
+        let profile = pdn_profile(&config).unwrap();
+        assert_eq!(profile, "galaxy-s23-ultra");
+        let good = onebridges::hw::HostFacts {
+            model: "SM-S918B".into(),
+            device: "dm3q".into(),
+            soc_model: "SM8550".into(),
+            ..Default::default()
+        };
+        assert!(native_pdn_allowed(profile, &good, true, false));
+        assert!(!native_pdn_allowed(profile, &good, false, false));
+        assert!(!native_pdn_allowed(profile, &good, true, true));
+        assert!(!native_pdn_allowed("galaxy-s25-ultra", &good, true, false));
+        for (model, device, soc) in
+            [("SM-S928B", "dm3q", "SM8550"), ("SM-S918B", "e3q", "SM8550"), ("SM-S918B", "dm3q", "SM8650")]
+        {
+            let facts = onebridges::hw::HostFacts {
+                model: model.into(),
+                device: device.into(),
+                soc_model: soc.into(),
+                ..Default::default()
+            };
+            assert!(!native_pdn_allowed(profile, &facts, true, false));
+        }
     }
 
     #[test]
