@@ -13,6 +13,19 @@ The runtime ships the updated OneiOS app and signed `usr/libexec/idroid-installd
 Installing the APK alone leaves the guest unchanged. The Android setup and recovery changes
 adapt [#631](https://github.com/akshaynexus/OneiOS/pull/631) in the existing app.
 
+## v0.1.129
+
+[OneiOS 0.1.129](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.129) · [Android app 0.5.275](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.129/OneiOS-0.5.275-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.129)
+
+The [main changelog](changelogs/v0.1.129.md) covers Apple Music Cloud Library and browsing,
+App Store and iCloud E2EE fixes, incoming calls and the `identityservicesd` loop on iOS 27.3,
+modem stability through voice calls, dual-stack IPv6 networking, AirPods Spatial Audio,
+WebM VP9/AV1 decode, faster OS switching, clock limit release on return and cached SELinux
+root labels. The [kit changelog](changelogs/sapd-kit-0.1.129.md) covers FairPlay runtime
+bridging, Anisette and Apple ID/Store/Music shims. Android revision
+[`f09d4031`](https://github.com/akshaynexus/OneOS/commit/f09d4031) has version code 404 and
+auto-refreshes stale SAPD/NAC kits and missing patches on switch and repair.
+
 ## v0.1.128
 
 [OneiOS 0.1.128](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.128) · [Android app 0.5.273](https://github.com/akshaynexus/OneiOS/releases/download/v0.1.128/OneiOS-0.5.273-debug.apk) · [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.128)
