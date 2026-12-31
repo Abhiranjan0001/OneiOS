@@ -95,6 +95,12 @@ one frame from the awake, upright SDR compositor. A dedicated worker uses the Re
 readback and closes the connection after sending the result. The readback includes compositor color
 processing and precedes calibration, tint and brightness applied by the physical display.
 
+When NativeAdreno draws the compositor (`ikernel-native-adreno-compositor=1`, the NativeMetal V2 plug-in, as on
+the Tab S9), its frames reach the panel through the panel copy ring, past Reims, and Reims has no frame to read.
+The host then reads the ring's buffer on the glass instead (`panel_copy::snapshot`): it waits for that copy's
+fence, keeps the buffer from the copies while it maps the dma-buf, and swaps its RGBA8 into BGRA8 in row strips
+on all cores. That picture is in the panel's own orientation (2560x1600 on the Tab S9), after the quarter turn.
+
 The 24-byte header begins with `OSSP`, followed by five little-endian `u32` fields for width,
 height, pixel format `2` (BGRA8), color transfer `0` (full-range sRGB), and payload length.
 The top-to-bottom payload has four bytes per pixel with no row padding. It is limited to 64 MiB

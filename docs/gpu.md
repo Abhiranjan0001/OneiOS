@@ -60,6 +60,7 @@ The host layout test checks the callback offset and total size. An OEM loader
 calling these slots still needs validation on that device.
 
 `phone screenshot` requests one GPU readback from the native Reims SDR compositor.
+Under NativeMetal V2 as the compositor (Tab S9), it reads the panel copy ring's buffer on the glass instead.
 It works with compressed scanout buffers because Reims draws into a separate readback target.
 The CLI converts the returned BGRA8 pixels to an opaque sRGB PNG. The capture precedes
 DRM panel calibration and runs only when requested. See the [GPU host protocol](../runtime/ikernel-gpuhost/PROTOCOL.md#one-shot-screen-snapshot).

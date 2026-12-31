@@ -37,13 +37,25 @@ mod android {
     use crate::rvg::{DisplayFrameReleaseFn, Rvg, RvgDisplayFrame, RvgGraphicsDevice};
 
     pub struct Frame {
-        owner: NonNull<RvgDisplayFrame>,
-        release: DisplayFrameReleaseFn,
+        /// The Reims readback and its release, or none for a frame read from a NativeAdreno panel buffer.
+        owner: Option<(NonNull<RvgDisplayFrame>, DisplayFrameReleaseFn)>,
         pixels: *const u8,
+        /// A panel buffer's pixels (`pixels` points into them), or empty.
+        owned: Vec<u8>,
         header: [u8; 24],
     }
 
     impl Frame {
+        /// The NativeAdreno panel ring's frame on the glass (`panel_copy::snapshot`), as packed BGRA8.
+        pub(crate) fn from_panel(frame: crate::panel_copy::PanelFrame) -> io::Result<Self> {
+            let header = super::header(frame.width, frame.height).ok_or(io::ErrorKind::InvalidData)?;
+            if frame.pixels.len() != frame.width as usize * frame.height as usize * 4 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let owned = frame.pixels;
+            Ok(Self { owner: None, pixels: owned.as_ptr(), owned, header })
+        }
+
         /// # Safety
         /// `device` is live through this frame's drop, and `rvg` is its DSO.
         pub(crate) unsafe fn read(rvg: &Rvg, device: *mut RvgGraphicsDevice) -> io::Result<Self> {
@@ -55,7 +67,7 @@ mod android {
             // SAFETY: this device and the output pointers are live across the synchronous call.
             let status = unsafe { read(device, 0, &mut count, &mut owner, &mut pixels, &mut width, &mut height) };
             let owner = NonNull::new(owner).ok_or(io::ErrorKind::InvalidData)?;
-            let mut frame = Self { owner, release, pixels, header: [0; 24] };
+            let mut frame = Self { owner: Some((owner, release)), pixels, owned: Vec::new(), header: [0; 24] };
             if status != 0 || frame.pixels.is_null() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -65,7 +77,8 @@ mod android {
 
         fn write(&self, stream: &mut UnixStream) -> io::Result<()> {
             let length = u32::from_le_bytes(self.header[20..24].try_into().unwrap()) as usize;
-            // SAFETY: Reims keeps the entire completed readback mapped and immutable until release.
+            // SAFETY: Reims keeps the entire completed readback mapped and immutable until release; a panel frame's
+            // `pixels` points into `owned`, which is `length` bytes.
             let pixels = unsafe { std::slice::from_raw_parts(self.pixels, length) };
             stream.write_all(&self.header)?;
             stream.write_all(pixels)
@@ -80,8 +93,10 @@ mod android {
 
     impl Drop for Frame {
         fn drop(&mut self) {
-            // SAFETY: only this frame owns the Reims handle.
-            unsafe { (self.release)(self.owner.as_ptr()) };
+            if let Some((owner, release)) = self.owner {
+                // SAFETY: only this frame owns the Reims handle.
+                unsafe { release(owner.as_ptr()) };
+            }
         }
     }
 

@@ -1403,6 +1403,11 @@ impl Host {
     pub(crate) fn sdr_snapshot(&self) -> std::io::Result<crate::snapshot::Frame> {
         use std::io::ErrorKind;
 
+        // NativeAdreno (V2) shows its compositor frames through the panel copy's ring, past Reims: read the ring's
+        // buffer when it is the one on the glass. It is the panel's own picture, after the quarter turn.
+        if let Some(frame) = crate::panel_copy::snapshot() {
+            return crate::snapshot::Frame::from_panel(frame?);
+        }
         // Reims returns BGRA8 from a separate compositor draw, without KMS HDR metadata
         // or the direct window's physical rotation.
         if self.config.scanout_turn != 0 || self.kms_transfers.load(Ordering::Acquire) != 0 {

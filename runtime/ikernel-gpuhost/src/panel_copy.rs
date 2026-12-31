@@ -30,6 +30,12 @@ struct Slot {
     busy: bool,
     /// The display engine's release fence: the next copy into the buffer must not start before it.
     release: Option<OwnedFd>,
+    /// The newest frame the display took is this buffer, and the display still holds it: what a snapshot reads.
+    shown: bool,
+    /// A screen snapshot is reading it: no copy may take it until the read is done.
+    pinned: bool,
+    /// The fence after which the last copy into the buffer is complete (a copy of its flip's acquire fence).
+    written: Option<OwnedFd>,
 }
 
 pub struct PanelCopy {
@@ -99,7 +105,7 @@ impl PanelCopy {
                     l.width, l.height, l.stride
                 ));
             }
-            slots.push(Slot { buf, busy: false, release: None });
+            slots.push(Slot { buf, busy: false, release: None, shown: false, pinned: false, written: None });
         }
         Ok(PanelCopy { scanout, alloc, slots: Mutex::new(slots), freed: Condvar::new(), turn })
     }
@@ -111,9 +117,10 @@ impl PanelCopy {
         let deadline = Instant::now() + TAKE_WAIT;
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            if let Some(i) = slots.iter().position(|s| !s.busy) {
+            if let Some(i) = slots.iter().position(|s| !s.busy && !s.pinned) {
                 let release = slots[i].release.take();
                 slots[i].busy = true;
+                slots[i].shown = false;
                 let (id, dmabuf) = (slots[i].buf.layout.id, slots[i].buf.dmabuf);
                 drop(slots);
                 if let Some(fence) = release {
@@ -139,18 +146,127 @@ impl PanelCopy {
             let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
             (slots[slot].buf.layout, slots[slot].buf.dmabuf)
         };
+        let written = acquire.try_clone().ok();
         let image = Box::new(PanelImage { ring: self.clone(), slot });
-        matches!(self.scanout.present(&layout, dmabuf, Some(acquire), image, swap_ns), Presented::Sent)
+        let sent = matches!(self.scanout.present(&layout, dmabuf, Some(acquire), image, swap_ns), Presented::Sent);
+        if sent {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            for (i, s) in slots.iter_mut().enumerate() {
+                s.shown = i == slot;
+            }
+            slots[slot].written = written;
+        }
+        sent
     }
 
     /// Back to the ring unused, or with the fence after which it may be written again.
     pub fn put_back(&self, slot: usize, release: Option<OwnedFd>) {
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots[slot].busy = false;
+        // Released: a newer frame (this ring's or another present's) is on the glass.
+        slots[slot].shown = false;
         slots[slot].release = release;
         drop(slots);
         self.freed.notify_one();
     }
+
+    /// The frame on the glass, when it is one of this ring's: `None` when the display shows another present's (a
+    /// Reims frame) or none yet. The buffer stays pinned, out of the copies' reach, while it is read.
+    pub fn snapshot(&self) -> Option<io::Result<PanelFrame>> {
+        let (slot, layout, dmabuf, written) = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            let i = slots.iter().position(|s| s.shown && s.busy)?;
+            slots[i].pinned = true;
+            let s = &slots[i];
+            (i, s.buf.layout, s.buf.dmabuf, s.written.as_ref().and_then(|f| f.try_clone().ok()))
+        };
+        let read = (|| {
+            if let Some(fence) = written {
+                if !wait_fence(fence.as_raw_fd(), SNAPSHOT_WAIT) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+            read_rgba_as_bgra(dmabuf, layout.width, layout.height, layout.stride)
+        })();
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots[slot].pinned = false;
+        drop(slots);
+        self.freed.notify_one();
+        Some(read.map(|pixels| PanelFrame { width: layout.width, height: layout.height, pixels }))
+    }
+}
+
+/// How long a snapshot waits for the copy into the buffer on the glass to complete.
+const SNAPSHOT_WAIT: Duration = Duration::from_millis(100);
+
+/// One panel frame read for a screen snapshot: BGRA8, `width * 4` bytes a row, in the panel's own orientation.
+pub struct PanelFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// The ring's frame on the glass, in the display's process (see [`PanelCopy::snapshot`]).
+pub fn snapshot() -> Option<io::Result<PanelFrame>> {
+    PANEL.get()?.snapshot()
+}
+
+const DMA_BUF_SYNC_READ: u64 = 1;
+const DMA_BUF_SYNC_START: u64 = 0;
+const DMA_BUF_SYNC_END: u64 = 4;
+/// `_IOW('b', 0, struct dma_buf_sync)`.
+const DMA_BUF_IOCTL_SYNC: libc::c_int = 0x4008_6200;
+
+fn dma_buf_sync(fd: RawFd, flags: u64) {
+    let sync = flags;
+    // SAFETY: the ioctl reads one u64 (struct dma_buf_sync) for the call's duration.
+    unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &sync) };
+}
+
+/// Maps linear RGBA8 dma-buf `fd` for reading and returns its pixels as packed BGRA8, the snapshot wire's format.
+/// The swap runs over row strips on all cores (on demand, never per frame).
+fn read_rgba_as_bgra(fd: RawFd, width: u32, height: u32, stride: u32) -> io::Result<Vec<u8>> {
+    let (w, h, stride) = (width as usize, height as usize, stride as usize);
+    if w == 0 || h == 0 || stride < w * 4 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let len = stride * h;
+    // SAFETY: a read-only shared mapping of the dma-buf, unmapped below; the buffer is at least stride * height.
+    let map = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+    if map == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    dma_buf_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+    // SAFETY: the mapping is `len` bytes and stays mapped until munmap below.
+    let src = unsafe { std::slice::from_raw_parts(map as *const u8, len) };
+    let mut out = vec![0u8; w * h * 4];
+    rgba_rows_to_bgra(src, stride, &mut out, w);
+    dma_buf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+    // SAFETY: the mapping made above, no longer borrowed.
+    unsafe { libc::munmap(map, len) };
+    Ok(out)
+}
+
+/// Packs rows of `src` (`stride` bytes apart) into `out` (`w * 4` bytes a row), swapping R and B, in strips on all
+/// cores.
+fn rgba_rows_to_bgra(src: &[u8], stride: usize, out: &mut [u8], w: usize) {
+    let row = w * 4;
+    let rows = out.len() / row;
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let per = rows.div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for (n, strip) in out.chunks_mut(per * row).enumerate() {
+            let first = n * per;
+            scope.spawn(move || {
+                for (r, dst) in strip.chunks_exact_mut(row).enumerate() {
+                    let s = &src[(first + r) * stride..][..row];
+                    for (d, p) in dst.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
+                        d.copy_from_slice(&[p[2], p[1], p[0], p[3]]);
+                    }
+                }
+            });
+        }
+    });
 }
 
 impl Drop for PanelCopy {
@@ -626,6 +742,40 @@ mod tests {
         assert_eq!(r.take().unwrap().1, taken[1].1);
         drop(r);
         assert_eq!(freed.load(Ordering::Relaxed), PANEL_BUFFERS);
+    }
+
+    #[test]
+    fn a_snapshot_pin_keeps_the_copies_off_the_buffer_on_the_glass() {
+        let (r, _freed, _peer) = ring(w::DST_STRIDE);
+        let r = Arc::new(r.unwrap());
+        let (slot, id, _) = r.take().unwrap();
+        {
+            let mut slots = r.slots.lock().unwrap();
+            slots[slot].shown = true;
+            slots[slot].pinned = true;
+        }
+        // The display gives the shown buffer back while a snapshot still reads it.
+        r.put_back(slot, None);
+        let taken: Vec<_> = std::iter::from_fn(|| r.take()).collect();
+        assert_eq!(taken.len(), PANEL_BUFFERS - 1, "the pinned buffer is no copy's");
+        assert!(taken.iter().all(|t| t.1 != id));
+        assert!(!r.slots.lock().unwrap()[slot].shown, "a released buffer is not on the glass");
+        r.slots.lock().unwrap()[slot].pinned = false;
+        assert_eq!(r.take().unwrap().1, id, "unpinned, it is free again");
+    }
+
+    #[test]
+    fn a_snapshot_packs_panel_rows_as_bgra() {
+        let (w, stride, rows) = (3, 16, 5);
+        let src: Vec<u8> = (0..stride * rows).map(|i| i as u8).collect();
+        let mut out = vec![0; w * 4 * rows];
+        rgba_rows_to_bgra(&src, stride, &mut out, w);
+        for r in 0..rows {
+            for x in 0..w {
+                let p = &src[r * stride + x * 4..][..4];
+                assert_eq!(&out[(r * w + x) * 4..][..4], &[p[2], p[1], p[0], p[3]]);
+            }
+        }
     }
 
     #[test]
