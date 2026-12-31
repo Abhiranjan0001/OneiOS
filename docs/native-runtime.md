@@ -904,6 +904,43 @@ at most 200 ms. Other kills are unchanged. The addresses are those of the shared
 Host-tested only, not booted. Proof lines: `ikernel: pid N (PATH) hangs, iOS's watchdog ends it: REASON`, then
 `ikernel: thread N (PATH pid N): in a call pc ...` and its `frame` lines.
 
+### Installed memory and the App Store's gaming tier
+
+The App Store greys out Get with "Not compatible with this device" for games that require an M-series or A17 Pro
+chip, such as HITMAN World of Assassination and the Resident Evil titles, even though iPad Pro 13-inch (M5) is on
+their device list. MobileGestalt in iPadOS 27.3 (`24C69`) works out the gaming tier in a chain:
+
+- `iphone-performance-gaming-tier` is the cached `apple-graphics-performance-tier`.
+- That is yes only when `MetalPerfLevelCapability` is above 0.
+- On an iPad, `MetalPerfLevelCapability` needs an H14 or later GPU (or `t8103`) and `DeviceMemorySize` of at
+  least 8 GiB.
+- `DeviceMemorySize` is the sysctl `hw.memsize_physical` alone.
+
+iKernel answered `hw.memsize` but not `hw.memsize_physical`, so MobileGestalt cached a memory size of 0 and every
+step after it as no.
+
+`hw.memsize_physical` now reports the installed DRAM as XNU does (`max_mem_actual`). Linux's total leaves out the
+firmware's carve-outs, so it rounds up to the next GiB: the Tab S9's `MemTotal` of 7386724 kB gives 8 GiB.
+`hw.memsize`, the memory iOS can use, is unchanged.
+
+MobileGestalt keeps these answers in
+`private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`.
+The marker beside the root, `device-identity.applied`, now also records `MOBILEGESTALT_ANSWERS_REVISION` (2). An
+install whose marker predates it drops the cache once at the next boot, and iOS works the answers out again. Raise
+the revision whenever iKernel changes an input MobileGestalt caches.
+
+The chain was traced with `oneios-tool sym cstr`, `ptrs` and `dis` on `out/dsc-24C69-ipad`:
+
+- the gaming-tier key's table entry points to a getter that reads `oOV1jhJbdV3AddkcCg0AEA`, the graphics tier;
+- the graphics tier's getter reads `gme55xrmjlSlBkahnZq36A`, `MetalPerfLevelCapability`;
+- that getter tests `DeviceMemorySize >> 33`;
+- `DeviceMemorySize`'s getter calls `sysctlbyname("hw.memsize_physical")`.
+
+Host tests: `bsd_sysctl::tests::physical_memory_is_the_installed_dram_in_whole_gib` and the other `bsd_sysctl::`
+tests (13 of 13). The `device_id::` tests (2 of 2) include the marker from before the revision. Not yet booted with
+this change. Proof on the tablet: the App Store shows Get, not "Not compatible with this device", on HITMAN World of
+Assassination's page.
+
 ### A daemon that ends itself on a timeout
 
 Some daemons stop themselves when a request takes too long. CoreMedia's `mediaplaybackd` does this with

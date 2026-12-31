@@ -103,6 +103,23 @@ pub(crate) fn memsize() -> i64 {
     total
 }
 
+/// XNU's hw.memsize_physical: the installed DRAM (max_mem_actual), not the part the kernel can use.
+/// Linux's total leaves out the firmware's carve-outs (the Tab S9's 8 GiB reads 7.04 GiB), and DRAM
+/// comes in whole GiB, so the total rounds up to the next GiB. MobileGestalt's DeviceMemorySize reads
+/// only this sysctl; an iPad below 8 GiB there gets MetalPerfLevelCapability 0, so no
+/// iphone-performance-gaming-tier and the App Store refuses M-series games (Tab S9, 2027-01-01).
+pub(crate) fn memsize_physical() -> i64 {
+    installed_dram(memsize())
+}
+
+fn installed_dram(total: i64) -> i64 {
+    const GIB: u64 = 1 << 30;
+    if total <= 0 {
+        return 0;
+    }
+    (total as u64).div_ceil(GIB).saturating_mul(GIB).min(i64::MAX as u64) as i64
+}
+
 fn str(s: &'static CStr) -> Value {
     Value::Str(s)
 }
@@ -296,6 +313,7 @@ static kEntries: &[Entry] = &[
     e!("hw.usermem", [6, 6], || i32(memsize().min(0x7fffffff))),
     e!("hw.pagesize", [6, 7], || i64(16384)),
     e!("hw.memsize", [6, 24], || i64(memsize())),
+    e!("hw.memsize_physical", [0], || i64(memsize_physical())),
     e!("hw.availcpu", [6, 25], || i32(ncpu() as i64)),
     e!("hw.activecpu", [0], || i32(ncpu() as i64)),
     e!("hw.physicalcpu", [0], || i32(ncpu() as i64)),
@@ -944,6 +962,24 @@ mod tests {
         assert_eq!(count_cpu_list(b""), 0);
         assert_eq!(count_cpu_list(b"7-0"), 0);
         assert!(possible_cpus() > 0);
+    }
+
+    #[test]
+    fn physical_memory_is_the_installed_dram_in_whole_gib() {
+        const GIB: i64 = 1 << 30;
+        // The Tab S9 (SM-X710): Linux's MemTotal 7386724 kB of its 8 GiB.
+        assert_eq!(installed_dram(7_386_724 * 1024), 8 * GIB);
+        assert_eq!(installed_dram(8 * GIB), 8 * GIB);
+        assert_eq!(installed_dram(11 * GIB + 1), 12 * GIB);
+        assert_eq!(installed_dram(0), 0);
+        assert_eq!(installed_dram(-1), 0);
+        let i = by_name(b"hw.memsize_physical").expect("hw.memsize_physical is answered");
+        match ((kEntries[i].get)(), (kEntries[by_name(b"hw.memsize").unwrap()].get)()) {
+            (Value::I64(physical), Value::I64(usable)) => {
+                assert!(physical >= usable && physical - usable < GIB && physical % GIB == 0)
+            }
+            _ => panic!("hw.memsize and hw.memsize_physical are 64-bit"),
+        }
     }
 
     #[test]
