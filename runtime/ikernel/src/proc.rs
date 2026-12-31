@@ -1237,11 +1237,18 @@ fn ultra_island_dylib_exists() -> bool {
     guest_regular_file_exists(kUltraIslandDylibPath)
 }
 
+/// OneiOS's Apple ID and store stack (the native SAPD shims under /private/var/oneios/native-sapd/) among `service`,
+/// the service dylibs a new image gets.
+fn apple_id_stack_in(service: &[&[u8]]) -> bool {
+    service.iter().any(|d| d.starts_with(b"/private/var/oneios/native-sapd/"))
+}
+
 /// The jailbreak's tweak injector (`/var/jb/usr/lib/TweakInject.dylib`) for `program`, when `ikernel-tweaks=1`, a
-/// tweak is installed and `program` is a tweak target (SpringBoard, an app, or an executable a tweak's filter names:
-/// iauth's AuthCompat hooks akd and accountsd). Nothing called the jailbreak module's injection rules before
-/// (Tab S9 2026-12-25: AuthCompat was in no process).
-fn tweak_injector(program: &CStr) -> Option<String> {
+/// tweak is installed and `program` is a tweak target (SpringBoard, an app, or an executable a tweak's filter names,
+/// such as a daemon tweak's akd). Nothing called the jailbreak module's injection rules before (Tab S9 2026-12-25).
+/// A program that gets OneiOS's Apple ID shims (`service`) gets no tweaks: a package's hooks in akd, accountsd or
+/// the store daemons would fight the shims, so the Apple ID stack keeps those processes to itself.
+fn tweak_injector(program: &CStr, service: &[&[u8]]) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     static GATES: OnceLock<crate::jailbreak::JailbreakGates> = OnceLock::new();
     // The tweak folders' mtimes and the filter executables read with them.
@@ -1271,6 +1278,10 @@ fn tweak_injector(program: &CStr) -> Option<String> {
     if !plan.tweak_injected {
         return None;
     }
+    if apple_id_stack_in(service) {
+        logf!("ikernel: tweaks: none for %s, it has OneiOS's Apple ID shims", program.as_ptr());
+        return None;
+    }
     let injector = plan.extra_dylibs.last()?.clone();
     let c_injector = CString::new(injector.clone()).ok()?;
     logf!("ikernel: tweaks: injecting %s into %s", c_injector.as_ptr(), program.as_ptr());
@@ -1281,8 +1292,7 @@ fn wants_ultra_island_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> 
     (exists && is_program_base(path, b"SpringBoard")).then_some(kUltraIslandDylibPath.to_bytes())
 }
 
-/// The `DYLD_INSERT_LIBRARIES` parts for a new image: OneiOS's service dylibs, then the jailbreak's tweak injector
-/// (iauth's AuthCompat reaches akd and accountsd through it).
+/// The `DYLD_INSERT_LIBRARIES` parts for a new image: OneiOS's service dylibs, then the jailbreak's tweak injector.
 fn spawn_inserts<'a>(service: &[&'a [u8]], tweak: Option<&'a str>) -> Vec<&'a [u8]> {
     let mut parts = service.to_vec();
     parts.extend(tweak.map(str::as_bytes));
@@ -3410,7 +3420,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let nadded = guest_env(effective_gpath, &mut added);
     let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
-    let tweak = tweak_injector(effective_gpath);
+    let tweak = tweak_injector(effective_gpath, &dylib_slots[..ndylibs]);
     let inserts = spawn_inserts(&dylib_slots[..ndylibs], tweak.as_deref());
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
     let envp = unsafe { copy_env_strings(a[4], &added[..nadded], &inserts) };
@@ -3935,7 +3945,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let nadded = guest_env(effective_gpath, &mut added);
     let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
-    let tweak = tweak_injector(effective_gpath);
+    let tweak = tweak_injector(effective_gpath, &dylib_slots[..ndylibs]);
     let inserts = spawn_inserts(&dylib_slots[..ndylibs], tweak.as_deref());
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
     let envp = unsafe { copy_env_strings(a[2], &added[..nadded], &inserts) };
@@ -6345,6 +6355,19 @@ pub(crate) mod tests {
         assert_eq!(catalog_program(b"/usr/libexec/jetpackassetd"), Some(c"jetpackassetd"));
         assert_eq!(catalog_program(b"/Applications/AppStore.app/AppStoreSettingsAppIntents"), None);
         assert_eq!(catalog_program(b"/usr/libexec/other"), None);
+    }
+
+    #[test]
+    fn tweaks_stay_out_of_apple_id_processes() {
+        // akd, accountsd and the store daemons that get OneiOS's Apple ID shims get no jailbreak tweaks.
+        assert!(apple_id_stack_in(&[kAppleIdDylibPath.to_bytes()]));
+        assert!(apple_id_stack_in(&[kMescalDylibPath.to_bytes(), kAppleIdDylibPath.to_bytes()]));
+        assert!(apple_id_stack_in(&[kActivationDylibPath.to_bytes()]));
+        assert!(apple_id_stack_in(&[kFairPlayDylibPath.to_bytes()]));
+        // Everything else (no service dylib, or a non-Apple-ID one) keeps its tweaks.
+        assert!(!apple_id_stack_in(&[]));
+        assert!(!apple_id_stack_in(&[kUltraIslandDylibPath.to_bytes()]));
+        assert!(!apple_id_stack_in(&[kCameraZoomDylibPath.to_bytes()]));
     }
 
     #[test]
