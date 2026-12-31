@@ -176,3 +176,10 @@ visibility tests retain their separate patches. Their context is aligned
 with Metal2Vulkan 2d78d33a. The complete runtime series was applied to the
 pinned source in an isolated checkout on macOS. This verifies patch application;
 Android compilation and phone behavior require the matching GPU build and boot.
+
+## Dropped local patches
+
+- `0014-native-fp16-opt-in.patch` (Tab S9, `ONEIOS_NATIVE_FP16=1`): dropped 2026-12-31 when the series moved to
+  upstream's iDroid 1a7bdada base. metal2vulkan's `narrow::half_in_16_bits` now computes `half` on the device's
+  16-bit instructions whenever it has `shaderFloat16` and declares only the float controls the device offers, which
+  is what the patch enabled on Turnip. xnuhost still sets the variable; nothing reads it now.
