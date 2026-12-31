@@ -1,4 +1,4 @@
-# The guest OneiOS presents on Galaxy Tab S9 Wi-Fi (SM-X710): iPad17,3 on iPadOS 27.0.1 / 27.2.1.
+# The guest OneiOS presents on Galaxy Tab S9 Wi-Fi (SM-X710): iPad17,3 on iPadOS 27.0.1 / 27.2.1 / 27.3.
 # Read by the root tweaks (`oneios-tool image tweaks`, --device iPad17,3); the booter builds the device tree
 # from the [adt] tables through the boot contract (docs/userland.md, "Boot contract").
 #
@@ -87,3 +87,4 @@ ArtworkDeviceSubType = "2752"
 # The builds of iPadOS this profile targets, each with its ProductVersion (SystemVersion.plist).
 "24A446" = "27.0.1"
 "24B156" = "27.2.1"
+"24C69" = "27.3"
