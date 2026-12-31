@@ -2,38 +2,10 @@
 // Host unit tests for OneiOSCompatLogic.h and AbsintheBag.h (no Darwin SDK required).
 #include "../AbsintheBag.h"
 #include "../OneiOSCompatLogic.h"
-#include "../../../../userland/anisette/auth_native.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-
-static void test_native_store_signin(void)
-{
-    const char *host = "auth.itunes.apple.com";
-    const char *path = "/auth/v1/native";
-    const char *target = oneios_auth_native_path(true, true, "POST", "https", host, 443, path, false);
-    assert(target && !strcmp(target, "/auth/v1/native/fast"));
-    // The short AMS entry point can delegate to the signpost variant. Never route twice.
-    assert(!oneios_auth_native_path(true, true, "POST", "https", host, 443, target, false));
-    assert(oneios_auth_native_path(true, true, "POST", "HTTPS", "AUTH.ITUNES.APPLE.COM", 443, path, false));
-    assert(!oneios_auth_native_path(false, true, "POST", "https", host, 443, path, false));
-    assert(!oneios_auth_native_path(true, false, "POST", "https", host, 443, path, false));
-    assert(!oneios_auth_native_path(true, true, "GET", "https", host, 443, path, false));
-    assert(!oneios_auth_native_path(true, true, "post", "https", host, 443, path, false));
-    assert(!oneios_auth_native_path(true, true, NULL, "https", host, 443, path, false));
-    assert(!oneios_auth_native_path(true, true, "POST", "http", host, 443, path, false));
-    assert(!oneios_auth_native_path(true, true, "POST", "https", host, 8443, path, false));
-    assert(!oneios_auth_native_path(true, true, "POST", "https", host, 443, path, true));
-    const char *otherHosts[] = {NULL, "auth.itunes.apple.com.example", "buy.itunes.apple.com",
-                                "auth%2Eitunes.apple.com", "idmsa.apple.com"};
-    for (size_t i = 0; i < sizeof(otherHosts) / sizeof(*otherHosts); ++i)
-        assert(!oneios_auth_native_path(true, true, "POST", "https", otherHosts[i], 443, path, false));
-    const char *otherPaths[] = {NULL, "/auth/v1/native/", "/auth/v1/nativeExtra", "/auth/v1%2Fnative",
-                                "/auth/v1/%6eative", "/auth/v1/native/challenge", "/buyProduct"};
-    for (size_t i = 0; i < sizeof(otherPaths) / sizeof(*otherPaths); ++i)
-        assert(!oneios_auth_native_path(true, true, "POST", "https", host, 443, otherPaths[i], false));
-}
 
 static void test_appleid_roles(void)
 {
@@ -145,33 +117,6 @@ static void test_location_target(void)
     assert(oneios_location_is_target_process_c("locationd") == 1);
     assert(oneios_location_is_target_process_c("akd") == 0);
     assert(oneios_location_is_target_process_c(NULL) == 0);
-}
-
-static void test_icloud_signing(void)
-{
-    assert(oneios_icloud_signing_target_c("https", "icloud.com", 443, 0));
-    assert(oneios_icloud_signing_target_c("https", "setup.icloud.com.cn", 443, 0));
-    assert(oneios_icloud_signing_target_c("https", "p01-web.app.icloud.com", 443, 0));
-    const char *bad[] = {NULL, "", ".icloud.com", "-id.icloud.com", "a-.icloud.com", "a..icloud.com",
-                         "xicloud.com", "icloud.com.evil.test", "icloud.com.cn.evil.test", "icloud.com.",
-                         "a%2e.icloud.com", "x@a.icloud.com", "foo/icloud.com", "x:443.icloud.com",
-                         "0123456789012345678901234567890123456789012345678901234567890123.icloud.com"};
-    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i)
-        assert(!oneios_icloud_signing_target_c("https", bad[i], 443, 0));
-    assert(!oneios_icloud_signing_target_c("http", "icloud.com", 443, 0));
-    assert(!oneios_icloud_signing_target_c(NULL, "icloud.com", 443, 0));
-    assert(!oneios_icloud_signing_target_c("https", "icloud.com", 8443, 0));
-    assert(!oneios_icloud_signing_target_c("https", "icloud.com", 443, 1));
-    assert(oneios_icloud_field_c("<Client 1>", 10));
-    assert(!oneios_icloud_field_c(NULL, 0));
-    assert(!oneios_icloud_field_c("", 0));
-    assert(!oneios_icloud_field_c("a\0b", 3));
-    assert(!oneios_icloud_field_c("a\r\nb", 4));
-    assert(!oneios_icloud_field_c(" a", 2));
-    assert(!oneios_icloud_field_c("a ", 2));
-    assert(!oneios_icloud_field_c("a", 1025));
-    assert(oneios_type_matches_c("@?", "@?"));
-    assert(!oneios_type_matches_c("@?", "@"));
 }
 
 static void test_store_host_and_headers(void)
@@ -334,8 +279,6 @@ static void test_type_matching(void)
     /* An object argument: `@`, or a block `@?` (a completion handler, which the hooks pass through). */
     assert(oneios_type_matches_c("@", "@") == 1);
     assert(oneios_type_matches_c("@", "@?") == 1);
-    assert(oneios_type_matches_c("@?", "@?") == 1);
-    assert(oneios_type_matches_c("@?", "@") == 0);
     assert(oneios_type_matches_c("@", "^@") == 0);
     assert(oneios_type_matches_c("@", "v") == 0);
     assert(oneios_type_matches_c("@", NULL) == 0);
@@ -364,13 +307,11 @@ int main(void)
     test_appleid_roles();
     test_anisette_provider_procs();
     test_signin_compat_procs();
-    test_native_store_signin();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();
     test_activation_mg_filter();
     test_location_target();
-    test_icloud_signing();
     test_store_host_and_headers();
     test_storefront_normalization();
     test_os_version_helpers();

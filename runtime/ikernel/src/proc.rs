@@ -1069,7 +1069,6 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         | b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd"
         | b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored"
         | b"/System/Library/PrivateFrameworks/iTunesCloud.framework/Support/itunescloudd"
-        | b"/System/Library/PrivateFrameworks/JetCore.framework/Support/jetpackassetd"
         | b"/System/Library/Frameworks/StoreKit.framework/Support/storekitd"
         | b"/System/Library/PrivateFrameworks/WeatherDaemon.framework/weatherd"
         | b"/System/Library/Frameworks/WeatherKit.framework/XPCServices/com.apple.weatherkit.authservice.xpc/com.apple.weatherkit.authservice"
@@ -2533,7 +2532,7 @@ fn protected_daemon(path: &[u8]) -> bool {
         Some(slash) => &path[slash + 1..],
         None => path,
     };
-    const kCore: [&[u8]; 54] = [
+    const kCore: [&[u8]; 44] = [
         b"launchd",
         b"SpringBoard",
         b"backboardd",
@@ -2578,19 +2577,6 @@ fn protected_daemon(path: &[u8]) -> bool {
         b"idroid-dns",
         b"cameracaptured",
         b"ikernel-gpsd",
-        // Apple ID sign-in and App Store installs: jetsam took akd, accountsd, amsaccountsd, appstored and storekitd
-        // 127 times in two Tab S9 sessions (2026-12-25), each time in the middle of a sign-in or a purchase
-        // ("Couldn't communicate with a helper application"). An iPad keeps them out of jetsam's early bands.
-        b"akd",
-        b"accountsd",
-        b"appleaccountd",
-        b"amsaccountsd",
-        b"appstored",
-        b"storekitd",
-        b"itunesstored",
-        b"installd",
-        b"fairplayd.A2",
-        b"adid",
     ];
     for &k in &kCore {
         if base == k {
@@ -5926,7 +5912,6 @@ pub(crate) mod tests {
             b"/Applications/Weather.app/Extensions/WeatherWidget.appex/WeatherWidget",
             b"/System/Cryptexes/OS/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace",
             b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
-            b"/System/Library/PrivateFrameworks/JetCore.framework/Support/jetpackassetd",
         ] {
             assert!(mescal_client(target, true));
             assert!(!mescal_client(target, false));
@@ -6370,16 +6355,6 @@ pub(crate) mod tests {
         assert!(protected_daemon(b"/usr/libexec/containermanagerd"));
         assert!(protected_daemon(b"/usr/libexec/containermanagerd_system"));
         assert!(!protected_daemon(b"/usr/libexec/some-other-daemon"));
-        for store in [
-            b"/System/Library/PrivateFrameworks/AuthKit.framework/akd".as_slice(),
-            b"/System/Library/Frameworks/Accounts.framework/accountsd",
-            b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
-            b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
-            b"/System/Library/Frameworks/StoreKit.framework/Support/storekitd",
-        ] {
-            assert!(protected_daemon(store));
-            assert_eq!(pressure_tier_for(store, true, true, false), None);
-        }
 
         assert_eq!(parse_meminfo_kb(b"MemTotal:       11738624 kB\n", b"MemTotal:"), Some(11738624));
         assert_eq!(parse_meminfo_kb(b"MemAvailable:    4123456 kB\n", b"MemAvailable:"), Some(4123456));

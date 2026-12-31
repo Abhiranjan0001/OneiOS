@@ -24,7 +24,7 @@ use crate::proc;
 /// The programs of the Apple ID chain, by p_comm (the first 16 bytes of the executable's name): the account
 /// daemons, Anisette (akd, adid), FairPlay, activation, the keychain token and account-recovery daemons, and
 /// the sign-in screens.
-const ACCOUNT_PROGRAMS: [&[u8]; 20] = [
+const ACCOUNT_PROGRAMS: [&[u8]; 18] = [
     b"akd",
     b"adid",
     b"accountsd",
@@ -32,7 +32,6 @@ const ACCOUNT_PROGRAMS: [&[u8]; 20] = [
     b"appleidsetupd",
     b"amsaccountsd",
     b"fairplayd.H2",
-    b"fairplayd.A2",     // the iPad's (Tab S9, iPad17,3)
     b"fairplaydeviceid", // fairplaydeviceidentityd
     b"mobileactivation", // mobileactivationd
     b"ctkd",
@@ -40,7 +39,6 @@ const ACCOUNT_PROGRAMS: [&[u8]; 20] = [
     b"followupd",
     b"itunesstored",
     b"appstored",
-    b"storekitd",
     b"AuthKitUIService",
     b"AppleIDSetupUISe", // AppleIDSetupUIService
     b"Preferences",
@@ -128,15 +126,7 @@ mod tests {
 
     #[test]
     fn account_programs_are_matched_by_their_cut_name() {
-        for name in [
-            b"akd".as_slice(),
-            b"adid",
-            b"fairplayd.H2",
-            b"fairplayd.A2",
-            b"storekitd",
-            b"fairplaydeviceid",
-            b"mobileactivation",
-        ] {
+        for name in [b"akd".as_slice(), b"adid", b"fairplayd.H2", b"fairplaydeviceid", b"mobileactivation"] {
             assert!(is_account_program(name), "{}", String::from_utf8_lossy(name));
         }
         for name in [b"ak".as_slice(), b"akdx", b"SpringBoard", b"", b"fairplaydeviceidentityd"] {

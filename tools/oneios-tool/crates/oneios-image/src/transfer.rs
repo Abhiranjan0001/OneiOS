@@ -644,7 +644,7 @@ impl Source {
     pub fn open(spec: &str) -> Result<Source> {
         let remote = spec.starts_with("http://") || spec.starts_with("https://");
         let mut source = Source::without_size(spec, remote);
-        if source.remote {
+        if remote {
             let answer = source.retried(|| source.call("HEAD", None)).map_err(|e| format!("{spec}: {e}"))?;
             let header = |name: &str| answer.header(name).map(str::to_string);
             let size = header("Content-Length")
@@ -1212,28 +1212,6 @@ pub fn download(
     };
     let fetched = source.fetch(&part, log).map_err(|e| format!("{spec}: download failed ({e})"))?;
     Ok((source.size, fetched))
-}
-
-/// Stream an HTTP/HTTPS GET response without requiring `Content-Length` into `part` (used for chunked API JSON
-/// responses such as GitHub releases).
-pub fn get_to_part(spec: &str, part: &str) -> Result<u64> {
-    let remote = spec.starts_with("http://") || spec.starts_with("https://");
-    let source = Source::without_size(spec, remote);
-    if !source.remote {
-        return std::fs::copy(spec, part).map_err(|e| format!("{spec}: {e}"));
-    }
-    source
-        .retried(|| {
-            let answer = source.call("GET", None)?;
-            let mut file = File::create(part).map_err(|e| Trouble::Final(format!("{part}: {e}")))?;
-            std::io::copy(&mut answer.into_reader(), &mut file).map_err(|e| Trouble::Again {
-                why: "read",
-                status: None,
-                text: e.to_string(),
-                after: None,
-            })
-        })
-        .map_err(|e| format!("{spec}: {e}"))
 }
 
 #[cfg(test)]

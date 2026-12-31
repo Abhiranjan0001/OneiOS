@@ -190,14 +190,6 @@ fn read_under(base: &Path, rel: &str, limit: u64) -> Result<Vec<u8>> {
     Ok(fs::read(&cur)?)
 }
 
-/// A payload member: a kit asset by its recorded size and hash, else one of sapd's iOS binaries.
-fn verify_member(rel: &str, data: &[u8], assets: &[kit::Asset], trust: Option<&json::Value>) -> Result<()> {
-    if let Some(asset) = assets.iter().find(|a| rel == format!("{SAPD_ASSETS_DIR}/{}", a.name)) {
-        return kit::check_asset(asset, data.len() as u64, &sha256_hex(data));
-    }
-    verify_binary(rel, data, trust)
-}
-
 fn verify_binary(rel: &str, data: &[u8], trust: Option<&json::Value>) -> Result<()> {
     let kind: u32 = if rel == SAPD_DAEMON || rel == ANISETTE_DAEMON { 2 } else { 6 };
     let slices = macho::describe(data).map_err(anyhow::Error::msg)?;
@@ -339,7 +331,11 @@ fn prepare_with_runtime(
         let dir = kit_dir.expect("checked above");
         for (rel, limit) in wanted {
             let data = read_under(dir, &rel, limit)?;
-            verify_member(&rel, &data, assets, None)?;
+            if let Some(asset) = assets.iter().find(|a| rel == format!("{SAPD_ASSETS_DIR}/{}", a.name)) {
+                kit::check_asset(asset, data.len() as u64, &sha256_hex(&data))?;
+            } else {
+                verify_binary(&rel, &data, None)?;
+            }
             payload.insert(rel, data);
         }
         // Optional AppleAuthStore shims + Anisette provider: staged when the kit carries them, verified like any
@@ -384,7 +380,11 @@ fn prepare_with_runtime(
                 listed(&manifest, &format!("{OVERLAY}/{name}"), &data)?;
                 data
             };
-            verify_member(&rel, &data, assets, trust.as_ref())?;
+            if let Some(asset) = assets.iter().find(|a| rel == format!("{SAPD_ASSETS_DIR}/{}", a.name)) {
+                kit::check_asset(asset, data.len() as u64, &sha256_hex(&data))?;
+            } else {
+                verify_binary(&rel, &data, trust.as_ref())?;
+            }
             payload.insert(rel, data);
         }
         for (rel, addon_rel) in OPTIONAL_COMPAT {
@@ -607,19 +607,6 @@ mod tests {
         assert!(job.get("RunAtLoad").unwrap().truthy());
         assert!(job.get("KeepAlive").unwrap().truthy());
         assert_eq!(fs::read(dir.join(CACHE)).unwrap(), orig);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn stages_verified_appleid_dylib_when_present() {
-        let (dir, mut files) = fixture("appleid");
-        let appleid = files[3].2.clone();
-        files.push((format!("oneios/sapd/{APPLEID_DYLIB}"), 0o755, appleid));
-        fs::write(dir.join("kernel.kc.gpuaddon"), addon::pack(&files).unwrap()).unwrap();
-        let out = dir.join("out");
-        assert_eq!(prepare(&dir, &dir, &out, None, &[ASSET]).unwrap(), "ready (image add-on)");
-        assert!(out.join("payload/lib/liboneios-appleid.dylib").is_file());
-        assert_eq!(out.join("payload/lib/liboneios-appleid.dylib").metadata().unwrap().mode() & 0o777, 0o755);
         fs::remove_dir_all(dir).unwrap();
     }
 
