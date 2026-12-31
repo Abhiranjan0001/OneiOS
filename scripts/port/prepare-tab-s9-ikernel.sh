@@ -80,14 +80,34 @@ fi
 if [ "$1" = --from-app ]; then
     inputs=$S/make/inputs
     [ -s "$inputs/DeviceTree.j820ap.im4p" ] || fail "Missing J820 device tree"
+    # The image OneOS made on this tablet names its build: 24A446 (iPadOS 27.0.1) or 24C69 (27.3).
+    build=$(sed -n 's/^build=//p' "$S/image.conf" 2>/dev/null)
+    case "$build" in
+        24A446) images="043-68950-668.dmg 043-69086-713.dmg" ;;
+        24C69) images="141-81693-101.dmg 141-81604-109.dmg" ;;
+        *) fail "The staged image is ${build:-missing}: make an iPadOS 27.0.1 or 27.3 image in OneOS first" ;;
+    esac
     verify_image() {
         [ -f "$inputs/$1" ] || fail "Missing $1"
         echo "Checking $1..."
         digest=$(sha256sum "$inputs/$1")
-        [ "${digest%% *}" = "$2" ] || fail "Unexpected iPadOS 24A446 image: $1"
+        [ "${digest%% *}" = "$2" ] || fail "Unexpected iPadOS $build image: $1"
     }
-    verify_image 043-68950-668.dmg 8a12cdad43f8f0d33dadcf01a800a560222baf40c05f71374c460ba57ba3a739
-    verify_image 043-69086-713.dmg d5b4873d35c85f96eaafaa31c59602b485afe33b5067eff1af67ba31204cdb4a
+    if [ "$build" = 24A446 ]; then
+        verify_image 043-68950-668.dmg 8a12cdad43f8f0d33dadcf01a800a560222baf40c05f71374c460ba57ba3a739
+        verify_image 043-69086-713.dmg d5b4873d35c85f96eaafaa31c59602b485afe33b5067eff1af67ba31204cdb4a
+    else
+        # The image set holds these decrypted images as hard links: check each against the hash the
+        # image build recorded for its linked file in image.sha256.
+        for part in $images; do
+            ino=$(stat -c %i "$inputs/$part") || fail "Missing $part"
+            linked=$(find "$S/image" -inum "$ino" -type f | head -n 1)
+            [ -n "$linked" ] || fail "$part is not part of the staged image"
+            want=$(awk -v p="${linked#$S/image/}" '$2 == p { print $1 }' "$S/image.sha256")
+            [ -n "$want" ] || fail "No recorded hash for ${linked#$S/image/}"
+            verify_image "$part" "$want"
+        done
+    fi
 else
     [ -f "$1" ] || fail "IPSW not found"
     echo "Checking iPadOS 27.0.1 IPSW..."
@@ -100,10 +120,10 @@ echo "Preparing in $work"
 mkdir "$work/root" "$work/firmware"
 if [ "$1" = --from-app ]; then
     # Isolate the verified plain files from any stale encrypted download.
-    for part in 043-68950-668.dmg 043-69086-713.dmg DeviceTree.j820ap.im4p; do
+    for part in $images DeviceTree.j820ap.im4p; do
         ln -s "$inputs/$part" "$work/firmware/$part"
     done
-    "$R/bin/fwprep" install -device iPad17,3 -firmware "$work/firmware" -root "$work/root" -ikernel "$R/bin/ikernel" -keep
+    "$R/bin/fwprep" install -device iPad17,3 -build "$build" -firmware "$work/firmware" -root "$work/root" -ikernel "$R/bin/ikernel" -keep
 else
     "$R/bin/fwprep" install -device iPad17,3 -firmware "$work/firmware" -root "$work/root" -ikernel "$R/bin/ikernel" -local-ipsw <&3
 fi
